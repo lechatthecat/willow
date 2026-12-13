@@ -27,6 +27,24 @@ pub(super) fn lower_resolution_partial(
             },
         );
     }
+    for module in crate::stdlib_schema::FUNCTION_MODULES {
+        for item in crate::stdlib_schema::module(module)
+            .expect("registered standard module")
+            .items
+        {
+            if let Some(entry) = crate::semantic::intrinsics::namespace_builtin(module, item.name) {
+                out.functions.insert(
+                    crate::semantic::intrinsics::std_function_id(module, item.name),
+                    HirSignature {
+                        param_modes: vec![ParamMode::Value; entry.params.len()],
+                        params: entry.params,
+                        return_type: entry.ret,
+                        is_static: true,
+                    },
+                );
+            }
+        }
+    }
     lower_namespaces(program, &mut out);
     lower_source_declarations(program, tables, &mut out);
     lower_checked_declarations(tables, &mut out);
@@ -36,6 +54,12 @@ pub(super) fn lower_resolution_partial(
 
 fn lower_namespaces(program: &Program, out: &mut HirResolution) {
     let modules = crate::stdlib_schema::FUNCTION_MODULES.iter().copied();
+    for module in crate::stdlib_schema::FUNCTION_MODULES {
+        out.namespaces.insert(
+            TypeId::from_source_name(&format!("std::{module}")),
+            (*module).to_owned(),
+        );
+    }
     for namespace in modules.chain(["f64", "i64"]) {
         out.namespaces
             .insert(TypeId::local(namespace), namespace.to_owned());

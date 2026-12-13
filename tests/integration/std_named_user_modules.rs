@@ -262,11 +262,9 @@ fn assert_shadow_hint(stderr: &str, module: &str, function: &str) {
         "{stderr}"
     );
     assert!(
-        stderr.contains(&format!("import std::{module} as std_{module};")),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!("std_{module}::{function}")),
+        stderr.contains(&format!(
+            "use the qualified path `std::{module}::{function}`"
+        )),
         "{stderr}"
     );
 }
@@ -329,7 +327,7 @@ fn std_shadow_diagnostics_alias_fix_and_user_function_both_resolve() {
 }
 
 #[test]
-fn std_shadow_diagnostics_fully_qualified_calls_and_values_suggest_import() {
+fn std_shadow_diagnostics_fully_qualified_calls_and_values_resolve() {
     for (module, function, args) in STD_FUNCTION_CASES {
         for non_entry in [false, true] {
             for body in [
@@ -337,12 +335,7 @@ fn std_shadow_diagnostics_fully_qualified_calls_and_values_suggest_import() {
                 format!("let f = std::{module}::{function};"),
             ] {
                 let (ok, stderr) = check(&shadow_project(module, "", &body, non_entry));
-                assert!(!ok, "{stderr}");
-                assert_eq!(error_codes(&stderr), ["E0350"], "{stderr}");
-                assert!(
-                    stderr.contains(&format!("add `import std::{module};`")),
-                    "{stderr}"
-                );
+                assert!(ok, "{stderr}");
                 assert!(!stderr.contains("shadows"), "{stderr}");
             }
         }
@@ -350,7 +343,7 @@ fn std_shadow_diagnostics_fully_qualified_calls_and_values_suggest_import() {
 }
 
 #[test]
-fn std_shadow_diagnostics_single_file_import_guidance_and_short_form() {
+fn std_shadow_diagnostics_single_file_qualified_and_short_form() {
     for (module, function, args) in STD_FUNCTION_CASES {
         for imports in [String::new(), format!("import std::{module};")] {
             let source = format!("{imports} fn main() {{ std::{module}::{function}({args}); }}");
@@ -358,12 +351,7 @@ fn std_shadow_diagnostics_single_file_import_guidance_and_short_form() {
                 "std_qualified_single",
                 &[("main.wi", &source)],
             ));
-            assert!(!ok, "{stderr}");
-            assert_eq!(error_codes(&stderr), ["E0350"], "{stderr}");
-            assert!(
-                stderr.contains(&format!("import std::{module};")),
-                "{stderr}"
-            );
+            assert!(ok, "{stderr}");
             let source = format!("{imports} fn main() {{ {module}::{function}({args}); }}");
             let (ok, stderr) = check(&TestProject::new(
                 "std_short_single",
@@ -473,7 +461,7 @@ fn std_shadow_diagnostics_repeated_failures_emit_one_hint_each() {
         );
         assert_eq!(
             stderr
-                .matches("help: add `import std::env as std_env;`")
+                .matches("help: use the qualified path `std::env::arg`")
                 .count(),
             count,
             "{stderr}"
@@ -531,7 +519,7 @@ fn std_shadow_diagnostics_alias_function_value_runs() {
             ("text.wi", "pub fn level() -> i64 { 42 }"),
             (
                 "main.wi",
-                "import text; import std::text as std_text; fn main() { let user = text::level; println(user()); let f = |n: i64| std_text::from_scalar(n); println(f(65)); }",
+                "import text; import std::text as std_text; fn main() { let user = text::level; println(user()); let f = std_text::from_scalar; println(f(65)); }",
             ),
         ],
         "main.wi",
@@ -541,7 +529,7 @@ fn std_shadow_diagnostics_alias_function_value_runs() {
 }
 
 #[test]
-fn std_shadow_diagnostics_builtin_values_request_a_lambda_before_lowering() {
+fn std_shadow_diagnostics_builtin_values_resolve() {
     for (module, function, _) in STD_FUNCTION_CASES {
         for alias in [module, "std_module"] {
             let source = format!(
@@ -551,16 +539,7 @@ fn std_shadow_diagnostics_builtin_values_request_a_lambda_before_lowering() {
                 "std_builtin_value",
                 &[("main.wi", &source)],
             ));
-            assert!(!ok, "{stderr}");
-            assert_eq!(error_codes(&stderr), ["E1012"], "{stderr}");
-            assert!(
-                stderr.contains("wrap the call in a lambda instead"),
-                "{stderr}"
-            );
-            assert!(
-                stderr.contains(&format!("{alias}::{function}(")),
-                "{stderr}"
-            );
+            assert!(ok, "{stderr}");
             assert!(!stderr.contains("shadows"), "{stderr}");
         }
     }

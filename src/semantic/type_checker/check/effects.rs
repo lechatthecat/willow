@@ -723,7 +723,13 @@ impl TypeChecker {
             class
         };
         if self.symbols.lookup_module_func(class, method).is_some() {
-            return Some(FunctionId::method(TypeId::from_source_name(class), method));
+            return Some(
+                self.symbols
+                    .lookup_module(class)?
+                    .functions
+                    .scope()
+                    .lookup_id(method),
+            );
         }
         self.symbols.lookup_class(class)?;
         let declaring = self.resolved_method_class(class, method)?;

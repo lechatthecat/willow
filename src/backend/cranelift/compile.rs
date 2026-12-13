@@ -3,6 +3,7 @@
 //! the methods here operate only within that context.
 
 mod lambdas;
+mod std_functions;
 mod vtables;
 
 mod aggregate_bridge_shim;
@@ -912,6 +913,7 @@ impl UnitCodegenContext<'_> {
             expr_types,
         )?;
 
+        self.declare_std_function_values()?;
         let generated_callables =
             self.declare_generated_callables(program, expr_types, Some(&module_prefix))?;
         let lambdas = lambdas
@@ -1403,6 +1405,7 @@ impl UnitCodegenContext<'_> {
         // keeps the runtime call path uniform regardless of the `main` lowering.
         self.declare_static_init()?;
 
+        self.declare_std_function_values()?;
         let generated_callables = self.declare_generated_callables(program, expr_types, None)?;
         let lambdas = lambdas
             .into_iter()
@@ -1774,6 +1777,22 @@ impl UnitCodegenContext<'_> {
         self.declare_function_symbol(name, name, f, FunctionId::free(&f.name), false)
     }
 
+    fn callable_may_suspend(&self, target: FunctionId) -> bool {
+        if crate::semantic::intrinsics::std_function_module(target).is_some() {
+            return crate::semantic::intrinsics::builtin_target_effects(&target)
+                .is_none_or(|effects| effects.intersects(willow_abi::RuntimeEffects::MAY_SUSPEND));
+        }
+        self.effect_queries.as_ref().is_none_or(|(effects, unit)| {
+            effects
+                .effect_capabilities(*unit, target)
+                .is_none_or(|facts| {
+                    facts
+                        .runtime
+                        .intersects(willow_abi::RuntimeEffects::MAY_SUSPEND)
+                })
+        })
+    }
+
     pub(super) fn declare_function_symbol(
         &mut self,
         lookup_name: &str,
@@ -1818,15 +1837,7 @@ impl UnitCodegenContext<'_> {
         let identity = self.func_ids.scope().lookup_id(lookup_name);
         let cooperative = f.rust_bridge.is_none()
             && f.constant.is_none()
-            && self.effect_queries.as_ref().is_none_or(|(effects, unit)| {
-                effects
-                    .effect_capabilities(*unit, effect_identity)
-                    .is_none_or(|facts| {
-                        facts
-                            .runtime
-                            .intersects(willow_abi::RuntimeEffects::MAY_SUSPEND)
-                    })
-            });
+            && self.callable_may_suspend(effect_identity);
         if cooperative {
             self.cooperative_leaves.insert(identity);
         }

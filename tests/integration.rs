@@ -495,3 +495,6 @@ mod multi_value_output;
 
 #[path = "integration/call_reference_markers.rs"]
 mod call_reference_markers;
+
+#[path = "integration/std_function_values.rs"]
+mod std_function_values;

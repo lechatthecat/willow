@@ -1,7 +1,7 @@
 //! Expression lowering and pattern binding.
 use super::*;
 use crate::parser::ast::ExprKind;
-use crate::semantic::ids::is_self_type_name;
+use crate::semantic::ids::{TypeId, is_self_type_name};
 use crate::semantic::intrinsics::{FreeBuiltin, OutputBuiltin};
 
 #[willow_continuations::function(
@@ -504,6 +504,25 @@ fn lower_expr_inner(
 /// explicit parameters. This keeps evaluation and errors in the parent and
 /// sends only the checked operation across the publication boundary.
 fn spawned_builtin_thunk(mut call: HirExpr, id: ExprId, ctx: &LowerCtx) -> HirExpr {
+    // Standard functions already have shared native/task entries. Use the same
+    // identity as a function value instead of manufacturing a thunk per spawn.
+    if let Some(target) = ctx
+        .tables
+        .analysis_calls
+        .and_then(|calls| calls.get(&id))
+        .copied()
+        .flatten()
+        && crate::semantic::intrinsics::std_function_module(target).is_some()
+        && let HirExprKind::StaticCall { args, .. } = &mut call.kind
+    {
+        let args = std::mem::take(args);
+        call.kind = HirExprKind::Call {
+            callee: target,
+            binding: HirCallBinding::Function,
+            args,
+        };
+        return call;
+    }
     let join =
         ctx.tables.builtin_calls.and_then(|calls| calls.get(&id)) == Some(&Intrinsic::TaskJoin);
     let builtin = match &call.kind {
@@ -713,6 +732,16 @@ fn lower_var_expr(
             .is_some_and(|symbols| symbols.lookup_func(name).is_some()))
         && let Some(ty @ (Type::Fn(..) | Type::Closure(..))) = checked_type
     {
+        if let Some(target) = ctx
+            .tables
+            .analysis_calls
+            .and_then(|calls| calls.get(&id))
+            .copied()
+            .flatten()
+            && crate::semantic::intrinsics::std_function_module(target).is_some()
+        {
+            return Ok(lit(HirExprKind::FnRef(target), ctx.normalize(&ty), span));
+        }
         // An imported function value may be known only to the checker.
         let target = ctx
             .tables
@@ -1084,6 +1113,28 @@ fn lower_call_expr(
         ));
     }
     let args = lower_value_args(&c.args, ctx)?;
+    if let Some(target) = ctx
+        .tables
+        .analysis_calls
+        .and_then(|calls| calls.get(&c.id))
+        .copied()
+        .flatten()
+        && let Some(module) = crate::semantic::intrinsics::std_function_module(target)
+    {
+        return Ok(lit(
+            HirExprKind::StaticCall {
+                class: TypeId::from_source_name(&format!("std::{module}")),
+                method: target.name().to_string(),
+                args,
+            },
+            ctx.normalize(
+                checked_type
+                    .as_ref()
+                    .expect("checked standard function call"),
+            ),
+            c.span,
+        ));
+    }
     let binding = ctx.lookup(&c.callee);
     if let Some(binding) = binding.filter(|b| b.storage == BindingStorage::Cell) {
         let (Type::Fn(_, ret) | Type::Closure(_, ret)) = &binding.ty else {

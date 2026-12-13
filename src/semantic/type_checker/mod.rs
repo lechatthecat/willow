@@ -159,6 +159,7 @@ pub struct ResolutionContext {
     /// alias. These block a native worker and therefore participate in E2604.
     imported_blocking_std_functions: ObservedMap<String, &'static str>,
     imported_output_functions: ObservedMap<String, OutputBuiltin>,
+    imported_std_functions: ObservedMap<String, (String, String)>,
     /// Enforce the Send/Sync async checks (E2402-E2405). Compiler entry points
     /// always enable these; direct checker tests can isolate individual rules.
     enforce_send_sync: bool,
@@ -433,6 +434,7 @@ impl TypeChecker {
                 "resolution.imported_collection_aliases",
                 journal,
             ),
+            imported_std_functions: ObservedMap::new("resolution.imported_std_functions", journal),
             imported_std_modules: ObservedMap::new("resolution.imported_std_modules", journal),
             imported_blocking_std_functions: ObservedMap::new(
                 "resolution.imported_blocking_std_functions",

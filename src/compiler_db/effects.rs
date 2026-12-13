@@ -1284,6 +1284,16 @@ impl EffectQueries {
         target: &FunctionId,
         imports: &HashMap<String, String>,
     ) -> Option<EffectCapabilities> {
+        if crate::semantic::intrinsics::std_function_module(*target).is_some() {
+            return crate::semantic::intrinsics::builtin_target_effects(target).map(|runtime| {
+                EffectCapabilities {
+                    runtime,
+                    // Keep the existing conservative IO contract for namespace calls,
+                    // including parallel callbacks whose bodies may perform IO.
+                    may_io: true,
+                }
+            });
+        }
         if let Some(effect) = intrinsic_effects(target) {
             return Some(EffectCapabilities {
                 runtime: effect,
@@ -1329,6 +1339,7 @@ fn intrinsic_may_io(target: &FunctionId) -> bool {
     // performs IO. Use its resolved identity so user shadows stay ordinary
     // graph nodes and aliases share this classification.
     target.output().is_some()
+        || crate::semantic::intrinsics::std_function_module(*target).is_some()
         || crate::semantic::intrinsics::builtin_target_effects(target).is_none()
 }
 

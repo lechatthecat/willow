@@ -859,10 +859,12 @@ impl TypeChecker {
                 self.capture_call_sites || matches!(info.constant, Some(ConstValue::String(_)))
             }) && self.symbols.lookup_var(name).is_none() =>
             {
-                let target = self.builtin_calls.free(id).map_or_else(
-                    || FunctionId::free_from_source_name(name),
-                    crate::semantic::intrinsics::FreeBuiltin::function_id,
-                );
+                let target = self.std_function_target(name).unwrap_or_else(|| {
+                    self.builtin_calls.free(id).map_or_else(
+                        || FunctionId::free_from_source_name(name),
+                        crate::semantic::intrinsics::FreeBuiltin::function_id,
+                    )
+                });
                 self.analysis_calls.insert(*id, Some(target));
                 return;
             }
@@ -919,7 +921,10 @@ impl TypeChecker {
                 if self.symbols.lookup_var(&call.callee).is_some() {
                     Vec::new()
                 } else {
-                    vec![FunctionId::free_from_source_name(&call.callee)]
+                    vec![
+                        self.std_function_target(&call.callee)
+                            .unwrap_or_else(|| FunctionId::free_from_source_name(&call.callee)),
+                    ]
                 }
             }
             // A builtin method has no Willow body but a known lowering, so it
@@ -1428,7 +1433,7 @@ impl TypeChecker {
                 kind: s,
             }) =>
             {
-                self.resolve_static_field_read(&s.class, &s.method, _s_span.to_owned())
+                self.resolve_static_field_read(&s.class, &s.method, _s_span.to_owned(), expr.id())
             }
             Expr {
                 kind: ExprKind::StaticCall { data: s },
@@ -1447,7 +1452,7 @@ impl TypeChecker {
                 kind: ExprKind::StaticField { data: s },
                 span: _s_span,
                 ..
-            } => self.resolve_static_field_read(&s.class, &s.field, _s_span.to_owned()),
+            } => self.resolve_static_field_read(&s.class, &s.field, _s_span.to_owned(), expr.id()),
             Expr {
                 kind: ExprKind::New { .. },
                 ..
@@ -1615,7 +1620,9 @@ impl TypeChecker {
             // A builtin is lowered inline at each call site, so it has no
             // address to take. Builtins are the functions without a source
             // declaration; a few are defined as real functions.
-            let not_addressable = if info.declaration_span == Span::dummy()
+            let std_target = self.std_function_target(name);
+            let not_addressable = if std_target.is_none()
+                && info.declaration_span == Span::dummy()
                 && !crate::semantic::intrinsics::ADDRESSABLE_BUILTINS.contains(&name)
             {
                 Some("a builtin function")
@@ -1628,16 +1635,23 @@ impl TypeChecker {
                 // value do not report follow-on errors.
                 return Type::Fn(params, Box::new(ret));
             }
-            let builtin = (info.declaration_span == Span::dummy() && info.module_path.is_none())
-                .then(|| crate::semantic::intrinsics::FreeBuiltin::from_name(name))
-                .flatten();
+            let builtin = (std_target.is_none()
+                && info.declaration_span == Span::dummy()
+                && info.module_path.is_none())
+            .then(|| crate::semantic::intrinsics::FreeBuiltin::from_name(name))
+            .flatten();
             if let Some(builtin) = builtin {
                 self.builtin_calls.record_free(expr.id(), builtin);
             }
-            let target = builtin.map_or_else(
-                || FunctionId::free_from_source_name(name),
-                crate::semantic::intrinsics::FreeBuiltin::function_id,
-            );
+            let target = std_target.unwrap_or_else(|| {
+                builtin.map_or_else(
+                    || FunctionId::free_from_source_name(name),
+                    crate::semantic::intrinsics::FreeBuiltin::function_id,
+                )
+            });
+            if std_target.is_some() {
+                self.analysis_calls.insert(expr.id(), Some(target));
+            }
             let arity = params.len();
             let ty = Type::Fn(params, Box::new(ret));
             self.record_function_value(Some(target), arity, *span, &ty);
@@ -1724,8 +1738,17 @@ impl TypeChecker {
         Self::error_type()
     }
 
-    /// Builtins lowered inline have no standalone function address. Keep module
-    /// references consistent with free builtins and diagnose before lowering.
+    /// Resolve a standard item import after ordinary lexical/declaration shadowing.
+    fn std_function_target(&self, name: &str) -> Option<FunctionId> {
+        let info = self.symbols.lookup_func(name)?;
+        if info.declaration_span != Span::dummy() || info.module_path.is_some() {
+            return None;
+        }
+        let (module, item) = self.imported_std_functions.get(name)?;
+        Some(crate::semantic::intrinsics::std_function_id(module, item))
+    }
+
+    /// Free builtins without a fixed callable implementation have no standalone address.
     pub(super) fn reject_builtin_function_value(
         &mut self,
         name: &str,
@@ -1939,12 +1962,12 @@ impl TypeChecker {
         }
         // Name resolution has already excluded local and generic bindings.
         // A real declaration (including a constant/import) wins over every builtin.
-        let builtin = self
-            .symbols
-            .lookup_func(&c.callee)
-            .is_none_or(|info| info.declaration_span == Span::dummy() && info.module_path.is_none())
-            .then(|| crate::semantic::intrinsics::FreeBuiltin::from_name(&c.callee))
-            .flatten();
+        let builtin = (self.std_function_target(&c.callee).is_none()
+            && self.symbols.lookup_func(&c.callee).is_none_or(|info| {
+                info.declaration_span == Span::dummy() && info.module_path.is_none()
+            }))
+        .then(|| crate::semantic::intrinsics::FreeBuiltin::from_name(&c.callee))
+        .flatten();
         if let Some(builtin) = builtin {
             self.builtin_calls.record_free(c.id, builtin);
         }
@@ -2364,11 +2387,12 @@ impl TypeChecker {
     /// worker. Their `_async` counterparts only create a Task here and suspend
     /// later when joined, so they are intentionally absent.
     fn record_static_builtin_lock_effect(&mut self, call: Expr<&StaticCallExpr>) {
-        let module = self
-            .imported_std_modules
-            .get(&call.class)
-            .map(|module| module.module.as_str())
-            .unwrap_or_else(|| call.class.strip_prefix("std::").unwrap_or(&call.class));
+        let Some(target) = self.static_method_effect_id(&call.class, &call.method) else {
+            return;
+        };
+        let Some(module) = crate::semantic::intrinsics::std_function_module(target) else {
+            return;
+        };
         if let Some(operation) = crate::stdlib_schema::item(module, &call.method)
             .and_then(|item| item.blocking_operation)
         {

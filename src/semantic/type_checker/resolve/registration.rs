@@ -76,6 +76,7 @@ impl TypeChecker {
     pub(in crate::semantic::type_checker) fn register_builtin_modules(&mut self) {
         for &module_name in crate::stdlib_schema::FUNCTION_MODULES {
             self.register_schema_module(module_name);
+            self.register_schema_module_as(module_name, &format!("std::{module_name}"));
         }
     }
 
@@ -84,6 +85,7 @@ impl TypeChecker {
     }
 
     pub(super) fn register_schema_module_as(&mut self, module_name: &str, local_name: &str) {
+        let scope = crate::semantic::ids::FunctionScope::default();
         let functions = crate::stdlib_schema::module(module_name)
             .expect("stdlib schema must define the builtin module")
             .items
@@ -96,6 +98,10 @@ impl TypeChecker {
                 else {
                     return None;
                 };
+                scope.declare(
+                    item.name,
+                    crate::semantic::intrinsics::std_function_id(module_name, item.name),
+                );
                 let params = params
                     .iter()
                     .copied()
@@ -117,10 +123,17 @@ impl TypeChecker {
                         constant: None,
                     },
                 ))
-            })
-            .collect();
-        self.symbols
-            .define_module(local_name.to_string(), ModuleInfo { functions });
+            });
+        let mut registered = crate::semantic::ids::FunctionMap::with_scope(scope.clone());
+        for (name, info) in functions {
+            registered.insert(name, info);
+        }
+        self.symbols.define_module(
+            local_name.to_string(),
+            ModuleInfo {
+                functions: registered,
+            },
+        );
     }
 
     /// Register an imported module's items so cross-module calls can report
@@ -806,6 +819,16 @@ impl TypeChecker {
                     let local = import.alias.as_deref().unwrap_or(item);
                     self.imported_names
                         .insert(local.to_string(), Some(import.span));
+                    if crate::stdlib_schema::is_function_module(module)
+                        && let Some(info) = self
+                            .symbols
+                            .lookup_module_func(&format!("std::{module}"), item)
+                            .cloned()
+                    {
+                        self.symbols.define_func(local.to_owned(), info);
+                        self.imported_std_functions
+                            .insert(local.to_owned(), ((*module).to_owned(), (*item).to_owned()));
+                    }
                     if *module == "io"
                         && let Some(output) = OutputBuiltin::from_name(item)
                     {

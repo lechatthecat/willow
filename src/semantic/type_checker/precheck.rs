@@ -358,6 +358,7 @@ impl TypeChecker {
             "resolution.imported_collection_aliases" => {
                 self.imported_collection_aliases.validate_key(key)
             }
+            "resolution.imported_std_functions" => self.imported_std_functions.validate_key(key),
             "resolution.imported_std_modules" => self.imported_std_modules.validate_key(key),
             "resolution.imported_output_functions" => {
                 self.imported_output_functions.validate_key(key)
@@ -514,6 +515,13 @@ impl TypeChecker {
                 self.imported_collection_aliases.read_value(key)
             };
         }
+        if key.field == "resolution.imported_std_functions" {
+            return if raw {
+                self.imported_std_functions.output_value(key)
+            } else {
+                self.imported_std_functions.read_value(key)
+            };
+        }
         if key.field == "resolution.imported_std_modules" {
             return if raw {
                 self.imported_std_modules.output_value(key)
@@ -648,6 +656,9 @@ impl TypeChecker {
         }
         if key.field == "resolution.imported_collection_aliases" {
             return self.imported_collection_aliases.restore_value(key, value);
+        }
+        if key.field == "resolution.imported_std_functions" {
+            return self.imported_std_functions.restore_value(key, value);
         }
         if key.field == "resolution.imported_std_modules" {
             return self.imported_std_modules.restore_value(key, value);

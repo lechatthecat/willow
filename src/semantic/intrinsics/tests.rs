@@ -818,3 +818,27 @@ fn array_length_language_effects_exclude_invalid_handle_faults() {
         );
     }
 }
+
+#[test]
+fn standard_function_identities_and_qualified_signatures_agree() {
+    let mut identities = std::collections::HashSet::new();
+    for module in crate::stdlib_schema::FUNCTION_MODULES {
+        for item in crate::stdlib_schema::module(module).unwrap().items {
+            let Some(short) = namespace_builtin(module, item.name) else {
+                continue;
+            };
+            let qualified = namespace_builtin(&format!("std::{module}"), item.name).unwrap();
+            assert_eq!(short.params, qualified.params);
+            assert_eq!(short.ret, qualified.ret);
+            assert_eq!(short.runtime, qualified.runtime);
+            let id = std_function_id(module, item.name);
+            assert!(identities.insert(id));
+            assert_eq!(std_function_module(id), Some(*module));
+            assert_eq!(
+                builtin_target_effects(&id),
+                Some(symbol_effects(short.runtime))
+            );
+            assert_ne!(id, FunctionId::method(TypeId::local(module), item.name));
+        }
+    }
+}

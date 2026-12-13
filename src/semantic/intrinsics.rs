@@ -807,6 +807,10 @@ pub(crate) const ADDRESSABLE_BUILTINS: [&str; 2] = ["pow", "powf"];
 /// A user declaration of the same name is a graph node and is looked up
 /// before this is consulted.
 pub(crate) fn builtin_target_effects(target: &FunctionId) -> Option<RuntimeEffects> {
+    if let Some(module) = std_function_module(*target) {
+        return namespace_builtin(module, &target.name())
+            .map(|entry| symbol_effects(entry.runtime));
+    }
     if target.output().is_some() {
         // All scalar output overloads participate in the same source operation.
         // Union the ABI rows so future overload-specific effects remain sound.
@@ -1587,6 +1591,20 @@ pub(crate) fn builtin_call_runtime_name(callee: &str) -> Option<&'static str> {
     FreeBuiltin::from_name(callee).and_then(FreeBuiltin::runtime)
 }
 
+/// One compiler-owned identity, independent of imports and user module names.
+pub(crate) fn std_function_id(module: &str, function: &str) -> FunctionId {
+    FunctionId::method(TypeId::local(format!("$std.{module}")), function)
+}
+
+pub(crate) fn std_function_module(id: FunctionId) -> Option<&'static str> {
+    let owner = id.owner()?;
+    let module = owner.strip_prefix("$std.")?;
+    crate::stdlib_schema::FUNCTION_MODULES
+        .iter()
+        .copied()
+        .find(|name| *name == module)
+}
+
 pub(crate) struct NamespaceBuiltin {
     pub runtime: &'static str,
     pub params: Vec<crate::semantic::ids::SemanticType>,
@@ -1641,6 +1659,7 @@ pub(crate) fn math_namespace_builtin(class: &str, method: &str) -> Option<Namesp
 pub(crate) fn namespace_builtin(class: &str, method: &str) -> Option<NamespaceBuiltin> {
     use crate::semantic::ids::SemanticType as Type;
     use crate::stdlib_schema::{self, StdItemKind};
+    let class = class.strip_prefix("std::").unwrap_or(class);
     if let Some(entry) = math_namespace_builtin(class, method) {
         return Some(entry);
     }

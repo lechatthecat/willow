@@ -1664,13 +1664,6 @@ impl TypeChecker {
         {
             return diagnostic;
         }
-        if explicit_std.is_some() {
-            return diagnostic.with_help(format!(
-                "add `import std::{module};` and use `{module}::{function}`; \
-                 if a user module has that name, use `import std::{module} as std_{module};` \
-                 and `std_{module}::{function}`"
-            ));
-        }
         if self.symbols.lookup_module(written_module).is_none() {
             return diagnostic;
         }
@@ -1679,8 +1672,7 @@ impl TypeChecker {
                 "the user module `{module}` shadows the std module `std::{module}`"
             ))
             .with_help(format!(
-                "add `import std::{module} as std_{module};` and use `std_{module}::{function}` \
-                 (choose an unused alias)"
+                "use the qualified path `std::{module}::{function}`"
             ))
     }
 
@@ -2142,6 +2134,7 @@ impl TypeChecker {
         class_name: &str,
         field: &str,
         span: Span,
+        id: ExprId,
     ) -> Type {
         // Module values take precedence over same-named classes, as in calls.
         if let Some(info) = self.symbols.lookup_module_func(class_name, field).cloned() {
@@ -2164,13 +2157,14 @@ impl TypeChecker {
                 self.push_private_module_function(field, &info, span);
             }
             if info.declaration_span == Span::dummy() && info.module_path.is_none() {
-                self.reject_builtin_function_value(
-                    &format!("{class_name}::{field}"),
-                    "a builtin function",
-                    &info.params,
-                    span,
-                );
-                return Type::Fn(info.params, Box::new(info.return_type));
+                let target = self
+                    .symbols
+                    .lookup_module(class_name)
+                    .expect("resolved module function has an owning module")
+                    .functions
+                    .scope()
+                    .lookup_id(field);
+                self.analysis_calls.insert(id, Some(target));
             }
             let result = info.return_type;
             let arity = info.params.len();
