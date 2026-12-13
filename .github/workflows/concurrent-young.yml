@@ -1,0 +1,73 @@
+name: Concurrent young research
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/willow_runtime/src/concurrent_young/**'
+      - 'crates/willow_runtime/Cargo.toml'
+      - 'crates/willow_runtime/src/lib.rs'
+      - 'example/concurrent_young.rs'
+      - '.github/scripts/concurrent_young_dashboard.py'
+      - '.github/workflows/concurrent-young.yml'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: '2'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  races:
+    name: Relocation races / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --locked -p willow_runtime --all-targets --features gc-concurrent-young -- -D warnings
+      - run: |
+          cargo test --locked -p willow_runtime --features gc-concurrent-young --lib concurrent_young::tests::
+      - run: cargo run --locked -p willow_runtime --release --features gc-concurrent-young --example concurrent_young -- brooks 64 256 2 4
+      - run: cargo run --locked -p willow_runtime --release --features gc-concurrent-young --example concurrent_young -- side 64 256 2 4
+
+  dashboards:
+    name: Research performance dashboards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked -p willow_runtime --release --features gc-concurrent-young --example concurrent_young
+      - name: Configure the measurement permission policy
+        run: sudo sysctl -w kernel.perf_event_paranoid=1
+      - name: Measure both candidates and direct control
+        run: python3 .github/scripts/concurrent_young_dashboard.py --binary target/release/examples/concurrent_young --output "${{ runner.temp }}/concurrent-young"
+      - name: Show separate candidate dashboards
+        run: |
+          cat "${{ runner.temp }}/concurrent-young/dashboard-brooks.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "${{ runner.temp }}/concurrent-young/dashboard-side.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "${{ runner.temp }}/concurrent-young/dashboard-brooks-stable.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "${{ runner.temp }}/concurrent-young/dashboard-side-stable.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: concurrent-young-performance
+          path: ${{ runner.temp }}/concurrent-young
+          if-no-files-found: error
+
+  sanitizer:
+    name: Research address sanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-09-20 --profile minimal --component rust-src
+      - name: Focused relocation tests
+        env:
+          RUSTFLAGS: '-Zsanitizer=address'
+          ASAN_OPTIONS: 'detect_leaks=1'
+        run: |
+          cargo +nightly-2026-09-20 test -Zbuild-std --target x86_64-unknown-linux-gnu -p willow_runtime --features gc-concurrent-young --lib concurrent_young::tests::

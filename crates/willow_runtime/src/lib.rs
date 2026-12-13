@@ -89,6 +89,8 @@ pub mod callbacks;
 pub mod cancellation;
 pub mod channel;
 mod compiler_frame;
+#[cfg(feature = "gc-concurrent-young")]
+pub mod concurrent_young;
 mod diagnostic_settings;
 pub(crate) mod exit;
 pub(crate) mod failure;
