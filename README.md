@@ -486,6 +486,18 @@ Outside all three: the checks don't prove termination, fair scheduling, or
 freedom from every data race or from deadlock outside locks. Channel and
 join deadlocks are detected at run time instead.
 
+## Current limits
+
+- **Embedding hosts:** there is no public API to create, select, drive or destroy
+  additional runtimes within a process. Generated programs use the process-default
+  runtime. See [embedding](crates/willow_runtime/EMBEDDING.md).
+- **Rust interop:** Rust cannot call back into Willow. Classes, closures and raw
+  pointers cannot cross the generated bridge; use its supported value types and
+  opaque handles. See [Rust interop](guide/language.md#rust-interop).
+- **Proof coverage:** `@verified` cannot prove recursive calls or mutable-array
+  reasoning. Unsupported obligations report `UNKNOWN`; conservative checks can
+  reject valid programs. See [contracts and proofs](guide/concurrency.md#contracts-and-proofs).
+
 ## Documentation
 
 - [Semantic CLI](guide/semantic-cli.md): queries, parallelism suggestions,

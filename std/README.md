@@ -11,11 +11,16 @@ comparisons. String keys also incur the cost of hashing or comparing their
 bytes, so their length is an independent input dimension. Costs exclude later
 garbage collection of discarded storage.
 
-`import std::<module>::{Item, ...}` brings types into scope. Function modules
-(`env`, `fs`, `net`, `parallel`, `path`, `text`, `time`) can be called as
-`module::function(...)` without an import, or through an alias
-(`import std::path as p;`). A misspelled module or item is a compile error
-(E0350/E0350) that suggests the nearest name.
+Imports bind module or item names in the current source file. Fully qualified
+paths such as `std::env::arg`, imported paths such as `env::arg`, and aliases
+such as `args::arg` after `import std::env as args;` name the same function.
+Functions with concrete signatures can also be stored and passed as values.
+The prelude includes the function modules `env`, `fs`, `net`, `parallel`, `path`,
+`text` and `time`, so their short paths work without imports unless shadowed.
+A missing module or item reports the name-resolution rule E0350, with a nearby
+name suggestion when available. See
+[names and function values](../guide/language.md#names-modules-and-function-values)
+for scope, shadowing and callable-signature rules.
 
 ## Overview
 

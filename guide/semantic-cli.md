@@ -71,6 +71,23 @@ inputs use a clean check without rebuilding the cache on every invocation.
 Set `WILLOW_QUERY_CACHE=0` to disable it. See [cache tuning](../crates/willow_abi/TUNING.md)
 for initial-generation costs and explicit incremental diagnostics.
 
+## Read diagnostics
+
+`willow check --format ndjson` reports diagnostics with source locations,
+causes and fixes. Each code names a general rule; messages and evidence explain
+its application to the source. For example, E0350 is a name-resolution failure
+for a local name, member or module path, and E0201 covers incompatible types,
+signatures and argument counts. E1001 instead means type or signature
+information is missing.
+
+Use the [active code and migration tables](../DIAGNOSTICS.md) when consuming
+structured output. Retired codes are no longer emitted or accepted as serialized
+`ErrorCode` values. Numeric prefixes do not identify compiler phases; lexical
+and contextual range failures can both use E0052. A shared code also does not
+establish that two diagnostics have the same cause. Use the reported causes and
+witnesses. Under E2610, `undetermined` distinguishes uncertain effect evidence
+from a known violating operation.
+
 ## Find work that can run in parallel
 
 `willow parallel` shows dependencies inside a function: which operations can
