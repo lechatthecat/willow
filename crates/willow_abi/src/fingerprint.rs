@@ -49,6 +49,7 @@ const CONTRACT_CONSTANTS: &[u64] = &[
     generated_context::TLAB_OFFSET as u64,
     generated_context::SIZE as u64,
     generated_context::SYNC_COUNTER_OFFSET as u64,
+    generated_context::SYNC_RESULT_OFFSET as u64,
     generated_context::GC_STOP_OFFSET as u64,
     generated_context::BARRIER_BUFFER_OFFSET as u64,
     generated_context::CARD_OWNER_OFFSET as u64,

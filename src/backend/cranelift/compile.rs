@@ -997,6 +997,17 @@ impl UnitCodegenContext<'_> {
             };
             if super::root_effect::is_safepoint_free_leaf(function, self.overflow_checks) {
                 self.output.interface_leaf_methods.insert(id);
+                if self.build_mode == BuildMode::Release
+                    && let Some(target) = self.func_ids.get_id(&id).copied()
+                    && let Some(leaf) = super::indirect_leaf::Leaf::analyze(
+                        function,
+                        target,
+                        super::indirect_leaf::LeafOwner::Function(id),
+                        self.overflow_checks,
+                    )
+                {
+                    self.indirect_leaves.insert_method(leaf);
+                }
             }
         }
         if self.build_mode != BuildMode::Release {

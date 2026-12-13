@@ -8,6 +8,9 @@
 //! The modules also form practical test tiers: frontend-focused checks can run
 //! independently from native-code and runtime checks with Cargo's test filter.
 
+#[path = "integration/compiled_scalar_paths.rs"]
+mod compiled_scalar_paths;
+
 #[path = "integration/support.rs"]
 mod support;
 

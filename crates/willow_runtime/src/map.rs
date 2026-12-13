@@ -72,7 +72,7 @@ impl ScalarStorage {
     fn access(&self) -> ScalarGuard<'_> {
         match self {
             Self::Local(data) => {
-                let no_preempt = crate::preempt::NoPreemptGuard::enter();
+                let no_preempt = crate::preempt::NoPollGuard::enter();
                 ScalarGuard::Local(data.borrow_mut(), no_preempt)
             }
             Self::Shared(data) => ScalarGuard::Shared(data.lock()),
@@ -80,7 +80,7 @@ impl ScalarStorage {
     }
 }
 enum ScalarGuard<'a> {
-    Local(RefMut<'a, WordMap>, crate::preempt::NoPreemptGuard),
+    Local(RefMut<'a, WordMap>, crate::preempt::NoPollGuard),
     Shared(WordGuard<'a>),
 }
 impl Deref for ScalarGuard<'_> {
@@ -121,7 +121,7 @@ unsafe impl Sync for WordStorage {}
 impl WordStorage {
     fn lock(&self) -> WordGuard<'_> {
         crate::observation::record(crate::observation::Event::WordSharedAcquires, 1);
-        let no_preempt = crate::preempt::NoPreemptGuard::enter();
+        let no_preempt = crate::preempt::NoPollGuard::enter();
         if self
             .state
             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
@@ -157,7 +157,7 @@ impl WordStorage {
 
 struct WordGuard<'a> {
     storage: &'a WordStorage,
-    _no_preempt: crate::preempt::NoPreemptGuard,
+    _no_preempt: crate::preempt::NoPollGuard,
     // The preemption depth belongs to the acquiring OS thread.
     _not_send: std::marker::PhantomData<*mut ()>,
 }
@@ -178,7 +178,7 @@ impl DerefMut for WordGuard<'_> {
 }
 impl Drop for WordGuard<'_> {
     fn drop(&mut self) {
-        // Release storage before the NoPreemptGuard field reenables preemption.
+        // Release storage before the NoPollGuard field reenables preemption.
         if self.storage.state.swap(0, Ordering::Release) == 2 {
             self.storage.wake_one();
         }

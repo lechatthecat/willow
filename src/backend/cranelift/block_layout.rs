@@ -309,6 +309,36 @@ mod tests {
     }
 
     #[test]
+    fn confined_array_machine_code_scales_with_loop_count() {
+        let mut previous = None;
+        for loops in [4, 16, 64] {
+            let mut source = String::from("fn main() { let xs = [1,2,3]; let mut sum = 0;");
+            for n in 0..loops {
+                source.push_str(&format!("let mut index_{n} = 0; while index_{n} < xs.len() {{ sum = sum + xs[index_{n}]; index_{n} = index_{n} + 1; }}"));
+            }
+            source.push_str("println(sum); }");
+            let functions = compiled_named_function(&source, "main");
+            let f = &functions[0];
+            let blocks = f.layout.blocks().count();
+            let instructions: usize = f
+                .layout
+                .blocks()
+                .map(|b| f.layout.block_insts(b).count())
+                .sum();
+            eprintln!(
+                "confined array generated loops={loops} blocks={blocks} instructions={instructions}"
+            );
+            if let Some((old_loops, old_instructions)) = previous {
+                assert!(
+                    instructions * old_loops <= old_instructions * loops,
+                    "superlinear generated code"
+                );
+            }
+            previous = Some((loops, instructions));
+        }
+    }
+
+    #[test]
     fn multi_output_descriptor_stores_scale_linearly() {
         let mut fixed_stores = None;
         for arguments in [2, 8, 32, 128] {

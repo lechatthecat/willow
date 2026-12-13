@@ -9049,3 +9049,169 @@ fn native_enum_emission_borrows_predicate_and_callback_types() {
         }
     }
 }
+
+#[test]
+fn confined_array_loop_proof_matrix() {
+    let cases = [
+        ("read", "let xs = [1,2,3];", "sum = sum + xs[i];", "", true),
+        ("write", "let xs = [1,2,3];", "xs[i] = i;", "", true),
+        (
+            "read-write",
+            "let xs = [1,2,3];",
+            "xs[i] = xs[i] + 1;",
+            "",
+            true,
+        ),
+        (
+            "empty",
+            "let xs: Array<i64> = [];",
+            "sum = sum + xs[i];",
+            "",
+            true,
+        ),
+        (
+            "alias",
+            "let xs = [1,2,3]; let ys = xs;",
+            "sum = sum + ys[i];",
+            "",
+            true,
+        ),
+        ("grow", "let xs = [1,2,3];", "xs.push(i);", "", false),
+        ("replace", "let mut xs = [1,2,3];", "xs = [4,5];", "", false),
+        ("call", "let xs = [1,2,3];", "println(xs[i]);", "", false),
+        (
+            "escape",
+            "let xs = [1,2,3]; g(xs);",
+            "sum = sum + xs[i];",
+            "",
+            false,
+        ),
+        (
+            "return",
+            "let xs = [1,2,3];",
+            "sum = sum + xs[i];",
+            "return xs;",
+            false,
+        ),
+        (
+            "capture",
+            "let xs = [1,2,3]; let getter = || xs[0];",
+            "sum = sum + xs[i];",
+            "println(getter());",
+            false,
+        ),
+        (
+            "branch",
+            "let xs = [1,2,3];",
+            "if i == 1 { sum = sum + xs[i]; }",
+            "",
+            false,
+        ),
+    ];
+    for (label, init, body, tail, expected) in cases {
+        let ret = if label == "return" {
+            "-> Array<i64>"
+        } else {
+            ""
+        };
+        let source = format!(
+            "import std::collections::Array; fn g(xs: Array<i64>) {{ println(xs.len()); }} fn f() {ret} {{ {init} let mut i = 0; let mut sum = 0; while i < xs.len() {{ {body} i = i + 1; }} {tail} }}"
+        );
+        let (f, _) = lir_fn_and_tables(&source, "f", &["f", "g"]);
+        let plans = super::super::array_loop::analyze(&f);
+        assert_eq!(
+            plans.iter().any(Option::is_some),
+            expected,
+            "{label}: {f:#?}"
+        );
+    }
+}
+
+#[test]
+fn confined_array_loop_plans_scale_with_disjoint_and_nested_loops() {
+    for count in [8, 32, 128] {
+        for nested in [false, true] {
+            let mut source = String::from(
+                "import std::collections::Array; fn f() { let xs = [1,2,3]; let mut sum = 0;",
+            );
+            for n in 0..count {
+                source.push_str(&format!("let mut index_{n} = 0; while index_{n} < xs.len() {{ sum = sum + xs[index_{n}]; index_{n} = index_{n} + 1;"));
+                if !nested {
+                    source.push('}');
+                }
+            }
+            if nested {
+                source.push_str(&"}".repeat(count));
+            }
+            source.push_str("println(sum); }");
+            let (f, _) = lir_fn_and_tables(&source, "f", &["f"]);
+            super::super::array_loop::VISITS.set(0);
+            let plans = super::super::array_loop::analyze(&f);
+            let visits = super::super::array_loop::VISITS.get();
+            let accepted = plans.iter().filter(|p| p.is_some()).count();
+            assert_eq!(accepted, if nested { 1 } else { count });
+            let instructions: usize = f.blocks.iter().map(|b| b.instrs.len()).sum();
+            println!(
+                "array cache nested={nested} loops={count} locals={} blocks={} instructions={instructions} visits={visits} plans={accepted}",
+                f.locals.len(),
+                f.blocks.len()
+            );
+            assert_eq!(plans.len(), f.blocks.len());
+            assert!(
+                visits <= 4 * instructions,
+                "{visits} visits for {instructions} instructions"
+            );
+        }
+    }
+}
+
+#[test]
+fn rolling_remainder_plans_scale_with_allocating_loops() {
+    for count in [8, 32, 128] {
+        let mut source =
+            String::from("import std::collections::Array; fn f() { let xs: Array<i64> = [];");
+        for n in 0..count {
+            source.push_str(&format!(
+                "let mut i_{n} = 0; while i_{n} < 17 {{ xs.push(i_{n} % 7); i_{n} = i_{n} + 1; }}"
+            ));
+        }
+        source.push_str("println(xs.len()); }");
+        let (f, _) = lir_fn_and_tables(&source, "f", &["f"]);
+        let preds = super::super::transient_roots::sole_predecessors(&f);
+        super::super::array_loop::VISITS.set(0);
+        let plans = super::super::array_loop::remainder_plans(&f, &preds);
+        let visits = super::super::array_loop::VISITS.get();
+        let instructions: usize = f.blocks.iter().map(|b| b.instrs.len()).sum();
+        assert_eq!(plans.iter().filter(|p| p.is_some()).count(), count);
+        assert!(
+            visits <= instructions,
+            "{visits} visits for {instructions} instructions"
+        );
+        println!("remainder plans loops={count} instructions={instructions} visits={visits}");
+    }
+}
+
+#[test]
+fn rolling_remainder_plans_reject_cleanup_and_recovery() {
+    let source = "import std::collections::Array; fn f() { let xs: Array<i64> = []; let mut i = 0; while i < 17 { xs.push(i % 7); i = i + 1; } }";
+    let (f, _) = lir_fn_and_tables(source, "f", &["f"]);
+    let preds = super::super::transient_roots::sole_predecessors(&f);
+    let plans = super::super::array_loop::remainder_plans(&f, &preds);
+    let (header, plan) = plans
+        .iter()
+        .enumerate()
+        .find_map(|(h, p)| p.map(|p| (h, p)))
+        .expect("eligible remainder loop");
+    for block in [header, plan.body] {
+        let mut recovery = f.clone();
+        recovery.blocks[block]
+            .recovery
+            .push(crate::ir::lowered::BlockId(0));
+        assert!(super::super::array_loop::remainder_plans(&recovery, &preds)[header].is_none());
+    }
+    let mut cleanup = f;
+    cleanup.blocks[plan.body]
+        .instrs
+        .insert(0, crate::ir::lowered::LirInst::FlushDefers { scopes: 0 });
+    assert!(super::super::array_loop::remainder_plans(&cleanup, &preds)[header].is_none());
+}

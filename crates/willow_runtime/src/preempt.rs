@@ -465,6 +465,30 @@ impl Drop for NoPreemptGuard {
     }
 }
 
+/// Exclusion for leaf runtime regions that invoke no generated code, safepoint,
+/// or callback. They cannot consume inline polls, so their counters and debt
+/// stay untouched. Nesting with ordinary guards still uses the same depth.
+/// The guard must be dropped before any such invocation or coroutine switch.
+/// Scalar map access owns this region through its borrow/lock lifetime.
+pub(crate) struct NoPollGuard(std::marker::PhantomData<*mut ()>);
+impl NoPollGuard {
+    pub(crate) fn enter() -> Self {
+        QUANTUM.with(|q| {
+            q.no_preempt_depth
+                .set(q.no_preempt_depth.get().saturating_add(1))
+        });
+        Self(std::marker::PhantomData)
+    }
+}
+impl Drop for NoPollGuard {
+    fn drop(&mut self) {
+        QUANTUM.with(|q| {
+            q.no_preempt_depth
+                .set(q.no_preempt_depth.get().saturating_sub(1))
+        });
+    }
+}
+
 // ── The safepoint hook ───────────────────────────────────────────────────────
 
 /// Safepoint check (spec §6.3). Returns `1` when the running task should stop at
@@ -1258,6 +1282,59 @@ mod tests {
         // SAFETY: This test owns the standalone flag and all accesses and bound quanta have
         // ended.
         unsafe { willow_preempt_flag_free(flag) };
+    }
+
+    #[test]
+    fn no_poll_guard_preserves_debt_nesting_and_unwind() {
+        let _clock = test_clock::TestClock::new();
+        // SAFETY: A null flag leaves the budget local to this thread.
+        unsafe { begin_quantum(cfg(1000, 60_000), std::ptr::null_mut()) };
+        QUANTUM.with(|q| {
+            q.direct_countdown.set(13);
+            q.direct_granted.set(31);
+        });
+        let snapshot = || {
+            QUANTUM.with(|q| {
+                (
+                    q.direct_countdown.get(),
+                    q.direct_granted.get(),
+                    q.no_preempt_depth.get(),
+                )
+            })
+        };
+        {
+            let _leaf = NoPollGuard::enter();
+            assert_eq!(snapshot(), (13, 31, 1));
+            {
+                let _nested = NoPollGuard::enter();
+                assert_eq!(snapshot(), (13, 31, 2));
+            }
+            {
+                let _ordinary = NoPreemptGuard::enter();
+                assert_eq!(snapshot(), (13, 31, 2));
+            }
+            assert_eq!(snapshot(), (13, 31, 1));
+        }
+        assert_eq!(snapshot(), (13, 31, 0));
+        {
+            let _ordinary = NoPreemptGuard::enter();
+            let paused = snapshot();
+            {
+                let _leaf = NoPollGuard::enter();
+                assert_eq!(snapshot().2, 2);
+            }
+            assert_eq!(snapshot(), paused);
+        }
+        assert_eq!(snapshot(), (13, 31, 0));
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _leaf = NoPollGuard::enter();
+                panic!("guard unwind");
+            })
+            .is_err()
+        );
+        assert_eq!(snapshot(), (13, 31, 0));
+        willow_preempt_end();
     }
 
     // 16. end() unbinds: a later check (no new begin) never preempts.

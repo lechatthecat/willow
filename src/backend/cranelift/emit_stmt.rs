@@ -18,6 +18,34 @@ pub(super) struct SyncPoll {
     countdown: Option<(Value, StackSlot)>,
 }
 
+/// A call-free loop owns its poll debt between runtime entries. The counter
+/// is thread-owned; publish it before every runtime call and on loop exit.
+#[derive(Clone, Copy)]
+pub(super) struct LoopPoll {
+    pub(super) pointer: Value,
+    pub(super) remaining: Variable,
+    /// Unit-step index and absolute poll deadline, when proven by array analysis.
+    pub(super) induction: Option<(Variable, Variable)>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct PollContinuation {
+    pub(super) refresh: Option<cranelift_codegen::ir::Block>,
+    pub(super) fast_body: Option<(Variable, cranelift_codegen::ir::Block)>,
+    pub(super) proven_budget: bool,
+    pub(super) shared_slow: Option<(cranelift_codegen::ir::Block, Variable)>,
+}
+
+impl SyncPoll {
+    pub(super) fn countdown(self) -> Option<(Value, StackSlot)> {
+        self.countdown
+    }
+
+    pub(super) fn loop_counter(self) -> Option<Value> {
+        self.countdown.map(|(pointer, _)| pointer)
+    }
+}
+
 #[willow_continuations::methods(
     emit_deferred_action,
     emit_flush_defers_from,
@@ -600,6 +628,37 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     /// countdown whose cost depends on code alignment. The
     /// entry poll keeps the presence test, so calls pay no spare setup.
     pub(super) fn emit_sync_safepoint(&mut self, poll: SyncPoll, in_loop: bool) {
+        self.emit_sync_safepoint_refresh(poll, in_loop, None);
+    }
+
+    pub(super) fn emit_sync_safepoint_refresh(
+        &mut self,
+        poll: SyncPoll,
+        in_loop: bool,
+        refresh: Option<cranelift_codegen::ir::Block>,
+    ) {
+        self.emit_sync_safepoint_refresh_to(
+            poll,
+            in_loop,
+            PollContinuation {
+                refresh,
+                ..Default::default()
+            },
+        );
+    }
+
+    pub(super) fn emit_sync_safepoint_refresh_to(
+        &mut self,
+        poll: SyncPoll,
+        in_loop: bool,
+        continuation: PollContinuation,
+    ) {
+        let PollContinuation {
+            refresh,
+            fast_body,
+            proven_budget,
+            shared_slow,
+        } = continuation;
         // Atomic loads cannot be hoisted out of the source loop. The GC flag
         // may change concurrently even though the counter address is
         // invocation-constant (nested scheduler drives restore the enclosing
@@ -608,14 +667,19 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .builder
             .ins()
             .atomic_load(types::I8, MemFlagsData::trusted(), poll.stop);
-        let slow = self.builder.create_block();
+        let slow = if let Some((slow, stopped)) = shared_slow {
+            self.builder.def_var(stopped, stop);
+            slow
+        } else {
+            self.builder.create_block()
+        };
         self.builder.set_cold_block(slow);
         let counted = self.builder.create_block();
         let resume = self.builder.create_block();
+        let spare = poll.countdown.filter(|_| in_loop);
         self.builder.ins().brif(stop, slow, &[], counted, &[]);
         self.builder.switch_to_block(counted);
         self.builder.seal_block(counted);
-        let spare = poll.countdown.filter(|_| in_loop);
         let countdown = match spare {
             Some((countdown, _)) => countdown,
             None => {
@@ -632,29 +696,148 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         };
         // Only this thread's generated code and runtime touch the countdown.
         let flags = MemFlagsData::trusted();
-        let left = self.builder.ins().load(types::I32, flags, countdown, 0);
-        let left = self.builder.ins().iadd_imm_s(left, -1);
-        self.builder.ins().store(flags, left, countdown, 0);
-        let expired = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::SignedLessThanOrEqual, left, 0);
-        self.builder.ins().brif(expired, slow, &[], resume, &[]);
-        self.builder.switch_to_block(slow);
-        self.builder.seal_block(slow);
+        let cache = self.reuse.loop_poll.filter(|_| in_loop);
+        if proven_budget {
+            assert!(cache.is_some_and(|cache| cache.induction.is_some()));
+            // The unrolled-entry bound proved this logical poll cannot expire.
+            // Index-derived debt still charges it, and its atomic stop load
+            // above remains observable on every original iteration.
+            self.builder.ins().jump(resume, &[]);
+        } else if let Some((index, deadline)) = cache.and_then(|c| c.induction) {
+            let index = self.builder.use_var(index);
+            let deadline = self.builder.use_var(deadline);
+            if let Some((limit, body)) = fast_body {
+                let limit = self.builder.use_var(limit);
+                let within = self.builder.ins().icmp(IntCC::SignedLessThan, index, limit);
+                // Keep the ordinary loop exit beside its backedge. Only the
+                // runtime-poll arm is cold; sinking this join would add an
+                // unconditional jump and register moves on every iteration.
+                let reached = self.builder.create_block();
+                self.builder.ins().brif(within, body, &[], reached, &[]);
+                self.builder.switch_to_block(reached);
+                self.builder.seal_block(reached);
+            }
+            let expired = self
+                .builder
+                .ins()
+                .icmp(IntCC::SignedGreaterThanOrEqual, index, deadline);
+            self.builder.ins().brif(expired, slow, &[], resume, &[]);
+        } else if let Some(cache) = cache {
+            let before = self.builder.use_var(cache.remaining);
+            let expired = self
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::SignedLessThanOrEqual, before, 1);
+            let charge_slow = self.builder.create_block();
+            let charge_fast = self.builder.create_block();
+            self.builder.set_cold_block(charge_slow);
+            self.builder
+                .ins()
+                .brif(expired, charge_slow, &[], charge_fast, &[]);
+            self.builder.switch_to_block(charge_slow);
+            let left = self.builder.ins().iadd_imm_s(before, -1);
+            self.builder.def_var(cache.remaining, left);
+            self.builder.ins().jump(slow, &[]);
+            self.builder.switch_to_block(charge_fast);
+            let left = self.builder.ins().iadd_imm_s(before, -1);
+            self.builder.def_var(cache.remaining, left);
+            self.builder.ins().jump(resume, &[]);
+            self.builder.seal_block(charge_slow);
+            self.builder.seal_block(charge_fast);
+        } else {
+            let left = self.builder.ins().load(types::I32, flags, countdown, 0);
+            let left = self.builder.ins().iadd_imm_s(left, -1);
+            self.builder.ins().store(flags, left, countdown, 0);
+            let expired = self
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::SignedLessThanOrEqual, left, 0);
+            self.builder.ins().brif(expired, slow, &[], resume, &[]);
+        }
+        if shared_slow.is_none() {
+            self.builder.switch_to_block(slow);
+            self.builder.seal_block(slow);
+            self.emit_sync_poll_call(spare, cache, stop);
+            self.builder
+                .set_cold_block(self.builder.current_block().expect("poll continuation"));
+            self.builder.ins().jump(refresh.unwrap_or(resume), &[]);
+        }
+        self.builder.switch_to_block(resume);
+        self.builder.seal_block(resume);
+    }
+
+    pub(super) fn emit_sync_poll_call(
+        &mut self,
+        spare: Option<(Value, StackSlot)>,
+        cache: Option<LoopPoll>,
+        stop: Value,
+    ) {
+        let flags = MemFlagsData::trusted();
+        let outer_cache = self.reuse.loop_poll;
+        if let Some(cache) = cache.filter(|c| c.induction.is_some()) {
+            // The backedge advanced the index once. A GC stop occurs before
+            // charging this poll, whereas expiry occurs after charging it.
+            let left = self.loop_poll_remaining(cache);
+            let stopped = self.builder.ins().icmp_imm_s(IntCC::NotEqual, stop, 0);
+            let stopped = self.builder.ins().uextend(types::I64, stopped);
+            let left = self.builder.ins().iadd(left, stopped);
+            self.builder.ins().istore32(flags, left, cache.pointer, 0);
+            self.reuse.loop_poll = None;
+        }
+        let outer_preserving =
+            std::mem::replace(&mut self.reuse.preserving_loop_poll, spare.is_some());
+        let cancelled = self.emit_value_runtime_call(rt::willow_sync_safepoint, &[]);
+        self.reuse.preserving_loop_poll = outer_preserving;
+        self.emit_sync_cancel_branch(cancelled);
+        self.reuse.loop_poll = outer_cache;
         if let Some((_, spare)) = spare {
             // The runtime refills a task stack's counter; the spare is
             // unused there, so rearming it unconditionally is harmless.
             let full = self.builder.ins().iconst(types::I32, i64::from(i32::MAX));
             self.stack_store(full, spare);
         }
-        let cancelled = self.emit_value_runtime_call(rt::willow_sync_safepoint, &[]);
-        self.emit_sync_cancel_branch(cancelled);
-        self.builder
-            .set_cold_block(self.builder.current_block().expect("poll continuation"));
-        self.builder.ins().jump(resume, &[]);
-        self.builder.switch_to_block(resume);
-        self.builder.seal_block(resume);
+        if let Some(cache) = cache {
+            self.reload_loop_poll(cache);
+        }
+    }
+
+    pub(super) fn reload_loop_poll(&mut self, cache: LoopPoll) {
+        let left = self
+            .builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), cache.pointer, 0);
+        self.builder.def_var(cache.remaining, left);
+        if let Some((index, deadline)) = cache.induction {
+            let index = self.builder.use_var(index);
+            let left = self.builder.ins().sextend(types::I64, left);
+            let end = self.builder.ins().iadd(index, left);
+            self.builder.def_var(deadline, end);
+        }
+    }
+
+    fn loop_poll_remaining(&mut self, cache: LoopPoll) -> Value {
+        if let Some((index, deadline)) = cache.induction {
+            let index = self.builder.use_var(index);
+            let deadline = self.builder.use_var(deadline);
+            self.builder.ins().isub(deadline, index)
+        } else {
+            self.builder.use_var(cache.remaining)
+        }
+    }
+
+    pub(super) fn publish_loop_poll(&mut self, cache: LoopPoll) {
+        let left = self.loop_poll_remaining(cache);
+        if cache.induction.is_some() {
+            // Narrow at the memory operation, keeping the shared i64 deadline
+            // live instead of reconstructing it from its original operands.
+            self.builder
+                .ins()
+                .istore32(MemFlagsData::trusted(), left, cache.pointer, 0);
+        } else {
+            self.builder
+                .ins()
+                .store(MemFlagsData::trusted(), left, cache.pointer, 0);
+        }
     }
 
     pub(super) fn emit_sync_cancel_check(&mut self) {
@@ -1248,6 +1431,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         A: FnOnce(&mut Self) -> Vec<cranelift_codegen::ir::Value>,
         F: FnOnce(&mut Self),
     {
+        if let Some(cache) = self.reuse.loop_poll {
+            self.publish_loop_poll(cache);
+        }
         let symbol = crate::backend::abi::runtime_symbol(name)
             .unwrap_or_else(|| panic!("runtime call `{name}` is missing from the ABI schema"));
         let effects = symbol.effects();
@@ -1288,12 +1474,32 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         {
             self.emit_stack_helper();
         }
-        let call = self.builder.ins().call(fref, &args);
-        let result = self.builder.inst_results(call).first().copied();
-        assert!(
-            self.builder.inst_results(call).len() <= 1,
-            "runtime call `{name}` returned more than one ABI value"
-        );
+        let result = if name == rt::willow_sync_safepoint
+            && self.reuse.preserving_loop_poll
+            && self.diagnostics.build_mode == BuildMode::Release
+        {
+            let adapter = self
+                .module
+                .preserving_poll(fid)
+                .expect("poll adapter declaration");
+            let adapter = self.module.declare_func_in_func(adapter, self.builder.func);
+            self.builder.ins().call(adapter, &[]);
+            let ptr = reference_type(self.module.target_config());
+            let context = self.builder.ins().get_pinned_reg(ptr);
+            Some(self.builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                context,
+                willow_abi::generated_context::SYNC_RESULT_OFFSET,
+            ))
+        } else {
+            let call = self.builder.ins().call(fref, &args);
+            assert!(
+                self.builder.inst_results(call).len() <= 1,
+                "runtime call `{name}` returned more than one ABI value"
+            );
+            self.builder.inst_results(call).first().copied()
+        };
 
         // Restore the quantum state before both normal continuation and the
         // generated recoverable-panic branch.
@@ -1301,6 +1507,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             self.emit_void_runtime_call(rt::willow_preempt_leave_no_preempt, &[]);
         }
 
+        if let Some(cache) = self.reuse.loop_poll {
+            self.reload_loop_poll(cache);
+        }
         after_call(self);
         if may_panic {
             self.emit_post_willow_call_panic_check(panic_depth);

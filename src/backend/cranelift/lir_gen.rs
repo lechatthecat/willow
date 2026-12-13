@@ -810,7 +810,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let sync_poll = (coop.is_none() && !deferred_poll && !unpolled)
             .then(|| self.emit_sync_poll_gates(poll_spare));
         let mut unrooted = if coop.is_none() {
-            super::transient_roots::unrooted_transient_temps(f)
+            super::transient_roots::unrooted_call_temps(f, !self.diagnostics.call_trace)
         } else {
             HashSet::new()
         };
@@ -834,11 +834,126 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             blocks.push(self.builder.create_block());
         }
 
+        let reuse_preds = super::transient_roots::sole_predecessors(f);
+        let array_plans = if coop.is_none()
+            && !deferred_poll
+            && self.module.debug.is_none()
+            && self.diagnostics.build_mode == crate::BuildMode::Release
+        {
+            super::array_loop::analyze_with_preds(f, &reuse_preds)
+        } else {
+            vec![None; f.blocks.len()]
+        };
+        let mut array_headers = vec![None; f.blocks.len()];
+        let mut array_bodies = vec![None; f.blocks.len()];
+        let mut array_backedges = vec![None; f.blocks.len()];
+        let mut loop_counters = vec![None; f.blocks.len()];
+        let mut loop_exits = vec![None; f.blocks.len()];
+        for (header, plan) in array_plans.iter().enumerate() {
+            if let Some(plan) = plan
+                && poll_blocks[header]
+                && !poll_blocks[plan.body]
+                && matches!(
+                    self.locals.vars.get(&f.locals[plan.owner.0 as usize].name),
+                    Some(VarStorage::Stack { .. })
+                )
+            {
+                let hot = self.builder.create_block();
+                let cache = super::emit_stmt::LoopPoll {
+                    pointer: sync_poll
+                        .expect("loop poll")
+                        .loop_counter()
+                        .expect("loop countdown"),
+                    remaining: self.builder.declare_var(types::I32),
+                    induction: self.array_poll_induction(f, *plan),
+                };
+                let state = self.prepare_array_header(f, *plan, cache.induction.is_some());
+                array_headers[header] = Some((*plan, hot, cache, state));
+                if state.rotated.is_some() {
+                    array_bodies[plan.body] = Some((*plan, state));
+                }
+                array_backedges[plan.body] = Some(hot);
+                loop_counters[plan.body] = Some(cache);
+                loop_exits[plan.exit] = Some(cache);
+            }
+        }
+        let mut counter_headers = vec![None; f.blocks.len()];
+        if coop.is_none()
+            && !deferred_poll
+            && self.module.debug.is_none()
+            && self.diagnostics.build_mode == crate::BuildMode::Release
+            && let Some(leaf) = self.indirect_leaves.single_leaf_call(f)
+            && let Some((h, b, e)) = super::array_loop::counter_plan(f, leaf, &reuse_preds)
+            && poll_blocks[h]
+            && !poll_blocks[b]
+            && array_headers[h].is_none()
+        {
+            let hot = self.builder.create_block();
+            let cache = super::emit_stmt::LoopPoll {
+                pointer: sync_poll
+                    .expect("loop poll")
+                    .loop_counter()
+                    .expect("loop countdown"),
+                remaining: self.builder.declare_var(types::I32),
+                induction: None,
+            };
+            counter_headers[h] = Some((hot, cache));
+            array_backedges[b] = Some(hot);
+            loop_counters[b] = Some(cache);
+            loop_exits[e] = Some(cache);
+        }
+        let mut remainder_headers = vec![None; f.blocks.len()];
+        let mut loop_remainders: Vec<_> = array_bodies
+            .iter()
+            .map(|body| body.and_then(|(_, state)| state.remainder))
+            .collect();
+        if coop.is_none()
+            && !deferred_poll
+            && self.module.debug.is_none()
+            && self.diagnostics.build_mode == crate::BuildMode::Release
+            && !f.has_suspension()
+        {
+            for (h, plan) in super::array_loop::remainder_plans(f, &reuse_preds)
+                .into_iter()
+                .enumerate()
+            {
+                let Some(plan) = plan else {
+                    continue;
+                };
+                if array_headers[h].is_some()
+                    || counter_headers[h].is_some()
+                    || !poll_blocks[h]
+                    || poll_blocks[plan.body]
+                    || !self
+                        .reuse
+                        .lir_nonnegative
+                        .contains(&crate::ir::lowered::LirOperand::Local(plan.index))
+                    || !matches!(
+                        self.locals.vars[&f.locals[plan.index.0 as usize].name],
+                        VarStorage::Value { .. }
+                    )
+                {
+                    continue;
+                }
+                let hot = self.builder.create_block();
+                let remainder = super::array_loop::RollingRemainder {
+                    local: plan.local,
+                    divisor: plan.divisor,
+                    value: self.builder.declare_var(types::I64),
+                };
+                remainder_headers[h] = Some((plan.index, hot, remainder));
+                array_backedges[plan.body] = Some(hot);
+                loop_remainders[plan.body] = Some(remainder);
+            }
+        }
+        let outer_backedge = self.reuse.array_backedge;
+        let outer_loop_poll = self.reuse.loop_poll;
+        let outer_remainder = self.reuse.rolling_remainder;
+
         let cleanup_graph = crate::ir::lowered::cleanup::CleanupGraph::lower(f)
             .expect("validated cleanup control-flow graph");
         let mut cleanup_bindings =
             self.prepare_lir_cleanup(f, &cleanup_graph, &blocks, coop.is_some());
-        let reuse_preds = super::transient_roots::sole_predecessors(f);
         let mut reuse_exits: Vec<Option<super::transient_roots::LirReuse>> =
             (0..f.blocks.len()).map(|_| None).collect();
         let mut order = cleanup_graph.order.clone();
@@ -884,7 +999,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 cleanup: &cleanup_graph,
                 bindings: &mut cleanup_bindings,
             };
-            let block_poll = if deferred_poll && poll_blocks[i] {
+            let mut block_poll = if deferred_poll && poll_blocks[i] {
                 let spare = poll_spare.filter(|_| loop_depths.all[i] > 0);
                 let poll = self.emit_sync_poll_gates(spare);
                 self.builder
@@ -921,6 +1036,33 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 // budget one without changing the lowered source CFG.
                 self.emit_coop_statement_safepoint(suspends, frame);
             }
+            self.reuse.array_backedge = array_backedges[i];
+            self.reuse.rolling_remainder = loop_remainders[i];
+            self.reuse.loop_poll = loop_counters[i];
+            if let Some(cache) = loop_exits[i] {
+                // Rotated conditions add an exit predecessor. Original-header
+                // values do not dominate it; reload through the merged SSA/root
+                // state instead of inheriting that header's cached facts.
+                self.reuse.lir_reuse = None;
+                self.publish_loop_poll(cache);
+            }
+            if let Some((index, hot, remainder)) = remainder_headers[i] {
+                self.emit_remainder_loop_header(f, index, hot, remainder);
+            }
+            if let Some((plan, hot, cache, state)) = array_headers[i] {
+                let poll = block_poll.take().expect("cached loop has a header poll");
+                self.emit_array_loop_header(f, plan, state, (hot, blocks[plan.body]), poll, cache);
+            }
+            if let Some((plan, state)) = array_bodies[i] {
+                self.install_rotated_body(f, plan, state);
+            }
+            if let Some((hot, cache)) = counter_headers[i] {
+                self.emit_counter_loop_header(
+                    hot,
+                    block_poll.take().expect("counter header poll"),
+                    cache,
+                );
+            }
             self.emit_lir_block(
                 LirBlockLayout {
                     function: f,
@@ -945,6 +1087,130 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 reuse_exits[i] = facts.filter(|facts| facts.carriable());
             }
         }
+        // Rotate a proven confined loop by duplicating its bounded condition.
+        // Each original iteration still performs its own poll. Body SSA facts
+        // are rebuilt at the new two-predecessor join, never inherited from
+        // only the initial header.
+        let rotation_outer_active = self.cleanup.sync_native_active;
+        for (i, header) in array_headers.iter().enumerate() {
+            let Some((plan, _, cache, state)) = header else {
+                continue;
+            };
+            let Some(rotated) = state.rotated else {
+                continue;
+            };
+            self.builder.switch_to_block(rotated);
+            self.install_lir_cleanup(cleanup_bindings.state(cleanup_graph.incoming_states[i]));
+            self.roots.gc_root_count = cleanup_bindings.roots;
+            self.locals.terminated = false;
+            self.reuse.array_backedge = None;
+            self.reuse.rolling_remainder = None;
+            self.reuse.loop_poll = Some(*cache);
+            self.cleanup.sync_native_active = sync_poll.map(|p| p.active);
+            self.install_cached_header(*state);
+            let mut defer_ctx = LirBlockDeferCtx {
+                block_index: i,
+                cleanup: &cleanup_graph,
+                bindings: &mut cleanup_bindings,
+            };
+            let mut condition = f.blocks[i].clone();
+            if plan.direct_guard && cache.induction.is_some() && state.unrolled.is_none() {
+                // A combined-limit miss that did not expire the counter has
+                // necessarily reached the array end. Preserve all condition
+                // definitions for the exit without adding a spurious body edge.
+                condition.terminator = Terminator::Jump(crate::ir::lowered::BlockId(plan.exit));
+            }
+            self.emit_lir_block(
+                LirBlockLayout {
+                    function: f,
+                    blocks: &blocks,
+                    return_type: &f.return_type,
+                    preparation_depths: &preparation_depths,
+                },
+                &condition,
+                None,
+                None,
+                false,
+                &mut defer_ctx,
+            );
+        }
+        for header in array_headers.iter().flatten() {
+            let (plan, hot, cache, state) = *header;
+            let Some(unrolled) = state.unrolled else {
+                continue;
+            };
+            for (step, entry) in unrolled.into_iter().enumerate() {
+                let backedge = unrolled.get(step + 1).copied().unwrap_or(hot);
+                self.builder.switch_to_block(entry);
+                self.install_lir_cleanup(
+                    cleanup_bindings.state(cleanup_graph.incoming_states[plan.body]),
+                );
+                self.roots.gc_root_count = cleanup_bindings.roots;
+                self.locals.terminated = false;
+                self.reuse.loop_poll = Some(cache);
+                self.reuse.array_backedge = Some(backedge);
+                self.reuse.rolling_remainder = state.remainder;
+                self.cleanup.sync_native_active = sync_poll.map(|p| p.active);
+                self.reuse.lir_reuse = None;
+                if step > 0 {
+                    self.emit_sync_safepoint_refresh_to(
+                        sync_poll.expect("unrolled poll"),
+                        true,
+                        super::emit_stmt::PollContinuation {
+                            refresh: Some(state.reload),
+                            proven_budget: true,
+                            shared_slow: Some(state.slow),
+                            ..Default::default()
+                        },
+                    );
+                }
+                self.install_rotated_body(f, plan, state);
+                let mut defer_ctx = LirBlockDeferCtx {
+                    block_index: plan.body,
+                    cleanup: &cleanup_graph,
+                    bindings: &mut cleanup_bindings,
+                };
+                self.emit_lir_block(
+                    LirBlockLayout {
+                        function: f,
+                        blocks: &blocks,
+                        return_type: &f.return_type,
+                        preparation_depths: &preparation_depths,
+                    },
+                    &f.blocks[plan.body],
+                    None,
+                    None,
+                    false,
+                    &mut defer_ctx,
+                );
+            }
+        }
+        for (plan, _, cache, state) in array_headers.iter().flatten() {
+            if cache.induction.is_none() {
+                continue;
+            }
+            self.builder.switch_to_block(state.slow.0);
+            self.builder.seal_block(state.slow.0);
+            self.install_lir_cleanup(
+                cleanup_bindings.state(cleanup_graph.incoming_states[plan.body]),
+            );
+            self.roots.gc_root_count = cleanup_bindings.roots;
+            self.locals.terminated = false;
+            self.reuse.lir_reuse = None;
+            self.reuse.loop_poll = Some(*cache);
+            self.reuse.array_backedge = None;
+            self.reuse.rolling_remainder = None;
+            let poll = sync_poll.expect("array poll");
+            self.cleanup.sync_native_active = Some(poll.active);
+            let stop = self.builder.use_var(state.slow.1);
+            self.emit_sync_poll_call(poll.countdown(), Some(*cache), stop);
+            self.builder.ins().jump(state.reload, &[]);
+        }
+        self.cleanup.sync_native_active = rotation_outer_active;
+        self.reuse.loop_poll = None;
+        self.reuse.array_backedge = None;
+        self.reuse.rolling_remainder = None;
+        self.reuse.lir_reuse = None;
         self.diagnostics.lir_call_frames = outer_frames;
         self.diagnostics.lir_reference_scopes = outer_references;
         self.diagnostics.callstack_frame_depth = outer_frame_depth;
@@ -981,6 +1247,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.locals.terminated = true;
         self.suspension.lir_confined_maps = outer_confined_maps;
         self.reuse.lir_nonnegative = outer_nonnegative;
+        self.reuse.array_backedge = outer_backedge;
+        self.reuse.loop_poll = outer_loop_poll;
+        self.reuse.rolling_remainder = outer_remainder;
     }
 
     /// Pre-bind the locals selected by LIR liveness to their LIR-owned frame

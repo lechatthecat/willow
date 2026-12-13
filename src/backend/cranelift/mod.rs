@@ -33,6 +33,7 @@ type EnumInfo = crate::semantic::symbols::EnumInfo<TypeId>;
 type InterfaceInfo = crate::semantic::symbols::InterfaceInfo<TypeId>;
 use crate::{BuildMode, CompilerOptions};
 
+mod array_loop;
 mod borrowed;
 use borrowed::Storage;
 mod function_index;
@@ -1605,6 +1606,11 @@ struct LirReuseState {
     indirect_depth_spill: Option<cranelift_codegen::ir::StackSlot>,
     indirect_leaf_promoted: bool,
     interface_call_promoted: bool,
+    array_backedge: Option<cranelift_codegen::ir::Block>,
+    rolling_remainder: Option<array_loop::RollingRemainder>,
+    loop_poll: Option<emit_stmt::LoopPoll>,
+    /// Preserve live loop registers only; entry polls use the ordinary ABI.
+    preserving_loop_poll: bool,
 }
 
 struct FunctionDiagnostics<'a> {

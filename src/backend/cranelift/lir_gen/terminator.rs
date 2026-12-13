@@ -839,7 +839,21 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         }
         match &block.terminator {
             Terminator::Jump(b) => {
-                self.builder.ins().jump(blocks[b.0], &[]);
+                if let Some(remainder) = self.reuse.rolling_remainder {
+                    let value = self.builder.use_var(remainder.value);
+                    let next = self.builder.ins().iadd_imm_s(value, 1);
+                    let wrap = self
+                        .builder
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, next, remainder.divisor);
+                    let zero = self.builder.ins().iconst(types::I64, 0);
+                    let next = self.builder.ins().select(wrap, zero, next);
+                    self.builder.def_var(remainder.value, next);
+                }
+
+                self.builder
+                    .ins()
+                    .jump(self.reuse.array_backedge.unwrap_or(blocks[b.0]), &[]);
             }
             Terminator::Branch {
                 cond,

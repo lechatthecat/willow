@@ -178,6 +178,7 @@ pub(crate) struct Context {
     /// Its source lives in the owning runtime (or immutable static storage).
     pub(crate) cancel_epoch_source: Cell<*const crate::task_state::CancelEpoch>,
     pub(crate) cancel_epoch: Cell<u64>,
+    sync_result: Cell<i32>,
     root_storage: RefCell<Vec<*mut *mut u8>>,
     parent: Cell<*const Context>,
     parent_depth: Cell<usize>,
@@ -202,6 +203,7 @@ impl Context {
             card_epoch_cell: Cell::new(crate::gc::default_card_epoch()),
             cancel_epoch_source: Cell::new(&raw const FIXED_CANCEL_EPOCH),
             cancel_epoch: Cell::new(1),
+            sync_result: Cell::new(0),
             root_storage: RefCell::new(Vec::new()),
             parent: Cell::new(std::ptr::null()),
             parent_depth: Cell::new(0),
@@ -320,6 +322,10 @@ pub(crate) fn revoke_barrier_buffers() {
 }
 
 const _: () = {
+    assert!(
+        std::mem::offset_of!(Context, sync_result)
+            == willow_abi::generated_context::SYNC_RESULT_OFFSET as usize
+    );
     assert!(
         std::mem::offset_of!(Context, mark_phase)
             == willow_abi::generated_context::MARK_PHASE_OFFSET as usize

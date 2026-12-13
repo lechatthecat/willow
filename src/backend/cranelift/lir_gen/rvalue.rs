@@ -341,6 +341,12 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         value: &crate::ir::lowered::LirRvalue,
         span: Span,
     ) -> cranelift_codegen::ir::Value {
+        if let Some(remainder) = self.reuse.rolling_remainder
+            && local == Some(remainder.local)
+        {
+            return self.builder.use_var(remainder.value);
+        }
+
         use crate::ir::lowered::LirRvalue as R;
         let starts = matches!(
             value,
@@ -1585,6 +1591,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         span: Span,
     ) -> cranelift_codegen::ir::Value {
         let pushed = self.emit_callstack_push(name, span);
+        if let Some(cache) = self.reuse.loop_poll {
+            self.publish_loop_poll(cache);
+        }
         let call = self.builder.ins().call_indirect(signature, code, values);
         let result = self
             .builder
@@ -1592,6 +1601,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .first()
             .copied()
             .unwrap_or_else(|| self.builder.ins().iconst(types::I8, 0));
+        if let Some(cache) = self.reuse.loop_poll {
+            self.reload_loop_poll(cache);
+        }
         if pushed {
             self.emit_callstack_pop();
         }

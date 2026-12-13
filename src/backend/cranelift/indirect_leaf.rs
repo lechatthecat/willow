@@ -9,17 +9,49 @@ use cranelift_codegen::ir::{InstBuilder, Value, condcodes::IntCC, types};
 use cranelift_module::Module;
 
 #[derive(Default)]
-pub(super) struct Candidates(HashMap<Type, Option<Leaf>>);
+pub(super) struct Candidates {
+    signatures: HashMap<Type, Option<Leaf>>,
+    methods: HashMap<FuncId, Leaf>,
+}
 
 impl Candidates {
     pub(super) fn insert(&mut self, leaf: Leaf) {
         let signature = Type::Fn(leaf.params.clone(), Box::new(leaf.result_ty.clone()));
         // More than one candidate retains the existing dispatch. This caps
         // generated guards and avoids guessing a hot target without a profile.
-        self.0
+        self.signatures
             .entry(signature)
             .and_modify(|old| *old = None)
             .or_insert(Some(leaf));
+    }
+
+    /// Locate the single guarded scalar call eligible for counter caching.
+    /// More sites retain ordinary polling because only one site is expanded.
+    pub(super) fn single_leaf_call(&self, f: &LirFunction) -> Option<LirLocalId> {
+        let mut calls = f.blocks.iter().flat_map(|b| &b.instrs).filter_map(|i| {
+            if let LirInst::Compute {
+                local,
+                value: LirRvalue::IndirectCall { params, result, .. },
+                ..
+            } = i
+            {
+                Some((*local, params, result))
+            } else {
+                None
+            }
+        });
+        let (local, params, result) = calls.next()?;
+        if calls.next().is_some() {
+            return None;
+        }
+        self.signatures
+            .get(&Type::Fn(params.clone(), Box::new(result.clone())))
+            .and_then(Option::as_ref)
+            .map(|_| local)
+    }
+
+    pub(super) fn insert_method(&mut self, leaf: Leaf) {
+        self.methods.insert(leaf.target, leaf);
     }
 }
 
@@ -41,6 +73,7 @@ pub(super) struct Leaf {
     result: LirOperand,
     operations: Vec<(LirLocalId, LirRvalue)>,
     locals: usize,
+    captures: Vec<(LirLocalId, Type)>,
 }
 
 impl Leaf {
@@ -67,7 +100,8 @@ impl Leaf {
             )
         };
         if function.has_suspension()
-            || !function.captures.is_empty()
+            || function.captures.len() > 8
+            || function.captures.iter().any(|c| !scalar(&c.ty))
             || function.blocks.len() != 1
             || function.locals.len() > 32
             || function.params.len() > 8
@@ -75,11 +109,11 @@ impl Leaf {
             || function
                 .params
                 .iter()
-                .any(|p| p.by_reference || !scalar(&p.ty))
+                .any(|p| p.by_reference || !(scalar(&p.ty) || matches!(p.ty, Type::Named(_))))
             || function
                 .locals
                 .iter()
-                .any(|l| l.is_gc_owner() || !scalar(&l.ty))
+                .any(|l| !scalar(&l.ty) && !matches!(l.ty, Type::Named(_)))
         {
             return None;
         }
@@ -100,17 +134,16 @@ impl Leaf {
                         return None;
                     }
                     match value {
-                        LirRvalue::Use(_) | LirRvalue::Unary { .. } => {}
+                        LirRvalue::Use(_)
+                        | LirRvalue::Unary { .. }
+                        | LirRvalue::FieldLoad { .. } => {}
                         LirRvalue::Binary { op, .. }
-                            if !matches!(
-                                op,
-                                BinOp::Div | BinOp::Rem | BinOp::Pow | BinOp::And | BinOp::Or
-                            ) => {}
+                            if !matches!(op, BinOp::Pow | BinOp::And | BinOp::Or) => {}
                         ir_variants!(
                             LirRvalue;
                             BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
                             ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc,
-                            FieldLoad, FieldStore, StaticField, StaticStore, StaticCall,
+                            FieldStore, StaticField, StaticStore, StaticCall,
                             EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,
                             BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
                             RebindResultError, IntoError, PrepareMethod, MethodCall,
@@ -159,6 +192,17 @@ impl Leaf {
             result: result.clone(),
             operations,
             locals: function.locals.len(),
+            captures: function
+                .captures
+                .iter()
+                .map(|capture| {
+                    function
+                        .locals
+                        .iter()
+                        .find(|local| local.name == capture.name)
+                        .map(|local| (local.id, capture.ty.clone()))
+                })
+                .collect::<Option<Vec<_>>>()?,
         })
     }
 }
@@ -193,8 +237,9 @@ impl FuncGen<'_, '_> {
         // paths. Bound expansion across the entire body, not merely each site:
         // chains of C calls must not produce O(C²) machine code. The common
         // one-site hot loop still benefits; later sites retain one shared call.
-        if self.reuse.indirect_leaf_promoted
-            || self.indirect_leaves.0.is_empty()
+        if self.module.debug.is_some()
+            || self.reuse.indirect_leaf_promoted
+            || self.indirect_leaves.signatures.is_empty()
             || params.len() > 8
             || !matches!(
                 result,
@@ -232,7 +277,7 @@ impl FuncGen<'_, '_> {
         let key = Type::Fn(params.to_vec(), Box::new(result.clone()));
         let leaf = self
             .indirect_leaves
-            .0
+            .signatures
             .get(&key)
             .and_then(Option::as_ref)
             .cloned();
@@ -287,15 +332,53 @@ impl FuncGen<'_, '_> {
         let matches = self.builder.ins().icmp(IntCC::Equal, word, expected);
         let direct = self.builder.create_block();
         let fallback = self.builder.create_block();
+        self.builder.set_cold_block(fallback);
         let merge = self.builder.create_block();
         let result_ty = self.clif_type(result);
         let merged = self.builder.append_block_param(merge, result_ty);
         self.builder.ins().brif(matches, direct, &[], fallback, &[]);
         self.builder.switch_to_block(direct);
         self.builder.seal_block(direct);
+        let value = self.emit_leaf_body(&leaf, args);
+        self.builder.ins().jump(merge, &[value.into()]);
+        self.builder.switch_to_block(fallback);
+        self.builder.seal_block(fallback);
+        let value = self.emit_lir_indirect_call(signature, word, args, (name, span), None);
+        self.builder.ins().jump(merge, &[value.into()]);
+        self.builder.switch_to_block(merge);
+        self.builder.seal_block(merge);
+        merged
+    }
+    /// Expand an already ABI-checked method target. The caller has validated
+    /// the receiver and owns the common panic/root protocol. No expansion
+    /// contains calls, allocations, stores or enabled faults.
+    pub(super) fn emit_method_leaf(&mut self, target: FuncId, args: &[Value]) -> Option<Value> {
+        if self.module.debug.is_some() {
+            return None;
+        }
+        let leaf = self.indirect_leaves.methods.get(&target)?.clone();
+        Some(self.emit_leaf_body(&leaf, args))
+    }
+
+    fn emit_leaf_body(&mut self, leaf: &Leaf, args: &[Value]) -> Value {
         let mut locals = vec![None; leaf.locals];
         for (id, value) in leaf.param_locals.iter().zip(args) {
             locals[id.0 as usize] = Some(*value);
+        }
+        if !leaf.captures.is_empty() {
+            let env = *args.last().expect("lambda environment argument");
+            for (slot, (id, ty)) in leaf.captures.iter().enumerate() {
+                let ty = self.clif_type(ty);
+                let offset = (willow_abi::dispatch_layout::CALLABLE_WORDS as usize + slot)
+                    * willow_abi::storage_word_bytes(
+                        reference_type(self.module.target_config()).bytes(),
+                    ) as usize;
+                let value =
+                    self.builder
+                        .ins()
+                        .load(ty, MemFlagsData::trusted(), env, offset as i32);
+                locals[id.0 as usize] = Some(value);
+            }
         }
         for (id, operation) in &leaf.operations {
             let value = match operation {
@@ -308,6 +391,22 @@ impl FuncGen<'_, '_> {
                         UnaryOp::Not if ty.integer_layout().is_some() => self.builder.ins().bnot(v),
                         UnaryOp::Not => self.builder.ins().bxor_imm_s(v, 1),
                     }
+                }
+                LirRvalue::FieldLoad {
+                    object,
+                    field,
+                    object_ty,
+                    ..
+                } => {
+                    let object = self.scalar_leaf_operand(object, &locals);
+                    let layout = self.lir_class_layout(object_ty);
+                    let (offset, ty) = layout.field(field).expect("validated leaf field");
+                    let ty = self
+                        .classes
+                        .clif_type(reference_type(self.module.target_config()), ty);
+                    self.builder
+                        .ins()
+                        .load(ty, MemFlagsData::new(), object, offset as i32)
                 }
                 LirRvalue::Binary {
                     op,
@@ -322,7 +421,7 @@ impl FuncGen<'_, '_> {
                 ir_variants!(
                     LirRvalue;
                     BeginReferenceCall, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce,
-                    ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad,
+                    ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc,
                     FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                     ConstructorCall, Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
                     ReferenceDebug, RebindResultError, IntoError, PrepareMethod, MethodCall,
@@ -332,14 +431,6 @@ impl FuncGen<'_, '_> {
             };
             locals[id.0 as usize] = Some(value);
         }
-        let value = self.scalar_leaf_operand(&leaf.result, &locals);
-        self.builder.ins().jump(merge, &[value.into()]);
-        self.builder.switch_to_block(fallback);
-        self.builder.seal_block(fallback);
-        let value = self.emit_lir_indirect_call(signature, word, args, (name, span), None);
-        self.builder.ins().jump(merge, &[value.into()]);
-        self.builder.switch_to_block(merge);
-        self.builder.seal_block(merge);
-        merged
+        self.scalar_leaf_operand(&leaf.result, &locals)
     }
 }

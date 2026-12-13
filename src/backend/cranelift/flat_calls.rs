@@ -383,6 +383,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 ) as i32,
             );
 
+            let has_guards = direct_targets.iter().any(Option::is_some);
             for fid in direct_targets.into_iter().flatten() {
                 let fref = self.module.declare_func_in_func(fid, self.builder.func);
                 // Only promote calls with exactly the same lowered ABI.
@@ -404,12 +405,24 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.builder.ins().brif(matches, direct, &[], next, &[]);
                 self.builder.switch_to_block(direct);
                 self.builder.seal_block(direct);
-                let call = self.builder.ins().call(fref, &call_args);
-                let values = self.builder.inst_results(call).to_vec();
-                let values = values.iter().copied().map(Into::into).collect::<Vec<_>>();
+                let values = if let Some(value) = self.emit_method_leaf(fid, &call_args) {
+                    vec![value.into()]
+                } else {
+                    let call = self.builder.ins().call(fref, &call_args);
+                    self.builder
+                        .inst_results(call)
+                        .iter()
+                        .copied()
+                        .map(Into::into)
+                        .collect::<Vec<_>>()
+                };
                 self.builder.ins().jump(merge, &values);
                 self.builder.switch_to_block(next);
                 self.builder.seal_block(next);
+            }
+            if has_guards {
+                self.builder
+                    .set_cold_block(self.builder.current_block().expect("dispatch fallback"));
             }
             let call = self.builder.ins().call_indirect(sig_ref, fnptr, &call_args);
             let values = self.builder.inst_results(call).to_vec();

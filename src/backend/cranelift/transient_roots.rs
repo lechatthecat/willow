@@ -94,15 +94,22 @@ enum State {
     Rejected,
 }
 
+#[cfg(test)]
 pub(super) fn unrooted_transient_temps(f: &LirFunction) -> HashSet<LirLocalId> {
+    unrooted_call_temps(f, false)
+}
+
+pub(super) fn unrooted_call_temps(f: &LirFunction, method_receivers: bool) -> HashSet<LirLocalId> {
     let mut states: Vec<State> = f
         .locals
         .iter()
         .map(|local| {
-            if local.synthetic
+            if (local.synthetic || is_function(&local.ty))
                 && !local.parameter
                 && !local.is_gc_owner()
-                && (is_array(&local.ty) || is_function(&local.ty))
+                && (is_array(&local.ty)
+                    || is_function(&local.ty)
+                    || (method_receivers && matches!(local.ty, Type::Named(_) | Type::Generic(..))))
             {
                 State::Unseen
             } else {
@@ -122,10 +129,29 @@ pub(super) fn unrooted_transient_temps(f: &LirFunction) -> HashSet<LirLocalId> {
         let mut count = 0;
         prefix.push(count);
         for (at, inst) in block.instrs.iter().enumerate() {
-            count += u32::from(!gc_free(f, inst));
+            let preparation = method_receivers
+                && matches!(
+                    inst,
+                    LirInst::Compute {
+                        value: LirRvalue::PrepareMethod { .. },
+                        ..
+                    }
+                );
+            count += u32::from(!gc_free(f, inst) && !preparation);
             prefix.push(count);
             if let LirInst::Compute { local, value, .. } = inst {
-                let inspected = inspected_array(value).or_else(|| called_value(value));
+                let inspected = inspected_array(value)
+                    .or_else(|| called_value(value))
+                    .or_else(|| method_receivers.then(|| called_receiver(value)).flatten())
+                    .or_else(|| {
+                        if let LirRvalue::Use(LirOperand::Local(id)) = value
+                            && is_function(&f.locals[id.0 as usize].ty)
+                        {
+                            Some(*id)
+                        } else {
+                            None
+                        }
+                    });
                 for operand in value.operands() {
                     for id in operand.locals() {
                         let direct = matches!(operand, LirOperand::Local(_));
@@ -141,6 +167,32 @@ pub(super) fn unrooted_transient_temps(f: &LirFunction) -> HashSet<LirLocalId> {
                             }
                             _ => reject(&mut states, id),
                         }
+                    }
+                }
+                states[local.0 as usize] = match states[local.0 as usize] {
+                    State::Unseen => State::Defined {
+                        block: block_index,
+                        at,
+                        last_read: at,
+                    },
+                    _ => State::Rejected,
+                };
+                continue;
+            }
+            if let LirInst::Let { local, value, .. } | LirInst::Assign { local, value, .. } = inst
+                && is_function(&f.locals[local.0 as usize].ty)
+                && value.is_plain_value()
+            {
+                for id in value.locals() {
+                    match states.get(id.0 as usize).copied() {
+                        Some(State::Defined { block, at: def, .. }) if block == block_index => {
+                            states[id.0 as usize] = State::Defined {
+                                block,
+                                at: def,
+                                last_read: at,
+                            };
+                        }
+                        _ => reject(&mut states, id),
                     }
                 }
                 states[local.0 as usize] = match states[local.0 as usize] {
@@ -229,6 +281,23 @@ pub(super) fn is_function(ty: &Type) -> bool {
     matches!(ty, Type::Fn(..) | Type::Closure(..))
 }
 
+/// Preparation only checks nil in the non-tracing mode. The final dispatch
+/// roots any receiver required across allocation before invoking its target.
+fn called_receiver(value: &LirRvalue) -> Option<LirLocalId> {
+    match value {
+        LirRvalue::PrepareMethod {
+            receiver: LirOperand::Local(id),
+            ..
+        } => Some(*id),
+        LirRvalue::MethodCall {
+            receiver: LirOperand::Local(id),
+            args,
+            ..
+        } if !args.iter().any(|arg| arg.locals().contains(id)) => Some(*id),
+        _ => None,
+    }
+}
+
 /// The function value an indirect call reads only as its callee.
 fn called_value(value: &LirRvalue) -> Option<LirLocalId> {
     match value {
@@ -280,7 +349,7 @@ fn inspected_array(value: &LirRvalue) -> Option<LirLocalId> {
             array: LirOperand::Local(array),
             element,
             ..
-        } if scalar(element) => Some(*array),
+        } if scalar(element) || is_function(element) => Some(*array),
         // A scalar element store writes one buffer word: no barrier, no
         // allocation, and the header (owner, length, buffer) is unchanged.
         LirRvalue::ArrayStore {
@@ -303,7 +372,7 @@ fn inspected_array(value: &LirRvalue) -> Option<LirLocalId> {
 /// Whether every continuing path of `inst` is free of GC points. A copy
 /// into an interface-typed local boxes, so only scalar and array copies count.
 pub(super) fn gc_free(f: &LirFunction, inst: &LirInst) -> bool {
-    let copyable = |ty: &Type| scalar(ty) || is_array(ty);
+    let copyable = |ty: &Type| scalar(ty) || is_array(ty) || is_function(ty);
     match inst {
         LirInst::Compute { value, .. } => match value {
             LirRvalue::Use(operand) => operand.is_plain_value(),

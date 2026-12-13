@@ -1,0 +1,33 @@
+// Checked array loops, captured scalar calls, and polymorphic field reads.
+import std::collections::Array;
+import std::collections::Map;
+
+interface Measure { fn value(self) -> f64; }
+class First implements Measure {
+    pub n: f64;
+    pub fn value(self) -> f64 { return self.n + 0.5; }
+}
+class Second implements Measure {
+    pub n: f64;
+    pub fn value(self) -> f64 { return self.n / 2.0; }
+}
+fn offset(n: f64) -> fn(f64) -> f64 { return |x| x + n; }
+
+fn main() {
+    let xs: Array<i64> = [1, 2, 3, 4];
+    let mut i = 0;
+    while i < xs.len() { xs[i] = xs[i] * 2; i = i + 1; }
+    let mut total = 0;
+    i = 0;
+    while i < xs.len() { total = total + xs[i]; i = i + 1; }
+    println(total);
+    let fs: Array<fn(f64) -> f64> = [offset(0.5), offset(1.5)];
+    i = 0;
+    while i < fs.len() { let f = fs[i]; println(f(2.0)); i = i + 1; }
+    let ms: Array<Measure> = [new First(4.0), new Second(9.0)];
+    i = 0;
+    while i < ms.len() { println(ms[i].value()); i = i + 1; }
+    let m: Map<i64, i64> = Map::new();
+    m.insert(-1, total);
+    println(m.get(-1).unwrap());
+}

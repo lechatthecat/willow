@@ -16,6 +16,7 @@ pub(super) struct RuntimeObjectModule {
     inner: ObjectModule,
     runtime: Vec<bool>,
     direct: bool,
+    preserving_poll: Option<FuncId>,
     pub(super) debug: Option<super::debug_info::DebugInfo>,
     /// Native-callable task adapters are needed only by a spawn or an erased
     /// callable slot. Keep their IR until all code/data references are known.
@@ -66,6 +67,7 @@ impl RuntimeObjectModule {
             inner,
             runtime: Vec::new(),
             direct,
+            preserving_poll: None,
             debug: None,
             optional: Default::default(),
             required: Vec::new(),
@@ -88,6 +90,48 @@ impl RuntimeObjectModule {
             self.runtime.resize(index + 1, false);
         }
         self.runtime[index] = true;
+        Ok(id)
+    }
+
+    /// One cold adapter per object. No parameter or return register is
+    /// clobbered: the result travels through context-owned scratch. Nested
+    /// runtime drives finish before the outer result is stored, so they cannot
+    /// overwrite the result between this store and its caller's immediate read.
+    pub(super) fn preserving_poll(&mut self, runtime: FuncId) -> ModuleResult<FuncId> {
+        use cranelift_codegen::ir::{InstBuilder, MemFlagsData, UserFuncName};
+        use cranelift_codegen::isa::CallConv;
+        use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+        if let Some(id) = self.preserving_poll {
+            return Ok(id);
+        }
+        let mut signature = self.inner.make_signature();
+        signature.call_conv = CallConv::PreserveAll;
+        let id = self.declare_optional_function("__willow_preserving_sync_poll", &signature)?;
+        let mut function =
+            Function::with_name_signature(UserFuncName::user(0, id.as_u32()), signature);
+        let runtime = self.inner.declare_func_in_func(runtime, &mut function);
+        function.dfg.ext_funcs[runtime].colocated = self.direct;
+        let mut context = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut function, &mut context);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let call = builder.ins().call(runtime, &[]);
+        let cancelled = builder.inst_results(call)[0];
+        let context = builder
+            .ins()
+            .get_pinned_reg(self.inner.target_config().pointer_type());
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            cancelled,
+            context,
+            willow_abi::generated_context::SYNC_RESULT_OFFSET,
+        );
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize(self.inner.target_config());
+        self.optional.insert(id, function);
+        self.preserving_poll = Some(id);
         Ok(id)
     }
 
@@ -403,6 +447,80 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn preserving_poll_adapter_has_no_register_arguments_and_is_shared() {
+        use cranelift_codegen::ir::{AbiParam, InstBuilder, UserFuncName, types};
+        use cranelift_codegen::settings::Configurable;
+        use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+        use object::{Object, ObjectSymbol};
+        let targets = if cfg!(target_arch = "aarch64") {
+            ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"]
+        } else {
+            ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+        };
+        for target in targets {
+            let mut flags = settings::builder();
+            flags.set("enable_pinned_reg", "true").unwrap();
+            let isa = cranelift_codegen::isa::lookup(target.parse().unwrap())
+                .unwrap()
+                .finish(settings::Flags::new(flags))
+                .unwrap();
+            let mut module = RuntimeObjectModule::new(
+                ObjectBuilder::new(
+                    isa,
+                    "preserving_poll",
+                    cranelift_module::default_libcall_names(),
+                )
+                .unwrap(),
+                true,
+            );
+            let mut runtime_sig = module.make_signature();
+            runtime_sig.returns.push(AbiParam::new(types::I32));
+            let runtime = module
+                .declare_runtime_function("runtime_poll_probe", &runtime_sig)
+                .unwrap();
+            let adapter = module.preserving_poll(runtime).unwrap();
+            assert_eq!(adapter, module.preserving_poll(runtime).unwrap());
+            let adapter_sig = &module.optional[&adapter].signature;
+            assert!(adapter_sig.params.is_empty() && adapter_sig.returns.is_empty());
+            for n in 0..4 {
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(types::F64));
+                signature.returns.push(AbiParam::new(types::F64));
+                let caller = module
+                    .declare_function(&format!("caller_{n}"), Linkage::Export, &signature)
+                    .unwrap();
+                let mut context = module.make_context();
+                context.func.signature = signature;
+                context.func.name = UserFuncName::user(0, caller.as_u32());
+                let reference = module.declare_func_in_func(adapter, &mut context.func);
+                let mut builder_context = FunctionBuilderContext::new();
+                let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+                let block = builder.create_block();
+                builder.append_block_params_for_function_params(block);
+                builder.switch_to_block(block);
+                let input = builder.block_params(block)[0];
+                builder.ins().call(reference, &[]);
+                let value = builder.ins().fadd(input, input);
+                builder.ins().return_(&[value]);
+                builder.seal_all_blocks();
+                builder.finalize(module.target_config());
+                module.define_function(caller, &mut context).unwrap();
+            }
+            module.finish_optional_functions().unwrap();
+            let bytes = module.finish().emit().unwrap();
+            let file = object::File::parse(bytes.as_slice()).unwrap();
+            assert_eq!(
+                file.symbols()
+                    .filter(|s| s.is_definition()
+                        && s.name()
+                            .is_ok_and(|n| n.ends_with("__willow_preserving_sync_poll")))
+                    .count(),
+                1
+            );
         }
     }
 
