@@ -69,6 +69,196 @@ fn has_code(v: &Value, code: &str) -> bool {
 const PROOF_SCOPES: &str = include_str!("../example/parallel_proof_scopes.wi");
 
 #[test]
+fn parallel_shared_engine_verdicts_and_witnesses() {
+    let cases = [
+        (
+            "scalar",
+            "fn subject(x:i64){let a=id(x);let b=id(x);}",
+            "proven",
+        ),
+        ("void", "fn f(){} fn subject(){f();f();}", "proven"),
+        (
+            "branch",
+            "fn f(x:i64)->i64{if x>0{return x;}return 0;} fn subject(){let a=f(1);let b=f(2);}",
+            "proven",
+        ),
+        (
+            "string",
+            "fn f(x:String)->i64{return x.len();} fn subject(x:String){let a=f(x);let b=f(x);}",
+            "proven",
+        ),
+        (
+            "frozen",
+            "fn f(x:FrozenArray<i64>)->i64{return x.len();} fn subject(x:FrozenArray<i64>){let a=f(x);let b=f(x);}",
+            "proven",
+        ),
+        (
+            "private",
+            "class C{pub n:i64;} fn f(c:C){c.n=1;} fn subject(){let a=new C(0);let b=new C(0);f(a);f(b);}",
+            "proven",
+        ),
+        (
+            "aliased_private",
+            "class C{pub n:i64;} fn f(c:C){c.n=1;} fn subject(){let a=new C(0);let b=a;f(a);f(b);}",
+            "blocked",
+        ),
+        (
+            "exclusive_loans",
+            "fn f(x:&mut i64){x=1;} fn subject(){let mut a=0;let mut b=0;f(&mut a);f(&mut b);}",
+            "proven",
+        ),
+        (
+            "same_loan",
+            "fn f(x:&mut i64){x=1;} fn subject(){let mut a=0;f(&mut a);f(&mut a);}",
+            "blocked",
+        ),
+        (
+            "shared_mutex",
+            "fn f(m:Mutex<i64>){lock m as x{let v=x;}} fn subject(m:Mutex<i64>){f(m);f(m);}",
+            "blocked",
+        ),
+        (
+            "same_array",
+            "fn f(a:Array<i64>){let n=a.len();} fn subject(){let a=[0];f(a);f(a);}",
+            "blocked",
+        ),
+        ("println", "fn subject(){println(1);println(2);}", "blocked"),
+        (
+            "transitive_io",
+            "fn f()->i64{println(1);return 1;} fn subject(){let a=f();let b=f();}",
+            "blocked",
+        ),
+        (
+            "argument_io",
+            "fn f()->i64{println(1);return 1;} fn subject(){let a=id(f());let b=id(f());}",
+            "blocked",
+        ),
+        (
+            "data_dependence",
+            "fn subject(){let a=id(1);let b=id(a);}",
+            "blocked",
+        ),
+        (
+            "caller_contract",
+            "@effects(no_wait) fn subject(){let a=id(1);let b=id(2);}",
+            "blocked",
+        ),
+        (
+            "cleanup",
+            "fn subject(){defer{println(0);}let a=id(1);let b=id(2);}",
+            "blocked",
+        ),
+        (
+            "panic",
+            "fn f(x:i64)->i64{return x+1;} fn subject(x:i64){let a=f(x);let b=f(x);}",
+            "blocked",
+        ),
+        (
+            "recursive",
+            "fn f(x:i64)->i64{return f(x);} fn subject(){let a=f(1);let b=f(2);}",
+            "unknown",
+        ),
+        (
+            "immediate_join",
+            "fn subject(){let a=(spawn id(1)).join();let b=(spawn id(2)).join();}",
+            "proven",
+        ),
+        (
+            "mixed_join",
+            "fn subject(){let a=id(1);let b=(spawn id(2)).join();}",
+            "proven",
+        ),
+        (
+            "nested_scope",
+            "fn subject(x:bool){if x{let a=id(1);let b=id(2);}}",
+            "proven",
+        ),
+    ];
+    for (name, source, expected) in cases {
+        let source = format!(
+            "import std::collections::Array; fn id(x:i64)->i64{{return x;}} {source} fn main(){{}}"
+        );
+        let fixture = Fixture::new(&source);
+        let suggestion = fixture.run(&[
+            "suggest",
+            "parallel",
+            "subject",
+            "--source",
+            "main.wi",
+            "--format",
+            "json",
+            "--all",
+            "--explain",
+        ]);
+        assert!(
+            suggestion.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&suggestion.stderr)
+        );
+        let suggestion: Value = serde_json::from_slice(&suggestion.stdout).unwrap();
+        let candidates = suggestion["result"]["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "{name}: {suggestion}");
+        for options in [vec![], vec!["--extended"]] {
+            let report = fixture.query("subject", &options);
+            let pairs = report["result"]["extended"]["opportunities"]
+                .as_array()
+                .unwrap();
+            assert_eq!(pairs.len(), candidates.len(), "{name}: {report}");
+            for (pair, candidate) in pairs.iter().zip(candidates) {
+                let verdict = match candidate["eligibility"].as_str().unwrap() {
+                    "ELIGIBLE" => "proven",
+                    "BLOCKED" => "blocked",
+                    "UNKNOWN" => "unknown",
+                    other => panic!("{other}"),
+                };
+                assert_eq!(verdict, expected, "{name}: {candidate}");
+                let required_reason = match name {
+                    "shared_mutex" => Some("LOCK_CONTEXT"),
+                    "same_array" => Some("LOAN_CONFLICT"),
+                    "println" => Some("IO_ORDER"),
+                    "data_dependence" => Some("DATA_DEPENDENCY"),
+                    _ => None,
+                };
+                if let Some(reason) = required_reason {
+                    assert!(
+                        candidate["obligations"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|o| o["reason_code"] == reason && o["status"] == "FAILED"),
+                        "{name}: {candidate}"
+                    );
+                }
+
+                assert_eq!(pair["rewrite_safety"], verdict, "{name}: {report}");
+                for field in ["id", "spans", "obligations", "edit_available"] {
+                    assert_eq!(pair[field], candidate[field], "{name}: {field}");
+                }
+                // A graph group that describes this exact pair must agree too.
+                for segment in report["result"]["segments"].as_array().unwrap() {
+                    let Some(operations) = segment["operations"].as_array() else {
+                        continue;
+                    };
+                    for group in segment["groups"].as_array().unwrap() {
+                        let spans: Vec<_> = group["operations"].as_array().unwrap().iter()
+                            .map(|id| &operations.iter().find(|op| op["id"] == *id).unwrap()["location"])
+                            .collect();
+                        if spans == pair["spans"].as_array().unwrap().iter().collect::<Vec<_>>() {
+                            assert_eq!(group["rewrite_safety"], verdict, "{name}: {report}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("main.wi")).unwrap(),
+            source
+        );
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+    }
+}
+
+#[test]
 fn parallel_proof_scopes_help_explains_both_commands() {
     let f = Fixture::new(PROOF_SCOPES);
     for (args, scope, next) in [
@@ -106,11 +296,25 @@ fn parallel_proof_scopes_help_explains_both_commands() {
         let output = f.run(&args);
         assert!(output.status.success(), "{args:?}");
         let text = String::from_utf8(output.stdout).unwrap();
-        for expected in [scope, next, "strict-v1", "private-region", "independence"] {
+        for expected in [
+            scope,
+            next,
+            "same checked",
+            "private-region",
+            "independence",
+        ] {
             assert!(
                 text.contains(expected),
                 "{args:?}: missing {expected}: {text}"
             );
+        }
+        for removed in [
+            "not a contradiction",
+            "proof scopes differ",
+            "unknown can coexist",
+            "scalar-oriented",
+        ] {
+            assert!(!text.contains(removed), "{text}");
         }
         let lower = text.to_lowercase();
         for expected in [
@@ -152,7 +356,7 @@ fn parallel_proof_scopes_same_input_all_formats() {
                 if format == "human" {
                     for expected in [
                         "Scope:",
-                        "strict-v1",
+                        "same checked",
                         "private-region",
                         "independence",
                         "willow suggest parallel",
@@ -163,8 +367,7 @@ fn parallel_proof_scopes_same_input_all_formats() {
                         assert!(text.contains("ELIGIBLE main::main ["), "{text}");
                         assert!(text.contains("--prepare ID --revision REV"), "{text}");
                     } else {
-                        assert!(text.contains("memory.alias-unknown"), "{text}");
-                        assert!(text.contains("not a contradiction"), "{text}");
+                        assert!(text.contains("rewrite_safety=Proven"), "{text}");
                     }
                     continue;
                 }
@@ -175,7 +378,7 @@ fn parallel_proof_scopes_same_input_all_formats() {
                 assert_eq!(value["status"], "ok");
                 let report = &value["result"];
                 let guidance = report["guidance"].as_str().unwrap();
-                assert!(guidance.contains("strict-v1"));
+                assert!(guidance.contains("same checked"));
                 assert!(guidance.contains("private-region"));
                 if suggest {
                     let eligible: Vec<_> = report["candidates"]
@@ -205,19 +408,16 @@ fn parallel_proof_scopes_same_input_all_formats() {
                             .all(|o| o["status"] == "DISCHARGED")
                     );
                 } else {
-                    assert_eq!(report["proof_policy"], "strict-v1");
-                    assert!(groups(&value).is_empty(), "{value}");
-                    for code in ["memory.alias-unknown", "ownership.capture"] {
-                        let reasons: Vec<_> = report["segments"]
-                            .as_array()
-                            .unwrap()
+                    assert_eq!(report["proof_policy"], "checked-v1");
+                    let opportunities = report["extended"]["opportunities"].as_array().unwrap();
+                    assert_eq!(
+                        opportunities
                             .iter()
-                            .flat_map(|s| s["reasons"].as_array().into_iter().flatten())
-                            .filter(|r| r["code"] == code)
-                            .collect();
-                        assert!(!reasons.is_empty(), "{code}: {value}");
-                        assert!(reasons.iter().all(|r| r["certainty"] == "unknown"));
-                    }
+                            .filter(|c| c["rewrite_safety"] == "proven")
+                            .count(),
+                        1,
+                        "{value}"
+                    );
                 }
                 // --explain may reveal extra blocked suggestion candidates;
                 // the two machine encodings must still agree exactly.
@@ -318,7 +518,7 @@ fn parallel_query_formats_share_facts_and_revision() {
     assert!(o.status.success());
     let text = String::from_utf8(o.stdout).unwrap();
     for word in [
-        "strict-v1",
+        "checked-v1",
         "independence: proven",
         "rewrite_safety: proven",
         "benefit: unknown",
@@ -554,7 +754,7 @@ fn parallel_query_capture_legality_is_separate_from_independence() {
 #[test]
 fn parallel_query_mutable_aliases_and_unknown_targets_never_prove() {
     for source in [
-        "class Cell{pub x:i64;} fn read(c:Cell)->i64{return c.x;} fn test(c:Cell){let a=read(c);let b=read(c);} fn main(){}",
+        "class Cell{pub x:i64;} fn write(c:Cell){c.x=1;} fn read(c:Cell)->i64{return c.x;} fn test(c:Cell){let a=read(c);let b=read(c);} fn main(){}",
         "fn test(f:fn(i64)->i64){let a=f(1);let b=f(2);} fn main(){}",
     ] {
         let f = Fixture::new(source);
@@ -742,15 +942,15 @@ fn parallel_query_dependency_level_transform_matches_native_behavior() {
 }
 
 #[test]
-fn parallel_query_immediate_retains_capture_lifetime_and_dispatch_limits() {
+fn parallel_query_immediate_uses_checked_captures_and_keeps_lifetime_limits() {
     for (source, code) in [
         (
             "class Cell{pub x:i64;}fn read(c:Cell)->i64{return c.x;}fn test(c:Cell){let a=(spawn read(c)).join();let b=(spawn read(c)).join();}fn main(){}",
-            "ownership.capture",
+            "checked.proven",
         ),
         (
             "fn id(x:i64)->i64{return x;}fn test(){let f=|x:i64| x;let a=(spawn f(1)).join();let b=(spawn id(2)).join();}fn main(){}",
-            "ownership.capture",
+            "checked.proven",
         ),
         (
             "fn id(x:i64)->i64{return x;}fn test(){let t=spawn id(1);let a=t.join();let b=(spawn id(2)).join();}fn main(){}",
@@ -758,7 +958,7 @@ fn parallel_query_immediate_retains_capture_lifetime_and_dispatch_limits() {
         ),
         (
             "class Fake{pub fn join(self)->i64{return 1;}}fn test(x:Fake){let a=x.join();let b=x.join();}fn main(){}",
-            "ownership.capture",
+            "checked.proven",
         ),
         (
             "fn id(x:i64)->i64{return x;}fn test(){let a=(spawn id(1)).join();defer println(0);let b=(spawn id(2)).join();}fn main(){}",
@@ -766,6 +966,23 @@ fn parallel_query_immediate_retains_capture_lifetime_and_dispatch_limits() {
         ),
     ] {
         let value = Fixture::new(source).query("test", &[]);
+        if code == "checked.proven" {
+            assert!(
+                groups(&value)
+                    .iter()
+                    .any(|g| g["rewrite_safety"] == "proven"),
+                "{value}"
+            );
+            assert!(
+                value["result"]["extended"]["opportunities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["rewrite_safety"] == "proven"),
+                "{value}"
+            );
+            continue;
+        }
         assert!(
             groups(&value)
                 .iter()
@@ -778,7 +995,7 @@ fn parallel_query_immediate_retains_capture_lifetime_and_dispatch_limits() {
 
 #[test]
 fn parallel_query_immediate_loan_and_nested_spawn_never_prove() {
-    let source = "import std::collections::Array;fn mutate(xs:Array<i64>)->i64{xs[0]=1;return 1;}fn test(){let xs=[0];let alias=xs;let task=spawn mutate(xs);let a=alias[0];let b=task.join();}fn main(){}";
+    let source = "import std::collections::Array;fn mutate(xs:&mut Array<i64>)->i64{xs[0]=1;return 1;}fn test(){let mut xs=[0];let alias=xs;let task=spawn mutate(&mut xs);let a=alias[0];let b=task.join();}fn main(){}";
     let fixture = Fixture::new(source);
     let output = fixture.run(&[
         "parallel", "test", "--source", "main.wi", "--format", "json", "--all",
@@ -1449,7 +1666,7 @@ fn parallel_extended_scopes_heap_protocol_and_map() {
                 }));
             }
         }
-        assert!(f.query(name, &[])["result"]["extended"].is_null());
+        assert_eq!(f.query(name, &[])["result"]["extended"], *extended);
     }
 }
 
@@ -1607,7 +1824,7 @@ fn parallel_extended_formats_profiles_and_revision() {
                 baseline
             );
         } else {
-            assert!(String::from_utf8_lossy(&output.stdout).contains("Extended opportunities"));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("Checked opportunities"));
         }
     }
     assert!(
@@ -1685,7 +1902,7 @@ fn parallel_extended_reassigned_array_has_new_bounded_identity() {
 
 #[test]
 fn parallel_extended_entry_facts_survive_only_sound_scope_edges() {
-    let prefix = "import std::collections::Array; class Pair{pub left:i64;pub right:i64;} fn store(x:&mut i64){x=7;} fn shrink(a:Array<i64>)->bool{a.pop();return true;} fn replace(x:&mut Pair,y:Pair)->bool{x=y;return true;} fn touch(p:Pair)->bool{p.left=3;return true;} ";
+    let prefix = "import std::collections::Array; class Pair{pub left:i64;pub right:i64;} fn store(x:&mut i64){x=7;} fn shrink(a:&mut Array<i64>)->bool{a.pop();return true;} fn replace(x:&mut Pair,y:Pair)->bool{x=y;return true;} fn touch(p:Pair)->bool{p.left=3;return true;} ";
     for (body, proven) in [
         (
             "let pair=new Pair(1,2);if flag{store(&mut pair.left);store(&mut pair.right);}",
@@ -1716,7 +1933,7 @@ fn parallel_extended_entry_facts_survive_only_sound_scope_edges() {
             true,
         ),
         (
-            "let a:Array<i64>=[1,2];if shrink(a){store(&mut a[0]);store(&mut a[1]);}",
+            "let mut a:Array<i64>=[1,2];if shrink(&mut a){store(&mut a[0]);store(&mut a[1]);}",
             false,
         ),
         (
@@ -1724,7 +1941,7 @@ fn parallel_extended_entry_facts_survive_only_sound_scope_edges() {
             false,
         ),
         (
-            "let a:Array<i64>=[1,2];while shrink(a){store(&mut a[0]);store(&mut a[1]);}",
+            "let mut a:Array<i64>=[1,2];while shrink(&mut a){store(&mut a[0]);store(&mut a[1]);}",
             false,
         ),
         (

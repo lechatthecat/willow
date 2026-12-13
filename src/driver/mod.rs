@@ -112,13 +112,13 @@ impl<'a> CompilerSession<'a> {
         self,
         emitter: &mut dyn diagnostics::DiagnosticEmitter,
     ) -> Result<(ai::Snapshot, ai::parallel::Inputs)> {
-        self.analysis_with_consumer(emitter, AnalysisMode::Overview, |frontend, snapshot| {
+        self.analysis_with_consumer(emitter, AnalysisMode::Edit, |frontend, snapshot| {
             let inputs = ai::parallel::Inputs::capture(frontend, &snapshot)?;
             Ok((snapshot, inputs))
         })
     }
 
-    /// Explicit extended policy; strict graph plus checked lexical opportunities.
+    /// Compatibility label over the same checked graph and lexical opportunities.
     pub fn parallel_extended_with_emitter(
         self,
         emitter: &mut dyn diagnostics::DiagnosticEmitter,

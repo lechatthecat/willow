@@ -561,7 +561,14 @@ fn parallel_query_control_cleanup_and_tasks_cut_regions() {
 }
 #[test]
 fn parallel_query_unknown_memory_is_never_empty_complete() {
-    let r = Fixture::new("class Cell {pub x:i64;} fn read(c:Cell)->i64{return c.x;} fn test(c:Cell,d:Cell){let a=read(c);let b=read(d);} fn main(){}").report("test");
+    let immutable = Fixture::new("class Cell {pub x:i64;} fn read(c:Cell)->i64{return c.x;} fn test(c:Cell,d:Cell){let a=read(c);let b=read(d);} fn main(){}").report("test");
+    assert!(immutable.coverage.complete);
+    assert!(
+        groups(&immutable)
+            .iter()
+            .any(|group| group.rewrite_safety == Proof::Proven)
+    );
+    let r = Fixture::new("class Cell {pub x:i64;} fn write(c:Cell){c.x=1;} fn read(c:Cell)->i64{return c.x;} fn test(c:Cell,d:Cell){let a=read(c);let b=read(d);} fn main(){}").report("test");
     assert!(!r.coverage.complete, "{r:#?}");
     assert!(groups(&r).is_empty());
     assert!(r.segments.iter().any(|s| matches!(s, Segment::Barrier { operation, .. } if !operation.footprint.complete && operation.footprint.retention == Proof::Unknown)));
@@ -719,8 +726,11 @@ fn parallel_query_return_never_promotes_unreachable_calls() {
     );
 }
 #[test]
-fn parallel_query_function_values_read_their_binding_and_keep_capture_unknown() {
+fn parallel_query_function_values_use_checked_targets_and_reject_opaque_captures() {
     let r = report("let f=id;let a=f(1);let b=f(2);");
+    assert!(groups(&r).iter().any(|g| g.rewrite_safety == Proof::Proven));
+    let r =
+        Fixture::new("fn test(f:fn(i64)->i64){let a=f(1);let b=f(2);} fn main(){}").report("test");
     assert!(groups(&r).is_empty());
     assert!(codes(&r).contains(&"ownership.capture"));
     assert!(r.segments.iter().any(|s| matches!(s, Segment::Barrier { operation, .. } if !operation.footprint.reads.is_empty() && !operation.footprint.complete)));
@@ -1229,4 +1239,124 @@ fn extended_assignment_receiver_identity_precedes_value_rebinding() {
             );
         }
     }
+}
+
+#[test]
+fn parallel_shared_checked_scaling_and_cache() {
+    for shape in ["adjacent", "chain", "fanout"] {
+        for n in [8usize, 32, 128] {
+            let prefix = "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn main(){}";
+            let source = match shape {
+                "adjacent" => {
+                    let declarations = (0..n)
+                        .map(|i| format!("let a{i}=new Cell(0);"))
+                        .collect::<String>();
+                    let calls = (0..n).map(|i| format!("put(a{i});")).collect::<String>();
+                    format!("{prefix} fn subject(){{{declarations}{calls}}}")
+                }
+                "chain" => {
+                    let wrappers = (0..n)
+                        .map(|i| {
+                            let callee = if i == 0 {
+                                "put".to_owned()
+                            } else {
+                                format!("wrap{}", i - 1)
+                            };
+                            format!("fn wrap{i}(c:Cell){{{callee}(c);}}")
+                        })
+                        .collect::<String>();
+                    format!(
+                        "{prefix} {wrappers} fn subject(){{let a=new Cell(0);let b=new Cell(0);wrap{}(a);wrap{}(b);}}",
+                        n - 1,
+                        n - 1
+                    )
+                }
+                _ => {
+                    let calls = "put(c);".repeat(n);
+                    format!(
+                        "{prefix} fn wide(c:Cell){{{calls}}} fn subject(){{let a=new Cell(0);let b=new Cell(0);wide(a);wide(b);}}"
+                    )
+                }
+            };
+            let fixture = Fixture::new(&source);
+            let mut session = fixture.session();
+            let snapshot = session.snapshot().clone();
+            let inputs = session.parallel.as_mut().unwrap();
+            let function = inputs
+                .names
+                .iter()
+                .find(|(_, name)| name.ends_with("subject"))
+                .unwrap()
+                .0
+                .clone();
+            let cold = inputs.report(&snapshot, &function, true).unwrap();
+            let warm = inputs.report(&snapshot, &function, true).unwrap();
+            assert_eq!(
+                serde_json::to_value(&cold).unwrap(),
+                serde_json::to_value(&warm).unwrap()
+            );
+            let extended = cold.extended.as_ref().unwrap();
+            assert_eq!(
+                extended.opportunities.len(),
+                if shape == "adjacent" { n - 1 } else { 1 }
+            );
+            assert!(
+                extended
+                    .opportunities
+                    .iter()
+                    .all(|pair| pair.rewrite_safety == Proof::Proven)
+            );
+            let graph = &cold.budget.work;
+            let proof = &extended.work;
+            let instantiations = graph.footprint_instantiations + proof.footprint_instantiations;
+            let resolutions = graph.call_resolutions + proof.call_resolutions;
+            let accesses = graph.region_access_visits + proof.region_access_visits;
+            assert!(accesses <= 24 * n + 64, "{shape} {n}: {accesses}");
+            assert!(
+                instantiations <= 32 * n + 64,
+                "{shape} {n}: {instantiations}"
+            );
+            assert!(resolutions <= 4 * n + 8, "{shape} {n}: {resolutions}");
+            assert!(proof.candidate_pairs <= 3 * n + 8);
+            println!(
+                "shared shape={shape} n={n} opportunities={} instantiations={instantiations} resolutions={resolutions} region_accesses={accesses} pair_visits={}",
+                extended.opportunities.len(),
+                proof.candidate_pairs
+            );
+        }
+    }
+}
+
+#[test]
+fn parallel_shared_budget_preserves_known_blockers() {
+    let tail = (0..OP_LIMIT)
+        .map(|i| format!("let v{i}=1;"))
+        .collect::<String>();
+    let source = format!(
+        "fn risky(x:i64)->i64{{return x+1;}} fn subject(){{let a=risky(1);let b=risky(2);{tail}}} fn main(){{}}"
+    );
+    let report = Fixture::new(&source).report("subject");
+    assert!(report.budget.exhausted);
+    let pairs = &report.extended.as_ref().unwrap().opportunities;
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].rewrite_safety, Proof::Blocked);
+    assert!(
+        pairs[0]
+            .obligations
+            .iter()
+            .any(|o| o.reason_code == "ANALYSIS_LIMIT")
+    );
+    let shared: Vec<_> = groups(&report)
+        .into_iter()
+        .filter(|group| {
+            group.operations.contains(&"o0".to_owned())
+                && group.operations.contains(&"o1".to_owned())
+        })
+        .collect();
+    assert!(!shared.is_empty());
+    assert!(
+        shared
+            .iter()
+            .all(|group| group.rewrite_safety == Proof::Blocked)
+    );
 }

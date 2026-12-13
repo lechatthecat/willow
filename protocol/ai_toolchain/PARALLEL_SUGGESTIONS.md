@@ -6,18 +6,19 @@ selector scans the selected source/project. `--source FILE` and `--project-dir D
 use the normal discovery rules. Name and file:line:column selectors use the same
 resolver as `symbol` and `effects`; ambiguity is an error even with `--all`.
 
-## Choosing a proof scope
+## Choosing a command
 
-`willow parallel SELECTOR` explains an entire function's dependency graph using
-the conservative, scalar-oriented `strict-v1` proof policy. `willow suggest
-parallel SELECTOR` checks adjacent call windows for exact, legal source rewrites.
-They share checked bodies and analysis infrastructure, but suggestions also use
-checked immutable/private-region identities, parameter summaries and loans.
-These are different proof scopes; one result is not a verdict on the other.
+`willow parallel SELECTOR` explains the whole-function dependency graph and
+checked call-pair verdicts. `willow suggest parallel SELECTOR` lists candidates
+and can prepare an explicit source edit. Both use the same checked immutable and
+private-region identities, parameter summaries, loans, effects, progress and
+caller-context analysis. For the same pair, `extended.opportunities` in the
+explanation report and `candidates` in suggestions have matching IDs, spans,
+safety verdicts and obligation witnesses.
 
 | Result | Meaning | Permission to rewrite |
 | --- | --- | --- |
-| `unknown` / `UNKNOWN` | A required fact is unproven in this command's scope. It does not demonstrate a conflict. | None |
+| `unknown` / `UNKNOWN` | A required fact is unproven. It does not demonstrate a conflict. | None |
 | `blocked` / `BLOCKED` | A dependency, hazard or policy prevents the proposed overlap or transformation. | None |
 | `independence: proven` | No modeled dependency between the reported operations. | Insufficient by itself |
 | `rewrite_safety: proven` | The reported transformation also satisfies the query's safety obligations and assumptions. | An analysis result; `parallel` does not prepare edits |
@@ -32,17 +33,13 @@ willow parallel main --source example/parallel_proof_scopes.wi --all --explain
 willow suggest parallel main --source example/parallel_proof_scopes.wi --all --include-unknown --explain
 ```
 
-`parallel` reports `memory.alias-unknown` and `ownership.capture` with
-`certainty=unknown` for the two calls: its scope does not prove their private
-storage. `suggest parallel` proves their disjoint private regions and reports
-that pair as `ELIGIBLE` with `edit_available=true`. This is a lack of proof in
-the first command, not contradictory evidence. It does not make every statement
-in `main` safe to overlap, override a blocked obligation, or allow an unknown
-candidate to be prepared. If both calls use the same object, the suggestion must
-also refuse the rewrite. Both commands remain fail closed.
+`parallel` reports that pair with `rewrite_safety=proven` in
+`extended.opportunities`; `suggest parallel` reports the same pair as `ELIGIBLE`
+with `edit_available=true`. If both calls use the same mutable object, both
+commands block the pair. Neither permits changing the order of the later prints.
 
-Use `parallel` for the whole-function graph and `suggest parallel` to investigate
-adjacent-call rewrites, including when a graph query lacks a private-region proof.
+Use `parallel` for the whole-function explanation and `suggest parallel` for
+candidate selection and explicit edits.
 For an eligible candidate, continue with the [explicit edit workflow](#explicit-edits)
 below, keeping the same source/project and revision. Eligibility is about safety;
 profitability remains a separate estimate.

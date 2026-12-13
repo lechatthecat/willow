@@ -23,7 +23,7 @@ pub struct Inputs {
     revision: String,
     names: HashMap<String, String>,
     scopes: HashMap<String, Vec<capture::Scope>>,
-    extension: Option<Box<Inputs>>,
+    extended: bool,
     bodies: HashMap<String, capture::Body>,
     cache: HashMap<String, Report>,
     summaries: HashMap<String, graph::Summary>,
@@ -32,35 +32,6 @@ pub struct Inputs {
 }
 impl Inputs {
     pub(crate) fn capture(frontend: &crate::Frontend, snapshot: &Snapshot) -> anyhow::Result<Self> {
-        let capture::Captured {
-            bodies,
-            work,
-            scoped,
-            scopes,
-        } = capture::capture(frontend, snapshot)?;
-        let (summaries, mut work) = graph::summaries(&bodies, work);
-        let restrictions = contracts::capture(snapshot, &bodies, scoped, &mut work);
-        Ok(Self {
-            revision: snapshot.revision.clone(),
-            names: snapshot
-                .semantic
-                .symbols
-                .iter()
-                .map(|s| (s.id.clone(), s.name.clone()))
-                .collect(),
-            scopes,
-            extension: None,
-            bodies,
-            cache: HashMap::new(),
-            summaries,
-            work,
-            restrictions,
-        })
-    }
-    pub(crate) fn capture_suggestions(
-        frontend: &crate::Frontend,
-        snapshot: &Snapshot,
-    ) -> anyhow::Result<Self> {
         let facts = checked::capture(frontend, snapshot)?;
         let capture::Captured {
             bodies,
@@ -79,7 +50,7 @@ impl Inputs {
                 .map(|s| (s.id.clone(), s.name.clone()))
                 .collect(),
             scopes,
-            extension: None,
+            extended: false,
             bodies,
             cache: HashMap::new(),
             summaries,
@@ -91,30 +62,15 @@ impl Inputs {
         frontend: &crate::Frontend,
         snapshot: &Snapshot,
     ) -> anyhow::Result<Self> {
-        let capture::Captured {
-            bodies,
-            work,
-            scoped,
-            scopes,
-        } = capture::capture_mode(frontend, snapshot, None, true)?;
-        let (summaries, mut work) = graph::summaries(&bodies, work);
-        let restrictions = contracts::capture(snapshot, &bodies, scoped, &mut work);
-        Ok(Self {
-            revision: snapshot.revision.clone(),
-            names: snapshot
-                .semantic
-                .symbols
-                .iter()
-                .map(|s| (s.id.clone(), s.name.clone()))
-                .collect(),
-            bodies,
-            cache: HashMap::new(),
-            summaries,
-            work,
-            restrictions,
-            scopes,
-            extension: Some(Box::new(Self::capture_suggestions(frontend, snapshot)?)),
-        })
+        let mut inputs = Self::capture(frontend, snapshot)?;
+        inputs.extended = true;
+        Ok(inputs)
+    }
+    pub(crate) fn capture_suggestions(
+        frontend: &crate::Frontend,
+        snapshot: &Snapshot,
+    ) -> anyhow::Result<Self> {
+        Self::capture(frontend, snapshot)
     }
     /// Revision-bound batch over resolved callable IDs. Indexed lookup and the
     /// same per-body report cache avoid rescanning declarations per request.
@@ -149,17 +105,12 @@ impl Inputs {
             }
             let mut report = graph::report(body, &self.summaries, self.work.clone());
             contracts::apply(&mut report, self.restrictions.get(function));
-            if let Some(inputs) = &mut self.extension {
-                report.proof_policy = "extended-v1";
-                report.extended = Some(extended::report(
-                    snapshot,
-                    inputs,
-                    &self.scopes,
-                    &self.summaries,
-                    &report.segments,
-                    function,
-                )?);
-            }
+            report.proof_policy = if self.extended {
+                "extended-v1"
+            } else {
+                "checked-v1"
+            };
+            report.extended = Some(extended::report(snapshot, self, function)?);
             self.cache.insert(function.to_owned(), report);
         }
         let mut report = self.cache.get(function)?.clone();

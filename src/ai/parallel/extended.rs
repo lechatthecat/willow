@@ -1,4 +1,4 @@
-//! Explicit extended proof surface; strict graph facts keep their original meaning.
+//! Shared checked call-pair verdicts and whole-function explanation evidence.
 use super::*;
 use crate::ai::Location;
 use serde::Serialize;
@@ -44,17 +44,10 @@ pub struct Extended {
     pub work: Work,
 }
 
-pub(super) fn report(
-    snapshot: &Snapshot,
-    inputs: &mut Inputs,
-    strict_scopes: &HashMap<String, Vec<capture::Scope>>,
-    strict_summaries: &HashMap<String, graph::Summary>,
-    strict_segments: &[Segment],
-    function: &str,
-) -> Option<Extended> {
+pub(super) fn report(snapshot: &Snapshot, inputs: &mut Inputs, function: &str) -> Option<Extended> {
     let selected = HashSet::from([function.to_owned()]);
     let suggestions = suggest::query(snapshot, inputs, Some(&selected)).ok()?;
-    let mut opportunities = suggestions
+    let opportunities = suggestions
         .candidates
         .into_iter()
         .map(|candidate| {
@@ -78,8 +71,8 @@ pub(super) fn report(
         })
         .collect::<Vec<_>>();
     let mut scopes = Vec::new();
-    for scope in strict_scopes.get(function).into_iter().flatten() {
-        let mut report = graph::report(&scope.body, strict_summaries, Work::default());
+    for scope in inputs.scopes.get(function).into_iter().flatten() {
+        let mut report = graph::report(&scope.body, &inputs.summaries, Work::default());
         contracts::apply(&mut report, inputs.restrictions.get(function));
         contracts::apply(&mut report, Some(&scope.restrictions));
         scopes.push(Scope {
@@ -88,23 +81,6 @@ pub(super) fn report(
             coverage: report.coverage,
             segments: report.segments,
         });
-    }
-    // Reuse strict scalar dependency proofs even when the transformation's
-    // heap summary is conservative (for example a pure recursive callee).
-    let mut independent = HashSet::new();
-    for segment in strict_segments
-        .iter()
-        .chain(scopes.iter().flat_map(|s| &s.segments))
-    {
-        strict_pairs(segment, &mut independent);
-    }
-    for candidate in &mut opportunities {
-        if candidate.independence == Proof::Unknown && candidate.spans.len() == 2 {
-            let [left, right] = [&candidate.spans[0], &candidate.spans[1]];
-            if independent.contains(&[left.start, left.end, right.start, right.end]) {
-                candidate.independence = Proof::Proven;
-            }
-        }
     }
     let proven_spans: HashSet<_> = opportunities
         .iter()
@@ -231,28 +207,6 @@ pub(super) fn report(
         protocols,
         work: suggestions.work,
     })
-}
-
-fn strict_pairs(segment: &Segment, result: &mut HashSet<[usize; 4]>) {
-    let Segment::Region {
-        operations, groups, ..
-    } = segment
-    else {
-        return;
-    };
-    let locations: HashMap<_, _> = operations
-        .iter()
-        .map(|o| (o.id.as_str(), &o.location))
-        .collect();
-    for group in groups.iter().filter(|g| g.independence == Proof::Proven) {
-        // Adjacent proposals need only adjacent members, not a quadratic set of
-        // all pairs in the independent group. Groups retain source order.
-        for pair in group.operations.windows(2) {
-            let left = locations[pair[0].as_str()];
-            let right = locations[pair[1].as_str()];
-            result.insert([left.start, left.end, right.start, right.end]);
-        }
-    }
 }
 
 impl Extended {

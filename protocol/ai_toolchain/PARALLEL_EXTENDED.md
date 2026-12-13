@@ -1,10 +1,14 @@
 # Extended parallel proof policy
 
-`willow parallel SELECTOR --extended` explicitly selects `extended-v1`.
-Without that flag the strict-v1 report and its proof domain are unchanged.
-The extension is query-only; normal check/build does no additional analysis.
+`willow parallel SELECTOR` uses the shared `checked-v1` proof engine.
+`--extended` retains the `extended-v1` label for compatibility; both forms include
+checked opportunities, lexical scopes and protocol evidence in `extended`.
+Analysis is query-only; normal check/build does no additional work.
 
-The top-level graph retains strict-v1 semantics. `extended.scopes` contains
+The top-level binding graph uses the same checked summaries. Owner/field accesses
+and loans form graph boundaries: their exact call-pair verdicts are reported in
+`extended.opportunities`, including pairs that cross those boundaries. The graph
+never treats distinct binding names as proof of disjoint storage. `extended.scopes` contains
 independent lexical graphs for branch arms and loop bodies. Each loop-body graph
 refers to one execution of that body, never different iterations. Scope IDs and
 locations distinguish arms; a scope graph cannot authorize motion past its entry,
@@ -54,8 +58,8 @@ can escape or resize them. An opaque condition cannot establish private facts.
 
 Data independence is reported independently from transformation eligibility:
 panic order, unproven termination and caller contracts can leave independence
-proven while rewrite safety is blocked or unknown. Existing strict scalar proofs
-are reusable dependency evidence; they do not discharge a rewrite's conservative
-heap, progress or cancellation obligations. Handle overwrites and alias reads
+proven while rewrite safety is blocked or unknown. Both commands obtain these
+verdicts and their witnesses from the same pair analysis; neither upgrades the
+other's result using a different proof policy. Handle overwrites and alias reads
 invalidate completion identities, and opaque conditional summaries carry no
 single join identity or immediate-execution metadata.

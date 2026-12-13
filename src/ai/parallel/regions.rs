@@ -1,4 +1,4 @@
-//! Parameter-relative memory and lexical ownership for suggestion queries only.
+//! Parameter-relative memory and lexical ownership shared by explanation and suggestion queries.
 use super::Work;
 use crate::ai::Location;
 use std::collections::BTreeMap;
@@ -113,6 +113,27 @@ pub(super) struct Footprint {
     pub evaluation_shared_loans: BTreeMap<Root, Location>,
 }
 impl Footprint {
+    /// Binding-only graph facts must not advertise ownership of an unresolved
+    /// pointee. Pair analysis can additionally prove concrete private loans.
+    pub fn unknown_owner(&self, work: &mut Work) -> bool {
+        [
+            &self.reads,
+            &self.writes,
+            &self.evaluation_reads,
+            &self.evaluation_writes,
+            &self.loans,
+            &self.shared_loans,
+            &self.object_loans,
+            &self.evaluation_loans,
+            &self.evaluation_shared_loans,
+        ]
+        .into_iter()
+        .flat_map(|accesses| accesses.keys())
+        .any(|root| {
+            work.region_access_visits += 1;
+            matches!(root.owner(), Root::Parameter(_) | Root::Unknown)
+        })
+    }
     pub fn instantiate(&mut self, other: &Self, arguments: &[Root], work: &mut Work) {
         for (dst, src) in [
             (&mut self.reads, &other.reads),

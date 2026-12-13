@@ -1,4 +1,4 @@
-// Compare whole-function proof with adjacent-call rewrite proof:
+// Both queries prove the same disjoint private calls; suggestions can prepare edits:
 // willow parallel main --source example/parallel_proof_scopes.wi --all --explain
 // willow suggest parallel main --source example/parallel_proof_scopes.wi --all --include-unknown --explain
 class Label { pub code: i64; }

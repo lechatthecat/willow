@@ -303,9 +303,6 @@ pub(super) struct Captured {
     pub work: Work,
     pub scoped: super::contracts::ScopedRestrictions,
 }
-pub(super) fn capture(frontend: &crate::Frontend, snapshot: &Snapshot) -> Result<Captured> {
-    capture_mode(frontend, snapshot, None, false)
-}
 pub(super) fn capture_mode(
     frontend: &crate::Frontend,
     snapshot: &Snapshot,

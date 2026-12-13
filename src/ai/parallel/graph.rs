@@ -37,13 +37,6 @@ fn merge_reason(reasons: &mut BTreeMap<&'static str, Reason>, reason: Reason) {
         }
     }
 }
-pub(super) fn summaries(
-    bodies: &HashMap<String, Body>,
-    work: Work,
-) -> (HashMap<String, Summary>, Work) {
-    summaries_with_facts(bodies, work, None)
-}
-
 pub(super) fn summaries_checked(
     bodies: &HashMap<String, Body>,
     work: Work,
@@ -268,8 +261,8 @@ fn summaries_with_facts(
             }
         }
     }
-    if facts.is_some() {
-        finish_regions(bodies, &mut summaries, &completed, order, &mut work);
+    if let Some(facts) = facts {
+        finish_regions(bodies, &mut summaries, &completed, order, facts, &mut work);
     }
     (summaries, work)
 }
@@ -279,12 +272,17 @@ fn finish_regions(
     summaries: &mut HashMap<String, Summary>,
     completed: &HashSet<&str>,
     order: Vec<&str>,
+    facts: &HashMap<String, super::checked::Checked>,
     work: &mut Work,
 ) {
     // Acyclic summaries are instantiated once in callee-first order.
-    // Recursive/unresolved components retain UNKNOWN, never an empty proof.
+    // Recursive/unresolved components retain UNKNOWN unless the compiler has
+    // independently proved purity over immutable inputs. That proof establishes
+    // no shared mutable access, but never establishes termination or panic order.
     for (name, value) in summaries.iter_mut() {
-        if !completed.contains(name.as_str()) {
+        if !completed.contains(name.as_str())
+            && (!facts.get(name).is_some_and(|fact| fact.pure) || bodies[name].exhausted)
+        {
             value
                 .regions
                 .reads
@@ -768,11 +766,56 @@ pub(super) fn report(body: &Body, summaries: &HashMap<String, Summary>, mut work
     let mut pending = Vec::new();
     let mut complete = !body.exhausted;
     let mut exhausted = body.exhausted;
+    let mut cleanup: Option<Reason> = None;
     for raw in &body.operations {
-        let (op, barrier) = resolved(raw, summaries, &mut work);
+        let (mut op, barrier) = resolved(raw, summaries, &mut work);
+        if let Some(reason) = &cleanup {
+            op.reasons.push(reason.clone());
+        }
+        if let Some(reason) = op
+            .reasons
+            .iter()
+            .find(|reason| reason.code == "cleanup.defer")
+        {
+            cleanup = Some(reason.clone());
+        }
+        // The binding DAG cannot encode owner/field overlap or live task loans.
+        // Keep those operations as explicit boundaries; their overlap verdicts
+        // come from the shared checked pair engine in the report opportunities.
+        let regions = regions::resolve(raw, summaries, &mut work);
+        let region_boundary = !regions.reads.is_empty()
+            || !regions.writes.is_empty()
+            || !regions.loans.is_empty()
+            || !regions.shared_loans.is_empty()
+            || !regions.object_loans.is_empty()
+            || !regions.evaluation_loans.is_empty()
+            || !regions.evaluation_shared_loans.is_empty()
+            || regions
+                .evaluation_reads
+                .keys()
+                .chain(regions.evaluation_writes.keys())
+                .any(|root| !matches!(root, regions::Root::Stack(_) | regions::Root::Immutable));
+        if regions.unknown_owner(&mut work) {
+            op.complete = false;
+            op.footprint.complete = false;
+            op.footprint.ownership = Proof::Unknown;
+            op.footprint.escape = Proof::Unknown;
+            op.footprint.retention = Proof::Unknown;
+            if !op
+                .reasons
+                .iter()
+                .any(|reason| reason.code == "memory.alias-unknown")
+            {
+                op.reasons.push(Reason::new(
+                    "memory.alias-unknown",
+                    Certainty::Unknown,
+                    op.location.clone(),
+                ));
+            }
+        }
         complete &= op.complete;
         exhausted |= op.reasons.iter().any(|r| r.code == "analysis.budget");
-        if barrier {
+        if barrier || region_boundary {
             if !pending.is_empty() {
                 segments.push(region(
                     std::mem::take(&mut pending),
@@ -806,7 +849,10 @@ pub(super) fn report(body: &Body, summaries: &HashMap<String, Summary>, mut work
                 *unordered_pairs = Proof::Unknown;
                 for group in groups {
                     group.independence = Proof::Unknown;
-                    group.rewrite_safety = Proof::Unknown;
+                    // Missing facts cannot erase a known blocker.
+                    if group.rewrite_safety == Proof::Proven {
+                        group.rewrite_safety = Proof::Unknown;
+                    }
                     group.complete = false;
                     group.recommendation = "sequential";
                     group.reasons.push(Reason::new(
@@ -822,7 +868,7 @@ pub(super) fn report(body: &Body, summaries: &HashMap<String, Summary>, mut work
     Report {
         extended: None,
         symbol: String::new(),
-        proof_policy: "strict-v1",
+        proof_policy: "checked-v1",
         guidance: PARALLEL_GUIDANCE,
         coverage: Coverage {
             complete,
@@ -834,7 +880,7 @@ pub(super) fn report(body: &Body, summaries: &HashMap<String, Summary>, mut work
             "resource_exhaustion_excluded",
             "unobservable_scheduler_gc_bookkeeping_excluded",
         ],
-        cancellation_policy: "Proven groups contain only finite scalar computations with no external effects, retained references, task observation or cleanup. Detached completion after parent cancellation has no observable result; cancellation cannot release borrowed group storage. Other cases remain blocked or unknown.",
+        cancellation_policy: "Proven groups contain only finite computations on checked immutable values with no external effects, retained references, task observation or cleanup. Detached completion after parent cancellation has no observable result; cancellation cannot release borrowed group storage. Other cases remain blocked or unknown.",
         segments,
         budget: Budget {
             exhausted,
