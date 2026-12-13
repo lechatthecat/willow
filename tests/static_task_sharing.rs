@@ -139,13 +139,13 @@ fn static_task_sharing_rejects_access_paths() {
         "fn main() { let callback = || { G::data.push(2); }; callback(); }",
         "fn invoke(f: fn()) { f(); } fn helper() { G::data.push(2); } fn main() { invoke(helper); }",
         "class Helper { pub static fn run() { G::data.push(2); } } fn main() { Helper::run(); }",
-        "class Helper { pub fn run() { G::data.push(2); } } fn main() { new Helper().run(); }",
+        "class Helper { pub fn run(self) { G::data.push(2); } } fn main() { new Helper().run(); }",
         "class Helper { pub init(self) { G::data.push(2); } } fn main() { let h = new Helper(); }",
-        "interface Run { fn run(); } class Helper implements Run { pub fn run() { G::data.push(2); } } fn invoke(h: Run) { h.run(); } fn main() { invoke(new Helper()); }",
+        "interface Run { fn run(self); } class Helper implements Run { pub fn run(self) { G::data.push(2); } } fn invoke(h: Run) { h.run(); } fn main() { invoke(new Helper()); }",
         "interface Run { fn run(self) { G::data.push(2); } } class Helper implements Run {} fn main() { new Helper().run(); }",
         "fn helper<T>(v: T) { G::data.push(2); } fn main() { helper(1); }",
         "fn main() { defer { G::data.push(2); } }",
-        "open class Base { pub open fn run() {} } class Helper extends Base { pub override fn run() { G::data.push(2); } } fn invoke(h: Base) { h.run(); } fn main() { invoke(new Helper()); }",
+        "open class Base { pub open fn run(self) {} } class Helper extends Base { pub override fn run(self) { G::data.push(2); } } fn invoke(h: Base) { h.run(); } fn main() { invoke(new Helper()); }",
     ] {
         rejected(&[("main.wi", &format!("{ARRAY} {body}"))]);
     }
@@ -157,7 +157,7 @@ fn static_task_sharing_rejects_storage_shapes() {
         "class Counter { pub n: i64; } class G { pub static c: Counter = new Counter(0); } fn work() { for i in 0..2000000 { G::c.n = G::c.n + 1; } } fn main() { let a = spawn work(); let b = spawn work(); a.join(); b.join(); println(G::c.n); }",
         "import std::collections::Map; class G { pub static data: Map<String, i64> = Map::new(); } fn main() { G::data.insert(\"x\", 1); }",
         "fn make() -> fn() -> i64 { let n = 1; return || n; } class G { pub static cb: fn() -> i64 = make(); } fn main() { let cb = G::cb; println(cb()); }",
-        "interface Value { fn get() -> i64; } class Box implements Value { pub fn get() -> i64 { return 1; } } class G { pub static value: Value = new Box(); } fn main() { println(G::value.get()); }",
+        "interface Value { fn get(self) -> i64; } class Box implements Value { pub fn get(self) -> i64 { return 1; } } class G { pub static value: Value = new Box(); } fn main() { println(G::value.get()); }",
         "import std::collections::Array; class Box<T> { pub value: T; } class G { pub static data: Box<Array<i64>> = new Box([1]); } fn main() { println(G::data.value.len()); }",
         "import std::collections::Array; open class Base { pub static data: Array<i64> = [1]; } class Child extends Base {} fn main() { println(Child::data.len()); }",
         "import std::collections::Array; class G { pub static data: Option<Array<i64>> = Option::Some([1]); } fn main() { match G::data { Option::Some(a) => { a.push(2); } Option::None => {} } }",

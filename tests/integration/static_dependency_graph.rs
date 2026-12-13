@@ -44,7 +44,7 @@ runs!(
 );
 runs!(
     dependency_05_instance_method,
-    "class A { pub static x: i64 = new B().seed(); } class B { pub static y: i64 = 42; pub fn seed() -> i64 { return B::y; } } fn main() { println(A::x); }",
+    "class A { pub static x: i64 = new B().seed(); } class B { pub static y: i64 = 42; pub fn seed(self) -> i64 { return B::y; } } fn main() { println(A::x); }",
     "42\n"
 );
 runs!(
@@ -232,7 +232,7 @@ cycle!(
 
 runs!(
     dependency_29_virtual_helper_override,
-    "open class Base { pub open fn seed() -> i64 { return 0; } } class Derived extends Base { pub override fn seed() -> i64 { return B::y; } } fn seed(value: Base) -> i64 { return value.seed(); } class A { pub static x: i64 = seed(new Derived()); } class B { pub static y: i64 = 42; } fn main() { println(A::x); }",
+    "open class Base { pub open fn seed(self) -> i64 { return 0; } } class Derived extends Base { pub override fn seed(self) -> i64 { return B::y; } } fn seed(value: Base) -> i64 { return value.seed(); } class A { pub static x: i64 = seed(new Derived()); } class B { pub static y: i64 = 42; } fn main() { println(A::x); }",
     "42\n"
 );
 
@@ -260,10 +260,10 @@ fn dispatch_case(lib: &str, entry: &str, cyclic: bool) {
 fn dependency_30_cross_module_virtual_reads() {
     for read in ["B::y", "A::x"] {
         let entry = format!(
-            "import lib; class Derived extends lib::Base {{ pub override fn seed() -> i64 {{ return {read}; }} }} class A {{ pub static x: i64 = lib::read(new Derived()); }} class B {{ pub static y: i64 = 42; }} fn main() {{ println(A::x); }}"
+            "import lib; class Derived extends lib::Base {{ pub override fn seed(self) -> i64 {{ return {read}; }} }} class A {{ pub static x: i64 = lib::read(new Derived()); }} class B {{ pub static y: i64 = 42; }} fn main() {{ println(A::x); }}"
         );
         dispatch_case(
-            "pub open class Base { pub open fn seed() -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
+            "pub open class Base { pub open fn seed(self) -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
             &entry,
             read == "A::x",
         );
@@ -278,10 +278,10 @@ fn dependency_31_cross_module_virtual_alias_and_transitive_base() {
     ] {
         for read in ["B::y", "A::x"] {
             let entry = format!(
-                "{import} open class Middle extends {base} {{}} class Derived extends Middle {{ pub override fn seed() -> i64 {{ return {read}; }} }} class A {{ pub static x: i64 = {reader}(new Derived()); }} class B {{ pub static y: i64 = 42; }} fn main() {{ println(A::x); }}"
+                "{import} open class Middle extends {base} {{}} class Derived extends Middle {{ pub override fn seed(self) -> i64 {{ return {read}; }} }} class A {{ pub static x: i64 = {reader}(new Derived()); }} class B {{ pub static y: i64 = 42; }} fn main() {{ println(A::x); }}"
             );
             dispatch_case(
-                "pub open class Base { pub open fn seed() -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
+                "pub open class Base { pub open fn seed(self) -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
                 &entry,
                 read == "A::x",
             );
@@ -295,7 +295,7 @@ fn dependency_32_cross_module_virtual_without_subclass_is_complete() {
         &[
             (
                 "lib.wi",
-                "pub open class Base { pub open fn seed() -> i64 { return 42; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
+                "pub open class Base { pub open fn seed(self) -> i64 { return 42; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
             ),
             (
                 "main.wi",
@@ -314,11 +314,11 @@ fn dependency_33_cross_module_virtual_outside_initialization_is_allowed() {
         &[
             (
                 "lib.wi",
-                "pub open class Base { pub open fn seed() -> i64 { return 0; } pub static fn constant() -> i64 { return 42; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
+                "pub open class Base { pub open fn seed(self) -> i64 { return 0; } pub static fn constant() -> i64 { return 42; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
             ),
             (
                 "main.wi",
-                "import lib; class Derived extends lib::Base { pub override fn seed() -> i64 { return A::x; } } class A { pub static x: i64 = lib::Base::constant(); } fn main() { println(lib::read(new Derived())); }",
+                "import lib; class Derived extends lib::Base { pub override fn seed(self) -> i64 { return A::x; } } class A { pub static x: i64 = lib::Base::constant(); } fn main() { println(lib::read(new Derived())); }",
             ),
         ],
         "main.wi",
@@ -336,10 +336,10 @@ fn dependency_34_cross_module_interface_reads() {
     ] {
         for read in ["B::y", "A::x"] {
             let entry = format!(
-                "{import} class C implements {iface} {{ pub fn seed() -> i64 {{ return {read}; }} }} class A {{ pub static x: i64 = {reader}(new C()); }} class B {{ pub static y: i64 = 42; }} fn main() {{ println(A::x); }}"
+                "{import} class C implements {iface} {{ pub fn seed(self) -> i64 {{ return {read}; }} }} class A {{ pub static x: i64 = {reader}(new C()); }} class B {{ pub static y: i64 = 42; }} fn main() {{ println(A::x); }}"
             );
             dispatch_case(
-                "pub interface I { fn seed() -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
+                "pub interface I { fn seed(self) -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
                 &entry,
                 read == "A::x",
             );
@@ -351,18 +351,18 @@ fn dependency_34_cross_module_interface_reads() {
 fn dependency_35_cross_module_interface_inherited_and_local_union() {
     for (lib, prefix, reader) in [
         (
-            "pub interface I { fn seed() -> i64; } pub interface J extends I {} pub fn read(v: J) -> i64 { return v.seed(); }",
-            "import lib; class C implements lib::J { pub fn seed() -> i64 { return READ; } }",
+            "pub interface I { fn seed(self) -> i64; } pub interface J extends I {} pub fn read(v: J) -> i64 { return v.seed(); }",
+            "import lib; class C implements lib::J { pub fn seed(self) -> i64 { return READ; } }",
             "lib::read",
         ),
         (
-            "pub interface I { fn seed() -> i64; } pub open class Base implements I { pub open fn seed() -> i64 { return 0; } } pub fn read(v: I) -> i64 { return v.seed(); }",
-            "import lib; class C extends lib::Base { pub override fn seed() -> i64 { return READ; } }",
+            "pub interface I { fn seed(self) -> i64; } pub open class Base implements I { pub open fn seed(self) -> i64 { return 0; } } pub fn read(v: I) -> i64 { return v.seed(); }",
+            "import lib; class C extends lib::Base { pub override fn seed(self) -> i64 { return READ; } }",
             "lib::read",
         ),
         (
-            "pub interface I { fn seed() -> i64; }",
-            "import lib::I as Contract; class C implements Contract { pub fn seed() -> i64 { return READ; } } fn read(v: Contract) -> i64 { return v.seed(); }",
+            "pub interface I { fn seed(self) -> i64; }",
+            "import lib::I as Contract; class C implements Contract { pub fn seed(self) -> i64 { return READ; } } fn read(v: Contract) -> i64 { return v.seed(); }",
             "read",
         ),
     ] {
@@ -382,11 +382,11 @@ fn dependency_36_interface_dispatch_after_startup_is_allowed() {
         &[
             (
                 "lib.wi",
-                "pub interface I { fn seed() -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
+                "pub interface I { fn seed(self) -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
             ),
             (
                 "main.wi",
-                "import lib; class C implements lib::I { pub fn seed() -> i64 { return A::x; } } class A { pub static x: i64 = 42; } fn main() { println(lib::read(new C())); }",
+                "import lib; class C implements lib::I { pub fn seed(self) -> i64 { return A::x; } } class A { pub static x: i64 = 42; } fn main() { println(lib::read(new C())); }",
             ),
         ],
         "main.wi",
@@ -397,7 +397,7 @@ fn dependency_36_interface_dispatch_after_startup_is_allowed() {
 
 runs!(
     dependency_37_same_unit_interface_dependencies_are_ordered,
-    "interface I { fn seed() -> i64; } class C implements I { pub fn seed() -> i64 { return B::y; } } fn read(v: I) -> i64 { return v.seed(); } class A { pub static x: i64 = read(new C()); } class B { pub static y: i64 = 42; } fn main() { println(A::x); }",
+    "interface I { fn seed(self) -> i64; } class C implements I { pub fn seed(self) -> i64 { return B::y; } } fn read(v: I) -> i64 { return v.seed(); } class A { pub static x: i64 = read(new C()); } class B { pub static y: i64 = 42; } fn main() { println(A::x); }",
     "42\n"
 );
 
@@ -405,10 +405,10 @@ runs!(
 fn dependency_38_interface_implementation_inherits_body() {
     for read in ["B::y", "A::x"] {
         let entry = format!(
-            "import lib; open class Parent {{ pub fn seed() -> i64 {{ return {read}; }} }} class C extends Parent implements lib::I {{}} class A {{ pub static x: i64 = lib::read(new C()); }} class B {{ pub static y: i64 = 42; }} fn main() {{ println(A::x); }}"
+            "import lib; open class Parent {{ pub fn seed(self) -> i64 {{ return {read}; }} }} class C extends Parent implements lib::I {{}} class A {{ pub static x: i64 = lib::read(new C()); }} class B {{ pub static y: i64 = 42; }} fn main() {{ println(A::x); }}"
         );
         dispatch_case(
-            "pub interface I { fn seed() -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
+            "pub interface I { fn seed(self) -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
             &entry,
             read == "A::x",
         );
@@ -419,14 +419,14 @@ fn dependency_38_interface_implementation_inherits_body() {
 fn dependency_39_three_module_class_and_interface_chains() {
     for (lib, middle, declaration) in [
         (
-            "pub open class Base { pub open fn seed() -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
+            "pub open class Base { pub open fn seed(self) -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
             "import lib; pub open class Middle extends lib::Base {}",
-            "class C extends m::Middle { pub override fn seed() -> i64 { return READ; } }",
+            "class C extends m::Middle { pub override fn seed(self) -> i64 { return READ; } }",
         ),
         (
-            "pub interface I { fn seed() -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
+            "pub interface I { fn seed(self) -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
             "import lib; pub interface J extends lib::I {}",
-            "class C implements m::J { pub fn seed() -> i64 { return READ; } }",
+            "class C implements m::J { pub fn seed(self) -> i64 { return READ; } }",
         ),
     ] {
         for read in ["B::y", "A::x"] {

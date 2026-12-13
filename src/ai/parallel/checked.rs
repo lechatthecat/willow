@@ -789,7 +789,7 @@ mod tests {
 
     #[test]
     fn parallel_std_builtin_checked_tables_are_shared_and_typed() {
-        let facts = Fixture::new("fn first(x:i64)->i64{return x.wrapping_mul(3);} fn second(x:i64)->i64{return x.wrapping_add(1);} class User{pub fn wrapping_mul(x:i64)->i64{return x;}} fn lookalike(x:User)->i64{return x.wrapping_mul(3);} fn main(){}").facts();
+        let facts = Fixture::new("fn first(x:i64)->i64{return x.wrapping_mul(3);} fn second(x:i64)->i64{return x.wrapping_add(1);} class User{pub fn wrapping_mul(self, x:i64)->i64{return x;}} fn lookalike(x:User)->i64{return x.wrapping_mul(3);} fn main(){}").facts();
         assert!(Arc::ptr_eq(
             &facts["first"].builtin_calls,
             &facts["second"].builtin_calls

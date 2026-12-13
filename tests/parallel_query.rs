@@ -2258,62 +2258,62 @@ fn parallel_std_builtin_effects_remain_visible() {
         (
             "substring",
             "fn leaf(x:String){let v=x.substring(0,1);} fn subject(x:String){leaf(x);leaf(x);}",
-            "effect.panic",
+            Some("effect.panic"),
         ),
         (
             "byte_at",
             "fn leaf(x:String){let v=x.byte_at(0);} fn subject(x:String){leaf(x);leaf(x);}",
-            "effect.panic",
+            Some("effect.panic"),
         ),
         (
             "repeat",
             "fn leaf(x:String){let v=x.repeat(2);} fn subject(x:String){leaf(x);leaf(x);}",
-            "effect.panic",
+            Some("effect.panic"),
         ),
         (
             "replace",
             "fn leaf(x:String){let v=x.replace(\"a\",\"b\");} fn subject(x:String){leaf(x);leaf(x);}",
-            "effect.panic",
+            Some("effect.panic"),
         ),
         (
             "nested_io",
             "fn side()->i64{println(1);return 3;} fn leaf(x:i64){let v=x.wrapping_mul(side());} fn subject(x:i64){leaf(x);leaf(x);}",
-            "effect.io",
+            Some("effect.io"),
         ),
         (
             "nested_panic",
             "fn leaf(x:i64){let v=x.wrapping_mul(3/x);} fn subject(x:i64){leaf(x);leaf(x);}",
-            "effect.panic",
+            Some("effect.panic"),
         ),
         (
             "lookalike",
-            "class C{pub fn wrapping_mul(x:i64)->i64{println(x);return x;}} fn subject(c:C){let a=c.wrapping_mul(3);let b=c.wrapping_mul(4);}",
-            "effect.io",
+            "class C{pub fn wrapping_mul(self, x:i64)->i64{println(x);return x;}} fn subject(c:C){let a=c.wrapping_mul(3);let b=c.wrapping_mul(4);}",
+            Some("effect.io"),
         ),
         (
             "array_push",
             "fn leaf(a:&mut Array<i64>){a.push(1);} fn subject(){let mut a=[0];leaf(&mut a);leaf(&mut a);}",
-            "effect.panic",
+            Some("effect.panic"),
         ),
         (
             "array_fill",
             "fn leaf(a:&mut Array<i64>){a.fill(1);} fn subject(){let mut a=[0];leaf(&mut a);leaf(&mut a);}",
-            "effect.panic",
+            Some("effect.panic"),
         ),
         (
             "array_length_alias",
             "fn leaf(a:Array<i64>){let n=a.len();} fn subject(){let a=[0];leaf(a);leaf(a);}",
-            "LOAN_CONFLICT",
+            None,
         ),
         (
             "atomic",
             "fn leaf(a:AtomicI64){a.store(1);} fn subject(a:AtomicI64){leaf(a);leaf(a);}",
-            "sync.atomic",
+            Some("sync.atomic"),
         ),
         (
             "channel",
             "fn leaf(c:Channel<i64>){c.send(1);} fn subject(c:Channel<i64>){leaf(c);leaf(c);}",
-            "sync.channel",
+            Some("sync.channel"),
         ),
     ];
     for (name, source, reason) in cases {
@@ -2325,6 +2325,28 @@ fn parallel_std_builtin_effects_remain_visible() {
             .as_array()
             .unwrap();
         assert_eq!(pairs.len(), 1, "{name}: {report}");
+        let Some(reason) = reason else {
+            // Read-only array arguments can share a scoped task loan. Verify
+            // the proposed safety against the checker's actual rewrite form.
+            assert_eq!(pairs[0]["rewrite_safety"], "proven", "{name}: {report}");
+            let rewritten = source.replace(
+                "leaf(a);leaf(a);",
+                "let first=spawn leaf(a);let second=spawn leaf(a);first.join();second.join();",
+            );
+            assert_ne!(rewritten, source);
+            fs::write(
+                fixture.0.join("main.wi"),
+                format!("import std::collections::Array; {rewritten} fn main(){{}}"),
+            )
+            .unwrap();
+            let checked = fixture.run(&["check", "main.wi"]);
+            assert!(
+                checked.status.success(),
+                "{}",
+                String::from_utf8_lossy(&checked.stderr)
+            );
+            continue;
+        };
         assert_ne!(pairs[0]["rewrite_safety"], "proven", "{name}: {report}");
         assert!(
             has_code(&report, reason)
@@ -2355,8 +2377,20 @@ fn parallel_std_builtin_array_storage_summaries() {
         assert!(!has_code(&report, "native.boundary"), "{source}: {report}");
         let pairs = report["result"]["extended"]["opportunities"].as_array().unwrap();
         assert_eq!(pairs.len(), 1, "{source}: {report}");
-        if index == 0 {
+        // Length reads can share loans; freezing disjoint local arrays is also safe.
+        // The mutating push case still carries a panic obligation.
+        if index != 2 {
             assert_eq!(pairs[0]["rewrite_safety"], "proven", "{source}: {report}");
+            let rewritten = source.replace(
+                "leaf(a);leaf(b);",
+                "let first=spawn leaf(a);let second=spawn leaf(b);first.join();second.join();",
+            );
+            assert_ne!(rewritten, source);
+            fs::write(fixture.0.join("main.wi"), format!(
+                "import std::collections::Array; {rewritten} fn main(){{}}"
+            )).unwrap();
+            let checked = fixture.run(&["check", "main.wi"]);
+            assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
         } else {
             assert_ne!(pairs[0]["rewrite_safety"], "proven", "{source}: {report}");
         }

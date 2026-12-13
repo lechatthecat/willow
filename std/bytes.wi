@@ -32,46 +32,46 @@ pub class ByteBuffer {
         return buffer;
     }
 
-    pub fn len() -> i64 { return self.data.len(); }
-    pub fn is_empty() -> bool { return self.data.len() == 0; }
+    pub fn len(self) -> i64 { return self.data.len(); }
+    pub fn is_empty(self) -> bool { return self.data.len() == 0; }
 
     // Panics when index is out of bounds.
-    pub fn get(index: i64) -> u8 { return self.data[index]; }
+    pub fn get(self, index: i64) -> u8 { return self.data[index]; }
 
-    pub fn set(index: i64, value: u8) {
+    pub fn set(self, index: i64, value: u8) {
         self.data[index] = value;
     }
 
-    pub fn push(value: u8) {
+    pub fn push(self, value: u8) {
         self.data.push(value);
     }
 
-    pub fn extend(values: Array<u8>) {
+    pub fn extend(self, values: Array<u8>) {
         for index in 0..values.len() { self.push(values[index]); }
     }
 
-    pub fn write_string(text: String) {
+    pub fn write_string(self, text: String) {
         // byte_at already guarantees 0..=255; no second range check is needed.
         for index in 0..text.len() { self.data.push(text.byte_at(index).wrapping_to_u8()); }
     }
 
-    pub fn write_i64_le(value: i64) {
+    pub fn write_i64_le(self, value: i64) {
         for index in 0..8 { self.data.push(((value >> (index * 8)) & 0xFF).wrapping_to_u8()); }
     }
 
-    pub fn write_i64_be(value: i64) {
+    pub fn write_i64_be(self, value: i64) {
         for index in 0..8 { self.data.push(((value >> ((7 - index) * 8)) & 0xFF).wrapping_to_u8()); }
     }
 
     // Reads 8 bytes starting at offset; panics when they are not all present.
-    pub fn read_i64_le(offset: i64) -> i64 {
+    pub fn read_i64_le(self, offset: i64) -> i64 {
         self.check_read(offset);
         let mut value = 0;
         for index in 0..8 { value = value | (self.data[offset + index].to_i64() << (index * 8)); }
         return value;
     }
 
-    pub fn read_i64_be(offset: i64) -> i64 {
+    pub fn read_i64_be(self, offset: i64) -> i64 {
         self.check_read(offset);
         let mut value = 0;
         for index in 0..8 { value = (value << 8) | self.data[offset + index].to_i64(); }
@@ -79,24 +79,24 @@ pub class ByteBuffer {
     }
 
     // Independent copy of the half-open range [start, end).
-    pub fn slice(start: i64, end: i64) -> ByteBuffer {
+    pub fn slice(self, start: i64, end: i64) -> ByteBuffer {
         let buffer = new ByteBuffer();
         buffer.data = self.data.slice(start, end);
         return buffer;
     }
 
     // Independent copy of the bytes.
-    pub fn to_array() -> Array<u8> {
+    pub fn to_array(self) -> Array<u8> {
         return self.data.slice(0, self.data.len());
     }
 
-    pub fn clear() {
+    pub fn clear(self) {
         self.data = Array::new();
     }
 
     // Strict UTF-8 decoding: rejects overlong forms, surrogates, values above
     // U+10FFFF and truncated sequences. O(len).
-    pub fn decode_utf8() -> Result<String, Utf8Error> {
+    pub fn decode_utf8(self) -> Result<String, Utf8Error> {
         let pieces: Array<String> = Array::new();
         let length = self.data.len();
         let mut index = 0;
@@ -140,11 +140,11 @@ pub class ByteBuffer {
     }
 
     // Bytes as a list: [104, 105].
-    pub fn to_string() -> String {
+    pub fn to_string(self) -> String {
         return self.data.to_string();
     }
 
-    fn check_read(offset: i64) {
+    fn check_read(self, offset: i64) {
         // Subtract from the nonnegative length instead of adding to an
         // untrusted offset: even i64::MAX must reach this bounds diagnostic.
         if offset < 0 || offset > self.data.len() - 8 { panic("byte buffer read out of bounds"); }

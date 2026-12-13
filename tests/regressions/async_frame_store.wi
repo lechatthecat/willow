@@ -9,7 +9,7 @@ import std::collections::Array;
 
 class Square {
     pub side: i64;
-    pub fn area() -> i64 { return self.side * self.side; }
+    pub fn area(self) -> i64 { return self.side * self.side; }
 }
 class Node { pub value: i64; pub next: Option<Node>; }
 

@@ -494,7 +494,7 @@ mod template_registry_tests {
                 let bodies: String = (0..methods)
                     .map(|i| {
                         format!(
-                            "pub fn m{i}() -> i64 where T: i64 | String {{ {} return 1; }}",
+                            "pub fn m{i}(self) -> i64 where T: i64 | String {{ {} return 1; }}",
                             "let x = 1;".repeat(statements)
                         )
                     })
@@ -733,10 +733,15 @@ mod template_registry_tests {
         for methods in [1, 8, 32] {
             for width in [1, 16, 64] {
                 let unused: String = (0..methods)
-                    .map(|n| format!("pub fn unused{n}() {{ {} }}", "println(0);".repeat(width)))
+                    .map(|n| {
+                        format!(
+                            "pub fn unused{n}(self) {{ {} }}",
+                            "println(0);".repeat(width)
+                        )
+                    })
                     .collect();
                 let source = format!(
-                    "class Cell<T> {{ pub value: T; pub fn get() -> T {{ return self.value; }} {unused} }} fn main() {{ let a = new Cell<i64>(7); println(a.get()); println(a.get()); }}"
+                    "class Cell<T> {{ pub value: T; pub fn get(self) -> T {{ return self.value; }} {unused} }} fn main() {{ let a = new Cell<i64>(7); println(a.get()); println(a.get()); }}"
                 );
                 let mut checker = TypeChecker::new();
                 checker.check_program(&parse(&source));

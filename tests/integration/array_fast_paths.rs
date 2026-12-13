@@ -50,8 +50,8 @@ fn array_fast_paths_bounds_recover_and_defer() {
 fn array_fast_paths_frame_and_allocating_reference_coercion() {
     let source = r#"
 import std::collections::Array;
-interface Value extends Send { fn get() -> i64; }
-class Box implements Value { pub n: i64; pub fn get() -> i64 { return self.n; } }
+interface Value extends Send { fn get(self) -> i64; }
+class Box implements Value { pub n: i64; pub fn get(self) -> i64 { return self.n; } }
 fn main() {
     let xs = [1, 2];
     let refs: Array<Value> = [new Box(3)];

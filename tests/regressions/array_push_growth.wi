@@ -1,7 +1,7 @@
 // Exercise empty/full/spare capacity, scalar word encodings and rooted growth.
 import std::collections::Array;
-interface Value extends Send { fn get() -> i64; }
-class Box implements Value { pub n: i64; pub fn get() -> i64 { return self.n; } }
+interface Value extends Send { fn get(self) -> i64; }
+class Box implements Value { pub n: i64; pub fn get(self) -> i64 { return self.n; } }
 fn main() {
     let xs: Array<i64> = [];
     let floats: Array<f64> = [];

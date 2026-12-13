@@ -11,6 +11,9 @@
 #[path = "integration/support.rs"]
 mod support;
 
+#[path = "integration/explicit_receivers.rs"]
+mod explicit_receivers;
+
 #[path = "integration/task_groups.rs"]
 mod task_groups;
 

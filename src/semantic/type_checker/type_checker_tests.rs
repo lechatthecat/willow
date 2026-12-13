@@ -3553,9 +3553,7 @@ class Dog implements Animal {
 
 #[test]
 fn iface_18_static_method_cannot_satisfy_instance_requirement() {
-    // With implicit `self`, a plain `fn speak()` IS an instance method and
-    // satisfies the interface. Only a `static fn` (no receiver) is rejected.
-    //
+    // A static method cannot satisfy an instance requirement.
     assert_typecheck_error_contains(
         r#"
 interface Animal { fn speak(self) -> String; }
@@ -3569,13 +3567,13 @@ class Dog implements Animal {
 }
 
 #[test]
-fn iface_18b_implicit_self_method_satisfies_interface() {
-    // A plain `fn` (implicit self) satisfies an interface instance method.
+fn iface_18b_explicit_self_method_satisfies_interface() {
+    // An explicit receiver satisfies an interface instance method.
     assert_typecheck_ok(
         r#"
 interface Animal { fn speak(self) -> String; }
 class Dog implements Animal {
-    pub fn speak() -> String { return "woof"; }
+    pub fn speak(self) -> String { return "woof"; }
 }
 "#,
     );

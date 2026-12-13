@@ -183,7 +183,7 @@ fn local_executor_direct_method_static_and_function_value_dispatch() {
     runs(
         r#"
 class Counter { value: i64; pub init(self, n: i64) { self.value = n; }
-    pub fn add(n: i64) -> i64 { yield(); self.value = self.value + n; return self.value; }
+    pub fn add(self, n: i64) -> i64 { yield(); self.value = self.value + n; return self.value; }
     pub static fn value(n: i64) -> i64 { yield(); return n; }
 }
 fn value(n: i64) -> i64 { yield(); return n; }

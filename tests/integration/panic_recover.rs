@@ -434,7 +434,7 @@ fn main() {
 fn panic_recover_20_instance_method_propagates() {
     let (out, ok) = compile_and_run(
         r#"
-class Worker { pub fn run() -> i64 { panic("method"); return 7; } }
+class Worker { pub fn run(self) -> i64 { panic("method"); return 7; } }
 fn main() {
     let worker = new Worker();
     if true {
@@ -473,7 +473,7 @@ fn panic_recover_22_constructor_propagates_before_object_use() {
         r#"
 class Worker {
     pub init(self) { panic("init"); }
-    pub fn run() { println("must-not-run"); }
+    pub fn run(self) { println("must-not-run"); }
 }
 fn main() {
     if true {
@@ -495,7 +495,7 @@ fn panic_recover_23_interface_dispatch_propagates() {
         r#"
 interface Work { fn run(self) -> i64; }
 class Worker implements Work {
-    pub fn run() -> i64 { panic("interface"); return 3; }
+    pub fn run(self) -> i64 { panic("interface"); return 3; }
 }
 fn main() {
     let worker: Work = new Worker();
@@ -611,7 +611,7 @@ fn panic_recover_28_recovered_argument_panic_leaves_no_stale_call_frame() {
     let (out, ok) = compile_and_run_check_exit(
         r#"
 fn bad() -> i64 { panic("first"); return 0; }
-class Worker { pub fn run(value: i64) { println(value); } }
+class Worker { pub fn run(self, value: i64) { println(value); } }
 fn main() {
     let worker = new Worker();
     if true {

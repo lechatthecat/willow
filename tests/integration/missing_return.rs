@@ -315,7 +315,7 @@ fn missing_return_14_a_constructor_owes_nothing() {
         "class Box {
     pub side: i64;
     pub init(self, side: i64) { self.side = side; }
-    pub fn area() -> i64 { return self.side * self.side; }
+    pub fn area(self) -> i64 { return self.side * self.side; }
 }
 fn main() { println(new Box(3).area()); }
 ",
@@ -331,7 +331,7 @@ fn missing_return_15_an_instance_method() {
         "class Box {
     pub side: i64;
     pub init(self, side: i64) { self.side = side; }
-    pub fn area() -> i64 { let s = self.side; }
+    pub fn area(self) -> i64 { let s = self.side; }
 }
 fn main() { println(new Box(3).area()); }
 ",
@@ -366,7 +366,7 @@ fn missing_return_17_an_async_function() {
 #[test]
 fn missing_return_18_an_async_method() {
     assert_missing_return(
-        "class Worker {\n    pub fn step(x: i64) -> i64 { let y = x; }\n}\nfn main() { println(new Worker().step(1)); }\n",
+        "class Worker {\n    pub fn step(self, x: i64) -> i64 { let y = x; }\n}\nfn main() { println(new Worker().step(1)); }\n",
         "`Worker::step`",
     );
 }
@@ -381,7 +381,7 @@ fn missing_return_19_an_interface_default_body() {
     fn doubled(self) -> i64 { let a = self.area(); }
 }
 class Box implements Sized {
-    pub fn area() -> i64 { return 2; }
+    pub fn area(self) -> i64 { return 2; }
 }
 fn main() { println(new Box().doubled()); }
 ",

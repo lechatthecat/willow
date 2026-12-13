@@ -9,17 +9,17 @@
 // garbage or crash instead of the fixed output below.
 import std::collections::Array;
 
-interface Shape { fn area() -> i64; }
+interface Shape { fn area(self) -> i64; }
 class Square implements Shape {
     pub side: i64;
-    pub fn area() -> i64 { return self.side * self.side; }
+    pub fn area(self) -> i64 { return self.side * self.side; }
 }
 class Node {
     pub value: i64;
     pub next: Option<Node>;
 
     // The receiver's slot is rewritten while the method allocates.
-    pub fn grow(n: i64) -> i64 {
+    pub fn grow(self, n: i64) -> i64 {
         let mut i = 0;
         while i < n {
             let scratch = new Node(i, Option::None);

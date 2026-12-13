@@ -682,10 +682,7 @@ impl Parser {
         })
     }
 
-    async fn parse_method_params(
-        &mut self,
-        is_static: bool,
-    ) -> Result<(bool, Vec<Param>), Diagnostic> {
+    async fn parse_method_params(&mut self, is_static: bool) -> Result<Vec<Param>, Diagnostic> {
         self.expect(TokenKind::LParen)?;
         let has_self = self.check(TokenKind::SelfKw);
         if has_self && is_static {
@@ -697,6 +694,15 @@ impl Parser {
             )
             .with_label(Label::primary(span, "`self` in a static method"))
             .with_help("remove `self`, or make this an instance method by dropping `static`"));
+        }
+        if !has_self && !is_static {
+            return Err(Diagnostic::new(
+                Severity::Error,
+                ErrorCode::E0550,
+                "instance methods must declare `self` as the first parameter",
+            )
+            .with_label(Label::primary(self.current_span(), "expected `self` here"))
+            .with_help("add `self` as the first parameter; for a class method without a receiver, use `static fn`"));
         }
         let mut params = Vec::new();
         let mut more = if has_self {
@@ -713,7 +719,7 @@ impl Parser {
                 && (has_self || (!self.check(TokenKind::RParen) && !self.at_eof()));
         }
         self.expect(TokenKind::RParen)?;
-        Ok((has_self, params))
+        Ok(params)
     }
 
     pub(super) fn parse_interface_method(&mut self) -> Result<InterfaceMethodDecl, Diagnostic> {
@@ -737,7 +743,7 @@ impl Parser {
             .with_label(Label::primary(name_span, "`fn init` is not a method"))
             .with_help("choose a different method name; constructors are class-only `init(self, ...)` declarations"));
         }
-        let (has_self, params) = self.parse_method_params(false).await?;
+        let params = self.parse_method_params(false).await?;
 
         let return_type = if self.eat(TokenKind::Arrow) {
             self.parse_type_cont().await?
@@ -746,21 +752,9 @@ impl Parser {
         };
 
         // A method with a body (`{ ... }`) is a DEFAULT method;
-        // a method ending in `;` is signature-only (required). A default method
-        // must take `self` — there is no receiver to run a static default on.
+        // a method ending in `;` is signature-only (required). Both declare
+        // the explicit receiver in their parameter list.
         let (default_body, end) = if self.check(TokenKind::LBrace) {
-            if !has_self {
-                let span = self.current_span();
-                return Err(Diagnostic::new(
-                    Severity::Error,
-                    ErrorCode::E0550,
-                    "a default interface method must take `self`",
-                )
-                .with_label(Label::primary(span, "default body needs a `self` receiver"))
-                .with_help(
-                    "add `self` as the first parameter, or remove the body to make it required",
-                ));
-            }
             #[cfg(test)]
             super::import_usage::DEFAULT_BODY_PARSES.with(|count| count.set(count.get() + 1));
             for param in &params {
@@ -780,7 +774,7 @@ impl Parser {
             effect_contracts: Vec::new(),
             name,
             params,
-            is_static: !has_self,
+            is_static: false,
             return_type,
             default_body,
             span,
@@ -855,7 +849,7 @@ impl Parser {
                 "write `init(self, ...)` for a constructor, or choose a different method name",
             ));
         }
-        let (_, params) = self
+        let params = self
             .parse_method_params(modifiers.contains(Modifiers::STATIC))
             .await?;
         let return_type = if self.eat(TokenKind::Arrow) {

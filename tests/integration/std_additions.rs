@@ -699,7 +699,7 @@ fn sorted_map_operation_counts_are_logarithmic() {
         .replace("    freed: i64;", "    freed: i64;\n    pub steps: i64;")
         .replace(
             "        self.freed = -1;\n    }",
-            "        self.freed = -1;\n        self.steps = 0;\n    }\n    pub fn tree_height() -> i64 { return self.depth(self.root); }",
+            "        self.freed = -1;\n        self.steps = 0;\n    }\n    pub fn tree_height(self) -> i64 { return self.depth(self.root); }",
         )
         .replace(
             "        while node >= 0 {\n            let current = self.node_keys[node];",

@@ -15,6 +15,108 @@ fn parse_errors(source: &str) -> Vec<Diagnostic> {
     errors
 }
 
+#[test]
+fn explicit_receiver_missing_perspectives() {
+    for (owner, method) in [
+        ("class C", "fn f() {}"),
+        ("class C", "pub fn f() {}"),
+        ("class C", "prot fn f() {}"),
+        ("class C", "fn f(x: i64) {}"),
+        ("class C", "fn f() -> i64 { 1 }"),
+        ("class C", "fn f() { self.f(); }"),
+        ("class C", "fn f(x: i64, self) {}"),
+        ("class C<T>", "fn f(x: T) -> T { x }"),
+        ("class C<T>", "fn f() -> i64 where T: i64 { 1 }"),
+        ("open class C", "pub open fn f() {}"),
+        ("class C extends B", "pub override fn f() { super.f(); }"),
+        ("class C implements I", "pub fn f() {}"),
+        ("class C", "@effects(no_wait) fn f() {}"),
+        ("interface I", "fn f();"),
+        ("interface I", "fn f(x: i64);"),
+        ("interface I", "fn f() -> i64;"),
+        ("interface I", "fn f() {}"),
+        ("interface I", "fn f() -> i64 { 1 }"),
+        ("interface I<T>", "fn f() -> T;"),
+        ("interface I extends B", "fn f();"),
+        ("interface I", "@effects(no_wait) fn f();"),
+    ] {
+        let source = format!("{owner} {{ {method} }}");
+        let errors = parse_errors(&source);
+        let error = errors
+            .iter()
+            .find(|e| e.code == ErrorCode::E0550)
+            .unwrap_or_else(|| panic!("{source}: {errors:?}"));
+        assert!(error.message.contains("first parameter"), "{error:?}");
+        let span = error.labels[0].span;
+        assert_eq!(span.start, source.find("fn f(").unwrap() + "fn f(".len());
+        assert!(span.end > span.start);
+        let help = error.helps.first().expect("receiver fix hint");
+        assert!(help.contains("add `self` as the first parameter"));
+        assert!(help.contains("static fn"));
+    }
+}
+
+#[test]
+fn explicit_receiver_preserves_parameter_shape() {
+    let program = parse_ok(
+        "class C { pub fn f(self, x: i64) {} pub static fn s(x: i64) {} }
+         interface I { fn f(self, x: i64); fn g(self) {} }",
+    );
+    let Item::Class(class) = &program.items[0] else {
+        panic!("class")
+    };
+    assert!(!class.methods[0].is_static());
+    assert!(class.methods[1].is_static());
+    for method in &class.methods {
+        assert_eq!(method.params.len(), 1);
+        assert_eq!(method.params[0].name, "x");
+    }
+    let Item::Interface(interface) = &program.items[1] else {
+        panic!("interface")
+    };
+    assert!(interface.methods.iter().all(|method| !method.is_static));
+    assert_eq!(interface.methods[0].params.len(), 1);
+    assert!(interface.methods[1].params.is_empty());
+}
+
+#[test]
+fn explicit_receiver_rejects_static_and_malformed_receivers() {
+    for source in [
+        "class C { static fn f(self) {} }",
+        "class C { fn f(self: C) {} }",
+        "class C { fn f(self, self) {} }",
+        "class C { fn f(self x: i64) {} }",
+        "interface I { fn f(self: I); }",
+        "interface I { static fn f(); }",
+    ] {
+        assert!(!parse_errors(source).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn explicit_receiver_token_reads_scale_linearly() {
+    for owner in ["class C", "interface I"] {
+        let mut samples = Vec::new();
+        for count in [8, 16, 32, 64] {
+            let source = format!("{owner} {{ {} }}", "fn f(self, x: i64) {} ".repeat(count));
+            PARSER_TOKEN_READS.with(|v| v.set(0));
+            let program = parse_ok(&source);
+            let methods = match &program.items[0] {
+                Item::Class(class) => class.methods.len(),
+                Item::Interface(interface) => interface.methods.len(),
+                _ => unreachable!(),
+            };
+            assert_eq!(methods, count);
+            samples.push((count, PARSER_TOKEN_READS.with(|v| v.get())));
+        }
+        let slope = (samples[1].1 - samples[0].1) / 8;
+        for pair in samples.windows(2) {
+            assert_eq!(pair[1].1 - pair[0].1, slope * (pair[1].0 - pair[0].0));
+        }
+        eprintln!("explicit receivers {owner}: {samples:?}");
+    }
+}
+
 fn first_function(program: &Program) -> &FunctionDecl {
     match &program.items[0] {
         Item::Function(function) => function,
@@ -1110,10 +1212,8 @@ fn interface_05_method_self_with_extra_params() {
 
 #[test]
 fn interface_06_method_without_self() {
-    let p = parse_ok("interface Factory { fn make(x: i64) -> i64; }");
-    let m = &first_interface(&p).methods[0];
-    assert!(m.is_static);
-    assert_eq!(m.params.len(), 1);
+    let errors = parse_errors("interface Factory { fn make(x: i64) -> i64; }");
+    assert!(errors.iter().any(|e| e.code == ErrorCode::E0550));
 }
 
 #[test]

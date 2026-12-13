@@ -284,7 +284,7 @@ pub class Box<T> {
     value: T;
     init(self, value: T) { self.value = value; }
     pub static fn make(value: T) -> Box<T> { return new Box(value); }
-    pub fn get() -> T { return self.value; }
+    pub fn get(self) -> T { return self.value; }
 }
 "#;
     let (out, ok) = compile_temp_project_and_run(

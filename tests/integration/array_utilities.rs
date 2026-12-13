@@ -184,8 +184,8 @@ fn array_utilities_gc_and_pair_storage() {
     let source = r#"
 import std::collections::Array;
 class Cell { pub value: i64; }
-interface Key { fn key() -> i64; }
-class Item implements Key { pub value: i64; pub fn key() -> i64 { return self.value; } }
+interface Key { fn key(self) -> i64; }
+class Item implements Key { pub value: i64; pub fn key(self) -> i64 { return self.value; } }
 fn main() {
     let cell = new Cell(7);
     let cells = Array::with_len(3, cell);

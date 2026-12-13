@@ -2,7 +2,7 @@ import std::collections::Array;
 
 class Display<T> {
     pub value: T;
-    pub fn text() -> String where T: i64 | f64 | bool | String {
+    pub fn text(self) -> String where T: i64 | f64 | bool | String {
         return self.value.to_string();
     }
 }

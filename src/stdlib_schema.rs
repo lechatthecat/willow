@@ -989,11 +989,11 @@ mod source_forwarding_tests {
     fn array_length_forwarding_is_derived_from_body_not_name() {
         let source = r#"
 class Array<T> {
-    pub fn count() -> i64 { return self.__abi_len(); }
-    pub fn len() -> i64 { return 7; }
-    pub fn effect() -> i64 { println(1); return self.__abi_len(); }
-    pub fn argument(x: i64) -> i64 { return self.__abi_len(); }
-    pub fn suspended() -> i64 { yield(); return self.__abi_len(); }
+    pub fn count(self) -> i64 { return self.__abi_len(); }
+    pub fn len(self) -> i64 { return 7; }
+    pub fn effect(self) -> i64 { println(1); return self.__abi_len(); }
+    pub fn argument(self, x: i64) -> i64 { return self.__abi_len(); }
+    pub fn suspended(self) -> i64 { yield(); return self.__abi_len(); }
 }
 "#;
         let (mut program, errors) =

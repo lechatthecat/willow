@@ -147,7 +147,7 @@ fn call_arguments_and_receivers_survive_callee_collections() {
     let source = r#"
 class Node {
     pub value: i64;
-    pub fn churn_then_read(other: Node) -> i64 {
+    pub fn churn_then_read(self, other: Node) -> i64 {
         let mut i = 0;
         while i < 64 {
             let garbage = new Node(i);
@@ -237,10 +237,10 @@ fn main() {
 #[test]
 fn interface_enum_option_and_closure_slots_move() {
     let source = r#"
-interface Shape { fn area() -> i64; }
+interface Shape { fn area(self) -> i64; }
 class Square implements Shape {
     pub side: i64;
-    pub fn area() -> i64 { return self.side * self.side; }
+    pub fn area(self) -> i64 { return self.side * self.side; }
 }
 class Node { pub value: i64; }
 enum Slot { Empty, Full(Node) }
@@ -444,7 +444,7 @@ fn locals_and_call_bridges_use_relocatable_roots() {
     let source = r#"
 class Node {
     pub value: i64;
-    pub fn get() -> i64 { gc_minor_collect(); return self.value; }
+    pub fn get(self) -> i64 { gc_minor_collect(); return self.value; }
 }
 fn take(n: Node) -> i64 { gc_minor_collect(); return n.value; }
 fn main() {
@@ -465,10 +465,10 @@ fn coercing_constructor_arguments_relocate() {
     // Constructor arguments are coerced after evaluation; their roots only
     // bridge to the constructor call, so they relocate without pinning.
     let source = r#"
-interface Shape { fn area() -> i64; }
+interface Shape { fn area(self) -> i64; }
 class Square implements Shape {
     pub side: i64;
-    pub fn area() -> i64 { return self.side * self.side; }
+    pub fn area(self) -> i64 { return self.side * self.side; }
 }
 class Holder {
     pub shape: Shape;

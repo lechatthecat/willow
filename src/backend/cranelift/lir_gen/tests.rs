@@ -7835,8 +7835,8 @@ fn transient_array_temps_skip_roots_only_inside_gc_free_runs() {
     assert_eq!(unrooted_count(&plain.replace("xs[i]", "xs[g(i)]")), (1, 2));
     // Interface boxing between the copy and its read is a GC point.
     let boxed = "import std::collections::Array;
-                     interface V { fn v() -> i64; }
-                     class B implements V { pub n: i64; pub fn v() -> i64 { return self.n; } }
+                     interface V { fn v(self) -> i64; }
+                     class B implements V { pub n: i64; pub fn v(self) -> i64 { return self.n; } }
                      fn g(i: i64) -> i64 { return i; }
                      fn f(xs: Array<i64>) -> i64 {
                          let mut s = 0;

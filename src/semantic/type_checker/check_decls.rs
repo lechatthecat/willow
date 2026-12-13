@@ -1450,9 +1450,7 @@ impl TypeChecker {
             }
 
             // Receiver compatibility: an interface instance method requires an
-            // instance method to satisfy it. With implicit `self`, the
-            // implementing method need not write `self` explicitly — it just must
-            // not be `static` (a static method has no receiver).
+            // instance method to satisfy it. Static methods have no receiver.
             if !req.is_static && method.is_static {
                 self.push(
                     Diagnostic::new(
@@ -1755,8 +1753,7 @@ impl TypeChecker {
         for method in &c.methods {
             // Static methods participate in the class namespace but are not
             // inherited/overridable like instance methods, so skip override
-            // validation for them. Instance methods (implicit or explicit `self`)
-            // are still validated.
+            // validation for them. Instance methods are still validated.
             if method.is_static() {
                 continue;
             }
@@ -1887,9 +1884,9 @@ impl TypeChecker {
         self.local.current_return_type = return_type.clone();
         self.symbols.push_scope();
 
-        // Instance methods bind `self` to the enclosing class — implicitly, whether
-        // or not the (legacy) explicit `self` parameter was written (static member support
-        // §9.1). Static methods get no `self`; references to it there are E0550.
+        // The parser requires an explicit receiver and removes it from user
+        // parameters. Bind it to the enclosing class here. Static methods get
+        // no `self`; references to it there are E0550.
         if !m.is_static() {
             self.define_var(
                 "self".to_string(),

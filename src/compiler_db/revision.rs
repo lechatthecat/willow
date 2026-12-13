@@ -691,29 +691,29 @@ mod tests {
     fn revision_static_build_dispatch_reuses_imported_helpers() {
         for (lib, imports, declaration) in [
             (
-                "pub open class Base { pub open fn seed() -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
+                "pub open class Base { pub open fn seed(self) -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
                 "import lib;",
-                "class C extends lib::Base { pub override fn seed() -> i64 { return READ; } }",
+                "class C extends lib::Base { pub override fn seed(self) -> i64 { return READ; } }",
             ),
             (
-                "pub open class Base { pub open fn seed() -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
+                "pub open class Base { pub open fn seed(self) -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
                 "import lib as l;",
-                "open class Middle extends l::Base {} class C extends Middle { pub override fn seed() -> i64 { return READ; } }",
+                "open class Middle extends l::Base {} class C extends Middle { pub override fn seed(self) -> i64 { return READ; } }",
             ),
             (
-                "pub open class Base { pub open fn seed() -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
+                "pub open class Base { pub open fn seed(self) -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
                 "import lib::Base as Parent;",
-                "class C extends Parent { pub override fn seed() -> i64 { return READ; } }",
+                "class C extends Parent { pub override fn seed(self) -> i64 { return READ; } }",
             ),
             (
-                "pub interface I { fn seed() -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
+                "pub interface I { fn seed(self) -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
                 "import lib::I as Contract;",
-                "class C implements Contract { pub fn seed() -> i64 { return READ; } }",
+                "class C implements Contract { pub fn seed(self) -> i64 { return READ; } }",
             ),
             (
-                "pub interface I { fn seed() -> i64; } pub interface J extends I {} pub fn read(v: J) -> i64 { return v.seed(); }",
+                "pub interface I { fn seed(self) -> i64; } pub interface J extends I {} pub fn read(v: J) -> i64 { return v.seed(); }",
                 "import lib as l;",
-                "class C implements l::J { pub fn seed() -> i64 { return READ; } }",
+                "class C implements l::J { pub fn seed(self) -> i64 { return READ; } }",
             ),
         ] {
             let fixture = Fixture::new();
@@ -754,12 +754,12 @@ mod tests {
         );
         for (lib, declaration) in [
             (
-                "pub open class Base { pub open fn seed() -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
-                "class C extends l::Base { pub override fn seed() -> i64 { return READ; } }",
+                "pub open class Base { pub open fn seed(self) -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
+                "class C extends l::Base { pub override fn seed(self) -> i64 { return READ; } }",
             ),
             (
-                "pub interface I { fn seed() -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
-                "class C implements l::I { pub fn seed() -> i64 { return READ; } }",
+                "pub interface I { fn seed(self) -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
+                "class C implements l::I { pub fn seed(self) -> i64 { return READ; } }",
             ),
         ] {
             let mut warm = AnalysisRevision::default();
@@ -2556,7 +2556,7 @@ mod tests {
         let _symbols = warm.symbols.enter();
         let library = |second: &str| {
             format!(
-                "pub class Cell<T> {{ pub value: T; pub fn first() -> T {{ return self.value; }} pub fn second() -> T {{ {second} }} }}"
+                "pub class Cell<T> {{ pub value: T; pub fn first(self) -> T {{ return self.value; }} pub fn second(self) -> T {{ {second} }} }}"
             )
         };
         f.write("lib.wi", &library("return self.value;"));

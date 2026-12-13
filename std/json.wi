@@ -54,18 +54,18 @@ class Parser {
     pub cursor: i64;
     pub failure: String;
 
-    pub fn peek() -> i64 {
+    pub fn peek(self) -> i64 {
         if self.cursor >= self.input.len() { return -1; }
         return self.input.byte_at(self.cursor);
     }
-    pub fn skip_space() {
+    pub fn skip_space(self) {
         let mut c = self.peek();
         while c == 32 || c == 9 || c == 10 || c == 13 {
             self.cursor = self.cursor + 1;
             c = self.peek();
         }
     }
-    pub fn hex4() -> i64 {
+    pub fn hex4(self) -> i64 {
         let mut value = 0;
         for unused in 0..4 {
             let c = self.peek();
@@ -79,7 +79,7 @@ class Parser {
         }
         return value;
     }
-    pub fn string() -> String {
+    pub fn string(self) -> String {
         self.cursor = self.cursor + 1;
         let parts: Array<String> = [];
         let mut start = self.cursor;
@@ -130,7 +130,7 @@ class Parser {
         }
         return "";
     }
-    pub fn digits() {
+    pub fn digits(self) {
         let mut c = self.peek();
         if c < 48 || c > 57 { self.failure = "expected digit"; return; }
         while c >= 48 && c <= 57 {
@@ -138,7 +138,7 @@ class Parser {
             c = self.peek();
         }
     }
-    pub fn number() -> String {
+    pub fn number(self) -> String {
         let start = self.cursor;
         if self.peek() == 45 { self.cursor = self.cursor + 1; }
         if self.peek() == 48 { self.cursor = self.cursor + 1; }
@@ -158,7 +158,7 @@ class Parser {
         }
         return self.input.slice(start, self.cursor);
     }
-    pub fn literal(expected: String) {
+    pub fn literal(self, expected: String) {
         for i in 0..expected.len() {
             if self.peek() != expected.byte_at(i) {
                 self.failure = "invalid literal"; return;
@@ -166,7 +166,7 @@ class Parser {
             self.cursor = self.cursor + 1;
         }
     }
-    pub fn value() -> Value {
+    pub fn value(self) -> Value {
         let c = self.peek();
         if c == 34 { return Value::String(self.string()); }
         if c == 91 { self.cursor = self.cursor + 1; return Value::Array([]); }
@@ -178,7 +178,7 @@ class Parser {
         self.failure = "expected JSON value";
         return Value::Null;
     }
-    pub fn run() -> Result<Value, Error> {
+    pub fn run(self) -> Result<Value, Error> {
         self.skip_space();
         let root = self.value();
         let stack: Array<Frame> = [];

@@ -4,7 +4,7 @@
 import animal;
 
 pub class Dog extends animal::Animal {
-    pub fn new(name: String) -> Dog {
+    pub fn new(self, name: String) -> Dog {
         return new Dog(name);
     }
 

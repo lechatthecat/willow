@@ -90,7 +90,7 @@ pub class Results<T> {
 
     // true for a new registration, false for a duplicate. An escaped, closed
     // collection cancels and joins a rejected task before returning false.
-    pub fn add(task: Task<T>) -> bool {
+    pub fn add(self, task: Task<T>) -> bool {
         if self.closed {
             task.cancel();
             task.join_result();
@@ -108,7 +108,7 @@ pub class Results<T> {
     // Fallible functions return Result as T: Some(Ok(Err(error))) is then an
     // application failure, distinct from cancellation and exhaustion. As with
     // Task.join, joining a failed child raises its retained panic in the caller.
-    pub fn next() -> Option<Result<T, Cancelled>> {
+    pub fn next(self) -> Option<Result<T, Cancelled>> {
         if self.closed { return None; }
         let pending = self.scope.next_index();
         let mut collected = false;

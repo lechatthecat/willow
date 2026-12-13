@@ -926,7 +926,7 @@ fn lower_method(
     let mut ctx = LowerCtx::new(fn_returns, classes, enums, tables);
     ctx.current_class = Some(class_name.to_owned());
     let mut params = Vec::with_capacity(m.params.len() + 1);
-    // Explicit and implicit `self` spellings normalize to the same receiver.
+    // The explicit `self` receiver is stored separately from user parameters.
     // A foreign default's receiver is already the class identity: this
     // unit's tables would read its local spelling as another class.
     if !m.is_static() {

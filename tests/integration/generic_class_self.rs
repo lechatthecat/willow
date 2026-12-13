@@ -59,9 +59,9 @@ const DEFAULT: &str = "interface P { fn me(self) -> Self { return self; } fn cho
 const CELL: &str = "class Cell<T> implements P { pub value: T; }";
 
 #[test]
-fn implicit_receiver() {
+fn explicit_receiver() {
     one(
-        "class Cell<T> { pub value: T; pub fn me() -> Cell<T> { return self; } } fn main() { println(new Cell<i64>(7).me().value); }",
+        "class Cell<T> { pub value: T; pub fn me(self) -> Cell<T> { return self; } } fn main() { println(new Cell<i64>(7).me().value); }",
         "7\n",
     );
 }

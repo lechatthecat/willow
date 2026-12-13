@@ -356,15 +356,15 @@ fn static_dispatch_package(lib: &str, declaration: &str) {
 #[test]
 fn package_identity_static_cross_module_virtual_dispatch() {
     static_dispatch_package(
-        "pub open class Base { pub open fn seed() -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
-        "class C extends l::Base { pub override fn seed() -> i64 { return READ; } }",
+        "pub open class Base { pub open fn seed(self) -> i64 { return 0; } } pub fn read(v: Base) -> i64 { return v.seed(); }",
+        "class C extends l::Base { pub override fn seed(self) -> i64 { return READ; } }",
     );
 }
 
 #[test]
 fn package_identity_static_cross_module_interface_dispatch() {
     static_dispatch_package(
-        "pub interface I { fn seed() -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
-        "class C implements l::I { pub fn seed() -> i64 { return READ; } }",
+        "pub interface I { fn seed(self) -> i64; } pub fn read(v: I) -> i64 { return v.seed(); }",
+        "class C implements l::I { pub fn seed(self) -> i64 { return READ; } }",
     );
 }

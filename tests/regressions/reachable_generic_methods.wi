@@ -2,8 +2,8 @@ import std::collections::Array;
 
 class Cell<T> {
     pub value: T;
-    pub fn get() -> T { return self.value; }
-    pub fn unused() -> i64 { return 999; }
+    pub fn get(self) -> T { return self.value; }
+    pub fn unused(self) -> i64 { return 999; }
 }
 
 fn main() {

@@ -603,7 +603,7 @@ fn receiver_capture_forms_and_scopes() {
         captures(&src, &refs);
     }
     captures_one(
-        "class C { pub v: i64; pub fn m() { let f = || self.v; } } fn main() {}",
+        "class C { pub v: i64; pub fn m(self) { let f = || self.v; } } fn main() {}",
         &["self"],
     );
 }

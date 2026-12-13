@@ -3,7 +3,7 @@ import std::collections::FrozenArray;
 // The declaration owns the public API; storage operations use the runtime ABI.
 pub class Array<T> {
     pub static fn new() -> Array<T> { return []; }
-    pub fn len() -> i64 { return self.__abi_len(); }
+    pub fn len(self) -> i64 { return self.__abi_len(); }
     // Repeats the value (reference elements share their referent).
     pub static fn with_len(length: i64, value: T) -> Array<T> {
         if length < 0 { panic("array length must be non-negative"); }
@@ -11,24 +11,24 @@ pub class Array<T> {
         result.__abi_init(length, value);
         return result;
     }
-    pub fn fill(value: T) {
+    pub fn fill(self, value: T) {
         for index in 0..self.__abi_len() { self[index] = value; }
     }
     // Scalar/string value equality; returns the first matching index, or None.
-    pub fn index_of(value: T) -> Option<i64> where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 | bool | String {
+    pub fn index_of(self, value: T) -> Option<i64> where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 | bool | String {
         for index in 0..self.__abi_len() {
             if self[index] == value { return Some(index); }
         }
         return None;
     }
-    pub fn contains(value: T) -> bool where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 | bool | String {
+    pub fn contains(self, value: T) -> bool where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 | bool | String {
         for index in 0..self.__abi_len() {
             if self[index] == value { return true; }
         }
         return false;
     }
     // Independent, shallow copy of the half-open range [start, end).
-    pub fn slice(start: i64, end: i64) -> Array<T> {
+    pub fn slice(self, start: i64, end: i64) -> Array<T> {
         if start < 0 || end < start || end > self.__abi_len() {
             panic("array slice out of bounds");
         }
@@ -38,14 +38,14 @@ pub class Array<T> {
         return result;
     }
     // Independent shallow concatenation, including when other aliases self.
-    pub fn concat(other: Array<T>) -> Array<T> {
+    pub fn concat(self, other: Array<T>) -> Array<T> {
         let result: Array<T> = [];
         for value in self { result.push(value); }
         for value in other { result.push(value); }
         return result;
     }
     // Ordered scalar/string value comparison; does not compare array identity.
-    pub fn content_equals(other: Array<T>) -> bool where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 | bool | String {
+    pub fn content_equals(self, other: Array<T>) -> bool where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 | bool | String {
         let length = self.__abi_len();
         if length != other.len() { return false; }
         for index in 0..length {
@@ -53,7 +53,7 @@ pub class Array<T> {
         }
         return true;
     }
-    pub fn insert(index: i64, value: T) {
+    pub fn insert(self, index: i64, value: T) {
         let length = self.__abi_len();
         if index < 0 || index > length { panic("array insert out of bounds"); }
         self.__abi_resize(length + 1);
@@ -64,7 +64,7 @@ pub class Array<T> {
         }
         self[index] = value;
     }
-    pub fn remove(index: i64) -> T {
+    pub fn remove(self, index: i64) -> T {
         let length = self.__abi_len();
         if index < 0 || index >= length { panic("array remove out of bounds"); }
         let value = self[index];
@@ -72,19 +72,19 @@ pub class Array<T> {
         self.__abi_resize(length - 1);
         return value;
     }
-    pub fn swap(first: i64, second: i64) {
+    pub fn swap(self, first: i64, second: i64) {
         let value = self[first];
         let other = self[second];
         self[first] = other;
         self[second] = value;
     }
     // Unstable ascending numeric sort; NaNs follow all numbers.
-    pub fn sort() where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 {
+    pub fn sort(self) where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 {
         self.sort_by(|a: T, b: T| -> bool { return a < b || (a == a && b != b); });
     }
     // less(a, b) must define a strict weak ordering and must not mutate self.
     // In-place heapsort: O(n log n) comparisons, O(1) auxiliary storage.
-    pub fn sort_by(less: fn(T, T) -> bool) {
+    pub fn sort_by(self, less: fn(T, T) -> bool) {
         let mut end = self.__abi_len();
         let mut start = end / 2;
         while end > 1 {
@@ -112,20 +112,20 @@ pub class Array<T> {
             }
         }
     }
-    pub fn push(value: T) {
+    pub fn push(self, value: T) {
         let index = self.__abi_len();
         self.__abi_resize(index + 1);
         self[index] = value;
     }
-    pub fn pop() -> T {
+    pub fn pop(self) -> T {
         let length = self.__abi_len();
         if length == 0 { panic("cannot pop from an empty array"); }
         let value = self[length - 1];
         self.__abi_resize(length - 1);
         return value;
     }
-    pub fn freeze() -> FrozenArray<T> { return self.__abi_copy(); }
-    pub fn join(separator: String) -> String where T: String {
+    pub fn freeze(self) -> FrozenArray<T> { return self.__abi_copy(); }
+    pub fn join(self, separator: String) -> String where T: String {
         let parts = [""];
         for index in 0..self.__abi_len() {
             if index > 0 { parts.push(separator); }
@@ -133,7 +133,7 @@ pub class Array<T> {
         }
         return parts.__abi_concat();
     }
-    pub fn to_string() -> String where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 | bool | String {
+    pub fn to_string(self) -> String where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 | bool | String {
         let parts = ["["];
         for index in 0..self.__abi_len() {
             if index > 0 { parts.push(", "); }

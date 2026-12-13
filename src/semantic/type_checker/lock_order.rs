@@ -1082,7 +1082,7 @@ mod tests {
     fn lock_order_29_virtual_call_under_lock_is_accepted() {
         assert!(
             check(
-                "interface Step { fn step(n: i64) -> i64; } \
+                "interface Step { fn step(self, n: i64) -> i64; } \
                  fn f(m: Mutex<i64>, s: Step) { lock m as mut x { x = s.step(x); } }"
             )
             .is_empty()

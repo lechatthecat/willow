@@ -1,29 +1,8 @@
-//! `Self::` and the implicit receiver on the LIR-walking backend.
+//! `Self::` and the explicit receiver on the LIR-walking backend.
 //!
 //!
-//! Three defects, one root: a class body can name things two ways, and the
-//! compiler took the shorter spelling to mean something weaker than it does.
-//!
-//!   * `Self::` — inside a class body `Self` is the class the body is DECLARED
-//!     in. The walker's eligibility had no idea which class it was inside, so
-//!     every `Self::method(..)`, `Self::prop` and `Self::prop = ..` resolved to
-//!     nothing and the whole method was left to the AST emitter. Eligibility
-//!     and emission now resolve it the same way — out of the lowered
-//!     `Class::method` name and out of `FuncGen::current_class` — because a
-//!     name admitted under one class and emitted under another would be a
-//!     miscompile, not a refusal.
-//!   * THE IMPLICIT RECEIVER — `pub fn get() -> i64 { return self.value; }`
-//!     declares an instance method whose receiver is not written out.
-//!     `MethodDecl::has_self` records only the explicit (legacy) `self`
-//!     spelling, and `is_static` is what actually decides whether a method has
-//!     a receiver. HIR lowering keyed the receiver binding on `has_self`, so
-//!     `self` was unbound, lowering FAILED, and the method had no lowered IR at
-//!     all — which was a silent fallback then and is a hard compile error now.
-//!   * THE VTABLE SLOT — the same `has_self` mistake in
-//!     `register_class_own_vmethods` denied an implicit-self `open`/`override`
-//!     method its virtual slot. That one was not an eligibility problem at all:
-//!     virtual dispatch found two implementations with nowhere to dispatch
-//!     through and the compiler panicked.
+//! `Self::` resolves to the declaring class, and explicit instance receivers
+//! remain bound through lowering, virtual dispatch, interface calls and tasks.
 //!
 //! Since the lowered-IR cutover a body the walker cannot take is a compile error, so a
 //! run that prints the right answer is proof the walker produced it. Where a
@@ -47,17 +26,17 @@
 //!  14. `Self::name` and `Class::name` are the same call
 //!  15. `Self::` inside an async method
 //!  16. a `Self::` static returning a String, under GC stress
-//!  17. an implicit receiver reads a field
-//!  18. an implicit receiver takes declared parameters after it
-//!  19. an implicit receiver writes a field
-//!  20. an implicit receiver calls another method through `self`
-//!  21. an implicit receiver and a `&mut` parameter in one signature
-//!  22. an implicit receiver on an async method
-//!  23. an implicit-self `override` dispatches on the runtime class
-//!  24. an implicit-self method satisfies an interface
-//!  25. explicit and implicit receivers in the same class
-//!  26. a subclass's implicit-self method reads an inherited field
-//!  27. every implicit-self body is logged as walker-compiled
+//!  17. an explicit receiver reads a field
+//!  18. an explicit receiver takes declared parameters after it
+//!  19. an explicit receiver writes a field
+//!  20. an explicit receiver calls another method through `self`
+//!  21. an explicit receiver and a `&mut` parameter in one signature
+//!  22. an explicit receiver on an async method
+//!  23. an explicit-self `override` dispatches on the runtime class
+//!  24. an explicit-self method satisfies an interface
+//!  25. multiple explicit receivers in the same class
+//!  26. a subclass's explicit-self method reads an inherited field
+//!  27. every explicit-self body is logged as walker-compiled
 //!  28. every body in `tests/regressions/lir_self_statics.wi` compiles and runs
 //!  29. the two examples that used to be the last corpus holdouts
 
@@ -340,10 +319,10 @@ fn lir_self_14_self_and_the_class_name_agree() {
     assert_project_output(
         "class Both {
     pub static fn twice(v: i64) -> i64 { return v * 2; }
-    pub fn spelled(self) -> i64 { return Self::twice(5) - Both::twice(5); }
+    pub fn first(self) -> i64 { return Self::twice(5) - Both::twice(5); }
 }
 
-fn main() { println(new Both().spelled()); }",
+fn main() { println(new Both().first()); }",
         "0\n",
     );
 }
@@ -379,15 +358,13 @@ fn main() {
     assert_eq!(out, "tag-2!\ntag-2!\n");
 }
 
-// 17. The implicit receiver, at its smallest: no `self` in the parameter list,
-// `self` in the body. Lowering used to leave that name unbound and drop the
-// whole method.
+// 17. An explicit receiver reads an instance field through lowered IR.
 #[test]
-fn lir_self_17_an_implicit_receiver_reads_a_field() {
+fn lir_self_17_an_explicit_receiver_reads_a_field() {
     assert_project_output(
         "class Counter {
     pub value: i64;
-    pub fn get() -> i64 { return self.value; }
+    pub fn get(self) -> i64 { return self.value; }
 }
 
 fn main() { println(new Counter(40).get()); }",
@@ -395,15 +372,13 @@ fn main() { println(new Counter(40).get()); }",
     );
 }
 
-// 18. Declared parameters follow a receiver that is not written down, so the
-// lowered parameter list is one longer than the declaration — the numbering the
-// async frame layout also depends on.
+// 18. User parameters follow the explicit receiver in lowered IR.
 #[test]
-fn lir_self_18_an_implicit_receiver_takes_parameters() {
+fn lir_self_18_an_explicit_receiver_takes_parameters() {
     assert_project_output(
         "class Counter {
     pub value: i64;
-    pub fn plus(a: i64, b: i64) -> i64 { return self.value * 100 + a * 10 + b; }
+    pub fn plus(self, a: i64, b: i64) -> i64 { return self.value * 100 + a * 10 + b; }
 }
 
 fn main() { println(new Counter(4).plus(1, 2)); }",
@@ -414,11 +389,11 @@ fn main() { println(new Counter(4).plus(1, 2)); }",
 // 19. The receiver is a real pointer, not a read-only copy: a store through it
 // has to reach the caller's object.
 #[test]
-fn lir_self_19_an_implicit_receiver_writes_a_field() {
+fn lir_self_19_an_explicit_receiver_writes_a_field() {
     assert_project_output(
         "class Counter {
     pub value: i64;
-    pub fn bump(by: i64) { self.value = self.value + by; }
+    pub fn bump(self, by: i64) { self.value = self.value + by; }
 }
 
 fn main() {
@@ -430,15 +405,15 @@ fn main() {
     );
 }
 
-// 20. A method call ON the implicit receiver: the receiver has to be in hand to
+// 20. A method call ON the explicit receiver: the receiver has to be in hand to
 // pass it on.
 #[test]
-fn lir_self_20_an_implicit_receiver_calls_another_method() {
+fn lir_self_20_an_explicit_receiver_calls_another_method() {
     assert_project_output(
         "class Chain {
     pub value: i64;
-    pub fn base() -> i64 { return self.value; }
-    pub fn scaled() -> i64 { return self.base() * 3; }
+    pub fn base(self) -> i64 { return self.value; }
+    pub fn scaled(self) -> i64 { return self.base() * 3; }
 }
 
 fn main() { println(new Chain(5).scaled()); }",
@@ -446,14 +421,14 @@ fn main() { println(new Chain(5).scaled()); }",
     );
 }
 
-// 21. An unwritten receiver and a written `&mut` parameter in one signature:
+// 21. An explicit receiver and a `&mut` parameter in one signature:
 // the pointer parameter must land in the slot after the receiver.
 #[test]
-fn lir_self_21_an_implicit_receiver_with_a_reference_parameter() {
+fn lir_self_21_an_explicit_receiver_with_a_reference_parameter() {
     assert_project_output(
         "class Adder {
     pub by: i64;
-    pub fn add_to(slot: &mut i64) { slot = slot + self.by; }
+    pub fn add_to(self, slot: &mut i64) { slot = slot + self.by; }
 }
 
 fn main() {
@@ -466,28 +441,26 @@ fn main() {
 }
 
 // 22. The async frame lays its slots out from the LOWERED parameter list, which
-// starts with the receiver whether or not the source wrote it.
+// starts with the explicit receiver.
 #[test]
-fn lir_self_22_an_implicit_receiver_on_an_async_method() {
+fn lir_self_22_an_explicit_receiver_on_an_async_method() {
     assert_project_output(
-        "class Slow {\n    pub n: i64;\n    pub fn doubled(step: i64) -> i64 { return self.n * 2 + step; }\n}\n\nfn main() { println(new Slow(20).doubled(2)); }",
+        "class Slow {\n    pub n: i64;\n    pub fn doubled(self, step: i64) -> i64 { return self.n * 2 + step; }\n}\n\nfn main() { println(new Slow(20).doubled(2)); }",
         "42\n",
     );
 }
 
-// 23. The vtable half: an implicit-self `open`/`override` pair
-// used to panic the compiler outright — two implementations, no slot to
-// dispatch through.
+// 23. An explicit-self `open`/`override` pair dispatches through its vtable.
 #[test]
-fn lir_self_23_an_implicit_self_override_dispatches_virtually() {
+fn lir_self_23_an_explicit_self_override_dispatches_virtually() {
     assert_project_output(
         "open class Row {
     pub index: i64;
-    pub open fn width() -> i64 { return self.index; }
+    pub open fn width(self) -> i64 { return self.index; }
 }
 
 class WideRow extends Row {
-    pub override fn width() -> i64 { return self.index + 100; }
+    pub override fn width(self) -> i64 { return self.index + 100; }
 }
 
 fn main() {
@@ -500,10 +473,9 @@ fn main() {
     );
 }
 
-// 24. An interface requires an INSTANCE method, which an implicit-self method
-// is: the receiver is what it lacks a spelling for, not what it lacks.
+// 24. An explicit-self method satisfies an instance interface requirement.
 #[test]
-fn lir_self_24_an_implicit_self_method_satisfies_an_interface() {
+fn lir_self_24_an_explicit_self_method_satisfies_an_interface() {
     assert_project_output(
         "interface Describes {
     fn describe(self) -> String;
@@ -511,7 +483,7 @@ fn lir_self_24_an_implicit_self_method_satisfies_an_interface() {
 
 class Ticket implements Describes {
     pub seat: i64;
-    pub fn describe() -> String { return \"seat \" + self.seat.to_string(); }
+    pub fn describe(self) -> String { return \"seat \" + self.seat.to_string(); }
 }
 
 fn spoken() -> String {
@@ -524,27 +496,26 @@ fn main() { println(spoken()); }",
     );
 }
 
-// 25. Both spellings in one class: the explicit `self` is the legacy form and
-// has to keep working beside the implicit one.
+// 25. Multiple explicit receiver methods coexist in one class.
 #[test]
-fn lir_self_25_both_receiver_spellings_in_one_class() {
+fn lir_self_25_multiple_receivers_in_one_class() {
     assert_project_output(
         "class Mixed {
     pub v: i64;
-    pub fn spelled(self) -> i64 { return self.v; }
-    pub fn unspelled() -> i64 { return self.v + 1; }
+    pub fn first(self) -> i64 { return self.v; }
+    pub fn second(self) -> i64 { return self.v + 1; }
 }
 
 fn main() {
     let m = new Mixed(7);
-    println(m.spelled());
-    println(m.unspelled());
+    println(m.first());
+    println(m.second());
 }",
         "7\n8\n",
     );
 }
 
-// 26. An inherited field through an implicit receiver: the receiver's type is
+// 26. An inherited field through an explicit receiver: the receiver's type is
 // the class the body is declared in, so the base's slots are in scope.
 #[test]
 fn lir_self_26_a_subclass_body_reads_an_inherited_field() {
@@ -554,7 +525,7 @@ fn lir_self_26_a_subclass_body_reads_an_inherited_field() {
 }
 
 class Kid extends Base {
-    pub fn doubled() -> i64 { return self.n * 2; }
+    pub fn doubled(self) -> i64 { return self.n * 2; }
 }
 
 fn main() { println(new Kid(21).doubled()); }",
@@ -562,14 +533,13 @@ fn main() { println(new Kid(21).doubled()); }",
     );
 }
 
-// 27. The other half of the receiver defect: an implicit-self method had NO
-// lowered IR at all, so the log is what shows it now has one.
+// 27. Receiver methods are compiled from lowered IR.
 #[test]
-fn lir_self_27_every_implicit_body_is_logged_as_walker_compiled() {
+fn lir_self_27_every_receiver_body_is_logged_as_walker_compiled() {
     let src = "class Counter {
     pub value: i64;
-    pub fn get() -> i64 { return self.value; }
-    pub fn plus(n: i64) -> i64 { return self.value + n; }
+    pub fn get(self) -> i64 { return self.value; }
+    pub fn plus(self, n: i64) -> i64 { return self.value + n; }
 }
 
 fn main() {

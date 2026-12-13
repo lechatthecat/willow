@@ -1,30 +1,29 @@
 use super::super::support::*;
 
 // ---------------------------------------------------------------------------
-// Static members + implicit self — static member support Stage 1 (static fn + implicit
-// self). `static fn` is class-level (called `Type::m(...)`, no `self`); a plain
-// `fn` is an instance method whose `self` is implicit (no `self` parameter).
+// Static members and explicit instance receivers. Static methods have no
+// receiver and are called with `Type::m(...)`; instance methods declare `self`.
 //
 //  1. static fn returns a value, called via Type::method
 //  2. static fn with multiple args
 //  3. static fn calls another static fn on the same class
 //  4. static fn called via `Self::` inside an instance method
 //  5. static factory returns a class instance
-//  6. implicit self reads an instance field
-//  7. implicit self method takes extra params
-//  8. implicit self mutates an instance field
-//  9. implicit self calls another instance method
+//  6. explicit self reads an instance field
+//  7. explicit self method takes extra params
+//  8. explicit self mutates an instance field
+//  9. explicit self calls another instance method
 // 10. static fn returns bool
 // 11. static fn returns f64
 // 12. static fn returns String (GC-managed result)
-// 13. implicit-self String field roundtrips (no explicit self param)
-// 14. legacy explicit `self` still compiles (migration compatibility)
+// 13. explicit-self String field roundtrips (explicit self param)
+// 14. explicit `self` remains the receiver syntax
 // 15. static and instance methods coexist in one class
 // 16. `self` in a static method is rejected (E0550)
 // 17. explicit `self` on a `static fn` is a parse error (E0550)
 // 18. static method called with `.` is rejected (E0835)
 // 19. instance method called with `::` is rejected (E0835)
-// 20. GC stress: implicit-self String field survives collection
+// 20. GC stress: explicit-self String field survives collection
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -80,7 +79,7 @@ class Counter {
     }
     value: i64;
     pub static fn make(value: i64) -> Counter { return new Counter(value); }
-    pub fn clone_plus(n: i64) -> i64 {
+    pub fn clone_plus(self, n: i64) -> i64 {
         let next = Self::make(self.value + n);
         return next.value;
     }
@@ -102,7 +101,7 @@ fn test_static_members_05_static_factory_returns_instance() {
 class Counter {
     value: i64;
     pub static fn start(at: i64) -> Counter { return new Counter(at); }
-    pub fn get() -> i64 { return self.value; }
+    pub fn get(self) -> i64 { return self.value; }
 }
 fn main() {
     let c = Counter::start(40);
@@ -115,7 +114,7 @@ fn main() {
 }
 
 #[test]
-fn test_static_members_06_implicit_self_reads_field() {
+fn test_static_members_06_explicit_self_reads_field() {
     let (out, ok) = compile_and_run(
         r#"
 class User {
@@ -123,7 +122,7 @@ class User {
         self.name = name;
     }
     name: String;
-    pub fn getName() -> String { return self.name; }
+    pub fn getName(self) -> String { return self.name; }
 }
 fn main() {
     let u = new User("John");
@@ -136,7 +135,7 @@ fn main() {
 }
 
 #[test]
-fn test_static_members_07_implicit_self_with_params() {
+fn test_static_members_07_explicit_self_with_params() {
     let (out, ok) = compile_and_run(
         r#"
 class Counter {
@@ -144,7 +143,7 @@ class Counter {
         self.value = value;
     }
     value: i64;
-    pub fn plus(n: i64) -> i64 { return self.value + n; }
+    pub fn plus(self, n: i64) -> i64 { return self.value + n; }
 }
 fn main() {
     let c = new Counter(40);
@@ -157,7 +156,7 @@ fn main() {
 }
 
 #[test]
-fn test_static_members_08_implicit_self_mutates_field() {
+fn test_static_members_08_explicit_self_mutates_field() {
     let (out, ok) = compile_and_run(
         r#"
 class Counter {
@@ -165,8 +164,8 @@ class Counter {
         self.value = value;
     }
     value: i64;
-    pub fn bump() { self.value = self.value + 1; }
-    pub fn get() -> i64 { return self.value; }
+    pub fn bump(self) { self.value = self.value + 1; }
+    pub fn get(self) -> i64 { return self.value; }
 }
 fn main() {
     let c = new Counter(0);
@@ -181,7 +180,7 @@ fn main() {
 }
 
 #[test]
-fn test_static_members_09_implicit_self_calls_instance_method() {
+fn test_static_members_09_explicit_self_calls_instance_method() {
     let (out, ok) = compile_and_run(
         r#"
 class Counter {
@@ -189,8 +188,8 @@ class Counter {
         self.value = value;
     }
     value: i64;
-    pub fn get() -> i64 { return self.value; }
-    pub fn doubled() -> i64 { return self.get() + self.get(); }
+    pub fn get(self) -> i64 { return self.value; }
+    pub fn doubled(self) -> i64 { return self.get() + self.get(); }
 }
 fn main() {
     let c = new Counter(21);
@@ -245,7 +244,7 @@ fn main() { println(Greeter::hello()); }
 }
 
 #[test]
-fn test_static_members_13_implicit_self_string_field() {
+fn test_static_members_13_explicit_self_string_field() {
     let (out, ok) = compile_and_run(
         r#"
 class User {
@@ -253,7 +252,7 @@ class User {
         self.name = name;
     }
     name: String;
-    pub fn shout() -> String { return self.name + "!"; }
+    pub fn shout(self) -> String { return self.name + "!"; }
 }
 fn main() {
     let u = new User("Ada");
@@ -266,7 +265,7 @@ fn main() {
 }
 
 #[test]
-fn test_static_members_14_legacy_explicit_self_still_compiles() {
+fn test_static_members_14_explicit_receiver_still_compiles() {
     // Migration compatibility: an explicit `self` parameter on an instance
     // method is still accepted in Stage 1.
     let (out, ok) = compile_and_run(
@@ -297,7 +296,7 @@ class Adder {
         self.base = base;
     }
     base: i64;
-    pub fn add_base(n: i64) -> i64 { return self.base + n; }
+    pub fn add_base(self, n: i64) -> i64 { return self.base + n; }
     pub static fn pure(a: i64, b: i64) -> i64 { return a + b; }
 }
 fn main() {
@@ -364,7 +363,7 @@ fn test_static_members_19_instance_called_with_colon_rejected() {
         r#"
 class Box {
     v: i64;
-    pub fn get() -> i64 { return self.v; }
+    pub fn get(self) -> i64 { return self.v; }
 }
 fn main() {
     println(Box::get());
@@ -375,8 +374,8 @@ fn main() {
 }
 
 #[test]
-fn test_static_members_20_implicit_self_gc_stress() {
-    // Under GC-on-every-allocation, the implicit-self receiver and its String
+fn test_static_members_20_explicit_self_gc_stress() {
+    // Under GC-on-every-allocation, the explicit-self receiver and its String
     // field must stay rooted across the body's allocations.
     let (out, ok) = compile_and_run_gc_stress(
         r#"
@@ -385,7 +384,7 @@ class User {
         self.name = name;
     }
     name: String;
-    pub fn decorated() -> String { return "[" + self.name + "]"; }
+    pub fn decorated(self) -> String { return "[" + self.name + "]"; }
 }
 fn main() {
     let u = new User("x");
@@ -393,7 +392,7 @@ fn main() {
 }
 "#,
     );
-    assert!(ok, "implicit-self String field should survive GC stress");
+    assert!(ok, "explicit-self String field should survive GC stress");
     assert_eq!(out, "[x]\n");
 }
 
@@ -497,7 +496,7 @@ class Widget {
     }
     id: i64;
     pub static count: i64 = 3;
-    pub fn total() -> i64 { return self.id + Widget::count; }
+    pub fn total(self) -> i64 { return self.id + Widget::count; }
 }
 fn main() {
     let w = new Widget(39);
@@ -819,7 +818,7 @@ fn main() {
 
 #[test]
 fn test_static_mut_07_mutated_by_instance_method() {
-    let (out, ok) = compile_and_run(
+    let (out, ok) = compile_and_run_with_env(
         r#"
 class S {
     pub init(self, v: i64) {
@@ -827,7 +826,7 @@ class S {
     }
     v: i64;
     pub static mut n: i64 = 0;
-    pub fn record() { S::n = self.v; }
+    pub fn record(self) { S::n = self.v; }
 }
 fn main() {
     let s = new S(7);
@@ -835,8 +834,9 @@ fn main() {
     println(S::n);
 }
 "#,
+        &[("WILLOW_WORKERS", "1")],
     );
-    assert!(ok);
+    assert!(ok, "{out}");
     assert_eq!(out, "7\n");
 }
 
@@ -1058,7 +1058,7 @@ fn main() { C::x = 2; }
 // 10. an inherited static mut is assignable through the subclass
 // 11. base and child each expose their own statics (non-virtual)
 // 12. two-level inheritance: grandchild reads a grandparent static
-// 13. interface instance method satisfied by an implicit-self method
+// 13. interface instance method satisfied by an explicit-self method
 // 14. interface default method (explicit self) still works
 // 15. private static is not accessible from outside (E0402)
 // 16. private static IS accessible from a same-class static method
@@ -1230,7 +1230,7 @@ fn main() { println(C::v); }
 }
 
 #[test]
-fn test_static_s4_13_interface_implicit_self_conformance() {
+fn test_static_s4_13_interface_explicit_self_conformance() {
     let (out, ok) = compile_and_run(
         r#"
 interface Named { fn name(self) -> String; }

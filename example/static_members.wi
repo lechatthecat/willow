@@ -1,9 +1,6 @@
-// Static methods and implicit `self` (static member support, Stage 1).
-//
-//   static fn  -> class-level method, called as `Type::method(...)`, no `self`.
-//   fn         -> instance method, called as `object.method()`; `self` is the
-//                 current instance and is available implicitly (no `self`
-//                 parameter is written).
+// Static methods use `static fn`; instance methods declare `self` first.
+// Call static methods as `Type::method(...)`, and instance methods as
+// `object.method(...)` without passing the receiver again.
 
 class Math {
     // Class-level helper: no receiver, called through the type name.
@@ -29,13 +26,12 @@ class Counter {
         return new Counter(value);
     }
 
-    // Instance methods use `self` implicitly — note there is no `self` in the
-    // parameter list.
-    pub fn get() -> i64 {
+    // Instance methods declare their receiver before user parameters.
+    pub fn get(self) -> i64 {
         return self.value;
     }
 
-    pub fn plus(n: i64) -> i64 {
+    pub fn plus(self, n: i64) -> i64 {
         return self.value + n;
     }
 }

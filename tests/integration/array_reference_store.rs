@@ -169,8 +169,8 @@ fn array_card_remembering_example_in_debug_release_stress_and_verification() {
 fn array_reference_store_bounds_panic_for_every_reference_kind() {
     let mut source = String::from(
         "import std::collections::Array;\n\
-         interface Shape { fn area() -> i64; }\n\
-         class Square implements Shape { pub side: i64; pub fn area() -> i64 { return self.side; } }\n\
+         interface Shape { fn area(self) -> i64; }\n\
+         class Square implements Shape { pub side: i64; pub fn area(self) -> i64 { return self.side; } }\n\
          fn main() {\n",
     );
     let mut expected = String::new();

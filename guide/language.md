@@ -96,6 +96,33 @@ The executable entry point has a process-exit convention: reaching the end of
 This convention belongs to the entry point; a function named `main` in an
 imported module owes its caller a result like any other function.
 
+## Classes and methods
+
+Every instance method declares bare `self` as its first parameter. This applies
+to class methods, interface declarations and default bodies, overrides and
+generic classes. Omitting it is an error (E0550), even when the body does not
+use the receiver. Calls supply the receiver before the dot, not as an argument.
+
+```willow
+interface Value { fn get(self) -> i64; }
+class Counter implements Value {
+    pub value: i64;
+    pub fn get(self) -> i64 { self.value }
+    pub fn add(self, amount: i64) { self.value += amount; }
+    pub static fn zero() -> Counter { new Counter(0) }
+}
+fn main() {
+    let counter = Counter::zero();
+    counter.add(3);
+    println(counter.get());
+}
+```
+
+For a class method without a receiver, write `static fn` and omit `self`.
+Using `self` in a static method's parameters or body is an error. Interfaces
+declare instance methods; static interface members are unsupported. The
+explicit receiver is also required on constructors: `init(self, ...)`.
+
 ## Reference arguments and storage permissions
 
 The parameter signature determines the callee's access. An `&mut T` parameter

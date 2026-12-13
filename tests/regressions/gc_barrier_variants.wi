@@ -2,10 +2,10 @@
 import std::collections::Array;
 import std::collections::Map;
 
-interface Shape extends Send { fn score() -> i64; }
+interface Shape extends Send { fn score(self) -> i64; }
 class Node implements Shape {
     pub value: i64;
-    pub fn score() -> i64 { return self.value; }
+    pub fn score(self) -> i64 { return self.value; }
 }
 class Holder { pub node: Node; }
 class Shared { pub static mut node: Node = new Node(0); }

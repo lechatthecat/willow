@@ -4,7 +4,7 @@
 pub open class Animal {
     name: String;
 
-    pub fn new(name: String) -> Animal {
+    pub fn new(self, name: String) -> Animal {
         return new Animal(name);
     }
 

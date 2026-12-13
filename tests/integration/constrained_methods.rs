@@ -5,9 +5,9 @@ fn constrained_methods_scalar_domains_execute() {
     let source = r#"
 class Box<T> {
     pub value: T;
-    pub fn render() -> String where T: i64 | f64 | bool | String { return self.value.to_string(); }
-    pub fn suffix(s: String) -> String where T: String { return self.value + s; }
-    pub fn get() -> T { return self.value; }
+    pub fn render(self) -> String where T: i64 | f64 | bool | String { return self.value.to_string(); }
+    pub fn suffix(self, s: String) -> String where T: String { return self.value + s; }
+    pub fn get(self) -> T { return self.value; }
 }
 fn main() {
     println(new Box<i64>(42).render());
@@ -32,13 +32,13 @@ fn main() {
 #[test]
 fn constrained_methods_validate_unused_alternatives_and_availability() {
     for source in [
-        "class Box<T> { pub value: T; pub fn f() -> String where T: String | i64 { return self.value + \"!\"; } } fn main() {}",
-        "class Box<T> { pub value: T; pub fn f() -> String where U: String { return \"x\"; } } fn main() {}",
-        "class Box<T> { pub value: T; pub fn f() -> String where T: String | String { return self.value; } } fn main() {}",
-        "class Box<T> { pub value: T; pub fn f() -> String where T: T { return \"x\"; } } fn main() {}",
-        "class Box { pub fn f() where T: i64 {} } fn main() {}",
-        "class Box<T> { pub value: T; pub fn f() -> String where T: String { return self.value; } } fn main() { println(new Box<i64>(1).f()); }",
-        "class Box<T> { pub value: T; pub fn f() -> String where T: String | i64 { return self.value.noSuchMethod(); } } fn main() {}",
+        "class Box<T> { pub value: T; pub fn f(self) -> String where T: String | i64 { return self.value + \"!\"; } } fn main() {}",
+        "class Box<T> { pub value: T; pub fn f(self) -> String where U: String { return \"x\"; } } fn main() {}",
+        "class Box<T> { pub value: T; pub fn f(self) -> String where T: String | String { return self.value; } } fn main() {}",
+        "class Box<T> { pub value: T; pub fn f(self) -> String where T: T { return \"x\"; } } fn main() {}",
+        "class Box { pub fn f(self) where T: i64 {} } fn main() {}",
+        "class Box<T> { pub value: T; pub fn f(self) -> String where T: String { return self.value; } } fn main() { println(new Box<i64>(1).f()); }",
+        "class Box<T> { pub value: T; pub fn f(self) -> String where T: String | i64 { return self.value.noSuchMethod(); } } fn main() {}",
     ] {
         assert!(expect_compile_error(source), "{source}");
     }
@@ -166,7 +166,7 @@ fn constrained_methods_imported_declarations_preserve_domains() {
             &[
                 (
                     "values.wi",
-                    "module values; pub class Display<T> { pub value: T; pub fn text() -> String where T: String { return self.value + \"!\"; } }",
+                    "module values; pub class Display<T> { pub value: T; pub fn text(self) -> String where T: String { return self.value + \"!\"; } }",
                 ),
                 ("main.wi", &main),
             ],

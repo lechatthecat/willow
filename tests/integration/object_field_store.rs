@@ -123,8 +123,8 @@ fn object_field_store_closure_enum_and_interface_owners_keep_heap_consistent() {
     // Closure environments, enum payloads and interface pairs are filtered
     // owners too; deletions and old-to-old stores must keep the heap valid.
     let source = r#"
-interface Shape { fn area() -> i64; }
-class Square implements Shape { pub side: i64; pub fn area() -> i64 { return self.side; } }
+interface Shape { fn area(self) -> i64; }
+class Square implements Shape { pub side: i64; pub fn area(self) -> i64 { return self.side; } }
 class Node { pub value: i64; }
 enum Slot { Empty, Full(Node) }
 class Holder { pub shape: Shape; pub slot: Slot; pub maybe: Option<Node>; }

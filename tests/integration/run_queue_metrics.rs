@@ -49,7 +49,7 @@ fn run_queue_metrics_all_getters_are_typed_lowered_and_linked() {
 fn run_queue_metrics_expression_and_control_flow_contexts() {
     let source = r#"
 class Probe {
-    pub fn read() -> i64 { return sched_local_pushes(); }
+    pub fn read(self) -> i64 { return sched_local_pushes(); }
     pub static fn value() -> i64 { return sched_victim_locks(); }
 }
 fn identity(value: i64) -> i64 { return value; }

@@ -4,12 +4,12 @@
 import std::collections::Array;
 
 interface Shape {
-    fn area() -> i64;
+    fn area(self) -> i64;
 }
 
 class Square implements Shape {
     pub side: i64;
-    pub fn area() -> i64 { return self.side * self.side; }
+    pub fn area(self) -> i64 { return self.side * self.side; }
 }
 
 class Holder {

@@ -388,8 +388,8 @@ fn main() {
 #[test]
 fn gc_enum_payload_14_an_interface_typed_payload() {
     assert_rooted(
-        "interface Greeter { fn hello() -> String; }
-class Dog implements Greeter { pub fn hello() -> String { return \"woof\"; } }
+        "interface Greeter { fn hello(self) -> String; }
+class Dog implements Greeter { pub fn hello(self) -> String { return \"woof\"; } }
 enum Held { One(Greeter), None }
 fn build(i: i64) -> Held { return Held::One(new Dog()); }
 fn main() {
@@ -407,10 +407,10 @@ fn main() {
 }
 
 #[test]
-fn gc_enum_interface_payload_dispatch_without_self_with_conditional_argument() {
+fn gc_enum_interface_payload_dispatch_with_self_and_conditional_argument() {
     assert_rooted(
-        "interface Greeter { fn hello(n: i64) -> String; }
-class Dog implements Greeter { pub fn hello(n: i64) -> String { return n.to_string(); } }
+        "interface Greeter { fn hello(self, n: i64) -> String; }
+class Dog implements Greeter { pub fn hello(self, n: i64) -> String { return n.to_string(); } }
 enum Held { One(Greeter), None }
 fn build() -> Held { return Held::One(new Dog()); }
 fn choose(g: Greeter, yes: bool) -> String { return g.hello(yes ? 17 : 23); }
