@@ -101,6 +101,8 @@ pub(super) struct BodyState {
     /// Calls written with `spawn`: only their arguments cross a task
     /// boundary. Unallocated in a body without `spawn`.
     pub(super) spawned_calls: IdSet<ExprId>,
+    pub(super) local_executor_depth: u32,
+    pub(super) local_spawned_calls: IdSet<ExprId>,
     /// Spawn arguments already checked against a resolved parameter contract.
     /// The common expression tail checks all remaining specialized call paths.
     pub(super) checked_spawn_captures: IdSet<ExprId>,
@@ -165,6 +167,8 @@ impl Default for BodyState {
             current_class: None,
             self_interface: None,
             spawned_calls: Default::default(),
+            local_executor_depth: 0,
+            local_spawned_calls: Default::default(),
             checked_spawn_captures: Default::default(),
             call_targets: Default::default(),
             implicit_display_span: None,

@@ -408,6 +408,7 @@ impl TypeChecker {
         let previous_effect_callable =
             std::mem::replace(&mut self.local.current_effect_callable, lambda_callable);
         let saved_lexical = std::mem::take(&mut self.local.lexical_block_depth);
+        let saved_local_executor = std::mem::take(&mut self.local.local_executor_depth);
         let saved_loop = std::mem::take(&mut self.local.loop_depth);
         let saved_lock = std::mem::take(&mut self.local.lock_depth);
         // A lambda written in a constructor is not the constructor: its own
@@ -421,6 +422,10 @@ impl TypeChecker {
         );
         // Block lambdas check statements directly for return inference, so
         // they do not pass through check_block_scope's root ownership audit.
+        self.check_local_task_uses(match &l.body {
+            LambdaBody::Expr(expr) => crate::parser::iter::AstEvent::Expr(expr),
+            LambdaBody::Block(block) => crate::parser::iter::AstEvent::Block(block),
+        });
         self.check_transfer_ownership(match &l.body {
             LambdaBody::Expr(expr) => crate::parser::iter::AstEvent::Expr(expr),
             LambdaBody::Block(block) => crate::parser::iter::AstEvent::Block(block),
@@ -444,6 +449,7 @@ impl TypeChecker {
         self.local.current_capture_declarations = capture_declarations;
         self.local.array_access.lambda_depth -= 1;
         self.local.lexical_block_depth = saved_lexical;
+        self.local.local_executor_depth = saved_local_executor;
         self.local.loop_depth = saved_loop;
         self.local.lock_depth = saved_lock;
         self.local.in_constructor = saved_constructor;
@@ -674,6 +680,9 @@ impl TypeChecker {
         let mut markers = super::send_sync::MarkerCache::default();
         self.local.capture_flow.captures.remove(&l.span);
         for capture in &captures {
+            if super::local_tasks::contains_local_task(&capture.ty) {
+                self.local_task_escape(capture.declaration_span);
+            }
             // A sibling lambda can promote this binding to a shared cell,
             // even if this lambda only reads it and is checked first.
             let mutable = capture.mutable

@@ -116,7 +116,9 @@ impl TypeChecker {
             return;
         }
         self.local.checked_spawn_captures.insert(call);
-        self.check_async_capture(params, args);
+        if !self.local.local_spawned_calls.contains(&call) {
+            self.check_async_capture(params, args);
+        }
         for (param, arg) in params.iter().zip(args) {
             if matches!(param.mode, ParamMode::Reference { .. })
                 && matches!(arg.mode, CallArgMode::Reference { .. })
@@ -2469,6 +2471,9 @@ impl TypeChecker {
     pub(super) fn note_spawned_call(&mut self, call: ExprId, spawn: Option<Span>) {
         if spawn.is_some() {
             self.local.spawned_calls.insert(call);
+            if self.local.local_executor_depth > 0 {
+                self.local.local_spawned_calls.insert(call);
+            }
         }
     }
 
@@ -2504,6 +2509,9 @@ impl TypeChecker {
         if self.error_generation != generation {
             // The call itself failed; its own error says why.
             return Self::error_type();
+        }
+        if self.local.local_spawned_calls.contains(&id) {
+            return crate::semantic::builtin_types::BuiltinTypeId::LocalTask.apply(vec![ty]);
         }
         if !self.local.checked_spawn_captures.contains(&id) {
             use crate::semantic::builtin_types::BuiltinTypeId as B;
@@ -2677,10 +2685,11 @@ impl TypeChecker {
                     format!("spawned task `{}` is never used", stmt.name),
                 )
                 .with_label(Label::primary(stmt.span, "task bound here and never read"))
-                .with_help(format!(
-                    "join it with `{}.join()`, or write `spawn f(args);` without `let` to detach it on purpose",
-                    stmt.name
-                )),
+                .with_help(if self.local.local_spawned_calls.contains(&stmt.init.id()) {
+                    format!("join it with `{}.join()` to await its result; unfinished local tasks are cancelled and drained at block exit", stmt.name)
+                } else {
+                    format!("join it with `{}.join()`, or write `spawn f(args);` without `let` to detach it on purpose", stmt.name)
+                }),
             );
         }
     }

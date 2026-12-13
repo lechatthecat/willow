@@ -483,7 +483,9 @@ pub fn is_overflow_checked_unary(op: &UnaryOp, operand: &LirOperand, ty: &Type) 
 /// when the call is spawned.
 fn call_destination(spawn: bool, result: &Type, destination: &Type) -> bool {
     if spawn {
-        builtin_types::unary_arg(destination, Builtin::Task) == Some(result)
+        builtin_types::unary_arg(destination, Builtin::Task)
+            .or_else(|| builtin_types::unary_arg(destination, Builtin::LocalTask))
+            == Some(result)
     } else {
         destination == result
     }
@@ -548,9 +550,9 @@ impl LirRvalue {
             Self::CaptureArrayOwner { .. } => false,
             Self::ReferenceDebug { argument, .. } => destination.ty == Type::Void && matches!(argument, LirOperand::Reference { .. }) && argument.ty(locals).is_some(),
             Self::Use(operand) => plain_ty(operand) == Some(&destination.ty),
-            Self::StartTask { args, params, output, .. } => matches!(&destination.ty, Type::Generic(name, payloads) if builtin_types::resolve_name(name) == Some(Builtin::Task) && payloads == std::slice::from_ref(output)) && args.len() == params.len() && args.iter().zip(params).all(|(arg, param)| arg.ty(locals).as_ref() == Some(param)),
+            Self::StartTask { args, params, output, .. } => matches!(&destination.ty, Type::Generic(name, payloads) if matches!(builtin_types::resolve_name(name), Some(Builtin::Task | Builtin::LocalTask)) && payloads == std::slice::from_ref(output)) && args.len() == params.len() && args.iter().zip(params).all(|(arg, param)| arg.ty(locals).as_ref() == Some(param)),
             Self::JoinTask { task, result_ty, cancel_aware, result } => destination.ty == *result
-                && plain_ty(task).is_some_and(|task| builtin_types::unary_arg(task, Builtin::Task) == Some(result_ty))
+                && plain_ty(task).is_some_and(|task| builtin_types::task_output(task) == Some(result_ty))
                 && *result == if *cancel_aware { Builtin::Result.apply(vec![result_ty.clone(), Builtin::Cancelled.apply(vec![])]) } else { result_ty.clone() },
             Self::AwaitFuture { future, result } => destination.ty == *result && matches!(plain_ty(future), Some(Type::Generic(name, payloads)) if builtin_types::resolve_name(name) == Some(Builtin::Future) && payloads == std::slice::from_ref(result)),
             Self::SelectIdleWait { deadlines, quiescent } => destination.ty == Type::Bool && plain_ty(quiescent) == Some(&Type::Bool) && deadlines.iter().all(|operand| plain_ty(operand) == Some(&Type::I64)),

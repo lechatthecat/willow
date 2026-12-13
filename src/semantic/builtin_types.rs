@@ -30,6 +30,7 @@ pub enum BuiltinTypeId {
     Option,
     Result,
     Task,
+    LocalTask,
     TaskResult,
     Future,
     JoinHandle,
@@ -57,6 +58,7 @@ impl BuiltinTypeId {
             Self::Option => "Option",
             Self::Result => "Result",
             Self::Task => "Task",
+            Self::LocalTask => "LocalTask",
             Self::TaskResult => "TaskResult",
             Self::Future => "Future",
             Self::JoinHandle => "JoinHandle",
@@ -84,6 +86,7 @@ impl BuiltinTypeId {
             "Option" => Self::Option,
             "Result" => Self::Result,
             "Task" => Self::Task,
+            "LocalTask" => Self::LocalTask,
             "TaskResult" => Self::TaskResult,
             "Future" => Self::Future,
             "JoinHandle" => Self::JoinHandle,
@@ -162,6 +165,16 @@ pub fn is<N: TypeName>(ty: &Type<N>, id: BuiltinTypeId) -> bool {
 pub fn unary_arg<N: TypeName>(ty: &Type<N>, id: BuiltinTypeId) -> Option<&Type<N>> {
     let resolved = resolve(ty)?;
     (resolved.id == id && resolved.args.len() == 1).then(|| &resolved.args[0])
+}
+
+/// Joinable handles share a frame ABI, but retain distinct transfer rules.
+pub fn task_output<N: TypeName>(ty: &Type<N>) -> Option<&Type<N>> {
+    let resolved = resolve(ty)?;
+    (matches!(
+        resolved.id,
+        BuiltinTypeId::Task | BuiltinTypeId::LocalTask | BuiltinTypeId::JoinHandle
+    ) && resolved.args.len() == 1)
+        .then(|| &resolved.args[0])
 }
 
 pub fn binary_args<N: TypeName>(ty: &Type<N>, id: BuiltinTypeId) -> Option<(&Type<N>, &Type<N>)> {

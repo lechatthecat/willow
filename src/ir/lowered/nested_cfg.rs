@@ -16,6 +16,7 @@ struct NestedCfg<'b, 'e, 'r> {
     values: Vec<HirExpr>,
     references: std::collections::HashMap<*const HirExpr, LirOperand>,
     control_flow: std::collections::HashSet<*const HirExpr>,
+    local_spawns: std::collections::HashSet<Span>,
 }
 
 pub(super) fn lower(builder: &mut Builder, value: &HirExpr) -> Option<HirExpr> {
@@ -134,9 +135,9 @@ enum Work<'a> {
     },
 }
 
-fn call_result_type(result: &Type, spawn: bool) -> Type {
+fn call_result_type(result: &Type, spawn: bool, local: bool) -> Type {
     if spawn {
-        B::Task.apply(vec![result.clone()])
+        (if local { B::LocalTask } else { B::Task }).apply(vec![result.clone()])
     } else {
         result.clone()
     }
@@ -237,6 +238,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             resolution: builder.resolution,
             builder,
             control_flow,
+            local_spawns: Default::default(),
             pending: vec![Work::Eval {
                 expr: value,
                 place: false,
@@ -798,6 +800,9 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
     /// evaluates the invocation itself. Reuse the ordinary call planners with
     /// an explicit publication mode, including their receiver/reference snapshots.
     fn schedule_spawn(&mut self, expr: &'e HirExpr, call: &'e HirExpr) -> Option<bool> {
+        if builtin_types::unary_arg(&expr.ty, B::LocalTask).is_some() {
+            self.local_spawns.insert(call.span);
+        }
         if self.schedule(call, true)? {
             return Some(true);
         }
@@ -1118,7 +1123,11 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                     result: signature.return_type.clone(),
                 }
             },
-            call_result_type(&signature.return_type, spawn),
+            call_result_type(
+                &signature.return_type,
+                spawn,
+                self.local_spawns.contains(&span),
+            ),
             span,
             "call_result",
         );
@@ -1144,7 +1153,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 arg_types,
                 result: expr.ty.clone(),
             },
-            call_result_type(&expr.ty, spawn),
+            call_result_type(&expr.ty, spawn, self.local_spawns.contains(&expr.span)),
             expr.span,
             "static_result",
         );
@@ -1222,7 +1231,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         let local_name = self.builder.synthetic_name("indirect_result");
         let local = self.builder.declare_local(
             local_name,
-            call_result_type(&result, spawn),
+            call_result_type(&result, spawn, self.local_spawns.contains(&span)),
             None,
             LocalOptions {
                 synthetic: true,
@@ -1314,7 +1323,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         let name = self.builder.synthetic_name("method_result");
         let local = self.builder.declare_local(
             name,
-            call_result_type(&expr.ty, spawn),
+            call_result_type(&expr.ty, spawn, self.local_spawns.contains(&expr.span)),
             None,
             LocalOptions {
                 synthetic: true,

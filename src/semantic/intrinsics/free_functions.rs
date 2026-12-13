@@ -25,6 +25,8 @@ macro_rules! free_builtins {
 }
 
 free_builtins! {
+    LocalExecutorEnter => ("$local_executor_enter", Some(rt::willow_local_executor_enter), Bool),
+    LocalExecutorExit => ("$local_executor_exit", Some(rt::willow_local_executor_exit), Void),
     Format => ("format", None, String),
     Panic => ("panic", None, Never),
     Recover => ("recover", None, Void),
@@ -142,6 +144,11 @@ mod tests {
     fn builtin_name_resolution_each_builtin_and_arity() {
         for &builtin in FreeBuiltin::ALL {
             let name = builtin.name();
+            // Compiler-inserted local scope entries are covered through the
+            // source `local {}` parser and execution tests, never raw `$` calls.
+            if name.starts_with('$') {
+                continue;
+            }
             let args = match builtin {
                 FreeBuiltin::Format => "\"{}\", 42",
                 FreeBuiltin::Panic => "\"stop\"",

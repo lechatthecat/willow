@@ -672,6 +672,9 @@ mod alloc_effects_tests {
         rt::willow_frame_resume,
         rt::willow_frame_unwind,
         rt::willow_frame_spawn,
+        rt::willow_frame_spawn_local,
+        rt::willow_local_executor_enter,
+        rt::willow_local_executor_exit,
         // Task waits: a park can run a collection while this task is off-CPU.
         rt::willow_select_park,
         rt::willow_task_join,

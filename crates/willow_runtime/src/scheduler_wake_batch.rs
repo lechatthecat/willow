@@ -7,6 +7,8 @@ use crate::diagnostic_settings::StressKind;
 pub(crate) struct WakeBatchScratch {
     grouped: Vec<RuntimeTaskId>,
     pub(crate) enqueued: Vec<RuntimeTaskId>,
+    // Unallocated for ordinary batches; local tasks never enter a stealable lane.
+    pinned: Vec<(usize, RuntimeTaskId)>,
     /// Owners whose reservations must be released, including cancel requests
     /// outside cancellation cleanup. Cancellation still receives its wake.
     pub(crate) terminal: Vec<RuntimeTaskId>,
@@ -22,6 +24,7 @@ impl ShardedTaskTable {
         scratch: &mut WakeBatchScratch,
     ) {
         scratch.enqueued.clear();
+        scratch.pinned.clear();
         scratch.terminal.clear();
         scratch.shard_locks.observe_mut(|count| *count = 0);
         scratch.queue_batches.observe_mut(|count| *count = 0);
@@ -89,7 +92,11 @@ impl ShardedTaskTable {
                 let state = task.state.load();
                 let eligible = channel_owner_eligible_snapshot(task, state);
                 if outcome == WakeOutcome::Enqueue {
-                    scratch.enqueued.push(id);
+                    if let Some(worker) = task.local_worker() {
+                        scratch.pinned.push((worker, id));
+                    } else {
+                        scratch.enqueued.push(id);
+                    }
                 }
                 if outcome == WakeOutcome::Terminal || !eligible {
                     scratch.terminal.push(id);
@@ -101,10 +108,14 @@ impl ShardedTaskTable {
                 }
             }
         }
+        scratch.queue_batches.observe_mut(|count| {
+            *count = usize::from(!scratch.enqueued.is_empty()) + scratch.pinned.len();
+        });
         run_queues.push_woken_batch(&scratch.enqueued);
-        scratch
-            .queue_batches
-            .observe_mut(|count| *count = usize::from(!scratch.enqueued.is_empty()));
+        for &(worker, id) in &scratch.pinned {
+            run_queues.push_pinned(worker, id);
+            scratch.enqueued.push(id);
+        }
         // wake() only exits BlockedSyscall; it never enters it. All affected
         // shards remain locked, so the aggregate decrement is equivalent to
         // per-task reconcile_blocked_transition, after the same publication edge.
@@ -129,6 +140,7 @@ fn wake_tasks_outcome_in(
 pub(crate) fn wake_channel_owners(ids: &[u64], scratch: &mut WakeBatchScratch) {
     if ids.is_empty() {
         scratch.enqueued.clear();
+        scratch.pinned.clear();
         scratch.terminal.clear();
         return;
     }

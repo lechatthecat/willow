@@ -658,7 +658,10 @@ impl LirTypeCtx<'_> {
             //.
             Type::Generic(_, args)
                 if builtin_types::resolve(ty).is_some_and(|resolved| {
-                    matches!(resolved.id, B::Task | B::JoinHandle | B::TaskResult)
+                    matches!(
+                        resolved.id,
+                        B::Task | B::LocalTask | B::JoinHandle | B::TaskResult
+                    )
                 }) =>
             {
                 matches!(args.as_slice(), [result] if self.supported_type_inner(result, open))

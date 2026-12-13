@@ -490,12 +490,9 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                 id @ (crate::semantic::intrinsics::Intrinsic::TaskJoin
                 | crate::semantic::intrinsics::Intrinsic::TaskJoinResult),
             )) => {
-                let result_ty = crate::semantic::builtin_types::unary_arg(
-                    &call.object.ty,
-                    crate::semantic::builtin_types::BuiltinTypeId::Task,
-                )
-                .cloned()
-                .expect("a checked join receiver is a Task");
+                let result_ty = crate::semantic::builtin_types::task_output(&call.object.ty)
+                    .cloned()
+                    .expect("a checked join receiver is a Task");
                 let cancel_aware = id == crate::semantic::intrinsics::Intrinsic::TaskJoinResult;
                 return self.join_awaited(node, receiver, result_ty, cancel_aware);
             }

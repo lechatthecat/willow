@@ -154,6 +154,12 @@ impl TypeChecker {
     fn stmt_diverges(&self, stmt: &Stmt) -> bool {
         match stmt {
             Stmt::Return(_) => true,
+            Stmt::If(s)
+                if matches!(&s.cond.kind,
+                ExprKind::Call { data } if data.callee == "$local_executor_enter") =>
+            {
+                self.block_diverges(&s.then_block)
+            }
             Stmt::If(s) => match &s.else_block {
                 Some(else_block) => {
                     self.block_diverges(&s.then_block) && self.block_diverges(else_block)

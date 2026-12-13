@@ -193,9 +193,11 @@ fn lower_expr_inner(
 ) -> Result<HirExpr, Diagnostic> {
     if let Some(spawn) = expr.spawn_keyword() {
         // `spawn call` is typed `Task<T>`; the started call itself is `T`.
-        let call_type = checked_type
-            .as_ref()
-            .and_then(|ty| builtin_types::unary_arg(ty, B::Task).cloned());
+        let call_type = checked_type.as_ref().and_then(|ty| {
+            builtin_types::unary_arg(ty, B::Task)
+                .or_else(|| builtin_types::unary_arg(ty, B::LocalTask))
+                .cloned()
+        });
         let call = match expr {
             Expr {
                 kind: ExprKind::Call { data: c },

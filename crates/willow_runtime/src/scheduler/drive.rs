@@ -1180,7 +1180,10 @@ fn claim_ready_with_handoff(
         if shared.is_some_and(|state| state.stop.load(Ordering::Acquire)) {
             drop(claim_guard);
             // The queue token is still set because no claim occurred.
-            queues.push_global(id);
+            match tasks.with(id, |task| task.local_worker()).flatten() {
+                Some(worker) => queues.push_pinned(worker, id),
+                None => queues.push_global(id),
+            }
             return None;
         }
         let claim = tasks

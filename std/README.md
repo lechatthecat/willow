@@ -461,6 +461,46 @@ TCP with numeric `IP:port` addresses (no DNS lookup).
 
 ## Concurrency types
 
+### Local tasks
+
+`local { ... }` creates a lexical executor on the calling task's current
+worker. Within that block, `spawn f(args)` returns `LocalTask<T>` and may
+capture non-Send values, including mutable closures and unsynchronized objects.
+The worker is fixed before publication; other workers cannot steal these tasks.
+The executor works with any configured worker count. Ordinary calls run in the
+current task, and `spawn` outside a local block keeps its usual Send checks.
+A called function or lambda opens its own `local` block when it needs local spawning.
+
+```willow
+fn main() {
+    let mut count = 40;
+    let increment = || { count = count + 1; return count; };
+    local {
+        let task: LocalTask<i64> = spawn increment();
+        println(task.join());
+    }
+}
+```
+
+Local handles support `join()`, `join_result()`, `cancel()` and `is_cancelled()`.
+Joins park the caller cooperatively so its worker can run the child. A handle
+may be bound or aliased inside the block, but cannot be returned, captured by a
+closure, stored in an aggregate, or passed to a function, Channel, task group,
+generic or foreign API. Local handles cannot convert to `Task<T>`. Joined
+results obey their own Send/Sync rules; joining does not make a non-Send result
+transferable.
+
+Every block exit, including `return`, `break`, `continue`, panic and caller
+cancellation, cancels and drains unfinished local children before releasing the
+scope. Join children explicitly to ensure their normal work completes. An
+unrecovered child panic follows the ordinary process-fatal task policy. Nested
+blocks drain their own children. The calling task keeps its worker affinity
+until it terminates, including after the block, so surviving non-Send results
+stay on that owner. Local tasks can interleave; shared mutable updates that need
+transactional ordering still require explicit synchronization.
+
+See [local_tasks](../example/local_tasks.wi) for a runnable example.
+
 ### Task groups
 
 `import std::tasks::{group, GroupError};` provides
@@ -536,6 +576,7 @@ and conservation of the total.
 | Type | Construct | Methods |
 | --- | --- | --- |
 | `Channel<T>` | `Channel<T>::new()`, `Channel<T>::with_capacity(n)` | `send(v)`, `recv()`, `recv_opt()`, `close()` |
+| `LocalTask<T>` | `spawn f(args)` inside `local { ... }` | `join()`, `join_result()`, `cancel()`, `is_cancelled()`; lexical handles only |
 | `Task<T>`, `JoinHandle<T>` (same type) | `spawn f(args)` | `join()`, `join_result()`, `cancel()`, `is_cancelled()` |
 | `TaskScope` | `TaskScope::new()` | `add(task)`, `child()`, `cancel()`, `is_cancelled()`, `finish()`, `track(task)`, `next_index()` |
 | `std::tasks::Results<T>` | `Results<T>::group(callback)` | `add(task)`, `next()` |

@@ -334,6 +334,38 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         );
     }
 
+    pub(super) fn emit_lir_local_rvalue(
+        &mut self,
+        function: &LirFunction,
+        local: Option<LirLocalId>,
+        value: &crate::ir::lowered::LirRvalue,
+        span: Span,
+    ) -> cranelift_codegen::ir::Value {
+        use crate::ir::lowered::LirRvalue as R;
+        let starts = matches!(
+            value,
+            R::StartTask { .. }
+                | R::MethodCall { spawn: true, .. }
+                | R::StaticCall { spawn: true, .. }
+                | R::IndirectCall { spawn: true, .. }
+        );
+        let local_spawn = starts
+            && local.is_some_and(|id| {
+                crate::semantic::builtin_types::unary_arg(
+                    &function.locals[id.0 as usize].ty,
+                    crate::semantic::builtin_types::BuiltinTypeId::LocalTask,
+                )
+                .is_some()
+            });
+        self.suspension.local_spawn = local_spawn;
+        let result = self.emit_lir_rvalue(function, value, span);
+        self.suspension.local_spawn = false;
+        if local_spawn && !self.locals.terminated {
+            self.emit_value_runtime_call(rt::willow_frame_spawn_local, &[result]);
+        }
+        result
+    }
+
     pub(super) fn emit_lir_rvalue(
         &mut self,
         function: &LirFunction,

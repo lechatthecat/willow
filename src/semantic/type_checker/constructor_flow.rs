@@ -494,7 +494,13 @@ impl<'a, 'f> Graph<'a, 'f> {
                             .else_block
                             .as_ref()
                             .map_or(next, |b| self.block(b, next, flow));
-                        self.condition(&s.cond, yes, no, flow)
+                        if matches!(&s.cond.kind, ExprKind::Call { data } if data.callee == "$local_executor_enter")
+                        {
+                            // The synthetic executor guard always enters its body.
+                            self.expr(&s.cond, yes, flow)
+                        } else {
+                            self.condition(&s.cond, yes, no, flow)
+                        }
                     }
                     Stmt::While(s) => {
                         let body = self.block(

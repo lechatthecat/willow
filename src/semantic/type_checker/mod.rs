@@ -1797,6 +1797,17 @@ impl TypeChecker {
     /// uninstantiated `Type::Named` (so `Some(..)` failed to resolve against it)
     /// and handed the others to the walker, which rejected them as an ICE.
     fn check_type_argument_count(&mut self, name: &str, given: usize, span: Span) {
+        if B::from_name(name) == Some(B::LocalTask) && given != 1 {
+            self.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    ErrorCode::E0201,
+                    "LocalTask requires exactly one result type argument",
+                )
+                .with_label(Label::primary(span, "use LocalTask<T>")),
+            );
+            return;
+        }
         let (kind, params): (&str, Vec<String>) = if let Some(info) = self.symbols.lookup_enum(name)
         {
             ("enum", info.type_params.clone())
@@ -2687,7 +2698,7 @@ fn imported_class_info_from_decl(
 
 fn missing_builtin_type_arguments(name: &str) -> Option<&'static str> {
     match B::from_name(name) {
-        Some(B::Task) => Some("void"),
+        Some(B::Task | B::LocalTask) => Some("void"),
         Some(B::Map | B::FrozenMap) => Some("K, V"),
         Some(B::Result) => Some("T, E"),
         Some(
@@ -2981,6 +2992,7 @@ pub(super) fn bundled_storage_spelling(
     })
 }
 
+mod local_tasks;
 mod native_handles;
 
 mod output;

@@ -865,6 +865,8 @@ pub(super) fn flat_rvalue_supported(
             if callee.is_free_named("$contract_i64") { return matches!(params.as_slice(), [op, lhs, rhs] if *op == Type::I64 && lhs.integer_layout().is_some() && lhs == rhs && lhs == result); }
             if callee.is_free_named("$contract_check") { return params == &[Type::Bool, Type::I64] && *result == Type::Void; }
             let void_future = *result == Type::Void || builtin_types::unary_arg(result, B::Future) == Some(&Type::Void);
+            if callee.builtin() == Some(FreeBuiltin::LocalExecutorEnter) { return params.is_empty() && *result == Type::Bool; }
+            if callee.builtin() == Some(FreeBuiltin::LocalExecutorExit) { return params.is_empty() && *result == Type::Void; }
             if callee.builtin() == Some(FreeBuiltin::Sleep) { return params == &[Type::I64] && void_future; }
             if callee.builtin() == Some(FreeBuiltin::Yield) { return params.is_empty() && void_future; }
             if !params.is_empty() { return false; }

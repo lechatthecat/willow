@@ -607,6 +607,9 @@ runtime_abi_schema! {
     CONTINUATION; willow_frame_resume => ([Ptr, Ptr] -> Some(I32));
     CONTINUATION; willow_frame_unwind => ([Ptr] -> None);
     SUSPEND_ALLOC; willow_frame_spawn => ([Ptr] -> Some(I64));
+    SUSPEND_ALLOC; willow_frame_spawn_local => ([Ptr] -> Some(I64));
+    SUSPEND_ALLOC; willow_local_executor_enter => ([] -> Some(I8));
+    SUSPEND_ALLOC; willow_local_executor_exit => ([] -> None);
     NONE; willow_frame_status => ([Ptr] -> Some(I64));
     NONE; willow_frame_is_cancelled => ([Ptr] -> Some(I64));
     SUSPEND; willow_frame_await => ([Ptr, I64] -> Some(I32));

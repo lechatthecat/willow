@@ -367,6 +367,42 @@ impl Parser {
     }
 
     fn parse_stmt_inner(&mut self) -> Result<Stmt, Diagnostic> {
+        // `local` is contextual: existing calls and bindings retain their spelling.
+        // Desugar to the ordinary lexical cleanup protocol. The `$` names cannot
+        // be written by source and survive AST serialization and module loading.
+        if matches!(self.peek_kind(), TokenKind::Ident(name) if name == "local")
+            && matches!(self.peek_kind_at(1), TokenKind::LBrace)
+        {
+            let start = self.current_span();
+            self.advance();
+            let mut body = self.parse_block()?;
+            let call = |name: &str| Expr {
+                kind: ExprKind::Call {
+                    data: Box::new(CallExpr {
+                        callee: name.into(),
+                        type_args: Vec::new(),
+                        args: Vec::new(),
+                        spawn: None,
+                    }),
+                },
+                span: start,
+                id: ExprId::fresh(),
+            };
+            body.stmts.insert(
+                0,
+                Stmt::Defer(DeferStmt {
+                    body: DeferBody::Expr(call("$local_executor_exit")),
+                    span: start,
+                }),
+            );
+            let span = start.to(body.span);
+            return Ok(Stmt::If(IfStmt {
+                cond: call("$local_executor_enter"),
+                then_block: body,
+                else_block: None,
+                span,
+            }));
+        }
         match self.peek_kind().clone() {
             TokenKind::Let => self.parse_let(),
             TokenKind::Const => Err(self

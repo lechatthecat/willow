@@ -132,6 +132,7 @@ pub(crate) struct TaskOtherWaitLinks {
     ///
     waiters: WaitQueue<RuntimeTaskId>,
     completions: Vec<crate::cancellation::CompletionRegistration>,
+    local_scopes: Vec<Arc<crate::scheduler::local_executor::Scope>>,
     /// Tasks THIS task is registered on as a completion waiter — the reverse of
     /// `waiters`, mirroring `wait_channels`. Cancellation walks it to remove
     /// this task from those waiter lists in O(registered); without it a
@@ -171,6 +172,7 @@ impl TaskOtherWaitLinks {
     fn is_vacant(&self) -> bool {
         self.waiters.is_empty()
             && self.completions.is_empty()
+            && self.local_scopes.is_empty()
             && self.awaiting.is_empty()
             && self.lock_wait.is_none()
     }
@@ -315,7 +317,9 @@ pub struct RuntimeTask {
 // SAFETY: `RuntimeTask` is only moved between worker threads inside the global
 // scheduler mutex. Its raw frame pointer refers to a GC-managed async frame that
 // is kept alive by a runtime root while the task is pending/running; generated
-// code may move a task between workers only after the Send/Sync checks.
+// code may move a task between workers only after the Send/Sync checks. Local
+// task records contain identities/roots only; their frame callbacks and native
+// captures are accessed exclusively by the worker named by the persistent lease.
 unsafe impl Send for RuntimeTask {}
 
 impl RuntimeTask {
@@ -409,6 +413,29 @@ impl RuntimeTask {
                     .expect("vacant channel wait links were checked as present"),
             );
         }
+    }
+
+    pub(crate) fn local_worker(&self) -> Option<usize> {
+        self.worker_affinity
+            .as_ref()
+            .filter(|lease| lease.is_local_task())
+            .map(|lease| lease.worker())
+    }
+
+    pub(crate) fn local_scope(&self) -> Option<&Arc<crate::scheduler::local_executor::Scope>> {
+        self.wait.as_ref()?.local_scopes.last()
+    }
+
+    pub(crate) fn push_local_scope(&mut self, scope: Arc<crate::scheduler::local_executor::Scope>) {
+        self.wait_mut().local_scopes.push(scope);
+    }
+
+    pub(crate) fn pop_local_scope(
+        &mut self,
+    ) -> Option<Arc<crate::scheduler::local_executor::Scope>> {
+        let scope = self.wait.as_mut()?.local_scopes.pop();
+        self.release_wait_if_vacant();
+        scope
     }
 
     pub(crate) fn register_completion(

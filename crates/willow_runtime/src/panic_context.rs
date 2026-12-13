@@ -718,6 +718,48 @@ pub unsafe fn panic_info_column(info: *mut u8) -> i64 {
     unsafe { (*info.cast::<PanicInfoPayload>()).column }
 }
 
+/// A structured local-executor exit must drain its children even during unwind.
+/// Keep the original panic rooted, temporarily expose cancellation-cleanup
+/// semantics to the scheduler, then restore it before returning to generated code.
+pub(crate) struct LocalExecutorCleanup {
+    context: Arc<PanicContext>,
+    active: Vec<PanicRecord>,
+    defer_depth: u32,
+}
+impl LocalExecutorCleanup {
+    pub(crate) fn enter() -> Self {
+        let context = current_context().expect("local executor has a task context");
+        let (active, defer_depth) = {
+            let mut state = context.lock();
+            let state = state.get_or_insert_with(Box::default);
+            let active = std::mem::take(&mut state.active);
+            let depth = state.panic_defer_depth;
+            state.panic_defer_depth = depth.checked_add(1).expect("cleanup depth overflow");
+            context.active_depth.store(0, Ordering::Release);
+            (active, depth)
+        };
+        Self {
+            context,
+            active,
+            defer_depth,
+        }
+    }
+}
+impl Drop for LocalExecutorCleanup {
+    fn drop(&mut self) {
+        let mut state = self.context.lock();
+        let state = state.as_mut().expect("cleanup state remains installed");
+        if !state.active.is_empty() {
+            fatal_invariant("panic during local executor cleanup");
+        }
+        state.active = std::mem::take(&mut self.active);
+        state.panic_defer_depth = self.defer_depth;
+        self.context
+            .active_depth
+            .store(state.active.len(), Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

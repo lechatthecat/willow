@@ -193,6 +193,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         match intrinsic {
             TaskJoin | TaskJoinResult => {
                 let output = builtin_types::unary_arg(receiver_ty, B::Task)
+                    .or_else(|| builtin_types::unary_arg(receiver_ty, B::LocalTask))
                     .expect("validated task completion receiver");
                 self.emit_task_join(receiver, output, intrinsic == TaskJoinResult)
             }

@@ -258,7 +258,7 @@ pub(crate) struct WorkerAffinity<'a, O: AffinityObservation = RuntimeObservation
 
 impl<O: AffinityObservation> Drop for WorkerAffinity<'_, O> {
     fn drop(&mut self) {
-        self.registry.get().release(self.worker, self.count());
+        self.registry.get().release(self.worker(), self.count());
     }
 }
 
@@ -383,8 +383,18 @@ impl<O: AffinityObservation> WorkerAffinity<'_, O> {
         unsafe { &*self.count }
     }
 
+    // acquire bounds worker indices below usize::MAX >> BOUND_SHIFT, leaving
+    // this high bit unused. It extends the existing lease, not every task record.
+    const LOCAL: usize = 1usize << (usize::BITS - 1);
+
+    pub(crate) fn retain_for_local_task(&mut self) {
+        self.worker |= Self::LOCAL;
+    }
+    pub(crate) fn is_local_task(&self) -> bool {
+        self.worker & Self::LOCAL != 0
+    }
     pub(crate) fn worker(&self) -> usize {
-        self.worker
+        self.worker & !Self::LOCAL
     }
 }
 
@@ -426,6 +436,22 @@ mod tests {
                 .updates
                 .load(Ordering::Relaxed),
         )
+    }
+
+    #[test]
+    fn local_affinity_tag_preserves_worker_and_releases_registry() {
+        let registry = WorkerAffinities::<()>::default();
+        for worker in [0, 1, 1023] {
+            let mut lease = registry.acquire(worker);
+            assert!(!lease.is_local_task());
+            lease.retain_for_local_task();
+            lease.retain_for_local_task();
+            assert!(lease.is_local_task());
+            assert_eq!(lease.worker(), worker);
+            assert_eq!(registry.required_workers(), worker + 1);
+            drop(lease);
+            assert_eq!(registry.required_workers(), 0);
+        }
     }
 
     #[test]

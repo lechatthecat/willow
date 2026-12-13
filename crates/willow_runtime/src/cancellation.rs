@@ -211,7 +211,7 @@ impl Drop for ScopeCore {
 // The queue contains integer slots only. Frames remain owned by ScopeCore and
 // the typed collection. Weak registrations cannot keep an abandoned set alive.
 #[derive(Debug, Default)]
-struct CompletionQueue {
+pub(crate) struct CompletionQueue {
     state: Mutex<CompletionState>,
     #[cfg(test)]
     wait_gate: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
@@ -226,22 +226,37 @@ struct CompletionState {
 }
 
 #[derive(Debug)]
-pub(crate) struct CompletionRegistration {
-    queue: Weak<CompletionQueue>,
-    index: i64,
+pub(crate) enum CompletionRegistration {
+    Queue {
+        queue: Weak<CompletionQueue>,
+        index: i64,
+    },
+    Local {
+        scope: Weak<crate::scheduler::local_executor::Scope>,
+        id: u64,
+    },
 }
 
 impl CompletionRegistration {
     pub(crate) fn publish(self) {
-        if let Some(queue) = self.queue.upgrade() {
-            let waiter = {
-                let mut state = willow_abi::sync::recover_lock(queue.state.lock());
-                state.ready.push_back(self.index);
-                state.counts.observe_mut(|c| c[1] += 1);
-                state.waiter
-            };
-            if let Some(waiter) = waiter {
-                crate::scheduler::willow_sched_wake(waiter);
+        match self {
+            Self::Local { scope, id } => {
+                if let Some(scope) = scope.upgrade() {
+                    scope.completed(id);
+                }
+            }
+            Self::Queue { queue, index } => {
+                if let Some(queue) = queue.upgrade() {
+                    let waiter = {
+                        let mut state = willow_abi::sync::recover_lock(queue.state.lock());
+                        state.ready.push_back(index);
+                        state.counts.observe_mut(|c| c[1] += 1);
+                        state.waiter
+                    };
+                    if let Some(waiter) = waiter {
+                        crate::scheduler::willow_sched_wake(waiter);
+                    }
+                }
             }
         }
     }
@@ -849,7 +864,7 @@ pub unsafe extern "C" fn willow_task_scope_track(handle: *mut u8, frame: *mut u8
     };
     crate::scheduler::register_completion(
         id,
-        CompletionRegistration {
+        CompletionRegistration::Queue {
             queue: Arc::downgrade(&queue),
             index,
         },
@@ -1180,7 +1195,7 @@ mod tests {
                         if !batch {
                             assert_eq!(queue.poll(0), None);
                         }
-                        CompletionRegistration {
+                        CompletionRegistration::Queue {
                             queue: Arc::downgrade(&queue),
                             index: index as i64,
                         }
@@ -1230,7 +1245,7 @@ mod tests {
                 // still protects waiter installation. It cannot slip between.
                 assert!(queue.state.try_lock().is_err());
                 release.wait();
-                CompletionRegistration {
+                CompletionRegistration::Queue {
                     queue: Arc::downgrade(&queue),
                     index: 0,
                 }
@@ -1253,7 +1268,7 @@ mod tests {
                         queue.register();
                     }
                     for index in (0..k).rev() {
-                        CompletionRegistration {
+                        CompletionRegistration::Queue {
                             queue: Arc::downgrade(&queue),
                             index: index as i64,
                         }
@@ -1291,7 +1306,7 @@ mod tests {
         assert_eq!(queue.poll(2), None);
         // Withdraw the synthetic waiter before publishing into the real scheduler.
         queue.unregister(2);
-        CompletionRegistration {
+        CompletionRegistration::Queue {
             queue: Arc::downgrade(&queue),
             index: 7,
         }
@@ -1299,7 +1314,7 @@ mod tests {
         assert_eq!(queue.poll(2), Some(7));
         assert_eq!(queue.poll(1), Some(-1));
         queue.register();
-        CompletionRegistration {
+        CompletionRegistration::Queue {
             queue: Arc::downgrade(&queue),
             index: 8,
         }
@@ -1323,7 +1338,7 @@ mod tests {
                     threads.spawn(move || {
                         barrier.wait();
                         for index in (worker..count).step_by(4) {
-                            CompletionRegistration {
+                            CompletionRegistration::Queue {
                                 queue: Arc::downgrade(&queue),
                                 index: index as i64,
                             }
@@ -1349,7 +1364,7 @@ mod tests {
     fn completion_queue_weak_registration_does_not_retain_abandoned_owner() {
         let queue = Arc::new(CompletionQueue::default());
         queue.register();
-        let registration = CompletionRegistration {
+        let registration = CompletionRegistration::Queue {
             queue: Arc::downgrade(&queue),
             index: 0,
         };

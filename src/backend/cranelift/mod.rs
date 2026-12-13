@@ -1670,6 +1670,7 @@ struct SuspensionState {
     /// Set while initializing an explicit same-task callee frame instead of
     /// publishing a spawned task.
     initializing_callee: bool,
+    local_spawn: bool,
 }
 
 #[derive(Default)]

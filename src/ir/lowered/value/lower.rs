@@ -437,7 +437,7 @@ fn scalar<'e>(
             enum_variant_supported(class, method, &node.ty, args, callables)
                 || static_call(class, method, args, &node.ty, callables, plan)
         }
-        HirExprKind::Spawn { call } => crate::semantic::builtin_types::unary_arg(&node.ty, crate::semantic::builtin_types::BuiltinTypeId::Task) == Some(&call.ty)
+        HirExprKind::Spawn { call } => crate::semantic::builtin_types::unary_arg(&node.ty, crate::semantic::builtin_types::BuiltinTypeId::Task).or_else(|| crate::semantic::builtin_types::unary_arg(&node.ty, crate::semantic::builtin_types::BuiltinTypeId::LocalTask)) == Some(&call.ty)
             && match &call.kind {
                 HirExprKind::Call { callee, binding, .. } => binding.is_local() || callables.signatures.contains_key(callee),
                 HirExprKind::MethodCall { builtin, .. } => builtin.is_none(),

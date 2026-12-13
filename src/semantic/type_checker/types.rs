@@ -21,7 +21,7 @@ pub(crate) fn is_task_handle_type<N: TypeName + Clone>(ty: &Type<N>) -> bool {
 /// holds the result.
 pub(crate) fn join_handle_result_type<N: TypeName + Clone>(ty: &Type<N>) -> Option<Type<N>> {
     let resolved = builtin_types::resolve(ty)?;
-    (resolved.args.len() == 1 && matches!(resolved.id, B::JoinHandle | B::Task))
+    (resolved.args.len() == 1 && matches!(resolved.id, B::JoinHandle | B::Task | B::LocalTask))
         .then(|| resolved.args[0].clone())
 }
 

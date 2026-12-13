@@ -16,7 +16,11 @@ pub use task_api::*;
 mod drive;
 pub(crate) mod execution_slots;
 pub(crate) use execution_slots::{blocking_enter, blocking_exit};
+pub(crate) mod local_executor;
 mod task_wait;
+pub use local_executor::{
+    willow_frame_spawn_local, willow_local_executor_enter, willow_local_executor_exit,
+};
 pub use task_wait::*;
 #[cfg(all(test, debug_assertions))]
 #[path = "scheduler_worker_failure_tests.rs"]
@@ -592,7 +596,11 @@ fn wake_task_matching_in(
             }
             let (before, outcome) = wake_task_state(task);
             if outcome == WakeOutcome::Enqueue {
-                run_queues.push_woken_batch(std::slice::from_ref(&id));
+                if let Some(worker) = task.local_worker() {
+                    run_queues.push_pinned(worker, id);
+                } else {
+                    run_queues.push_woken_batch(std::slice::from_ref(&id));
+                }
             }
             tasks.reconcile_blocked_transition(before, task.state.lifecycle());
             Some(outcome)
@@ -1324,7 +1332,11 @@ impl RuntimeScheduler {
                 task.state.requeue_after_poll()
             };
             if outcome == BoundaryOutcome::Requeue {
-                run_queues.push_global(id);
+                if let Some(worker) = task.local_worker() {
+                    run_queues.push_pinned(worker, id);
+                } else {
+                    run_queues.push_global(id);
+                }
             }
             tasks.reconcile_blocked_transition(before, task.state.lifecycle());
         });
@@ -1361,7 +1373,11 @@ impl RuntimeScheduler {
                 }
             };
             if outcome == BoundaryOutcome::Requeue {
-                run_queues.push_global(id);
+                if let Some(worker) = task.local_worker() {
+                    run_queues.push_pinned(worker, id);
+                } else {
+                    run_queues.push_global(id);
+                }
             }
             tasks.reconcile_blocked_transition(before, task.state.lifecycle());
         });
@@ -1479,6 +1495,44 @@ impl SpawnTarget<'_> {
         native_cleanup: bool,
     ) {
         let _no_preempt = crate::preempt::NoPreemptGuard::enter();
+        let task = self.initialized_task(id, poll, frame, cancel, cooperative_poll, native_cleanup);
+        self.tasks.insert(id, task);
+        self.run_queues.push_spawned(id);
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "local publication installs owner affinity with the initialized frame metadata"
+    )]
+    fn publish_local(
+        &self,
+        id: RuntimeTaskId,
+        poll: RuntimePollFn,
+        frame: *mut c_void,
+        cancel: Option<RuntimeCancelFn>,
+        cooperative_poll: bool,
+        native_cleanup: bool,
+        worker: usize,
+    ) {
+        let _no_preempt = crate::preempt::NoPreemptGuard::enter();
+        let mut task =
+            self.initialized_task(id, poll, frame, cancel, cooperative_poll, native_cleanup);
+        let mut affinity = global_components().affinities.acquire(worker);
+        affinity.retain_for_local_task();
+        task.worker_affinity = Some(affinity);
+        self.tasks.insert(id, task);
+        self.run_queues.push_pinned(worker, id);
+    }
+
+    fn initialized_task(
+        &self,
+        id: RuntimeTaskId,
+        poll: RuntimePollFn,
+        frame: *mut c_void,
+        cancel: Option<RuntimeCancelFn>,
+        cooperative_poll: bool,
+        native_cleanup: bool,
+    ) -> RuntimeTask {
         debug_assert!(
             self.tasks.with(id, |_| ()).is_none(),
             "reserved task id was already published"
@@ -1507,8 +1561,7 @@ impl SpawnTarget<'_> {
         }
         let claimed = task.state.claim_queue_slot();
         debug_assert!(claimed, "a fresh task must own its queue slot");
-        self.tasks.insert(id, task);
-        self.run_queues.push_spawned(id);
+        task
     }
 }
 
@@ -1914,7 +1967,13 @@ fn finish_poll_boundary_in(
                     .get_or_insert_with(|| components.affinities.acquire(current_worker()));
             }
             GlobalPollBoundary::Pending | GlobalPollBoundary::Runnable => {
-                task.worker_affinity = None
+                if task
+                    .worker_affinity
+                    .as_ref()
+                    .is_some_and(|lease| !lease.is_local_task())
+                {
+                    task.worker_affinity = None;
+                }
             }
             GlobalPollBoundary::BlockedSyscall => {}
         }

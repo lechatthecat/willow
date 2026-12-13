@@ -382,3 +382,37 @@ fn t8hq4_19_sort_and_partition_paths_agree_around_the_threshold() {
         assert_eq!(scratch.shard_locks, shards.len(), "len={len}");
     }
 }
+
+#[test]
+fn local_executor_batched_wake_publications_scale_with_live_tasks() {
+    let _runtime = crate::runtime::isolated_runtime();
+    crate::runtime::current().workers.replace_override(4);
+    reset_global_scheduler_for_test();
+    for count in [1, 8, 64] {
+        let ids: Vec<_> = (0..count)
+            .map(|_| {
+                let id = with_global(|sched| sched.spawn_parked_placeholder());
+                let mut lease = global_components().affinities.acquire(0);
+                lease.retain_for_local_task();
+                global_task_table().with_mut(id, |task| task.worker_affinity = Some(lease));
+                id
+            })
+            .collect();
+        let mut scratch = WakeBatchScratch::default();
+        wake_channel_owners(&ids, &mut scratch);
+        assert_eq!(*scratch.queue_batches, count);
+        assert_eq!(scratch.enqueued.len(), count);
+        for worker in 1..4 {
+            assert!(global_run_queues().pop_for_worker(worker).is_none());
+        }
+        for _ in 0..count {
+            let id = global_run_queues().pop_for_worker(0).expect("owner queue");
+            with_global(|sched| sched.complete(id));
+        }
+        assert!(global_run_queues().pop_for_worker(0).is_none());
+        println!(
+            "local wakes={count} pinned publications={}",
+            *scratch.queue_batches
+        );
+    }
+}

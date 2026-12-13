@@ -644,7 +644,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     }
                     self.suspension.initializing_callee =
                         self.suspension.direct_await_tasks.contains(local);
-                    let result = self.emit_lir_rvalue(function, value, *span);
+                    let result = self.emit_lir_local_rvalue(function, Some(*local), value, *span);
                     self.suspension.initializing_callee = false;
                     if !self.locals.terminated
                         && (function.locals[local.0 as usize].is_gc_owner()

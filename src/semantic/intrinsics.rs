@@ -1512,7 +1512,7 @@ fn intrinsic_contract<N: builtin_types::TypeName, S>(
                 MethodName::Finish => ScopeFinish: (0, P::Generic(B::Task.source_name(), &[P::Generic(B::Result.source_name(), &[P::Void, P::Named(B::Cancelled)])])),
             )
         }
-        (B::Task | B::JoinHandle, [item]) => methods!(
+        (B::Task | B::LocalTask | B::JoinHandle, [item]) => methods!(
             MethodName::Cancel => TaskCancel: (0, P::Void),
             MethodName::IsCancelled => TaskIsCancelled: (0, P::Bool),
             MethodName::Join => TaskJoin: (0, P::Borrowed(item)),

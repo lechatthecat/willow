@@ -193,7 +193,11 @@ pub(crate) fn wake_channel_owner(id: u64) -> bool {
             if outcome == WakeOutcome::Enqueue {
                 // A multi-channel waiter has no single handoff partner. Keep
                 // select's producers batched instead of favoring the last one.
-                queues.push_channel_wake(id, task.wait_channels().len() <= 1);
+                if let Some(worker) = task.local_worker() {
+                    queues.push_pinned(worker, id);
+                } else {
+                    queues.push_channel_wake(id, task.wait_channels().len() <= 1);
+                }
             }
             let state = task.state.load();
             let eligible = channel_owner_eligible_snapshot(task, state);
@@ -238,7 +242,11 @@ pub extern "C" fn willow_sched_cancel(id: u64) {
             }
             if outcome == CancelOutcome::Enqueue {
                 task.wake_deadline = None;
-                run_queues.push_global(id);
+                if let Some(worker) = task.local_worker() {
+                    run_queues.push_pinned(worker, id);
+                } else {
+                    run_queues.push_global(id);
+                }
             }
             tasks.reconcile_blocked_transition(before, task.state.lifecycle());
             outcome != CancelOutcome::NoChange

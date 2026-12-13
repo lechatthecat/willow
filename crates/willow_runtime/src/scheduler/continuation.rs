@@ -13,13 +13,13 @@ pub const RUNTIME_POLL_CALL: i32 = willow_abi::RuntimePollResult::Call as i32;
 
 /// One activation on a task's nested frame stack.
 #[derive(Clone, Copy)]
-struct NestedFrame {
-    poll: RuntimePollFn,
+pub(super) struct NestedFrame {
+    pub(super) poll: RuntimePollFn,
     frame: *mut c_void,
-    cancel: Option<RuntimeCancelFn>,
+    pub(super) cancel: Option<RuntimeCancelFn>,
     /// The frame's own cleanup needs a native stack.
-    native_cleanup: bool,
-    native_poll: bool,
+    pub(super) native_cleanup: bool,
+    pub(super) native_poll: bool,
     /// Diagnostics this frame published when it entered its own callee;
     /// republished when that callee returns and rendered in panic chains.
     trace: Option<AsyncTaskTrace>,
@@ -116,7 +116,7 @@ fn root_nested(frame: *mut c_void) {
 ///
 /// # Safety
 /// `frame` has the compiler continuation prefix and entries matching its layout.
-unsafe fn entry_of(frame: *mut c_void) -> NestedFrame {
+pub(super) unsafe fn entry_of(frame: *mut c_void) -> NestedFrame {
     use willow_abi::continuation_frame as abi;
     // SAFETY: The caller guarantees this initialized compiler frame layout.
     let read = |slot| unsafe { *frame.cast::<usize>().add(HEADER_WORDS as usize + slot) };
@@ -465,10 +465,26 @@ mod tests;
 /// This keeps the current task identity and parks its existing lent stack.
 ///
 /// # Safety
-/// The compiler initialized `frame` and calls this only on a supported native task stack.
+/// The compiler initialized and roots `frame`. Task-owned callers use a supported
+/// native task stack; synchronous root callers must be able to drive the scheduler.
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub unsafe extern "C" fn willow_frame_call(frame: *mut c_void) -> i32 {
+    if super::current_task_id().is_none() {
+        // Static initializers and synchronous foreign entries have no enclosing
+        // task to park. Establish a pinned root before executing user code; its
+        // caller retains a root through result extraction. Task-owned native
+        // callbacks continue down the same-task path below, never nested drives.
+        // SAFETY: forwarded initialized frame contract.
+        let id = unsafe { super::local_executor::publish_owner_frame(frame, None) };
+        super::willow_sched_run_until(id);
+        // SAFETY: the caller's root retains the completed frame through return.
+        return if unsafe { crate::async_frame::willow_frame_is_cancelled(frame) } != 0 {
+            willow_abi::RuntimePollResult::Preempted as i32
+        } else {
+            RUNTIME_POLL_READY
+        };
+    }
     // SAFETY: Forwarded initialized compiler frame contract.
     let entry = unsafe { entry_of(frame) };
     root_nested(frame);

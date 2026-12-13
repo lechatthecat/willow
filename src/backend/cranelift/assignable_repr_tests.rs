@@ -12,6 +12,7 @@ fn builtin_case(id: B) -> (Vec<Type>, SlotKind) {
         B::Result => (vec![Type::I64, Type::Bool], SlotKind::ScalarPair),
         B::Future => (vec![Type::Void], SlotKind::Word),
         B::Task
+        | B::LocalTask
         | B::TaskResult
         | B::JoinHandle
         | B::Array
@@ -95,6 +96,7 @@ fn representation_matrix_all_types_and_builtins() {
         B::Option,
         B::Result,
         B::Task,
+        B::LocalTask,
         B::TaskResult,
         B::Future,
         B::JoinHandle,
@@ -131,7 +133,7 @@ fn representation_matrix_all_types_and_builtins() {
     ] {
         cases.push((B::Option.apply(vec![inner]), types::I64, SlotKind::GcRef));
     }
-    assert_eq!(cases.len(), 47);
+    assert_eq!(cases.len(), 48);
     for (ty, clif, slot) in &cases {
         assert_eq!(clif_type(types::I64, ty), *clif, "{ty:?}");
         assert_eq!(value_slot_kind(ty, &enums), *slot, "{ty:?}");

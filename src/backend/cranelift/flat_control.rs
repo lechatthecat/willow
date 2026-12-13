@@ -66,7 +66,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         use willow_abi::dispatch_layout as abi;
         if !frame {
             abi::NATIVE_ENTRY
-        } else if self.suspension.initializing_callee {
+        } else if self.suspension.initializing_callee || self.suspension.local_spawn {
             abi::INIT_ENTRY
         } else {
             abi::SPAWN_ENTRY
@@ -124,7 +124,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .func_ids
             .get_id(&callee)
             .expect("task constructor registered");
-        let initializing = self.suspension.initializing_callee;
+        let initializing = self.suspension.initializing_callee || self.suspension.local_spawn;
         let name = self
             .module
             .declarations()

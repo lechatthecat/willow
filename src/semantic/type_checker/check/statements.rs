@@ -36,6 +36,7 @@ impl TypeChecker {
         self.symbols.pop_scope();
         self.local.lexical_block_depth -= u32::from(lexical);
         if self.local.lexical_block_depth == 0 {
+            self.check_local_task_uses(crate::parser::iter::AstEvent::Block(block));
             self.check_transfer_ownership(crate::parser::iter::AstEvent::Block(block));
             self.refine_capture_flow(
                 crate::parser::iter::AstEvent::Block(block),
@@ -627,7 +628,10 @@ impl TypeChecker {
         let errors_before = self.error_generation;
         let cond_ty = self.check_expr(&s.cond);
         self.check_condition_is_bool(&s.cond, &cond_ty, errors_before);
+        let local = matches!(&s.cond.kind, ExprKind::Call { data } if data.callee == "$local_executor_enter");
+        self.local.local_executor_depth += u32::from(local);
         self.check_block(&s.then_block);
+        self.local.local_executor_depth -= u32::from(local);
         if let Some(else_b) = &s.else_block {
             self.check_block(else_b);
         }

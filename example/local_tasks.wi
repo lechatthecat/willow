@@ -1,0 +1,13 @@
+// Local tasks share one owner worker, even in a multi-worker program.
+// The mutable closure is not Send and cannot be used by ordinary spawn.
+fn main() {
+    let mut count = 40;
+    let increment = || { count = count + 1; return count; };
+    local {
+        let first = spawn increment();
+        println(first.join());
+        let second = spawn increment();
+        println(second.join());
+    }
+    println(count);
+}

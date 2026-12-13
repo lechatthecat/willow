@@ -544,6 +544,7 @@ impl TypeChecker {
             Type::Closure(_, _) | Type::Reference(_, _) => false,
 
             Type::Generic(name, args) => match Builtin::from_name(name) {
+                Some(Builtin::LocalTask) => false,
                 // Immutable: Send iff args Send, Sync iff args Sync (the frozen
                 // collections that may be shared across tasks — shared collection tracing).
                 Some(
@@ -1452,6 +1453,17 @@ mod tests {
         let t = generic("Task", vec![Type::I64]);
         assert!(c.is_send(&t));
         assert!(!c.is_sync(&t));
+    }
+
+    #[test]
+    fn local_task_never_send_or_sync_even_with_send_result() {
+        let c = checker("fn main() {}");
+        for output in [Type::Void, Type::I64, Type::String] {
+            let task = generic("LocalTask", vec![output]);
+            assert!(!c.is_send(&task));
+            assert!(!c.is_sync(&task));
+            assert!(!c.is_send(&generic("Channel", vec![task])));
+        }
     }
 
     #[test]

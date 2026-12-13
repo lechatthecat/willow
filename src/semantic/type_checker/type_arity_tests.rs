@@ -786,6 +786,7 @@ fn bound_parameters_shadow_module_enum_during_normalization() {
 fn missing_builtin_arguments_cover_all_families() {
     for name in [
         "Task",
+        "LocalTask",
         "TaskResult",
         "Future",
         "JoinHandle",

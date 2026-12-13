@@ -529,6 +529,7 @@ impl UnitCodegenContext<'_> {
                         ..
                     } => {
                         let result_ty = builtin_types::unary_arg(&receiver_ty, B::Task)
+                            .or_else(|| builtin_types::unary_arg(&receiver_ty, B::LocalTask))
                             .expect("task receiver")
                             .clone();
                         let task = operand_local(function, &mut block, receiver, receiver_ty, span);

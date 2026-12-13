@@ -1502,7 +1502,8 @@ pub(super) fn task_stack_boundary(value: &crate::ir::lowered::LirRvalue) -> bool
     // nominal heads now have builtin identities.
     match value {
         R::BuiltinCall { callee, .. } => {
-            callee.builtin() == Some(FreeBuiltin::Sleep)
+            callee.builtin() == Some(FreeBuiltin::LocalExecutorExit)
+                || callee.builtin() == Some(FreeBuiltin::Sleep)
                 || callee.builtin() == Some(FreeBuiltin::Yield)
         }
         R::IntrinsicCall { intrinsic, .. } => intrinsic.is_suspension_point(),
@@ -1642,7 +1643,7 @@ impl FuncGen<'_, '_> {
         self.diagnostics.fault_site_span = Some(span);
         self.suspension.initializing_callee =
             local.is_some_and(|local| self.suspension.direct_await_tasks.contains(&local));
-        let result = self.emit_lir_rvalue(function, value, span);
+        let result = self.emit_lir_local_rvalue(function, local, value, span);
         self.suspension.initializing_callee = false;
         if !self.locals.terminated {
             if let Some(local) = local
