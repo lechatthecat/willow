@@ -25,7 +25,13 @@ use willow_abi::RuntimeEffects as Effects;
 /// ownership of the value, never purity or progress of invoking it; invocation
 /// still requires complete resolved targets and their independent summaries.
 pub(super) fn immutable_value(ty: &Type, types: &HashMap<Type, bool>) -> bool {
-    super::capture::scalar(ty) || matches!(ty, Type::Fn(..)) || types.get(ty) == Some(&true)
+    super::capture::scalar(ty)
+        || matches!(ty, Type::Fn(..))
+        || crate::semantic::builtin_types::unary_arg(
+            ty,
+            crate::semantic::builtin_types::BuiltinTypeId::Range,
+        ) == Some(&Type::I64)
+        || types.get(ty) == Some(&true)
 }
 
 #[derive(Debug, Clone)]
@@ -98,7 +104,25 @@ pub(super) fn lambda_bodies<'a>(
     found
 }
 
-fn loop_free(body: AstEvent<'_>) -> bool {
+/// Finite iteration is independent of body effects and callee progress. Range
+/// bounds are evaluated once and frozen lengths cannot change; no mutable
+/// iterator is trusted.
+pub(super) fn bounded_for(loop_: &ForStmt, ty: Option<&Type>) -> bool {
+    matches!(loop_.iterable.kind, ExprKind::Range { .. })
+        || ty.is_some_and(|ty| {
+            crate::semantic::builtin_types::unary_arg(
+                ty,
+                crate::semantic::builtin_types::BuiltinTypeId::FrozenArray,
+            )
+            .is_some()
+                || crate::semantic::builtin_types::unary_arg(
+                    ty,
+                    crate::semantic::builtin_types::BuiltinTypeId::Range,
+                ) == Some(&Type::I64)
+        })
+}
+
+fn bounded_loops(body: AstEvent<'_>, types: &crate::id_collections::IdMap<ExprId, Type>) -> bool {
     let mut walk = AstWalk::new(body);
     while let Some(event) = walk.next() {
         match event {
@@ -106,7 +130,12 @@ fn loop_free(body: AstEvent<'_>) -> bool {
                 kind: ExprKind::Lambda { .. },
                 ..
             }) => walk.skip_children(),
-            AstEvent::Stmt(Stmt::While(_) | Stmt::For(_)) => return false,
+            AstEvent::Stmt(Stmt::While(_)) => return false,
+            AstEvent::Stmt(Stmt::For(loop_))
+                if !bounded_for(loop_, types.get(&loop_.iterable.id)) =>
+            {
+                return false;
+            }
             _ => {}
         }
     }
@@ -404,7 +433,10 @@ pub(super) fn capture(
                     no_panic,
                     immutable_result: immutable_value(result, &immutable),
                     finite: verified_total && pure,
-                    local_finite: pure && no_wait && loop_free(body) && !function.unknown,
+                    local_finite: pure
+                        && no_wait
+                        && bounded_loops(body, &checked_types)
+                        && !function.unknown,
                     local_no_panic,
                     verified_total,
                     immutable_types: Arc::clone(&immutable),

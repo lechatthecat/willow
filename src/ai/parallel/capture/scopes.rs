@@ -59,7 +59,12 @@ impl Builder<'_, '_> {
         let outstanding = op
             .rewrite
             .as_ref()
-            .is_some_and(|s| s.spawn.is_some() && !s.immediate);
+            .is_some_and(|s| s.spawn.is_some() && !s.immediate)
+            || op
+                .value
+                .reasons
+                .iter()
+                .any(|reason| reason.code == "task.spawn");
         let mut retains = false;
         for call in &op.calls {
             if outstanding
@@ -69,6 +74,7 @@ impl Builder<'_, '_> {
                     .contains(call.target.as_str())
             {
                 retains = true;
+                self.loop_hazards.insert(call.location.start);
                 for root in &call.arguments {
                     if matches!(root, Root::Unknown) {
                         self.invalidate_roots();
@@ -83,7 +89,7 @@ impl Builder<'_, '_> {
     // One bounded flat pass indexes effects that can arrive via a loop backedge.
     // No loop recursively summarizes all its descendants; interval queries share
     // these sorted source events across every enclosing loop.
-    fn loop_events(&mut self, root: &Block) -> BTreeSet<usize> {
+    pub(super) fn loop_events(&mut self, root: &Block) -> BTreeSet<usize> {
         self.enter(Entry::default());
         let mut hazards = BTreeSet::new();
         let mut pending = vec![root];
@@ -125,14 +131,6 @@ impl Builder<'_, '_> {
                         op = self.statement(stmt, 0);
                     }
                 }
-                if matches!(stmt, Stmt::Assign(_)) {
-                    for a in &op.value.footprint.writes {
-                        self.loop_writes
-                            .entry(a.memory.clone())
-                            .or_default()
-                            .insert(stmt.span().start);
-                    }
-                }
                 if self.scope_escape(&op) || !op.value.footprint.complete {
                     hazards.insert(stmt.span().start);
                 }
@@ -141,6 +139,7 @@ impl Builder<'_, '_> {
                 }
             }
         }
+        hazards.extend(self.loop_hazards.iter().copied());
         hazards
     }
     pub(super) fn scopes(&mut self, root: &Block) -> Vec<Scope> {
@@ -156,13 +155,9 @@ impl Builder<'_, '_> {
         self.scope_mode = true;
         self.statements = 0;
         self.expressions = 0;
-        self.budget_exhausted = false;
-        let hazards = if contains_loop(root) {
-            self.loop_events(root)
-        } else {
-            BTreeSet::new()
-        };
         let exhausted = self.budget_exhausted;
+        self.budget_exhausted = false;
+        let hazards = self.loop_hazards.clone();
         self.statements = 0;
         self.expressions = 0;
         let mut pending = vec![Pending {
@@ -314,26 +309,24 @@ impl Builder<'_, '_> {
     }
 }
 
-fn contains_loop(root: &Block) -> bool {
-    let mut blocks = vec![root];
+pub(super) fn contains_loop(root: &Block) -> bool {
+    use crate::parser::iter::{AstEvent, AstWalk};
+    let mut walk = AstWalk::new(AstEvent::Block(root));
     let mut visited = 0;
-    while let Some(block) = blocks.pop() {
-        for stmt in &block.stmts {
-            visited += 1;
-            if visited >= OP_LIMIT {
-                return true;
-            }
-            match stmt {
-                Stmt::For(_) | Stmt::While(_) => return true,
-                Stmt::If(s) => {
-                    blocks.push(&s.then_block);
-                    if let Some(b) = &s.else_block {
-                        blocks.push(b);
-                    }
+    while let Some(event) = walk.next() {
+        match event {
+            AstEvent::Expr(Expr {
+                kind: ExprKind::Lambda { .. },
+                ..
+            }) => walk.skip_children(),
+            AstEvent::Stmt(Stmt::For(_) | Stmt::While(_)) => return true,
+            AstEvent::Stmt(_) => {
+                visited += 1;
+                if visited >= OP_LIMIT {
+                    return true;
                 }
-                Stmt::Lock(s) => blocks.push(&s.body),
-                _ => {}
             }
+            _ => {}
         }
     }
     false

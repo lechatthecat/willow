@@ -1,4 +1,5 @@
 use crate::parser::ast::ExprKind;
+mod control;
 mod maps;
 mod scopes;
 use super::regions::{Footprint as Regions, Root};
@@ -22,6 +23,7 @@ struct Invocation<'a> {
 }
 enum ExpressionStep<'a> {
     Visit(&'a Expr),
+    Block(&'a Block),
     Argument(&'a Expr, bool),
     Invoke(Invocation<'a>),
 }
@@ -77,6 +79,7 @@ pub(super) struct RawOperation {
     pub calls: Vec<Call>,
     pub barrier: bool,
     pub finite: bool,
+    pub repeated: bool,
     pub rewrite: Option<super::suggest::CallSite>,
     typed_no_panic_sites: Vec<Location>,
     immediate_join_sites: Vec<Location>,
@@ -541,6 +544,7 @@ fn union_body(snapshot: &Snapshot, f: &crate::ai::Function, at: Location) -> Bod
             calls,
             barrier: f.unknown,
             finite: true,
+            repeated: false,
             rewrite: None,
             typed_no_panic_sites: Vec::new(),
             immediate_join_sites: Vec::new(),
@@ -739,6 +743,7 @@ struct Builder<'a, 'b> {
     active_loops: im::Vector<Span>,
     loop_writes: HashMap<String, std::collections::BTreeSet<usize>>,
     array_mutations: std::collections::BTreeSet<usize>,
+    loop_hazards: std::collections::BTreeSet<usize>,
     conditional: bool,
     scope_mode: bool,
     parameters: HashMap<&'a str, usize>,
@@ -769,6 +774,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             active_loops: im::Vector::new(),
             loop_writes: HashMap::new(),
             array_mutations: Default::default(),
+            loop_hazards: Default::default(),
             parameters: HashMap::new(),
             expressions: 0,
             statements: 0,
@@ -808,6 +814,7 @@ impl Builder<'_, '_> {
             calls: vec![],
             barrier: false,
             finite: true,
+            repeated: false,
             rewrite: None,
             typed_no_panic_sites: Vec::new(),
             immediate_join_sites: Vec::new(),
@@ -964,6 +971,12 @@ impl Builder<'_, '_> {
             && self.ty(expression).is_some_and(|ty| self.immutable(ty))
         {
             return self.root(array, false).index(Self::constant_index(index));
+        }
+        // A copied immutable value has no mutable pointee identity. Reference
+        // arguments above still identify their slots, and expression evaluation
+        // independently records reads through reference parameters.
+        if !reference && self.ty(expression).is_some_and(|ty| self.immutable(ty)) {
+            return Root::Immutable;
         }
         if !reference && self.fresh(expression) {
             return Root::Fresh(format!(
@@ -1166,6 +1179,10 @@ impl Builder<'_, '_> {
         let Some(symbol) = symbol else {
             return;
         };
+        self.loop_writes
+            .entry(symbol.id.clone())
+            .or_default()
+            .insert(stmt.span.start);
         // A reference parameter names caller storage, not a local binding version.
         if symbol.kind != SymbolKind::Binding {
             return;
@@ -1192,6 +1209,7 @@ impl Builder<'_, '_> {
         )
     }
     fn block_operations(&mut self, block: &Block) -> Vec<RawOperation> {
+        self.prepare_loops(block);
         let mut operations = Vec::new();
         let mut terminated = false;
         for statement in block.stmts.iter().take(OP_LIMIT) {
@@ -1306,8 +1324,10 @@ impl Builder<'_, '_> {
                 op.barrier = true;
                 self.reason(op, "control.exit", Certainty::Policy, s.span);
             }
-            Stmt::If(branch) if self.checked.is_some() && !self.scope_mode => {
-                self.conditional(op, branch, ordinal);
+            Stmt::If(_) | Stmt::While(_) | Stmt::For(_)
+                if self.checked.is_some() && !self.scope_mode =>
+            {
+                self.structured(op, stmt, ordinal);
             }
             Stmt::If(_) => {
                 op.barrier = true;
@@ -1355,56 +1375,11 @@ impl Builder<'_, '_> {
             && !precise_capture
             && !matches!(stmt, Stmt::Let(s) if self.fresh(&s.init) || matches!(s.init, Expr { kind: ExprKind::Var { .. }, .. }))
         {
+            if self.scope_mode {
+                self.loop_hazards.insert(stmt.span().start);
+            }
             self.invalidate_roots();
         }
-    }
-    /// Union callee paths into one accumulator, never re-copy ancestor footprints.
-    /// Lexical binding IDs distinguish arm-local declarations. Conditional
-    /// rebindings lose only that binding's identity; escapes accumulate across arms.
-    fn conditional(&mut self, op: &mut RawOperation, branch: &IfStmt, ordinal: usize) {
-        let previous = std::mem::replace(&mut self.conditional, true);
-        self.expression(op, &branch.cond);
-        let mut blocks = Vec::new();
-        if let Some(block) = &branch.else_block {
-            blocks.push(block.stmts.iter());
-        }
-        blocks.push(branch.then_block.stmts.iter());
-        while let Some(block) = blocks.last_mut() {
-            let Some(stmt) = block.next() else {
-                blocks.pop();
-                continue;
-            };
-            if self.statements >= OP_LIMIT {
-                self.budget_exhausted = true;
-                self.reason(op, "analysis.budget", Certainty::Unknown, stmt.span());
-                self.unknown_memory(op, stmt.span());
-                break;
-            }
-            if let Stmt::If(nested) = stmt {
-                self.statements += 1;
-                self.work.statements += 1;
-                self.expression(op, &nested.cond);
-                if let Some(block) = &nested.else_block {
-                    blocks.push(block.stmts.iter());
-                }
-                blocks.push(nested.then_block.stmts.iter());
-            } else {
-                self.statement_into(op, stmt, ordinal);
-                if matches!(stmt, Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_)) {
-                    blocks.pop();
-                }
-            }
-        }
-        self.conditional = previous;
-        // Only summary facts cross a call boundary. The caller's conditional
-        // stays one barrier operation and can never supply a rewrite site.
-        op.joined_handle = None;
-        op.value.execution = None;
-        op.value.binding = None;
-        op.value.kind = "conditional";
-        op.rewrite = None;
-        op.barrier = true;
-        self.reason(op, "control.branch", Certainty::Policy, branch.span);
     }
     /// Binding and discarded values have identical execution evidence. Only
     /// binding writes differ; neither result use nor statement syntax proves safety.
@@ -1731,8 +1706,13 @@ impl Builder<'_, '_> {
                     && !self.ty(argument).is_some_and(|ty| self.immutable(ty))
                     && let Some(symbol) = self.symbol(argument)
                 {
-                    exposed_reference |= self.captured_bindings.contains(&symbol.id);
-                    self.roots.insert(symbol.id.clone(), Root::Unknown);
+                    let id = symbol.id.clone();
+                    exposed_reference |= self.captured_bindings.contains(&id);
+                    self.loop_writes
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(span.start);
+                    self.roots.insert(id, Root::Unknown);
                 }
                 continue;
             }
@@ -2007,6 +1987,10 @@ impl Builder<'_, '_> {
         while let Some(step) = stack.pop() {
             let e = match step {
                 ExpressionStep::Visit(e) => e,
+                ExpressionStep::Block(block) => {
+                    self.block_effects(op, block);
+                    continue;
+                }
                 ExpressionStep::Argument(e, reference) => {
                     #[cfg(test)]
                     ARGUMENT_SNAPSHOTS.with(|n| n.set(n.get() + 1));
@@ -2076,6 +2060,13 @@ impl Builder<'_, '_> {
                     self.checked
                         .is_some_and(|f| f.reference_arg_modes.contains_key(&e.id())),
                 ),
+                Expr {
+                    kind: ExprKind::Range { data: range },
+                    ..
+                } if self.checked.is_some() => {
+                    stack.push(ExpressionStep::Visit(&range.end));
+                    stack.push(ExpressionStep::Visit(&range.start));
+                }
                 Expr {
                     kind: ExprKind::Binary { data: b },
                     ..
@@ -2277,11 +2268,7 @@ impl Builder<'_, '_> {
                     for arm in m.arms.iter().rev() {
                         match &arm.body {
                             MatchBody::Expr(body) => stack.push(ExpressionStep::Visit(body)),
-                            MatchBody::Block(_) => {
-                                op.barrier = true;
-                                self.reason(op, "control.branch", Certainty::Policy, arm.span);
-                                self.unknown_memory(op, arm.span);
-                            }
+                            MatchBody::Block(block) => stack.push(ExpressionStep::Block(block)),
                         }
                         stack.extend(
                             arm.guard

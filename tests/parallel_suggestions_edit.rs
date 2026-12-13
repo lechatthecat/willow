@@ -1761,3 +1761,45 @@ fn parallel_extended_edit_lifecycle_native_equivalence() {
     assert_eq!(f.compile_and_observe("extended_transformed"), original);
     assert!(!f.prepare_output(&[&ids[0]], &revision).status.success());
 }
+
+#[test]
+fn parallel_suggestion_edit_structured_loops() {
+    for (definitions, body, expected) in [
+        (
+            "fn fold(r:Range<i64>)->i64{let mut v=0;for i in r{v=v ^ i;}return v;}",
+            "let r=0..8;let a=fold(r);let b=fold(r);println(a);println(b);",
+            "0\n0\n",
+        ),
+        (
+            "class Cell{pub value:i64;} fn put(c:Cell,flag:bool){match flag{true=>{for i in 0..8{c.value=i;}},false=>{c.value=8;}}}",
+            "let a=new Cell(0);let b=new Cell(1);put(a,true);put(b,false);println(a.value);println(b.value);",
+            "7\n8\n",
+        ),
+        (
+            "fn fold(n:i64)->i64{let mut v=0;for i in 0..n{if i==2{continue;}v=v ^ i;}return v;}",
+            "let a=fold(8);let b=fold(4);println(a);println(b);",
+            "2\n2\n",
+        ),
+        (
+            "class Cell{pub value:i64;} fn put(c:Cell){for i in 0..8{if i==6{break;}c.value=i;}}",
+            "let a=new Cell(0);let b=new Cell(1);put(a);put(b);println(a.value);println(b.value);",
+            "5\n5\n",
+        ),
+        (
+            "fn put(x:&mut i64){for i in 0..8{for j in 0..4{x=i ^ j;}}}",
+            "let mut a=0;let mut b=0;put(&mut a);put(&mut b);println(a);println(b);",
+            "4\n4\n",
+        ),
+    ] {
+        let f = Fixture::new(&format!("{definitions} fn main(){{{body}}}"));
+        let original = f.compile_and_observe("original");
+        assert_eq!(original, [expected, expected]);
+        let query = f.query("main");
+        assert_eq!(query["result"]["eligible"], 1, "{query}");
+        let transaction = f.prepare(&query, &[0]);
+        let validated = f.edit("validate", &transaction);
+        assert_eq!(validated["verification"]["complete"], true);
+        f.edit("apply", &transaction);
+        assert_eq!(f.compile_and_observe("transformed"), original);
+    }
+}

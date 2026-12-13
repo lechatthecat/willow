@@ -102,7 +102,8 @@ fn summaries_with_facts(
                 // These describe the enclosing rewrite shape, not an effect of
                 // executing a callee normally in its own lexical scope.
                 if !(matches!(r.code, "control.exit" | "ownership.capture")
-                    || r.code == "control.branch" && op.value.kind == "conditional")
+                    || matches!(r.code, "control.branch" | "control.loop")
+                        && matches!(op.value.kind, "conditional" | "loop"))
                 {
                     merge_reason(&mut summary.reasons, r.clone());
                 }
@@ -304,7 +305,7 @@ fn finish_regions(
                 }
             }
             cost = cost.map(|n| n.saturating_add(op.cost));
-            if !op.finite {
+            if !op.finite || op.repeated {
                 cost = None;
             }
             for call in &op.calls {

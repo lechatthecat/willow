@@ -937,3 +937,52 @@ fn suggestions_sparse_root_invalidation_work_scales() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn suggestions_structured_loop_work_scales_without_unrolling() {
+    let path = std::env::temp_dir().join(format!("willow-loop-effects-{}.wi", std::process::id()));
+    for shape in ["nested", "wide", "branches"] {
+        let mut previous = None;
+        for n in [8_usize, 32, 128] {
+            let body = match shape {
+                "nested" => format!("{}c.value=7;{}", "for i in 0..8{".repeat(n), "}".repeat(n)),
+                "wide" => "for i in 0..8{c.value=i;}".repeat(n),
+                _ => format!(
+                    "{}c.value=7;{}",
+                    "for i in 0..8{if i>0{".repeat(n),
+                    "}else{c.value=8;}}".repeat(n)
+                ),
+            };
+            std::fs::write(&path, format!("class Cell{{pub value:i64;}} fn put(c:Cell){{{body}}} fn subject(){{let a=new Cell(1);let b=new Cell(2);put(a);put(b);}} fn main(){{}}")).unwrap();
+            let (snapshot, mut inputs) =
+                CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
+                    .suggest_parallel_with_emitter(&mut HumanEmitter)
+                    .unwrap();
+            let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
+            assert_eq!(report.eligible, 1, "{shape} {n}");
+            let counts = (report.work.statements, report.work.expressions);
+            if let Some((last_n, last_counts)) = previous {
+                let (last_s, last_e): (usize, usize) = last_counts;
+                assert!(
+                    counts.0 - last_s <= 12 * (n - last_n),
+                    "{shape}: {counts:?}"
+                );
+                assert!(
+                    counts.1 - last_e <= 40 * (n - last_n),
+                    "{shape}: {counts:?}"
+                );
+            }
+            assert!(report.work.footprint_instantiations <= 8 * n + 32);
+            assert!(report.work.region_access_visits <= 16 * n + 48);
+            previous = Some((n, counts));
+            eprintln!(
+                "structured shape={shape} size={n} statements={} expressions={} footprints={} accesses={}",
+                counts.0,
+                counts.1,
+                report.work.footprint_instantiations,
+                report.work.region_access_visits
+            );
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}

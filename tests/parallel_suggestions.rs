@@ -3327,3 +3327,241 @@ fn parallel_suggestions_stdlib_origin_positions() {
         assert!(!f.0.join(".willow-edits").exists());
     }
 }
+
+const STRUCTURED_EFFECT_CASES: &[(&str, &str, bool, &str)] = &[
+    (
+        "range_value",
+        "fn f(r:Range<i64>)->i64{let mut v=0;for i in r{v=v ^ i;}return v;} fn subject(r:Range<i64>){let a=f(r);let b=f(r);}",
+        true,
+        "",
+    ),
+    (
+        "range_scalar",
+        "fn f(x:i64)->i64{let mut v=x;for i in 0..8{v=v ^ i;}return v;} fn subject(x:i64){let a=f(x);let b=f(x);}",
+        true,
+        "",
+    ),
+    (
+        "dynamic_range",
+        "fn f(n:i64)->i64{let mut v=0;for i in 0..n{v=v ^ i;}return v;} fn subject(n:i64){let a=f(n);let b=f(n);}",
+        true,
+        "",
+    ),
+    (
+        "nested_range",
+        "fn f(x:i64)->i64{let mut v=x;for i in 0..8{for j in 0..4{if i>j{v=v ^ j;}else{v=v ^ i;}}}return v;} fn subject(){let a=f(1);let b=f(2);}",
+        true,
+        "",
+    ),
+    (
+        "frozen_parameter",
+        "fn f(xs:FrozenArray<i64>)->i64{let mut v=0;for x in xs{v=v ^ x;}return v;} fn subject(xs:FrozenArray<i64>){let a=f(xs);let b=f(xs);}",
+        true,
+        "",
+    ),
+    (
+        "immutable_index_argument",
+        "fn f(xs:FrozenArray<i64>)->i64{return xs[0];} fn subject(xs:FrozenArray<i64>){let a=f(xs);let b=f(xs);}",
+        false,
+        "PANIC_ORDER",
+    ),
+    (
+        "immutable_branch",
+        "class R{pub x:i64;} fn f(r:R)->i64{if r.x>0{return r.x;}else{return 0;}} fn subject(r:R){let a=f(r);let b=f(r);}",
+        true,
+        "",
+    ),
+    (
+        "immutable_string",
+        "fn f(s:String)->i64{let mut v=0;for i in 0..s.len(){v=v ^ i;}return v;} fn subject(s:String){let a=f(s);let b=f(s);}",
+        true,
+        "",
+    ),
+    (
+        "fresh_direct",
+        "class Cell{pub value:i64;} fn f(c:Cell){for i in 0..8{c.value=i;}} fn subject(){f(new Cell(1));f(new Cell(2));}",
+        true,
+        "",
+    ),
+    (
+        "fresh_bound",
+        "class Cell{pub value:i64;} fn f(c:Cell){for i in 0..8{c.value=i;}} fn subject(){let a=new Cell(1);let b=new Cell(2);f(a);f(b);}",
+        true,
+        "",
+    ),
+    (
+        "fresh_local_loop",
+        "class Cell{pub value:i64;} fn f()->i64{let c=new Cell(0);for i in 0..8{c.value=i;}return c.value;} fn subject(){let a=f();let b=f();}",
+        true,
+        "",
+    ),
+    (
+        "scalar_loans",
+        "fn f(x:&mut i64){for i in 0..8{x=i;}} fn subject(){let mut x=0;let mut y=0;f(&mut x);f(&mut y);}",
+        true,
+        "",
+    ),
+    (
+        "shared_scalar_slot",
+        "fn f(x:&mut i64){for i in 0..8{x=i;}} fn subject(){let mut x=0;f(&mut x);f(&mut x);}",
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "shared_object",
+        "class Cell{pub value:i64;} fn f(c:Cell){for i in 0..8{c.value=i;}} fn subject(){let a=new Cell(1);let b=a;f(a);f(b);}",
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "borrowed_objects",
+        "class Cell{pub value:i64;} fn f(c:Cell){for i in 0..8{c.value=i;}} fn subject(a:Cell,b:Cell){f(a);f(b);}",
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "loop_io",
+        "fn f(){for i in 0..8{println(i);}} fn subject(){f();f();}",
+        false,
+        "IO_ORDER",
+    ),
+    (
+        "loop_branch_io",
+        "fn f(x:bool){for i in 0..8{if x{println(i);}}} fn subject(){f(true);f(false);}",
+        false,
+        "IO_ORDER",
+    ),
+    (
+        "loop_bound_io",
+        "fn bound()->i64{println(1);return 8;} fn f(){for i in 0..bound(){}} fn subject(){f();f();}",
+        false,
+        "IO_ORDER",
+    ),
+    (
+        "while_condition_io",
+        "fn cond()->bool{println(1);return false;} fn f(){while cond(){}} fn subject(){f();f();}",
+        false,
+        "IO_ORDER",
+    ),
+    (
+        "unbounded_while",
+        "fn f(x:bool){while x{}} fn subject(){f(true);f(false);}",
+        false,
+        "MAY_NOT_TERMINATE",
+    ),
+    (
+        "loop_panic",
+        "fn f(x:i64)->i64{let mut v=x;for i in 0..8{v=v+1;}return v;} fn subject(){let a=f(1);let b=f(2);}",
+        false,
+        "PANIC_ORDER",
+    ),
+    (
+        "loop_continue",
+        "fn f()->i64{let mut v=0;for i in 0..8{if i==2{continue;}v=v ^ i;}return v;} fn subject(){let a=f();let b=f();}",
+        true,
+        "",
+    ),
+    (
+        "loop_break",
+        "fn f()->i64{let mut v=0;for i in 0..8{if i==2{break;}v=v ^ i;}return v;} fn subject(){let a=f();let b=f();}",
+        true,
+        "",
+    ),
+    (
+        "loop_return",
+        "fn f(x:i64)->i64{for i in 0..8{if i==x{return i;}}return x;} fn subject(){let a=f(1);let b=f(2);}",
+        true,
+        "",
+    ),
+    (
+        "transitive_loop",
+        "fn f(x:i64)->i64{let mut v=x;for i in 0..8{v=v ^ i;}return v;} fn g(x:i64)->i64{return f(x);} fn subject(){let a=g(1);let b=g(2);}",
+        true,
+        "",
+    ),
+    (
+        "match_fresh",
+        "class Cell{pub value:i64;} fn f(c:Cell,x:bool){match x{true=>{c.value=7;},false=>{c.value=8;}}} fn subject(){let a=new Cell(1);let b=new Cell(2);f(a,true);f(b,false);}",
+        true,
+        "",
+    ),
+    (
+        "match_shared",
+        "class Cell{pub value:i64;} fn f(c:Cell,x:bool){match x{true=>{c.value=7;},false=>{c.value=8;}}} fn subject(){let a=new Cell(1);f(a,true);f(a,false);}",
+        false,
+        "LOAN_CONFLICT",
+    ),
+    (
+        "match_io",
+        "fn f(x:bool){match x{true=>{println(7);},false=>{println(8);}}} fn subject(){f(true);f(false);}",
+        false,
+        "IO_ORDER",
+    ),
+    (
+        "match_loop",
+        "class Cell{pub value:i64;} fn f(c:Cell,x:bool){match x{true=>{for i in 0..8{c.value=i;}},false=>{c.value=8;}}} fn subject(){let a=new Cell(1);let b=new Cell(2);f(a,true);f(b,false);}",
+        true,
+        "",
+    ),
+    (
+        "loop_match_rebinding",
+        "class Cell{pub value:i64;} fn f(c:Cell,flag:bool){let mut local=new Cell(0);for i in 0..8{local.value=i;match flag{true=>{local=c;},false=>{}}}} fn subject(c:Cell){f(c,true);f(c,true);}",
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "loop_rebinding",
+        "class Cell{pub value:i64;} fn f(c:Cell){let mut local=new Cell(0);for i in 0..8{local.value=i;local=c;}} fn subject(c:Cell){f(c);f(c);}",
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+    (
+        "loop_reference_replacement",
+        "class Cell{pub value:i64;} fn replace(x:&mut Cell,y:Cell){x=y;} fn f(c:Cell){let mut local=new Cell(0);for i in 0..8{local.value=i;replace(&mut local,c);}} fn subject(c:Cell){f(c);f(c);}",
+        false,
+        "ALIAS_UNKNOWN",
+    ),
+];
+
+#[test]
+fn parallel_suggestions_structured_effects_and_value_aliases() {
+    for &(name, source, safe, reason) in STRUCTURED_EFFECT_CASES {
+        let f = Fixture::new(&format!("{source} fn main(){{}}"));
+        let report = f.query(Some("subject"), &["--all", "--explain"]);
+        let candidates = report["result"]["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "{name}: {report}");
+        let c = &candidates[0];
+        assert_eq!(c["eligibility"] == "ELIGIBLE", safe, "{name}: {report}");
+        let reasons: Vec<_> = c["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["reason_code"].as_str().unwrap())
+            .collect();
+        assert!(!reasons.contains(&"CONTROL_FLOW"), "{name}: {report}");
+        if !safe {
+            assert!(reasons.contains(&reason), "{name}: {report}");
+        }
+        if name == "unbounded_while" || name == "immutable_index_argument" {
+            assert!(!reasons.contains(&"ALIAS_UNKNOWN"), "{name}: {report}");
+        }
+        let output = f.run(&[
+            "parallel", "subject", "--source", "main.wi", "--format", "json", "--all",
+        ]);
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let graph: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let pairs = graph["result"]["extended"]["opportunities"]
+            .as_array()
+            .unwrap();
+        assert_eq!(pairs.len(), 1, "{name}: {graph}");
+        assert_eq!(
+            pairs[0]["rewrite_safety"] == "proven",
+            safe,
+            "{name}: {graph}"
+        );
+    }
+}
