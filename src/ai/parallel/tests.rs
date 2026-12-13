@@ -1437,3 +1437,75 @@ fn parallel_query_joined_panics_scale_on_chains_and_pairs() {
         );
     }
 }
+
+#[test]
+fn parallel_std_builtin_summary_scaling() {
+    for n in [8, 32, 128] {
+        let mut source = String::from("fn step0(x:i64)->i64{return x.wrapping_mul(3);}");
+        for i in 1..n {
+            source.push_str(&format!(
+                "fn step{i}(x:i64)->i64{{let a=x.wrapping_add(1);return step{}(a).wrapping_mul(3);}}", i - 1
+            ));
+        }
+        source.push_str("fn test(){");
+        for i in 0..n {
+            source.push_str(&format!("let a{i}=step{}({i});", n - 1));
+        }
+        source.push_str("}fn main(){}");
+        let report = Fixture::new(&source).report("test");
+        let opportunities = &report.extended.as_ref().unwrap().opportunities;
+        assert_eq!(opportunities.len(), n - 1);
+        assert!(
+            opportunities
+                .iter()
+                .all(|op| op.rewrite_safety == Proof::Proven)
+        );
+        assert!(report.budget.work.summary_edges <= 8 * n);
+        assert!(report.budget.work.call_resolutions <= 4 * n);
+        assert!(report.budget.work.expressions <= 32 * n);
+        println!(
+            "builtin chain and repeated calls={n} opportunities={} summary_edges={} call_resolutions={} expressions={}",
+            opportunities.len(),
+            report.budget.work.summary_edges,
+            report.budget.work.call_resolutions,
+            report.budget.work.expressions
+        );
+    }
+}
+
+#[test]
+fn parallel_std_builtin_array_footprints_are_parameter_relative() {
+    let fixture = Fixture::new(
+        "import std::collections::Array; fn read(a:Array<i64>)->i64{return a.len();} fn write(a:&mut Array<i64>){a.push(1);} fn main(){}",
+    );
+    let session = fixture.session();
+    let inputs = session.parallel.as_ref().unwrap();
+    for (name, writes) in [("read", false), ("write", true)] {
+        let function = session
+            .snapshot()
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap();
+        let summary = &inputs.summaries[&function.id];
+        assert!(
+            summary
+                .regions
+                .reads
+                .contains_key(&regions::Root::Parameter(0)),
+            "{name}"
+        );
+        assert_eq!(
+            summary
+                .regions
+                .writes
+                .contains_key(&regions::Root::Parameter(0)),
+            writes,
+            "{name}"
+        );
+        assert!(!summary.reasons.contains_key("native.boundary"), "{name}");
+        if writes {
+            assert!(summary.reasons.contains_key("effect.panic"));
+        }
+    }
+}

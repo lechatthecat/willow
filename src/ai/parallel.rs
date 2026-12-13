@@ -1,5 +1,6 @@
 //! Revision-local dependence queries and suggestions over checked compiler bodies.
 //! Queries never execute user code; edits require explicit transaction preparation.
+mod builtins;
 mod capture;
 mod checked;
 mod contracts;

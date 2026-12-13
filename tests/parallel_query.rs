@@ -2170,3 +2170,211 @@ fn parallel_joined_frozen_bounds_and_mutable_effects() {
         );
     }
 }
+
+#[test]
+fn parallel_std_builtin_value_summaries() {
+    // Each row exercises checked capture, transitive progress, and both public queries.
+    let cases = [
+        ("wrapping_mul", "i64", "x.wrapping_mul(3)"),
+        ("wrapping_add", "i64", "x.wrapping_add(3)"),
+        ("wrapping_sub", "i64", "x.wrapping_sub(3)"),
+        ("wrapping_neg", "i64", "x.wrapping_neg()"),
+        ("checked_mul", "i64", "x.checked_mul(3)"),
+        ("checked_add", "i64", "x.checked_add(3)"),
+        ("checked_sub", "i64", "x.checked_sub(3)"),
+        ("checked_neg", "i64", "x.checked_neg()"),
+        ("narrow_wrapping", "u8", "x.wrapping_mul(3)"),
+        ("widen", "u8", "x.to_i64()"),
+        ("convert_wrapping", "i64", "x.wrapping_to_u8()"),
+        ("convert_checked", "i64", "x.checked_to_u8()"),
+        ("integer_string", "i64", "x.to_string()"),
+        ("float_string", "f64", "x.to_string()"),
+        ("bool_string", "bool", "x.to_string()"),
+        ("scalar_string", "u8", "x.to_string()"),
+        ("string_identity", "String", "x.to_string()"),
+        ("string_length", "String", "x.len()"),
+        ("contains", "String", "x.contains(\"a\")"),
+        ("starts_with", "String", "x.starts_with(\"a\")"),
+        ("ends_with", "String", "x.ends_with(\"a\")"),
+        ("find", "String", "x.find(\"a\")"),
+        ("trim", "String", "x.trim()"),
+        ("trim_start", "String", "x.trim_start()"),
+        ("trim_end", "String", "x.trim_end()"),
+        ("lower", "String", "x.to_lower()"),
+        ("upper", "String", "x.to_upper()"),
+        ("split", "String", "x.split(\",\")"),
+        ("frozen_length", "FrozenArray<i64>", "x.len()"),
+    ];
+    for (name, ty, expr) in cases {
+        let fixture = Fixture::new(&format!(
+            "fn leaf(x:{ty}){{let value={expr};}} fn outer(x:{ty}){{leaf(x);}} fn subject(x:{ty}){{outer(x);outer(x);}} fn main(){{}}"
+        ));
+        let report = fixture.query("subject", &[]);
+        let pairs = report["result"]["extended"]["opportunities"]
+            .as_array()
+            .unwrap();
+        assert_eq!(pairs.len(), 1, "{name}: {report}");
+        assert_eq!(pairs[0]["rewrite_safety"], "proven", "{name}: {report}");
+        let leaf = fixture.query("leaf", &[]);
+        assert!(!has_code(&leaf, "native.boundary"), "{name}: {leaf}");
+        assert!(!has_code(&leaf, "progress.unknown"), "{name}: {leaf}");
+        let output = fixture.run(&[
+            "suggest",
+            "parallel",
+            "subject",
+            "--source",
+            "main.wi",
+            "--format",
+            "json",
+            "--all",
+            "--explain",
+        ]);
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let suggestion: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let candidates = suggestion["result"]["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "{name}: {suggestion}");
+        assert_eq!(
+            candidates[0]["eligibility"], "ELIGIBLE",
+            "{name}: {suggestion}"
+        );
+        assert_eq!(
+            pairs[0]["obligations"], candidates[0]["obligations"],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn parallel_std_builtin_effects_remain_visible() {
+    let cases = [
+        (
+            "substring",
+            "fn leaf(x:String){let v=x.substring(0,1);} fn subject(x:String){leaf(x);leaf(x);}",
+            "effect.panic",
+        ),
+        (
+            "byte_at",
+            "fn leaf(x:String){let v=x.byte_at(0);} fn subject(x:String){leaf(x);leaf(x);}",
+            "effect.panic",
+        ),
+        (
+            "repeat",
+            "fn leaf(x:String){let v=x.repeat(2);} fn subject(x:String){leaf(x);leaf(x);}",
+            "effect.panic",
+        ),
+        (
+            "replace",
+            "fn leaf(x:String){let v=x.replace(\"a\",\"b\");} fn subject(x:String){leaf(x);leaf(x);}",
+            "effect.panic",
+        ),
+        (
+            "nested_io",
+            "fn side()->i64{println(1);return 3;} fn leaf(x:i64){let v=x.wrapping_mul(side());} fn subject(x:i64){leaf(x);leaf(x);}",
+            "effect.io",
+        ),
+        (
+            "nested_panic",
+            "fn leaf(x:i64){let v=x.wrapping_mul(3/x);} fn subject(x:i64){leaf(x);leaf(x);}",
+            "effect.panic",
+        ),
+        (
+            "lookalike",
+            "class C{pub fn wrapping_mul(x:i64)->i64{println(x);return x;}} fn subject(c:C){let a=c.wrapping_mul(3);let b=c.wrapping_mul(4);}",
+            "effect.io",
+        ),
+        (
+            "array_push",
+            "fn leaf(a:&mut Array<i64>){a.push(1);} fn subject(){let mut a=[0];leaf(&mut a);leaf(&mut a);}",
+            "effect.panic",
+        ),
+        (
+            "array_fill",
+            "fn leaf(a:&mut Array<i64>){a.fill(1);} fn subject(){let mut a=[0];leaf(&mut a);leaf(&mut a);}",
+            "effect.panic",
+        ),
+        (
+            "array_length_alias",
+            "fn leaf(a:Array<i64>){let n=a.len();} fn subject(){let a=[0];leaf(a);leaf(a);}",
+            "LOAN_CONFLICT",
+        ),
+        (
+            "atomic",
+            "fn leaf(a:AtomicI64){a.store(1);} fn subject(a:AtomicI64){leaf(a);leaf(a);}",
+            "sync.atomic",
+        ),
+        (
+            "channel",
+            "fn leaf(c:Channel<i64>){c.send(1);} fn subject(c:Channel<i64>){leaf(c);leaf(c);}",
+            "sync.channel",
+        ),
+    ];
+    for (name, source, reason) in cases {
+        let fixture = Fixture::new(&format!(
+            "import std::collections::Array; {source} fn main(){{}}"
+        ));
+        let report = fixture.query("subject", &[]);
+        let pairs = report["result"]["extended"]["opportunities"]
+            .as_array()
+            .unwrap();
+        assert_eq!(pairs.len(), 1, "{name}: {report}");
+        assert_ne!(pairs[0]["rewrite_safety"], "proven", "{name}: {report}");
+        assert!(
+            has_code(&report, reason)
+                || pairs[0]["obligations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["reason_code"] == reason),
+            "{name}: {report}"
+        );
+    }
+}
+
+#[test]
+fn parallel_std_builtin_array_storage_summaries() {
+    for (index, source) in [
+        "fn leaf(a:Array<i64>){let n=a.len();} fn subject(){let a=[1];let b=[2];leaf(a);leaf(b);}",
+        "fn leaf(a:Array<i64>){let n=a.len();} fn subject(a:Array<i64>,b:Array<i64>){leaf(a);leaf(b);}",
+        "fn leaf(a:&mut Array<i64>){a.push(1);} fn subject(){let mut a=[1];let mut b=[2];leaf(&mut a);leaf(&mut b);}",
+        "fn leaf(a:Array<i64>){let b=a.freeze();} fn subject(){let a=[1];let b=[2];leaf(a);leaf(b);}",
+    ].into_iter().enumerate() {
+        let fixture = Fixture::new(&format!(
+            "import std::collections::Array; {source} fn main(){{}}"
+        ));
+        let leaf = fixture.query("leaf", &[]);
+        assert!(!has_code(&leaf, "native.boundary"), "{source}: {leaf}");
+        let report = fixture.query("subject", &[]);
+        assert!(!has_code(&report, "native.boundary"), "{source}: {report}");
+        let pairs = report["result"]["extended"]["opportunities"].as_array().unwrap();
+        assert_eq!(pairs.len(), 1, "{source}: {report}");
+        if index == 0 {
+            assert_eq!(pairs[0]["rewrite_safety"], "proven", "{source}: {report}");
+        } else {
+            assert_ne!(pairs[0]["rewrite_safety"], "proven", "{source}: {report}");
+        }
+
+    }
+}
+
+#[test]
+fn parallel_std_builtin_returned_optional_scalars() {
+    for (ty, result, expression) in [
+        ("i64", "Option<i64>", "x.checked_mul(3)"),
+        ("i64", "Option<u8>", "x.checked_to_u8()"),
+        ("String", "Option<i64>", "x.find(\"a\")"),
+    ] {
+        let fixture = Fixture::new(&format!(
+            "fn leaf(x:{ty})->{result}{{return {expression};}} fn subject(x:{ty}){{let a=leaf(x);let b=leaf(x);}} fn main(){{}}"
+        ));
+        let report = fixture.query("subject", &[]);
+        let pairs = report["result"]["extended"]["opportunities"]
+            .as_array()
+            .unwrap();
+        assert_eq!(pairs.len(), 1, "{report}");
+        assert_eq!(pairs[0]["rewrite_safety"], "proven", "{report}");
+    }
+}

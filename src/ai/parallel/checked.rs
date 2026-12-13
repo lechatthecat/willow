@@ -26,6 +26,12 @@ use willow_abi::RuntimeEffects as Effects;
 /// still requires complete resolved targets and their independent summaries.
 pub(super) fn immutable_value(ty: &Type, types: &HashMap<Type, bool>) -> bool {
     super::capture::scalar(ty)
+        // Checked arithmetic/conversions and string find return inline optional
+        // scalars. Their discriminant/payload have no mutable storage or cleanup.
+        || crate::semantic::builtin_types::unary_arg(
+            ty,
+            crate::semantic::builtin_types::BuiltinTypeId::Option,
+        ).is_some_and(super::capture::scalar)
         || matches!(ty, Type::Fn(..))
         || crate::semantic::builtin_types::unary_arg(
             ty,
@@ -55,6 +61,8 @@ pub(super) struct Checked {
     /// Shared per checked module, including false entries. Scalar F64/Void are
     /// handled by the query's scalar predicate, outside the proof-data subset.
     pub immutable_types: Arc<HashMap<Type, bool>>,
+    pub builtin_calls:
+        Arc<crate::id_collections::IdMap<ExprId, crate::semantic::intrinsics::Intrinsic>>,
     pub expression_types: Arc<crate::id_collections::IdMap<ExprId, Type>>,
     pub reference_arg_modes:
         Arc<crate::id_collections::IdMap<ExprId, crate::semantic::async_borrows::ReferenceArgMode>>,
@@ -295,6 +303,33 @@ fn constructor_nonretaining(
     fact.is_some_and(Option::is_none)
 }
 
+/// Reuse the type-cache walk to project resolved builtin identities once per
+/// module. Bodies share the map; equivalent calls share one leaf summary.
+fn capture_expression_facts(
+    declarations: &crate::compiler_db::CheckedUnit,
+    path: &str,
+    immutable: &mut HashMap<Type, bool>,
+    leaves: &mut HashMap<String, super::builtins::Summary>,
+) -> Arc<crate::id_collections::IdMap<ExprId, crate::semantic::intrinsics::Intrinsic>> {
+    let mut calls = crate::id_collections::IdMap::default();
+    let mut identities = HashSet::new();
+    for (id, ty) in &declarations.expr_types {
+        purity::immutable_type(&declarations.symbols, ty, immutable);
+        if let Some(&intrinsic) = declarations.builtin_calls.get(id) {
+            calls.insert(*id, intrinsic);
+            if identities.insert(intrinsic)
+                && let Some(summary) = super::builtins::summary(intrinsic)
+            {
+                leaves.insert(
+                    crate::ai::node_id(path, &intrinsic.function_id().to_string()),
+                    summary,
+                );
+            }
+        }
+    }
+    Arc::new(calls)
+}
+
 pub(super) fn capture(
     frontend: &Frontend,
     snapshot: &Snapshot,
@@ -341,7 +376,7 @@ pub(super) fn capture(
         }
     }
     let mut checked = HashMap::new();
-    let mut finite_intrinsics = HashSet::new();
+    let mut finite_intrinsics = HashMap::new();
     for (unit, summary, path) in std::iter::once((
         UnitId::ENTRY,
         &frontend.program,
@@ -371,18 +406,12 @@ pub(super) fn capture(
                 purity::immutable_type(&declarations.symbols, ty, &mut immutable);
             }
         }
-        for ty in checked_types.values() {
-            purity::immutable_type(&declarations.symbols, ty, &mut immutable);
-        }
-        for intrinsic in [
-            crate::semantic::intrinsics::Intrinsic::StringLen,
-            crate::semantic::intrinsics::Intrinsic::FrozenArrayLen,
-        ] {
-            finite_intrinsics.insert(crate::ai::node_id(
-                path.to_string_lossy().as_ref(),
-                &intrinsic.function_id().to_string(),
-            ));
-        }
+        let builtin_calls = capture_expression_facts(
+            &declarations,
+            path.to_string_lossy().as_ref(),
+            &mut immutable,
+            &mut finite_intrinsics,
+        );
         visit_return_types(&program, |ty| {
             purity::immutable_type(&declarations.symbols, ty, &mut immutable);
         });
@@ -453,6 +482,7 @@ pub(super) fn capture(
                     lambda_captures: Arc::clone(&captures),
                     reference_arg_modes: Arc::clone(&reference_arg_modes),
                     expression_types: Arc::clone(&checked_types),
+                    builtin_calls: Arc::clone(&builtin_calls),
                 },
             );
         };
@@ -555,7 +585,7 @@ impl Property {
 fn finish_facts(
     snapshot: &Snapshot,
     checked: &mut HashMap<String, Checked>,
-    typed_leaves: &HashSet<String>,
+    typed_leaves: &HashMap<String, super::builtins::Summary>,
 ) -> usize {
     // A resolved dispatch union performs no work of its own. Prove each
     // property only when every compiler-resolved target proves it; never infer
@@ -587,15 +617,13 @@ fn finish_facts(
                     lambda_captures: Default::default(),
                     reference_arg_modes: Default::default(),
                     expression_types: Default::default(),
+                    builtin_calls: Default::default(),
                 },
             );
         }
     }
-    // Existing local effect seeds contain arithmetic, bounds and contract
-    // guards. Only the resolved immutable-length intrinsics are narrowed:
-    // their ABI panic path accepts null/malformed raw storage, outside the
-    // compiler's valid typed-data model. The ABI and ordinary checker retain
-    // those guards. No representative witness is used to erase other causes.
+    // Finite builtin leaves discharge only progress. Panic freedom separately
+    // requires their typed ABI summary; neither proves purity or result ownership.
     // Six monotone DAG peels visit each node/edge a constant number of times.
     let mut visits = 0;
     for property in [
@@ -619,7 +647,11 @@ fn finish_facts(
                 .iter()
                 .filter(|id| {
                     visits += 1;
-                    !typed_leaves.contains(*id)
+                    !typed_leaves.get(*id).is_some_and(|summary| match property {
+                        Property::Finite => summary.finite(),
+                        Property::NoPanic => summary.no_panic(),
+                        _ => false,
+                    })
                 })
                 .collect();
             if property.known(fact) || (property.local(fact) && targets.is_empty()) {
@@ -701,6 +733,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn parallel_std_builtin_checked_tables_are_shared_and_typed() {
+        let facts = Fixture::new("fn first(x:i64)->i64{return x.wrapping_mul(3);} fn second(x:i64)->i64{return x.wrapping_add(1);} class User{pub fn wrapping_mul(x:i64)->i64{return x;}} fn lookalike(x:User)->i64{return x.wrapping_mul(3);} fn main(){}").facts();
+        assert!(Arc::ptr_eq(
+            &facts["first"].builtin_calls,
+            &facts["second"].builtin_calls
+        ));
+        let calls = &facts["first"].builtin_calls;
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .values()
+                .any(|id| *id == crate::semantic::intrinsics::Intrinsic::I64WrappingMul)
+        );
+        assert!(
+            calls
+                .values()
+                .any(|id| *id == crate::semantic::intrinsics::Intrinsic::I64WrappingAdd)
+        );
+        assert!(!immutable_value(
+            &Type::Generic("Option".into(), vec![Type::Array(Box::new(Type::I64))]),
+            &HashMap::new()
+        ));
     }
 
     #[test]

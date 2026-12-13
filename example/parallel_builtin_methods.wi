@@ -1,0 +1,13 @@
+// Typed standard methods contribute effects to both parallel queries.
+// willow parallel calculate --source example/parallel_builtin_methods.wi --all
+// willow suggest parallel calculate --source example/parallel_builtin_methods.wi --all
+fn multiply(x: i64) -> i64 { return x.wrapping_mul(3); }
+fn calculate() -> i64 {
+    let left = multiply(7);
+    let right = multiply(9);
+    return left.wrapping_add(right);
+}
+fn main() {
+    println(calculate());
+    println("  Willow  ".trim().to_upper());
+}

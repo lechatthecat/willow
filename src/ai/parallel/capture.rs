@@ -951,6 +951,14 @@ impl Builder<'_, '_> {
             .iter()
             .find_map(|r| self.index.symbols.get(r.target.as_str()).copied())
     }
+    fn implicit_receiver(&self, expression: &Expr) -> bool {
+        // `self` is a reserved, immutable receiver binding. Generated standard
+        // method bodies retain checked types but need not export source symbols.
+        // Lambda bodies have no receiver parameter and must prove their captures.
+        self.checked.is_some()
+            && self.parameters.get("self") == Some(&0)
+            && matches!(&expression.kind, ExprKind::Var { name } if name == "self")
+    }
     fn root(&self, expression: &Expr, reference: bool) -> Root {
         // Object-valued references can change pointees during later argument
         // evaluation. A pre-evaluation value root is not a reference-slot proof.
@@ -977,6 +985,9 @@ impl Builder<'_, '_> {
         // independently records reads through reference parameters.
         if !reference && self.ty(expression).is_some_and(|ty| self.immutable(ty)) {
             return Root::Immutable;
+        }
+        if self.implicit_receiver(expression) {
+            return Root::Parameter(0);
         }
         if !reference && self.fresh(expression) {
             return Root::Fresh(format!(
@@ -1065,6 +1076,20 @@ impl Builder<'_, '_> {
         }
     }
     fn fresh(&self, expression: &Expr) -> bool {
+        if let ExprKind::MethodCall { data: method } = &expression.kind
+            && let Some(intrinsic) = self
+                .checked
+                .and_then(|fact| fact.builtin_calls.get(&expression.id()))
+            && super::builtins::summary(*intrinsic).is_some()
+            && intrinsic.storage_effect().1
+            && std::iter::once(&method.object)
+                .chain(method.args.iter().map(|a| &a.expr))
+                .all(|e| self.ty(e).is_some_and(|ty| self.immutable(ty)))
+        {
+            // Fresh aggregate storage may share its elements only with immutable
+            // inputs (e.g. String.split). Mutable payloads keep unknown ownership.
+            return true;
+        }
         if self.checked.is_some()
             && let ExprKind::ArrayLiteral { elements } = &expression.kind
         {
@@ -1556,29 +1581,49 @@ impl Builder<'_, '_> {
             self.reason(op, "effect.panic", Certainty::MayConflict, span);
             return;
         }
-        if self.checked.is_some()
-            && let (
-                Expr {
-                    kind: ExprKind::MethodCall { data: method },
-                    ..
-                },
-                Some(receiver),
-            ) = (expr, receiver)
-            && self.ty(receiver).is_some_and(|ty| self.immutable(ty))
-            && matches!(
-                self.ty(receiver)
-                    .and_then(|ty| crate::semantic::intrinsics::resolve_intrinsic(
-                        ty,
-                        &method.method,
-                        args.len()
-                    )),
-                Some(
-                    crate::semantic::intrinsics::Intrinsic::StringLen
-                        | crate::semantic::intrinsics::Intrinsic::FrozenArrayLen
-                )
-            )
+        if let Some(intrinsic) = self
+            .checked
+            .and_then(|fact| fact.builtin_calls.get(&expr.id()))
+            .copied()
+            && let Some(summary) = super::builtins::summary(intrinsic)
         {
-            op.typed_no_panic_sites.push(location(self.path, span));
+            // Children have already been evaluated in source order. Record the
+            // storage touched by this intrinsic using those captured identities.
+            // Mutable array reads are not pure, even when the ABI has no effects.
+            for argument in receiver.into_iter().chain(args.iter().map(|a| &a.expr)) {
+                let root = values.get(&argument.id()).cloned().unwrap_or(Root::Unknown);
+                if root != Root::Immutable {
+                    op.regions
+                        .reads
+                        .entry(root)
+                        .or_insert_with(|| location(self.path, span));
+                }
+            }
+            if summary.writes == crate::semantic::intrinsics::IntrinsicWrite::Receiver {
+                let root = receiver
+                    .and_then(|e| values.get(&e.id()))
+                    .cloned()
+                    .unwrap_or(Root::Unknown);
+                op.regions
+                    .writes
+                    .entry(root)
+                    .or_insert_with(|| location(self.path, span));
+            }
+            if summary
+                .effects
+                .intersects(willow_abi::RuntimeEffects::MAY_IO)
+            {
+                self.reason(op, "effect.io", Certainty::Known, span);
+            }
+            if !summary.finite() {
+                op.finite = false;
+                self.reason(op, "progress.unknown", Certainty::MayConflict, span);
+            }
+            if summary.no_panic() {
+                op.typed_no_panic_sites.push(location(self.path, span));
+            } else {
+                self.reason(op, "effect.panic", Certainty::MayConflict, span);
+            }
             return;
         }
         if matches!(
@@ -2069,6 +2114,10 @@ impl Builder<'_, '_> {
                     kind: ExprKind::Bool { .. },
                     ..
                 } => {}
+                Expr {
+                    kind: ExprKind::Var { .. },
+                    ..
+                } if self.implicit_receiver(e) => {}
                 Expr {
                     kind: ExprKind::Var { .. },
                     span: s,
