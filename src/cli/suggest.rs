@@ -324,6 +324,45 @@ fn human_location(at: &Value) -> String {
     }
 }
 
+fn human_candidate(candidate: &Value) -> String {
+    use willow_compiler::ai::parallel::human::{message, single_line};
+    let verdict = candidate["eligibility"]
+        .as_str()
+        .expect("candidate verdict");
+    let obligations = candidate["obligations"]
+        .as_array()
+        .expect("candidate obligations");
+    let reason = obligations
+        .iter()
+        .find(|o| o["status"] == "FAILED")
+        .or_else(|| obligations.iter().find(|o| o["status"] == "UNKNOWN"));
+    let reason = reason.map_or_else(
+        || "independent work; can overlap with ordered joins".into(),
+        |o| {
+            let mut text = format!(
+                "{} at {}",
+                message(
+                    o["reason_code"].as_str().expect("obligation code"),
+                    o["detail"].as_str().unwrap_or_default(),
+                ),
+                human_location(&o["witness"])
+            );
+            if !o["origin"].is_null() {
+                text.push_str(&format!("; origin {}", human_location(&o["origin"])));
+            }
+            text
+        },
+    );
+    let locations = candidate["spans"]
+        .as_array()
+        .expect("candidate spans")
+        .iter()
+        .map(human_location)
+        .collect::<Vec<_>>()
+        .join(", ");
+    single_line(&format!("{locations}: {verdict} — {reason}"))
+}
+
 pub(super) fn run(args: &[String]) -> Result<i32> {
     let format = args
         .iter()
@@ -388,70 +427,15 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     } else if exit != 0 {
         eprintln!("{}", value.get("message").unwrap_or(&value["result"]));
     } else if let Some(candidates) = value["result"]["candidates"].as_array() {
-        println!(
-            "{}",
-            value["result"]["guidance"]
-                .as_str()
-                .expect("suggestion results serialize this field as a string")
-        );
-        for identity in ["revision", "compiler", "configuration"] {
-            println!(
-                "{identity}={}",
-                value["result"][identity]
-                    .as_str()
-                    .expect("suggestion results serialize this field as a string")
-            );
+        if candidates.is_empty() {
+            println!("No parallel candidates.");
         }
         for candidate in candidates {
-            println!(
-                "{} {} [{}] benefit={}",
-                candidate["eligibility"]
-                    .as_str()
-                    .expect("suggestion results serialize this field as a string"),
-                candidate["selector"]
-                    .as_str()
-                    .expect("suggestion results serialize this field as a string"),
-                candidate["id"]
-                    .as_str()
-                    .expect("suggestion results serialize this field as a string"),
-                candidate["profitability"]
-                    .as_str()
-                    .expect("suggestion results serialize this field as a string")
-            );
-            if !candidate["profile"].is_null() {
-                println!("  measurements={}", candidate["profile"]);
-            }
-            for obligation in candidate["obligations"]
-                .as_array()
-                .expect("serialized suggestion candidates contain an obligations array")
-            {
-                println!(
-                    "  {} {} at {}: {}",
-                    obligation["status"]
-                        .as_str()
-                        .expect("suggestion results serialize this field as a string"),
-                    obligation["reason_code"]
-                        .as_str()
-                        .expect("suggestion results serialize this field as a string"),
-                    human_location(&obligation["witness"]),
-                    obligation["detail"]
-                        .as_str()
-                        .expect("suggestion results serialize this field as a string")
-                );
-                if !obligation["origin"].is_null() {
-                    println!("    origin {}", human_location(&obligation["origin"]));
-                }
-            }
+            println!("{}", human_candidate(candidate));
         }
-        println!(
-            "coverage={} total={} eligible={} shown={} truncated={}",
-            value["result"]["coverage"],
-            value["result"]["total"],
-            value["result"]["eligible"],
-            value["result"]["shown"],
-            value["result"]["truncated"]
-        );
-        println!("Assumptions: {}", value["result"]["assumptions"]);
+        if value["result"]["truncated"] == true {
+            println!("More candidates available; use --all --include-unknown --explain.");
+        }
     } else {
         println!("{}", serde_json::to_string_pretty(&value)?);
     }
@@ -461,6 +445,43 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_human_suggestion_primary_reason_and_escaped_paths() {
+        let at = json!({"path":"猫\n.wi", "start":0, "end":3, "line":2, "column":4});
+        let origin = json!({"path":"helper.wi", "start":4, "end":9, "line":3, "column":5});
+        let unknown = json!({"status":"UNKNOWN", "reason_code":"NATIVE_UNKNOWN", "witness":at, "origin":origin, "detail":"native.boundary"});
+        let failed = json!({"status":"FAILED", "reason_code":"IO_ORDER", "witness":at, "origin":origin, "detail":"effect.io"});
+        for (verdict, obligations, expected) in [
+            ("ELIGIBLE", json!([]), "independent work"),
+            (
+                "UNKNOWN",
+                json!([unknown.clone()]),
+                "native effects are unknown",
+            ),
+            (
+                "BLOCKED",
+                json!([unknown, failed]),
+                "I/O order is observable",
+            ),
+        ] {
+            let candidate = json!({"spans":[at.clone(), origin.clone()], "eligibility":verdict,
+                "obligations": obligations, "id":"hidden-id", "profile":{"speedup":2.0}});
+            let before = candidate.clone();
+            let line = human_candidate(&candidate);
+            assert_eq!(line.lines().count(), 1);
+            assert!(
+                line.contains("猫\\n.wi:2:4") && line.contains("helper.wi:3:5"),
+                "{line}"
+            );
+            assert!(line.contains(verdict) && line.contains(expected), "{line}");
+            assert!(!line.contains("hidden-id") && !line.contains("speedup"));
+            if verdict != "ELIGIBLE" {
+                assert!(line.contains("origin helper.wi:3:5"));
+            }
+            assert_eq!(before, candidate);
+        }
+    }
 
     fn snapshot() -> willow_compiler::ai::Snapshot {
         let path = concat!(

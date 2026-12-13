@@ -5,6 +5,7 @@ mod checked;
 mod contracts;
 pub mod extended;
 mod graph;
+pub mod human;
 mod model;
 mod regions;
 pub mod suggest;

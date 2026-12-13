@@ -172,10 +172,10 @@ pub struct Budget {
 pub(super) const OP_LIMIT: usize = 2_048;
 pub(super) const EXPR_LIMIT: usize = 16_384;
 
-/// Shared by command help and reports; explanatory text is never proof evidence.
-pub const PARALLEL_GUIDANCE: &str = "Scope: whole-function dependency graph and checked call-pair verdicts. Both commands use the same checked immutable/private-region and loan proofs, effects, progress and caller-context checks.\nunknown means a required fact is unproven; blocked means a dependency, hazard or policy prevents the proposed overlap. Neither permits a rewrite.\nindependence: proven means no modeled dependency; rewrite_safety: proven additionally establishes the reported transformation's safety under its assumptions. Call-pair verdicts and their witnesses appear in opportunities.\nUse willow suggest parallel SELECTOR --source FILE --all --include-unknown --explain (or --project-dir DIR) for candidates and --prepare edits. This query creates no edit. Use --extended --profile FILE for explicit benefit evidence; profiles never prove safety.";
+/// Shared by command help and JSON reports; never included in human result rows.
+pub const PARALLEL_GUIDANCE: &str = "Scope: whole-function dependency graph and checked call-pair verdicts. Both commands use the same checked immutable/private-region and loan proofs, effects, progress and caller-context checks.\nunknown means a required fact is unproven; blocked means a dependency, hazard or policy prevents the proposed overlap. Neither permits a rewrite.\nindependence: proven means no modeled dependency; rewrite_safety: proven additionally establishes the reported transformation's safety under its assumptions. Call-pair verdicts and their witnesses appear in opportunities.\nUse willow suggest parallel SELECTOR --source FILE --all --include-unknown --explain (or --project-dir DIR) for candidates and --prepare edits. This query creates no edit. Human output shows one line per candidate or barrier; --format json retains the full graph, witnesses, assumptions and limits. Use --extended --profile FILE for explicit benefit evidence; profiles never prove safety.";
 
-pub const SUGGEST_PARALLEL_GUIDANCE: &str = "Scope: adjacent-call source rewrites and ordered collection maps. Both commands use the same checked immutable/private-region and loan proofs, effects, progress and caller-context checks. External I/O remains review-only; profiling never proves safety.\nUNKNOWN means a required fact is unproven; BLOCKED means a dependency, hazard or policy prevents this rewrite. Neither permits preparation. ELIGIBLE with edit_available=true means rewrite-safe under the reported assumptions, not a promised speedup.\nwillow parallel SELECTOR explains the whole-function graph and the same call-pair verdicts; independence alone does not establish rewrite safety.\nNext: prepare an eligible ID with willow suggest parallel --source FILE --prepare ID --revision REV (or --project-dir DIR), then willow edit preview/validate/apply with the returned transaction. Queries never apply edits.";
+pub const SUGGEST_PARALLEL_GUIDANCE: &str = "Scope: adjacent-call source rewrites and ordered collection maps. Both commands use the same checked immutable/private-region and loan proofs, effects, progress and caller-context checks. External I/O remains review-only; profiling never proves safety.\nUNKNOWN means a required fact is unproven; BLOCKED means a dependency, hazard or policy prevents this rewrite. Neither permits preparation. ELIGIBLE with edit_available=true means rewrite-safe under the reported assumptions, not a promised speedup.\nwillow parallel SELECTOR explains the whole-function graph and the same call-pair verdicts; independence alone does not establish rewrite safety.\nNext: prepare an eligible ID with willow suggest parallel --source FILE --prepare ID --revision REV (or --project-dir DIR), then willow edit preview/validate/apply with the returned transaction. Queries never apply edits. Human output shows one line per candidate; use --format json for IDs, all obligations, assumptions and measurements. --explain includes blocked candidates; --include-unknown includes unproven candidates. --all removes the display limit.";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -234,108 +234,9 @@ impl Report {
         }
         Ok(())
     }
-    pub fn human(&self, explain: bool, show_id: bool) -> Vec<String> {
-        let mut lines = vec![
-            format!("Proof policy: {}", self.proof_policy),
-            self.guidance.to_owned(),
-            format!("Assumptions: {}", self.assumptions.join(", ")),
-            format!("Cancellation policy: {}", self.cancellation_policy),
-        ];
-        if let Some(extended) = &self.extended {
-            lines.push("Checked opportunities: each proof applies only to its listed spans and transformation; lexical scopes never cross arms or iterations.".into());
-            for candidate in &extended.opportunities {
-                lines.push(format!(
-                    "  {} [{}] independence={:?} rewrite_safety={:?} benefit={} at {}",
-                    candidate.kind,
-                    candidate.id,
-                    candidate.independence,
-                    candidate.rewrite_safety,
-                    candidate.profitability,
-                    candidate
-                        .spans
-                        .iter()
-                        .map(at)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-                for obligation in &candidate.obligations {
-                    lines.push(format!(
-                        "    {} {} at {}: {}",
-                        obligation.reason_code,
-                        obligation.status,
-                        at(&obligation.witness),
-                        obligation.detail
-                    ));
-                }
-            }
-            for scope in &extended.scopes {
-                lines.push(format!(
-                    "  {} scope {} ({} segments)",
-                    scope.kind,
-                    at(&scope.location),
-                    scope.segments.len()
-                ));
-                lines.extend(segment_human(&scope.segments, explain, show_id));
-            }
-            for protocol in &extended.protocols {
-                lines.push(format!(
-                    "  protocol {} {:?}: {}",
-                    protocol.kind,
-                    protocol.status,
-                    reason_text(&protocol.reason)
-                ));
-            }
-            lines.push(format!(
-                "extended.coverage.complete={} total={} shown={} truncated={}",
-                extended.coverage.complete,
-                extended.coverage.total,
-                extended.coverage.shown,
-                extended.coverage.truncated
-            ));
-        }
-        lines.extend(segment_human(&self.segments, explain, show_id));
-        lines.push(format!(
-            "coverage.complete={} total={} shown={} truncated={} budget.exhausted={}",
-            self.coverage.complete,
-            self.coverage.total,
-            self.coverage.shown,
-            self.coverage.truncated,
-            self.budget.exhausted
-        ));
-        if self.coverage.truncated {
-            lines.push("Details omitted; use --all to show complete segments.".into());
-        }
-        lines
+    pub fn human(&self, _explain: bool, show_id: bool) -> Vec<String> {
+        super::human::report(self, show_id)
     }
-}
-fn at(location: &Location) -> String {
-    match &location.display {
-        Some(p) => format!("{}:{}:{}", location.path, p.line, p.column),
-        None => format!("{}:{}..{}", location.path, location.start, location.end),
-    }
-}
-
-fn reason_text(reason: &Reason) -> String {
-    let certainty = match reason.certainty {
-        Certainty::Known => "known",
-        Certainty::MayConflict => "may_conflict",
-        Certainty::Policy => "policy",
-        Certainty::Unknown => "unknown",
-    };
-    let mut text = format!(
-        "{} at {} (certainty={}, evidence_truncated={})",
-        reason.code,
-        at(&reason.location),
-        certainty,
-        reason.evidence_truncated
-    );
-    if let Some(origin) = &reason.origin {
-        text.push_str(&format!("; origin {}", at(origin)));
-    }
-    if let Some(detail) = &reason.detail {
-        text.push_str(&format!("; {detail}"));
-    }
-    text
 }
 
 pub(super) fn segment_locations(
@@ -412,123 +313,4 @@ pub(super) fn segment_locations(
         }
     }
     Ok(())
-}
-
-fn segment_human(segments: &[Segment], explain: bool, show_id: bool) -> Vec<String> {
-    let mut lines = Vec::new();
-    for s in segments {
-        match s {
-            Segment::Region {
-                id,
-                location,
-                operations,
-                dependencies,
-                groups,
-                unordered_pairs,
-                event_dependencies,
-                ..
-            } => {
-                lines.push(format!(
-                    "  region {} ({} operations){}",
-                    at(location),
-                    operations.len(),
-                    if show_id {
-                        format!(" [{id}]")
-                    } else {
-                        String::new()
-                    }
-                ));
-                lines.push(format!(
-                        "    unordered_pairs (no dependency path in either direction): {}; no rewrite implied",
-                        format!("{unordered_pairs:?}").to_lowercase()
-                    ));
-                let locations: std::collections::HashMap<_, _> = operations
-                    .iter()
-                    .map(|o| (o.id.as_str(), &o.location))
-                    .collect();
-                let labels = |ids: &[String]| {
-                    ids.iter()
-                        .map(|id| {
-                            if show_id {
-                                id.clone()
-                            } else {
-                                locations
-                                    .get(id.as_str())
-                                    .map(|location| at(location))
-                                    .unwrap_or_else(|| "unavailable prerequisite".into())
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                for g in groups {
-                    lines.push(format!("    candidate: {}", labels(&g.operations)));
-                    lines.push(
-                        format!(
-                            "    independence: {:?}; rewrite_safety: {:?}; benefit: {}",
-                            g.independence, g.rewrite_safety, g.benefit
-                        )
-                        .to_lowercase(),
-                    );
-                    lines.push(format!(
-                        "    transformation: {}; recommendation: {}",
-                        g.transformation, g.recommendation
-                    ));
-                    if !g.requires.is_empty() {
-                        lines.push(format!("    requires: {}", labels(&g.requires)));
-                    }
-                    for r in &g.reasons {
-                        lines.push(format!("    {}", reason_text(r)));
-                    }
-                }
-                if explain || groups.is_empty() {
-                    for o in operations {
-                        if explain || !o.reasons.is_empty() {
-                            lines.push(format!("    {}: {} at {}", o.id, o.kind, at(&o.location)));
-                            for r in &o.reasons {
-                                lines.push(format!("      {}", reason_text(r)));
-                            }
-                        }
-                    }
-                }
-                if explain {
-                    for e in event_dependencies {
-                        lines.push(format!(
-                            "    phase {} -> {}: {}",
-                            e.from,
-                            e.to,
-                            reason_text(&e.reason)
-                        ));
-                    }
-                    for e in dependencies {
-                        lines.push(format!(
-                            "    {} -> {}: {} ({} -> {})",
-                            e.from,
-                            e.to,
-                            reason_text(&e.reason),
-                            at(&e.from_location),
-                            at(&e.to_location)
-                        ));
-                    }
-                }
-            }
-            Segment::Barrier {
-                location, reasons, ..
-            } => {
-                lines.push(format!(
-                    "  barrier {}: {}",
-                    at(location),
-                    reasons
-                        .iter()
-                        .map(|r| r.code)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-                for r in reasons {
-                    lines.push(format!("    {}", reason_text(r)));
-                }
-            }
-        }
-    }
-    lines
 }

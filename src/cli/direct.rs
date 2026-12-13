@@ -606,6 +606,9 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
         ) => result,
         _ => return lines,
     };
+    if let DirectQueryData::Parallel(report) = &result.data {
+        return report.human(options.explain, options.show_id);
+    }
     let reason = result.reason.as_deref().or_else(|| {
         result
             .effects()
@@ -762,9 +765,6 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
             Status::Ambiguous => lines.push("Multiple semantic candidates overlap this position. Select a declaration identifier or use a candidate selector when shown above.".into()),
             _ => {}
         }
-    }
-    if let DirectQueryData::Parallel(report) = &result.data {
-        lines.extend(report.human(options.explain, options.show_id));
     }
     if let Some(effects) = result.effects() {
         effect_lines(effects, selected, options.all, options.explain, &mut lines);

@@ -259,32 +259,28 @@ fn parallel_suggestions_formats_selection_and_no_writes() {
     ]);
     let text = String::from_utf8(human.stdout).unwrap();
     assert!(
-        text.contains("ELIGIBLE")
-            && text.contains("DISCHARGED PROVEN")
-            && text.contains("Assumptions")
+        text.contains("ELIGIBLE") && text.contains("main.wi:1:"),
+        "{text}"
     );
-    for identity in ["revision", "compiler", "configuration"] {
-        assert!(
-            text.contains(&format!(
-                "{identity}={}",
-                first["result"][identity].as_str().unwrap()
-            )),
-            "{text}"
-        );
+    assert_eq!(text.lines().count(), 1);
+    for internal in [
+        "DISCHARGED",
+        "Assumptions",
+        "revision=",
+        "compiler=",
+        "configuration=",
+    ] {
+        assert!(!text.contains(internal), "{text}");
     }
-    let empty = f.query(Some("empty"), &[]);
+    for identity in ["revision", "compiler", "configuration"] {
+        assert!(first["result"][identity].is_string());
+    }
     let empty_human = f.run(&["suggest", "parallel", "empty", "--source", "main.wi"]);
     assert!(empty_human.status.success());
-    let empty_text = String::from_utf8(empty_human.stdout).unwrap();
-    for identity in ["revision", "compiler", "configuration"] {
-        assert!(
-            empty_text.contains(&format!(
-                "{identity}={}",
-                empty["result"][identity].as_str().unwrap()
-            )),
-            "{empty_text}"
-        );
-    }
+    assert_eq!(
+        String::from_utf8(empty_human.stdout).unwrap(),
+        "No parallel candidates.\n"
+    );
     assert_eq!(f.query(None, &["--all"])["result"]["total"], 1);
     assert_eq!(f.query(Some("empty"), &[])["result"]["total"], 0);
     assert_eq!(fs::read_to_string(f.0.join("main.wi")).unwrap(), source);
@@ -3293,10 +3289,25 @@ fn parallel_suggestions_stdlib_origin_positions() {
                 assert_eq!(at["line"], line, "{label}: {at}");
                 assert_eq!(at["column"], column, "{label}: {at}");
                 assert!(at.get("unavailable_reason").is_none());
-                assert!(
-                    human.contains(&format!("origin {virtual_path}:{line}:{column}")),
-                    "{human}"
-                );
+                // Human output selects one primary blocker; JSON retains every origin.
+                let primary = c["obligations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|o| o["status"] == "FAILED")
+                    .or_else(|| {
+                        c["obligations"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|o| o["status"] == "UNKNOWN")
+                    });
+                if primary == Some(o) {
+                    assert!(
+                        human.contains(&format!("origin {virtual_path}:{line}:{column}")),
+                        "{human}"
+                    );
+                }
                 assert!(
                     absolute["result"]["candidates"]
                         .as_array()

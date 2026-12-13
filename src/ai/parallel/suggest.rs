@@ -71,7 +71,7 @@ pub struct Suggestions {
     pub work: Work,
 }
 
-fn code(reason: &Reason) -> &'static str {
+pub(super) fn code(reason: &Reason) -> &'static str {
     match reason.code {
         "map.signature" => "MAP_SIGNATURE",
         "map.capture" => "MAPPER_CAPTURE_UNKNOWN",

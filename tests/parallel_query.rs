@@ -354,21 +354,9 @@ fn parallel_proof_scopes_same_input_all_formats() {
                 );
                 let text = String::from_utf8(output.stdout).unwrap();
                 if format == "human" {
-                    for expected in [
-                        "Scope:",
-                        "same checked",
-                        "private-region",
-                        "independence",
-                        "willow suggest parallel",
-                    ] {
-                        assert!(text.contains(expected), "missing {expected}: {text}");
-                    }
-                    if suggest {
-                        assert!(text.contains("ELIGIBLE main::main ["), "{text}");
-                        assert!(text.contains("--prepare ID --revision REV"), "{text}");
-                    } else {
-                        assert!(text.contains("rewrite_safety=Proven"), "{text}");
-                    }
+                    assert_human_rows(&text);
+                    assert!(text.contains("ELIGIBLE"), "{text}");
+                    assert!(!text.contains("cannot analyze this boundary"), "{text}");
                     continue;
                 }
                 if format == "ndjson" {
@@ -473,7 +461,7 @@ fn parallel_proof_scopes_guidance_never_approves_aliases_or_io() {
 }
 
 #[test]
-fn parallel_proof_scopes_empty_reports_keep_guidance() {
+fn parallel_proof_scopes_empty_reports_are_concise() {
     let f = Fixture::new("fn main(){}");
     for command in [vec!["parallel"], vec!["suggest", "parallel"]] {
         let mut args = command;
@@ -481,11 +469,7 @@ fn parallel_proof_scopes_empty_reports_keep_guidance() {
         let output = f.run(&args);
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
-        assert!(text.contains("Scope:"), "{text}");
-        assert!(
-            text.contains("unknown") || text.contains("UNKNOWN"),
-            "{text}"
-        );
+        assert_eq!(text, "No parallel candidates.\n");
     }
 }
 
@@ -517,16 +501,11 @@ fn parallel_query_formats_share_facts_and_revision() {
     let o = f.run(&["parallel", "test", "--source", "main.wi", "--explain"]);
     assert!(o.status.success());
     let text = String::from_utf8(o.stdout).unwrap();
-    for word in [
-        "checked-v1",
-        "independence: proven",
-        "rewrite_safety: proven",
-        "benefit: unknown",
-        "coverage.complete=",
-        "budget.exhausted=false",
-    ] {
-        assert!(text.contains(word), "{text}");
-    }
+    assert_human_rows(&text);
+    assert!(text.contains("ELIGIBLE"), "{text}");
+    assert!(expected["result"]["assumptions"].is_array());
+    assert!(expected["result"]["budget"]["work"].is_object());
+    assert!(expected["result"]["segments"][0]["event_dependencies"].is_array());
 }
 #[test]
 fn parallel_query_scalar_bindings_prove_snapshot_rewrite() {
@@ -553,17 +532,13 @@ fn parallel_query_scalar_bindings_prove_snapshot_rewrite() {
         let output = f.run(&args);
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
+        assert_human_rows(&text);
         assert!(
-            text.contains(
-                "transformation: snapshot_spawn_join; recommendation: consider_spawn_join"
-            ),
+            text.contains("snapshot inputs and join in source order"),
             "{text}"
         );
-        assert!(!text.contains("rewrite.unsupported"), "{text}");
-        assert!(
-            text.contains("unordered_pairs (no dependency path in either direction): proven"),
-            "{text}"
-        );
+        // The call pair and both larger graph groups each occupy one line.
+        assert_eq!(text.lines().count(), 3);
     }
 }
 
@@ -867,10 +842,15 @@ fn parallel_query_immediate_split_model_formats_and_native_equivalence() {
             "--explain",
         ]);
         let text = String::from_utf8(human.stdout).unwrap();
-        assert!(
-            text.contains("phase o0.start -> o0.join: task.completion"),
-            "{text}"
+        assert_human_rows(&text);
+        assert_eq!(
+            text.lines().count(),
+            value["result"]["extended"]["opportunities"]
+                .as_array()
+                .unwrap()
+                .len()
         );
+        assert!(text.contains("ELIGIBLE"), "{text}");
         let absolute = f.query(selector, &["--absolute-paths"]);
         let path = absolute["result"]["segments"][0]["operations"][0]["execution"]["start_location"]["path"].as_str().unwrap();
         assert!(std::path::Path::new(path).is_absolute());
@@ -1372,9 +1352,44 @@ fn display_location(value: &Value) -> String {
         value["column"]
     )
 }
+fn assert_human_rows(text: &str) {
+    for internal in [
+        "Scope:",
+        "Assumptions:",
+        "Cancellation policy:",
+        "certainty=",
+        "evidence_truncated=",
+        "rewrite_safety",
+        "independence=",
+        "coverage=",
+        "Proof policy:",
+        "DISCHARGED",
+        "PROVEN",
+        "revision=",
+        "configuration=",
+        "Checked opportunities",
+        "benefit=",
+        "proof_policy",
+    ] {
+        assert!(!text.contains(internal), "{internal}: {text}");
+    }
+    for line in text.lines() {
+        if line == "More candidates available; use --all --include-unknown --explain." {
+            continue;
+        }
+        assert!(line.contains("main.wi:") && line.contains(" — "), "{text}");
+        assert!(
+            ["ELIGIBLE", "BLOCKED", "UNKNOWN"]
+                .iter()
+                .any(|v| line.contains(v)),
+            "{line}"
+        );
+    }
+}
+
 #[test]
-fn parallel_query_human_explains_all_witnesses_and_limitations() {
-    for body in ["let a=bad(1);let b=bad(2);", "let a=bad(1);", "println(1);"] {
+fn parallel_query_human_concise_reasons_preserve_json_evidence() {
+    for body in ["let a=bad(1);let b=bad(2);", "println(1);"] {
         let f = Fixture::new(&format!(
             "fn bad(x:i64)->i64{{return x+1;}}fn test(){{{body}}}fn main(){{}}"
         ));
@@ -1387,47 +1402,24 @@ fn parallel_query_human_explains_all_witnesses_and_limitations() {
             let output = f.run(&args);
             assert!(output.status.success());
             let human = String::from_utf8(output.stdout).unwrap();
-            for assumption in value["result"]["assumptions"].as_array().unwrap() {
-                assert!(human.contains(assumption.as_str().unwrap()), "{human}");
-            }
-            assert!(human.contains(value["result"]["cancellation_policy"].as_str().unwrap()));
-            for segment in value["result"]["segments"].as_array().unwrap() {
-                let mut reasons: Vec<&Value> = segment["reasons"]
+            assert_human_rows(&human);
+            assert_eq!(human.lines().count(), 1);
+            assert!(
+                human.contains(if body.contains("println") {
+                    "move I/O after the independent computation"
+                } else {
+                    "validate inputs before starting independent work"
+                }),
+                "{human}"
+            );
+            assert!(
+                !value["result"]["assumptions"]
                     .as_array()
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                for group in segment["groups"].as_array().into_iter().flatten() {
-                    reasons.extend(group["reasons"].as_array().unwrap());
-                }
-                if explain || groups(&value).is_empty() {
-                    for op in segment["operations"].as_array().into_iter().flatten() {
-                        reasons.extend(op["reasons"].as_array().unwrap());
-                    }
-                }
-                for reason in reasons {
-                    assert!(
-                        human
-                            .lines()
-                            .any(|line| line.contains(reason["code"].as_str().unwrap())
-                                && line.contains(&display_location(&reason["location"]))
-                                && line.contains(&format!(
-                                    "certainty={}",
-                                    reason["certainty"].as_str().unwrap()
-                                ))
-                                && line.contains(&format!(
-                                    "evidence_truncated={}",
-                                    reason["evidence_truncated"]
-                                ))
-                                && (reason["origin"].is_null()
-                                    || line.contains(&format!(
-                                        "origin {}",
-                                        display_location(&reason["origin"])
-                                    )))),
-                        "{reason}\n{human}"
-                    );
-                }
-            }
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(value["result"]["cancellation_policy"].is_string());
+            assert_eq!(value, f.query("test", &["--explain"]));
         }
     }
 }
@@ -1500,7 +1492,7 @@ fn parallel_query_rewrite_cleanup_exact_execution_before_and_after_recovery() {
             assert!(human.status.success());
             let human = String::from_utf8(human.stdout).unwrap();
             assert!(
-                human.contains("cleanup.unwind") && human.contains("certainty=unknown"),
+                human.contains("cleanup order may change") && !human.contains("certainty="),
                 "{human}"
             );
             assert!(
@@ -1824,7 +1816,7 @@ fn parallel_extended_formats_profiles_and_revision() {
                 baseline
             );
         } else {
-            assert!(String::from_utf8_lossy(&output.stdout).contains("Checked opportunities"));
+            assert_human_rows(&String::from_utf8_lossy(&output.stdout));
         }
     }
     assert!(
@@ -2010,5 +2002,52 @@ fn parallel_extended_dependency_proof_is_separate_from_schedule_safety() {
         assert_eq!(c["independence"], "proven", "{q}");
         assert_eq!(c["rewrite_safety"], safety, "{q}");
         assert_eq!(c["edit_available"], false);
+    }
+}
+
+#[test]
+fn parallel_human_verdicts_and_locations_for_both_commands() {
+    for (body, verdict, hint) in [
+        ("let a=id(1);let b=id(2);", "ELIGIBLE", "independent work"),
+        (
+            "let a=risky(1);let b=risky(2);",
+            "BLOCKED",
+            "validate inputs",
+        ),
+        (
+            "let a=spin(1);let b=spin(2);",
+            "UNKNOWN",
+            "use bounded work",
+        ),
+    ] {
+        let f = Fixture::new(&format!(
+            "fn id(x:i64)->i64{{return x;}}fn risky(x:i64)->i64{{return x+1;}}fn spin(x:i64)->i64{{return spin(x);}}fn subject(){{{body}}}fn main(){{}}"
+        ));
+        for prefix in [vec!["parallel"], vec!["suggest", "parallel"]] {
+            let mut args = prefix;
+            args.extend(["subject", "--source", "main.wi", "--all", "--explain"]);
+            let output = f.run(&args);
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert_human_rows(&text);
+            assert_eq!(text.lines().count(), 1, "{text}");
+            assert!(text.contains(verdict) && text.contains(hint), "{text}");
+            if verdict != "ELIGIBLE" {
+                assert!(text.contains(" at main.wi:1:"), "{text}");
+            }
+            args.extend(["--format", "json"]);
+            let output = f.run(&args);
+            assert!(output.status.success());
+            let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(json["result"]["assumptions"].is_array());
+            let candidate = if args[0] == "suggest" {
+                &json["result"]["candidates"][0]
+            } else {
+                &json["result"]["extended"]["opportunities"][0]
+            };
+            assert!(candidate["id"].is_string());
+            assert!(!candidate["obligations"].as_array().unwrap().is_empty());
+            assert!(!text.contains(candidate["id"].as_str().unwrap()));
+        }
     }
 }

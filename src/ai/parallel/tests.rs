@@ -445,9 +445,20 @@ fn parallel_query_unordered_relation_includes_cross_level_pairs() {
             .iter()
             .any(|g| g.operations.contains(&"o0".into()) && g.operations.contains(&"o4".into()))
     );
-    assert!(r.human(false, false).iter().any(|line| {
-        line.contains("unordered_pairs (no dependency path in either direction): proven")
-    }));
+    assert!(
+        r.human(false, false)
+            .iter()
+            .any(|line| line.contains("ELIGIBLE"))
+    );
+    assert!(
+        r.human(false, false)
+            .iter()
+            .all(|line| !line.contains("unordered_pairs"))
+    );
+    assert_eq!(
+        serde_json::to_value(&r).unwrap()["segments"][0]["unordered_pairs"],
+        "proven"
+    );
 
     let r = report(
         &(0..OP_LIMIT + 1)
@@ -1359,4 +1370,49 @@ fn parallel_shared_budget_preserves_known_blockers() {
             .iter()
             .all(|group| group.rewrite_safety == Proof::Blocked)
     );
+}
+
+#[test]
+fn parallel_human_output_scaling_and_json_preservation() {
+    for n in [8, 16, 32, 64] {
+        let source = (0..n)
+            .map(|i| format!("let a{i}=id({i});"))
+            .collect::<String>();
+        let r = report(&source);
+        let before = serde_json::to_value(&r).unwrap();
+        let lines = r.human(false, false);
+        // n-1 adjacent-call candidates and one whole-region graph group.
+        assert_eq!(lines.len(), n);
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains('\n') && line.contains("ELIGIBLE"))
+        );
+        assert_eq!(lines, r.human(true, false));
+        assert_eq!(before, serde_json::to_value(&r).unwrap());
+        let identified = r.human(true, true);
+        assert_eq!(identified.len(), n);
+        assert!(identified.iter().all(|line| line.contains('[')));
+        let bytes: usize = lines.iter().map(String::len).sum();
+        assert!(bytes < 1024 * n);
+        println!(
+            "parallel human calls={n} rows={} bytes={bytes}",
+            lines.len()
+        );
+    }
+    // Many independent small regions exercise indexing across nested scopes.
+    for n in [8, 16, 32] {
+        let source = "if true {let a=id(1);let b=id(2);}".repeat(n);
+        let r = report(&source);
+        let lines = r.human(false, false);
+        assert_eq!(lines.len(), 2 * n); // one candidate and one branch barrier per scope
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("ELIGIBLE"))
+                .count(),
+            n
+        );
+        println!("parallel human scopes={n} rows={}", lines.len());
+    }
 }
