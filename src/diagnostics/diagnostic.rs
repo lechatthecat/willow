@@ -17,6 +17,25 @@ impl Severity {
     }
 }
 
+/// Production phase, independent of the general rule identified by a code.
+/// Unspecified covers diagnostics outside lexing/parsing; it must not imply a
+/// syntax failure merely because a shared code originated in the frontend.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum DiagnosticPhase {
+    #[default]
+    Unspecified,
+    Lexing,
+    Parsing,
+}
+
+impl DiagnosticPhase {
+    fn is_unspecified(&self) -> bool {
+        *self == Self::Unspecified
+    }
+}
+
 /// Location of the one capture witness, retained across cached diagnostic replay.
 /// Diagnostic construction appends labels/notes; only this owner removes its entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -35,6 +54,9 @@ pub struct DiagnosticCause {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Diagnostic {
+    /// Cached provenance; public views deliberately omit implementation metadata.
+    #[serde(default, skip_serializing_if = "DiagnosticPhase::is_unspecified")]
+    pub(crate) phase: DiagnosticPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<DiagnosticCause>,
     pub severity: Severity,
@@ -46,6 +68,10 @@ pub struct Diagnostic {
     /// Semantic classification carried from method resolution into AI verification.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) invalid_join: bool,
+    /// Proof comparison consumes purity obligations separately from other effects.
+    /// This is evidence metadata, not another diagnostic code.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) purity_obligation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     capture_witness: Option<CaptureWitness>,
     /// Loan start causing this ownership diagnostic. Equal to the primary span
@@ -91,12 +117,14 @@ impl Diagnostic {
 
     pub fn new(severity: Severity, code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
+            phase: DiagnosticPhase::Unspecified,
             cause: None,
             severity,
             code,
             message: message.into(),
             undetermined: false,
             invalid_join: false,
+            purity_obligation: false,
             capture_witness: None,
             task_loan_origin: None,
             labels: Vec::new(),
@@ -104,6 +132,21 @@ impl Diagnostic {
             helps: Vec::new(),
             fix_suggestions: Vec::new(),
         }
+    }
+
+    pub fn with_phase(mut self, phase: DiagnosticPhase) -> Self {
+        self.phase = phase;
+        self
+    }
+
+    /// A failure actually raised while reading tokens or parsing source.
+    /// Error codes identify rules and cannot identify the producing phase.
+    pub fn is_syntax_error(&self) -> bool {
+        self.severity == Severity::Error
+            && matches!(
+                self.phase,
+                DiagnosticPhase::Lexing | DiagnosticPhase::Parsing
+            )
     }
 
     /// Convenience constructor: simple error with a primary label on `span`.
@@ -118,6 +161,11 @@ impl Diagnostic {
     /// Called only when resolution proves that this method does not exist.
     pub(crate) fn with_missing_method(mut self, method: &str) -> Self {
         self.invalid_join = matches!(method, "join" | "join_result");
+        self
+    }
+
+    pub(crate) fn with_purity_obligation(mut self) -> Self {
+        self.purity_obligation = true;
         self
     }
 
@@ -379,20 +427,20 @@ mod generic_diagnostic_tests {
     use crate::semantic::ids::register_monomorph_name;
 
     fn error() -> Diagnostic {
-        Diagnostic::new(Severity::Error, ErrorCode::E0502, "no method on Heap")
+        Diagnostic::new(Severity::Error, ErrorCode::E0350, "no method on Heap")
             .with_label(Label::primary(Span::new(10, 14, 2, 1), "missing"))
     }
 
     #[test]
     fn generic_diagnostic_identity_preserves_distinct_payloads() {
-        for perspective in 0..14 {
+        for perspective in 0..16 {
             let first = error();
             let mut second = first.clone();
             match perspective {
                 0 => second.labels[0].span.file_id = super::super::FileId(1),
                 1 => second.labels[0].span.start += 1,
                 2 => second.labels[0].span.end += 1,
-                3 => second.code = ErrorCode::E0501,
+                3 => second.code = ErrorCode::E0402,
                 4 => second.severity = Severity::Warning,
                 5 => second.message.push_str(" different type"),
                 6 => second.labels[0].message.push_str(" different label"),
@@ -411,6 +459,8 @@ mod generic_diagnostic_tests {
                 }
                 12 => second.labels[0].span = Span::dummy(),
                 13 => second.undetermined = true,
+                14 => second.purity_obligation = true,
+                15 => second.phase = DiagnosticPhase::Parsing,
                 _ => unreachable!(),
             }
             let mut seen = SourceDiagnosticSet::default();
@@ -510,7 +560,7 @@ mod undetermined_tests {
 
     #[test]
     fn undetermined_round_trip_and_legacy_default() {
-        let known = Diagnostic::new(Severity::Error, ErrorCode::E2620, "UNKNOWN is a name");
+        let known = Diagnostic::new(Severity::Error, ErrorCode::E2610, "UNKNOWN is a name");
         assert!(!known.undetermined);
         let legacy = serde_json::to_value(&known).unwrap();
         assert!(legacy.get("undetermined").is_none());

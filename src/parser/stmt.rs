@@ -92,7 +92,7 @@ impl Parser {
             ) || (self.check(TokenKind::Async) && matches!(self.peek_kind_at(1), TokenKind::Fn))
             {
                 return Err(Self::err_at(
-                    ErrorCode::E0103,
+                    ErrorCode::E0102,
                     "expected `}` to close block",
                     self.current_span(),
                 )
@@ -407,7 +407,7 @@ impl Parser {
             TokenKind::Let => self.parse_let(),
             TokenKind::Const => Err(self
                 .err(
-                    ErrorCode::E0105,
+                    ErrorCode::E0102,
                     "`const` declarations are only allowed at module level",
                 )
                 .with_help("move it outside the function, or use `let` for a local value")),
@@ -583,7 +583,7 @@ impl Parser {
         };
         if variant.is_some() {
             self.default_import_usage.restore(scope);
-            return Err(self.err(ErrorCode::E0103, "lock accepts invariants, not a variant"));
+            return Err(self.err(ErrorCode::E0102, "lock accepts invariants, not a variant"));
         }
         let result = self.parse_block();
         self.default_import_usage.restore(scope);
@@ -655,7 +655,7 @@ impl Parser {
         let mutable = self.eat(TokenKind::Mut);
         if mutable && !mode.allows_mut_binding() {
             return Err(Self::err_at(
-                ErrorCode::E2601,
+                ErrorCode::E0102,
                 "a `lock read` binding cannot be `mut`",
                 mut_span,
             )
@@ -1050,7 +1050,7 @@ impl Parser {
                 pattern, scrutinee, ..
             })) => (pattern, scrutinee, links.collect()),
             // A leading condition stays a condition step, checked like every
-            // later one (E0203 for a non-`bool`), on a constant scrutinee.
+            // later one (E0201 for a non-`bool`), on a constant scrutinee.
             Some(Guard::If(cond)) => {
                 let span = cond.span();
                 (
@@ -1109,7 +1109,7 @@ impl Parser {
             };
             if rank && variant.is_some() {
                 return Err(Self::err_at(
-                    ErrorCode::E0103,
+                    ErrorCode::E0102,
                     "a loop may have only one variant",
                     self.current_span(),
                 ));
@@ -1217,7 +1217,7 @@ impl Parser {
         // `ClassName::property = value;` — static property assignment. Detected
         // after parsing the lvalue (StaticField, or a bare uppercase StaticCall).
         // The type checker enforces
-        // mutability (immutable → E0832); codegen stores into global storage.
+        // mutability (immutable → E0301); codegen stores into global storage.
         if (matches!(
             expr,
             Expr {
@@ -1300,7 +1300,7 @@ impl Parser {
             let eq_span = self.current_span();
             return Err(Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0106,
+                ErrorCode::E1704,
                 "invalid assignment target",
             )
             .with_label(Label::primary(
@@ -1315,7 +1315,7 @@ impl Parser {
             || self.match_arm_conditional_depth == Some(self.brace_depth))
             && self.check(TokenKind::RBrace)
         {
-            return Err(Self::err_at(ErrorCode::E0101, "block arms cannot yield a value", span.to(self.previous_span()))
+            return Err(Self::err_at(ErrorCode::E0102, "block arms cannot yield a value", span.to(self.previous_span()))
                 .with_help("move the block arm logic into a helper function and call it as an expression arm; add `;` if this is only a statement"));
         }
         if self.check(TokenKind::RBrace)
@@ -1461,7 +1461,7 @@ impl Parser {
             }
             _ => Err(Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0106,
+                ErrorCode::E1704,
                 "invalid compound assignment target",
             )
             .with_label(Label::primary(span, "cannot assign to this expression"))),

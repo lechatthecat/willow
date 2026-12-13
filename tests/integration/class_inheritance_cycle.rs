@@ -1,4 +1,4 @@
-//! A class `extends` cycle is rejected by `willow` with E0426.
+//! A class `extends` cycle is rejected by `willow` with E0423.
 //!
 //! Before the checker owned this, `open class A extends B {}` /
 //! `open class B extends A {}` compiled to a program, and the same ring with
@@ -18,7 +18,7 @@
 //!   07 a local class named like an imported alias's target is not a ring
 //!   08 an acyclic chain through an imported base still compiles and runs
 //!   09 the example program that documents the rule compiles and runs
-//!   10 `new` of a class extending into a ring adds no E0845 next to E0426
+//!   10 `new` of a class extending into a ring adds no E0201 next to E0423
 
 use super::support::{
     assert_compile_error_contains, compile_error_stderr, compile_temp_project_and_run,
@@ -35,14 +35,14 @@ fn main() { let a = new A(1, 2); println(a.x); }\n";
 // 01. Repro 1 from the ticket used to print `compiled [debug]` and exit 0.
 #[test]
 fn class_cycle_01_silent_ring_is_rejected() {
-    assert_compile_error_contains(RING, &["error[E0426]"]);
+    assert_compile_error_contains(RING, &["error[E0423]"]);
 }
 
 // 02. Repro 2 used to die in codegen; the checker now stops it first.
 #[test]
 fn class_cycle_02_ring_with_fields_is_e0426_not_an_ice() {
     let stderr = compile_error_stderr(RING_WITH_FIELDS);
-    assert!(stderr.contains("error[E0426]"), "{stderr}");
+    assert!(stderr.contains("error[E0423]"), "{stderr}");
     assert!(
         !stderr.contains("E0800"),
         "must not reach codegen:\n{stderr}"
@@ -60,7 +60,7 @@ fn class_cycle_03_rendered_diagnostic_is_complete() {
     assert_compile_error_contains(
         RING,
         &[
-            "error[E0426]: cyclic class inheritance involving `A`",
+            "error[E0423]: cyclic class inheritance involving `A`",
             "class cannot transitively extend itself",
             "`B` is part of the cycle",
             "note: inheritance cycle: A extends B extends A",
@@ -73,7 +73,7 @@ fn class_cycle_03_rendered_diagnostic_is_complete() {
 #[test]
 fn class_cycle_04_ring_is_reported_once() {
     let stderr = compile_error_stderr(RING);
-    assert_eq!(stderr.matches("error[E0426]").count(), 1, "{stderr}");
+    assert_eq!(stderr.matches("error[E0423]").count(), 1, "{stderr}");
     assert!(stderr.contains("aborting due to 1 error"), "{stderr}");
 }
 
@@ -86,7 +86,7 @@ pub open class Square extends Circle { pub s: i64; }\n";
     let main = "import shapes;\nfn main() { println(1); }\n";
     let stderr =
         compile_temp_project_error_stderr(&[("shapes.wi", shapes), ("main.wi", main)], "main.wi");
-    assert!(stderr.contains("error[E0426]"), "{stderr}");
+    assert!(stderr.contains("error[E0423]"), "{stderr}");
     assert!(stderr.contains("shapes.wi"), "{stderr}");
     assert!(
         stderr.contains("inheritance cycle: Circle extends Square extends Circle"),
@@ -106,7 +106,7 @@ class Leaf extends shapes::Circle { pub z: i64; }\n\
 fn main() { let l = new Leaf(1, 2, 3); println(l.z); }\n";
     let stderr =
         compile_temp_project_error_stderr(&[("shapes.wi", shapes), ("main.wi", main)], "main.wi");
-    assert!(stderr.contains("error[E0426]"), "{stderr}");
+    assert!(stderr.contains("error[E0423]"), "{stderr}");
     assert!(!stderr.contains("E0800"), "{stderr}");
     assert!(!stderr.contains("internal compiler error"), "{stderr}");
 }
@@ -143,7 +143,7 @@ fn main() { let l = new Leaf(); println(l.tag() + l.more()); }\n";
 }
 
 // 10. A class outside the ring that extends into it: constructing it with
-//     any argument count is E0426 alone, not E0426 plus a constructor arity
+//     any argument count is E0423 alone, not E0423 plus a constructor arity
 //     error computed from the unusable chain.
 #[test]
 fn class_cycle_10_new_of_a_reacher_adds_no_arity_error() {
@@ -152,7 +152,7 @@ open class B extends A { pub y: i64; }\n\
 class C extends A { pub z: i64; }\n\
 fn main() { let c = new C(1); let a = new A(1); println(c.z + a.x); }\n";
     let stderr = compile_error_stderr(src);
-    assert!(stderr.contains("error[E0426]"), "{stderr}");
-    assert!(!stderr.contains("E0845"), "{stderr}");
+    assert!(stderr.contains("error[E0423]"), "{stderr}");
+    assert!(!stderr.contains("E0201"), "{stderr}");
     assert!(stderr.contains("aborting due to 1 error"), "{stderr}");
 }

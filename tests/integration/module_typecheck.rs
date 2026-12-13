@@ -44,7 +44,7 @@
 //!  24 a module body reaching a private item of another module is rejected
 //!  25 a module async body sees imported non-preemptible typed methods
 //!  26 an E1702 fix in a module keeps the module file ID
-//!  27 an E1701 fix in a module keeps the module file ID
+//!  27 an E0301 fix in a module keeps the module file ID
 
 use super::support::{compile_temp_project_and_run, compile_temp_project_error_stderr};
 
@@ -697,7 +697,7 @@ pub fn run() -> i64 {
         ("app.wi", CALL_INTO_LIB),
     ]);
     assert!(
-        stderr.contains("lib.wi") && (stderr.contains("private") || stderr.contains("E2006")),
+        stderr.contains("lib.wi") && (stderr.contains("private") || stderr.contains("E0350")),
         "{stderr}"
     );
 }
@@ -787,7 +787,7 @@ pub fn run() {
         ("app.wi", "import lib;\nfn main() { lib::run(); }\n"),
     ]);
     assert!(
-        stderr.contains("error[E1701]")
+        stderr.contains("error[E0301]")
             && stderr.contains("lib.wi")
             && stderr.contains("let mut n = 1;"),
         "{stderr}"

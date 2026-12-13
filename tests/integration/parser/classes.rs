@@ -78,7 +78,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0704]",
+            "error[E0201]",
             "cannot assign `Animal` to variable `dog` of type `Dog`",
             "expected `Dog` because of this type annotation",
         ],
@@ -159,7 +159,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0703]",
+            "error[E0701]",
             "method `speak` in `Animal` is not open for override",
             "cannot override",
             "base method defined here",
@@ -278,7 +278,7 @@ fn main() {
 //   P17 a subclass's own method calls an inherited method + its own field
 //   P18 inherited field read on an imported subclass
 //   P19 own field read on an imported subclass
-//   P20 a missing method on an imported subclass still reports E0502
+//   P20 a missing method on an imported subclass still reports E0350
 // ───────────────────────────────────────────────────────────────────────────
 
 const INHERITANCE_ZOO_MODULE: &str = r#"
@@ -446,7 +446,7 @@ fn main() {
 #[test]
 fn test_module_inheritance_missing_method_on_module_subclass_reports_e0502() {
     // P20: resolution must not become so permissive that a genuinely missing
-    // method slips through — it still reports E0502.
+    // method slips through — it still reports E0350.
     let main = r#"
 import zoo::Dog;
 
@@ -459,8 +459,8 @@ fn main() {
         "main.wi",
     );
     assert!(
-        stderr.contains("error[E0502]") && stderr.contains("nonexistent"),
-        "expected E0502 for a missing method on an imported subclass:\n{stderr}"
+        stderr.contains("error[E0350]") && stderr.contains("nonexistent"),
+        "expected E0350 for a missing method on an imported subclass:\n{stderr}"
     );
 }
 
@@ -520,7 +520,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0847]",
+            "error[E0102]",
             "object literal construction for `Point` is no longer supported",
             "use `new Point(...)`",
         ],
@@ -568,7 +568,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0501]",
+            "error[E0402]",
             "field `balance` of class `Account` is private",
             "private field",
             "field defined here",
@@ -593,7 +593,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0501]",
+            "error[E0402]",
             "field `name` of class `User` is private",
             "private field",
             "field defined here",
@@ -621,7 +621,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0501]",
+            "error[E0402]",
             "method `secret` of class `User` is private",
             "private method",
             "method defined here",
@@ -649,7 +649,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0502]",
+            "error[E0350]",
             "no method `greett` on class `User`",
             "method not found",
             "help: there is a method with a similar name: `greet`",

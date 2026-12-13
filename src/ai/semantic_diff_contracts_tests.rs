@@ -716,7 +716,7 @@ fn contract_policy_undetermined_known_name_and_unknown_call() {
             .unwrap()
             .target
             .iter()
-            .find(|d| d.code == "E2620")
+            .find(|d| d.code == "E2610")
             .unwrap()
             .undetermined;
         assert_eq!(unknown, exit == 3);

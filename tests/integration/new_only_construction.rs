@@ -1,5 +1,5 @@
 //! Objects are created only with `new`. A call spelled like a constructor is
-//! rejected with E0843 and a fix that keeps the written qualifier and type
+//! rejected with E0102 and a fix that keeps the written qualifier and type
 //! arguments; enum variants, factories, function values and callable fields
 //! keep their ordinary call meaning.
 use super::support::*;
@@ -12,14 +12,14 @@ pub class Counter { pub n: i64; pub init(self, n: i64) { self.n = n + 1; } }
 
 fn single_file_error(source: &str) -> String {
     let error = compile_error_stderr(source);
-    assert!(error.contains("error[E0843]"), "{source}: {error}");
+    assert!(error.contains("error[E0102]"), "{source}: {error}");
     error
 }
 
 fn project_error(main: &str) -> String {
     let error =
         compile_temp_project_error_stderr(&[("main.wi", main), ("model.wi", MODEL)], "main.wi");
-    assert!(error.contains("error[E0843]"), "{main}: {error}");
+    assert!(error.contains("error[E0102]"), "{main}: {error}");
     error
 }
 
@@ -99,7 +99,7 @@ fn new_only_call_form_in_every_expression_position() {
     ] {
         let error = single_file_error(&format!("{classes} {body}"));
         assert!(error.contains("`new` is missing"), "{body}: {error}");
-        assert_eq!(error.matches("error[E0843]").count(), 1, "{body}: {error}");
+        assert_eq!(error.matches("error[E0102]").count(), 1, "{body}: {error}");
     }
 }
 
@@ -111,7 +111,7 @@ fn new_only_qualified_contextual_call_form_is_rejected() {
         "import model;\nfn main() { let b: model::Box<i64> = model::Box(1); \
          let u: model::User = model::User(2); }\n",
     );
-    assert_eq!(error.matches("error[E0843]").count(), 2, "{error}");
+    assert_eq!(error.matches("error[E0102]").count(), 2, "{error}");
 }
 
 #[test]
@@ -122,7 +122,7 @@ fn new_only_call_form_checks_arguments_without_cascades() {
     let error = compile_error_stderr(&format!(
         "{classes} fn main() {{ let u = User(missing); println(u.score + 1); }}"
     ));
-    assert!(error.contains("error[E0843]"), "{error}");
+    assert!(error.contains("error[E0102]"), "{error}");
     assert!(error.contains("missing"), "{error}");
     assert_eq!(error.matches("error[").count(), 2, "{error}");
     let error = compile_error_stderr(&format!(
@@ -140,7 +140,7 @@ fn new_only_reports_each_call_form_site_once() {
         let error = compile_error_stderr(&format!(
             "class User {{ pub score: i64; }} fn main() {{ {body} }}"
         ));
-        assert_eq!(error.matches("error[E0843]").count(), count, "{error}");
+        assert_eq!(error.matches("error[E0102]").count(), count, "{error}");
     }
 }
 

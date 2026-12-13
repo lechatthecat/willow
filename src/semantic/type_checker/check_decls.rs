@@ -82,7 +82,7 @@ impl TypeChecker {
                     self.push(
                         Diagnostic::new(
                             Severity::Error,
-                            ErrorCode::E0411,
+                            ErrorCode::E0201,
                             format!("`{sup}` is a class, not an interface"),
                         )
                         .with_label(Label::primary(decl.span, "cannot extend a class"))
@@ -92,7 +92,7 @@ impl TypeChecker {
                     self.push(
                         Diagnostic::new(
                             Severity::Error,
-                            ErrorCode::E0410,
+                            ErrorCode::E0350,
                             format!("cannot find interface `{sup}`"),
                         )
                         .with_label(Label::primary(decl.span, "unknown super-interface")),
@@ -241,8 +241,8 @@ impl TypeChecker {
             return;
         }
         let (code, help) = match Builtin::from_name(name) {
-            Some(Builtin::Array) => (ErrorCode::E2001, "add `import std::collections::Array;`"),
-            Some(Builtin::Map) => (ErrorCode::E2002, "add `import std::collections::Map;`"),
+            Some(Builtin::Array) => (ErrorCode::E0350, "add `import std::collections::Array;`"),
+            Some(Builtin::Map) => (ErrorCode::E0350, "add `import std::collections::Map;`"),
             _ => return,
         };
         self.push(
@@ -265,7 +265,7 @@ impl TypeChecker {
         self.check_class_inheritance(c);
         // A class on, or extending into, an `extends` cycle has no usable base
         // chain, so the checks that walk it (base constructor rules, interface
-        // conformance through inherited methods) are skipped; E0426 already
+        // conformance through inherited methods) are skipped; E0423 already
         // owns the cycle. Its fields, bodies and constructors are still
         // checked so an editor keeps reporting the errors around the cycle.
         //
@@ -313,7 +313,7 @@ impl TypeChecker {
     }
 
     /// Type-check an `init(...)` constructor body: bind `self`,
-    /// reject returning a value (E0841), and require every instance field to be
+    /// reject returning a value (E0102), and require every instance field to be
     /// assigned (E0842).
     pub(super) fn check_constructor(
         &mut self,
@@ -372,13 +372,13 @@ impl TypeChecker {
                 },
             );
         }
-        // `return <value>` is reported as E0841 by the Stmt::Return check while
+        // `return <value>` is reported as E0102 by the Stmt::Return check while
         // `in_constructor` is set.
         self.check_block(&ctor.body);
         self.warn_unused_spawned_tasks(&ctor.body);
 
         // E0842: every successful exit must initialize every instance field;
-        // E0852/E0853: no use of `self` may observe an unassigned part.
+        // E0842/E0842: no use of `self` may observe an unassigned part.
         // This cached pass treats every call as panicking; a constructor it
         // flags is decided with the unit's effect facts.
         // The cached summary does not depend on the base chain, which is
@@ -484,7 +484,7 @@ impl TypeChecker {
                 .is_none_or(|writes| writes.base_init_escapes(c.span))
     }
 
-    /// E0848/E0852/E0853 from one refined constructor analysis.
+    /// E0848/E0842/E0842 from one refined constructor analysis.
     fn constructor_use_diagnostics(
         &self,
         c: &ClassDecl,
@@ -523,13 +523,13 @@ impl TypeChecker {
                             "read inherited fields after `super.init(...)`".to_string(),
                         ),
                     };
-                    Diagnostic::new(Severity::Error, ErrorCode::E0852, message)
+                    Diagnostic::new(Severity::Error, ErrorCode::E0842, message)
                         .with_label(Label::primary(*span, "may read an unassigned field"))
                         .with_help(help)
                 }
                 Violation::Escape { missing, span } => Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0853,
+                    ErrorCode::E0842,
                     format!(
                         "`self` is used before {} in constructor `{}::init`",
                         part(*missing),
@@ -571,7 +571,7 @@ impl TypeChecker {
             diagnostics.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0853,
+                    ErrorCode::E0842,
                     format!(
                         "field `{}` must be assigned before `super.init(...)` in constructor `{}::init`",
                         fields[index].name, c.name
@@ -767,7 +767,7 @@ impl TypeChecker {
                         self.push(
                             Diagnostic::new(
                                 Severity::Error,
-                                ErrorCode::E0846,
+                                ErrorCode::E0402,
                                 format!("constructor of `{base_name}` is not visible here"),
                             )
                             .with_label(Label::primary(s.span, "constructor not visible"))
@@ -860,7 +860,7 @@ impl TypeChecker {
                     self.check_expr(&arg.expr);
                 }
                 self.push(
-                    Diagnostic::new(Severity::Error, ErrorCode::E0851, message)
+                    Diagnostic::new(Severity::Error, ErrorCode::E0550, message)
                         .with_label(Label::primary(super_span, label)),
                 );
                 return Self::error_type();
@@ -929,7 +929,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0413,
+                        ErrorCode::E0201,
                         format!("cannot instantiate interface `{}`", resolved),
                     )
                     .with_label(Label::primary(n.span, "interfaces have no constructor"))
@@ -939,7 +939,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0844,
+                        ErrorCode::E0350,
                         format!("unknown class `{}`", resolved),
                     )
                     .with_label(Label::primary(n.span, "no such class")),
@@ -950,7 +950,7 @@ impl TypeChecker {
 
         // A class on, or extending into, an `extends` cycle has no meaningful
         // constructor: its memberwise field list and inherited `init` both
-        // depend on a base chain that never ends. E0426 already reports the
+        // depend on a base chain that never ends. E0423 already reports the
         // cycle, so only the arguments' own diagnostics are kept and the call
         // still yields the class type for the code around it.
         if self.class_extends_cycle(&resolved).is_some() {
@@ -967,7 +967,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0846,
+                    ErrorCode::E0402,
                     "`PanicInfo` can only be constructed by the runtime",
                 )
                 .with_label(Label::primary(n.span, "constructor is not available"))
@@ -992,7 +992,7 @@ impl TypeChecker {
                         self.push(
                             Diagnostic::new(
                                 Severity::Error,
-                                ErrorCode::E0846,
+                                ErrorCode::E0402,
                                 format!(
                                     "constructor of `{}` is not visible here",
                                     self.diagnostic_class_name(&resolved)
@@ -1050,7 +1050,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0845,
+                    ErrorCode::E0201,
                     format!(
                         "constructor `{}::init` expects {} argument(s) but got {}",
                         self.diagnostic_class_name(&resolved),
@@ -1075,7 +1075,7 @@ impl TypeChecker {
                             self.push(self.with_callable_kind_help(
                                 Diagnostic::new(
                                     Severity::Error,
-                                    self.type_mismatch_error_code(&param.ty, aty),
+                                    ErrorCode::E0201,
                                     format!(
                                         "constructor argument {} of `{}` expects `{}`, found `{}`",
                                         i + 1,
@@ -1097,7 +1097,7 @@ impl TypeChecker {
                         self.push_missing_reference_arg(param, arg);
                     }
                     (ParamMode::Reference { mutable, .. }, CallArgMode::Reference { .. }) => {
-                        // Reports the reference-specific mismatch (E1705) itself,
+                        // Reports the reference-specific mismatch (E0201) itself,
                         // so the by-value comparison above is deliberately skipped.
                         self.check_reference_argument(param, arg, *mutable, false);
                     }
@@ -1125,7 +1125,7 @@ impl TypeChecker {
                     self.push(
                         Diagnostic::new(
                             Severity::Error,
-                            ErrorCode::E0503,
+                            ErrorCode::E0402,
                             format!(
                                 "field `{}` of class `{}` is protected",
                                 field_name,
@@ -1150,7 +1150,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0501,
+                        ErrorCode::E0402,
                         format!(
                             "field `{}` of class `{}` is private",
                             field_name,
@@ -1234,7 +1234,7 @@ impl TypeChecker {
         if !self.types_compatible(&declared, &init_ty) && init_ty != Type::Void {
             let mut diagnostic = Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0301,
+                ErrorCode::E0201,
                 format!(
                     "static property `{}::{}` has type `{}` but its initializer is `{}`",
                     c.name,
@@ -1318,7 +1318,7 @@ impl TypeChecker {
             // byte-identical vtable (keyed by interface name in codegen — see
             // `declare_one_vtable`). Conformance still rejects any case where one
             // method body cannot satisfy every instantiation (e.g. `get(self)->T`
-            // cannot return both `i64` and `String`, E0417); only interfaces whose
+            // cannot return both `i64` and `String`, E0201); only interfaces whose
             // type parameters appear in no method signature can be implemented at
             // multiple instantiations. An EXACT-duplicate instantiation
             // (`Container<i64>` twice) remains an error.
@@ -1327,7 +1327,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0414,
+                        ErrorCode::E0351,
                         format!("interface `{inst_key}` is implemented more than once"),
                     )
                     .with_label(Label::primary(c.span, "duplicate interface"))
@@ -1346,7 +1346,7 @@ impl TypeChecker {
                         self.push(
                             Diagnostic::new(
                                 Severity::Error,
-                                ErrorCode::E0411,
+                                ErrorCode::E0201,
                                 format!("`{iface_name}` is a class, not an interface"),
                             )
                             .with_label(Label::primary(c.span, "not an interface"))
@@ -1356,7 +1356,7 @@ impl TypeChecker {
                         self.push(
                             Diagnostic::new(
                                 Severity::Error,
-                                ErrorCode::E0410,
+                                ErrorCode::E0350,
                                 format!("cannot find interface `{iface_name}`"),
                             )
                             .with_label(Label::primary(c.span, "unknown interface"))
@@ -1374,7 +1374,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0422,
+                        ErrorCode::E0201,
                         format!(
                             "interface `{}` takes {} type argument(s), but {} were given",
                             iface_name,
@@ -1457,7 +1457,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0416,
+                        ErrorCode::E0201,
                         format!(
                             "static method `{}` on `{}` cannot satisfy instance method of interface `{}`",
                             req_name, owner, iface.name
@@ -1499,7 +1499,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0416,
+                        ErrorCode::E0201,
                         format!(
                             "method `{}` parameters do not match interface `{}`",
                             req_name, iface.name
@@ -1540,7 +1540,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0417,
+                        ErrorCode::E0201,
                         format!(
                             "method `{}` returns `{}`, but interface `{}` requires `{}`",
                             req_name,
@@ -1562,7 +1562,7 @@ impl TypeChecker {
         }
     }
 
-    /// E0426 for the class `extends` cycle `cycle` found on `c`'s base chain.
+    /// E0423 for the class `extends` cycle `cycle` found on `c`'s base chain.
     ///
     /// Every member of a cycle finds the same cycle from its own declaration,
     /// so the first member checked reports it, labelling every other member,
@@ -1588,7 +1588,7 @@ impl TypeChecker {
         self.reported_class_cycles.extend(cycle.iter().cloned());
         let mut diagnostic = Diagnostic::new(
             Severity::Error,
-            ErrorCode::E0426,
+            ErrorCode::E0423,
             format!("cyclic class inheritance involving `{}`", c.name),
         )
         .with_label(Label::primary(
@@ -1656,7 +1656,7 @@ impl TypeChecker {
                     self.push(
                         Diagnostic::new(
                             Severity::Error,
-                            ErrorCode::E0412,
+                            ErrorCode::E0201,
                             format!("`{base_name}` is an interface and cannot be extended"),
                         )
                         .with_label(Label::primary(c.span, "cannot `extends` an interface"))
@@ -1680,7 +1680,7 @@ impl TypeChecker {
                 // methods and "hide" its own statics. The cycle is the one
                 // diagnostic such a class gets, ahead of E0701, and a class
                 // that merely extends into a cycle says nothing of its own
-                // (class cycle detection → E0426).
+                // (class cycle detection → E0423).
                 if let Some(cycle) = self.class_extends_cycle(&c.name) {
                     self.report_class_extends_cycle(c, &cycle);
                     return;
@@ -1707,7 +1707,7 @@ impl TypeChecker {
         }
 
         // Static members are non-virtual: a subclass may not redefine (hide) a
-        // static member inherited from a base class (static member support §16.3 → E0839).
+        // static member inherited from a base class (static member support §16.3 → E0351).
         for method in &c.methods {
             if method.is_static()
                 && let Some((owner, _)) = self.lookup_method_in_hierarchy(&base_name, &method.name)
@@ -1715,7 +1715,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0839,
+                        ErrorCode::E0351,
                         format!(
                             "static member `{}::{}` hides inherited static member `{}::{}`",
                             c.name, method.name, owner, method.name
@@ -1737,7 +1737,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0839,
+                        ErrorCode::E0351,
                         format!(
                             "static member `{}::{}` hides inherited static member `{}::{}`",
                             c.name, field.name, owner, field.name
@@ -1795,7 +1795,7 @@ impl TypeChecker {
                         self.push(
                             Diagnostic::new(
                                 Severity::Error,
-                                ErrorCode::E0703,
+                                ErrorCode::E0701,
                                 format!(
                                     "method `{}` in `{}` is not open for override",
                                     method.name, owner
@@ -1833,7 +1833,7 @@ impl TypeChecker {
                         self.push(
                             Diagnostic::new(
                                 Severity::Error,
-                                ErrorCode::E0703,
+                                ErrorCode::E0201,
                                 format!(
                                     "override `{}` does not match the inherited method signature",
                                     method.name
@@ -1889,7 +1889,7 @@ impl TypeChecker {
 
         // Instance methods bind `self` to the enclosing class — implicitly, whether
         // or not the (legacy) explicit `self` parameter was written (static member support
-        // §9.1). Static methods get no `self`; references to it there are E0831.
+        // §9.1). Static methods get no `self`; references to it there are E0550.
         if !m.is_static() {
             self.define_var(
                 "self".to_string(),

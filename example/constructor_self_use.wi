@@ -4,7 +4,7 @@
 // from it. A subclass whose override reads its own fields must therefore
 // assign them before `super.init(...)`; assigning them afterwards (or calling
 // a method on `self` before every field is set) is a compile-time error
-// (E0852/E0853), never a read of an unassigned field.
+// (E0842/E0842), never a read of an unassigned field.
 open class Shape {
     pub label: String;
     pub init(self) {

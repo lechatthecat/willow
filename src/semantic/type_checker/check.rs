@@ -56,13 +56,13 @@ impl TypeChecker {
         self.symbols.define_var(name, info);
     }
 
-    /// Report E2003 if `name` (a local declaration) collides with an imported
+    /// Report E0351 if `name` (a local declaration) collides with an imported
     /// name (a module access name or a directly imported item).
     pub(super) fn check_local_decl_collision_uncached(&mut self, name: &str, span: Span) {
         if let Some(import_span) = self.imported_names.get(name).copied() {
             let mut diag = Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E2003,
+                ErrorCode::E0351,
                 format!("name `{name}` is defined both by an import and a local declaration"),
             )
             .with_label(Label::primary(span, "local declaration here"));
@@ -100,7 +100,7 @@ impl TypeChecker {
         self.push(
             Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0706,
+                ErrorCode::E0351,
                 format!(
                     "{second_kind} `{}` is already declared as a {first_kind}",
                     f.name
@@ -1668,7 +1668,7 @@ impl TypeChecker {
                     .unwrap_or_default();
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0831,
+                    ErrorCode::E0550,
                     format!("`self` is not available in static method{}", where_),
                 )
                 .with_label(Label::primary(*span, "`self` in a static method"))
@@ -1676,7 +1676,7 @@ impl TypeChecker {
             } else if self.local.in_static_initializer {
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0837,
+                    ErrorCode::E0550,
                     "`self` is not available in a static property initializer",
                 )
                 .with_label(Label::primary(*span, "`self` in static initializer"))
@@ -1697,7 +1697,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0851,
+                    ErrorCode::E0550,
                     "`super` is not a value",
                 )
                 .with_label(Label::primary(*span, "`super` used as a value"))
@@ -1715,7 +1715,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E1012,
+                    ErrorCode::E1001,
                     "a polymorphic output function needs a concrete callback signature",
                 )
                 .with_label(Label::primary(*span, "argument type is not specified"))
@@ -1769,7 +1769,7 @@ impl TypeChecker {
         self.push(
             Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E1012,
+                ErrorCode::E1001,
                 format!("`{name}` is {kind} and cannot be used as a function value"),
             )
             .with_label(Label::primary(span, "named here as a value"))
@@ -2273,7 +2273,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0901,
+                    ErrorCode::E0201,
                     format!(
                         "if-expression condition must be `bool`, found `{}`",
                         self.diagnostic_type_name(&cond_ty)
@@ -2331,7 +2331,7 @@ impl TypeChecker {
         } else {
             let mut diagnostic = Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0902,
+                ErrorCode::E0201,
                 format!(
                     "ternary branches have incompatible types: `{}` and `{}`",
                     self.diagnostic_type_name(&then_ty),
@@ -2447,7 +2447,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0350,
+                    ErrorCode::E0835,
                     format!("`{name}` is a module; use `::` to access its items"),
                 )
                 .with_label(Label::primary(m.span, "module accessed with `.`"))
@@ -2526,7 +2526,7 @@ impl TypeChecker {
                     .join(", ");
                 let result = self.diagnostic_type_name(&info.return_type);
                 diagnostic.with_help(format!(
-                    "take `{interface}` instead of `{parameter}`, as in `x: {interface}` or `Array<{interface}>`, so `{method}` dispatches through the interface; or keep `{parameter}` and pass the operation as a parameter, as in `{method}: fn({params}) -> {result}`"
+                    "take `{interface}` instead of `{parameter}`, as in `x: {interface}` or `FrozenArray<{interface}>`, so `{method}` dispatches through the interface; or keep `{parameter}` and pass the operation as a parameter, as in `{method}: fn({params}) -> {result}`"
                 ))
             }
             None => diagnostic.with_help(format!(
@@ -2552,7 +2552,7 @@ impl TypeChecker {
             if self.generics.rejected_parameter_methods.insert(m.span) {
                 let mut diagnostic = Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0201,
+                    ErrorCode::E0350,
                     format!("type parameter `{name}` has no method `{}`", m.method),
                 )
                 .with_label(Label::primary(m.span, "unknown method on a type parameter"));
@@ -2698,7 +2698,7 @@ impl TypeChecker {
     fn report_renamed_method(&mut self, obj_ty: &Type, m: Expr<&MethodCallExpr>, current: &str) {
         let mut diagnostic = Diagnostic::new(
             Severity::Error,
-            ErrorCode::E0201,
+            ErrorCode::E0350,
             format!(
                 "no method `{}` on type `{}`; it was renamed to `{current}`",
                 m.method,

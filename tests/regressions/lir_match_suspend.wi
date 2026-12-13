@@ -21,10 +21,8 @@
 // each arm body is an ordinary block sequence -- so a suspension in one is just
 // a suspension in a block, which the cooperative pass already knew how to cut.
 //
-// Only arms written as BLOCKS are covered. A suspending arm EXPRESSION is still
-// rejected up front by E0811, and `lock` in any arm by E2606, because the AST
-// emitter is still the fallback and cannot compile either shape; see
-// `example/lock_match_arm.wi` for the rewrites those two ask for.
+// This program covers block arms. Suspending expressions and lexical locks
+// have their own lowering perspectives in `example/lock_match_arm.wi`.
 
 enum Shape {
     Circle(i64),

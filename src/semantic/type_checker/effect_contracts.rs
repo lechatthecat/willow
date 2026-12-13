@@ -1281,9 +1281,10 @@ impl TypeChecker {
         let mut span_index = None;
         for (id, contract) in declarations {
             let Some(summary) = summaries.get(&id) else {
-                self.push(Diagnostic::new(Severity::Error, ErrorCode::E2612,
+                self.push(Diagnostic::new(Severity::Error, ErrorCode::E2610,
                         format!("effect contract `{}` cannot be proven for `{id}`: missing verified summary", contract.kind.name()))
-                        .with_label(Label::primary(contract.span, "effect contract declared here")));
+                        .with_label(Label::primary(contract.span, "effect contract declared here"))
+                        .with_undetermined(true));
                 continue;
             };
             // Prefer a proven violation over uncertainty in another bit.
@@ -1307,11 +1308,7 @@ impl TypeChecker {
             let proven = cause.is_some();
             let mut diagnostic = Diagnostic::new(
                 Severity::Error,
-                if proven {
-                    ErrorCode::E2610
-                } else {
-                    ErrorCode::E2612
-                },
+                ErrorCode::E2610,
                 format!(
                     "effect contract `{}` {} `{id}`",
                     contract.kind.name(),
@@ -1322,6 +1319,7 @@ impl TypeChecker {
                     }
                 ),
             )
+            .with_undetermined(!proven)
             .with_label(Label::secondary(
                 contract.span,
                 "effect contract declared here",
@@ -1492,10 +1490,7 @@ mod tests {
                     continue;
                 }
                 assert!(
-                    !errors.is_empty()
-                        && errors
-                            .iter()
-                            .all(|d| matches!(d.code, ErrorCode::E2610 | ErrorCode::E2612)),
+                    !errors.is_empty() && errors.iter().all(|d| matches!(d.code, ErrorCode::E2610)),
                     "{lambda} {body}: {errors:?}"
                 );
             }
@@ -1937,27 +1932,27 @@ mod tests {
             (
                 "unknown panic",
                 "@effects(no_panic) fn f(g:fn()) { g(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "unknown allocation",
                 "@effects(no_alloc) fn f(g:fn()) { g(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "foreign panic",
                 "import native::foreign; @effects(no_panic) fn f() { foreign(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "foreign allocation",
                 "import native::foreign; @effects(no_alloc) fn f() { foreign(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "foreign io promise",
                 "import assumed::foreign; @effects(no_alloc) fn f() { foreign(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "panic weakening",
@@ -1992,7 +1987,7 @@ mod tests {
             (
                 "unresolved dispatch",
                 "interface I { fn f(self); } @effects(no_alloc) fn f(i:I) { i.f(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "generic pure",
@@ -2027,10 +2022,9 @@ mod tests {
             if let Some(code) = expected {
                 assert!(errors.iter().any(|d| d.code == code), "{label}: {errors:?}");
                 assert!(
-                    errors.iter().all(|d| matches!(
-                        d.code,
-                        ErrorCode::E2610 | ErrorCode::E2611 | ErrorCode::E2612
-                    )),
+                    errors
+                        .iter()
+                        .all(|d| matches!(d.code, ErrorCode::E2610 | ErrorCode::E2611)),
                     "{label}: {errors:?}"
                 );
                 if label.starts_with("helper") {
@@ -2194,22 +2188,22 @@ mod tests {
             (
                 "unknown foreign",
                 "import native::foreign; @effects(no_io) fn f() { foreign(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "declared foreign",
                 "import assumed::foreign; @effects(no_io) fn f() { foreign(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "foreign relay",
                 "import native::foreign; fn relay() { foreign(); } @effects(no_io) fn f() { relay(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "declared relay",
                 "import assumed::foreign; fn relay() { foreign(); } @effects(no_io) fn f() { relay(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "unused foreign",
@@ -2219,7 +2213,7 @@ mod tests {
             (
                 "callback unknown",
                 "@effects(no_io) fn f(cb:fn()) { cb(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "constructor",
@@ -2269,7 +2263,10 @@ mod tests {
                 .collect();
             if let Some(code) = expected {
                 assert!(errors.iter().any(|d| d.code == code), "{label}: {errors:?}");
-                if code == ErrorCode::E2610 {
+                if errors
+                    .iter()
+                    .any(|d| d.code == ErrorCode::E2610 && !d.undetermined)
+                {
                     assert!(
                         errors.iter().any(|d| d.code == code
                             && d.labels
@@ -2279,10 +2276,9 @@ mod tests {
                     );
                 }
                 assert!(
-                    errors.iter().all(|d| matches!(
-                        d.code,
-                        ErrorCode::E2610 | ErrorCode::E2611 | ErrorCode::E2612
-                    )),
+                    errors
+                        .iter()
+                        .all(|d| matches!(d.code, ErrorCode::E2610 | ErrorCode::E2611)),
                     "{label}: {errors:?}"
                 );
             } else {
@@ -2300,10 +2296,7 @@ mod tests {
             errors.iter().any(|d| d.code == ErrorCode::E2610),
             "{errors:?}"
         );
-        assert!(
-            !errors.iter().any(|d| d.code == ErrorCode::E2612),
-            "{errors:?}"
-        );
+        assert!(!errors.iter().any(|d| d.undetermined), "{errors:?}");
         let errors =
             check_source("fn guard() { let m = Mutex::new(0); lock m as value { println(1); } }");
         assert!(
@@ -2458,17 +2451,17 @@ mod tests {
             (
                 "unknown interface target",
                 "interface I { fn f(self); } @effects(no_wait) fn guard(i: I) { i.f(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "unknown function parameter",
                 "@effects(no_wait) fn guard(f: fn()) { f(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "unknown helper callback",
                 "fn relay(f: fn()) { f(); } @effects(no_wait) fn guard(f: fn()) { relay(f); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "waiting named function value",
@@ -2493,12 +2486,12 @@ mod tests {
             (
                 "unverified ffi",
                 "import native::foreign; @effects(no_wait) fn guard() { foreign(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "ffi cannot prove no suspend",
                 "import native::foreign; @effects(no_suspend) fn guard() { foreign(); }",
-                Some(ErrorCode::E2612),
+                Some(ErrorCode::E2610),
             ),
             (
                 "ffi transitive",
@@ -2530,10 +2523,26 @@ mod tests {
                 .collect();
             if let Some(code) = expected {
                 assert!(codes.contains(&code), "{label}: {errors:?}");
-                assert!(codes.iter().all(|c| [ErrorCode::E2610, ErrorCode::E2611, ErrorCode::E2612].contains(c)), "{label}: {errors:?}");
-                if code == ErrorCode::E2612 {
+                assert!(
+                    codes
+                        .iter()
+                        .all(|c| [ErrorCode::E2610, ErrorCode::E2611].contains(c)),
+                    "{label}: {errors:?}"
+                );
+                if [
+                    "unknown interface target",
+                    "unknown function parameter",
+                    "unknown helper callback",
+                    "unverified ffi",
+                    "ffi cannot prove no suspend",
+                ]
+                .contains(&label)
+                {
                     assert!(
-                        !codes.contains(&ErrorCode::E2610),
+                        errors
+                            .iter()
+                            .filter(|d| d.code == ErrorCode::E2610)
+                            .all(|d| d.undetermined),
                         "{label}: uncertainty was reported as proof: {errors:?}"
                     );
                 }

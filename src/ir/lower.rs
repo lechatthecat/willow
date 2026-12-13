@@ -815,7 +815,7 @@ impl Classes {
     /// Walk the base-class chain from `class`, returning the first member type
     /// `pick` finds. Stops if a base class is not in the program (e.g. external)
     /// or if the chain revisits a class: the checker rejects an `extends` cycle
-    /// (E0426), so lowering never sees one, but this walk must still terminate
+    /// (E0423), so lowering never sees one, but this walk must still terminate
     /// on any table it is handed.
     fn resolve(&self, class: &str, pick: impl Fn(&ClassInfo) -> Option<&Type>) -> Option<&Type> {
         let mut current = Some(class);
@@ -1581,11 +1581,8 @@ fn lower_stmt(stmt: &Stmt, ctx: &mut LowerCtx) -> Result<HirStmt, Diagnostic> {
                 span: d.span,
             })
         }
-        // HIR needs explicit acquire/cleanup edges for a critical section, which
-        // arrive with the backend lowering. Until then the
-        // statement has no HIR shape at all — the type checker rejects it with
-        // E2502, so this is unreachable in practice and only keeps the lowering
-        // gap explicit.
+        // Preserve the lock targets and body for explicit acquire/cleanup
+        // edges during backend lowering.
         Stmt::Lock(l) => {
             let target = lower_expr(&l.target, ctx)?;
             let mut additional = Vec::with_capacity(l.additional.len());
@@ -1861,7 +1858,7 @@ fn unsupported(span: Span, what: &str) -> Diagnostic {
 fn missing_fact(span: Span, fact: &str) -> Diagnostic {
     Diagnostic::new(
         Severity::Error,
-        ErrorCode::E0890,
+        ErrorCode::E0800,
         format!("internal compiler error: missing required semantic fact: {fact}"),
     )
     .with_label(crate::diagnostics::Label::primary(

@@ -144,7 +144,7 @@ pub(crate) fn module_item_symbol(module_prefix: &str, item: &str) -> String {
 /// Deliberately the same join as [`module_item_symbol`]: a module prefix and a
 /// class name share one path namespace, exactly as `pkg.Func` and
 /// `Type.Method` do in Go. Name resolution already refuses to let an import and
-/// a local declaration share a name (`E2003`), so the two cannot meet.
+/// a local declaration share a name (`E0351`), so the two cannot meet.
 pub(crate) fn class_member_symbol(class_symbol: &str, member: &str) -> String {
     symbol_path(&[class_symbol, member])
 }

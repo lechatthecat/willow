@@ -193,11 +193,11 @@ fn main() {
 fn string_patterns_cli_diagnostics() {
     assert_compile_error_contains(
         r#"fn main() { println(match "a" { "a" => 1 }); }"#,
-        &["E1206", "wildcard arm"],
+        &["E1202", "wildcard arm"],
     );
     assert_compile_error_contains(
         r#"fn main() { println(match 1 { "a" => 1, _ => 0 }); }"#,
-        &["E1205", "String scrutinee"],
+        &["E0201", "String scrutinee"],
     );
 }
 

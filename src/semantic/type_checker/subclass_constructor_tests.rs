@@ -105,7 +105,7 @@ fn subclass_constructor_cycle_keeps_primary_diagnostic() {
         false,
     );
     assert_eq!(missing(&errors), 0, "{errors:?}");
-    assert!(errors.iter().any(|d| d.code == ErrorCode::E0426));
+    assert!(errors.iter().any(|d| d.code == ErrorCode::E0423));
 }
 
 #[test]
@@ -149,9 +149,7 @@ fn subclass_constructor_recovery_keeps_independent_errors() {
         "{errors:?}"
     );
     assert!(
-        !errors
-            .iter()
-            .any(|d| d.code == ErrorCode::E0845 || d.message.contains("argument(s)")),
+        !errors.iter().any(|d| d.message.contains("argument(s)")),
         "{errors:?}"
     );
 }
@@ -249,7 +247,7 @@ fn memberwise_owner_external_access_matrix() {
                 let source = format!("pub class Secret{params} {{ value: {ty}; }} {caller}");
                 let errors = check(&source, module);
                 assert_eq!(errors.len(), 1, "{errors:?}");
-                assert_eq!(errors[0].code, ErrorCode::E0501, "{errors:?}");
+                assert_eq!(errors[0].code, ErrorCode::E0402, "{errors:?}");
                 assert!(errors[0].helps.iter().any(|h| h.contains("factory method")));
             }
         }
@@ -273,12 +271,12 @@ fn memberwise_owner_visibility_and_inheritance() {
             let errors = check(&source, module);
             if visibility.is_empty() {
                 assert_eq!(errors.len(), 1, "{errors:?}");
-                assert_eq!(errors[0].code, ErrorCode::E0501);
+                assert_eq!(errors[0].code, ErrorCode::E0402);
             } else {
                 assert!(errors.is_empty(), "{errors:?}");
             }
         }
-        for (arg, code) in [("", ErrorCode::E0845), ("true", ErrorCode::E0201)] {
+        for (arg, code) in [("", ErrorCode::E0201), ("true", ErrorCode::E0201)] {
             let source = format!(
                 "class C {{ x: i64; pub static fn make() -> C {{ return new C({arg}); }} }}"
             );
@@ -348,7 +346,7 @@ fn class_private_scope_help_matrix() {
                 };
                 let errors = check(&format!("class Parser {{ {members} }} {caller}"), module);
                 assert_eq!(errors.len(), 1, "{errors:?}");
-                assert_eq!(errors[0].code, ErrorCode::E0501);
+                assert_eq!(errors[0].code, ErrorCode::E0402);
                 assert!(
                     errors[0]
                         .helps
@@ -372,7 +370,7 @@ fn class_private_scope_help_scales_per_diagnostic() {
         let errors = check(&source, true);
         assert_eq!(errors.len(), calls);
         for diagnostic in &errors {
-            assert_eq!(diagnostic.code, ErrorCode::E0501);
+            assert_eq!(diagnostic.code, ErrorCode::E0402);
             assert_eq!(diagnostic.helps.len(), 1);
             assert_eq!(
                 diagnostic.helps[0],

@@ -20,9 +20,9 @@ use super::super::support::*;
 // 13. implicit-self String field roundtrips (no explicit self param)
 // 14. legacy explicit `self` still compiles (migration compatibility)
 // 15. static and instance methods coexist in one class
-// 16. `self` in a static method is rejected (E0831)
-// 17. explicit `self` on a `static fn` is a parse error (E0831)
-// 18. static method called with `.` is rejected (E0834)
+// 16. `self` in a static method is rejected (E0550)
+// 17. explicit `self` on a `static fn` is a parse error (E0550)
+// 18. static method called with `.` is rejected (E0835)
 // 19. instance method called with `::` is rejected (E0835)
 // 20. GC stress: implicit-self String field survives collection
 // ---------------------------------------------------------------------------
@@ -321,7 +321,7 @@ class Math {
 }
 fn main() {}
 "#,
-        &["error[E0831]", "`self` is not available in static method"],
+        &["error[E0550]", "`self` is not available in static method"],
     );
 }
 
@@ -334,7 +334,7 @@ class Math {
 }
 fn main() {}
 "#,
-        &["error[E0831]", "static methods cannot take `self`"],
+        &["error[E0550]", "static methods cannot take `self`"],
     );
 }
 
@@ -351,7 +351,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0834]",
+            "error[E0835]",
             "static method called with `.`",
             "write `Math::add` instead",
         ],
@@ -412,9 +412,9 @@ fn main() {
 //  8. static property used in arithmetic
 //  9. multiple classes each with their own statics (no collision)
 // 10. static property initialized from a static method call
-// 11. missing initializer is rejected (E0830)
+// 11. missing initializer is rejected (E0842)
 // 12. initializer type mismatch is rejected (E0301)
-// 13. `self` in a static initializer is rejected (E0837)
+// 13. `self` in a static initializer is rejected (E0550)
 // 14. forward reference to a later static follows dependency order
 // 15. instance field accessed via `::` is rejected (E0835)
 // 16. reading an unknown static property is rejected
@@ -574,7 +574,7 @@ fn test_static_prop_11_missing_initializer_rejected() {
 class C { static x: i64; }
 fn main() {}
 "#,
-        &["error[E0830]", "requires an initializer"],
+        &["error[E0842]", "requires an initializer"],
     );
 }
 
@@ -599,7 +599,7 @@ class C {
 }
 fn main() {}
 "#,
-        &["error[E0837]", "static property initializer"],
+        &["error[E0550]", "static property initializer"],
     );
 }
 
@@ -637,7 +637,7 @@ fn main() {
     println(x);
 }
 "#,
-        &["error[E0502]", "no static property"],
+        &["error[E0350]", "no static property"],
     );
 }
 
@@ -645,7 +645,7 @@ fn main() {
 fn test_static_prop_17_assign_to_immutable_static_rejected() {
     // Immutable static properties cannot be reassigned (static member support §5.1). In
     // Stage 2 this is a compile error (static-field assignment + the dedicated
-    // E0832 message arrive with `static mut` in Stage 3).
+    // E0301 message arrive with `static mut` in Stage 3).
     let (_out, ok) = compile_and_run(
         r#"
 class C { pub static x: i64 = 1; }
@@ -692,14 +692,14 @@ fn main() {
     println(C::secret);
 }
 "#,
-        &["error[E0419]", "private"],
+        &["error[E0402]", "private"],
     );
 }
 
 // ---------------------------------------------------------------------------
 // Mutable static properties + mutability enforcement — static member support Stage 3.
 // `static mut name: T = expr` is reassignable via `ClassName::name = value`;
-// a plain `static` rejects assignment (E0832).
+// a plain `static` rejects assignment (E0301).
 //
 //  1. static mut i64 reassigned and read back
 //  2. static mut updated relative to its own value
@@ -709,8 +709,8 @@ fn main() {
 //  6. static method mutates a static mut of its class
 //  7. instance method mutates a static mut of its class
 //  8. mutation persists across separate method calls (shared state)
-//  9. assigning to an immutable static is rejected (E0832)
-// 10. E0832 help mentions `static mut`
+//  9. assigning to an immutable static is rejected (E0301)
+// 10. E0301 help mentions `static mut`
 // 11. assigning to an unknown static is rejected
 // 12. type mismatch on static mut assignment is rejected
 // 13. static mut starts from its initializer value
@@ -720,7 +720,7 @@ fn main() {
 // 17. static mut String reassigned many times under GC stress
 // 18. reassigned static mut readable from another class's method
 // 19. static mut bool toggled in a loop
-// 20. private static mut not assignable from outside (E0419)
+// 20. private static mut not assignable from outside (E0402)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -868,7 +868,7 @@ class C { pub static x: i64 = 1; }
 fn main() { C::x = 2; }
 "#,
         &[
-            "error[E0832]",
+            "error[E0301]",
             "cannot assign to immutable static property `C::x`",
         ],
     );
@@ -892,7 +892,7 @@ fn test_static_mut_11_assign_unknown_static_rejected() {
 class C { pub static mut x: i64 = 1; }
 fn main() { C::missing = 2; }
 "#,
-        &["error[E0502]", "no static property"],
+        &["error[E0350]", "no static property"],
     );
 }
 
@@ -1036,7 +1036,7 @@ fn test_static_mut_20_private_mut_not_assignable_outside() {
 class C { static mut x: i64 = 1; }
 fn main() { C::x = 2; }
 "#,
-        &["error[E0419]", "private"],
+        &["error[E0402]", "private"],
     );
 }
 
@@ -1049,9 +1049,9 @@ fn main() { C::x = 2; }
 //  1. static fn in an interface is rejected (E0836)
 //  2. static property in an interface is rejected (E0836)
 //  3. static mut property in an interface is rejected (E0836)
-//  4. subclass redefining an inherited static property is rejected (E0839)
-//  5. subclass redefining an inherited static method is rejected (E0839)
-//  6. E0839 names the hidden inherited member
+//  4. subclass redefining an inherited static property is rejected (E0351)
+//  5. subclass redefining an inherited static method is rejected (E0351)
+//  6. E0351 names the hidden inherited member
 //  7. distinct static names across base/child are allowed
 //  8. an inherited static property is readable through the subclass
 //  9. an inherited static is readable inside a subclass static method
@@ -1060,11 +1060,11 @@ fn main() { C::x = 2; }
 // 12. two-level inheritance: grandchild reads a grandparent static
 // 13. interface instance method satisfied by an implicit-self method
 // 14. interface default method (explicit self) still works
-// 15. private static is not accessible from outside (E0419)
+// 15. private static is not accessible from outside (E0402)
 // 16. private static IS accessible from a same-class static method
 // 17. protected static IS accessible from a subclass method
 // 18. explicit `self` instance method still compiles (migration path)
-// 19. explicit `self` on a static fn is still rejected (E0831)
+// 19. explicit `self` on a static fn is still rejected (E0550)
 // 20. GC stress: an inherited static String read through a subclass is valid
 // ---------------------------------------------------------------------------
 
@@ -1109,7 +1109,7 @@ open class Base { pub static x: i64 = 1; }
 class Child extends Base { pub static x: i64 = 2; }
 fn main() {}
 "#,
-        &["error[E0839]", "hides inherited static member"],
+        &["error[E0351]", "hides inherited static member"],
     );
 }
 
@@ -1121,7 +1121,7 @@ open class Base { pub static fn h() -> i64 { return 1; } }
 class Child extends Base { pub static fn h() -> i64 { return 2; } }
 fn main() {}
 "#,
-        &["error[E0839]", "hides inherited static member"],
+        &["error[E0351]", "hides inherited static member"],
     );
 }
 
@@ -1335,7 +1335,7 @@ fn test_static_s4_19_explicit_self_on_static_rejected() {
 class C { pub static fn bad(self) -> i64 { return 1; } }
 fn main() {}
 "#,
-        &["error[E0831]", "static methods cannot take `self`"],
+        &["error[E0550]", "static methods cannot take `self`"],
     );
 }
 
@@ -1390,11 +1390,11 @@ fn main() {
 #[test]
 fn inherited_static_method_calls_preserve_rejections() {
     for (body, error) in [
-        ("Child::secret();", "error[E0501]"),
-        ("Child::guarded();", "error[E0503]"),
+        ("Child::secret();", "error[E0402]"),
+        ("Child::guarded();", "error[E0402]"),
         ("Child::value();", "error[E0201]"),
         ("Child::value(true);", "error[E0201]"),
-        ("new Child().value(1);", "error[E0834]"),
+        ("new Child().value(1);", "error[E0835]"),
         ("Child::instance();", "error[E0835]"),
     ] {
         let source = format!(
@@ -1406,5 +1406,5 @@ fn inherited_static_method_calls_preserve_rejections() {
     let stderr = compile_error_stderr(
         "open class Base { static fn secret() {} } class Child extends Base { pub static fn bad() { Self::secret(); } } fn main() {}",
     );
-    assert!(stderr.contains("error[E0501]"), "{stderr}");
+    assert!(stderr.contains("error[E0402]"), "{stderr}");
 }

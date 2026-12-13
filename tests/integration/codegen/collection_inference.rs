@@ -496,8 +496,8 @@ fn empty_arrays_resolution_conflicts_are_source_errors() {
         let error = compile_error_stderr(&source);
         assert!(
             error.contains("error[E0201]")
-                || error.contains("error[E0902]")
-                || error.contains("error[E1201]"),
+                || error.contains("error[E0201]")
+                || error.contains("error[E0201]"),
             "{body}: {error}"
         );
         assert!(
@@ -518,7 +518,7 @@ fn empty_arrays_resolution_nested_ambiguity_is_a_source_error() {
             "import std::collections::Array; fn main() {{ {body} }}"
         ));
         assert!(
-            error.contains("E1801") && error.contains("nested array element type"),
+            error.contains("E1001") && error.contains("nested array element type"),
             "{error}"
         );
         assert!(
@@ -550,7 +550,7 @@ fn empty_arrays_boundaries_source_diagnostics() {
             "import std::collections::Array; import std::option::Option; enum Wrap<T> {{ Value(T) }} fn main() {{ let xs = []; {body} xs.push(1); }}"
         );
         let error = compile_error_stderr(&source);
-        assert!(error.contains("E1801"), "{body}: {error}");
+        assert!(error.contains("E1001"), "{body}: {error}");
         assert!(error.contains("annotate"), "{body}: {error}");
         assert!(
             !error.contains("E0800") && !error.contains("panicked"),
@@ -680,7 +680,7 @@ fn empty_arrays_dependencies_source_errors() {
     ] {
         let error = compile_error_stderr(&format!("fn main() {{ {expr}; }}"));
         assert!(
-            error.contains("E1801") && error.contains("annotate"),
+            error.contains("E1001") && error.contains("annotate"),
             "{expr}: {error}"
         );
         assert!(
@@ -718,24 +718,27 @@ fn empty_arrays_provenance_source_errors() {
         "import std::collections::Array; fn make() -> Array<void> { return []; } fn main() { let xs = make(); xs.push(1); }",
     );
     assert!(
-        error.contains("E1801") && error.contains("annotate"),
+        error.contains("E0201") && error.contains("annotate"),
         "{error}"
     );
     assert!(
         !error.contains("E0800") && !error.contains("panicked"),
         "{error}"
     );
-    for body in [
-        "defer match true { true => [], false => [] };",
-        "defer match true { true => (true ? [] : []), false => [] };",
-        "let xs: Array<void> = [];",
-        "let xs: Array<void> = []; xs[0] = println(1);",
+    for (body, code) in [
+        ("defer match true { true => [], false => [] };", "E1001"),
+        (
+            "defer match true { true => (true ? [] : []), false => [] };",
+            "E1001",
+        ),
+        ("let xs: Array<void> = [];", "E0201"),
+        ("let xs: Array<void> = []; xs[0] = println(1);", "E0201"),
     ] {
         let error = compile_error_stderr(&format!(
             "import std::collections::Array; fn main() {{ {body} }}"
         ));
         assert!(
-            error.contains("E1801") && error.contains("annotate"),
+            error.contains(code) && error.contains("annotate"),
             "{error}"
         );
         assert!(
@@ -815,7 +818,7 @@ fn empty_arrays_origins_source_errors() {
                 "import std::collections::Array; fn make() -> Array<void> {{ return []; }} fn take(xs: Array<i64>) {{}} fn generic<T>(xs: Array<T>, x: T) {{}} fn main() {{ {body} }}"
             ));
             assert!(
-                error.contains("E1801") && error.contains("annotate"),
+                error.contains("E0201") && error.contains("annotate"),
                 "{body}: {error}"
             );
             assert!(

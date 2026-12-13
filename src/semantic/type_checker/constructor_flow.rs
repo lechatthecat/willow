@@ -686,7 +686,7 @@ impl<'a, 'f> Graph<'a, 'f> {
                             ..
                         } => self.expr(e, next, flow),
                         // Constructors return void, so ? is already rejected by
-                        // E1807. Retain its success path for useful E0842s;
+                        // E0201. Retain its success path for useful E0842s;
                         // a failed propagation never constructs an object.
                         Expr {
                             kind: ExprKind::Ternary { data: t },
@@ -748,7 +748,7 @@ impl<'a, 'f> Graph<'a, 'f> {
                                 }
                                 arms.push(target);
                             }
-                            // Exhaustiveness is checked separately (E1206).
+                            // Exhaustiveness is checked separately (E1202).
                             let fork = self.fork(arms);
                             self.expr(&m.scrutinee, fork, flow)
                         }

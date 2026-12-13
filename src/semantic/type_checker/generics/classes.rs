@@ -123,7 +123,8 @@ impl TypeChecker {
                 && !template.public()
                 && template.span.file_id != n.span.file_id
             {
-                self.generic_error(
+                self.generic_error_with_code(
+                    ErrorCode::E0402,
                     n.span,
                     format!("generic class `{}` is private", n.class_name),
                 );
@@ -150,13 +151,21 @@ impl TypeChecker {
             self.generics.registry.borrow_mut().class_requests += 1;
         }
         if !self.signature_metadata && !template.public() && template.span.file_id != span.file_id {
-            self.generic_error(span, format!("generic class `{name}` is private"));
+            self.generic_error_with_code(
+                ErrorCode::E0402,
+                span,
+                format!("generic class `{name}` is private"),
+            );
             return Some(Self::error_type());
         }
         if args.len() != template.type_params.len() {
             let mut diagnostic = Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0201,
+                if args.is_empty() {
+                    ErrorCode::E1001
+                } else {
+                    ErrorCode::E0201
+                },
                 format!(
                     "generic class `{name}` expects {} type argument(s), got {}",
                     template.type_params.len(),
@@ -726,7 +735,11 @@ impl TypeChecker {
                 continue;
             }
             if !seen.insert(alternative.clone()) {
-                self.generic_error(method.span, "duplicate method constraint alternative");
+                self.generic_error_with_code(
+                    ErrorCode::E0351,
+                    method.span,
+                    "duplicate method constraint alternative",
+                );
                 continue;
             }
             let bindings = [(bound.parameter.clone(), alternative.clone())]

@@ -184,7 +184,7 @@ fn assert_contracts_unproven(report: &Value) {
     for contract in ["no_io", "no_wait"] {
         assert!(
             diagnostics.iter().any(|diagnostic| {
-                diagnostic["code"] == "E2612"
+                diagnostic["code"] == "E2610"
                     && diagnostic["message"]
                         .as_str()
                         .is_some_and(|message| message.contains(&format!("`{contract}`")))

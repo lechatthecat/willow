@@ -59,7 +59,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0802]",
+            "error[E0201]",
             "cannot send `bool` into `Channel<i64>`",
             "expected `i64`, found `bool`",
         ],
@@ -76,7 +76,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0806]",
+            "error[E0201]",
             "cannot call `recv` on `i64`",
             "expected `Channel<T>`",
         ],

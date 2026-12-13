@@ -25,8 +25,8 @@
 // Also here: `Mutex<T>` and `RwLock<T>` as walker-admitted TYPES with their
 // `::new` constructors, and the two native-blocking cells `BlockingCell<T>` /
 // `BlockingRwCell<T>`, whose accessors are single runtime calls with no
-// critical section at all — which is why they are callable from a synchronous
-// function and a `lock` is not (E2603).
+// critical section at all. Both these cells and lexical locks are callable
+// from ordinary functions.
 //
 // Every function declared here is compiled by the walker — since
 // the lowered-IR cutover there is nothing else to compile it. Run under

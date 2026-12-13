@@ -22,7 +22,7 @@ fn main() {
     let x = 1
 }
 "#,
-            &["error[E0101]", "expected `;` after statement"],
+            &["error[E0102]", "expected `;` after statement"],
         ),
         (
             r#"
@@ -41,7 +41,7 @@ fn main() {
 }
 "#,
             &[
-                "error[E0203]",
+                "error[E0201]",
                 "condition must be `bool`",
                 "help: use an explicit comparison",
             ],
@@ -97,7 +97,7 @@ fn main() {
 }
 "#,
             &[
-                "error[E0051]",
+                "error[E0050]",
                 "unterminated string literal",
                 "string starts here but never ends",
             ],
@@ -199,7 +199,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0203]",
+            "error[E0201]",
             "condition must be `bool`",
             "found `i64`",
             "use an explicit comparison",
@@ -254,7 +254,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0302]",
+            "error[E0301]",
             "cannot assign to immutable parameter `x`",
             "introduce a mutable local variable",
         ],
@@ -380,7 +380,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0051]",
+            "error[E0050]",
             "unterminated string literal",
             ":3:13",
             "3 |     println(\"hello);",
@@ -714,7 +714,7 @@ fn test_diagnostic_missing_closing_brace() {
 fn main() {
     let x = 1;
 "#,
-        &["error[E0103]", "expected `}` to close block"],
+        &["error[E0102]", "expected `}` to close block"],
     );
 }
 
@@ -726,7 +726,7 @@ fn main() {
     println(1;
 }
 "#,
-        &["error[E0104]", "expected `)` to close parenthesis"],
+        &["error[E0102]", "expected `)` to close parenthesis"],
     );
 }
 
@@ -750,7 +750,7 @@ fn main() {
     let x: = 1;
 }
 "#,
-        &["error[E0107]"],
+        &["error[E0102]"],
     );
 }
 
@@ -762,7 +762,7 @@ fn main() {
     let x = 1
 }
 "#,
-        &["error[E0101]", "expected `;` after statement"],
+        &["error[E0102]", "expected `;` after statement"],
     );
 }
 
@@ -1364,7 +1364,7 @@ fn block_arm_control_value_tail_diagnostics() {
                 "fn value() -> i64 {{ return 1; }} fn main() {{ let x = match true {{ {arms} }}; }}"
             );
             let stderr = compile_error_stderr(&source);
-            assert!(stderr.contains("error[E0101]"), "{body}: {stderr}");
+            assert!(stderr.contains("error[E0102]"), "{body}: {stderr}");
             assert!(
                 stderr.contains("block arms cannot yield a value"),
                 "{body}: {stderr}"
@@ -1373,7 +1373,7 @@ fn block_arm_control_value_tail_diagnostics() {
                 stderr.contains("move the block arm logic into a helper function and call it as an expression arm"),
                 "{stderr}"
             );
-            assert!(!stderr.contains("error[E1201]"), "{body}: {stderr}");
+            assert!(!stderr.contains("error[E0201]"), "{body}: {stderr}");
         }
     }
 }
@@ -1395,7 +1395,7 @@ fn block_arm_control_explicit_discard_keeps_type_mismatch() {
         let stderr = compile_error_stderr(&format!(
             "fn main() {{ let x = match true {{ true => {body}, false => 0 }}; }}"
         ));
-        assert!(stderr.contains("error[E1201]"), "{stderr}");
+        assert!(stderr.contains("error[E0201]"), "{stderr}");
         assert!(
             !stderr.contains("block arms cannot yield a value"),
             "{stderr}"
@@ -1422,12 +1422,12 @@ fn block_arm_control_enum_payload_repro() {
              };
          }",
     );
-    assert!(stderr.contains("error[E0101]"), "{stderr}");
+    assert!(stderr.contains("error[E0102]"), "{stderr}");
     assert!(
         stderr.contains("block arms cannot yield a value"),
         "{stderr}"
     );
-    assert!(!stderr.contains("error[E1201]"), "{stderr}");
+    assert!(!stderr.contains("error[E0201]"), "{stderr}");
 }
 
 #[test]
@@ -1483,20 +1483,27 @@ fn source_diagnostics_misplaced_import_check_has_actionable_help() {
 
 #[test]
 fn diagnostic_recovery_end_to_end() {
-    for (source, expected) in [
-        ("fn main() { loop { break; } }", "use `while true { ... }`"),
+    for (source, expected, count) in [
+        (
+            "fn main() { loop { break; } }",
+            "use `while true { ... }`",
+            1,
+        ),
         (
             "fn main() { match f64::parse(\"1\") { Option::Some(x) => println(x), Option::None => println(0) } }",
-            "error[E1205]",
+            "error[E0201]",
+            2,
         ),
         (
             "import std::collections::Missing; fn main() {}",
-            "error[E2006]",
+            "error[E0350]",
+            1,
         ),
     ] {
         let errors = compile_error_stderr(source);
         assert!(errors.contains(expected), "{errors}");
-        for cascade in ["error[E0350]", "error[E1202]", "warning[W2003]"] {
+        assert_eq!(errors.matches("error[").count(), count, "{errors}");
+        for cascade in ["error[E1202]", "warning[W2003]"] {
             assert!(!errors.contains(cascade), "{errors}");
         }
     }
@@ -1558,4 +1565,11 @@ fn primitive_type_names_cli_diagnostic_explains_reservation() {
             assert!(stderr.contains(&expected), "{name}: {stderr}");
         }
     }
+}
+
+#[test]
+fn consolidated_diagnostic_rules_example_runs() {
+    let (output, success) = compile_and_run(include_str!("../../example/diagnostic_rules.wi"));
+    assert!(success, "{output}");
+    assert_eq!(output, "42\n");
 }

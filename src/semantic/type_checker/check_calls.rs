@@ -85,7 +85,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E1703,
+                        ErrorCode::E1702,
                         "unexpected reference argument",
                     )
                     .with_label(Label::primary(
@@ -233,7 +233,7 @@ impl TypeChecker {
         self.push(
             Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E1703,
+                ErrorCode::E1702,
                 "unexpected reference argument",
             )
             .with_label(Label::primary(
@@ -301,7 +301,7 @@ impl TypeChecker {
         if !self.types_compatible(param_ty, &arg_ty) {
             let diagnostic = Diagnostic::new(
                 Severity::Error,
-                self.type_mismatch_error_code(param_ty, &arg_ty),
+                ErrorCode::E0201,
                 format!(
                     "mismatched types: expected `{}`, found `{}`",
                     self.diagnostic_type_name(param_ty),
@@ -445,7 +445,7 @@ impl TypeChecker {
             {
                 if !layout.contains(*value) {
                     self.push_error(
-                        ErrorCode::E0201,
+                        ErrorCode::E0052,
                         format!(
                             "integer literal `{value}` is outside {}..={} for `{}`",
                             layout.min(),
@@ -869,11 +869,7 @@ impl TypeChecker {
         self.push(
             Diagnostic::new(
                 Severity::Error,
-                if name == "None" {
-                    ErrorCode::E1801
-                } else {
-                    ErrorCode::E0202
-                },
+                ErrorCode::E1001,
                 if name == "None" {
                     "cannot infer type parameter `T` for `Option::None`".to_string()
                 } else {
@@ -1646,7 +1642,7 @@ impl TypeChecker {
         );
         if require_mutable && let Some(reason) = place.immutable_reason {
             self.push(
-                Diagnostic::new(Severity::Error, ErrorCode::E1701, reason)
+                Diagnostic::new(Severity::Error, ErrorCode::E0301, reason)
                     .with_label(Label::primary(
                         arg.span,
                         "runtime panic metadata cannot be modified",
@@ -1659,7 +1655,7 @@ impl TypeChecker {
         {
             let mut diagnostic = Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E1701,
+                ErrorCode::E0301,
                 format!("cannot pass immutable variable `{}` as `&mut`", place.name),
             )
             .with_label(Label::primary(
@@ -1695,7 +1691,7 @@ impl TypeChecker {
         if !self.same_type_identity(&param.ty, &place.ty) {
             let mut diagnostic = Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E1705,
+                ErrorCode::E0201,
                 "reference argument type mismatch",
             )
             .with_label(Label::primary(
@@ -1922,7 +1918,7 @@ impl TypeChecker {
                         self.push(
                             Diagnostic::new(
                                 Severity::Error,
-                                ErrorCode::E1401,
+                                ErrorCode::E1402,
                                 format!(
                                     "`{{}}` cannot format a value of type `{}`",
                                     self.diagnostic_type_name(&ty)
@@ -1948,7 +1944,7 @@ mod ternary_expecting_tests {
     //! (non-generic), 6 mixed qualified/unqualified, 7 nested ternary chain,
     //! 8 call-argument position, 9 contextually-typed lambda branches,
     //! 10 unknown variant still errors, 11 payload type mismatch errors,
-    //! 12 non-bool condition still E0901, 13 variant vs non-enum branch
+    //! 12 non-bool condition still E0201, 13 variant vs non-enum branch
     //! errors, 14 no expected context still errors (pins behavior),
     //! 15 variant + variable branch mix, 16 generic payload (Array),
     //! 17 Option<String>, 18 parenthesized nested ternaries, 19 wrong enum
@@ -1989,7 +1985,7 @@ mod ternary_expecting_tests {
                 Span::new(at, at + text.len(), 1, at + 1)
             };
             let condition = &errors[0];
-            assert_eq!(condition.code, ErrorCode::E0901);
+            assert_eq!(condition.code, ErrorCode::E0201);
             assert_eq!(
                 condition.message,
                 "if-expression condition must be `bool`, found `i64`"
@@ -2001,7 +1997,7 @@ mod ternary_expecting_tests {
             assert!(condition.helps.is_empty());
 
             let branches = &errors[1];
-            assert_eq!(branches.code, ErrorCode::E0902);
+            assert_eq!(branches.code, ErrorCode::E0201);
             assert_eq!(
                 branches.message,
                 "ternary branches have incompatible types: `i64` and `bool`"
@@ -2104,7 +2100,7 @@ mod ternary_expecting_tests {
     #[test]
     fn t12_non_bool_condition_errors() {
         let e = errs("fn f() -> Result<i64, String> { return 1 ? Ok(1) : Err(\"e\"); }");
-        assert!(e.iter().any(|m| m.contains("E0901")), "{e:?}");
+        assert!(e.iter().any(|m| m.contains("E0201")), "{e:?}");
     }
 
     // 13
@@ -2594,7 +2590,7 @@ impl TypeChecker {
 }
 
 impl TypeChecker {
-    /// W0803: a task started with `spawn` and bound to a local that nothing
+    /// W0802: a task started with `spawn` and bound to a local that nothing
     /// reads. One walk of the body; each binding and each variable read is
     /// one hash-map operation, so the pass is linear in the body size.
     pub(super) fn warn_unused_spawned_tasks(&mut self, body: &Block) {
@@ -2681,7 +2677,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Warning,
-                    ErrorCode::W0803,
+                    ErrorCode::W0802,
                     format!("spawned task `{}` is never used", stmt.name),
                 )
                 .with_label(Label::primary(stmt.span, "task bound here and never read"))

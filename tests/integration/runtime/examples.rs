@@ -2615,7 +2615,7 @@ fn test_future_example_catalog_covers_constructor_init_diagnostics() {
 #[test]
 fn test_future_private_member_diagnostic_example_reports_only_privacy_error() {
     let stderr = compile_file_error_stderr("example/future/diagnostic_private_member.wi");
-    assert!(stderr.contains("error[E0501]"), "{stderr}");
+    assert!(stderr.contains("error[E0402]"), "{stderr}");
     assert!(
         stderr.contains("field `balance` of class `Account` is private"),
         "{stderr}"

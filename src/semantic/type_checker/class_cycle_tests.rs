@@ -1,4 +1,4 @@
-//! Class `extends` cycles are a language error (class cycle detection → E0426).
+//! Class `extends` cycles are a language error (class cycle detection → E0423).
 //!
 //! `open class A extends B {}` with `open class B extends A {}` used to pass
 //! the checker: every hierarchy walker guards against repeats, so nothing
@@ -24,7 +24,7 @@
 //!  5 labels point at member declarations   6 first declared member reports
 //!  7 two independent cycles                8 extending into a cycle is silent
 //!  9 fields in the cycle                  10 same-named methods: no E0702
-//! 11 same-named statics: no E0839         12 constructors: no E0848
+//! 11 same-named statics: no E0351         12 constructors: no E0848
 //! 13 `implements` on a member: deferred   14 non-open member: cycle wins
 //! 15 unrelated declaration errors kept    16 `new` of a member: no cascade
 //! 17 other classes still checked          18 member bodies still checked
@@ -64,7 +64,7 @@ fn check_module(src: &str) -> Vec<Diagnostic> {
 fn cycles(diagnostics: &[Diagnostic]) -> Vec<&Diagnostic> {
     diagnostics
         .iter()
-        .filter(|d| d.code == ErrorCode::E0426)
+        .filter(|d| d.code == ErrorCode::E0423)
         .collect()
 }
 
@@ -72,14 +72,14 @@ fn codes(diagnostics: &[Diagnostic]) -> Vec<ErrorCode> {
     diagnostics.iter().map(|d| d.code).collect()
 }
 
-/// The one E0426 in `src`, with nothing else reported.
+/// The one E0423 in `src`, with nothing else reported.
 #[track_caller]
 fn expect_only_cycle(src: &str) -> Diagnostic {
     let found = check(src);
     assert_eq!(
         codes(&found),
-        vec![ErrorCode::E0426],
-        "expected exactly one E0426 and nothing else, got {found:?}"
+        vec![ErrorCode::E0423],
+        "expected exactly one E0423 and nothing else, got {found:?}"
     );
     found.into_iter().next().unwrap()
 }
@@ -173,7 +173,7 @@ fn c07_two_independent_cycles_are_two_diagnostics() {
         "open class A extends B {}\nopen class B extends A {}\n\
          open class X extends Y {}\nopen class Y extends X {}\nfn main() {}",
     );
-    assert_eq!(codes(&found), vec![ErrorCode::E0426, ErrorCode::E0426]);
+    assert_eq!(codes(&found), vec![ErrorCode::E0423, ErrorCode::E0423]);
     assert_eq!(found[0].message, "cyclic class inheritance involving `A`");
     assert_eq!(found[1].message, "cyclic class inheritance involving `X`");
 }
@@ -247,7 +247,7 @@ fn c13_implements_on_a_member_is_deferred() {
 #[test]
 fn c14_non_open_member_cycle_wins_over_e0701() {
     let found = check("open class A extends B {}\nclass B extends A {}\nfn main() {}");
-    assert_eq!(codes(&found), vec![ErrorCode::E0426], "{found:?}");
+    assert_eq!(codes(&found), vec![ErrorCode::E0423], "{found:?}");
 }
 
 // 15. The ring does not swallow other declaration errors in the same file.
@@ -259,7 +259,7 @@ fn c15_unrelated_declaration_errors_are_kept() {
     );
     assert_eq!(
         codes(&found),
-        vec![ErrorCode::E0426, ErrorCode::E0350],
+        vec![ErrorCode::E0423, ErrorCode::E0350],
         "{found:?}"
     );
 }
@@ -283,7 +283,7 @@ fn c17_other_classes_are_still_checked() {
     );
     assert_eq!(
         codes(&found),
-        vec![ErrorCode::E0426, ErrorCode::E0502],
+        vec![ErrorCode::E0423, ErrorCode::E0350],
         "{found:?}"
     );
 }
@@ -297,7 +297,7 @@ fn c18_member_bodies_are_still_checked() {
     );
     assert_eq!(
         codes(&found),
-        vec![ErrorCode::E0426, ErrorCode::E0502],
+        vec![ErrorCode::E0423, ErrorCode::E0350],
         "{found:?}"
     );
 }
@@ -309,7 +309,7 @@ fn c19_module_scoped_cycle() {
         "pub open class Circle extends Square { pub r: i64; }\n\
          pub open class Square extends Circle { pub s: i64; }",
     );
-    assert_eq!(codes(&found), vec![ErrorCode::E0426], "{found:?}");
+    assert_eq!(codes(&found), vec![ErrorCode::E0423], "{found:?}");
     assert_eq!(
         note(&found[0]),
         "inheritance cycle: Circle extends Square extends Circle"
@@ -387,9 +387,9 @@ fn c25_reacher_inheritance_is_silent() {
     );
 }
 
-// 26. The class code is its own; the interface ring keeps E0423.
+// 26. Class and interface cycles share a rule and preserve their kind.
 #[test]
-fn c26_class_and_interface_cycle_codes_are_distinct() {
+fn c26_class_and_interface_cycles_share_a_rule() {
     let found = check(
         "interface I extends J {}\ninterface J extends I {}\n\
          open class A extends B {}\nopen class B extends A {}\nfn main() {}",
@@ -398,13 +398,26 @@ fn c26_class_and_interface_cycle_codes_are_distinct() {
         found.iter().any(|d| d.code == ErrorCode::E0423),
         "{found:?}"
     );
-    assert_eq!(cycles(&found).len(), 1, "{found:?}");
-    assert_ne!(ErrorCode::E0426.as_str(), ErrorCode::E0423.as_str());
+    assert_eq!(cycles(&found).len(), 3, "{found:?}");
+    assert_eq!(
+        found
+            .iter()
+            .filter(|d| d.message.contains("class inheritance"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|d| d.message.contains("interface inheritance"))
+            .count(),
+        2
+    );
 }
 
 // 27. Constructing a class that extends into a ring: its memberwise
 //     constructor would count every field on the unusable chain, so the arity
-//     check is skipped rather than reporting E0845 next to the ring.
+//     check is skipped rather than reporting E0201 next to the ring.
 #[test]
 fn c27_new_of_a_reacher_has_no_arity_error() {
     expect_only_cycle(
@@ -453,7 +466,7 @@ fn c30_new_arguments_keep_their_own_diagnostics() {
     );
     assert_eq!(
         codes(&found),
-        vec![ErrorCode::E0426, ErrorCode::E0350],
+        vec![ErrorCode::E0423, ErrorCode::E0350],
         "{found:?}"
     );
 }

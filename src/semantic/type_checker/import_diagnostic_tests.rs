@@ -30,8 +30,8 @@ fn diagnostics(source: &str) -> Vec<Diagnostic> {
 #[test]
 fn collection_annotation_spans() {
     for (annotation, code) in [
-        ("Array<i64>", ErrorCode::E2001),
-        ("Map<i64, i64>", ErrorCode::E2002),
+        ("Array<i64>", ErrorCode::E0350),
+        ("Map<i64, i64>", ErrorCode::E0350),
     ] {
         for source in [
             format!("fn main() {{ let data: {annotation} = 0; }}"),
@@ -393,16 +393,14 @@ fn return_annotation_diagnostic_spans() {
             let relevant: Vec<_> = errors
                 .iter()
                 .filter(|d| {
-                    matches!(d.code, ErrorCode::E2001 | ErrorCode::E2002)
+                    matches!(d.code, ErrorCode::E0350)
                         || (annotation == "Array" && d.code == ErrorCode::E0201)
                 })
                 .collect();
             let expected = if annotation == "Array" {
                 ErrorCode::E0201
-            } else if annotation.starts_with("Map") {
-                ErrorCode::E2002
             } else {
-                ErrorCode::E2001
+                ErrorCode::E0350
             };
             assert!(
                 relevant.iter().any(|d| d.code == expected),

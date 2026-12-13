@@ -168,7 +168,7 @@ impl Parser {
                 errors.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0105,
+                        ErrorCode::E0102,
                         "imports must appear before all items",
                     )
                     .with_label(Label::primary(self.current_span(), "misplaced import"))
@@ -184,10 +184,10 @@ impl Parser {
             if matches!(self.peek_kind(), TokenKind::Module) {
                 let span = self.current_span();
                 let (code, msg) = if module.is_some() {
-                    (ErrorCode::E2009, "duplicate module declaration")
+                    (ErrorCode::E0351, "duplicate module declaration")
                 } else {
                     (
-                        ErrorCode::E2008,
+                        ErrorCode::E0102,
                         "module declaration must appear before imports and items",
                     )
                 };
@@ -225,6 +225,9 @@ impl Parser {
         }
 
         errors.append(&mut self.recovered_errors);
+        for error in &mut errors {
+            error.phase = crate::diagnostics::DiagnosticPhase::Parsing;
+        }
         errors.sort_by_key(|error| {
             error
                 .primary_span()
@@ -609,13 +612,13 @@ fn is_type_constructor_name(name: &str) -> bool {
 
 fn token_expect_message(kind: &TokenKind) -> (ErrorCode, &'static str) {
     match kind {
-        TokenKind::Semicolon => (ErrorCode::E0101, "expected `;` after statement"),
+        TokenKind::Semicolon => (ErrorCode::E0102, "expected `;` after statement"),
         TokenKind::LParen => (ErrorCode::E0102, "expected `(`"),
-        TokenKind::RParen => (ErrorCode::E0104, "expected `)` to close parenthesis"),
+        TokenKind::RParen => (ErrorCode::E0102, "expected `)` to close parenthesis"),
         TokenKind::LBrace => (ErrorCode::E0102, "expected `{` to start block"),
-        TokenKind::RBrace => (ErrorCode::E0103, "expected `}` to close block"),
+        TokenKind::RBrace => (ErrorCode::E0102, "expected `}` to close block"),
         TokenKind::Colon => (ErrorCode::E0102, "expected `:` after parameter name"),
-        TokenKind::Fn => (ErrorCode::E0105, "expected `fn`"),
+        TokenKind::Fn => (ErrorCode::E0102, "expected `fn`"),
         _ => (ErrorCode::E0102, "unexpected token"),
     }
 }

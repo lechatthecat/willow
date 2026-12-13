@@ -111,7 +111,7 @@ fn finish_source(source: lowered::SourceProgram) -> lowered::LirProgram {
 fn require_complete_facts(diagnostics: &[Diagnostic]) -> Result<()> {
     if let Some(error) = diagnostics
         .iter()
-        .find(|d| d.code == crate::diagnostics::ErrorCode::E0890)
+        .find(|d| d.code == crate::diagnostics::ErrorCode::E0800)
     {
         anyhow::bail!("{}", error.message);
     }

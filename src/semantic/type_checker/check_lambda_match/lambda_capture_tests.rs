@@ -19,7 +19,7 @@
 //! excused by its own binding, 28 match payload binding.
 //!
 //! Then the rules the environment brought with it:
-//! 29 `self` is a reference capture, 30 immutable capture writes are E1009, 31 `let mut`
+//! 29 `self` is a reference capture, 30 immutable capture writes are E0301, 31 `let mut`
 //! permits sharing, 32 the write is reported once, 33 a mutable capture
 //! cannot cross an ordinary task boundary, 34 captures work in `fn` values,
 //! 35 non-capturing lambdas also use `fn`, 36 calling a captured function
@@ -177,7 +177,7 @@ fn nested_capture_writes_report_each_assignment_once() {
     assert!(
         errors
             .iter()
-            .all(|error| error.code == crate::diagnostics::ErrorCode::E1009),
+            .all(|error| error.code == crate::diagnostics::ErrorCode::E0301),
         "{errors:?}"
     );
     assert_ne!(errors[0].primary_span(), errors[1].primary_span());
@@ -199,7 +199,7 @@ fn capture_reference_rejection_reports_each_write_once() {
         assert!(
             errors
                 .iter()
-                .all(|error| error.code == crate::diagnostics::ErrorCode::E1009),
+                .all(|error| error.code == crate::diagnostics::ErrorCode::E0301),
             "{errors:?}"
         );
         assert_ne!(errors[0].primary_span(), errors[1].primary_span());
@@ -631,7 +631,7 @@ fn receiver_capture_fn_diagnostic_explains_supported_pattern() {
     }
     err(
         "class C { pub v: i64; pub fn m(self) { let f = || { self = new C(2); }; } } fn main() {}",
-        "E1009",
+        "E0301",
     );
 }
 
@@ -683,7 +683,7 @@ fn receiver_capture_nested_and_sibling_slot_counts() {
 fn c30_write_to_an_immutable_capture_is_rejected() {
     err(
         "fn main() { let y = 0; let f = |x: i64| { y = x; return x; }; println(f(1)); }",
-        "E1009",
+        "E0301",
     );
 }
 
@@ -703,7 +703,7 @@ fn c31_let_mut_allows_a_capture_write() {
 fn c32_a_capture_write_is_reported_once() {
     only_err(
         "fn main() { let y = 0; let f = |x: i64| { y = x; return x; }; println(f(1)); }",
-        "E1009",
+        "E0301",
     );
 }
 

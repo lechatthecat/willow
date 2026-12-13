@@ -6,7 +6,7 @@
 //! chain of `imul`s and everything else — a variable, or a constant expression
 //! like `1 + 2`, which no pass folds yet — becomes a bounded square-and-multiply
 //! loop, so no runtime `pow` is imported. A negative exponent has no integer
-//! result: a negative *literal* is a compile error (E0204) and a negative
+//! result: a negative *literal* is a compile error (E0202) and a negative
 //! *value* raises a recoverable language panic.
 //!
 //! The instruction *schedule* is unit-tested in

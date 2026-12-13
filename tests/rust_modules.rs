@@ -770,7 +770,7 @@ fn native_assume_unreviewed_contexts_keep_diagnostics() {
             assert!(
                 error.contains(match context {
                     "lock" => "E2604",
-                    _ => "E2612",
+                    _ => "E2610",
                 }) && !error.contains("rust_nonblocking_review_required"),
                 "{error}"
             );
@@ -1045,7 +1045,7 @@ fn main() {{ println(exercise()); }}
         let output = f.command(&["check", ".", "--offline"]).output().unwrap();
         assert!(!output.status.success());
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("E2612"),
+            String::from_utf8_lossy(&output.stderr).contains("E2610"),
             "{output:?}"
         );
 
@@ -1156,13 +1156,13 @@ fn main() {{ println(exercise()); }}
         );
         let output = f.command(&["check", ".", "--offline"]).output().unwrap();
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("E2612"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("E2610"));
         f.approve_native();
         f.success(&["check", ".", "--offline"]);
         fs::remove_file(f.root.join("rust-review.toml")).unwrap();
         let output = f.command(&["check", ".", "--offline"]).output().unwrap();
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("E2612"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("E2610"));
     }
 }
 
@@ -1184,7 +1184,7 @@ fn unified_assumption_native_library_no_io_requires_shared_review() {
     let output = f.command(&["check", ".", "--offline"]).output().unwrap();
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("E2612"),
+        String::from_utf8_lossy(&output.stderr).contains("E2610"),
         "{output:?}"
     );
     f.approve_native();
@@ -1203,7 +1203,7 @@ fn unified_assumption_native_library_no_io_requires_shared_review() {
     f.write("src/extra.rs", "unsafe extern \"C\" { fn abs(value: i32) -> i32; }\n#[willow::assume(no_io)] pub fn absolute(value: i64) -> i64 { unsafe { abs(value as i32) as i64 + 1 } }\n");
     let output = f.command(&["check", ".", "--offline"]).output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("E2612"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("E2610"));
     assert_eq!(f.review_query()["bridges"][0]["review_current"], false);
 }
 
@@ -1303,7 +1303,7 @@ fn unified_assumption_dependency_input_escape_fails_closed() {
         let checked = f.command(&["check", ".", "--offline"]).output().unwrap();
         let error = String::from_utf8_lossy(&checked.stderr);
         assert!(!checked.status.success(), "{case}: {checked:?}");
-        for expected in ["E2612", "no_io", "no_wait"] {
+        for expected in ["E2610", "no_io", "no_wait"] {
             assert!(error.contains(expected), "{case}/{expected}: {error}");
         }
         assert_eq!(
@@ -1393,7 +1393,7 @@ fn reject_opaque_root_claims(fixture: &Fixture, run: &impl Fn(&[&str]) -> Output
     let checked = run(&["check", ".", "--offline"]);
     let diagnostic = String::from_utf8_lossy(&checked.stderr);
     assert!(!checked.status.success(), "{diagnostic}");
-    for expected in ["E2612", "no_io", "no_wait"] {
+    for expected in ["E2610", "no_io", "no_wait"] {
         assert!(diagnostic.contains(expected), "{expected}: {diagnostic}");
     }
     assert_eq!(
@@ -1550,7 +1550,7 @@ fn unified_assumption_native_manifest_review_and_execution() {
     assert_eq!(f.review_query()["bridges"][0]["review_current"], false);
     let output = f.command(&["check", ".", "--offline"]).output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("E2612"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("E2610"));
     let record = f.approve_native();
     f.success(&["check", ".", "--offline"]);
     let output = f.success(&["run", ".", "--offline"]);
@@ -1568,7 +1568,7 @@ fn unified_assumption_native_manifest_review_and_execution() {
     assert_eq!(stale["bridges"][0]["review_current"], false);
     let output = f.command(&["check", ".", "--offline"]).output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("E2612"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("E2610"));
     assert_eq!(
         fs::read_to_string(f.root.join("rust-review.toml")).unwrap(),
         record
@@ -2768,7 +2768,7 @@ fn call_reference_markers_rust_value_boundary() {
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(!output.status.success());
         assert!(
-            text.contains("E1703"),
+            text.contains("E1702"),
             "{text} {}",
             String::from_utf8_lossy(&output.stderr)
         );

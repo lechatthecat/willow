@@ -145,7 +145,7 @@ fn verified_task_value_and_modular_perspectives() {
             "{label}: {errors:?}"
         );
         assert!(
-            !errors.iter().any(|d| d.code == ErrorCode::E2620),
+            !errors.iter().any(|d| d.code == ErrorCode::E2610),
             "{label}: {errors:?}"
         );
         if label == "wrong postcondition" {
@@ -208,24 +208,31 @@ fn verified_task_effects_reject_with_purity_diagnostic() {
     ] {
         let (errors, verification) = checked(source, tests::options());
         assert!(
-            errors.iter().any(|d| d.code == ErrorCode::E2620),
+            errors.iter().any(|d| d.code == ErrorCode::E2610),
             "{label}: {errors:?}"
         );
         assert!(
             errors.iter().all(|d| d.severity != Severity::Error
                 || matches!(
                     d.code,
-                    ErrorCode::E2620 | ErrorCode::E2631 | ErrorCode::E2632
+                    ErrorCode::E2610 | ErrorCode::E2631 | ErrorCode::E2632
                 )),
             "{label}: {errors:?}"
         );
-        assert!(
-            verification
-                .reports
-                .iter()
-                .all(|r| r.status != Status::Proven),
-            "{label}"
-        );
+        let target = verification
+            .reports
+            .iter()
+            .find(|r| r.function == "f")
+            .expect("target report");
+        assert_ne!(target.status, Status::Proven, "{label}: {target:?}");
+        if label == "spawn" {
+            assert!(
+                verification
+                    .reports
+                    .iter()
+                    .any(|r| r.function == "leaf" && r.status == Status::Proven)
+            );
+        }
     }
 }
 

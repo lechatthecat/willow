@@ -939,7 +939,7 @@ impl TypeChecker {
                     checker.push(
                         Diagnostic::new(
                             Severity::Error,
-                            ErrorCode::E0706,
+                            ErrorCode::E0351,
                             format!("{kind} `{name}` is already declared as a {first_kind}"),
                         )
                         .with_label(Label::primary(span, "second declaration"))
@@ -1177,7 +1177,7 @@ mod tests {
                 assert_eq!(result.0, collision);
                 assert_eq!(result.1.len(), usize::from(collision));
                 if collision {
-                    assert_eq!(result.1[0].code, ErrorCode::E0706);
+                    assert_eq!(result.1[0].code, ErrorCode::E0351);
                     assert_eq!(result.1[0].labels[0].span, constant.span);
                     assert_eq!(result.1[0].labels[1].span, function.span);
                 }

@@ -433,7 +433,7 @@ fn main() {
 /// propagation: the panic crosses the vtable call and lands in the async
 /// caller's recovery scope. The interface value stays inside a sync helper
 /// because interface values are not `Send` and may live in no task frame
-/// (E2402/E2404).
+/// (E2402).
 #[test]
 fn psr_16_interface_dispatch_propagates_on_a_worker_pool() {
     let source = r#"

@@ -51,7 +51,7 @@ fn main() {
     }
 }
 "#,
-        &["error[E0103]", "select case must be"],
+        &["error[E0102]", "select case must be"],
     );
 }
 
@@ -71,7 +71,7 @@ fn main() {
     }
 }
 "#,
-        &["error[E0103]", "select `let` case must bind"],
+        &["error[E0102]", "select `let` case must bind"],
     );
 }
 
@@ -87,7 +87,7 @@ fn main() {
     }
 }
 "#,
-        &["error[E0103]", "select case must be"],
+        &["error[E0102]", "select case must be"],
     );
 }
 
@@ -103,7 +103,7 @@ fn main() {
     }
 }
 "#,
-        &["error[E0103]", "select `let` case must bind"],
+        &["error[E0102]", "select `let` case must bind"],
     );
 }
 
@@ -487,13 +487,13 @@ fn main() {
 // static constructors dropped `CallArgMode`, silently accepting `&arg`.
 //
 // Perspectives covered below:
-//   1. select `ch.send(&v)` is E1703, not a silent value send
-//   2. select `sleep(&ms)` is E1703
-//   3. `Channel::with_capacity(&n)` is E1703
-//   4. `Mutex::new(&v)` is E1703
-//   5. `RwLock::new(&v)` is E1703
-//   6. `AtomicI64::new(&n)` is E1703
-//   7. `AtomicBool::new(&b)` is E1703
+//   1. select `ch.send(&v)` is E1702, not a silent value send
+//   2. select `sleep(&ms)` is E1702
+//   3. `Channel::with_capacity(&n)` is E1702
+//   4. `Mutex::new(&v)` is E1702
+//   5. `RwLock::new(&v)` is E1702
+//   6. `AtomicI64::new(&n)` is E1702
+//   7. `AtomicBool::new(&b)` is E1702
 //   8. the same forms without `&` still compile and run
 //   9. `&` on a user function called INSIDE a select send value is still legal
 //  10. a temporary (factory-returned) channel survives a sync select probe loop
@@ -525,7 +525,7 @@ fn main() {
     }
 }
 "#,
-        &["E1703", "unexpected reference argument"],
+        &["E1702", "unexpected reference argument"],
     );
 }
 
@@ -542,7 +542,7 @@ fn main() {
     }
 }
 "#,
-        &["E1703", "unexpected reference argument"],
+        &["E1702", "unexpected reference argument"],
     );
 }
 
@@ -556,7 +556,7 @@ fn main() {
     ch.close();
 }
 "#,
-        &["E1703", "unexpected reference argument"],
+        &["E1702", "unexpected reference argument"],
     );
 }
 
@@ -570,7 +570,7 @@ fn main() {
     println(m.get());
 }
 "#,
-        &["E1703", "unexpected reference argument"],
+        &["E1702", "unexpected reference argument"],
     );
 }
 
@@ -583,7 +583,7 @@ fn main() {
     let l = RwLock<i64>::new(&v);
 }
 "#,
-        &["E1703", "unexpected reference argument"],
+        &["E1702", "unexpected reference argument"],
     );
 }
 
@@ -597,7 +597,7 @@ fn main() {
     println(a.load());
 }
 "#,
-        &["E1703", "unexpected reference argument"],
+        &["E1702", "unexpected reference argument"],
     );
 }
 
@@ -611,7 +611,7 @@ fn main() {
     println(a.load());
 }
 "#,
-        &["E1703", "unexpected reference argument"],
+        &["E1702", "unexpected reference argument"],
     );
 }
 

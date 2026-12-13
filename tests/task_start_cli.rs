@@ -91,8 +91,16 @@ fn task_start_cli_fixes_qualified_and_local_calls_then_runs() {
     let f = Fixture::new(LEGACY);
     let found = f.diagnostics();
     assert_eq!(found.len(), 6, "{found:?}");
-    assert_eq!(found.iter().filter(|(code, _)| code == "E0816").count(), 3);
-    assert_eq!(found.iter().filter(|(code, _)| code == "E0817").count(), 3);
+    assert!(found.iter().all(|(code, _)| code == "E0102"));
+    for message in ["`async fn` has been removed", "`await` has been removed"] {
+        assert_eq!(
+            found
+                .iter()
+                .filter(|(_, data)| data["message"] == message)
+                .count(),
+            3
+        );
+    }
     let source = f.main();
     let mut edits = Vec::new();
     let mut awaited_calls = Vec::new();
@@ -106,12 +114,12 @@ fn task_start_cli_fixes_qualified_and_local_calls_then_runs() {
         );
         let start = fixes[0]["span"]["start"].as_u64().unwrap() as usize;
         let end = fixes[0]["span"]["end"].as_u64().unwrap() as usize;
-        if code == "E0816" {
+        if data["message"] == "`async fn` has been removed" {
             assert_eq!(data["message"], "`async fn` has been removed");
             assert_eq!(&source[start..end], "async ");
             assert!(source[end..].starts_with("fn "));
         } else {
-            assert_eq!(code, "E0817");
+            assert_eq!(code, "E0102");
             assert_eq!(data["message"], "`await` has been removed");
             assert_eq!(&source[start..end], "await ");
             awaited_calls.push(end);
@@ -149,7 +157,7 @@ fn task_start_cli_migrates_call_async_for_native_imported_calls() {
         let f = Fixture::new(&source);
         let found = f.diagnostics();
         assert_eq!(found.len(), 1, "{call}: {found:?}");
-        assert_eq!(found[0].0, "E0816", "{call}");
+        assert_eq!(found[0].0, "E0102", "{call}");
         let data = &found[0].1;
         assert_eq!(data["message"], "`async` has been removed");
         assert!(
@@ -286,7 +294,7 @@ fn task_start_cli_task_completion_fixes_preserve_handle_and_spawn_grouping() {
     assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
     let mut edits = Vec::new();
     for (code, data) in diagnostics {
-        assert_eq!(code, "E0817", "{data}");
+        assert_eq!(code, "E0102", "{data}");
         let fixes = data["fix_suggestions"].as_array().unwrap();
         assert_eq!(fixes.len(), 2, "{data}");
         for fix in fixes {

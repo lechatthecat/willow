@@ -143,7 +143,7 @@ fn generic_new_reports_the_unresolved_type_parameter() {
         let (source, found) = check(body);
         assert_eq!(found.len(), 1, "{name}: {source}\n{found:?}");
         let d = &found[0];
-        assert_eq!(d.code, ErrorCode::E0201, "{name}: {d:?}");
+        assert_eq!(d.code, ErrorCode::E1001, "{name}: {d:?}");
         assert!(
             d.message
                 .contains(&format!("cannot infer type parameter {missing}")),
@@ -191,7 +191,7 @@ fn generic_new_wrong_argument_count_reports_once() {
     for body in ["let q = new Pair(\"s\");", "let k = new Kv(1, 2, 3);"] {
         let (source, found) = check(body);
         assert_eq!(found.len(), 1, "{source}\n{found:?}");
-        assert_eq!(found[0].code, ErrorCode::E0845, "{found:?}");
+        assert_eq!(found[0].code, ErrorCode::E0201, "{found:?}");
         assert!(found[0].message.contains("argument"), "{found:?}");
     }
 }

@@ -22,8 +22,8 @@ use super::*;
 //   8 a later write is not seen     22 a closure returning a closure
 //   9 repeat calls see one copy     23 a capture-free lambda as a closure
 //  10 an element write is shared    24 a captured array, iterated
-//  11 a field write is shared       25 E1011: not a `fn` value
-//  12 a closure parameter           26 E1009: no write to a capture
+//  11 a field write is shared       25 a capturing lambda as a `fn` value
+//  12 a closure parameter           26 E0301: no write to a capture
 //  13 a closure over closures       27 direct receiver capture
 //  14 (see 13)
 
@@ -395,7 +395,7 @@ fn clo_26_a_write_to_a_capture_is_refused() {
     );
     assert!(!ok, "a write to a capture must not compile");
     assert!(
-        stderr.contains("E1009") && stderr.contains("cannot assign to captured variable `n`"),
+        stderr.contains("E0301") && stderr.contains("cannot assign to captured variable `n`"),
         "the refusal must be about the capture, not about mutability: {stderr}"
     );
 }
@@ -622,7 +622,7 @@ fn mutable_capture_immutable_rejected() {
     );
     assert!(!ok);
     assert!(
-        stderr.contains("E1009") && stderr.contains("let mut"),
+        stderr.contains("E0301") && stderr.contains("let mut"),
         "{stderr}"
     );
 }
@@ -644,7 +644,7 @@ fn mutable_capture_reference_parameter_rejected() {
         &PLAIN,
     );
     assert!(!ok);
-    assert!(stderr.contains("E1009"), "{stderr}");
+    assert!(stderr.contains("E0301"), "{stderr}");
 }
 
 #[test]

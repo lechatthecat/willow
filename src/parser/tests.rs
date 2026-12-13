@@ -199,7 +199,7 @@ fn for_loop_03_parses_i64_range_iterable() {
 #[test]
 fn constructor_01_explicit_self_is_required() {
     let errs = parse_errors("class User { pub init(name: String) {} }\nfn main() {}\n");
-    assert!(errs.iter().any(|e| e.code == ErrorCode::E0849));
+    assert!(errs.iter().any(|e| e.code == ErrorCode::E0550));
 }
 
 #[test]
@@ -248,31 +248,31 @@ class ProtectedCtor { prot init(self) {} }
 #[test]
 fn constructor_04_self_receiver_must_be_bare() {
     let errs = parse_errors("class User { pub init(self: User) {} }\nfn main() {}\n");
-    assert!(errs.iter().any(|e| e.code == ErrorCode::E0849));
+    assert!(errs.iter().any(|e| e.code == ErrorCode::E0550));
 }
 
 #[test]
 fn constructor_05_static_modifier_is_rejected() {
     let errs = parse_errors("class User { static init(self) {} }\nfn main() {}\n");
-    assert!(errs.iter().any(|e| e.code == ErrorCode::E0850));
+    assert!(errs.iter().any(|e| e.code == ErrorCode::E0102));
 }
 
 #[test]
 fn constructor_06_fn_init_method_syntax_is_rejected() {
     let errs = parse_errors("class User { fn init(self) {} }\nfn main() {}\n");
-    assert!(errs.iter().any(|e| e.code == ErrorCode::E0850));
+    assert!(errs.iter().any(|e| e.code == ErrorCode::E0102));
 }
 
 #[test]
 fn constructor_07_static_fn_init_method_syntax_is_rejected() {
     let errs = parse_errors("class User { static fn init() {} }\nfn main() {}\n");
-    assert!(errs.iter().any(|e| e.code == ErrorCode::E0850));
+    assert!(errs.iter().any(|e| e.code == ErrorCode::E0102));
 }
 
 #[test]
 fn constructor_08_interface_fn_init_is_rejected() {
     let errs = parse_errors("interface Bad { fn init(self); }\nfn main() {}\n");
-    assert!(errs.iter().any(|e| e.code == ErrorCode::E0850));
+    assert!(errs.iter().any(|e| e.code == ErrorCode::E0102));
 }
 
 // ── Module declarations (module declarations, spec 4.1 / 20.1) ──────────────────
@@ -312,31 +312,31 @@ fn module_decl_before_imports_ok() {
 #[test]
 fn module_decl_after_item_rejected() {
     let errs = parse_errors("fn f() {}\nmodule myapp;\nfn main() {}\n");
-    assert!(errs.iter().any(|e| e.code == ErrorCode::E2008));
+    assert!(errs.iter().any(|e| e.code == ErrorCode::E0102));
 }
 
 #[test]
 fn module_decl_after_import_rejected() {
     let errs = parse_errors("import math;\nmodule myapp;\nfn main() {}\n");
-    assert!(errs.iter().any(|e| e.code == ErrorCode::E2008));
+    assert!(errs.iter().any(|e| e.code == ErrorCode::E0102));
 }
 
 #[test]
 fn module_decl_duplicate_rejected() {
     let errs = parse_errors("module a;\nmodule b;\nfn main() {}\n");
-    assert!(errs.iter().any(|e| e.code == ErrorCode::E2009));
+    assert!(errs.iter().any(|e| e.code == ErrorCode::E0351));
 }
 
 #[test]
 fn module_decl_std_rejected() {
     let errs = parse_errors("module std::foo;\nfn main() {}\n");
-    assert!(errs.iter().any(|e| e.code == ErrorCode::E2010));
+    assert!(errs.iter().any(|e| e.code == ErrorCode::E2005));
 }
 
 #[test]
 fn module_decl_bare_std_rejected() {
     let errs = parse_errors("module std;\nfn main() {}\n");
-    assert!(errs.iter().any(|e| e.code == ErrorCode::E2010));
+    assert!(errs.iter().any(|e| e.code == ErrorCode::E2005));
 }
 
 #[test]
@@ -597,13 +597,13 @@ fn method_parameter_list_delimiters_and_diagnostics() {
             (
                 "self x",
                 "x",
-                ErrorCode::E0104,
+                ErrorCode::E0102,
                 "expected `)` to close parenthesis",
             ),
             (
                 "x: i64,",
                 "",
-                ErrorCode::E0104,
+                ErrorCode::E0102,
                 "expected `)` to close parenthesis",
             ),
             (
@@ -1190,11 +1190,11 @@ fn interface_14_method_body_rejected() {
     let p2 = parse_ok("interface Sig { fn need(self) -> i64; }");
     assert!(first_interface(&p2).methods[0].default_body.is_none());
 
-    // A body WITHOUT `self` is rejected (E0420): there is no receiver.
+    // A body WITHOUT `self` is rejected (E0550): there is no receiver.
     let errs = parse_errors("interface Bad { fn f() { return; } }");
     assert!(
-        errs.iter().any(|e| e.code == ErrorCode::E0420),
-        "expected E0420, got {errs:#?}"
+        errs.iter().any(|e| e.code == ErrorCode::E0550),
+        "expected E0550, got {errs:#?}"
     );
 }
 
@@ -1221,8 +1221,8 @@ fn interface_16_implements_before_extends_rejected() {
 fn interface_17_open_interface_rejected() {
     let errs = parse_errors("open interface Bad { fn f(self); }");
     assert!(
-        errs.iter().any(|e| e.code == ErrorCode::E0105),
-        "expected E0105, got {errs:#?}"
+        errs.iter().any(|e| e.code == ErrorCode::E0102),
+        "expected E0102, got {errs:#?}"
     );
 }
 
@@ -1644,7 +1644,7 @@ fn ternary_q10_spawn_branches_parse_and_await_branches_migrate() {
     let errors = parse_errors(source);
     assert_eq!(errors.len(), 2, "{errors:?}");
     for error in errors {
-        assert_eq!(error.code, ErrorCode::E0817);
+        assert_eq!(error.code, ErrorCode::E0102);
         assert_eq!(error.message, "`await` has been removed");
         let span = error.labels[0].span;
         assert_eq!(&source[span.start..span.end], "await");
@@ -1731,8 +1731,8 @@ fn ternary_q17_nested_ternary_colon_not_confused_by_parens() {
 // ── assignment targets + statement-level recovery ─────────
 // 10 parser perspectives (runtime behavior covered in integration tests):
 // 1 nested field target parses as FieldAssign, 2 index-then-field,
-// 3 call-then-field, 4 deep chain, 5 invalid call target -> E0106 (not a
-// misleading `expected ;`), 6 invalid literal target -> E0106, 7 the rest
+// 3 call-then-field, 4 deep chain, 5 invalid call target -> E1704 (not a
+// misleading `expected ;`), 6 invalid literal target -> E1704, 7 the rest
 // of the block SURVIVES a bad statement (no false missing-main cascade),
 // 8 two bad statements -> two errors, 9 `==` never mistaken for `=`,
 // 10 recovery skips a nested brace block without desync.
@@ -1777,7 +1777,7 @@ fn assign_t04_deep_chain_target() {
 fn assign_t05_call_target_rejected_with_e0106() {
     let errors = parse_errors("fn g() -> i64 { return 1; } fn main() { g() = 5; }");
     assert!(
-        errors.iter().any(|e| format!("{:?}", e.code) == "E0106"),
+        errors.iter().any(|e| format!("{:?}", e.code) == "E1704"),
         "{errors:?}"
     );
 }
@@ -1786,7 +1786,7 @@ fn assign_t05_call_target_rejected_with_e0106() {
 fn assign_t06_literal_target_rejected_with_e0106() {
     let errors = parse_errors("fn main() { 5 = 6; }");
     assert!(
-        errors.iter().any(|e| format!("{:?}", e.code) == "E0106"),
+        errors.iter().any(|e| format!("{:?}", e.code) == "E1704"),
         "{errors:?}"
     );
 }
@@ -1947,7 +1947,7 @@ fn select_ref_01_send_reference_argument_is_rejected() {
         "fn main() { let ch = Channel<i64>::new(); let v = 1; select { ch.send(&v) => {} default => {} } }",
     );
     assert!(
-        errors.iter().any(|e| e.code == ErrorCode::E1703),
+        errors.iter().any(|e| e.code == ErrorCode::E1702),
         "{errors:#?}"
     );
 }
@@ -1957,7 +1957,7 @@ fn select_ref_02_sleep_reference_argument_is_rejected() {
     let errors =
         parse_errors("fn main() { let ms = 5; select { sleep(&ms) => {} default => {} } }");
     assert!(
-        errors.iter().any(|e| e.code == ErrorCode::E1703),
+        errors.iter().any(|e| e.code == ErrorCode::E1702),
         "{errors:#?}"
     );
 }
@@ -2054,8 +2054,8 @@ fn select_ref_04_reference_argument_error_points_at_the_ampersand() {
     );
     let diagnostic = errors
         .iter()
-        .find(|e| e.code == ErrorCode::E1703)
-        .expect("E1703");
+        .find(|e| e.code == ErrorCode::E1702)
+        .expect("E1702");
     let span = diagnostic.labels[0].span;
     assert_eq!(
         &"fn main() { let ch = Channel<i64>::new(); let v = 1; select { ch.send(&v) => {} default => {} } }"
@@ -2160,7 +2160,7 @@ fn migrated_await_expr_shape(expr: &str) -> String {
     let mut errors = parse_errors(&source);
     assert_eq!(errors.len(), 1, "{errors:?}");
     let error = errors.pop().unwrap();
-    assert_eq!(error.code, ErrorCode::E0817);
+    assert_eq!(error.code, ErrorCode::E0102);
     assert_eq!(error.message, "`await` has been removed");
     let span = error.labels[0].span;
     assert_eq!(&source[span.start..span.end], "await");
@@ -2618,7 +2618,7 @@ fn lock_parse_05_read_rejects_mut_binding() {
     assert!(
         errors
             .iter()
-            .any(|e| e.code == ErrorCode::E2601 && e.message.contains("cannot be `mut`")),
+            .any(|e| e.code == ErrorCode::E0102 && e.message.contains("cannot be `mut`")),
         "{errors:?}"
     );
 }

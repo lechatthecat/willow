@@ -1099,14 +1099,24 @@ impl TypeChecker {
         // Retention and conditional escapes are resolved later. Keep every
         // reason until then so a definite error cannot hide another true reason.
         for (span, reason) in std::mem::take(&mut state.loan_errors) {
+            let loan_origin = if matches!(
+                reason,
+                OwnershipReason::LoanConditionalJoin | OwnershipReason::LoanUnjoined
+            ) && !state.loan_exprs.contains_key(&span)
+            {
+                state.witnesses.get(&span).copied().unwrap_or(span)
+            } else {
+                span
+            };
             if let Some(ty @ Type::Named(_)) = state
                 .loan_exprs
                 .get(&span)
                 .and_then(|id| self.expr_types.get(id))
             {
-                let diagnostic = self
+                let mut diagnostic = self
                     .task_loan_failure(ty, span, reason.message())
                     .with_help(loan_help(reason));
+                diagnostic.task_loan_origin = Some(loan_origin);
                 self.push_ownership_diagnostic(
                     state,
                     span,
@@ -1115,10 +1125,17 @@ impl TypeChecker {
                 );
                 continue;
             }
-            self.push_ownership_diagnostic(state, span, reason, with_boundary_witness(Diagnostic::new(Severity::Error, ErrorCode::E2402, reason.message())
+            let mut diagnostic = Diagnostic::new(Severity::Error, ErrorCode::E2408, reason.message())
                 .with_label(Label::primary(span, "exclusive task access cannot be established"))
                 .with_note("this value is not `Sync`; sharing it with a spawned task requires proof of exclusive access")
-                .with_help(loan_help(reason)), &state.witnesses));
+                .with_help(loan_help(reason));
+            diagnostic.task_loan_origin = Some(loan_origin);
+            self.push_ownership_diagnostic(
+                state,
+                span,
+                reason,
+                with_boundary_witness(diagnostic, &state.witnesses),
+            );
         }
     }
 
@@ -1174,20 +1191,6 @@ impl TypeChecker {
         reason: OwnershipReason,
         diagnostic: Diagnostic,
     ) {
-        let mut diagnostic = diagnostic;
-        if diagnostic.code == ErrorCode::E2402 {
-            diagnostic.task_loan_origin = Some(
-                if matches!(
-                    reason,
-                    OwnershipReason::LoanConditionalJoin | OwnershipReason::LoanUnjoined
-                ) && !state.loan_exprs.contains_key(&span)
-                {
-                    state.witnesses.get(&span).copied().unwrap_or(span)
-                } else {
-                    span
-                },
-            );
-        }
         let Some(condition) = state
             .conditional_sites
             .get(&(span, reason))

@@ -15,7 +15,7 @@
 //!  5 bare `Option` in a module fn
 //!  6 bare `m::Wrap` from the importer     7 `m::Wrap<i64, i64>` from the importer
 //!  8 bare `m::Conv` (generic interface)   9 `m::Color<i64>` on a plain module enum
-//! 10 private generic `m::Hidden<i64>` is E0419
+//! 10 private generic `m::Hidden<i64>` is E0402
 //! 11 the corrected program builds and runs (the example)
 //! 12 the diagnostic carries code, label and help in the rendered output
 //!
@@ -188,7 +188,7 @@ fn p09_arguments_on_a_plain_module_enum() {
 fn p10_private_generic_enum_is_rejected_with_arguments_too() {
     let stderr =
         module_error("import m;\nfn f(h: m::Hidden<i64>) -> i64 { return 1; }\nfn main() {}\n");
-    assert!(stderr.contains("error[E0419]"), "{stderr}");
+    assert!(stderr.contains("error[E0402]"), "{stderr}");
     assert!(
         stderr.contains("enum `m::Hidden` is private to its module"),
         "{stderr}"
@@ -201,7 +201,7 @@ fn p12_rendered_diagnostic_has_code_label_and_help() {
     assert_rejected_without_ice(
         "fn f(o: Option) -> i64 { return 1; }\nfn main() {}\n",
         &[
-            "error[E0201]: enum `Option` expects 1 type argument, but none were given",
+            "error[E1001]: enum `Option` expects 1 type argument, but none were given",
             "missing type arguments",
             "help: write `Option<T>` with concrete types, e.g. `Option<i64>`",
         ],
@@ -441,7 +441,7 @@ fn missing_task_arguments_render_actionable_help_without_cascade() {
     let stderr = compile_error_stderr(
         "import std::collections::Array; fn work() {} fn main() { let ts: Array<Task> = []; ts.push(spawn work()); for t in ts { t.join(); } }",
     );
-    assert!(stderr.contains("error[E0201]"), "{stderr}");
+    assert!(stderr.contains("error[E1001]"), "{stderr}");
     assert!(
         stderr.contains("type `Task` requires type arguments"),
         "{stderr}"

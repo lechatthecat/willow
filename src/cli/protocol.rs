@@ -25,23 +25,16 @@ struct Pending {
     identity: Option<willow_compiler::diagnostics::diagnostic::DiagnosticCause>,
     cause: Option<willow_compiler::diagnostics::diagnostic::DiagnosticCause>,
     error: bool,
-    /// File and line of the first label.
-    at: Option<(FileId, usize)>,
+    syntax: bool,
+    /// File containing this diagnostic.
+    file: Option<FileId>,
     data: Value,
 }
 
-/// Lexer (E005x) and parser (E010x) codes: recovery after the first one in a
-/// file is unreliable, so later errors in that file are likely consequences.
-fn syntax(code: &str) -> bool {
-    code.starts_with("E005") || code.starts_with("E010")
-}
-
-/// For each diagnostic, the index of the likely root it cascades from.
-/// Heuristic: later errors in a file with a syntax error cascade from that
-/// file's first syntax error; a type error (E02xx) on the line of an earlier
-/// name-resolution error (E035x) cascades from it. Semantic provenance takes
-/// precedence and uses exact code/span identity, independent of emission order.
-/// Warnings are never cascades.
+/// For each diagnostic, the index of the root it cascades from.
+/// Recovery after a lexing/parsing error can yield later errors in that file.
+/// Semantic cascades require explicit provenance: shared codes and co-located
+/// labels do not establish causality. Warnings are never cascades.
 fn causes(pending: &[Pending]) -> Vec<Option<usize>> {
     let identities: std::collections::HashMap<_, _> = pending
         .iter()
@@ -50,27 +43,19 @@ fn causes(pending: &[Pending]) -> Vec<Option<usize>> {
         .filter_map(|(i, item)| item.identity.map(|key| (key, i)))
         .collect();
     let mut syntax_roots = std::collections::HashMap::new();
-    let mut unresolved = std::collections::HashMap::new();
     let mut causes = Vec::with_capacity(pending.len());
     for (index, item) in pending.iter().enumerate() {
-        let file = item.at.map(|(file, _)| file);
+        let file = item.file;
         let cause = if !item.error {
             None
         } else if let Some(root) = item.cause.and_then(|cause| identities.get(&cause)).copied() {
             Some(root)
         } else if let Some(&root) = syntax_roots.get(&file) {
             Some(root)
-        } else if syntax(item.code) {
+        } else if item.syntax {
             syntax_roots.insert(file, index);
             None
-        } else if item.code.starts_with("E02") {
-            item.at.and_then(|at| unresolved.get(&at).copied())
         } else {
-            if item.code.starts_with("E035")
-                && let Some(at) = item.at
-            {
-                unresolved.entry(at).or_insert(index);
-            }
             None
         };
         causes.push(cause);
@@ -186,10 +171,8 @@ impl<W: Write> DiagnosticEmitter for EventWriter<W> {
             }),
             cause: diagnostic.cause,
             error: diagnostic.severity == Severity::Error,
-            at: diagnostic
-                .labels
-                .first()
-                .map(|label| (label.span.file_id, label.span.line)),
+            syntax: diagnostic.is_syntax_error(),
+            file: diagnostic.labels.first().map(|label| label.span.file_id),
             data: json!({
                 "severity": diagnostic.severity.as_str(), "message": diagnostic.message,
                 "labels": labels, "notes": diagnostic.notes, "helps": diagnostic.helps,
@@ -496,15 +479,22 @@ mod tests {
     #[test]
     fn cascades_are_written_after_roots_and_name_their_root_seq() {
         use ErrorCode::*;
+        use willow_compiler::diagnostics::{DiagnosticPhase, diagnostic::DiagnosticCause};
+        let root = pending(E0350, Severity::Error, 1, 1);
+        let mut dependent = pending(E0201, Severity::Error, 1, 1);
+        dependent.cause = Some(DiagnosticCause {
+            code: root.code,
+            span: root.primary_span().unwrap(),
+        });
         let events = written(&[
-            pending(E0101, Severity::Error, 0, 3),
-            pending(E0102, Severity::Error, 0, 3),
-            pending(E0350, Severity::Error, 1, 1),
-            pending(E0201, Severity::Error, 1, 1),
+            pending(E0102, Severity::Error, 0, 3).with_phase(DiagnosticPhase::Parsing),
+            pending(E0102, Severity::Error, 0, 3).with_phase(DiagnosticPhase::Parsing),
+            root,
+            dependent,
             pending(E0201, Severity::Error, 1, 2),
             pending(E0205, Severity::Error, 0, 9),
-            pending(E0051, Severity::Error, 2, 4),
-            pending(E0101, Severity::Error, 2, 5),
+            pending(E0050, Severity::Error, 2, 4).with_phase(DiagnosticPhase::Lexing),
+            pending(E0102, Severity::Error, 2, 5).with_phase(DiagnosticPhase::Parsing),
             pending(E0350, Severity::Warning, 0, 1),
         ]);
         let summary: Vec<_> = events
@@ -521,18 +511,41 @@ mod tests {
         assert_eq!(
             summary,
             [
-                (0, "E0101", Some(false), None),
+                (0, "E0102", Some(false), None),
                 (1, "E0350", Some(false), None),
                 (2, "E0201", Some(false), None),
-                (3, "E0051", Some(false), None),
+                (3, "E0050", Some(false), None),
                 (4, "E0350", Some(false), None),
                 (5, "E0102", Some(true), Some(0)),
                 (6, "E0201", Some(true), Some(1)),
                 (7, "E0205", Some(true), Some(0)),
-                (8, "E0101", Some(true), Some(3)),
+                (8, "E0102", Some(true), Some(3)),
                 (9, "WT2001", None, None),
             ]
         );
+    }
+
+    #[test]
+    fn phase_classification_preserves_linear_independent_root_counts() {
+        for count in [1, 16, 64] {
+            let diagnostics: Vec<_> = (0..count)
+                .flat_map(|line| {
+                    [
+                        pending(ErrorCode::E0052, Severity::Error, 0, line + 1),
+                        pending(ErrorCode::E0350, Severity::Error, 0, line + 1),
+                    ]
+                })
+                .collect();
+            let events = written(&diagnostics);
+            assert_eq!(events.len(), count * 2 + 1);
+            let roots = events
+                .iter()
+                .filter(|v| v["data"]["cascade"] == false)
+                .count();
+            assert_eq!(roots, count * 2);
+            assert!(events.iter().all(|v| v["data"]["root_cause"].is_null()));
+            println!("phase_pairs={count} roots={roots} events={}", events.len());
+        }
     }
 
     #[test]
@@ -681,7 +694,7 @@ mod tests {
         };
         let mut writer = EventWriter::new(Vec::new());
         writer
-            .emit(&pending(ErrorCode::E0101, Severity::Error, 0, 1), &sources)
+            .emit(&pending(ErrorCode::E0102, Severity::Error, 0, 1), &sources)
             .unwrap();
         writer
             .event("analysis.result", "WT0010", json!({}))

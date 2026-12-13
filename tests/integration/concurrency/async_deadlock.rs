@@ -279,10 +279,7 @@ fn permanent_wait_compile_witnesses() {
                 stderr.contains("E2607") && stderr.contains("witness"),
                 "{stderr}"
             );
-            assert!(
-                !stderr.contains("E2402") && !stderr.contains("E2403"),
-                "{stderr}"
-            );
+            assert!(!stderr.contains("E2402"), "{stderr}");
         }
     }
 }
@@ -309,10 +306,7 @@ fn permanent_wait_output_aliases_keep_cached_witnesses() {
                 stderr.contains("E2607") && stderr.contains("witness"),
                 "{source}: {stderr}"
             );
-            assert!(
-                !stderr.contains("E2402") && !stderr.contains("E2403"),
-                "{stderr}"
-            );
+            assert!(!stderr.contains("E2402"), "{stderr}");
         }
     }
 }

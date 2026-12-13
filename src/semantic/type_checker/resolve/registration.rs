@@ -13,7 +13,7 @@ impl TypeChecker {
                     public: true,
                     protected: false,
                     declaration_span: Span::dummy(),
-                    // `PanicInfo` fields are read-only (E1701).
+                    // `PanicInfo` fields are read-only (E0301).
                     reassigned: false,
                 },
             );
@@ -708,7 +708,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E2006,
+                        ErrorCode::E0402,
                         format!("item `{item}` is private in module `{module}`"),
                     )
                     .with_label(Label::primary(span, "private item"))
@@ -720,13 +720,13 @@ impl TypeChecker {
 
         // Types (class / interface / enum) are registered under `module::Item`.
         // Bind them under the unqualified local name too, with a
-        // visibility check (E0419 for a private type).
+        // visibility check (E0402 for a private type).
         let qualified = QualifiedName::join(module, item);
         let private_type = |this: &mut Self| {
             this.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0419,
+                    ErrorCode::E0402,
                     format!("type `{item}` is private to module `{module}`"),
                 )
                 .with_label(Label::primary(span, "private type"))
@@ -755,7 +755,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E2006,
+                    ErrorCode::E0350,
                     format!("no item `{item}` in module `{module}`"),
                 )
                 .with_label(Label::primary(span, "unknown module item")),
@@ -1046,7 +1046,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0502,
+                        ErrorCode::E0351,
                         format!(
                             "method `{}` is declared more than once in interface `{}`",
                             m.name, decl.name

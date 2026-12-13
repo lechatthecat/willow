@@ -87,7 +87,7 @@ fn imported_error_identity_distinct_declarations_rejected() {
             ],
             "main.wi",
         );
-        assert!(stderr.contains("E1805"), "{kind}: {stderr}");
+        assert!(stderr.contains("E0201"), "{kind}: {stderr}");
     }
 }
 
@@ -126,5 +126,5 @@ fn imported_error_identity_does_not_allow_subtyping() {
         ],
         "main.wi",
     );
-    assert!(stderr.contains("E1805"), "{stderr}");
+    assert!(stderr.contains("E0201"), "{stderr}");
 }

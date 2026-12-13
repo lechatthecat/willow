@@ -113,27 +113,27 @@ fn loop_exit_arms_negative_perspectives() {
         (
             "break of a loop inside the arm does not leave the arm",
             "fn f() { for i in 0..3 { let v = match i { 0 => 1, _ => { for j in 0..2 { break; } } }; } }",
-            ErrorCode::E1201,
+            ErrorCode::E0201,
         ),
         (
             "continue of a while inside the arm",
             "fn f() { for i in 0..3 { let v = match i { 0 => 1, _ => { while true { continue; } } }; } }",
-            ErrorCode::E1201,
+            ErrorCode::E0201,
         ),
         (
             "conditional continue without else",
             "fn f() { for i in 0..3 { let v = match i { 0 => 1, _ => { if i == 1 { continue; } } }; } }",
-            ErrorCode::E1201,
+            ErrorCode::E0201,
         ),
         (
             "only one branch leaves",
             "fn f() { for i in 0..3 { let v = match i { 0 => 1, _ => { if i == 1 { continue; } else { let z = 2; } } }; } }",
-            ErrorCode::E1201,
+            ErrorCode::E0201,
         ),
         (
             "nested match with one non-leaving arm",
             "fn f() { for i in 0..3 { let v = match i { 0 => 1, _ => { match i { 1 => { continue; } _ => { let z = 2; } } } }; } }",
-            ErrorCode::E1201,
+            ErrorCode::E0201,
         ),
         (
             "break outside any loop is still rejected",

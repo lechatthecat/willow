@@ -9,8 +9,8 @@
 // afterwards is the one the constructor left behind.
 //
 // The argument MODES are checked at the call, too: `&` on a by-value parameter
-// is an error (E1703), a missing `&` on a reference parameter is an error
-// (E1702), an immutable place cannot be passed as `&mut` (E1701), and two
+// is an error (E1702), a missing `&` on a reference parameter is an error
+// (E1702), an immutable place cannot be passed as `&mut` (E0301), and two
 // `&mut` arguments cannot name the same place (E1706). This file only exercises
 // the accepted forms; the rejected ones live in the test suite.
 

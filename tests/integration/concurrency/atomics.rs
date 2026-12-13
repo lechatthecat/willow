@@ -20,8 +20,8 @@ use super::*;
 // 15. AtomicI64::new with wrong arg count is rejected.
 // 16. AtomicI64::new with a bool arg is rejected.
 // 17. AtomicBool::new with an i64 arg is rejected.
-// 18. An unknown atomic method is rejected (E0806).
-// 19. AtomicBool has no add/sub (E0806).
+// 18. An unknown atomic method is rejected (E0350).
+// 19. AtomicBool has no add/sub (E0350).
 // 20. Atomics are in scope with no import (compiler-known).
 #[test]
 fn test_atomic_i64_basic_ops() {
@@ -181,7 +181,7 @@ fn test_atomic_bool_new_i64_arg_rejected() {
 fn test_atomic_unknown_method_rejected() {
     assert_compile_error_contains(
         "fn main() { let c = AtomicI64::new(0); c.frobnicate(); }\n",
-        &["error[E0806]", "no method `frobnicate`"],
+        &["error[E0350]", "no method `frobnicate`"],
     );
 }
 
@@ -189,7 +189,7 @@ fn test_atomic_unknown_method_rejected() {
 fn test_atomic_bool_has_no_add() {
     assert_compile_error_contains(
         "fn main() { let f = AtomicBool::new(false); f.add(1); }\n",
-        &["error[E0806]", "no method `add`"],
+        &["error[E0350]", "no method `add`"],
     );
 }
 

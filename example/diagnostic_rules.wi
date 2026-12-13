@@ -1,0 +1,16 @@
+// The same rules cover locals, parameters, constructors and captures.
+// For code meanings and removed-code migrations, see DIAGNOSTICS.md.
+class Counter {
+    pub value: i64;
+    pub init(self, value: i64) { self.value = value; }
+}
+fn increment(value: i64) -> i64 { return value + 1; }
+fn main() {
+    let counter = new Counter(40);
+    let mut value = counter.value;
+    let advance = || { value = increment(value); };
+    advance();
+    advance();
+    let present: Option<i64> = Some(value);
+    match present { Some(result) => { println(result); } None => { println(0); } }
+}

@@ -148,6 +148,8 @@ pub struct DiagnosticFact {
     // storage view below so classification survives save/load and prose edits.
     #[serde(default, skip_serializing)]
     pub(crate) invalid_join: bool,
+    #[serde(default, skip_serializing)]
+    pub(crate) purity_obligation: bool,
 }
 /// Private persistence view; report diagnostics deliberately omit semantic flags.
 struct StoredDiagnostics<'a>(&'a [DiagnosticFact]);
@@ -160,12 +162,15 @@ impl Serialize for StoredDiagnostics<'_> {
             fact: &'a DiagnosticFact,
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             invalid_join: bool,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            purity_obligation: bool,
         }
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for fact in self.0 {
             seq.serialize_element(&StoredFact {
                 fact,
                 invalid_join: fact.invalid_join,
+                purity_obligation: fact.purity_obligation,
             })?;
         }
         seq.end()
@@ -190,6 +195,7 @@ impl DiagnosticEmitter for Diagnostics {
         self.facts.push(DiagnosticFact {
             undetermined: d.undetermined,
             invalid_join: d.invalid_join,
+            purity_obligation: d.purity_obligation,
             code: d.code.as_str().into(),
             severity: d.severity.as_str().into(),
             message: d.message.clone(),

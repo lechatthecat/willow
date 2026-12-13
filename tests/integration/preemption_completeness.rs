@@ -193,7 +193,7 @@ fn a7_unresolved_obligations_are_diagnosed() {
     ] {
         let (ok, errors) = compile_with_compiler_env(source, &[]);
         assert!(!ok, "{name}");
-        assert!(errors.contains("error[E2612]"), "{name}: {errors}");
+        assert!(errors.contains("error[E2610]"), "{name}: {errors}");
         assert!(
             errors.contains("unresolved call target"),
             "{name}: {errors}"
@@ -216,7 +216,7 @@ fn a7_imported_unknown_summary_is_not_silently_dropped() {
         ],
         "main.wi",
     );
-    assert!(errors.contains("error[E2612]"), "{errors}");
+    assert!(errors.contains("error[E2610]"), "{errors}");
     assert!(errors.contains("unresolved call target"), "{errors}");
 }
 
@@ -263,7 +263,7 @@ fn a7_adt_fallback_does_not_hide_an_unknown_callback() {
     ] {
         let (ok, errors) = compile_with_compiler_env(source, &[]);
         assert!(!ok);
-        assert!(errors.contains("error[E2612]"), "{errors}");
+        assert!(errors.contains("error[E2610]"), "{errors}");
     }
 }
 
@@ -358,7 +358,7 @@ fn task_preemption_generic_unknown_has_source_name_and_call_span() {
     for output in [project.check("main.wi"), project.compile("main.wi")] {
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{error}");
-        assert!(error.contains("error[E2612]"), "{error}");
+        assert!(error.contains("error[E2610]"), "{error}");
         assert!(error.contains("main.wi:3:"), "{error}");
         assert!(!error.contains("$mono$"), "{error}");
     }
@@ -382,7 +382,7 @@ fn task_preemption_proven_indirect_call_does_not_hide_failing_generic() {
     for output in [project.check("main.wi"), project.compile("main.wi")] {
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{error}");
-        assert!(error.contains("error[E2612]"), "{error}");
+        assert!(error.contains("error[E2610]"), "{error}");
         assert!(error.contains("main.wi:6:"), "{error}");
         assert!(!error.contains("main.wi:5:"), "{error}");
         assert!(!error.contains("$mono$"), "{error}");
@@ -425,7 +425,7 @@ fn task_preemption_virtual_spans_follow_build_wide_dispatch() {
             for output in [project.check("main.wi"), project.compile("main.wi")] {
                 let error = String::from_utf8_lossy(&output.stderr);
                 assert!(!output.status.success(), "{error}");
-                assert!(error.contains("error[E2612]"), "{error}");
+                assert!(error.contains("error[E2610]"), "{error}");
                 assert!(
                     error.contains(&format!("main.wi:{expected_line}:")),
                     "{error}"
@@ -460,7 +460,7 @@ fn task_preemption_virtual_override_hazard_uses_union_span() {
     for output in [project.check("main.wi"), project.compile("main.wi")] {
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{error}");
-        assert!(error.contains("error[E2612]"), "{error}");
+        assert!(error.contains("error[E2610]"), "{error}");
         assert!(error.contains("unresolved call target"), "{error}");
         assert!(error.contains("main.wi:3:"), "{error}");
     }

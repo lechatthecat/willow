@@ -1,4 +1,4 @@
-//! Uses of a partially initialized `self` in constructors (E0852/E0853, and
+//! Uses of a partially initialized `self` in constructors (E0842/E0842, and
 //! E0848 for a skipped `super.init(...)`).
 //!
 //! Perspectives: reads before assignment (direct, nested receiver, String,
@@ -54,7 +54,7 @@ fn assert_codes(source: &str, expected: &[ErrorCode], message: &str) {
 
 #[test]
 fn reads_before_assignment_are_rejected() {
-    use ErrorCode::E0852;
+    use ErrorCode::E0842;
     let cases: &[(&str, &str)] = &[
         // 1. the dogfood repro: a method on an unassigned reference field
         (
@@ -91,7 +91,7 @@ fn reads_before_assignment_are_rejected() {
         (&format!("defer {{ println(self.y); }} {ALL}"), "field `y`"),
     ];
     for (body, message) in cases {
-        assert_codes(&class_c(body), &[E0852], message);
+        assert_codes(&class_c(body), &[E0842], message);
     }
 }
 
@@ -101,14 +101,14 @@ fn string_and_array_fields_cannot_be_observed_unassigned() {
         "import std::collections::Array; class S { s: String; a: Array<i64>; \
          init(self) { println(self.s.len()); println(self.a[0]); self.s = \"x\"; self.a = [1]; } } \
          fn main() {}",
-        &[ErrorCode::E0852, ErrorCode::E0852],
+        &[ErrorCode::E0842, ErrorCode::E0842],
         "field `s` is read before",
     );
 }
 
 #[test]
 fn escapes_before_full_initialization_are_rejected() {
-    use ErrorCode::E0853;
+    use ErrorCode::E0842;
     let cases: &[(&str, &str)] = &[
         // 10. a helper method (dogfood repro 2)
         (
@@ -146,7 +146,7 @@ fn escapes_before_full_initialization_are_rejected() {
         ),
     ];
     for (body, message) in cases {
-        assert_codes(&class_c(body), &[E0853], message);
+        assert_codes(&class_c(body), &[E0842], message);
     }
 }
 
@@ -154,7 +154,7 @@ fn escapes_before_full_initialization_are_rejected() {
 fn match_on_partial_self_is_rejected() {
     assert_codes(
         &class_c(&format!("match self {{ _ => {{}} }} {ALL}")),
-        &[ErrorCode::E0853],
+        &[ErrorCode::E0842],
         "`self` is used before",
     );
 }
@@ -201,7 +201,7 @@ fn virtual_call_from_base_constructor_is_rejected() {
     );
     assert_codes(
         &source,
-        &[ErrorCode::E0853, ErrorCode::E0853],
+        &[ErrorCode::E0842, ErrorCode::E0842],
         "field `inner` must be assigned before `super.init(...)`",
     );
 }
@@ -217,7 +217,7 @@ fn subclass_of_escaping_base_must_assign_fields_first() {
     // 18. assigning after `super.init` lets the override read it unassigned
     assert_codes(
         &sub("super.init(); self.inner = new Inner(7);"),
-        &[ErrorCode::E0853],
+        &[ErrorCode::E0842],
         "field `inner` must be assigned before `super.init(...)`",
     );
     // accepted: the Swift-style order, including reads of assigned fields
@@ -240,7 +240,7 @@ fn escaping_base_requirement_is_transitive() {
     };
     assert_codes(
         &source("super.init(); self.l = 1;"),
-        &[ErrorCode::E0853],
+        &[ErrorCode::E0842],
         "field `l` must be assigned before",
     );
     assert_eq!(codes(&source("self.l = 1; super.init();")), []);
@@ -268,19 +268,19 @@ fn base_initialization_order_is_checked() {
     // 20. an inherited field read before the base is initialized
     assert_codes(
         &sub("self.own = 1; super.init(self.tag);"),
-        &[ErrorCode::E0852],
+        &[ErrorCode::E0842],
         "inherited field `tag` is read before `super.init(...)`",
     );
     // 21. `self` handed out in the base initializer's arguments
     assert_codes(
         &sub("self.own = 1; take(self); super.init(1);"),
-        &[ErrorCode::E0853],
+        &[ErrorCode::E0842],
         "`self` is used before `super.init(...)` runs",
     );
     // 22. `super.m(...)` runs on the partial object
     assert_codes(
         &sub("super.init(super.describe()); self.own = 1;"),
-        &[ErrorCode::E0853],
+        &[ErrorCode::E0842],
         "`self` is used before",
     );
     // 23. a return that skips the base initializer

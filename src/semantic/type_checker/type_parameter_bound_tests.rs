@@ -3,7 +3,7 @@
 //! name the interface-parameter and function-parameter alternatives.
 use crate::diagnostics::{Diagnostic, ErrorCode, Severity};
 
-const PRELUDE: &str = "import std::collections::Array;
+const PRELUDE: &str = "import std::collections::{Array, FrozenArray};
 interface Show { fn show(self) -> String; }
 interface Scale { fn scale(self, by: i64, label: String) -> f64; }
 interface Wrap<T> { fn wrap(self) -> T; }
@@ -229,7 +229,7 @@ fn method_call_on_type_parameter_names_the_alternatives() {
         (
             "interface declares the method",
             "fn join<T>(xs: Array<T>) -> String { let mut s = \"\"; for x in xs { s = s + x.show(); } return s; }",
-            "take `Show` instead of `T`, as in `x: Show` or `Array<Show>`, so `show` dispatches through the interface; or keep `T` and pass the operation as a parameter, as in `show: fn(T) -> String`",
+            "take `Show` instead of `T`, as in `x: Show` or `FrozenArray<Show>`, so `show` dispatches through the interface; or keep `T` and pass the operation as a parameter, as in `show: fn(T) -> String`",
         ),
         (
             "method parameters carried into the function type",
@@ -255,7 +255,7 @@ fn method_call_on_type_parameter_names_the_alternatives() {
         let errors = check_errors(body);
         let error = errors
             .iter()
-            .find(|d| d.code == ErrorCode::E0201 && d.message.contains("has no method"))
+            .find(|d| d.code == ErrorCode::E0350 && d.message.contains("has no method"))
             .unwrap_or_else(|| panic!("{name}: {errors:?}"));
         assert!(
             error
@@ -286,8 +286,8 @@ fn method_call_on_type_parameter_reports_once_per_call() {
 #[test]
 fn suggested_alternatives_type_check() {
     for body in [
-        "fn join(xs: Array<Show>) -> String { let mut s = \"\"; for x in xs { s = s + x.show(); } return s; }
-fn main() { println(join([new N(1), new N(2)])); }",
+        "fn join(xs: FrozenArray<Show>) -> String { let mut s = \"\"; for x in xs { s = s + x.show(); } return s; }
+fn main() { println(join([new N(1), new N(2)].freeze())); }",
         "fn join<T>(xs: Array<T>, show: fn(T) -> String) -> String { let mut s = \"\"; for x in xs { s = s + show(x); } return s; }
 fn main() { println(join([new N(1), new N(2)], |n| n.show())); }",
     ] {

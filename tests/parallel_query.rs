@@ -1243,7 +1243,7 @@ fn parallel_query_rewrite_checks_enclosing_and_transitive_effect_contracts() {
         ("@effects(no_wait)", "E2610"),
         ("@effects(no_alloc)", "E2610"),
         ("@effects(no_panic)", "E2610"),
-        ("@pure", "E2620"),
+        ("@pure", "E2610"),
     ] {
         for transitive in [false, true] {
             let declaration = if transitive {

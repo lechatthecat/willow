@@ -273,3 +273,60 @@ fn dependency_module_import_failure_keeps_stable_kind_through_frontend() {
     );
     p.verify(false, "package_module_not_found");
 }
+
+#[test]
+fn diagnostic_phase_distinguishes_parse_and_semantic_failures() {
+    for (source, parse, code) in [
+        ("pub fn value() { let x: i32 = 2147483648; }", true, "E0052"),
+        (
+            "const X: i32 = 2147483648; pub fn value() {}",
+            false,
+            "E0052",
+        ),
+        (
+            "const X: i64 = 1; pub fn value() { match 1 { X => {} } }",
+            true,
+            "E0102",
+        ),
+        ("pub fn value() { 18446744073709551616; }", false, "E0052"),
+        ("pub fn value( {", false, "E0102"),
+        (
+            "module value; module value; pub fn value() {}",
+            false,
+            "E0351",
+        ),
+        ("pub fn value() { 1 = 2; }", false, "E1704"),
+    ] {
+        let project = Project::new();
+        project.write("src/value.wi", source);
+        let report = project.verify(
+            false,
+            if parse {
+                "type_check_failed"
+            } else {
+                "parse_error"
+            },
+        );
+        assert_eq!(report["checks"]["parse"], parse, "{source}: {report}");
+        assert!(
+            report["error"]["reason"].as_str().unwrap().contains(code),
+            "{source}: {report}"
+        );
+    }
+}
+
+#[test]
+fn diagnostic_phase_preserves_native_module_parse_failures() {
+    let project = Project::new();
+    project.write("src/value.wi", "import native; pub fn value() {}");
+    project.write("src/native.rs", "pub fn broken( {");
+    let report = project.verify(false, "parse_error");
+    assert_eq!(report["checks"]["parse"], false, "{report}");
+    assert!(
+        report["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("rust_module_signature"),
+        "{report}"
+    );
+}

@@ -19,7 +19,7 @@ fn errors(source: &str) -> Vec<Diagnostic> {
 fn loans(found: &[Diagnostic]) -> Vec<&Diagnostic> {
     found
         .iter()
-        .filter(|d| d.code == ErrorCode::E2402)
+        .filter(|d| d.task_loan_origin.is_some())
         .collect()
 }
 
@@ -76,14 +76,23 @@ fn main() {{}}
                         "{source}: {found:?}"
                     );
                     assert_eq!(
-                        found.iter().filter(|d| d.code == ErrorCode::E2408).count(),
+                        found
+                            .iter()
+                            .filter(|d| d.code == ErrorCode::E2408
+                                && d.task_loan_origin.is_none()
+                                && !d.message.contains("read-only array"))
+                            .count(),
                         1,
                         "{found:?}"
                     );
                     // Read-only array capabilities also reject the transfer
                     // inside retain; that independent error must survive.
                     assert_eq!(
-                        found.iter().filter(|d| d.code == ErrorCode::E1701).count(),
+                        found
+                            .iter()
+                            .filter(|d| d.code == ErrorCode::E2408
+                                && d.message.contains("read-only array"))
+                            .count(),
                         usize::from(ty == "Array<i64>"),
                         "{source}: {found:?}"
                     );
@@ -235,7 +244,7 @@ fn task_loan_diagnostics_merge_work_is_linear() {
                     span
                 };
                 for reason in ["borrowed", "retaining"] {
-                    let mut d = Diagnostic::new(Severity::Error, ErrorCode::E2402, "cannot lend")
+                    let mut d = Diagnostic::new(Severity::Error, ErrorCode::E2408, "cannot lend")
                         .with_label(Label::primary(span, reason))
                         .with_label(Label::secondary(
                             Span::new(i + size, i + size + 1, 1, 1),
@@ -267,10 +276,10 @@ fn task_loan_diagnostics_merge_work_is_linear() {
 fn task_loan_diagnostics_unmarked_errors_and_other_files_are_independent() {
     use crate::diagnostics::{Label, Span};
     let span = Span::new(1, 2, 1, 2);
-    let mut a = Diagnostic::new(Severity::Error, ErrorCode::E2402, "borrowed")
+    let mut a = Diagnostic::new(Severity::Error, ErrorCode::E2408, "borrowed")
         .with_label(Label::primary(span, "borrowed"));
     a.task_loan_origin = Some(span);
-    let unmarked = Diagnostic::new(Severity::Error, ErrorCode::E2402, "independent")
+    let unmarked = Diagnostic::new(Severity::Error, ErrorCode::E2408, "independent")
         .with_label(Label::primary(span, "independent"));
     let mut b = a.clone();
     b.labels[0].span.file_id.0 += 1;

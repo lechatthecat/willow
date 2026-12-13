@@ -339,7 +339,7 @@ fn c21_mismatched_literal_is_rejected() {
     assert_compile_error_contains(
         "const A: f64 = 1;\nfn main() { println(A); }\n",
         &[
-            "E0110",
+            "E0201",
             "`const A` is declared `f64`, but its value is `i64`",
         ],
     );
@@ -351,11 +351,11 @@ fn c22_unsupported_type_is_rejected() {
     assert_output("const A: i32 = 1;\nfn main() { println(A); }\n", "1\n");
     assert_compile_error_contains(
         "const A: i32 = 2147483648;\nfn main() {}",
-        &["E0110", "constant out of range"],
+        &["E0052", "constant out of range"],
     );
     assert_compile_error_contains(
         "const A: Array<i64> = 1;\nfn main() {}",
-        &["E0110", "unsupported constant type"],
+        &["E0109", "unsupported constant type"],
     );
 }
 
@@ -364,7 +364,7 @@ fn c22_unsupported_type_is_rejected() {
 fn c23_local_const_is_rejected() {
     assert_compile_error_contains(
         "fn main() { const A: i64 = 1; println(A); }\n",
-        &["E0105", "only allowed at module level"],
+        &["E0102", "only allowed at module level"],
     );
 }
 
@@ -373,11 +373,11 @@ fn c23_local_const_is_rejected() {
 fn c24_async_and_open_const_are_rejected() {
     assert_compile_error_contains(
         "async const A: i64 = 1;\nfn main() { println(A); }\n",
-        &["E0105"],
+        &["E0102"],
     );
     assert_compile_error_contains(
         "open const A: i64 = 1;\nfn main() { println(A); }\n",
-        &["E0105"],
+        &["E0102"],
     );
 }
 
@@ -387,11 +387,11 @@ fn c24_async_and_open_const_are_rejected() {
 fn c25_constant_and_function_name_collision_is_rejected() {
     assert_compile_error_contains(
         "const A: i64 = 1;\nfn A() -> i64 { return 2; }\nfn main() { println(A); }\n",
-        &["E0706", "function `A` is already declared as a constant"],
+        &["E0351", "function `A` is already declared as a constant"],
     );
     assert_compile_error_contains(
         "fn A() -> i64 { return 2; }\nconst A: i64 = 1;\nfn main() { println(A()); }\n",
-        &["E0706", "constant `A` is already declared as a function"],
+        &["E0351", "constant `A` is already declared as a function"],
     );
 }
 
@@ -436,7 +436,7 @@ fn main() {
 }
 "#,
         &[
-            "E1205",
+            "E0102",
             "constant `LIMIT` cannot be used as a match pattern",
         ],
     );

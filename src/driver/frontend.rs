@@ -2456,7 +2456,7 @@ pub(super) fn validate_entry_point(program: &parser::ast::Program) -> Vec<diagno
             errors.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E1302,
+                    ErrorCode::E0351,
                     "duplicate entry point `main`",
                 )
                 .with_label(Label::primary(

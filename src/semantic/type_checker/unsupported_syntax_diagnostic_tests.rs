@@ -84,7 +84,7 @@ fn invalid_patterns_do_not_cascade() {
         let errors = diagnostics(&source);
         assert!(!errors.is_empty(), "{source}");
         assert!(
-            errors.iter().all(|d| d.code == ErrorCode::E1205),
+            errors.iter().all(|d| d.code == ErrorCode::E0201),
             "{source}: {errors:?}"
         );
     }
@@ -99,11 +99,11 @@ fn independent_errors_and_valid_exhaustiveness_survive() {
         ),
         (
             "fn main() { match true { true => println(1) } }",
-            ErrorCode::E1207,
+            ErrorCode::E1202,
         ),
         (
             "fn main() { match 1 { 1 => println(1) } }",
-            ErrorCode::E1206,
+            ErrorCode::E1202,
         ),
         (
             "fn main() { match f64::parse(\"1\") { Ok(x) => println(x) } }",
@@ -173,7 +173,7 @@ fn recovery_visits_each_binding_once() {
         INVALID_PATTERN_BINDINGS.with(|count| count.set(0));
         let errors = diagnostics(&source);
         assert_eq!(errors.len(), arms, "{errors:?}");
-        assert!(errors.iter().all(|d| d.code == ErrorCode::E1205));
+        assert!(errors.iter().all(|d| d.code == ErrorCode::E0201));
         assert_eq!(INVALID_PATTERN_BINDINGS.with(|count| count.get()), arms);
     }
 }

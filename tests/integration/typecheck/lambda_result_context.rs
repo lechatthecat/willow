@@ -198,7 +198,7 @@ fn lambda_result_wrong_error() {
     assert_compile_error_contains(
         r#"fn g(a: i64) -> Result<i64, String> { if a < 0 { return Err("bad"); } return Ok(a); }
 fn main() { let f: fn(i64) -> Result<i64, i64> = |a| Ok(g(a)?); }"#,
-        &["E1805"],
+        &["E0201"],
     );
 }
 
@@ -215,7 +215,7 @@ fn lambda_result_untyped_boundary() {
     assert_compile_error_contains(
         r#"fn g(a: i64) -> Result<i64, String> { if a < 0 { return Err("bad"); } return Ok(a); }
 fn enclosing() -> Result<i64, String> { let f = |a: i64| g(a)?; return Ok(1); } fn main() {}"#,
-        &["E1807"],
+        &["E0201"],
     );
 }
 

@@ -327,7 +327,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0501]",
+            "error[E0402]",
             "field `secret` of class `User` is private",
             "private field",
         ],

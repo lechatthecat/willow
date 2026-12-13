@@ -176,7 +176,7 @@ fn empty_arrays_ambiguous_scopes() {
             .filter(|d| d.severity == Severity::Error)
             .collect();
         assert_eq!(errors.len(), 1, "{source}: {errors:?}");
-        assert_eq!(errors[0].code, ErrorCode::E1801);
+        assert_eq!(errors[0].code, ErrorCode::E1001);
         assert!(
             errors[0]
                 .message
@@ -882,7 +882,7 @@ fn empty_arrays_origins_reject_noninferable_operands() {
             assert!(
                 errors
                     .iter()
-                    .any(|d| d.severity == Severity::Error && d.code == ErrorCode::E1801),
+                    .any(|d| d.severity == Severity::Error && d.code == ErrorCode::E0201),
                 "{body}: {errors:?}"
             );
         }

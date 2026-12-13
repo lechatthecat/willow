@@ -8,7 +8,7 @@ fn test_interface_marker_contract_rejected_before_interface_erasure() {
         );
         let (ok, stderr) = compile_with_compiler_env(&source, &[("WILLOW_WORKERS", "1")]);
         assert!(!ok, "{stderr}");
-        assert!(stderr.contains("error[E2406]"), "{stderr}");
+        assert!(stderr.contains("error[E2402]"), "{stderr}");
         assert!(stderr.contains("offending"), "{stderr}");
     }
 }
@@ -28,7 +28,7 @@ fn test_interface_marker_contract_reports_cross_module_writes_with_structural_fa
         ],
         "main.wi",
     );
-    assert_eq!(stderr.matches("error[E2406]").count(), 2, "{stderr}");
+    assert_eq!(stderr.matches("error[E2402]").count(), 2, "{stderr}");
     assert!(stderr.contains("class `Blend`"), "{stderr}");
     assert!(stderr.contains("class `RandomPlayer`"), "{stderr}");
 }
@@ -74,7 +74,7 @@ fn test_interface_marker_contract_diagnostic_batch_matrix() {
                     "{generic}/{separate_writer}/{write}"
                 );
                 assert_eq!(
-                    stderr.matches("error[E2406]").count(),
+                    stderr.matches("error[E2402]").count(),
                     2,
                     "{generic}/{separate_writer}/{write}: {stderr}"
                 );
@@ -84,7 +84,7 @@ fn test_interface_marker_contract_diagnostic_batch_matrix() {
                     stderr.contains("field `seed: i64` is reassigned"),
                     "{stderr}"
                 );
-                assert!(!stderr.contains("error[E2402]"), "{stderr}");
+                assert_eq!(stderr.matches("error[").count(), 2, "{stderr}");
             }
         }
     }
@@ -105,7 +105,7 @@ fn test_interface_marker_contract_entry_uses_shared_write_summary() {
     let output = project.check("main.wi");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
-    assert_eq!(stderr.matches("error[E2406]").count(), 2, "{stderr}");
+    assert_eq!(stderr.matches("error[E2402]").count(), 2, "{stderr}");
     assert!(stderr.contains("class `RandomPlayer`"), "{stderr}");
 }
 

@@ -168,15 +168,18 @@ fn run() {
     let mut checker = TypeChecker::new();
     checker.set_enforce_send_sync(true);
     checker.check_program(&program);
-    // The invalid channel element still has its own E2403 diagnostic;
+    // The invalid channel element still has its own E2402 diagnostic;
     // it must not manufacture an unrelated outer task-frame error.
     assert!(
-        checker.errors.iter().any(|e| e.code == ErrorCode::E2403),
+        checker.errors.iter().any(|e| e.code == ErrorCode::E2402),
         "{:?}",
         checker.errors
     );
     assert!(
-        !checker.errors.iter().any(|e| e.code == ErrorCode::E2402),
+        !checker
+            .errors
+            .iter()
+            .any(|e| e.code == ErrorCode::E2402 && !e.message.contains("channel item type")),
         "{:?}",
         checker.errors
     );
@@ -371,14 +374,14 @@ fn f() {
     sleep(&ms);
 }
 "#,
-        ErrorCode::E1703,
+        ErrorCode::E1702,
         "unexpected reference argument",
     );
 }
 
 #[test]
 fn unit_wait_sleep_11_removed_await_has_migration() {
-    let error = removed_syntax_diagnostic("fn f() { await sleep(0); }", ErrorCode::E0817);
+    let error = removed_syntax_diagnostic("fn f() { await sleep(0); }", ErrorCode::E0102);
     assert_eq!(error.message, "`await` has been removed");
 }
 
@@ -473,7 +476,7 @@ fn f() {
 
 #[test]
 fn unit_wait_yield_04_removed_await_has_migration() {
-    let error = removed_syntax_diagnostic("fn f() { await yield(); }", ErrorCode::E0817);
+    let error = removed_syntax_diagnostic("fn f() { await yield(); }", ErrorCode::E0102);
     assert_eq!(error.message, "`await` has been removed");
 }
 
@@ -667,7 +670,7 @@ fn f() {
     ch.send(true);
 }
 "#,
-        ErrorCode::E0802,
+        ErrorCode::E0201,
         "cannot send `bool` into `Channel<i64>`",
     );
 }
@@ -737,7 +740,7 @@ fn f() {
     value.send(2);
 }
 "#,
-        ErrorCode::E0806,
+        ErrorCode::E0201,
         "cannot call `send` on `i64`",
     );
 }
@@ -751,7 +754,7 @@ fn f() {
     value.recv();
 }
 "#,
-        ErrorCode::E0806,
+        ErrorCode::E0201,
         "cannot call `recv` on `i64`",
     );
 }
@@ -765,7 +768,7 @@ fn f() {
     value.close();
 }
 "#,
-        ErrorCode::E0806,
+        ErrorCode::E0201,
         "cannot call `close` on `i64`",
     );
 }
@@ -794,7 +797,7 @@ fn f() {
     let ch = Channel<i64>::with_capacity(&n);
 }
 "#,
-        ErrorCode::E1703,
+        ErrorCode::E1702,
         "unexpected reference argument",
     );
 }
@@ -820,7 +823,7 @@ fn f() {
     let m = Mutex<i64>::new(&v);
 }
 "#,
-        ErrorCode::E1703,
+        ErrorCode::E1702,
         "unexpected reference argument",
     );
 }
@@ -834,7 +837,7 @@ fn f() {
     let l = RwLock<i64>::new(&v);
 }
 "#,
-        ErrorCode::E1703,
+        ErrorCode::E1702,
         "unexpected reference argument",
     );
 }
@@ -848,7 +851,7 @@ fn f() {
     let a = AtomicI64::new(&v);
 }
 "#,
-        ErrorCode::E1703,
+        ErrorCode::E1702,
         "unexpected reference argument",
     );
 }
@@ -862,7 +865,7 @@ fn f() {
     let a = AtomicBool::new(&v);
 }
 "#,
-        ErrorCode::E1703,
+        ErrorCode::E1702,
         "unexpected reference argument",
     );
 }
@@ -877,7 +880,7 @@ fn f() {
     ch.send(&value);
 }
 "#,
-        ErrorCode::E1703,
+        ErrorCode::E1702,
         "unexpected reference argument",
     );
 }
@@ -910,7 +913,7 @@ fn f() {
     increment(&mut n);
 }
 "#,
-        ErrorCode::E1701,
+        ErrorCode::E0301,
         "cannot pass immutable variable `n` as `&mut`",
     );
 }
@@ -944,7 +947,7 @@ fn f() {
     take_value(&n);
 }
 "#,
-        ErrorCode::E1703,
+        ErrorCode::E1702,
         "unexpected reference argument",
     );
 }
@@ -978,7 +981,7 @@ fn f() {
     set_bool(&mut n);
 }
 "#,
-        ErrorCode::E1705,
+        ErrorCode::E0201,
         "reference argument type mismatch",
     );
 }
@@ -1007,7 +1010,7 @@ fn increment(x: & i64) {
     x = x + 1;
 }
 "#,
-        ErrorCode::E0302,
+        ErrorCode::E0301,
         "cannot assign to immutable parameter `x`",
     );
 }
@@ -1427,7 +1430,7 @@ fn f() {
     take(&flag);
 }
 "#,
-    ErrorCode::E1703,
+    ErrorCode::E1702,
     "unexpected reference argument"
 );
 
@@ -1579,7 +1582,7 @@ fn caller(x: i64) {
     increment(&mut x);
 }
 "#,
-    ErrorCode::E1701,
+    ErrorCode::E0301,
     "cannot pass immutable variable `x` as `&mut`"
 );
 
@@ -1593,7 +1596,7 @@ fn caller(x: & i64) {
     increment(&mut x);
 }
 "#,
-    ErrorCode::E1701,
+    ErrorCode::E0301,
     "cannot pass immutable variable `x` as `&mut`"
 );
 
@@ -1608,7 +1611,7 @@ fn f() {
     increment(&mut flag);
 }
 "#,
-    ErrorCode::E1705,
+    ErrorCode::E0201,
     "reference argument type mismatch"
 );
 
@@ -1623,7 +1626,7 @@ fn f() {
     read(&flag);
 }
 "#,
-    ErrorCode::E1705,
+    ErrorCode::E0201,
     "reference argument type mismatch"
 );
 
@@ -1638,7 +1641,7 @@ fn f() {
     replace(&mut n);
 }
 "#,
-    ErrorCode::E1705,
+    ErrorCode::E0201,
     "reference argument type mismatch"
 );
 
@@ -1659,7 +1662,7 @@ fn f() {
     visit(&node);
 }
 "#,
-    ErrorCode::E1705,
+    ErrorCode::E0201,
     "reference argument type mismatch"
 );
 
@@ -1680,7 +1683,7 @@ fn f() {
     visit(&node);
 }
 "#,
-    ErrorCode::E1705,
+    ErrorCode::E0201,
     "reference argument type mismatch"
 );
 
@@ -1691,7 +1694,7 @@ fn set(flag: & bool) {
     flag = true;
 }
 "#,
-    ErrorCode::E0302,
+    ErrorCode::E0301,
     "cannot assign to immutable parameter `flag`"
 );
 
@@ -1702,7 +1705,7 @@ fn replace(text: & String) {
     text = "next";
 }
 "#,
-    ErrorCode::E0302,
+    ErrorCode::E0301,
     "cannot assign to immutable parameter `text`"
 );
 
@@ -1715,7 +1718,7 @@ class Box {
     }
 }
 "#,
-    ErrorCode::E0302,
+    ErrorCode::E0301,
     "cannot assign to immutable parameter `x`"
 );
 
@@ -1769,7 +1772,7 @@ fn f() {
     box.set(&mut flag);
 }
 "#,
-    ErrorCode::E1705,
+    ErrorCode::E0201,
     "reference argument type mismatch"
 );
 
@@ -1812,7 +1815,7 @@ fn f() {
     mix(1, &flag);
 }
 "#,
-    ErrorCode::E1703,
+    ErrorCode::E1702,
     "unexpected reference argument"
 );
 
@@ -1860,7 +1863,7 @@ fn f() {
     }
 }
 "#,
-    ErrorCode::E1701,
+    ErrorCode::E0301,
     "cannot pass immutable variable `n` as `&mut`"
 );
 
@@ -3031,7 +3034,7 @@ fn f() {
     let value = Option::None;
 }
 "#,
-        ErrorCode::E1801,
+        ErrorCode::E1001,
         "cannot infer type parameter `T` for `Option::None`",
     );
 }
@@ -3391,7 +3394,7 @@ class Dog implements Animal {
     pub fn speak(self) -> i64 { return 1; }
 }
 "#,
-        ErrorCode::E0417,
+        ErrorCode::E0201,
         "requires `String`",
     );
 }
@@ -3405,7 +3408,7 @@ class Calc implements Adder {
     pub fn add(self, a: bool) -> i64 { return 1; }
 }
 "#,
-        ErrorCode::E0416,
+        ErrorCode::E0201,
         "parameters do not match",
     );
 }
@@ -3419,7 +3422,7 @@ class Calc implements Adder {
     pub fn add(self, a: i64) -> i64 { return a; }
 }
 "#,
-        ErrorCode::E0416,
+        ErrorCode::E0201,
         "parameters do not match",
     );
 }
@@ -3430,7 +3433,7 @@ fn iface_12_unknown_interface_rejected() {
         r#"
 class Dog implements Animal {}
 "#,
-        ErrorCode::E0410,
+        ErrorCode::E0350,
         "cannot find interface `Animal`",
     );
 }
@@ -3442,7 +3445,7 @@ fn iface_13_implements_a_class_rejected() {
 class Mammal {}
 class Dog implements Mammal {}
 "#,
-        ErrorCode::E0411,
+        ErrorCode::E0201,
         "is a class, not an interface",
     );
 }
@@ -3454,7 +3457,7 @@ fn iface_14_extends_an_interface_rejected() {
 interface Animal { fn speak(self) -> String; }
 class Dog extends Animal {}
 "#,
-        ErrorCode::E0412,
+        ErrorCode::E0201,
         "is an interface and cannot be extended",
     );
 }
@@ -3468,7 +3471,7 @@ fn f() {
     let a = new Animal();
 }
 "#,
-        ErrorCode::E0413,
+        ErrorCode::E0201,
         "cannot instantiate interface `Animal`",
     );
 }
@@ -3482,7 +3485,7 @@ class Dog implements Animal, Animal {
     pub fn speak(self) -> String { return "woof"; }
 }
 "#,
-        ErrorCode::E0414,
+        ErrorCode::E0351,
         "implemented more than once",
     );
 }
@@ -3504,7 +3507,7 @@ class Item implements Tagged<i64>, Tagged<String> {
 
 #[test]
 fn iface_16c_exact_duplicate_instantiation_rejected() {
-    // The same instantiation twice is still a duplicate (E0414), keyed by
+    // The same instantiation twice is still a duplicate (E0351), keyed by
     // the full instantiated type `Tagged<i64>`.
     assert_typecheck_error_contains(
         r#"
@@ -3513,7 +3516,7 @@ class Item implements Tagged<i64>, Tagged<i64> {
     pub fn tag_name(self) -> String { return "item"; }
 }
 "#,
-        ErrorCode::E0414,
+        ErrorCode::E0351,
         "implemented more than once",
     );
 }
@@ -3521,7 +3524,7 @@ class Item implements Tagged<i64>, Tagged<i64> {
 #[test]
 fn iface_16d_two_instantiations_unsatisfiable_rejected() {
     // Distinct instantiations are allowed past the dup check, but a single
-    // `get(self) -> T` cannot satisfy both `i64` and `String` (E0417).
+    // `get(self) -> T` cannot satisfy both `i64` and `String` (E0201).
     assert_typecheck_error_contains(
         r#"
 interface Container<T> { fn get(self) -> T; }
@@ -3529,7 +3532,7 @@ class C implements Container<i64>, Container<String> {
     pub fn get(self) -> i64 { return 1; }
 }
 "#,
-        ErrorCode::E0417,
+        ErrorCode::E0201,
         "but interface `Container` requires",
     );
 }
@@ -3560,7 +3563,7 @@ class Dog implements Animal {
     pub static fn speak() -> String { return "woof"; }
 }
 "#,
-        ErrorCode::E0416,
+        ErrorCode::E0201,
         "cannot satisfy instance method",
     );
 }
@@ -3587,7 +3590,7 @@ interface Animal {
     fn speak(self) -> i64;
 }
 "#,
-        ErrorCode::E0502,
+        ErrorCode::E0351,
         "declared more than once in interface",
     );
 }
@@ -3685,7 +3688,7 @@ fn iface_27_non_interface_method_rejected() {
     // `wag` exists on Dog but is not part of the Animal interface.
     assert_typecheck_error_contains(
         &format!("{ANIMAL_DOG}\nfn f(a: Animal) {{ a.wag(); }}"),
-        ErrorCode::E0418,
+        ErrorCode::E0350,
         "no method `wag` on interface `Animal`",
     );
 }
@@ -3855,7 +3858,7 @@ class Adder implements Mutator {{
 }}
 "#
         ),
-        ErrorCode::E0416,
+        ErrorCode::E0201,
         "parameters do not match interface `Mutator`",
     );
 }
@@ -3871,7 +3874,7 @@ class Store implements Sink {
     pub fn take(self, value: &mut i64) { value = value + 1; }
 }
 "#,
-        ErrorCode::E0416,
+        ErrorCode::E0201,
         "parameters do not match interface `Sink`",
     );
 }
@@ -3888,7 +3891,7 @@ class Adder implements Mutator {{
 }}
 "#
         ),
-        ErrorCode::E0416,
+        ErrorCode::E0201,
         "parameters do not match interface `Mutator`",
     );
 }
@@ -3904,7 +3907,7 @@ class Peek implements Reader {
     pub fn read(self, value: &mut i64) -> i64 { value = value + 1; return value; }
 }
 "#,
-        ErrorCode::E0416,
+        ErrorCode::E0201,
         "parameters do not match interface `Reader`",
     );
 }
@@ -3963,7 +3966,7 @@ fn f() {
     s.take(&x);
 }
 "#,
-        ErrorCode::E1703,
+        ErrorCode::E1702,
         "unexpected reference argument",
     );
 }
@@ -4081,7 +4084,7 @@ class IntCell implements Cell<i64> {
     pub fn put(self, value: i64) { println(value); }
 }
 "#,
-        ErrorCode::E0416,
+        ErrorCode::E0201,
         "parameters do not match interface",
     );
 }
@@ -4110,7 +4113,7 @@ class Impl implements Ext {
         checker
             .errors
             .iter()
-            .any(|e| e.code == ErrorCode::E0416 && e.message.contains("parameters do not match")),
+            .any(|e| e.code == ErrorCode::E0201 && e.message.contains("parameters do not match")),
         "inherited `&mut` requirement must still be enforced, got {:?}",
         checker.errors
     );
@@ -4298,7 +4301,7 @@ fn taskwait_01_join_yields_the_output_type() {
 
 #[test]
 fn taskwait_02_await_is_removed_in_every_function() {
-    let error = removed_syntax_diagnostic("fn f() { let v = await work(); }", ErrorCode::E0817);
+    let error = removed_syntax_diagnostic("fn f() { let v = await work(); }", ErrorCode::E0102);
     assert_eq!(error.message, "`await` has been removed");
 }
 
@@ -4338,7 +4341,7 @@ fn taskwait_06_join_result_takes_no_arguments() {
 fn taskwait_07_join_result_is_not_a_method_on_plain_values() {
     assert_task_error(
         "fn f() { let x = 1; let r = x.join_result(); }",
-        ErrorCode::E0201,
+        ErrorCode::E0350,
         "no method `join_result` on type `i64`",
     );
 }
@@ -4347,7 +4350,7 @@ fn taskwait_07_join_result_is_not_a_method_on_plain_values() {
 fn taskwait_08_try_join_on_task_is_unsupported() {
     assert_task_error(
         "fn f() { let o = (spawn work()).try_join(); }",
-        ErrorCode::E0201,
+        ErrorCode::E0350,
         "no method `try_join` on type `Task<i64>`",
     );
 }
@@ -4356,14 +4359,14 @@ fn taskwait_08_try_join_on_task_is_unsupported() {
 fn taskwait_09_try_join_on_join_handle_is_unsupported() {
     assert_task_error(
         "fn f(h: JoinHandle<i64>) { let o = h.try_join(); }",
-        ErrorCode::E0201,
+        ErrorCode::E0350,
         "no method `try_join` on type",
     );
 }
 
 #[test]
 fn taskwait_10_await_handle_migration_names_join() {
-    let error = removed_syntax_diagnostic("fn f(h: Task<i64>) { await h; }", ErrorCode::E0817);
+    let error = removed_syntax_diagnostic("fn f(h: Task<i64>) { await h; }", ErrorCode::E0102);
     assert!(
         error.helps.iter().any(|help| help.contains(".join()")),
         "{error:?}"
@@ -4373,7 +4376,7 @@ fn taskwait_10_await_handle_migration_names_join() {
 #[test]
 fn taskwait_11_await_result_migration_names_join_result() {
     let error =
-        removed_syntax_diagnostic("fn f(h: Task<i64>) { await h.result(); }", ErrorCode::E0817);
+        removed_syntax_diagnostic("fn f(h: Task<i64>) { await h.result(); }", ErrorCode::E0102);
     assert!(
         error
             .helps
@@ -4394,7 +4397,7 @@ fn taskwait_12_a_class_may_still_define_its_own_try_join() {
 fn taskwait_13_awaiting_an_unsupported_method_reports_removed_syntax() {
     let error = removed_syntax_diagnostic(
         "fn f() { let o = await work().try_join(); }",
-        ErrorCode::E0817,
+        ErrorCode::E0102,
     );
     assert_eq!(error.message, "`await` has been removed");
 }
@@ -4432,7 +4435,7 @@ fn taskwait_18_a_class_may_still_define_its_own_join() {
 fn taskwait_19_joining_a_non_task_is_rejected() {
     assert_typecheck_error_contains(
         "fn f() { let x = 1; let v = x.join(); }",
-        ErrorCode::E0201,
+        ErrorCode::E0350,
         "no method `join` on type `i64`",
     );
 }
@@ -4441,7 +4444,7 @@ fn taskwait_19_joining_a_non_task_is_rejected() {
 fn fsawait_01_filesystem_await_migrates_to_an_ordinary_call() {
     let error = removed_syntax_diagnostic(
         "import std::fs;\nfn f() { let value = await fs::read_to_string(\"x\"); }",
-        ErrorCode::E0817,
+        ErrorCode::E0102,
     );
     assert!(
         error
@@ -4457,7 +4460,7 @@ fn fsawait_01_filesystem_await_migrates_to_an_ordinary_call() {
 #[test]
 fn fsawait_02_module_alias_is_preserved_in_migration() {
     let source = "import std::fs as files;\nfn f() { let value = await files::exists(\"x\"); }";
-    let error = removed_syntax_diagnostic(source, ErrorCode::E0817);
+    let error = removed_syntax_diagnostic(source, ErrorCode::E0102);
     assert_eq!(error.fix_suggestions.len(), 1, "{error:?}");
     let fix = &error.fix_suggestions[0];
     let mut migrated = source.to_string();
@@ -4522,7 +4525,7 @@ fn structuredtype_05_token_rejects_non_task_attachment() {
 fn structuredtype_06_scope_rejects_reference_task_argument() {
     assert_typecheck_error_contains(
         "fn work() {}\nfn f() { let scope = TaskScope::new(); let task = spawn work(); scope.add(&mut task); }",
-        ErrorCode::E1703,
+        ErrorCode::E1702,
         "unexpected reference argument",
     );
 }
@@ -4559,7 +4562,7 @@ fn taskwait_23_select_binds_join_result_as_a_result() {
 fn taskwait_24_select_rejects_joining_a_non_task() {
     assert_typecheck_error_contains(
         "fn f() { let x = 1; select { let v = x.join() => { } } }",
-        ErrorCode::E0805,
+        ErrorCode::E0201,
         "a `select` join case needs a task",
     );
 }
@@ -4646,9 +4649,6 @@ fn taskwait_33_select_joins_a_task_returned_by_a_user_method() {
 /// rejection tests compact; E2501 is no longer produced.
 fn pow_errors_ignoring_gate(source: &str) -> Vec<Diagnostic> {
     check_source(source)
-        .into_iter()
-        .filter(|error| error.code != ErrorCode::E2501)
-        .collect()
 }
 
 /// Assert `source` type-checks with no diagnostic whatsoever.
@@ -4835,8 +4835,8 @@ fn pow_type_16_negative_integer_exponent_literal_is_rejected() {
     let errors = check_source("fn main() { let x: i64 = 2 ** -3; }");
     let negative = errors
         .iter()
-        .find(|e| e.code == ErrorCode::E0204)
-        .expect("E0204");
+        .find(|e| e.code == ErrorCode::E0202)
+        .expect("E0202");
     assert!(
         negative.message.contains("negative exponent"),
         "{negative:?}"
@@ -4910,7 +4910,7 @@ fn pow_type_22_float_codegen_gate_is_retired() {
     assert!(integer.is_empty(), "{integer:?}");
     let mistyped = check_source("fn main() { let x = 2 ** true; }");
     assert!(mistyped.iter().any(|e| e.code == ErrorCode::E0202));
-    assert!(!mistyped.iter().any(|e| e.code == ErrorCode::E2501));
+    assert_eq!(mistyped.len(), 1, "{mistyped:?}");
 }
 
 // Perspective 23: a float power composes in a larger float expression with
@@ -5022,14 +5022,14 @@ fn lock_check_07_write_form_accepted() {
     );
 }
 
-// Perspective 8: the Mutex form over an `RwLock` is E2602, and the help
+// Perspective 8: the Mutex form over an `RwLock` is E0201, and the help
 // names the two statement forms that RwLock actually has.
 #[test]
 fn lock_check_08_mutex_form_over_rwlock() {
     let source = "fn main() { let r = RwLock::new(0); lock r as value { } }";
-    assert_lock_error_count(source, ErrorCode::E2602, 1);
+    assert_lock_error_count(source, ErrorCode::E0201, 1);
     let errors = lock_errors_ignoring_gate(source);
-    let e = errors.iter().find(|e| e.code == ErrorCode::E2602).unwrap();
+    let e = errors.iter().find(|e| e.code == ErrorCode::E0201).unwrap();
     assert!(e.message.contains("`lock` requires `Mutex<T>`"), "{e:?}");
     assert!(
         e.helps
@@ -5039,7 +5039,7 @@ fn lock_check_08_mutex_form_over_rwlock() {
     );
 }
 
-// Perspective 9: `lock read`/`lock write` over a `Mutex` is E2602, and the
+// Perspective 9: `lock read`/`lock write` over a `Mutex` is E0201, and the
 // help names the Mutex form.
 #[test]
 fn lock_check_09_rwlock_forms_over_mutex() {
@@ -5047,22 +5047,22 @@ fn lock_check_09_rwlock_forms_over_mutex() {
         "fn main() { let m = Mutex::new(0); lock read m as value { } }",
         "fn main() { let m = Mutex::new(0); lock write m as value { } }",
     ] {
-        assert_lock_error_count(source, ErrorCode::E2602, 1);
+        assert_lock_error_count(source, ErrorCode::E0201, 1);
         let errors = lock_errors_ignoring_gate(source);
-        let e = errors.iter().find(|e| e.code == ErrorCode::E2602).unwrap();
+        let e = errors.iter().find(|e| e.code == ErrorCode::E0201).unwrap();
         assert!(e.message.contains("requires `RwLock<T>`"), "{e:?}");
         assert!(e.helps.iter().any(|h| h.contains("lock <mutex>")), "{e:?}");
     }
 }
 
-// Perspective 10: a target that is not a lock at all is E2602 too, with no
+// Perspective 10: a target that is not a lock at all is E0201 too, with no
 // form-specific help to mislead the reader.
 #[test]
 fn lock_check_10_non_lock_target() {
     let source = "fn main() { let n = 1; lock n as value { } }";
-    assert_lock_error_count(source, ErrorCode::E2602, 1);
+    assert_lock_error_count(source, ErrorCode::E0201, 1);
     let errors = lock_errors_ignoring_gate(source);
-    let e = errors.iter().find(|e| e.code == ErrorCode::E2602).unwrap();
+    let e = errors.iter().find(|e| e.code == ErrorCode::E0201).unwrap();
     assert!(e.message.contains("found `i64`"), "{e:?}");
     assert!(e.helps.is_empty(), "{e:?}");
 }
@@ -5071,7 +5071,7 @@ fn lock_check_10_non_lock_target() {
 // lock rule must not pile a second diagnostic onto a broken expression.
 #[test]
 fn lock_check_11_unknown_target_reports_once() {
-    assert_lock_error_count("fn main() { lock nope as value { } }", ErrorCode::E2602, 0);
+    assert_lock_error_count("fn main() { lock nope as value { } }", ErrorCode::E0201, 0);
 }
 
 // Perspective 12: a `lock` in a synchronous function is accepted. Every
@@ -5233,49 +5233,43 @@ fn lock_check_27_method_with_self_target() {
     );
 }
 
-// Perspective 28: malformed and well-formed locks never raise the retired
-// backend-staging diagnostic. Invalid forms retain their actual type/effect
-// errors; valid Mutex and RwLock forms have lowering.
+// Perspective 28: invalid locks retain their type/effect errors, while valid
+// Mutex and RwLock forms need no backend-staging gate.
 #[test]
 fn lock_check_28_gate_only_fires_for_well_formed_locks() {
-    for source in [
-        // Malformed, in any mode: no gate.
-        "fn main() { let n = 1; lock n as value { } }",
-        "fn helper(m: Mutex<i64>) { lock m as value { } }",
-        "fn main() { let m = Mutex::new(0); lock m as value { sleep(1); } }",
-        "fn main() { let n = 1; lock read n as value { } }",
-        // Well formed and lowered: no staging diagnostic.
-        "fn main() { let m = Mutex::new(0); lock m as value { println(value); } }",
+    for (source, expected) in [
+        (
+            "fn main() { let n = 1; lock n as value { } }",
+            Some(ErrorCode::E0201),
+        ),
+        ("fn helper(m: Mutex<i64>) { lock m as value { } }", None),
+        (
+            "fn main() { let m = Mutex::new(0); lock m as value { sleep(1); } }",
+            Some(ErrorCode::E2604),
+        ),
+        (
+            "fn main() { let n = 1; lock read n as value { } }",
+            Some(ErrorCode::E0201),
+        ),
+        (
+            "fn main() { let m = Mutex::new(0); lock m as value { println(value); } }",
+            None,
+        ),
     ] {
-        let gates = check_source(source)
-            .iter()
-            .filter(|e| e.code == ErrorCode::E2502)
-            .count();
-        assert_eq!(gates, 0, "gate should stay quiet for `{source}`");
+        let errors = check_source(source);
+        let codes: Vec<_> = errors.iter().map(|e| e.code).collect();
+        assert_eq!(
+            codes,
+            expected.into_iter().collect::<Vec<_>>(),
+            "{source}: {errors:?}"
+        );
     }
-    // Nested Mutex and RwLock forms also never emit the retired gate.
-    // Identity/order diagnostics, if any, are independent of lowering support.
-    let nested = check_source(
-        "fn main() { let a = Mutex::new(0); let b = Mutex::new(0); \
-             lock a as x { lock b as y { } } }",
-    );
-    assert_eq!(
-        nested.iter().filter(|e| e.code == ErrorCode::E2502).count(),
-        0,
-        "{nested:?}"
-    );
-    let nested_rw = check_source(
-        "fn main() { let a = RwLock::new(0); let b = RwLock::new(0); \
-             lock read a as x { lock read b as y { } } }",
-    );
-    assert_eq!(
-        nested_rw
-            .iter()
-            .filter(|e| e.code == ErrorCode::E2502)
-            .count(),
-        0,
-        "{nested_rw:?}"
-    );
+    for source in [
+        "fn main() { let a = Mutex::new(0); let b = Mutex::new(0); lock a as x { lock b as y { } } }",
+        "fn main() { let a = RwLock::new(0); let b = RwLock::new(0); lock read a as x { lock read b as y { } } }",
+    ] {
+        assert_lock_accepted(source);
+    }
 }
 
 // Perspective 29: the RwLock accessor cutover is actionable and names both
@@ -5289,8 +5283,8 @@ fn lock_check_29_rwlock_accessor_cutover_is_actionable() {
         let errors = check_source(source);
         let denied = errors
             .iter()
-            .find(|e| e.code == ErrorCode::E0806)
-            .unwrap_or_else(|| panic!("E0806 for `{source}`: {errors:?}"));
+            .find(|e| e.code == ErrorCode::E0350)
+            .unwrap_or_else(|| panic!("E0350 for `{source}`: {errors:?}"));
         assert!(
             denied.helps.iter().any(|h| h.contains("lock read")
                 && h.contains("lock write")
@@ -5313,8 +5307,8 @@ fn lock_check_30_mutex_has_no_accessor_methods() {
         let errors = check_source(source);
         let denied = errors
             .iter()
-            .find(|e| e.code == ErrorCode::E0806)
-            .unwrap_or_else(|| panic!("E0806 for `{source}`: {errors:?}"));
+            .find(|e| e.code == ErrorCode::E0350)
+            .unwrap_or_else(|| panic!("E0350 for `{source}`: {errors:?}"));
         assert!(
             denied
                 .helps
@@ -5796,43 +5790,35 @@ fn lock_arm_04_help_names_a_rewrite() {
 //      unreachable!().
 #[test]
 fn lock_arm_05_nested_in_an_if_is_rejected() {
-    assert_lock_error_count(
+    assert_lock_accepted(
         "fn main() { let m = Mutex::new(0); let w = 1; \
              match w { 1 => { if w > 0 { lock m as mut v { v = v + 1; } } } _ => {} } }",
-        ErrorCode::E2606,
-        0,
     );
 }
 
 #[test]
 fn lock_arm_06_nested_in_a_while_is_rejected() {
-    assert_lock_error_count(
+    assert_lock_accepted(
         "fn main() { let m = Mutex::new(0); let w = 1; \
              match w { 1 => { let mut i = 0; while i < 1 { \
                  lock m as mut v { v = v + 1; } i = i + 1; } } _ => {} } }",
-        ErrorCode::E2606,
-        0,
     );
 }
 
 #[test]
 fn lock_arm_07_nested_in_a_for_is_rejected() {
-    assert_lock_error_count(
+    assert_lock_accepted(
         "fn main() { let m = Mutex::new(0); let w = 1; \
              match w { 1 => { for i in 0..1 { lock m as mut v { v = v + i; } } } _ => {} } }",
-        ErrorCode::E2606,
-        0,
     );
 }
 
 #[test]
 fn lock_arm_08_nested_two_matches_deep_is_rejected() {
-    assert_lock_error_count(
+    assert_lock_accepted(
         "fn main() { let m = Mutex::new(0); let w = 1; \
              match w { 1 => { match w { 1 => { lock m as mut v { v = v + 1; } } _ => {} } } \
                        _ => {} } }",
-        ErrorCode::E2606,
-        0,
     );
 }
 
@@ -5857,54 +5843,44 @@ fn lock_arm_10_a_lock_before_a_match_is_accepted() {
 // 11-12. The scrutinee's type is irrelevant: the rule is about the arm.
 #[test]
 fn lock_arm_11_enum_scrutinee_is_rejected() {
-    assert_lock_error_count(
+    assert_lock_accepted(
         "enum Kind { A, B } \
              fn main() { let m = Mutex::new(0); let k = Kind::A; \
              match k { Kind::A => { lock m as mut v { v = v + 1; } } _ => {} } }",
-        ErrorCode::E2606,
-        0,
     );
 }
 
 #[test]
 fn lock_arm_12_string_scrutinee_is_rejected() {
-    assert_lock_error_count(
+    assert_lock_accepted(
         "fn main() { let m = Mutex::new(0); let s = \"a\"; \
              match s { other => { lock m as mut v { v = v + 1; } } } }",
-        ErrorCode::E2606,
-        0,
     );
 }
 
 // 13-14. Both `RwLock` modes park the same way, so both are covered.
 #[test]
 fn lock_arm_13_read_mode_is_rejected() {
-    assert_lock_error_count(
+    assert_lock_accepted(
         "fn main() { let l = RwLock::new(0); let w = 1; \
              match w { 1 => { lock read l as v { println(v); } } _ => {} } }",
-        ErrorCode::E2606,
-        0,
     );
 }
 
 #[test]
 fn lock_arm_14_write_mode_is_rejected() {
-    assert_lock_error_count(
+    assert_lock_accepted(
         "fn main() { let l = RwLock::new(0); let w = 1; \
              match w { 1 => { lock write l as mut v { v = v + 1; } } _ => {} } }",
-        ErrorCode::E2606,
-        0,
     );
 }
 
 // 15. The wildcard arm is an arm.
 #[test]
 fn lock_arm_15_wildcard_arm_is_rejected() {
-    assert_lock_error_count(
+    assert_lock_accepted(
         "fn main() { let m = Mutex::new(0); let w = 1; \
              match w { 1 => {} _ => { lock m as mut v { v = v + 1; } } } }",
-        ErrorCode::E2606,
-        0,
     );
 }
 
@@ -5912,12 +5888,10 @@ fn lock_arm_15_wildcard_arm_is_rejected() {
 //     both rather than fixing one and recompiling into the next.
 #[test]
 fn lock_arm_16_two_arms_report_twice() {
-    assert_lock_error_count(
+    assert_lock_accepted(
         "fn main() { let m = Mutex::new(0); let w = 1; \
              match w { 1 => { lock m as mut v { v = v + 1; } } \
                        _ => { lock m as mut v { v = v + 2; } } } }",
-        ErrorCode::E2606,
-        0,
     );
 }
 
@@ -6000,9 +5974,8 @@ fn lock_lambda_01_lock_in_an_arms_lambda_is_accepted() {
 
 #[test]
 fn lock_lambda_02_lock_in_an_arms_lambda_is_not_an_arm_diagnostic() {
-    assert_lock_error_count(
-        &format!(
-            "{TAKE_LOCK_FN}\
+    assert_lock_accepted(&format!(
+        "{TAKE_LOCK_FN}\
                  fn outer(m: Mutex<i64>, x: i64) {{ \
                      match x {{ \
                          1 => {{ apply(m, |c| {{ lock c as mut v {{ v = v + 1; }} }}); }} \
@@ -6010,10 +5983,7 @@ fn lock_lambda_02_lock_in_an_arms_lambda_is_not_an_arm_diagnostic() {
                      }} \
                  }} \
                  fn main() {{ let m = Mutex::new(0); outer(m, 1); }}"
-        ),
-        ErrorCode::E2606,
-        0,
-    );
+    ));
 }
 
 // 3. No `match` anywhere: the plainest shape is accepted too.
@@ -6327,7 +6297,7 @@ fn main() { let b = new Box(1); println(b.recover()); }
 fn panic_surface_16_mutable_reference_to_panic_info_field_is_rejected() {
     assert_typecheck_error_contains(
         "fn overwrite(value: &mut i64) { value = 1; } fn alter(info: PanicInfo) { overwrite(&mut info.line); } fn main() {}",
-        ErrorCode::E1701,
+        ErrorCode::E0301,
         "fields of `PanicInfo` are read-only",
     );
 }

@@ -98,8 +98,17 @@ impl TypeChecker {
         span: Span,
         message: impl Into<String>,
     ) {
+        self.generic_error_with_code(ErrorCode::E0201, span, message);
+    }
+
+    pub(in crate::semantic::type_checker) fn generic_error_with_code(
+        &mut self,
+        code: ErrorCode,
+        span: Span,
+        message: impl Into<String>,
+    ) {
         self.push(
-            Diagnostic::new(Severity::Error, ErrorCode::E0201, message)
+            Diagnostic::new(Severity::Error, code, message)
                 .with_label(Label::primary(span, "generic instantiation")),
         );
     }
@@ -525,7 +534,11 @@ impl TypeChecker {
         #[cfg(test)]
         GENERIC_CALL_CHECKS.with(|count| count.set(count.get() + 1));
         if !template.public() && template.span.file_id != span.file_id {
-            self.generic_error(span, format!("generic function `{}` is private", callee));
+            self.generic_error_with_code(
+                ErrorCode::E0402,
+                span,
+                format!("generic function `{}` is private", callee),
+            );
             return Some(Self::error_type());
         }
         let parameter_names: HashSet<_> = template.type_params.iter().map(String::as_str).collect();
@@ -1112,7 +1125,7 @@ impl TypeChecker {
                 })
                 .collect::<HashMap<_, _>>(),
             Err(message) => {
-                self.generic_error(span, message);
+                self.generic_error_with_code(ErrorCode::E1001, span, message);
                 return None;
             }
         };
@@ -1156,7 +1169,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0845,
+                    ErrorCode::E0201,
                     format!(
                         "constructor `{}::init` expects {} argument(s) but got {}",
                         n.class_name,
@@ -1321,7 +1334,7 @@ impl TypeChecker {
         let plural = if missing.len() == 1 { "" } else { "s" };
         let mut diagnostic = Diagnostic::new(
             Severity::Error,
-            ErrorCode::E0201,
+            ErrorCode::E1001,
             format!(
                 "cannot infer type parameter{plural} {names} of generic class `{class}` from the constructor arguments"
             ),

@@ -447,8 +447,8 @@ fn contract_comparison_opaque_helpers_share_only_unchanged_semantics() {
 #[test]
 fn contract_comparison_undetermined_ignores_diagnostic_wording() {
     for (code, undetermined, expected) in [
-        (ErrorCode::E2620, false, false),
-        (ErrorCode::E2620, true, true),
+        (ErrorCode::E2610, false, false),
+        (ErrorCode::E2610, true, true),
         (ErrorCode::E2630, false, false),
         (ErrorCode::E2631, true, false),
         (ErrorCode::E2632, true, false),
@@ -456,8 +456,9 @@ fn contract_comparison_undetermined_ignores_diagnostic_wording() {
     ] {
         for message in ["UNKNOWN", "purity could not be established", "違反", ""] {
             for severity in [Severity::Error, Severity::Warning] {
-                let diagnostic = Diagnostic::new(severity.clone(), code, message)
+                let mut diagnostic = Diagnostic::new(severity.clone(), code, message)
                     .with_undetermined(undetermined);
+                diagnostic.purity_obligation = code == ErrorCode::E2610;
                 assert_eq!(
                     is_input_error(&diagnostic),
                     expected && severity == Severity::Error,

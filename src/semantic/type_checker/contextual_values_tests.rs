@@ -170,22 +170,22 @@ fn contextual_values_reject_unrelated_arm() {
     for (body, code, bad) in [
         (
             "fn f(e: E) -> Filter { return match e { E::X => new A(), _ => new Rock() }; }",
-            ErrorCode::E1201,
+            ErrorCode::E0201,
             "_ => new Rock()",
         ),
         (
             "fn f(e: E) { let x: Filter = match e { E::X => new A(), _ => new Rock() }; }",
-            ErrorCode::E1201,
+            ErrorCode::E0201,
             "_ => new Rock()",
         ),
         (
             "fn f(b: bool) -> Filter { return b ? new A() : new Rock(); }",
-            ErrorCode::E0902,
+            ErrorCode::E0201,
             "new Rock()",
         ),
         (
             "fn f(b: bool) -> Shape { return match b { true => new Square(), false => new A() }; }",
-            ErrorCode::E1201,
+            ErrorCode::E0201,
             "false => new A()",
         ),
     ] {
@@ -211,27 +211,27 @@ fn contextual_values_unannotated_help_names_common_type() {
     for (body, code, help) in [
         (
             "fn f(e: E) { let x = match e { E::X => new A(), _ => new C() }; }",
-            ErrorCode::E1201,
+            ErrorCode::E0201,
             "`let value: Filter = ...;`",
         ),
         (
             "fn f(b: bool) { let x = b ? new A() : new C(); }",
-            ErrorCode::E0902,
+            ErrorCode::E0201,
             "`let value: Filter = ...;`",
         ),
         (
             "fn f(b: bool) { let x = b ? new Square() : new Circle(); }",
-            ErrorCode::E0902,
+            ErrorCode::E0201,
             "`let value: Shape = ...;`",
         ),
         (
             "fn f(b: bool) { let x = match b { true => new A(), false => new Rock() }; }",
-            ErrorCode::E1201,
+            ErrorCode::E0201,
             "annotate the destination",
         ),
         (
             "fn f(b: bool) { let x = match b { true => 1, false => \"s\" }; }",
-            ErrorCode::E1201,
+            ErrorCode::E0201,
             "annotate the destination",
         ),
     ] {

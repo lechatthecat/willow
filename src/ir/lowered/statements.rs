@@ -302,8 +302,8 @@ impl<'r> Builder<'r> {
                 let local = self.local_by_name.get(name).copied().unwrap_or_else(|| {
                     // Every assignable name is declared before it is assigned:
                     // parameters in `Builder::new`, locals by `HirStmt::Let`,
-                    // and a lambda cannot reach an enclosing function's binding
-                    // (the checker rejects captures with E1002). Declaring one
+                    // and captured bindings through the lifted environment.
+                    // Declaring a missing binding
                     // here keeps a release build emitting a well-formed graph,
                     // but the write would go to a local nothing else reads, so
                     // a debug build reports it instead of losing it silently.

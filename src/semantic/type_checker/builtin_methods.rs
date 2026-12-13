@@ -328,7 +328,7 @@ impl TypeChecker {
                 "wrong value type".into(),
             ),
             Channel => (
-                ErrorCode::E0802,
+                ErrorCode::E0201,
                 format!("cannot send `{found}` into `Channel<{expected}>`"),
                 format!("expected `{expected}`, found `{found}`"),
             ),

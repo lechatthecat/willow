@@ -293,7 +293,7 @@ fn main() {
 fn fs_26_removed_await_has_a_migration_diagnostic_for_filesystem_calls() {
     assert_compile_error_contains(
         "import std::fs; fn main() { let value = await fs::read_to_string(\"x\"); }",
-        &["error[E0817]", "`await` has been removed"],
+        &["error[E0102]", "`await` has been removed"],
     );
 }
 
@@ -301,7 +301,7 @@ fn fs_26_removed_await_has_a_migration_diagnostic_for_filesystem_calls() {
 fn fs_27_removed_await_through_an_alias_has_a_migration_diagnostic() {
     assert_compile_error_contains(
         "import std::fs as files; fn main() { let value = await files::exists(\"x\"); }",
-        &["error[E0817]", "`await` has been removed"],
+        &["error[E0102]", "`await` has been removed"],
     );
 }
 

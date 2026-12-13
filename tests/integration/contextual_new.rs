@@ -112,6 +112,6 @@ fn contextual_new_preserves_private_constructor() {
         fn main() { let value: Hidden<i64> = new Hidden(); }
     "#,
     );
-    assert!(stderr.contains("error[E0846]"), "{stderr}");
+    assert!(stderr.contains("error[E0402]"), "{stderr}");
     assert!(stderr.contains("private constructor"), "{stderr}");
 }

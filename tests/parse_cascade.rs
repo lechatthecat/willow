@@ -73,7 +73,7 @@ fn parse_cascade_regressions() {
     // Imported lexer errors and parser codes outside E01 must also stop semantics.
     for (source, code) in [
         ("pub fn broken() { $ }", ErrorCode::E0050),
-        ("module broken; module broken;", ErrorCode::E2009),
+        ("module broken; module broken;", ErrorCode::E0351),
     ] {
         fs::write(root.join("broken.wi"), source).unwrap();
         fs::write(
@@ -145,7 +145,7 @@ fn unclosed_block_points_to_opening_brace() {
             .tokenize()
             .unwrap();
         let (_, errors) = willow_compiler::parser::Parser::new(tokens).parse();
-        let d = errors.iter().find(|d| d.code == ErrorCode::E0103).unwrap();
+        let d = errors.iter().find(|d| d.code == ErrorCode::E0102).unwrap();
         assert!(
             d.labels
                 .iter()

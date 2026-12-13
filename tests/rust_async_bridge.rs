@@ -182,7 +182,7 @@ fn async_bridge_diagnostics_and_query() {
         ),
         (
             "@effects(no_suspend) fn helper() { touch(); } fn main() { helper(); }",
-            "E2612",
+            "E2610",
         ),
     ] {
         f.sources(&format!("{decl} {body}"), "pub async fn touch() {}");

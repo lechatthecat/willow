@@ -80,9 +80,15 @@ fn string_methods_invalid_arguments() {
         r#"1.repeat(2)"#,
     ] {
         let source = format!("fn main() {{ println({expr}); }}");
-        assert!(compile_error_stderr(&source).contains("E0201"), "{source}");
+        let errors = compile_error_stderr(&source);
+        let code = if expr == "1.repeat(2)" {
+            "E0350"
+        } else {
+            "E0201"
+        };
+        assert!(errors.contains(code), "{source}: {errors}");
     }
-    assert!(compile_error_stderr(r#"fn main() { let n = 2; "x".repeat(&n); }"#).contains("E1703"));
+    assert!(compile_error_stderr(r#"fn main() { let n = 2; "x".repeat(&n); }"#).contains("E1702"));
 }
 
 #[test]
@@ -254,7 +260,7 @@ fn array_join_invalid_arguments() {
         assert!(compile_error_stderr(&source).contains("E0201"), "{source}");
     }
     assert!(
-        compile_error_stderr(r#"fn main() { let s = ","; ["a"].join(&s); }"#).contains("E1703")
+        compile_error_stderr(r#"fn main() { let s = ","; ["a"].join(&s); }"#).contains("E1702")
     );
 }
 
@@ -420,9 +426,15 @@ fn string_bytes_invalid_arguments() {
         "1.byte_at(0)",
     ] {
         let source = format!("fn main() {{ println({expr}); }}");
-        assert!(compile_error_stderr(&source).contains("E0201"), "{source}");
+        let errors = compile_error_stderr(&source);
+        let code = if expr == "1.byte_at(0)" {
+            "E0350"
+        } else {
+            "E0201"
+        };
+        assert!(errors.contains(code), "{source}: {errors}");
     }
-    assert!(compile_error_stderr(r#"fn main() { let i = 0; "x".byte_at(&i); }"#).contains("E1703"));
+    assert!(compile_error_stderr(r#"fn main() { let i = 0; "x".byte_at(&i); }"#).contains("E1702"));
 }
 
 #[test]

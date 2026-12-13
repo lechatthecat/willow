@@ -154,7 +154,7 @@ fn steal(v: Vault) -> i64 { return v.secret; }
 fn main() { println(1); }
 "#,
         &[
-            "error[E0503]",
+            "error[E0402]",
             "field `secret` of class `Vault` is protected",
         ],
     );
@@ -173,7 +173,7 @@ fn steal(v: Vault) -> i64 { return v.secret(); }
 fn main() { println(1); }
 "#,
         &[
-            "error[E0503]",
+            "error[E0402]",
             "method `secret` of class `Vault` is protected",
         ],
     );
@@ -232,7 +232,7 @@ pub class Child extends Base {
 }
 fn main() { println(1); }
 "#,
-        &["error[E0501]", "field `secret` of class `Base` is private"],
+        &["error[E0402]", "field `secret` of class `Base` is private"],
     );
 }
 
@@ -249,7 +249,7 @@ fn call(s: Service) -> i64 { return s.internal(); }
 fn main() { println(1); }
 "#,
         &[
-            "error[E0503]",
+            "error[E0402]",
             "method `internal` of class `Service` is protected",
             "method defined here",
         ],
@@ -268,7 +268,7 @@ fn grab(s: Secure) -> i64 { return s.token; }
 fn main() { println(1); }
 "#,
         &[
-            "error[E0503]",
+            "error[E0402]",
             "field `token` of class `Secure` is protected",
             "prot members are accessible only within",
         ],
@@ -350,7 +350,7 @@ fn main() {
     ));
 }
 
-// 16. error code is E0503, not E0501 or E0502
+// 16. error code is E0402, not E0402 or E0350
 #[test]
 fn test_prot_uses_error_code_e0503() {
     assert_compile_error_contains(
@@ -361,7 +361,7 @@ fn main() {
     println(c.x);
 }
 "#,
-        &["error[E0503]"],
+        &["error[E0402]"],
     );
 }
 

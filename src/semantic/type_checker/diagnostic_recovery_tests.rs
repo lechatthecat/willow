@@ -249,7 +249,7 @@ fn closure_field_call_help_perspectives() {
             let errors = check_source(&source);
             let error = errors
                 .iter()
-                .find(|d| d.code == ErrorCode::E0502)
+                .find(|d| d.code == ErrorCode::E0350)
                 .unwrap_or_else(|| panic!("{source}: {errors:?}"));
             assert!(
                 error
@@ -275,7 +275,7 @@ fn closure_field_help_does_not_replace_missing_method_diagnostic() {
         let errors = check_source(&format!(
             "class Plain {{ {field} pub fn run(self) {{ self.f(); }} }} fn main() {{}}"
         ));
-        let error = errors.iter().find(|d| d.code == ErrorCode::E0502).unwrap();
+        let error = errors.iter().find(|d| d.code == ErrorCode::E0350).unwrap();
         assert!(!error.helps.iter().any(|h| h.contains("callable field")));
     }
 }
@@ -284,7 +284,7 @@ fn closure_field_help_does_not_replace_missing_method_diagnostic() {
 fn closure_field_help_inherited_declaration() {
     let source = "open class Base { pub f: fn(i64) -> i64; } class Child extends Base { pub fn run(self) { self.f(1); } } fn main() {}";
     let errors = check_source(source);
-    let error = errors.iter().find(|d| d.code == ErrorCode::E0502).unwrap();
+    let error = errors.iter().find(|d| d.code == ErrorCode::E0350).unwrap();
     let label = error
         .labels
         .iter()
@@ -446,7 +446,7 @@ fn sentinel_diagnostics_try_known_shapes() {
         (
             Type::Generic("Option".into(), vec![error.clone()]),
             Type::Void,
-            Some(ErrorCode::E1807),
+            Some(ErrorCode::E0201),
         ),
         (
             Type::Generic("Option".into(), vec![error.clone()]),
@@ -456,12 +456,12 @@ fn sentinel_diagnostics_try_known_shapes() {
         (
             Type::Generic("Result".into(), vec![error.clone(), Type::I64]),
             Type::Void,
-            Some(ErrorCode::E1807),
+            Some(ErrorCode::E0201),
         ),
         (
             Type::Generic("Result".into(), vec![error.clone(), Type::I64]),
             Type::Generic("Result".into(), vec![Type::I64, Type::String]),
-            Some(ErrorCode::E1805),
+            Some(ErrorCode::E0201),
         ),
         (
             Type::Generic("Result".into(), vec![Type::I64, error.clone()]),

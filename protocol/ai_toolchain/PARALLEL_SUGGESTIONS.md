@@ -136,7 +136,7 @@ unproven borrowed capture and cleanup contexts fail closed. Panic/progress
 uncertainty is discharged only by the joined pure-child policy; private mutations
 still require finite, nonpanicking child work. The analyzer does not turn Sync into immutability. It does
 not cross branches or lock/defer boundaries, introduce
-public wrappers, alter signatures, or restore removed async/await syntax. E0816/E0817
+public wrappers, alter signatures, or restore removed async/await syntax. E0102/E0102
 remain normal diagnostics. Known contracts on the selected body and callers are
 checked against introduced task creation/join effects.
 

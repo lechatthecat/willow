@@ -583,7 +583,7 @@ fn main() {
 /// Perspective 19. A downcast reads the runtime class through the descriptor
 /// and then reads fields through the DOWNCAST type's layout, so it depends on
 /// both tables being right for a reverse-declared hierarchy. The scrutinee is
-/// an interface, which is what a class downcast pattern requires (E1205).
+/// an interface, which is what a class downcast pattern requires (E0201).
 #[test]
 fn layout_19_a_downcast_in_a_reverse_declared_hierarchy() {
     assert_project_output(

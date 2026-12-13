@@ -91,7 +91,7 @@ const USER_TYPES: &str = "enum Wrap<T> { Val(T), Empty } \
 fn a01_bare_option_return_type() {
     expect_one(
         "fn f(n: i64) -> Option { return Some(n); } fn main() {}",
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "enum `Option` expects 1 type argument, but none were given",
     );
 }
@@ -101,7 +101,7 @@ fn a01_bare_option_return_type() {
 fn a02_bare_result_return_type() {
     expect_one(
         "fn f() -> Result { return Ok(1); } fn main() {}",
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "enum `Result` expects 2 type arguments, but none were given",
     );
 }
@@ -131,7 +131,7 @@ fn a04_result_with_one_argument() {
 fn a05_bare_option_parameter() {
     expect_one(
         "fn f(o: Option) -> i64 { return 1; } fn main() {}",
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "enum `Option` expects 1 type argument, but none were given",
     );
 }
@@ -141,7 +141,7 @@ fn a05_bare_option_parameter() {
 fn a06_bare_option_let_annotation() {
     expect_one(
         "fn main() { let x: Option = None; }",
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "enum `Option` expects 1 type argument, but none were given",
     );
 }
@@ -163,7 +163,7 @@ fn a07_let_annotation_error_precedes_its_cascade() {
 fn a08_bare_option_class_field() {
     expect_one(
         "class Slot { x: Option; pub init(self) { self.x = None; } } fn main() {}",
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "enum `Option` expects 1 type argument, but none were given",
     );
 }
@@ -173,7 +173,7 @@ fn a08_bare_option_class_field() {
 fn a09_bare_option_inside_array() {
     expect_one(
         "import std::collections::Array; fn f(a: Array<Option>) -> i64 { return 1; } fn main() {}",
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "enum `Option` expects 1 type argument, but none were given",
     );
 }
@@ -183,7 +183,7 @@ fn a09_bare_option_inside_array() {
 fn a10_bare_option_inside_map() {
     expect_one(
         "import std::collections::Map; fn f(m: Map<i64, Option>) -> i64 { return 1; } fn main() {}",
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "enum `Option` expects 1 type argument, but none were given",
     );
 }
@@ -193,7 +193,7 @@ fn a10_bare_option_inside_map() {
 fn a11_user_generic_enum_bare() {
     expect_one(
         &format!("{USER_TYPES} fn f(w: Wrap) -> i64 {{ return 1; }} fn main() {{}}"),
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "enum `Wrap` expects 1 type argument, but none were given",
     );
 }
@@ -242,7 +242,7 @@ fn a15_unknown_generic_head() {
 fn a16_generic_interface_bare() {
     expect_one(
         &format!("{USER_TYPES} fn f(c: Conv) -> i64 {{ return 1; }} fn main() {{}}"),
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "interface `Conv` expects 1 type argument, but none were given",
     );
 }
@@ -288,7 +288,7 @@ fn a19_correct_spellings_are_clean() {
 fn a20_help_names_the_declared_parameters() {
     let d = expect_one(
         &format!("{USER_TYPES} fn f(w: Wrap) -> i64 {{ return 1; }} fn main() {{}}"),
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "enum `Wrap` expects 1 type argument, but none were given",
     );
     assert_eq!(
@@ -380,7 +380,7 @@ fn a24_lambda_parameter_annotation() {
 fn a25_constructor_parameter() {
     expect_one(
         "class K { x: i64; pub init(self, o: Option) { self.x = 1; } } fn main() {}",
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "enum `Option` expects 1 type argument, but none were given",
     );
 }
@@ -448,7 +448,7 @@ fn a30_label_span_is_the_annotation() {
 fn a31_result_help_lists_both_parameters() {
     let d = expect_one(
         "fn f() -> Result { return Ok(1); } fn main() {}",
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "enum `Result` expects 2 type arguments, but none were given",
     );
     assert_eq!(
@@ -530,7 +530,7 @@ fn a38_enum_payload_too_few_arguments() {
 fn a39_enum_payload_bare_generic() {
     expect_one(
         &format!("{USER_TYPES} enum Box {{ Value(Wrap), Empty }} fn main() {{}}"),
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "enum `Wrap` expects 1 type argument, but none were given",
     );
 }
@@ -624,7 +624,7 @@ fn a49_generic_interface_signature_wrong_count() {
     );
     expect_one(
         "enum Wrap<T> { Val(T) } interface Conv<T> { fn conv(self) -> Wrap; } fn main() {}",
-        ErrorCode::E0201,
+        ErrorCode::E1001,
         "enum `Wrap` expects 1 type argument, but none were given",
     );
 }
@@ -807,7 +807,7 @@ fn missing_builtin_arguments_cover_all_families() {
         assert!(
             diagnostics
                 .iter()
-                .any(|d| d.code == ErrorCode::E0201 && d.message.contains("type argument")),
+                .any(|d| d.code == ErrorCode::E1001 && d.message.contains("type argument")),
             "{name}: {diagnostics:?}"
         );
         assert!(
@@ -825,7 +825,7 @@ fn missing_task_arguments_cover_annotation_positions() {
     for source in [
         "fn f(x: Task) {} fn main() {}",
         "fn f() -> Task {} fn main() {}",
-        "fn main() { let tasks: Array<Task> = []; }",
+        "import std::collections::Array; fn main() { let tasks: Array<Task> = []; }",
         "fn f(x: Option<Task>) {} fn main() {}",
         "fn f(x: fn(Task) -> i64) {} fn main() {}",
         "fn f(x: fn(i64) -> Task) {} fn main() {}",
@@ -838,7 +838,7 @@ fn missing_task_arguments_cover_annotation_positions() {
             .filter(|d| d.message == "type `Task` requires type arguments")
             .collect();
         assert_eq!(errors.len(), 1, "{source}: {diagnostics:?}");
-        assert_eq!(errors[0].code, ErrorCode::E0201);
+        assert_eq!(errors[0].code, ErrorCode::E1001);
         assert!(errors[0].helps.iter().any(|h| h.contains("Task<void>")));
         assert!(
             !diagnostics.iter().any(|d| d.code == ErrorCode::E0350),

@@ -7,7 +7,7 @@ pub mod source_map;
 pub mod span;
 pub mod storage;
 
-pub use diagnostic::{Diagnostic, Severity};
+pub use diagnostic::{Diagnostic, DiagnosticPhase, Severity};
 pub use error_code::ErrorCode;
 pub use label::{FixSuggestion, Label};
 pub use reporter::{emit, emit_all, emit_all_multi, emit_multi};
@@ -80,3 +80,6 @@ impl DiagnosticEmitter for HumanEmitter {
 
 #[cfg(test)]
 mod project_path_tests;
+
+#[cfg(test)]
+mod rule_tests;

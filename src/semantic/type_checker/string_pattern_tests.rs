@@ -24,7 +24,7 @@ fn string_patterns_require_an_unguarded_fallback() {
             "fn f(s: String) -> i64 {{ return match s {{ {arms} }}; }} fn main() {{}}"
         ));
         assert_eq!(errors.len(), 1, "{arms}: {errors:?}");
-        assert_eq!(errors[0].code, ErrorCode::E1206);
+        assert_eq!(errors[0].code, ErrorCode::E1202);
         assert!(errors[0].message.contains("wildcard arm"));
     }
 }
@@ -69,7 +69,7 @@ fn string_pattern_type_errors_point_to_the_literal_without_coverage_cascades() {
         );
         let errors = check(&source);
         assert_eq!(errors.len(), 1, "{source}: {errors:?}");
-        assert_eq!(errors[0].code, ErrorCode::E1205);
+        assert_eq!(errors[0].code, ErrorCode::E0201);
         let span = errors[0].primary_span().unwrap();
         assert_eq!(&source[span.start..span.end], "\"wrong\"");
     }
@@ -78,7 +78,7 @@ fn string_pattern_type_errors_point_to_the_literal_without_coverage_cascades() {
             "fn main() {{ println(match \"a\" {{ {pattern} => 1, _ => 0 }}); }}"
         ));
         assert_eq!(errors.len(), 1, "{pattern}: {errors:?}");
-        assert_eq!(errors[0].code, ErrorCode::E1205);
+        assert_eq!(errors[0].code, ErrorCode::E0201);
     }
 }
 
@@ -95,7 +95,7 @@ fn string_patterns_in_nested_payloads_check_coverage_and_types() {
         ),
         (
             r#"fn f(s: Option<i64>) -> i64 { return match s { Some("a") => 1, _ => 0 }; }"#,
-            ErrorCode::E1205,
+            ErrorCode::E0201,
         ),
     ] {
         let errors = check(&format!("{source} fn main() {{}}"));
@@ -109,11 +109,11 @@ fn string_pattern_arm_results_and_guards_keep_their_type_checks() {
     for (source, code) in [
         (
             r#"fn main() { println(match "a" { "a" => 1, _ => true }); }"#,
-            ErrorCode::E1201,
+            ErrorCode::E0201,
         ),
         (
             r#"fn main() { println(match "a" { "a" if 1 => 1, _ => 0 }); }"#,
-            ErrorCode::E0203,
+            ErrorCode::E0201,
         ),
     ] {
         let errors = check(source);

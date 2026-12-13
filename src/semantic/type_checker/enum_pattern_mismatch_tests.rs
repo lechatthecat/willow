@@ -1,4 +1,4 @@
-//! E1205 for an enum pattern that cannot match its scrutinee: the message
+//! E0201 for an enum pattern that cannot match its scrutinee: the message
 //! never contrasts a type with an identically printed one, and an enum that
 //! does not resolve is not reported again as a missing variant.
 use crate::diagnostics::{Diagnostic, ErrorCode, Severity};
@@ -65,7 +65,7 @@ fn ordinary_mismatches_keep_one_plain_error() {
     ] {
         let found = errors(&format!("{DECLS}{body}\nfn main() {{}}"));
         assert_eq!(found.len(), 1, "{body}: {found:?}");
-        assert_eq!(found[0].code, ErrorCode::E1205, "{body}: {found:?}");
+        assert_eq!(found[0].code, ErrorCode::E0201, "{body}: {found:?}");
         assert!(found[0].message.contains(message), "{body}: {found:?}");
         assert!(!found[0].message.contains("same name"), "{body}: {found:?}");
     }
@@ -79,11 +79,11 @@ fn unresolved_pattern_enum_is_not_reported_as_a_missing_variant() {
     ] {
         let found = errors(&format!("{DECLS}{body}\nfn main() {{}}"));
         assert!(
-            found.iter().all(|d| d.code != ErrorCode::E1208),
+            found.iter().all(|d| d.code != ErrorCode::E0350),
             "{body}: {found:?}"
         );
         assert_eq!(
-            found.iter().filter(|d| d.code == ErrorCode::E1205).count(),
+            found.iter().filter(|d| d.code == ErrorCode::E0201).count(),
             1,
             "{body}: {found:?}"
         );
@@ -95,7 +95,7 @@ fn resolved_pattern_enum_still_reports_its_missing_variant() {
     let body = "fn f(s: Shape) -> i64 { return match s { Color::Blue => 1, _ => 0 }; }";
     let found = errors(&format!("{DECLS}{body}\nfn main() {{}}"));
     assert!(
-        found.iter().any(|d| d.code == ErrorCode::E1208),
+        found.iter().any(|d| d.code == ErrorCode::E0350),
         "{found:?}"
     );
 }

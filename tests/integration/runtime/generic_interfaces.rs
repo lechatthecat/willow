@@ -190,7 +190,7 @@ fn main() {
 
 #[test]
 fn generic_interface_neg_01_too_few_type_args() {
-    // `Box` requires one type argument (E0422).
+    // `Box` requires one type argument (E0201).
     assert!(expect_compile_error(
         r#"
 interface Box<T> { fn get(self) -> T; }

@@ -220,7 +220,7 @@ fn p23_private_members_stay_private() {
         assert!(!checked.status.success());
         let stderr = String::from_utf8_lossy(&checked.stderr);
         assert!(
-            stderr.contains("error[E0501]") && stderr.contains("private"),
+            stderr.contains("error[E0402]") && stderr.contains("private"),
             "{stderr}"
         );
     }

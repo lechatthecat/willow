@@ -22,7 +22,7 @@ pub(super) fn coalesce(errors: &mut Vec<Diagnostic>) {
             #[cfg(test)]
             ITEMS.with(|n| n.set(n.get() + 1));
         })
-        .filter(|d| d.code == ErrorCode::E2402)
+        .filter(|d| d.code == ErrorCode::E2408)
         .filter_map(|d| {
             d.task_loan_origin
                 .filter(|origin| Some(*origin) == d.primary_span())
@@ -39,7 +39,7 @@ pub(super) fn coalesce(errors: &mut Vec<Diagnostic>) {
         let Some((origin, span)) = diagnostic
             .task_loan_origin
             .zip(diagnostic.primary_span())
-            .filter(|_| diagnostic.code == ErrorCode::E2402)
+            .filter(|_| diagnostic.code == ErrorCode::E2408)
         else {
             output.push(diagnostic);
             continue;

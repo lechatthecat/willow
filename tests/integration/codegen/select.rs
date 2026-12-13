@@ -198,7 +198,7 @@ fn main() {
     }
 }
 "#,
-        &["error[E0807]", "Channel"],
+        &["error[E0201]", "Channel"],
     );
 }
 

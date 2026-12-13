@@ -681,7 +681,7 @@ fn supported_match<'n>(
         }
         // An arm that produces a value is a single expression. Not a walker
         // limit — the grammar's: a block-bodied arm's last statement needs a
-        // `;` (E0101), so such an arm is typed `void` and is checked above.
+        // `;` (E0102), so such an arm is typed `void` and is checked above.
         let [HirStmt::Expr(value)] = arm.body.as_slice() else {
             return false;
         };
@@ -1419,7 +1419,7 @@ fn supported_expr_node<'n>(
         // `Point { x: 1, x: 2 }`, which the emitter would store twice into `x`
         // and leave `y` at its zero value.
         //
-        // The type checker rejects this syntax in source today (E0847), so this
+        // The type checker rejects this syntax in source today (E0102), so this
         // arm only guards the node's internal use; the check stays exact so the
         // predicate and the emitter cannot drift apart if it comes back.
         HirExprKind::ObjectLiteral { class, fields } => {

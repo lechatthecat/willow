@@ -192,7 +192,7 @@ fn generic_interface_neg_08_two_instantiations_unsatisfiable_rejected() {
     // A class MAY implement two instantiations of the same generic interface, but only when
     // one method body can satisfy every
     // instantiation. Here `get(self) -> T` cannot return both `i64` and
-    // `String`, so conformance rejects it (E0417), not the duplicate check.
+    // `String`, so conformance rejects it (E0201), not the duplicate check.
     assert!(expect_compile_error(
         r#"
 interface Container<T> { fn get(self) -> T; }
@@ -232,7 +232,7 @@ fn main() {
 
 #[test]
 fn generic_interface_10_exact_duplicate_instantiation_rejected() {
-    // The same instantiation listed twice is still a duplicate (E0414).
+    // The same instantiation listed twice is still a duplicate (E0351).
     assert!(expect_compile_error(
         r#"
 interface Tagged<T> { fn tag_name(self) -> String; }

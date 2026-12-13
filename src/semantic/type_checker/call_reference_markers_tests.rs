@@ -136,7 +136,7 @@ fn call_reference_markers_nested_reborrows() {
     }
     assert!(check("fn read(x: &i64) {} fn forward(x: &i64) { read(&mut x); }").is_empty());
     let errors = check("fn read(x: &i64) { x = 1; } fn main() { let mut x = 0; read(&mut x); }");
-    assert!(errors.iter().any(|d| d.code == ErrorCode::E0302));
+    assert!(errors.iter().any(|d| d.code == ErrorCode::E0301));
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn call_reference_markers_value_parameters_reject_both_markers() {
             assert!(
                 check(&body.replace("ARG", arg))
                     .iter()
-                    .any(|d| d.code == ErrorCode::E1703)
+                    .any(|d| d.code == ErrorCode::E1702)
             );
         }
     }

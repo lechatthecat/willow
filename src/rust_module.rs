@@ -270,6 +270,7 @@ impl Deriver<'_> {
             ErrorCode::E0102,
             format!("rust_module_signature: {}", message.into()),
         )
+        .with_phase(crate::diagnostics::DiagnosticPhase::Parsing)
         .with_label(Label::primary(self.span(span), "Rust interface here"))
     }
     fn generics(&self, generics: &syn::Generics) -> Result<(), Diagnostic> {
@@ -1674,6 +1675,7 @@ fn validate_adapter(adapter: &str, source_span: Span) -> Result<(), Diagnostic> 
                 location.column + 1,
             ),
         )
+        .with_phase(crate::diagnostics::DiagnosticPhase::Parsing)
         // Generated offsets do not refer to the user's source file.
         .with_label(Label::primary(
             source_span,

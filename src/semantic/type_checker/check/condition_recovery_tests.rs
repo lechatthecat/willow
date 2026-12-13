@@ -17,9 +17,7 @@ fn invalid_conditions_do_not_add_type_cascades() {
             let errors = check_source(&source);
             assert!(!errors.is_empty(), "{source}");
             assert!(
-                !errors
-                    .iter()
-                    .any(|d| matches!(d.code, ErrorCode::E0203 | ErrorCode::E0901)),
+                !errors.iter().any(|d| matches!(d.code, ErrorCode::E0201)),
                 "{source}: {errors:?}"
             );
         }
@@ -38,9 +36,7 @@ fn validly_typed_non_bool_conditions_still_report_errors() {
             let source = format!("fn empty() {{}} fn main() {{ {statement} }}");
             let errors = check_source(&source);
             assert!(
-                errors
-                    .iter()
-                    .any(|d| matches!(d.code, ErrorCode::E0203 | ErrorCode::E0901)),
+                errors.iter().any(|d| matches!(d.code, ErrorCode::E0201)),
                 "{source}: {errors:?}"
             );
         }
@@ -57,15 +53,13 @@ fn validly_typed_non_bool_conditions_still_report_errors() {
             "{errors:?}"
         );
         assert!(
-            errors
-                .iter()
-                .any(|d| matches!(d.code, ErrorCode::E0203 | ErrorCode::E0901)),
+            errors.iter().any(|d| matches!(d.code, ErrorCode::E0201)),
             "{errors:?}"
         );
     }
     let errors = check_source("fn main() { missing(); if 1 {} }");
     assert!(
-        errors.iter().any(|d| d.code == ErrorCode::E0203),
+        errors.iter().any(|d| d.code == ErrorCode::E0201),
         "{errors:?}"
     );
 }

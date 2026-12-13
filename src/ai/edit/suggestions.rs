@@ -262,6 +262,7 @@ mod tests {
             }],
             undetermined: false,
             invalid_join: false,
+            purity_obligation: false,
         }
     }
 

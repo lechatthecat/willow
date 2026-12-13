@@ -596,7 +596,7 @@ fn ctor_refs_25_a_reference_on_a_memberwise_constructor_is_rejected() {
         "class Plain { pub v: i64; }\n\
          fn main() { let mut s = 3; let p = new Plain(&s); println(p.v); }\n",
         &[
-            "error[E1703]",
+            "error[E1702]",
             "unexpected reference argument",
             "parameter expects `i64`, not `& i64`",
         ],
@@ -614,7 +614,7 @@ fn ctor_refs_26_a_reference_on_a_by_value_parameter_is_rejected() {
          }\n\
          fn main() { let mut s = 41; let c = new Counter(&s); println(c.start); }\n",
         &[
-            "error[E1703]",
+            "error[E1702]",
             "unexpected reference argument",
             "parameter expects `i64`, not `& i64`",
         ],
@@ -651,7 +651,7 @@ fn ctor_refs_28_an_immutable_local_cannot_be_passed_as_mut() {
          }\n\
          fn main() { let s = 41; let c = new Counter(&mut s); println(c.start); }\n",
         &[
-            "error[E1701]",
+            "error[E0301]",
             "cannot pass immutable variable `s` as `&mut`",
             "declared immutable here",
         ],
@@ -687,7 +687,7 @@ fn ctor_refs_30_a_reference_of_the_wrong_type_is_rejected() {
          }\n\
          fn main() { let mut s = 4.5; let c = new Counter(&mut s); println(c.start); }\n",
         &[
-            "error[E1705]",
+            "error[E0201]",
             "reference argument type mismatch",
             "found `f64`",
         ],
@@ -708,7 +708,7 @@ fn ctor_refs_31_a_reference_on_a_by_value_base_parameter_is_rejected() {
         \x20   pub init(self, balance: &mut i64) { super.init(&mut balance); self.entries = 1; }\n\
          }\n\
          fn main() { let mut t = 5; let j = new Journal(&mut t); println(j.opening); }\n",
-        &["error[E1703]", "unexpected reference argument"],
+        &["error[E1702]", "unexpected reference argument"],
     );
 }
 

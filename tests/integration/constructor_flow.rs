@@ -326,13 +326,13 @@ fn constructor_self_use_crash_shapes_are_rejected() {
             format!(
                 "{INNER} class C {{ i: Inner; init(self) {{ println(self.i.get()); self.i = new Inner(1); }} }} fn main() {{ let c = new C(); }}"
             ),
-            ["error[E0852]", "field `i` is read before it is assigned"],
+            ["error[E0842]", "field `i` is read before it is assigned"],
         ),
         (
             format!(
                 "{INNER} class C {{ i: Inner; init(self) {{ self.peek(); self.i = new Inner(1); }} fn peek(self) {{ println(self.i.get()); }} }} fn main() {{ let c = new C(); }}"
             ),
-            ["error[E0853]", "`self` is used before field `i` is assigned"],
+            ["error[E0842]", "`self` is used before field `i` is assigned"],
         ),
         (
             format!(
@@ -340,15 +340,15 @@ fn constructor_self_use_crash_shapes_are_rejected() {
                  class Sub extends Base {{ inner: Inner; pub init(self) {{ super.init(); self.inner = new Inner(7); }} \
                  pub override fn describe(self) -> i64 {{ return self.inner.get(); }} }} fn main() {{ println(new Sub().tag); }}"
             ),
-            ["error[E0853]", "field `inner` must be assigned before `super.init(...)`"],
+            ["error[E0842]", "field `inner` must be assigned before `super.init(...)`"],
         ),
         (
             "class S { s: String; init(self) { println(self.s.len()); self.s = \"x\"; } } fn main() { let s = new S(); }".to_string(),
-            ["error[E0852]", "field `s` is read before"],
+            ["error[E0842]", "field `s` is read before"],
         ),
         (
             "import std::collections::Array; class A { a: Array<i64>; init(self) { println(self.a[0]); self.a = [1]; } } fn main() { let a = new A(); }".to_string(),
-            ["error[E0852]", "field `a` is read before"],
+            ["error[E0842]", "field `a` is read before"],
         ),
     ];
     for (source, expected) in cases {
@@ -378,7 +378,7 @@ fn constructor_self_use_example_runs() {
     assert_compile_error_contains(
         &reordered,
         &[
-            "error[E0853]",
+            "error[E0842]",
             "field `side` must be assigned before `super.init(...)`",
             "base class `Shape`",
         ],
@@ -403,7 +403,7 @@ fn constructor_self_use_imported_escaping_base_requires_fields_first() {
         ],
         "main.wi",
     );
-    assert!(stderr.contains("E0853"), "{stderr}");
+    assert!(stderr.contains("E0842"), "{stderr}");
     assert!(
         stderr.contains("field `n` must be assigned before"),
         "{stderr}"

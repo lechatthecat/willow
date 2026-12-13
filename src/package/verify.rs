@@ -215,7 +215,7 @@ impl DiagnosticEmitter for VerificationDiagnostics {
         if diagnostic.severity == Severity::Error {
             let code = diagnostic.code.as_str();
             self.layout_error |= code == "E2011";
-            self.parse_error |= code.starts_with("E00") || code.starts_with("E01");
+            self.parse_error |= diagnostic.is_syntax_error();
             let location = diagnostic
                 .primary_span()
                 .and_then(|span| {

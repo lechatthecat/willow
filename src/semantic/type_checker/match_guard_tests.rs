@@ -20,15 +20,15 @@ fn guarded_arms_never_count_toward_exhaustiveness() {
         ),
         (
             "fn f(b: bool) -> i64 { return match b { true => 1, false if b => 2 }; } fn main() {}",
-            ErrorCode::E1207,
+            ErrorCode::E1202,
         ),
         (
             "fn f(n: i64) -> i64 { return match n { x if x > 0 => 1, 0 => 2 }; } fn main() {}",
-            ErrorCode::E1206,
+            ErrorCode::E1202,
         ),
         (
             "fn f(n: i64) -> i64 { return match n { _ if n > 0 => 1, 0 => 2 }; } fn main() {}",
-            ErrorCode::E1206,
+            ErrorCode::E1202,
         ),
         (
             "fn f(o: Option<i64>) -> i64 { return match o { Some(v) => v, None if true => 0 }; } fn main() {}",
@@ -57,7 +57,7 @@ fn guard_must_be_bool_and_sees_only_arm_bindings() {
     let source = "fn f(n: i64) -> i64 { return match n { x if x => 1, _ => 2 }; } fn main() {}";
     let errors = check_source(&format!("{OPTION}{source}"));
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert_eq!(errors[0].code, ErrorCode::E0203);
+    assert_eq!(errors[0].code, ErrorCode::E0201);
     assert!(
         errors[0]
             .message
@@ -149,15 +149,15 @@ fn if_let_pattern_type_errors_are_reported() {
     for (source, code) in [
         (
             "fn main() { let n = 3; if let true = n { println(n); } }",
-            ErrorCode::E1205,
+            ErrorCode::E0201,
         ),
         (
             "fn main() { let o: Option<i64> = None; if let Option::Nope(x) = o { println(x); } }",
-            ErrorCode::E1208,
+            ErrorCode::E0350,
         ),
         (
             "fn main() { let o: Option<i64> = None; while let Some(a, b) = o { break; } }",
-            ErrorCode::E1209,
+            ErrorCode::E0201,
         ),
     ] {
         assert!(
@@ -191,7 +191,7 @@ fn option_pattern_mismatch_diagnostics() {
                     format!("{OPTION} fn main() {{ let ch = Channel<i64>::new(); {body} }}");
                 let errors = check_source(&source);
                 assert_eq!(errors.len(), 1, "{source}: {errors:?}");
-                assert_eq!(errors[0].code, ErrorCode::E1205);
+                assert_eq!(errors[0].code, ErrorCode::E0201);
                 assert!(
                     errors[0].message.contains("expected `Option`, found `i64`"),
                     "{errors:?}"
@@ -249,7 +249,7 @@ fn option_pattern_repeated_mismatch_counts() {
         let source = format!("{OPTION} fn f(ch: Channel<i64>) {{ {body} }} fn main() {{}}");
         let errors = check_source(&source);
         assert_eq!(errors.len(), count);
-        assert!(errors.iter().all(|d| d.code == ErrorCode::E1205
+        assert!(errors.iter().all(|d| d.code == ErrorCode::E0201
             && d.message.contains("expected `Option`")
             && d.helps.len() == 1));
     }

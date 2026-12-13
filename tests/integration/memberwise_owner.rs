@@ -45,7 +45,7 @@ fn memberwise_owner_external_module_rejected() {
         let output = project.check("main.wi");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{expr}");
-        assert!(stderr.contains("E0501"), "{stderr}");
+        assert!(stderr.contains("E0402"), "{stderr}");
         assert!(
             stderr.contains("memberwise constructor initializes a private field"),
             "{stderr}"
@@ -63,7 +63,7 @@ fn memberwise_owner_same_short_name_is_not_owner() {
     let output = project.check("main.wi");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
-    assert!(stderr.contains("E0501"), "{stderr}");
+    assert!(stderr.contains("E0402"), "{stderr}");
 }
 
 #[test]

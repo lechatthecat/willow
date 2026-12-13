@@ -163,37 +163,37 @@ fn pattern_shape_errors_are_reported_once() {
         codes(
             "fn f(p: Option<(i64, i64)>) -> i64 { return match p { Some((a, a)) => a, None => 0 }; }"
         ),
-        [ErrorCode::E1210]
+        [ErrorCode::E0351]
     );
     // Duplicate binding in a tuple `let` and in a let-chain step.
     assert_eq!(
         codes("fn f() -> i64 { let (a, a) = (1, 2); return a; }"),
-        [ErrorCode::E1210]
+        [ErrorCode::E0351]
     );
     assert_eq!(
         codes(
             "fn f(o: Option<(i64, i64)>) -> i64 { if let Some((b, b)) = o { return b; } return 0; }"
         ),
-        [ErrorCode::E1210]
+        [ErrorCode::E0351]
     );
     // Unknown variant inside a nested payload.
     assert_eq!(
         codes(
             "fn f(o: Option<Shape>) -> i64 { return match o { Some(Shape::Square(_)) => 1, _ => 0 }; }"
         ),
-        [ErrorCode::E1208]
+        [ErrorCode::E0350]
     );
     // Wrong payload arity inside a nested payload.
     assert_eq!(
         codes(
             "fn f(o: Option<Shape>) -> i64 { return match o { Some(Shape::Rect(w)) => w, _ => 0 }; }"
         ),
-        [ErrorCode::E1209]
+        [ErrorCode::E0201]
     );
     // A bare variant on a payload that is no enum.
     assert_eq!(
         codes("fn f(o: Option<i64>) -> i64 { return match o { Some(Circle(r)) => r, _ => 0 }; }"),
-        [ErrorCode::E1205]
+        [ErrorCode::E0201]
     );
 }
 
@@ -207,17 +207,17 @@ fn let_chain_scoping_and_conditions() {
         "fn f(a: Option<i64>) -> i64 { if let Some(x) = a && x > 0 { return x; } else { return x; } }",
     );
     assert!(!found.is_empty(), "chain binding leaked into else");
-    // A non-bool condition step is E0203.
+    // A non-bool condition step is E0201.
     assert_eq!(
         codes("fn f(a: Option<i64>) -> i64 { if let Some(x) = a && x { return x; } return 0; }"),
-        [ErrorCode::E0203]
+        [ErrorCode::E0201]
     );
-    // A leading condition is a condition step too: E0203, not a pattern error.
+    // A leading condition is a condition step too: E0201, not a pattern error.
     for body in [
         "fn f(n: i64, o: Option<i64>) -> i64 { if n && let Some(x) = o { return x; } return 0; }",
         "fn f(n: i64, o: Option<i64>) -> i64 { while n && let Some(x) = o { return x; } return 0; }",
     ] {
-        assert_eq!(codes(body), [ErrorCode::E0203], "{body}");
+        assert_eq!(codes(body), [ErrorCode::E0201], "{body}");
     }
     assert_clean(
         "fn f(n: i64, o: Option<i64>) -> i64 { if n > 0 && let Some(x) = o && x < n { return x; } return 0; }",

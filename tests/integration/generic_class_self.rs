@@ -230,7 +230,7 @@ fn wrong_instantiation_rejected() {
     let errors = compile_error_stderr(&format!(
         "{DEFAULT} {CELL} fn main() {{ let x = new Cell<i64>(1).choose(new Cell<String>(\"x\")); }}"
     ));
-    assert!(errors.contains("E0704"), "{errors}");
+    assert!(errors.contains("E0201"), "{errors}");
 }
 
 #[test]
@@ -238,7 +238,7 @@ fn wrong_conformance_rejected() {
     let errors = compile_error_stderr(
         "interface P { fn me(self) -> Self; } class Other { } class Cell<T> implements P { pub value: T; pub fn me(self) -> Other { return new Other(); } } fn main() { let c = new Cell<i64>(1); }",
     );
-    assert!(errors.contains("E0417"), "{errors}");
+    assert!(errors.contains("E0201"), "{errors}");
 }
 
 #[test]
@@ -362,8 +362,8 @@ fn async_receiver_preserves_send_validation() {
     let errors = compile_error_stderr(
         "class Cell<T> { pub value: T; pub fn me(self) -> Cell<T> { return self; } } fn main() { let mut n = 0; let callback = || { n = n + 1; return n; }; let cell = new Cell<fn() -> i64>(callback); let c = spawn cell.me(); }",
     );
-    assert!(errors.contains("E2402"), "{errors}");
-    assert!(!errors.contains("E0704"), "{errors}");
+    assert!(errors.contains("E2408"), "{errors}");
+    assert!(!errors.contains("E0201"), "{errors}");
 }
 
 // Review regressions: access ownership must use the same specialization as self.
@@ -386,11 +386,7 @@ fn access_control_external_fields_and_calls_rejected() {
             let errors = compile_error_stderr(&format!(
                 "class Cell<T> {{ {visibility}value: T; pub init(self, value: T) {{ self.value = value; }} {visibility}fn read(self) -> T {{ return self.value; }} }} fn main() {{ let c = new Cell<i64>(1); {access} }}"
             ));
-            let code = if visibility.is_empty() {
-                "E0501"
-            } else {
-                "E0503"
-            };
+            let code = "E0402";
             assert!(errors.contains(code), "{errors}");
         }
     }
@@ -450,16 +446,14 @@ fn static_access_external_rejected() {
             "println(Cell<i64>::read());",
         ] {
             // Explicit arguments are supported for static calls; bare generic
-            // static fields outside their class remain unresolved (E0502).
+            // static fields outside their class remain unresolved (E0350).
             let errors = compile_error_stderr(&format!(
                 "class Cell<T> {{ {visibility}static mut n: i64 = 1; {visibility}static fn read() -> i64 {{ return Cell::n; }} }} fn main() {{ {access} }}"
             ));
             let code = if !access.contains("read") {
-                "E0502"
-            } else if visibility.is_empty() {
-                "E0501"
+                "E0350"
             } else {
-                "E0503"
+                "E0402"
             };
             assert!(errors.contains(code), "{errors}");
         }
@@ -471,16 +465,7 @@ fn static_access_external_rejected() {
             let errors = compile_error_stderr(&format!(
                 "class Other {{ {visibility}static mut n: i64 = 1; {visibility}static fn read() -> i64 {{ return Other::n; }} }} class Cell<T> {{ pub fn get(self) {{ {access} }} }} fn main() {{}}"
             ));
-            let code = if access.contains(" = ") {
-                // Static writes use E0419 for either visibility.
-                "E0419"
-            } else if !visibility.is_empty() {
-                "E0503"
-            } else if access.contains("read") {
-                "E0501"
-            } else {
-                "E0419"
-            };
+            let code = "E0402";
             assert!(errors.contains(code), "{errors}");
         }
     }
@@ -492,11 +477,7 @@ fn static_access_unrelated_class_rejected() {
         let errors = compile_error_stderr(&format!(
             "class Other {{ {visibility}static n: i64 = 1; }} class Cell<T> {{ pub fn get(self) -> i64 {{ return Other::n; }} }} fn main() {{}}"
         ));
-        let code = if visibility.is_empty() {
-            "E0419"
-        } else {
-            "E0503"
-        };
+        let code = "E0402";
         assert!(errors.contains(code), "{errors}");
     }
 }

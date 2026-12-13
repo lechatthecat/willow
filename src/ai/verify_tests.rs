@@ -399,6 +399,7 @@ fn semantic_verify_diagnostic_sort_and_e2604() {
     b.diagnostics.push(DiagnosticFact {
         undetermined: false,
         invalid_join: false,
+        purity_obligation: false,
         code: "E2604".into(),
         severity: "error".into(),
         message: "lock".into(),

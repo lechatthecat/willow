@@ -204,7 +204,7 @@ fn purity_spelling_inheritance_and_combinations() {
             );
             let errors = check_source(&source);
             assert_eq!(
-                errors.iter().any(|d| d.code == ErrorCode::E2620),
+                errors.iter().any(|d| d.code == ErrorCode::E2610),
                 body.contains("println"),
                 "{source}: {errors:?}"
             );
@@ -227,7 +227,7 @@ fn purity_spelling_inheritance_and_combinations() {
         let source = format!("{attribute} fn f() {{println(1);}} fn main() {{}}");
         let errors = check_source(&source);
         assert_eq!(
-            errors.iter().filter(|d| d.code == ErrorCode::E2620).count(),
+            errors.iter().filter(|d| d.code == ErrorCode::E2610).count(),
             1,
             "{errors:?}"
         );
@@ -253,7 +253,7 @@ fn purity_spelling_verified_body_gate() {
     ] {
         for (body, expected) in [
             ("return x;", None),
-            ("println(x); return x;", Some(ErrorCode::E2620)),
+            ("println(x); return x;", Some(ErrorCode::E2610)),
             ("return x+1;", Some(ErrorCode::E2630)),
         ] {
             let source =

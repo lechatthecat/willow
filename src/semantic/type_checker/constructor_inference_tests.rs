@@ -15,12 +15,12 @@ fn errors(body: &str) -> (String, Vec<Diagnostic>) {
 fn constructor_inference_missing_parameters() {
     // Qualified/shorthand forms and independent expression boundaries.
     for (constructor, code, missing) in [
-        ("Ok(0)", ErrorCode::E1803, "error type `E`"),
-        ("Err(0)", ErrorCode::E1803, "success type `T`"),
-        ("Result::Ok(0)", ErrorCode::E1803, "error type `E`"),
-        ("Result::Err(0)", ErrorCode::E1803, "success type `T`"),
-        ("Option::None", ErrorCode::E1801, "type parameter `T`"),
-        ("None", ErrorCode::E1801, "type parameter `T`"),
+        ("Ok(0)", ErrorCode::E1001, "error type `E`"),
+        ("Err(0)", ErrorCode::E1001, "success type `T`"),
+        ("Result::Ok(0)", ErrorCode::E1001, "error type `E`"),
+        ("Result::Err(0)", ErrorCode::E1001, "success type `T`"),
+        ("Option::None", ErrorCode::E1001, "type parameter `T`"),
+        ("None", ErrorCode::E1001, "type parameter `T`"),
     ] {
         for context in [
             format!("let x = {constructor};"),
@@ -49,7 +49,7 @@ fn constructor_inference_no_void_string_cascade() {
         r#"fn main() { match Ok(0) { Ok(v) => println(v), Err(e) => println("fail " + e), } }"#,
     );
     assert_eq!(ds.len(), 1, "{ds:?}");
-    assert_eq!(ds[0].code, ErrorCode::E1803);
+    assert_eq!(ds[0].code, ErrorCode::E1001);
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn constructor_inference_diagnostic_counts_scale() {
         let checks = CONSTRUCTOR_INFERENCE_CHECKS.with(|checks| checks.get());
         assert_eq!(checks, n);
         assert_eq!(ds.len(), n);
-        assert!(ds.iter().all(|d| d.code == ErrorCode::E1803));
+        assert!(ds.iter().all(|d| d.code == ErrorCode::E1001));
     }
 }
 
@@ -128,7 +128,7 @@ fn constructor_inference_nested_and_invalid_payloads() {
     ] {
         let (_, ds) = errors(&format!("fn main() {{ {body} }}"));
         assert!(!ds.is_empty());
-        assert!(ds.iter().all(|d| d.code == ErrorCode::E1803), "{ds:?}");
+        assert!(ds.iter().all(|d| d.code == ErrorCode::E1001), "{ds:?}");
     }
     for expr in ["Ok()", "Result::Err()", "Option::Some()", "Ok(missing)"] {
         let (_, ds) = errors(&format!("fn main() {{ let x = {expr}; }}"));

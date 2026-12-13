@@ -70,7 +70,11 @@ impl AccessReason {
                 "transfer data independent of the input, including any referenced elements; a read-only alias does not grant writable ownership",
             ),
         };
-        TypeChecker::error_at(ErrorCode::E1701, message, span, label)
+        let code = match self {
+            Self::Store | Self::Transfer | Self::UnprovenCall => ErrorCode::E2408,
+            _ => ErrorCode::E0301,
+        };
+        TypeChecker::error_at(code, message, span, label)
             .with_label(Label::secondary(origin, "array parameter is read-only"))
             .with_help(help)
             .with_undetermined(self == Self::UnprovenCall)
@@ -229,7 +233,9 @@ impl TypeChecker {
     }
 
     pub(super) fn record_array_access(&mut self, expr: &Expr, ty: &Type) {
-        if !self.local.array_access.active {
+        if !self.local.array_access.active || Self::is_error_type(ty) {
+            // A failed expression cannot provide evidence of an additional
+            // read-only escape. Its checked children keep their own findings.
             return;
         }
         // Contextual rechecks may refine a type; unchanged checks add no edges.

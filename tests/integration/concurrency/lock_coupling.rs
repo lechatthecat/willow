@@ -179,10 +179,10 @@ fn lock_coupling_static_restrictions_preserve_wait_order_and_loans() {
         ("lock walk a as n { helper(); }", "E2604"),
         ("lock walk a as n { lock b as m {} }", "E2605"),
         ("lock b as m { lock walk a as n { break; } }", "E2605"),
-        ("lock walk a as n, b as m { break; }", "E2601"),
-        ("lock walk read r as n { break; }", "E2601"),
-        ("lock walk pick(a) as n { break; }", "E2601"),
-        ("lock walk a as a { break; }", "E2601"),
+        ("lock walk a as n, b as m { break; }", "E0102"),
+        ("lock walk read r as n { break; }", "E0102"),
+        ("lock walk pick(a) as n { break; }", "E0102"),
+        ("lock walk a as a { break; }", "E0102"),
         ("lock walk a as n { n = 2; break; }", "E0301"),
     ] {
         let source = format!(

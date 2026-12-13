@@ -15,9 +15,6 @@ fn check_items(items: &str, body: &str, expected_missing: &[&str]) {
     let errors = check_source(&source);
     let mut missing = Vec::new();
     for error in &errors {
-        if body.contains("let f =") && error.code == ErrorCode::E1002 {
-            continue;
-        }
         if body.contains("defer println(match") && error.code == ErrorCode::E0905 {
             continue;
         }
@@ -168,8 +165,8 @@ fn constructor_flow_expression_perspectives() {
 #[test]
 fn constructor_flow_try_propagation_stays_invalid() {
     for (value, expected) in [
-        ("Option::Some(1)", ErrorCode::E1807),
-        ("Result::Ok(1)", ErrorCode::E1807),
+        ("Option::Some(1)", ErrorCode::E0201),
+        ("Result::Ok(1)", ErrorCode::E0201),
     ] {
         let source =
             format!("class C {{ x: i64; init(self) {{ self.x = {value}?; }} }} fn main() {{}}");

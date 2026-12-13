@@ -160,7 +160,7 @@ pub struct ResolutionContext {
     imported_blocking_std_functions: ObservedMap<String, &'static str>,
     imported_output_functions: ObservedMap<String, OutputBuiltin>,
     imported_std_functions: ObservedMap<String, (String, String)>,
-    /// Enforce the Send/Sync async checks (E2402-E2405). Compiler entry points
+    /// Enforce the Send/Sync async checks (E2402). Compiler entry points
     /// always enable these; direct checker tests can isolate individual rules.
     enforce_send_sync: bool,
     /// Whole-program instance-field reassignments. The driver
@@ -272,7 +272,7 @@ pub struct TypeChecker {
     /// slots out. An empty vector denotes a non-capturing
     /// lambda; an absent entry is a missing required fact at lowering.
     pub lambda_captures: IdMap<ExprId, Vec<LambdaCapture>>,
-    /// Canonical names of every class already labelled by an E0426 class
+    /// Canonical names of every class already labelled by an E0423 class
     /// `extends` cycle diagnostic. Each member of a cycle discovers the same
     /// cycle from its own declaration; the first one in declaration order
     /// reports it and the rest stay silent.
@@ -726,7 +726,8 @@ impl TypeChecker {
         if let Type::Named(name) = ty
             && self.generics.classes.contains_key(name)
         {
-            self.generic_error(
+            self.generic_error_with_code(
+                ErrorCode::E1001,
                 span,
                 format!("generic class `{name}` requires explicit type arguments"),
             );
@@ -814,7 +815,7 @@ impl TypeChecker {
                     self.push(
                         Diagnostic::new(
                             Severity::Error,
-                            ErrorCode::E0201,
+                            ErrorCode::E1001,
                             format!("type `{name}` expects type arguments"),
                         )
                         .with_label(Label::primary(span, "missing type arguments")),
@@ -901,7 +902,11 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0201,
+                    if args.is_empty() {
+                        ErrorCode::E1001
+                    } else {
+                        ErrorCode::E0201
+                    },
                     format!(
                         "`{source_name}` expects {expected} type argument{}, got {}",
                         if expected == 1 { "" } else { "s" },
@@ -1228,7 +1233,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0807,
+                        ErrorCode::E0201,
                         format!(
                             "select case requires a `Channel<T>`, found `{}`",
                             self.diagnostic_type_name(ch_ty)
@@ -1236,7 +1241,7 @@ impl TypeChecker {
                     )
                     .with_label(Label::primary(span, "not a channel")),
                 );
-                Cow::Owned(Type::Void)
+                Cow::Owned(Self::error_type())
             }
         }
     }
@@ -1751,7 +1756,7 @@ impl TypeChecker {
                     let diag = if self.symbols.lookup_module(name).is_some() {
                         Diagnostic::new(
                             Severity::Error,
-                            ErrorCode::E0350,
+                            ErrorCode::E0835,
                             format!("`{name}` is a module, not a type"),
                         )
                         .with_label(Label::primary(span, "module used as a type"))
@@ -1761,7 +1766,7 @@ impl TypeChecker {
                     } else if let Some(arguments) = missing_builtin_type_arguments(name) {
                         Diagnostic::new(
                             Severity::Error,
-                            ErrorCode::E0201,
+                            ErrorCode::E1001,
                             format!("type `{name}` requires type arguments"),
                         )
                         .with_label(Label::primary(span, "missing type arguments"))
@@ -1864,7 +1869,7 @@ impl TypeChecker {
                 .join(", ");
             Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0201,
+                ErrorCode::E1001,
                 format!(
                     "{kind} `{name}` expects {expected} type argument{}, but none were given",
                     plural(expected)
@@ -1920,7 +1925,7 @@ impl TypeChecker {
             return Some(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0202,
+                    ErrorCode::E1001,
                     format!("cannot infer type arguments for `{name}::{}`", call.method),
                 )
                 .with_label(Label::primary(span, "type annotation required"))
@@ -1960,13 +1965,13 @@ impl TypeChecker {
         let var_label = if var == "_" { "x" } else { var };
         let (code, message, label, hint) = match (B::from_name(name), variant, args.as_slice()) {
             (Some(B::Option), "None", [Type::Void]) => (
-                ErrorCode::E1801,
+                ErrorCode::E1001,
                 "cannot infer type parameter `T` for `Option::None`".to_string(),
                 "type annotation required",
                 format!("add a type annotation, e.g. `let {var_label}: Option<i64> = ...;`"),
             ),
             (Some(B::Result), "Ok", [_, Type::Void]) => (
-                ErrorCode::E1803,
+                ErrorCode::E1001,
                 "cannot infer error type `E` for `Result::Ok`".to_string(),
                 "error type is unknown",
                 format!(
@@ -1974,7 +1979,7 @@ impl TypeChecker {
                 ),
             ),
             (Some(B::Result), "Err", [Type::Void, _]) => (
-                ErrorCode::E1803,
+                ErrorCode::E1001,
                 "cannot infer success type `T` for `Result::Err`".to_string(),
                 "success type is unknown",
                 format!(
@@ -2353,14 +2358,6 @@ impl TypeChecker {
         None
     }
 
-    fn type_mismatch_error_code(&self, expected: &Type, actual: &Type) -> ErrorCode {
-        if self.is_class_type(expected) && self.is_class_type(actual) {
-            ErrorCode::E0704
-        } else {
-            ErrorCode::E0201
-        }
-    }
-
     fn is_class_type(&self, ty: &Type) -> bool {
         match ty {
             Type::Named(name) => self.symbols.lookup_class(name).is_some(),
@@ -2468,7 +2465,7 @@ impl TypeChecker {
         span: Span,
         value: &Expr,
     ) {
-        let code = self.type_mismatch_error_code(expected, found);
+        let code = ErrorCode::E0201;
         let diagnostic = self.type_mismatch_diagnostic(code, expected, found, span);
         self.push(self.with_task_join_help(diagnostic, expected, found, value));
     }
@@ -2506,10 +2503,9 @@ impl TypeChecker {
         diagnostic.with_help(help)
     }
 
-    /// [`Self::push_type_mismatch_with_code`] with the code chosen by
-    /// [`Self::type_mismatch_error_code`].
+    /// Report an ordinary type compatibility violation.
     fn push_type_mismatch(&mut self, expected: &Type, found: &Type, span: Span) {
-        let code = self.type_mismatch_error_code(expected, found);
+        let code = ErrorCode::E0201;
         self.push_type_mismatch_with_code(code, expected, found, span);
     }
 
@@ -2524,7 +2520,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0203,
+                    ErrorCode::E0201,
                     format!("condition must be `bool`, found `{found}`"),
                 )
                 .with_label(Label::primary(

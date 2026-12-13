@@ -27,7 +27,7 @@ fn unresolved_map_captures_return_diagnostics_without_panicking() {
         let errors = diagnostics(body);
         assert!(
             errors.iter().any(|d| d.severity == Severity::Error
-                && d.code == ErrorCode::E0201
+                && d.code == ErrorCode::E1001
                 && d.message.contains("cannot capture a map")),
             "{body}: {errors:?}"
         );

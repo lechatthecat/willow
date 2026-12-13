@@ -2244,7 +2244,7 @@ mod tests {
         for retained_operation in ["sink(value);", "let saved = || value[0];"] {
             for (boundary, code) in [
                 ("let owned = Mutex::new(value);", "E2408"),
-                ("let task = spawn consume(value); task.join();", "E2402"),
+                ("let task = spawn consume(value); task.join();", "E2408"),
             ] {
                 let f = Fixture::new();
                 let mut warm = AnalysisRevision::default();
@@ -2340,7 +2340,7 @@ mod tests {
                 let loans: Vec<_> = incremental_diagnostics
                     .0
                     .iter()
-                    .filter(|d| d["code"] == "E2402")
+                    .filter(|d| d["code"] == "E2408" && d.get("task_loan_origin").is_some())
                     .collect();
                 assert_eq!(loans.len(), 1, "{:?}", incremental_diagnostics.0);
                 let text = serde_json::to_string(loans[0]).unwrap();
@@ -2390,7 +2390,7 @@ mod tests {
                     let loan = incremental_diagnostics
                         .0
                         .iter()
-                        .find(|d| d["code"] == "E2402")
+                        .find(|d| d["code"] == "E2408" && d.get("task_loan_origin").is_some())
                         .unwrap();
                     assert!(
                         loan["labels"]

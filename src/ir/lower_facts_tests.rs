@@ -281,7 +281,7 @@ fn semantic_facts_reference_places_twenty_four_perspectives() {
                 let (_, errors) =
                     lower_program_with(&program, &SemanticFacts::from_checker(&checker));
                 assert!(
-                    errors.iter().any(|error| error.code == ErrorCode::E0890),
+                    errors.iter().any(|error| error.code == ErrorCode::E0800),
                     "strict check lost: {source}: {errors:?}"
                 );
             }

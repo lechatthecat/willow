@@ -220,8 +220,12 @@ fn provider_signature_wrong_importer_type_is_rejected() {
     let compiled = project.compile("main.wi");
     let error = String::from_utf8_lossy(&compiled.stderr);
     assert!(!compiled.status.success());
-    assert!(error.contains("E0704"), "{error}");
-    assert!(!error.contains("E0416"), "{error}");
+    assert!(error.contains("E0201"), "{error}");
+    assert_eq!(error.matches("error[").count(), 1, "{error}");
+    assert!(
+        error.contains("expected `util::Payload`, found `Payload`"),
+        "{error}"
+    );
 }
 
 #[test]

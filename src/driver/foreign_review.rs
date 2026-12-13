@@ -81,8 +81,9 @@ pub(super) fn apply<'a>(
         symbol.apply_review(valid);
         if !valid && symbol.has_assumptions() {
             use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity};
-            let mut diagnostic = Diagnostic::new(Severity::Error, ErrorCode::E2612,
+            let mut diagnostic = Diagnostic::new(Severity::Error, ErrorCode::E2610,
                 format!("rust_nonblocking_review_required: external assumptions for `{}` are inactive", symbol.willow_function))
+                .with_undetermined(true)
                 .with_help("Review the current sources and dependencies with `willow query rust-bridge --format json`; explicitly update rust-review.toml. No claim is effective until the review is current.");
             if let Some(error) = &inspection_error {
                 diagnostic = diagnostic.with_note(error.clone());

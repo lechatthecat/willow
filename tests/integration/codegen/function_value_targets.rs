@@ -24,8 +24,8 @@ fn rejected_e1012(name: &str, files: &[(&str, &str)]) -> String {
     let project = TestProject::new(name, files);
     let output = project.compile("main.wi");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(!output.status.success(), "{name}: expected E1012");
-    assert!(stderr.contains("error[E1012]"), "{name}: {stderr}");
+    assert!(!output.status.success(), "{name}: expected E1001");
+    assert!(stderr.contains("error[E1001]"), "{name}: {stderr}");
     assert!(!stderr.contains("E0800"), "{name}: {stderr}");
     stderr
 }

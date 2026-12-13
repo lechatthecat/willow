@@ -695,8 +695,8 @@ fn main() {
 }
 
 /// The two native-blocking cells came in with the same type coverage. They are
-/// single runtime calls with no critical section, which is exactly why they are
-/// callable from a SYNCHRONOUS function while a `lock` is not (E2603).
+/// single runtime calls with no critical section. Both cells and lexical locks
+/// are callable from ordinary functions.
 #[test]
 fn lir_locks_21_blocking_cells_are_callable_from_sync_code() {
     assert_locks(

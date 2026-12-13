@@ -19,7 +19,7 @@ use super::*;
 // 14. RwLock<i64> read/write with numbers.
 // 15. Mutex::new wrong arg count rejected.
 // 16. Explicit type arg mismatch rejected.
-// 17. Unknown Mutex method rejected (E0806).
+// 17. Unknown Mutex method rejected (E0350).
 // 18. RwLock has no get/set (only read/write) — unknown method rejected.
 // 19. Compiler-known with no import.
 // 20. Multiple independent locks.
@@ -171,7 +171,7 @@ fn test_mutex_explicit_type_arg_mismatch_rejected() {
 fn test_mutex_unknown_method_rejected() {
     assert_compile_error_contains(
         "fn main() { let m = Mutex::new(0); m.lock(); }\n",
-        &["error[E0806]", "no method `lock`"],
+        &["error[E0350]", "no method `lock`"],
     );
 }
 
@@ -179,7 +179,7 @@ fn test_mutex_unknown_method_rejected() {
 fn test_rwlock_has_no_get() {
     assert_compile_error_contains(
         "fn main() { let r = RwLock::new(0); r.get(); }\n",
-        &["error[E0806]", "no method `get`"],
+        &["error[E0350]", "no method `get`"],
     );
 }
 
@@ -686,7 +686,7 @@ fn main() {
     let value = await 1;
 }
 "#,
-        &["error[E0817]", "`await` has been removed"],
+        &["error[E0102]", "`await` has been removed"],
     );
 }
 

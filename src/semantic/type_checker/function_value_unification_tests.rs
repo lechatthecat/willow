@@ -157,7 +157,7 @@ fn the_separate_closure_spelling_is_gone() {
     let (_, errors) = crate::parser::Parser::new(tokens).parse();
     let error = errors
         .iter()
-        .find(|e| e.code == ErrorCode::E0107)
+        .find(|e| e.code == ErrorCode::E0102)
         .unwrap_or_else(|| panic!("{errors:?}"));
     assert!(
         error

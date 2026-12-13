@@ -114,13 +114,13 @@ pub(super) struct BodyState {
     /// Unique, synchronous calls back to the current callable.
     pub(super) recursive_calls: IdSet<ExprId>,
     /// Set while checking a `static fn` body — `self` is unavailable there
-    /// (static member support §9.2 → E0831).
+    /// (static member support §9.2 → E0550).
     pub(super) in_static_method: bool,
     /// Set while checking a `static` property initializer — `self` is unavailable
-    /// there (static member support §10.3 → E0837).
+    /// there (static member support §10.3 → E0550).
     pub(super) in_static_initializer: bool,
     /// Set while checking an `init(...)` constructor body — `return <value>` is
-    /// rejected (constructor support §8 → E0841).
+    /// rejected (constructor support §8 → E0102).
     pub(super) in_constructor: bool,
     /// The function-like body currently being checked. A lambda is its own
     /// callable: body queries provide its contextual identity; standalone
@@ -1542,7 +1542,7 @@ mod tests {
             checker
                 .errors
                 .iter()
-                .filter(|error| error.code == ErrorCode::E2001)
+                .filter(|error| error.code == ErrorCode::E0350 && error.message.contains("`Array`"))
                 .count(),
             1
         );
@@ -1550,7 +1550,7 @@ mod tests {
             checker
                 .errors
                 .iter()
-                .filter(|error| error.code == ErrorCode::E2002)
+                .filter(|error| error.code == ErrorCode::E0350 && error.message.contains("`Map`"))
                 .count(),
             1
         );
@@ -1561,17 +1561,17 @@ mod tests {
         for (source, code, expected) in [
             (
                 "fn len(xs: Array<i64>) -> i64 { return 0; }",
-                ErrorCode::E2001,
+                ErrorCode::E0350,
                 "Array<i64>",
             ),
             (
                 "class C { pub init(self, xs: Array<i64>) {} }",
-                ErrorCode::E2001,
+                ErrorCode::E0350,
                 "Array<i64>",
             ),
             (
                 "class C { pub fn get(self, xs: Map<i64, i64>) {} }",
-                ErrorCode::E2002,
+                ErrorCode::E0350,
                 "Map<i64, i64>",
             ),
         ] {

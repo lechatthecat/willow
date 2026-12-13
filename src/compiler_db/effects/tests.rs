@@ -1597,7 +1597,7 @@ fn effect_contract_imported_proofs_require_current_verification() {
         let expected = match mode {
             "current" => None,
             "waiting" => Some(ErrorCode::E2610),
-            _ => Some(ErrorCode::E2612),
+            _ => Some(ErrorCode::E2610),
         };
         if let Some(code) = expected {
             assert!(codes.contains(&code), "{mode}: {:?}", checker.errors);

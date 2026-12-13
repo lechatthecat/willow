@@ -6,7 +6,7 @@
 //
 // Only loops OUTSIDE the arm count: a `break` of a loop written inside the arm
 // ends that inner loop, and the arm then falls through to its end with no
-// value (E1201).
+// value (E0201).
 
 import std::collections::Array;
 

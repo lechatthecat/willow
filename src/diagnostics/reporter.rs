@@ -500,7 +500,7 @@ mod multiline_label_tests {
                     "        work();\n".repeat(n)
                 );
                 let map = SourceMap::new("private.wi", &source);
-                let d = Diagnostic::new(Severity::Error, ErrorCode::E0501, "private").with_label(
+                let d = Diagnostic::new(Severity::Error, ErrorCode::E0402, "private").with_label(
                     Label::secondary(Span::new(4, source.len(), 1, 5), "defined here"),
                 );
                 let mut output = vec![];

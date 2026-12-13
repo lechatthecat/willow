@@ -40,7 +40,7 @@
 //!  18. a module chain (`Rect extends Sized`) extended under a same-named
 //!      local class
 //!  19. an aliased direct import of the module class still works
-//!  20. a local class extending its own short name is a genuine ring (E0426),
+//!  20. a local class extending its own short name is a genuine ring (E0423),
 //!      module import or not
 //!  21. the same-named local subclass builds in release mode
 //!  22. the runnable example prints what it documents
@@ -297,7 +297,7 @@ fn short_name_20_extending_the_own_short_name_is_still_a_ring() {
         ],
         "main.wi",
     );
-    assert!(stderr.contains("error[E0426]"), "{stderr}");
+    assert!(stderr.contains("error[E0423]"), "{stderr}");
     assert!(!stderr.contains("E0800"), "{stderr}");
     assert!(stderr.contains("aborting due to 1 error"), "{stderr}");
 }

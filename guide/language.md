@@ -25,7 +25,7 @@ fn main() {
 ```
 
 Objects are created with `new`, as in `new User(args...)` or
-`new model::Box<i64>(...)`; `User(args...)` without `new` is error E0843. Enum
+`new model::Box<i64>(...)`; `User(args...)` without `new` is error E0102. Enum
 variants, static factories, functions and callable values are called without
 `new`, even when a function or local callable is named like a class.
 
@@ -135,7 +135,7 @@ when the import is already present. If a user module has that name, use the
 alias form above and choose an unused alias. The same guidance applies when
 referencing a function as a value. These module builtins have no standalone address;
 after resolving the name, wrap the call in a typed lambda when a callback is
-needed, for example `|n: i64| std_env::arg(n)`. E1012 supplies that guidance.
+needed, for example `|n: i64| std_env::arg(n)`. E1001 supplies that guidance.
 User-defined module functions can be referenced directly as values.
 Imports are local to each source file.
 `std::io::print` and `std::io::println` retain their direct qualified spelling.
@@ -204,7 +204,7 @@ cancellation as a result. Join and channel operations can also be selected with
 diagnostics; there is no compatibility mode.
 
 The statement `spawn f(args);` detaches the task without a warning. A spawned
-task bound to a local that is never read is warning W0803. See the
+task bound to a local that is never read is warning W0802. See the
 [task example](../example/spawn_await.wi) and the
 [same-task call example](../example/same_task_await.wi).
 

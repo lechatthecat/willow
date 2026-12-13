@@ -980,9 +980,13 @@ fn append_diagnostic_uncertainty(
     let mut contract_diagnostic_positions = Vec::new();
     for (side, baseline) in [("base", old), ("target", new)] {
         for diagnostic in &baseline.diagnostics {
-            if diagnostic.severity == "error" && diagnostic.code != "E2610" {
+            if diagnostic.severity == "error"
+                && !(diagnostic.code == "E2610"
+                    && !diagnostic.purity_obligation
+                    && !diagnostic.undetermined)
+            {
                 if diagnostic.code == "E2630"
-                    || (diagnostic.code == "E2620" && !diagnostic.undetermined)
+                    || (diagnostic.purity_obligation && !diagnostic.undetermined)
                 {
                     contract_diagnostic_positions.push(uncertainty.len());
                 }
@@ -1181,7 +1185,7 @@ fn compare_keys(
         .diagnostics
         .iter()
         .chain(&new.diagnostics)
-        .filter(|d| d.code == "E2610")
+        .filter(|d| d.code == "E2610" && !d.purity_obligation && !d.undetermined)
         .count();
     let contract_diagnostic_positions = append_diagnostic_uncertainty(&mut uncertainty, old, new);
     let status = if legacy.complete && uncertainty.is_empty() {
@@ -1243,8 +1247,12 @@ pub fn verify(options: &Options) -> Result<SemanticDiff> {
             base: old.to_vec(),
             target: new.to_vec(),
         });
-        report.summary.contract_violations =
-            Some(old.iter().chain(new).filter(|d| d.code == "E2610").count());
+        report.summary.contract_violations = Some(
+            old.iter()
+                .chain(new)
+                .filter(|d| d.code == "E2610" && !d.purity_obligation && !d.undetermined)
+                .count(),
+        );
         report
     };
     let base_analysis = resolve_entry(options, &before).and_then(|entry| {

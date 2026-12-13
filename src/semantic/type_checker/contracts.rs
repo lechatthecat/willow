@@ -7,7 +7,7 @@ use crate::semantic::symbols::VarInfo;
 impl TypeChecker {
     fn contract_error(&mut self, span: Span, message: &str) {
         self.push(
-            Diagnostic::new(Severity::Error, ErrorCode::E0204, message)
+            Diagnostic::new(Severity::Error, ErrorCode::E2631, message)
                 .with_label(Label::primary(span, "invalid contract expression")),
         );
     }

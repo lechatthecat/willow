@@ -143,7 +143,7 @@ fn main() {
     assert_eq!(out, "99\n");
 }
 
-// Perspective 10: an unknown item in a known module reports E2006.
+// Perspective 10: an unknown item in a known module reports E0350.
 #[test]
 fn test_std_unknown_item_reports_e2006() {
     assert_compile_error_contains(
@@ -151,7 +151,7 @@ fn test_std_unknown_item_reports_e2006() {
 import std::collections::Vec;
 fn main() { println(1); }
 "#,
-        &["error[E2006]", "no item `Vec` in `std::collections`"],
+        &["error[E0350]", "no item `Vec` in `std::collections`"],
     );
 }
 
@@ -163,7 +163,7 @@ fn test_std_unknown_item_suggests_nearest() {
 import std::collections::Aray;
 fn main() { println(1); }
 "#,
-        &["error[E2006]", "did you mean `Array`?"],
+        &["error[E0350]", "did you mean `Array`?"],
     );
 }
 
@@ -175,11 +175,11 @@ fn test_std_unknown_item_lists_available() {
 import std::io::flush;
 fn main() { println(1); }
 "#,
-        &["error[E2006]", "available items:"],
+        &["error[E0350]", "available items:"],
     );
 }
 
-// Perspective 13: an unknown std module reports E2007.
+// Perspective 13: an unknown std module reports E0350.
 #[test]
 fn test_std_unknown_module_reports_e2007() {
     assert_compile_error_contains(
@@ -187,7 +187,7 @@ fn test_std_unknown_module_reports_e2007() {
 import std::networking::Socket;
 fn main() { println(1); }
 "#,
-        &["error[E2007]", "unknown std module `networking`"],
+        &["error[E0350]", "unknown std module `networking`"],
     );
 }
 
@@ -199,7 +199,7 @@ fn test_std_unknown_module_suggests_nearest() {
 import std::collection::Array;
 fn main() { println(1); }
 "#,
-        &["error[E2007]", "did you mean `std::collections`?"],
+        &["error[E0350]", "did you mean `std::collections`?"],
     );
 }
 
@@ -215,7 +215,7 @@ fn main() { println(1); }
     );
 }
 
-// Perspective 16: a too-deep std path reports E2007.
+// Perspective 16: a too-deep std path reports E0350.
 #[test]
 fn test_std_too_deep_path_reports_e2007() {
     assert_compile_error_contains(
@@ -223,11 +223,11 @@ fn test_std_too_deep_path_reports_e2007() {
 import std::collections::Array::extra;
 fn main() { println(1); }
 "#,
-        &["error[E2007]", "not a valid std import path"],
+        &["error[E0102]", "not a valid std import path"],
     );
 }
 
-// Perspective 17: an unknown module on a two-segment path also reports E2007.
+// Perspective 17: an unknown module on a two-segment path also reports E0102.
 #[test]
 fn test_std_unknown_module_two_segments_reports_e2007() {
     assert_compile_error_contains(
@@ -235,7 +235,7 @@ fn test_std_unknown_module_two_segments_reports_e2007() {
 import std::bogus;
 fn main() { println(1); }
 "#,
-        &["error[E2007]", "unknown std module `bogus`"],
+        &["error[E0350]", "unknown std module `bogus`"],
     );
 }
 
@@ -261,7 +261,7 @@ fn test_std_dotted_import_is_rejected() {
 import std.io.println;
 fn main() {}
 "#,
-        &["error[E0101]"],
+        &["error[E0102]"],
     );
 }
 
@@ -320,17 +320,17 @@ fn main() {
     assert_eq!(out, "2\n1\n");
 }
 
-// Perspective 22: E2005, E2006, and E2007 are distinct diagnostic codes.
+// Perspective 22: E2005, E0350, and E0350 are distinct diagnostic codes.
 #[test]
 fn test_std_import_diagnostic_codes_are_distinct() {
     assert_compile_error_contains("import std;\nfn main() {}\n", &["error[E2005]"]);
     assert_compile_error_contains(
         "import std::collections::Nope;\nfn main() {}\n",
-        &["error[E2006]"],
+        &["error[E0350]"],
     );
     assert_compile_error_contains(
         "import std::nope::Thing;\nfn main() {}\n",
-        &["error[E2007]"],
+        &["error[E0350]"],
     );
 }
 
@@ -392,7 +392,7 @@ fn main() {
     println(xs.len());
 }
 "#,
-        &["error[E2001]", "import std::collections::Array"],
+        &["error[E0350]", "import std::collections::Array"],
     );
 }
 
@@ -403,7 +403,7 @@ fn test_missing_array_import_on_parameter_reports_e2001() {
 fn total(xs: Array<i64>) -> i64 { return xs.len(); }
 fn main() { println(total([1])); }
 "#,
-        &["error[E2001]", "import std::collections::Array"],
+        &["error[E0350]", "import std::collections::Array"],
     );
 }
 
@@ -415,7 +415,7 @@ fn main(args: Array<String>) {
     println(args.len());
 }
 "#,
-        &["error[E2001]", "import std::collections::Array"],
+        &["error[E0350]", "import std::collections::Array"],
     );
 }
 
@@ -444,7 +444,7 @@ fn main() {
     println(m.len());
 }
 "#,
-        &["error[E2002]", "import std::collections::Map"],
+        &["error[E0350]", "import std::collections::Map"],
     );
 }
 
@@ -457,7 +457,7 @@ fn main() {
     println(1);
 }
 "#,
-        &["error[E2002]", "import std::collections::Map"],
+        &["error[E0350]", "import std::collections::Map"],
     );
 }
 
@@ -473,7 +473,7 @@ fn main() {
     println(xs.len() + m.len());
 }
 "#,
-        &["error[E2001]", "import std::collections::Array"],
+        &["error[E0350]", "import std::collections::Array"],
     );
 }
 
@@ -489,7 +489,7 @@ fn main() {
     println(xs.len() + m.len());
 }
 "#,
-        &["error[E2002]", "import std::collections::Map"],
+        &["error[E0350]", "import std::collections::Map"],
     );
 }
 
@@ -501,7 +501,7 @@ import std::collections::Array as Thing;
 import std::collections::Map as Thing;
 fn main() {}
 "#,
-        &["error[E2004]", "defined multiple times"],
+        &["error[E0351]", "defined multiple times"],
     );
 }
 
@@ -513,7 +513,7 @@ import std::collections::Array;
 class Array { pub v: i64; }
 fn main() {}
 "#,
-        &["error[E2003]", "import and a local declaration"],
+        &["error[E0351]", "import and a local declaration"],
     );
 }
 
@@ -585,7 +585,7 @@ fn main() {
     println(1);
 }
 "#,
-        &["error[E2006]", "no item `Vec` in `std::collections`"],
+        &["error[E0350]", "no item `Vec` in `std::collections`"],
     );
 }
 
@@ -599,7 +599,7 @@ fn main() {
     collections::Vec::new();
 }
 "#,
-        &["error[E2006]", "no item `Vec` in `std::collections`"],
+        &["error[E0350]", "no item `Vec` in `std::collections`"],
     );
 }
 
@@ -611,7 +611,7 @@ import std::collections;
 fn collections() -> i64 { return 0; }
 fn main() {}
 "#,
-        &["error[E2003]", "import and a local declaration"],
+        &["error[E0351]", "import and a local declaration"],
     );
 }
 
@@ -623,7 +623,7 @@ import std::collections;
 import std::collections::Array as collections;
 fn main() {}
 "#,
-        &["error[E2004]", "defined multiple times"],
+        &["error[E0351]", "defined multiple times"],
     );
 }
 
@@ -685,7 +685,7 @@ import std::collections::Array as Bag;
 import std::collections::Map as Bag;
 fn main() {}
 "#,
-        &["error[E2004]", "defined multiple times"],
+        &["error[E0351]", "defined multiple times"],
     );
 }
 
@@ -737,7 +737,7 @@ import std::collections::Array as Bag;
 class Bag { pub v: i64; }
 fn main() {}
 "#,
-        &["error[E2003]", "import and a local declaration"],
+        &["error[E0351]", "import and a local declaration"],
     );
 }
 
@@ -811,7 +811,7 @@ fn main() {
     println(1);
 }
 "#,
-        &["error[E2006]", "no item `Vec` in `std::collections`"],
+        &["error[E0350]", "no item `Vec` in `std::collections`"],
     );
 }
 
@@ -860,7 +860,7 @@ fn test_grouped_import_unknown_item_reuses_e2006() {
 import std::collections::{Array, Missing};
 fn main() {}
 "#,
-        &["error[E2006]", "no item `Missing` in `std::collections`"],
+        &["error[E0350]", "no item `Missing` in `std::collections`"],
     );
 }
 
@@ -872,7 +872,7 @@ import std::collections::{Array, Map};
 class Map {}
 fn main() {}
 "#,
-        &["error[E2003]", "import and a local declaration"],
+        &["error[E0351]", "import and a local declaration"],
     );
 }
 
@@ -916,7 +916,7 @@ fn test_grouped_user_module_private_item_reuses_visibility_diagnostic() {
         ],
         "main.wi",
     );
-    assert!(stderr.contains("error[E2006]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0350]"), "stderr: {stderr}");
     assert!(stderr.contains("private"), "stderr: {stderr}");
 }
 

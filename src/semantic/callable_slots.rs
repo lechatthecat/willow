@@ -20,7 +20,7 @@
 //!
 //! The summary is syntactic, so it is a prediction: the checker still checks
 //! every store against the slot's kind. A misprediction can only cause a
-//! false E1011/E2402, never an unsound acceptance.
+//! false callable-sharing rejection, never an unsound acceptance.
 //!
 //! Cost: one walk per body records its stores (O(body), O(1) per variable
 //! reference for the capture test); resolution builds one graph node per slot

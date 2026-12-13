@@ -20,7 +20,7 @@
 //! and `(1 + 2)` select the multiplication chain without backend AST analysis.
 //!
 //! A negative exponent has no integer result. Negative literals are rejected by
-//! the type checker (E0204); every other negative enters the normal language
+//! the type checker (E0202); every other negative enters the normal language
 //! panic path through `willow_pow_negative_exponent`, so `recover` sees it like
 //! any other runtime fault.
 
@@ -111,7 +111,7 @@ impl FuncGen<'_, '_> {
     ) -> Value {
         match const_i64_operand(self.builder, exponent) {
             // A negative constant cannot produce an integer, and the checker
-            // already rejected the literal form (E0204). A negative that still
+            // already rejected the literal form (E0202). A negative that still
             // reaches here takes the dynamic path and raises at runtime.
             Some(constant) if constant >= 0 => {
                 self.emit_pow_i64_const(base, constant as u64, layout, span)

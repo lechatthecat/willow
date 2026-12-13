@@ -198,7 +198,7 @@ pub fn resolve_std_import(path: &str, span: Span) -> Result<StdImport, Diagnosti
             } else {
                 let mut diag = Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E2006,
+                    ErrorCode::E0350,
                     format!("no item `{}` in `std::{}`", item, module),
                 )
                 .with_label(Label::primary(span, "unknown standard library item"))
@@ -218,7 +218,7 @@ pub fn resolve_std_import(path: &str, span: Span) -> Result<StdImport, Diagnosti
         }
         _ => Err(Diagnostic::new(
             Severity::Error,
-            ErrorCode::E2007,
+            ErrorCode::E0102,
             format!("`{}` is not a valid std import path", display_path(path)),
         )
         .with_label(Label::primary(
@@ -232,7 +232,7 @@ pub fn resolve_std_import(path: &str, span: Span) -> Result<StdImport, Diagnosti
 fn unknown_module(module: &str, span: Span) -> Diagnostic {
     let mut diag = Diagnostic::new(
         Severity::Error,
-        ErrorCode::E2007,
+        ErrorCode::E0350,
         format!("unknown std module `{}`", module),
     )
     .with_label(Label::primary(span, "no such module in `std`"))
@@ -352,7 +352,7 @@ mod tests {
     fn unknown_module_reports_e2007_with_suggestion() {
         // "collection" is one edit away from "collections".
         let err = resolve_std_import("std::collection::Array", span()).unwrap_err();
-        assert_eq!(err.code.as_str(), "E2007");
+        assert_eq!(err.code.as_str(), "E0350");
         assert!(
             err.notes.iter().any(|n| n.contains("collections")),
             "expected a did-you-mean suggestion, got: {:?}",
@@ -364,19 +364,19 @@ mod tests {
     fn unknown_item_reports_e2006_with_suggestion() {
         // "Aray" is one edit away from "Array".
         let err = resolve_std_import("std::collections::Aray", span()).unwrap_err();
-        assert_eq!(err.code.as_str(), "E2006");
+        assert_eq!(err.code.as_str(), "E0350");
         assert!(err.notes.iter().any(|n| n.contains("Array")));
     }
 
     #[test]
     fn unknown_item_without_close_match_still_e2006() {
         let err = resolve_std_import("std::collections::Vec", span()).unwrap_err();
-        assert_eq!(err.code.as_str(), "E2006");
+        assert_eq!(err.code.as_str(), "E0350");
     }
 
     #[test]
     fn too_deep_path_reports_e2007() {
         let err = resolve_std_import("std::collections::Array::extra", span()).unwrap_err();
-        assert_eq!(err.code.as_str(), "E2007");
+        assert_eq!(err.code.as_str(), "E0102");
     }
 }

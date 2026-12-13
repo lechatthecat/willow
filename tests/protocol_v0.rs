@@ -466,7 +466,7 @@ fn cascaded_diagnostics_follow_their_roots_and_name_them() {
     // A syntax error anywhere in the project stops semantic analysis: only the
     // parser root and its recovery noise (cascaded onto it) are reported.
     let summary = check(&f);
-    assert!(has(&summary, "E0101", "main.wi", false), "{summary:?}");
+    assert!(has(&summary, "E0102", "main.wi", false), "{summary:?}");
     assert!(has(&summary, "E0102", "main.wi", true), "{summary:?}");
     assert!(
         summary.iter().all(|d| d.0.starts_with("E01")),
@@ -877,4 +877,55 @@ fn invalid_utf8_project_entry_import_and_discovery_locations() {
         0,
         "WT0000",
     );
+}
+
+#[test]
+fn diagnostic_phase_keeps_independent_semantic_errors_as_roots() {
+    for (source, expected) in [
+        (
+            "fn main() { let x: i32 = 2147483648; println(missing); }",
+            ["E0052", "E0350"],
+        ),
+        (
+            "fn take(x: i32) {} fn main() { take(2147483648); println(missing); }",
+            ["E0052", "E0350"],
+        ),
+        (
+            "const X: i64 = 1; fn main() { match 1 { X => {} } println(missing); }",
+            ["E0102", "E0350"],
+        ),
+        (
+            "fn main() { println(missing); let x: i64 = true; }",
+            ["E0350", "E0201"],
+        ),
+        (
+            "fn main() { let x: i64 = true; println(missing); }",
+            ["E0201", "E0350"],
+        ),
+    ] {
+        let fixture = Fixture::new(source);
+        let values = events(
+            &fixture.run(
+                env!("CARGO_BIN_EXE_willow"),
+                &["check", "main.wi", "--format=ndjson"],
+            ),
+            1,
+            "WT2001",
+        );
+        let errors: Vec<_> = values
+            .iter()
+            .filter(|v| v["event"] == "diagnostic" && v["data"]["severity"] == "error")
+            .collect();
+        assert_eq!(errors.len(), expected.len(), "{source}: {values:?}");
+        for code in expected {
+            assert!(
+                errors.iter().any(|v| v["code"] == code),
+                "{source}: {values:?}"
+            );
+        }
+        for error in errors {
+            assert_eq!(error["data"]["cascade"], false, "{source}: {error}");
+            assert!(error["data"]["root_cause"].is_null(), "{source}: {error}");
+        }
+    }
 }

@@ -95,7 +95,7 @@ mod tests {
                     .filter(|d| d.severity == Severity::Error)
                     .collect();
                 assert_eq!(errors.len(), 1, "{name}: {errors:?}");
-                assert_eq!(errors[0].code, ErrorCode::E2620, "{name}: {errors:?}");
+                assert_eq!(errors[0].code, ErrorCode::E2610, "{name}: {errors:?}");
                 assert_eq!(errors[0].undetermined, undetermined, "{name}: {errors:?}");
             }
         }
@@ -238,12 +238,12 @@ mod tests {
                     .filter(|d| d.severity == Severity::Error)
                     .collect();
                 assert_eq!(
-                    errors.iter().any(|d| d.code == ErrorCode::E2620),
+                    errors.iter().any(|d| d.code == ErrorCode::E2610),
                     rejected,
                     "{name}: {errors:?}"
                 );
                 assert!(
-                    errors.iter().all(|d| d.code == ErrorCode::E2620),
+                    errors.iter().all(|d| d.code == ErrorCode::E2610),
                     "{name}: unexpected errors {errors:?}"
                 );
             }
@@ -358,12 +358,12 @@ mod tests {
                 .filter(|d| d.severity == Severity::Error)
                 .collect();
             assert_eq!(
-                errors.iter().any(|d| d.code == ErrorCode::E2620),
+                errors.iter().any(|d| d.code == ErrorCode::E2610),
                 rejected,
                 "{name}: {errors:?}"
             );
             assert!(
-                errors.iter().all(|d| d.code == ErrorCode::E2620),
+                errors.iter().all(|d| d.code == ErrorCode::E2610),
                 "{name}: {errors:?}"
             );
         }
@@ -429,12 +429,12 @@ mod tests {
                 .filter(|d| d.severity == Severity::Error)
                 .collect();
             assert_eq!(
-                errors.iter().any(|d| d.code == ErrorCode::E2620),
+                errors.iter().any(|d| d.code == ErrorCode::E2610),
                 rejected,
                 "{name}: {errors:?}"
             );
             assert!(
-                errors.iter().all(|d| d.code == ErrorCode::E2620),
+                errors.iter().all(|d| d.code == ErrorCode::E2610),
                 "{name}: {errors:?}"
             );
         }
@@ -519,7 +519,7 @@ mod tests {
                 );
                 let purity = errors
                     .iter()
-                    .find(|d| d.code == ErrorCode::E2620)
+                    .find(|d| d.code == ErrorCode::E2610)
                     .expect("purity diagnostic");
                 assert!(purity.message.contains("UNKNOWN"), "{source}: {errors:?}");
                 if transitive {
@@ -531,7 +531,7 @@ mod tests {
                 let plain = check_source(&source.replace("@pure ", ""));
                 assert!(
                     plain.iter().all(|d| d.severity != Severity::Error
-                        || (legacy_object && d.code == ErrorCode::E0847)),
+                        || (legacy_object && d.code == ErrorCode::E0102)),
                     "{plain:?}"
                 );
             }
@@ -563,7 +563,7 @@ mod tests {
                     .collect();
                 assert_eq!(errors.len(), usize::from(rejected), "{source}: {errors:?}");
                 if rejected {
-                    assert_eq!(errors[0].code, ErrorCode::E2620, "{errors:?}");
+                    assert_eq!(errors[0].code, ErrorCode::E2610, "{errors:?}");
                     assert!(errors[0].message.contains("UNKNOWN"), "{errors:?}");
                     if transitive {
                         assert!(
@@ -631,7 +631,7 @@ mod tests {
                     .collect();
                 assert_eq!(errors.len(), usize::from(rejected), "{source}: {errors:?}");
                 if rejected {
-                    assert_eq!(errors[0].code, ErrorCode::E2620, "{errors:?}");
+                    assert_eq!(errors[0].code, ErrorCode::E2610, "{errors:?}");
                     assert!(errors[0].message.contains("UNKNOWN"), "{errors:?}");
                     if transitive {
                         assert!(
@@ -689,7 +689,7 @@ mod tests {
                     .filter(|d| d.severity == Severity::Error)
                     .collect();
                 assert_eq!(errors.len(), 1, "{source}: {errors:?}");
-                assert_eq!(errors[0].code, ErrorCode::E2620, "{errors:?}");
+                assert_eq!(errors[0].code, ErrorCode::E2610, "{errors:?}");
                 assert!(errors[0].message.contains("UNKNOWN"), "{errors:?}");
                 if transitive {
                     assert!(
@@ -712,7 +712,7 @@ mod tests {
             "@pure fn f() { middle(); } fn middle() { leaf(); } fn leaf() { println(1); } fn main() {}",
         );
         assert!(
-            errors.iter().any(|d| d.code == ErrorCode::E2620
+            errors.iter().any(|d| d.code == ErrorCode::E2610
                 && d.notes.iter().any(|n| n.contains("f -> middle -> leaf"))),
             "{errors:?}"
         );
@@ -1344,10 +1344,11 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E2620,
+                        ErrorCode::E2610,
                         format!("@pure cannot be proven for `{id}`: UNKNOWN body"),
                     )
                     .with_undetermined(true)
+                    .with_purity_obligation()
                     .with_label(Label::primary(contract.span, "purity declared here")),
                 );
                 continue;
@@ -1360,13 +1361,14 @@ impl TypeChecker {
             };
             let mut diagnostic = Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E2620,
+                ErrorCode::E2610,
                 format!(
                     "@pure violated by `{id}`: {}",
                     PuritySummary::BITS[i].name()
                 ),
             )
             .with_undetermined(PuritySummary::BITS[i] == PuritySummary::UNKNOWN)
+            .with_purity_obligation()
             .with_label(Label::primary(contract.span, "purity declared here"));
             let mut current = *id;
             let mut path = vec![id.to_string()];

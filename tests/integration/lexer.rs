@@ -44,7 +44,7 @@ fn main() {
     );
 }
 
-// End-to-end: an unterminated block comment surfaces as E0053.
+// End-to-end: an unterminated block comment surfaces as E0050.
 #[test]
 fn lexer_diag_unterminated_block_comment_e0053() {
     assert_compile_error_contains(
@@ -54,7 +54,7 @@ fn main() {
     println(1);
 }
 "#,
-        &["error[E0053]", "unterminated block comment"],
+        &["error[E0050]", "unterminated block comment"],
     );
 }
 
@@ -121,7 +121,7 @@ fn main() {
     );
 }
 
-// End-to-end: an invalid digit surfaces as E0054 with the help line.
+// End-to-end: an invalid digit surfaces as E0050 with the help line.
 #[test]
 fn lexer_diag_invalid_binary_digit_e0054() {
     assert_compile_error_contains(
@@ -131,19 +131,19 @@ fn main() {
 }
 "#,
         &[
-            "error[E0054]",
+            "error[E0050]",
             "invalid digit `2` in binary literal `0b1012`",
             "binary digits are `0` and `1`",
         ],
     );
 }
 
-// End-to-end: a misplaced separator surfaces as E0054.
+// End-to-end: a misplaced separator surfaces as E0050.
 #[test]
 fn lexer_diag_misplaced_separator_e0054() {
     assert_compile_error_contains(
         "fn main() { println(1__000); }\n",
-        &["error[E0054]", "misplaced `_` in numeric literal `1__000`"],
+        &["error[E0050]", "misplaced `_` in numeric literal `1__000`"],
     );
 }
 
@@ -203,35 +203,35 @@ fn main() {
     );
 }
 
-// End-to-end: a missing exponent is a dedicated E0054, not E0101.
+// End-to-end: a missing exponent is a dedicated E0050, not E0102.
 #[test]
 fn lexer_diag_float_missing_exponent_e0054() {
     assert_compile_error_contains(
         "fn main() { let a = 1e; println(a); }\n",
-        &["error[E0054]", "float literal `1e` has no exponent digits"],
+        &["error[E0050]", "float literal `1e` has no exponent digits"],
     );
 }
 
-// End-to-end: inside a call, `1.e3` is a dedicated E0054, not E0104.
+// End-to-end: inside a call, `1.e3` is a dedicated E0050, not E0102.
 #[test]
 fn lexer_diag_float_missing_fraction_e0054() {
     assert_compile_error_contains(
         "fn f(x: f64) -> f64 { return x; }\nfn main() { println(f(1.e3)); }\n",
         &[
-            "error[E0054]",
+            "error[E0050]",
             "float literal `1.e3` has no digits after `.`",
             "write `1.0e3`",
         ],
     );
 }
 
-// End-to-end: a literal that rounds to infinity is E0055.
+// End-to-end: a literal that rounds to infinity is E0052.
 #[test]
 fn lexer_diag_float_overflow_e0055() {
     assert_compile_error_contains(
         "fn main() { println(1e309); }\n",
         &[
-            "error[E0055]",
+            "error[E0052]",
             "float literal `1e309` out of range for `f64`",
         ],
     );

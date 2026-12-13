@@ -21,7 +21,7 @@ use super::*;
 //   P6  negative: non-implementing class to bare `Iface` param → E0201
 //   P7  regression: qualified `import mod;` + `mod::Iface` param still works
 //   P8  direct iface import: iface method result used in arithmetic
-//   P9  negative: direct import of a PRIVATE interface → E0419
+//   P9  negative: direct import of a PRIVATE interface → E0402
 //   P10 module fn constructs its own fieldless enum internally (not tag 0)
 //   P11 module fn matches its own enum passed as a param
 //   P12 entry does NOT import the enum at all; module still correct (bug cond.)
@@ -221,7 +221,7 @@ fn main() {
     assert_eq!(out, "36\n");
 }
 
-// P9: directly importing a PRIVATE interface is rejected (E0419).
+// P9: directly importing a PRIVATE interface is rejected (E0402).
 #[test]
 fn dti_iface_07_private_interface_rejected() {
     let shapes = r#"
@@ -241,7 +241,7 @@ fn main() {
 "#;
     let stderr =
         compile_temp_project_error_stderr(&[("shapes.wi", shapes), ("main.wi", main)], "main.wi");
-    assert!(stderr.contains("error[E0419]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0402]"), "stderr: {stderr}");
 }
 
 // P10, P12, P17: a module function constructs each of its own enum's variants

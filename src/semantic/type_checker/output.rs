@@ -60,7 +60,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0201,
+                        ErrorCode::E1702,
                         "output functions take a value, not a reference argument",
                     )
                     .with_label(Label::primary(arg.span, "remove `&`")),

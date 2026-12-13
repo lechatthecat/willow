@@ -1299,13 +1299,9 @@ fn condition_diagnostics_preserve_errors_and_do_not_cascade_through_cached_bodie
             let output = f.run(&["check", "."]);
             let text = String::from_utf8_lossy(&output.stderr);
             assert!(!output.status.success(), "{statement}");
-            assert_eq!(
-                text.contains("E0203") || text.contains("E0901"),
-                mismatch,
-                "{statement}: {text}"
-            );
+            assert_eq!(text.contains("E0201"), mismatch, "{statement}: {text}");
             if !mismatch {
-                assert!(text.contains("E0201"), "{text}");
+                assert!(text.contains("E0350"), "{text}");
             }
         }
     }
@@ -6860,11 +6856,11 @@ fn sentinel_diagnostics_original_reproductions() {
     for (source, primary) in [
         (
             "class Gen<T> { v: T; pub static fn make(x: T) -> Gen { return new Gen(x); } } fn main() {}",
-            "E0201",
+            "E1001",
         ),
         (
             "fn f(s: String) -> String { let i = s.len(); return match i { Some(k) => if k > 0 { s } else { s }, None => s }; } fn main() {}",
-            "E1205",
+            "E0201",
         ),
     ] {
         let f = Fixture::new();
@@ -6882,7 +6878,13 @@ fn sentinel_diagnostics_original_reproductions() {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(text.contains(primary), "{text}");
-            for forbidden in ["diagnostic-error", "\0", "\\u0000", "E0844", "E0901"] {
+            for forbidden in [
+                "diagnostic-error",
+                "\0",
+                "\\u0000",
+                "E0350",
+                "condition must be `bool`",
+            ] {
                 assert!(!text.contains(forbidden), "{format}: {text:?}");
             }
         }
@@ -6935,7 +6937,7 @@ fn sentinel_diagnostics_recovery_perspectives() {
             if format == "human" {
                 assert_eq!(text.matches("error[E").count(), 1, "{use_site}: {text}");
             }
-            for forbidden in ["diagnostic-error", "\0", "\\u0000", "E0901", "E0902"] {
+            for forbidden in ["diagnostic-error", "\0", "\\u0000", "E0201"] {
                 assert!(!text.contains(forbidden), "{use_site}: {text:?}");
             }
         }
@@ -6965,7 +6967,7 @@ fn sentinel_diagnostics_preserve_independent_errors_and_if_wording() {
             "class Gen<T> { v: T; } fn main() { let x = new Gen(absent); }",
             "absent",
         ),
-        ("fn main() { let x = new Missing(); }", "E0844"),
+        ("fn main() { let x = new Missing(); }", "E0350"),
         (
             "fn main() { let x = if 1 { 2 } else { 3 }; }",
             "if-expression condition",
@@ -7030,7 +7032,7 @@ fn sentinel_diagnostics_compound_conditions() {
                     String::from_utf8_lossy(&output.stderr)
                 );
                 assert!(text.contains("absent"), "{compound}: {use_site}: {text}");
-                for forbidden in ["diagnostic-error", "\0", "\\u0000", "E0901", "E0203"] {
+                for forbidden in ["diagnostic-error", "\0", "\\u0000", "E0201"] {
                     assert!(
                         !text.contains(forbidden),
                         "{compound}: {use_site}: {text:?}"
@@ -7099,8 +7101,8 @@ fn sentinel_diagnostics_compound_uses() {
                     "diagnostic-error",
                     "\0",
                     "\\u0000",
-                    "E0901",
-                    "E0203",
+                    "E0201",
+                    "E0201",
                     "E1402",
                 ] {
                     assert!(
@@ -7270,17 +7272,17 @@ fn sentinel_diagnostics_range_and_try() {
         (
             "fn main() { let bad = absent; let x = Option::Some(bad)?; }",
             2,
-            "E1807",
+            "E0201",
         ),
         (
             "fn main() { let bad = absent; let x = Ok(bad)?; }",
             2,
-            "E1807",
+            "E0201",
         ),
         (
             "fn main() { let bad = absent; let x = Err(bad)?; }",
             2,
-            "E1807",
+            "E0201",
         ),
         (
             "fn f() -> Option<i64> { let bad = absent; let x = Option::Some(bad)?; return Option::Some(1); } fn main() {}",
@@ -7296,14 +7298,14 @@ fn sentinel_diagnostics_range_and_try() {
             // The unannotated shorthand lacks context independently of `bad`.
             "fn f() -> Result<i64, String> { let bad = absent; let x = Ok(bad); let y = x?; return Ok(1); } fn main() {}",
             2,
-            "E1803",
+            "E1001",
         ),
         (
             "fn f() -> Result<i64, String> { let bad = absent; let x: Result<i64, i64> = Ok(bad); let y = x?; return Ok(1); } fn main() {}",
             2,
-            "E1805",
+            "E0201",
         ),
-        ("fn main() { let x = 1?; }", 1, "E1806"),
+        ("fn main() { let x = 1?; }", 1, "E0201"),
         ("fn main() { let x = true..3; }", 1, "range bounds must"),
     ] {
         sentinel_assert_diagnostics(&f, source, count, independent);
@@ -7363,7 +7365,7 @@ fn sentinel_diagnostics_generic_static_calls() {
         &f,
         "class Gen<T> { pub static fn make() -> i64 { return 1; } } fn main() { Gen<i64>::missing(); }",
         1,
-        "E0502",
+        "E0350",
     );
     sentinel_assert_diagnostics(&f, "fn main() { Missing::make(); }", 1, "E0350");
     sentinel_assert_diagnostics(
@@ -7518,7 +7520,7 @@ fn sentinel_diagnostics_lock_targets() {
     }
     for mode in ["lock", "lock read", "lock write"] {
         let source = format!("fn main() {{ let target = 1; {mode} target as value {{}} }}");
-        sentinel_assert_diagnostics(&f, &source, 1, "E2602");
+        sentinel_assert_diagnostics(&f, &source, 1, "E0201");
     }
     sentinel_assert_diagnostics(
         &f,

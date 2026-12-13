@@ -34,7 +34,7 @@ fn verified_example_and_signed_boundaries_both_modes() {
 #[test]
 fn verified_rejections_reach_build_gate() {
     for (source, reason) in [
-        ("@verified fn f()->i64 {println(1); return 1;}", "E2620"),
+        ("@verified fn f()->i64 {println(1); return 1;}", "E2610"),
         (
             "@pure @verified fn f(x:i64)->i64 ensures result>x {return x;}",
             "COUNTEREXAMPLE",
@@ -138,7 +138,7 @@ fn verified_diagnostic_codes_preserve_integer_exponent_error() {
             "class C {@verified pub fn f(self)->i64 {return 1;}}",
             "E2631",
         ),
-        ("fn f()->i64 {return 2 ** -1;}", "E0204"),
+        ("fn f()->i64 {return 2 ** -1;}", "E0202"),
     ] {
         assert_compile_error_contains(&format!("{source} fn main() {{}}"), &[code]);
     }
@@ -226,11 +226,11 @@ fn verified_immutable_data_fail_closed_build_gate() {
     for (source, code) in [
         (
             "import std::collections::Array; @pure @verified fn f(a:Array<i64>)->i64{return a[0];}",
-            "E2620",
+            "E2610",
         ),
         (
             "class C {pub x:i64;} fn write(c:C){c.x=2;} @pure @verified fn f(c:C)->i64{return c.x;}",
-            "E2620",
+            "E2610",
         ),
         (
             "@pure @verified fn f(a:FrozenArray<i64>)->i64{return a[0];}",
@@ -497,7 +497,7 @@ fn verified_task_example_both_modes() {
 fn verified_task_clock_is_rejected() {
     assert_compile_error_contains(
         "import std::time; @verified fn f()->i64 {return time::now_ns();} fn main() {}",
-        &["E2620"],
+        &["E2610"],
     );
 }
 

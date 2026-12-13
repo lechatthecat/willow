@@ -41,7 +41,7 @@ fn never_preserves_concrete_mismatches_and_spans() {
             ErrorCode::E0201,
             r#"x = "bad";"#,
         ),
-        (r#"let x = true ? 1 : "bad";"#, ErrorCode::E0902, r#""bad""#),
+        (r#"let x = true ? 1 : "bad";"#, ErrorCode::E0201, r#""bad""#),
         (r#"take("bad");"#, ErrorCode::E0201, r#""bad""#),
         (r#"return "bad";"#, ErrorCode::E0201, r#"return "bad";"#),
     ] {

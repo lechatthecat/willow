@@ -213,7 +213,7 @@ fn select_timeout_requires_resolved_builtin_identity() {
         assert!(
             errors
                 .iter()
-                .any(|error| error.code == willow_compiler::diagnostics::ErrorCode::E0103),
+                .any(|error| error.code == willow_compiler::diagnostics::ErrorCode::E0102),
             "{errors:?}"
         );
     }

@@ -35,6 +35,7 @@ pub(crate) fn diagnostic(error: &std::string::FromUtf8Error, file: FileId) -> (D
         ErrorCode::E0056,
         format!("source contains invalid UTF-8 at byte offset {start}"),
     )
+    .with_phase(super::DiagnosticPhase::Lexing)
     .with_label(Label::primary(
         Span::in_file(file, start, end, line, col),
         "first invalid UTF-8 sequence (zero-based byte offset)",
@@ -88,6 +89,7 @@ mod tests {
             let (diag, display) = diagnostic(&error, FileId(7));
             let visits = PREFIX_VISITS.with(|count| count.get());
             assert_eq!(visits, prefix.len());
+            assert!(diag.is_syntax_error());
             assert_eq!(diag.labels.len(), 1);
             assert_eq!(
                 diag.labels[0].span,

@@ -52,7 +52,7 @@ fn interface_marker_contract_matrix() {
                 );
                 if !accepted {
                     let error = &checker.errors[0];
-                    assert_eq!(error.code, ErrorCode::E2406);
+                    assert_eq!(error.code, ErrorCode::E2402);
                     let span = error.primary_span().unwrap();
                     assert!(
                         source[span.start..span.end].contains("offending"),
@@ -150,7 +150,7 @@ fn interface_marker_contract_rejected_cycles_do_not_publish_provisional_proofs()
         "interface Send {} interface Plain {} interface Contract extends Send {} class A implements Contract { pub b: B; pub bad: Plain; } class B implements Contract { pub a: A; } fn main() {}",
     );
     assert_eq!(checker.errors.len(), 2, "{:?}", checker.errors);
-    assert!(checker.errors.iter().all(|e| e.code == ErrorCode::E2406));
+    assert!(checker.errors.iter().all(|e| e.code == ErrorCode::E2402));
 }
 
 #[test]

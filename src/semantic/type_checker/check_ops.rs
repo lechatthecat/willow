@@ -51,7 +51,7 @@ impl TypeChecker {
         }
         let mut diagnostic = Diagnostic::new(
             Severity::Error,
-            ErrorCode::E0847,
+            ErrorCode::E0102,
             format!(
                 "object literal construction for `{}` is no longer supported",
                 literal.class
@@ -155,7 +155,7 @@ impl TypeChecker {
                             if !layout.contains(-*n) {
                                 let message = self.negative_literal_message(*n, &ty, layout);
                                 self.push_error(
-                                    ErrorCode::E0201,
+                                    ErrorCode::E0052,
                                     message,
                                     _unary_span.to_owned(),
                                     "integer literal out of range",
@@ -443,7 +443,7 @@ impl TypeChecker {
                     let operator = b.op.symbol();
                     let mut diagnostic = Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0201,
+                        ErrorCode::E0202,
                         format!("`Option<T>` does not support `{operator}`"),
                     )
                     .with_label(Label::primary(
@@ -495,7 +495,7 @@ impl TypeChecker {
                     self.push(
                         Diagnostic::new(
                             Severity::Error,
-                            ErrorCode::E0201,
+                            ErrorCode::E0202,
                             format!(
                                 "`{}` does not support `{operator}`",
                                 self.diagnostic_type_name(ty)
@@ -600,7 +600,7 @@ impl TypeChecker {
                 {
                     let message = self.negative_literal_message(value, &ty, layout);
                     self.push_error(
-                        ErrorCode::E0201,
+                        ErrorCode::E0052,
                         message,
                         _u_span.to_owned(),
                         "integer literal out of range",
@@ -671,7 +671,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0502,
+                    ErrorCode::E0350,
                     format!(
                         "no static property `{}::{}`",
                         self.diagnostic_class_name(&resolved),
@@ -697,7 +697,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0832,
+                    ErrorCode::E0301,
                     format!(
                         "cannot assign to immutable static property `{}::{}`",
                         owner, s.field
@@ -719,7 +719,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0419,
+                        ErrorCode::E0402,
                         format!(
                             "static property `{}::{}` is private",
                             self.diagnostic_class_name(&owner),
@@ -763,7 +763,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0419,
+                    ErrorCode::E0402,
                     format!("{kind} `{name}` is private to its module"),
                 )
                 .with_label(Label::primary(
@@ -828,7 +828,7 @@ fn negative_exponent_literal_span(exponent: &Expr) -> Option<Span> {
 pub(crate) fn negative_exponent_literal(span: Span) -> Diagnostic {
     Diagnostic::new(
         Severity::Error,
-        ErrorCode::E0204,
+        ErrorCode::E0202,
         "negative exponent in an integer `**`",
     )
     .with_label(Label::primary(

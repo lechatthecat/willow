@@ -23,7 +23,7 @@
 //!   event loop is written, and the function genuinely never returns.
 //!
 //! `if` needs both arms, and a statement `match` needs every arm; the match case
-//! is sound because a non-exhaustive `match` is already E1206, so the arms it
+//! is sound because a non-exhaustive `match` is already E1202, so the arms it
 //! lists are the only ways through. `for` never counts however its body ends: an
 //! empty range runs zero iterations. `defer` never counts either — its body runs
 //! on the way out of a scope control has to reach some other way first.
@@ -217,7 +217,7 @@ impl TypeChecker {
                 .symbols
                 .lookup_func(&call.callee)
                 .is_some_and(|info| info.return_type == Type::Never),
-            // A non-exhaustive `match` is E1206, so the arms listed here are
+            // A non-exhaustive `match` is E1202, so the arms listed here are
             // the only ways through it.
             Expr {
                 kind: ExprKind::Match { data: m },

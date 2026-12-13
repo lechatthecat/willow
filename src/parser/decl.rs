@@ -51,7 +51,7 @@ impl Parser {
         if path == "std" || path.starts_with("std::") {
             return Err(Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E2010,
+                ErrorCode::E2005,
                 "`std` is a reserved namespace and cannot be declared as a module",
             )
             .with_label(Label::primary(span, "reserved module namespace"))
@@ -277,7 +277,7 @@ impl Parser {
             .or_else(|| params.iter().find(|p| p.sending).map(|p| p.span));
         match span {
             Some(span) => Err(Self::err_at(
-                ErrorCode::E0105,
+                ErrorCode::E0102,
                 format!("`@sending` is not supported on {place}"),
                 span,
             )
@@ -297,7 +297,7 @@ impl Parser {
         let public = modifiers.contains(Modifiers::PUBLIC);
         if !contracts.is_empty() && !self.check(TokenKind::Fn) {
             return Err(self.err(
-                ErrorCode::E0105,
+                ErrorCode::E0102,
                 "effect contracts require a function or method",
             ));
         }
@@ -315,19 +315,19 @@ impl Parser {
             ))),
             TokenKind::Enum => Ok(Some(Item::Enum(self.parse_enum_decl(public)?))),
             TokenKind::Const if modifiers.contains(Modifiers::OPEN) => Err(self.err(
-                ErrorCode::E0105,
+                ErrorCode::E0102,
                 "`open` cannot be used on a `const` declaration",
             )),
             TokenKind::Const => Ok(self
                 .parse_const(modifiers & Modifiers::PUBLIC)?
                 .map(Item::Function)),
             TokenKind::Interface if modifiers.contains(Modifiers::OPEN) => Err(self.err(
-                ErrorCode::E0105,
+                ErrorCode::E0102,
                 "`open` cannot be used on an interface declaration",
             )),
             TokenKind::Interface => Ok(Some(Item::Interface(self.parse_interface(public)?))),
             _ => Err(self.err(
-                ErrorCode::E0105,
+                ErrorCode::E0102,
                 "expected `fn`, `class`, `enum`, `interface`, or `const`",
             )),
         }
@@ -347,7 +347,7 @@ impl Parser {
             if !seen.insert(name.clone()) {
                 return Err(Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0102,
+                    ErrorCode::E0351,
                     format!("duplicate type parameter `{name}`"),
                 )
                 .with_label(Label::primary(
@@ -655,7 +655,7 @@ impl Parser {
                     .with_help("move state into the implementing class"));
                 }
                 return Err(self.err(
-                    ErrorCode::E0105,
+                    ErrorCode::E0102,
                     "expected an interface method (`fn name(...) -> Type;`)",
                 ));
             }
@@ -692,7 +692,7 @@ impl Parser {
             let span = self.current_span();
             return Err(Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0831,
+                ErrorCode::E0550,
                 "static methods cannot take `self`",
             )
             .with_label(Label::primary(span, "`self` in a static method"))
@@ -731,7 +731,7 @@ impl Parser {
         if name == "init" {
             return Err(Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0850,
+                ErrorCode::E0102,
                 "method name `init` is reserved for constructors",
             )
             .with_label(Label::primary(name_span, "`fn init` is not a method"))
@@ -753,7 +753,7 @@ impl Parser {
                 let span = self.current_span();
                 return Err(Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0420,
+                    ErrorCode::E0550,
                     "a default interface method must take `self`",
                 )
                 .with_label(Label::primary(span, "default body needs a `self` receiver"))
@@ -819,13 +819,13 @@ impl Parser {
         };
         if is_static && initializer.is_none() {
             return Err(self.err(
-                ErrorCode::E0830,
+                ErrorCode::E0842,
                 format!("static property `{}` requires an initializer", name),
             ));
         }
         if !is_static && initializer.is_some() {
             return Err(self.err(
-                ErrorCode::E0105,
+                ErrorCode::E0102,
                 "instance fields cannot have an initializer; assign them in `init`",
             ));
         }
@@ -847,7 +847,7 @@ impl Parser {
         if name == "init" {
             return Err(Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0850,
+                ErrorCode::E0102,
                 "method name `init` is reserved for constructors",
             )
             .with_label(Label::primary(name_span, "`fn init` is not a method"))
@@ -917,7 +917,7 @@ impl Parser {
             let span = self.current_span();
             return Err(Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0849,
+                ErrorCode::E0550,
                 "constructor `init` must declare `self` as its first parameter",
             )
             .with_label(Label::primary(span, "expected `self` here"))
@@ -928,7 +928,7 @@ impl Parser {
         if !self.check(TokenKind::RParen) && !self.eat(TokenKind::Comma) {
             return Err(Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0849,
+                ErrorCode::E0550,
                 "constructor `self` parameter must be bare",
             )
             .with_label(Label::primary(self_span, "constructor receiver"))
@@ -944,7 +944,7 @@ impl Parser {
         // Constructors must not declare a return type (constructor support §4.2).
         if self.eat(TokenKind::Arrow) {
             return Err(self.err(
-                ErrorCode::E0840,
+                ErrorCode::E0102,
                 "constructor `init` must not declare a return type",
             ));
         }
@@ -1128,7 +1128,7 @@ impl Parser {
     }
 }
 
-/// Validate a `const` declaration and return its value, or the E0109/E0110
+/// Validate a `const` declaration and return its value, or the E0109/E0201
 /// diagnostic rejecting it.
 fn const_value(
     name: &str,
@@ -1168,7 +1168,7 @@ fn const_value(
     ) {
         let error = Diagnostic::new(
             Severity::Error,
-            ErrorCode::E0110,
+            ErrorCode::E0109,
             format!("`const {name}` cannot have type `{}`", type_name(declared)),
         )
         .with_label(Label::primary(type_span, "unsupported constant type"))
@@ -1185,7 +1185,7 @@ fn const_value(
         }
         return Err(Diagnostic::new(
             Severity::Error,
-            ErrorCode::E0110,
+            ErrorCode::E0052,
             format!(
                 "integer literal is outside {}..={} for `{}`",
                 layout.min(),
@@ -1199,7 +1199,7 @@ fn const_value(
         let declared = type_name(declared);
         return Err(Diagnostic::new(
             Severity::Error,
-            ErrorCode::E0110,
+            ErrorCode::E0201,
             format!(
                 "mismatched types: `const {name}` is declared `{declared}`, but its value is `{}`",
                 type_name(&constant.ty())
@@ -1504,27 +1504,27 @@ mod const_diagnostic_tests {
             ),
             (
                 "const A: f64 = 1; const B: i64 = 2;",
-                &[ErrorCode::E0110],
+                &[ErrorCode::E0201],
                 &["B"],
             ),
             ("const A: i32 = 1; const B: i64 = 2;", &[], &["A", "B"]),
             (
                 "const A: i32 = 2147483648; const B: i64 = 2;",
-                &[ErrorCode::E0110],
+                &[ErrorCode::E0052],
                 &["B"],
             ),
             (
                 "const A: Array<i64> = 1; fn main() {}",
-                &[ErrorCode::E0110],
+                &[ErrorCode::E0109],
                 &["main"],
             ),
             (
                 "const A: f64 = 1; const B: Array<i64> = [1]; const C: i32 = 2147483648; const D: bool = 1;",
                 &[
-                    ErrorCode::E0110,
+                    ErrorCode::E0201,
                     ErrorCode::E0109,
-                    ErrorCode::E0110,
-                    ErrorCode::E0110,
+                    ErrorCode::E0052,
+                    ErrorCode::E0201,
                 ],
                 &[],
             ),
@@ -1552,17 +1552,17 @@ mod const_diagnostic_tests {
             // A missing `;` fails on the next item's first token, which is kept.
             (
                 "const A: i64 = 1 const B: i64 = 2;",
-                &[ErrorCode::E0101],
+                &[ErrorCode::E0102],
                 &["B"],
             ),
             (
                 "const A: i64 = 1 fn main() {}",
-                &[ErrorCode::E0101],
+                &[ErrorCode::E0102],
                 &["main"],
             ),
             (
                 "const A: i64 = 1 pub fn f() {} const B: Array<i64> = [1] class C {}",
-                &[ErrorCode::E0101, ErrorCode::E0101],
+                &[ErrorCode::E0102, ErrorCode::E0102],
                 &["f", "C"],
             ),
         ];

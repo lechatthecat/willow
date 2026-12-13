@@ -277,11 +277,11 @@ fn main() {
 #[test]
 fn generic_diagnostics_member_matrix() {
     for (body, code, count) in [
-        ("self.missing();", "E0502", 1),
-        ("let x = self.absent;", "E0502", 1),
-        ("self.missing(); self.missing();", "E0502", 2),
-        ("let x = new Box<i64>(1);", "E0501", 1),
-        ("let x = new Box<T>(self.value);", "E0501", 1),
+        ("self.missing();", "E0350", 1),
+        ("let x = self.absent;", "E0350", 1),
+        ("self.missing(); self.missing();", "E0350", 2),
+        ("let x = new Box<i64>(1);", "E0402", 1),
+        ("let x = new Box<T>(self.value);", "E0402", 1),
     ] {
         for imported in [false, true] {
             let declarations = format!(
@@ -311,7 +311,7 @@ fn generic_diagnostics_member_matrix() {
                     collected.diagnostics
                 );
                 assert!(!format!("{:?}", collected.diagnostics).contains("$mono$"));
-                if code == "E0501" {
+                if code == "E0402" {
                     assert!(
                         errors[0]
                             .helps
@@ -353,7 +353,7 @@ fn generic_diagnostics_human_output() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(stderr.matches("error[E0502]").count(), 1, "{stderr}");
+    assert_eq!(stderr.matches("error[E0350]").count(), 1, "{stderr}");
     assert!(stderr.contains("class `Heap<T>`"), "{stderr}");
     assert!(!stderr.contains("$mono$"), "{stderr}");
     assert!(stderr.contains("1 error(s)"), "{stderr}");
@@ -414,77 +414,77 @@ fn generic_diagnostics_declared_spelling_matrix() {
     for (source, code, message, help, count) in [
         (
             "class Heap<Key, Value> { pub key: Key; pub value: Value; pub fn bad(self) { self.missing(); } } fn main() { let a = new Heap<i64, bool>(1, true); let b = new Heap<String, i64>(\"x\", 2); }",
-            "E0502",
+            "E0350",
             "class `Heap<Key, Value>`",
             "",
             1,
         ),
         (
             "class Heap<Element> { pub value: Element; pub fn bad(self) { self.missing(); } } fn main() {}",
-            "E0502",
+            "E0350",
             "class `Heap<Element>`",
             "",
             1,
         ),
         (
             "class Heap<T> { Heap: T; } fn main() { let a = new Heap<i64>(1); }",
-            "E0501",
+            "E0402",
             "field `Heap` of class `Heap<T>`",
             "on `Heap<T>`",
             1,
         ),
         (
             "class Heap<T> { pub value: T; fn hidden(self) {} } fn main() { new Heap<i64>(1).hidden(); }",
-            "E0501",
+            "E0402",
             "method `hidden` of class `Heap<T>`",
             "pub fn hidden",
             1,
         ),
         (
             "class Heap<T> { pub value: T; pub fn bad(self) { Self::missing(); } } fn main() { let a = new Heap<i64>(1); let b = new Heap<bool>(true); }",
-            "E0502",
+            "E0350",
             "class `Heap<T>`",
             "",
             1,
         ),
         (
             "class Heap<T> { pub value: T; pub fn bad(self) { let x = Self::missing; } } fn main() { let a = new Heap<i64>(1); let b = new Heap<bool>(true); }",
-            "E0502",
+            "E0350",
             "`Heap<T>::missing`",
             "",
             1,
         ),
         (
             "class Heap<T> { pub value: T; pub fn bad(self) { Self::missing = 1; } } fn main() { let a = new Heap<i64>(1); let b = new Heap<bool>(true); }",
-            "E0502",
+            "E0350",
             "`Heap<T>::missing`",
             "",
             1,
         ),
         (
             "class Heap<T> { pub value: T; pub fn bad(self) { self.Hep(); } pub fn Heap(self) {} } fn main() { let a = new Heap<i64>(1); }",
-            "E0502",
+            "E0350",
             "no method `Hep` on class `Heap<T>`",
             "similar name: `Heap`",
             1,
         ),
         (
             "class Leaf { pub value: i64; } class Heap<T> { value: T; } fn main() { let a = new Heap<Leaf>(new Leaf(1)); }",
-            "E0501",
+            "E0402",
             "class `Heap<T>`",
             "on `Heap<T>`",
             1,
         ),
         (
             "class Heap<T> { value: T; } fn main() { let a = new Heap<i64>(1); let b = new Heap<bool>(true); }",
-            "E0501",
+            "E0402",
             "class `Heap<T>`",
             "on `Heap<T>`",
             2,
         ),
         (
             "class Heap { value: i64; } fn marker<T>(value: T) {} fn main() { let a = new Heap(1); }",
-            "E0501",
+            "E0402",
             "class `Heap`",
             "on `Heap`",
             1,
@@ -582,7 +582,7 @@ fn generic_diagnostics_constructor_human_output() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
-    assert_eq!(stderr.matches("error[E0501]").count(), 1, "{stderr}");
+    assert_eq!(stderr.matches("error[E0402]").count(), 1, "{stderr}");
     assert!(stderr.contains("class `Box<Element>`"), "{stderr}");
     assert!(
         stderr.contains("provide a public `init` or factory method on `Box<Element>`"),

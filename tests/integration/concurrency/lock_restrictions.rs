@@ -36,22 +36,22 @@ fn lock_lower_30_cyclic_acquisition_rejected() {
     );
 }
 
-/// Perspective 31: E2602 — the bare form is Mutex-only, and the diagnostic
+/// Perspective 31: E0201 — the bare form is Mutex-only, and the diagnostic
 /// points an `RwLock<T>` target at `lock read`/`lock write`.
 #[test]
 fn lock_lower_31_wrong_lock_type_rejected() {
     assert_compile_error_contains(
         "fn main() { let r = RwLock::new(0); lock r as value { println(value); } }\n",
-        &["error[E2602]", "`lock` requires `Mutex<T>`", "lock read"],
+        &["error[E0201]", "`lock` requires `Mutex<T>`", "lock read"],
     );
 }
 
-/// Perspective 32: E2601 — a shared view cannot be written through.
+/// Perspective 32: E0102 — a shared view cannot be written through.
 #[test]
 fn lock_lower_32_read_binding_cannot_be_mut() {
     assert_compile_error_contains(
         "fn main() { let r = RwLock::new(0); lock read r as mut value { } }\n",
-        &["error[E2601]", "cannot be `mut`"],
+        &["error[E0102]", "cannot be `mut`"],
     );
 }
 

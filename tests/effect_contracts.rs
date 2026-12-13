@@ -70,7 +70,7 @@ fn purity_driver_try_propagation() {
                 let output = fixture.command(command);
                 let text = String::from_utf8_lossy(&output.stderr);
                 assert!(!output.status.success(), "{command}: {source}: {text}");
-                assert!(text.contains("E2620") && text.contains("UNKNOWN"), "{text}");
+                assert!(text.contains("E2610") && text.contains("UNKNOWN"), "{text}");
                 if transitive {
                     assert!(text.contains("f -> helper"), "{text}");
                 }
@@ -128,7 +128,7 @@ fn purity_driver_string_and_enum_allocations() {
                 let output = fixture.command(command);
                 let text = String::from_utf8_lossy(&output.stderr);
                 assert!(!output.status.success(), "{command}: {source}: {text}");
-                assert!(text.contains("E2620") && text.contains("UNKNOWN"), "{text}");
+                assert!(text.contains("E2610") && text.contains("UNKNOWN"), "{text}");
                 if transitive {
                     assert!(text.contains("f -> helper"), "{text}");
                 }
@@ -171,7 +171,7 @@ fn purity_driver_closure_allocation() {
                     "{command}: {functions}: {text}"
                 );
                 if !accepted {
-                    assert!(text.contains("E2620") && text.contains("UNKNOWN"), "{text}");
+                    assert!(text.contains("E2610") && text.contains("UNKNOWN"), "{text}");
                     if transitive {
                         assert!(text.contains("f -> helper"), "{text}");
                     }
@@ -195,7 +195,7 @@ fn purity_driver_array_allocation_rejected() {
             let text = String::from_utf8_lossy(&output.stderr);
             assert!(!output.status.success(), "{command}: {text}");
             assert!(
-                text.contains("E2620") && text.contains("UNKNOWN"),
+                text.contains("E2610") && text.contains("UNKNOWN"),
                 "{command}: {text}"
             );
             if functions.contains("helper") {
@@ -220,7 +220,7 @@ fn purity_driver_module_revisions() {
             let text = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.success(), accepted, "{text}");
             if !accepted {
-                assert!(text.contains("E2620"), "{text}");
+                assert!(text.contains("E2610"), "{text}");
             }
         }
     }
@@ -232,7 +232,7 @@ fn purity_driver_templates_and_foreign() {
         (
             "import std::time; @pure fn f()->i64 { return time::now_ns(); } fn main() {}",
             false,
-            "E2620",
+            "E2610",
         ),
         (
             "@pure fn f()->i64 { return identity(3); } @pure fn identity<T>(x:T)->T { return x; } fn main() {}",
@@ -252,12 +252,12 @@ fn purity_driver_templates_and_foreign() {
         (
             "@pure fn bad<T>(x:T) { println(1); } fn main() {}",
             false,
-            "E2620",
+            "E2610",
         ),
         (
             "import native::foreign; @pure fn f() { foreign(); } fn main() {}",
             false,
-            "E2620",
+            "E2610",
         ),
         (
             "extern rust { @pure fn foreign(); } fn main() {}",
@@ -267,9 +267,9 @@ fn purity_driver_templates_and_foreign() {
         (
             "interface I { @pure fn f(self); } class C implements I { pub fn f(self) { println(1); } } fn main() {}",
             false,
-            "E2620",
+            "E2610",
         ),
-        ("@pure fn f() { println(1); } fn main() {}", false, "E2620"),
+        ("@pure fn f() { println(1); } fn main() {}", false, "E2610"),
     ] {
         let fixture = Fixture::new(source);
         for command in ["check", "check"] {
@@ -492,7 +492,7 @@ fn effect_contract_polymorphic_module_revisions() {
         ),
         (
             "import native::foreign; pub fn run(c: BlockingCell<i64>) { foreign(); }",
-            Some("E2612"),
+            Some("E2610"),
         ),
         ("pub fn run(c: BlockingCell<i64>) {}", None),
     ] {
@@ -609,7 +609,7 @@ fn effect_contract_polymorphic_imported_virtual_caller() {
     let out = fixture.command("check");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !out.status.success() && (stderr.contains("E2610") || stderr.contains("E2612")),
+        !out.status.success() && (stderr.contains("E2610")),
         "{stderr}"
     );
 }
@@ -1484,10 +1484,7 @@ fn contract_injected_defaults_and_enum_members_fail_closed() {
         let text = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.success(), ok, "{source}: {text}");
         if !ok {
-            assert!(
-                text.contains("E2610") || text.contains("E2612"),
-                "{source}: {text}"
-            );
+            assert!(text.contains("E2610"), "{source}: {text}");
         }
     }
 }

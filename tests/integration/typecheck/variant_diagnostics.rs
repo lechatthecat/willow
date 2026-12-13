@@ -2,11 +2,11 @@ use super::super::support::*;
 
 // ── E180x type-inference and `?` diagnostics ────────────────
 // Acceptance criteria from requirements/requirements_option_result.md:
-//   E1801 — cannot infer `T` for `Option::None`
-//   E1803 — cannot infer `E` for `Result::Ok` / cannot infer `T` for `Result::Err`
-//   E1805 — `?` error type mismatch
-//   E1806 — `?` applied to a non-Result/non-Option value
-//   E1807 — `?` in a function that does not return the matching wrapper
+//   E1001 — cannot infer `T` for `Option::None`
+//   E1001 — cannot infer `E` for `Result::Ok` / cannot infer `T` for `Result::Err`
+//   E0201 — `?` error type mismatch
+//   E0201 — `?` applied to a non-Result/non-Option value
+//   E0201 — `?` in a function that does not return the matching wrapper
 // (Non-exhaustive match for Option/Result is reported generically as E1202;
 //  see the test_*_match_missing_* tests above.)
 
@@ -21,7 +21,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E1801]",
+            "error[E1001]",
             "cannot infer type parameter `T` for `Option::None`",
             "type annotation required",
         ],
@@ -38,7 +38,7 @@ fn main() {
     println(1);
 }
 "#,
-        &["error[E1801]", "cannot infer type parameter `T`"],
+        &["error[E1001]", "cannot infer type parameter `T`"],
     );
 }
 
@@ -53,7 +53,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E1803]",
+            "error[E1001]",
             "cannot infer error type `E` for `Result::Ok`",
         ],
     );
@@ -70,7 +70,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E1803]",
+            "error[E1001]",
             "cannot infer success type `T` for `Result::Err`",
         ],
     );
@@ -137,7 +137,7 @@ fn main() {
 }
 
 // Perspective 9: a `Void` placeholder reaching a binding through a method
-// chain is benign and must NOT trigger E1803 (guards against over-reporting).
+// chain is benign and must NOT trigger E1001 (guards against over-reporting).
 #[test]
 fn test_e1803_not_reported_through_method_chain() {
     let (out, ok) = compile_and_run(
@@ -152,7 +152,7 @@ fn main() {
 }
 "#,
     );
-    assert!(ok, "method-chain result must not trigger E1803");
+    assert!(ok, "method-chain result must not trigger E1001");
     assert_eq!(out, "15\n");
 }
 
@@ -175,7 +175,7 @@ fn main() {
     assert_eq!(out, "true\n");
 }
 
-// Perspective 11: `?` propagating a mismatched error type reports E1805.
+// Perspective 11: `?` propagating a mismatched error type reports E0201.
 #[test]
 fn test_e1805_question_error_type_mismatch() {
     assert_compile_error_contains(
@@ -192,7 +192,7 @@ fn consumer() -> Result<i64, i64> {
 fn main() {}
 "#,
         &[
-            "error[E1805]",
+            "error[E0201]",
             "error type mismatch",
             "but `?` propagates `String`",
         ],
@@ -224,7 +224,7 @@ fn main() {
     assert_eq!(out, "42\n");
 }
 
-// Perspective 13: `?` on a `bool` reports E1806.
+// Perspective 13: `?` on a `bool` reports E0201.
 #[test]
 fn test_e1806_question_on_bool() {
     assert_compile_error_contains(
@@ -238,7 +238,7 @@ fn f() -> Result<i64, String> {
 fn main() {}
 "#,
         &[
-            "error[E1806]",
+            "error[E0201]",
             "requires `Result<T,E>` or `Option<T>`",
             "found `bool`",
         ],
@@ -260,14 +260,14 @@ fn f() -> Result<i64, String> {
 fn main() {}
 "#,
         &[
-            "error[E1807]",
+            "error[E0201]",
             "`?` on `Option<T>` can only be used inside a function returning `Option<U>`",
             "found `Result<i64, String>`",
         ],
     );
 }
 
-// Perspective 15: `?` on a `String` reports E1806.
+// Perspective 15: `?` on a `String` reports E0201.
 #[test]
 fn test_e1806_question_on_string() {
     assert_compile_error_contains(
@@ -281,14 +281,14 @@ fn f() -> Result<i64, String> {
 fn main() {}
 "#,
         &[
-            "error[E1806]",
+            "error[E0201]",
             "requires `Result<T,E>` or `Option<T>`",
             "found `String`",
         ],
     );
 }
 
-// Perspective 16: `?` inside a `void` function reports E1807.
+// Perspective 16: `?` inside a `void` function reports E0201.
 #[test]
 fn test_e1807_question_in_void_function() {
     assert_compile_error_contains(
@@ -303,14 +303,14 @@ fn main() {
 }
 "#,
         &[
-            "error[E1807]",
+            "error[E0201]",
             "can only be used inside a function returning `Result",
             "found `void`",
         ],
     );
 }
 
-// Perspective 17: `?` inside an `Option`-returning function reports E1807.
+// Perspective 17: `?` inside an `Option`-returning function reports E0201.
 #[test]
 fn test_e1807_question_in_option_function() {
     assert_compile_error_contains(
@@ -326,11 +326,11 @@ fn wrapped() -> Option<i64> {
 
 fn main() {}
 "#,
-        &["error[E1807]", "found `Option<i64>`"],
+        &["error[E0201]", "found `Option<i64>`"],
     );
 }
 
-// Perspective 18: `?` inside an `i64`-returning function reports E1807.
+// Perspective 18: `?` inside an `i64`-returning function reports E0201.
 #[test]
 fn test_e1807_question_in_i64_function() {
     assert_compile_error_contains(
@@ -346,7 +346,7 @@ fn doubled() -> i64 {
 
 fn main() {}
 "#,
-        &["error[E1807]", "found `i64`"],
+        &["error[E0201]", "found `i64`"],
     );
 }
 
@@ -413,7 +413,7 @@ fn test_constructor_inference_match_reports_missing_error_type() {
 }"#,
     );
     for expected in [
-        "error[E1803]",
+        "error[E1001]",
         "cannot infer error type `E` for `Result::Ok`",
         "Result<i64, String>",
         "match Ok(0)",
@@ -451,7 +451,7 @@ fn test_e1803_unannotated_lambda_returns_report_holes() {
         assert_compile_error_contains(
             &format!("fn main() {{ let f = {lambda}; {call}; }}"),
             &[
-                "error[E1803]",
+                "error[E1001]",
                 "cannot infer error type `E` for `Result::Ok`",
             ],
         );

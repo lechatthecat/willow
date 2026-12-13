@@ -73,7 +73,7 @@ impl TypeChecker {
                         self.push(
                             Diagnostic::new(
                                 Severity::Error,
-                                ErrorCode::E0103,
+                                ErrorCode::E0102,
                                 "select timeout requires the builtin `sleep` operation",
                             )
                             .with_label(Label::primary(
@@ -115,7 +115,7 @@ impl TypeChecker {
                                 self.push(
                                     Diagnostic::new(
                                         Severity::Error,
-                                        ErrorCode::E0805,
+                                        ErrorCode::E0201,
                                         format!(
                                             "a `select` join case needs a task, found `{}`",
                                             self.diagnostic_type_name(&task_ty)
@@ -154,7 +154,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0807,
+                    ErrorCode::E0102,
                     "select may have at most one `default` case",
                 )
                 .with_label(Label::primary(s.span, "multiple `default` cases")),
@@ -374,7 +374,7 @@ impl TypeChecker {
             self.check_discarded_builtin_args(&call.args);
             let mut diagnostic = Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0806,
+                ErrorCode::E0350,
                 format!("`{lock}<T>` has no method `{}`", spelling),
             )
             .with_label(Label::primary(call.span, "unknown lock method"));
@@ -442,7 +442,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0806,
+                    ErrorCode::E0350,
                     format!("`{atomic}` has no method `{}`", spelling),
                 )
                 .with_label(Label::primary(call.span, "unknown atomic method"))
@@ -487,7 +487,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E1703,
+                        ErrorCode::E1702,
                         "unexpected reference argument",
                     )
                     .with_label(Label::primary(
@@ -561,7 +561,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0201,
+                        ErrorCode::E0350,
                         "`CancellationToken` has no `finish` method",
                     )
                     .with_label(Label::primary(call.span, "unknown token method")),
@@ -573,7 +573,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0201,
+                        ErrorCode::E0350,
                         format!("`{kind}` has no `{}` method", spelling),
                     )
                     .with_label(Label::primary(call.span, "unknown method")),
@@ -585,7 +585,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0201,
+                        ErrorCode::E0350,
                         format!("unknown `{kind}` method `{}`", spelling),
                     )
                     .with_label(Label::primary(call.span, "unknown method")),
@@ -614,7 +614,7 @@ impl TypeChecker {
         self.push(
             Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0806,
+                ErrorCode::E0201,
                 format!(
                     "cannot call `{}` on `{}`",
                     spelling,
@@ -641,7 +641,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E2403,
+                    ErrorCode::E2402,
                     format!(
                         "channel item type `{}` must be `Send`",
                         self.diagnostic_type_name(element_ty)
@@ -669,7 +669,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E1703,
+                        ErrorCode::E1702,
                         "unexpected reference argument",
                     )
                     .with_label(Label::primary(

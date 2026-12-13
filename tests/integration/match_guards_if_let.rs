@@ -277,15 +277,15 @@ fn guarded_only_coverage_is_rejected_by_the_cli() {
     );
     assert_compile_error_contains(
         "fn f(b: bool) -> i64 { return match b { true => 1, false if b => 2 }; } fn main() { println(f(true)); }",
-        &["E1207"],
+        &["E1202"],
     );
     assert_compile_error_contains(
         "fn f(n: i64) -> i64 { return match n { x if x > 0 => 1, 0 => 2 }; } fn main() { println(f(1)); }",
-        &["E1206"],
+        &["E1202"],
     );
     assert_compile_error_contains(
         "fn f(n: i64) -> i64 { return match n { x if x => 1, _ => 2 }; } fn main() { println(f(1)); }",
-        &["E0203", "match guard must be `bool`, found `i64`"],
+        &["E0201", "match guard must be `bool`, found `i64`"],
     );
 }
 
@@ -312,7 +312,7 @@ fn literal_payload_patterns_have_actionable_cli_errors() {
         ("1.5", ["E0102", "float literal patterns", "match guard"]),
         ("-1.5", ["E0102", "float literal patterns", "match guard"]),
         ("nil", ["E0102", "`nil` patterns", "match guard"]),
-        ("\"text\"", ["E1205", "string pattern", "String scrutinee"]),
+        ("\"text\"", ["E0201", "string pattern", "String scrutinee"]),
     ] {
         assert_compile_error_contains(
             &format!(

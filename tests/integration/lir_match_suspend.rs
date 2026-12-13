@@ -254,8 +254,7 @@ fn lir_suspend_12_nested_match_inside_an_arm() {
     );
 }
 
-// 13. Channel operations park exactly as an `await` does, and they are the shape
-//     E0811 rejects in an arm EXPRESSION -- so an arm BLOCK has to compile them.
+// 13. Channel operations may park; a block arm must preserve its continuation.
 #[test]
 fn lir_suspend_13_channel_ops_inside_an_arm() {
     assert_suspends(

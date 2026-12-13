@@ -58,7 +58,7 @@ impl Parser {
             self.recovered_errors.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0105,
+                    ErrorCode::E0102,
                     "`async` cannot modify this declaration",
                 )
                 .with_label(Label::primary(keyword, "invalid modifier")),
@@ -66,7 +66,7 @@ impl Parser {
             return;
         }
         self.recovered_errors.push(
-            Diagnostic::new(Severity::Error, ErrorCode::E0816, "`async fn` has been removed")
+            Diagnostic::new(Severity::Error, ErrorCode::E0102, "`async fn` has been removed")
                 .with_label(Label::primary(keyword, "removed modifier"))
                 .with_note(
                     "every function may wait; a call runs in the current task and `spawn f(args)` starts a new task",
@@ -111,7 +111,7 @@ impl Parser {
         let mut modifiers = self.visibility(Site::Member);
         if self.is_constructor_init_ahead() {
             if !contracts.is_empty() {
-                return Err(self.err(ErrorCode::E0105, "effect contracts require a method"));
+                return Err(self.err(ErrorCode::E0102, "effect contracts require a method"));
             }
             return Ok(MemberHead::Constructor(modifiers));
         }
@@ -121,7 +121,7 @@ impl Parser {
                 let init_span = self.current_span();
                 return Err(Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0850,
+                        ErrorCode::E0102,
                         "`static` is not allowed on constructor `init`",
                     )
                     .with_label(Label::primary(static_span, "`static` constructor modifier"))
@@ -140,18 +140,18 @@ impl Parser {
             return Ok(MemberHead::Method(modifiers));
         }
         if !contracts.is_empty() {
-            return Err(self.err(ErrorCode::E0105, "effect contracts require a method"));
+            return Err(self.err(ErrorCode::E0102, "effect contracts require a method"));
         }
         if modifiers.intersects(Modifiers::OPEN | Modifiers::OVERRIDE) {
             return Err(self.err(
-                ErrorCode::E0105,
+                ErrorCode::E0102,
                 "`open` and `override` can only be used on methods",
             ));
         }
         if self.eat(TokenKind::Mut) {
             if !modifiers.contains(Modifiers::STATIC) {
                 return Err(self.err(
-                    ErrorCode::E0105,
+                    ErrorCode::E0102,
                     "`mut` on a class field is only allowed on a `static` property",
                 ));
             }

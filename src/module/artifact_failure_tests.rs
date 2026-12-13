@@ -174,12 +174,7 @@ fn artifact_failure_compiler_boundary_preserves_diagnostics_in_check_and_build()
                     .count(),
                 1
             );
-            assert!(
-                capture
-                    .0
-                    .iter()
-                    .any(|d| d.code.as_str().starts_with("E010"))
-            );
+            assert!(capture.0.iter().any(Diagnostic::is_syntax_error));
         }
     }
     std::fs::remove_dir_all(root).unwrap();

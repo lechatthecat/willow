@@ -261,10 +261,18 @@ impl StaticInitQueries {
                     names.join(" -> ")
                 )
             };
-            let mut diagnostic =
-                Diagnostic::new(Severity::Error, ErrorCode::E0838, message).with_label(
-                    Label::primary(item.span, "static initialization dependency"),
-                );
+            let code = if !cycle
+                && matches!(
+                    unsupported[*path.last().expect("dependency path")],
+                    Some(crate::semantic::call_graph::UnsupportedInitialization::UnresolvedCall)
+                ) {
+                ErrorCode::E0350
+            } else {
+                ErrorCode::E0838
+            };
+            let mut diagnostic = Diagnostic::new(Severity::Error, code, message).with_label(
+                Label::primary(item.span, "static initialization dependency"),
+            );
             if !cycle {
                 diagnostic = diagnostic.with_help("use a directly resolved helper or an explicit class method implementation; alternatively, perform this initialization after startup in main");
             }

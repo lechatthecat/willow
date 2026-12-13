@@ -2866,8 +2866,8 @@ fn semantic_diff_undetermined_classification_survives_rewording() {
         "",
     ] {
         for (code, undetermined, retained) in [
-            ("E2620", false, false),
-            ("E2620", true, true),
+            ("E2610", false, false),
+            ("E2610", true, true),
             ("E2630", false, false),
             ("E2631", true, true),
             ("E2632", true, true),
@@ -2875,6 +2875,7 @@ fn semantic_diff_undetermined_classification_survives_rewording() {
         ] {
             let fact = DiagnosticFact {
                 invalid_join: false,
+                purity_obligation: code == "E2610",
                 code: code.into(),
                 severity: "error".into(),
                 message: message.into(),
@@ -2906,13 +2907,14 @@ fn semantic_diff_undetermined_classification_survives_rewording() {
             );
         }
     }
-    for (code, severity) in [("E2610", "error"), ("E2620", "warning")] {
+    for (code, severity) in [("E2610", "error"), ("E2610", "warning")] {
         a.baseline.diagnostics = vec![DiagnosticFact {
             invalid_join: false,
+            purity_obligation: false,
             code: code.into(),
             severity: severity.into(),
             message: "UNKNOWN".into(),
-            undetermined: true,
+            undetermined: false,
             locations: vec![],
         }];
         b.baseline.diagnostics.clear();
@@ -2934,23 +2936,31 @@ fn semantic_diff_undetermined_projection_and_scaling() {
         .baseline
         .diagnostics
         .iter()
-        .find(|d| d.code == "E2620")
+        .find(|d| d.code == "E2610")
         .unwrap()
         .clone();
     let known = b
         .baseline
         .diagnostics
         .iter()
-        .find(|d| d.code == "E2620")
+        .find(|d| d.code == "E2610")
         .unwrap()
         .clone();
     assert!(unknown.undetermined);
     assert!(!known.undetermined);
     for fact in [&known, &unknown] {
+        let mut public = fact.clone();
+        public.purity_obligation = false;
         assert_eq!(
-            &serde_json::from_value::<DiagnosticFact>(wire(fact)).unwrap(),
-            fact
+            serde_json::from_value::<DiagnosticFact>(wire(fact)).unwrap(),
+            public
         );
+        let stored = serde_json::to_value(crate::ai::verify::StoredDiagnostics(
+            std::slice::from_ref(fact),
+        ))
+        .unwrap();
+        let replay: Vec<DiagnosticFact> = serde_json::from_value(stored).unwrap();
+        assert_eq!(replay.as_slice(), std::slice::from_ref(fact));
     }
     let mut legacy = wire(&unknown);
     legacy.as_object_mut().unwrap().remove("undetermined");

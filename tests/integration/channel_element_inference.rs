@@ -276,7 +276,7 @@ fn channel_element_16_no_annotation_stays_void() {
     let stderr =
         compile_error_stderr("fn main() {\n    let ch = Channel::new();\n    ch.send(1);\n}\n");
     assert!(
-        stderr.contains("E0802") && stderr.contains("Channel<void>"),
+        stderr.contains("E0201") && stderr.contains("Channel<void>"),
         "expected a send-into-`Channel<void>` error, got: {stderr}"
     );
 }

@@ -1019,7 +1019,7 @@ fn main() {
         ),
     ]);
     assert!(
-        stderr.contains("E1205") && stderr.contains("scrutinee of type `sales::Grade`"),
+        stderr.contains("E0201") && stderr.contains("scrutinee of type `sales::Grade`"),
         "expected the two `Grade` enums to stay distinct:\n{stderr}"
     );
 }
@@ -1156,7 +1156,7 @@ fn main() {
 
 // 31. Construction, which resolves a class by name on a different path than an
 //     annotation does: `new market::Amount(..)` in the entry was
-//     `error[E0844] unknown class market::Amount` whenever another unit reached
+//     `error[E0350] unknown class market::Amount` whenever another unit reached
 //     the module first -- here by an item import, whose own subclass is
 //     constructed under both the module's and the entry's names.
 #[test]

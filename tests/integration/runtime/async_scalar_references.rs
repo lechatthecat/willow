@@ -101,7 +101,7 @@ fn async_scalar_reference_diagnostics() {
             (
                 format!("x = {value};"),
                 format!("let x = {value}; read(&x);"),
-                "E0302",
+                "E0301",
             ),
             (String::new(), format!("let x = {value}; read(x);"), "E1702"),
             (
@@ -177,15 +177,15 @@ fn async_scalar_reference_preserves_reference_errors() {
     for (source, code) in [
         (
             "fn update(x: &mut i64) {} fn read(x: &i64) { yield(); update(&mut x); } fn main() {}",
-            "E1701",
+            "E0301",
         ),
         (
             "fn read(x: i64) {} fn main() { let x = 42; read(&x); }",
-            "E1703",
+            "E1702",
         ),
         (
             "fn read(x: &i64) {} fn main() { let x = true; read(&x); }",
-            "E1705",
+            "E0201",
         ),
     ] {
         let diagnostics = compile_error_stderr(source);
@@ -306,7 +306,7 @@ fn async_mut_scalar_reference_forwarding_chain() {
 fn async_mut_scalar_reference_preserves_diagnostics() {
     for (ty, initial, _, _) in SCALARS {
         for (body, code) in [
-            (format!("let x = {initial}; update(&mut x);"), "E1701"),
+            (format!("let x = {initial}; update(&mut x);"), "E0301"),
             (format!("let mut x = {initial}; update(x);"), "E1702"),
             (
                 format!("let mut x = {initial}; let task = spawn update(&mut x);"),
@@ -373,7 +373,7 @@ fn async_mut_scalar_reference_sync_import_overlap() {
         if pending {
             let errors = compile_temp_project_error_stderr(&files, "main.wi");
             assert!(errors.contains("E1706"), "{errors}");
-            assert!(!errors.contains("E2003"), "{errors}");
+            assert!(!errors.contains("E0351"), "{errors}");
         } else {
             let (out, ok) = compile_temp_project_and_run(&files, "main.wi");
             assert!(ok, "{out}");

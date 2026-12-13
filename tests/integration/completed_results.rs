@@ -313,7 +313,7 @@ import box::Box; fn main() { let value = new Box<i64>(42); }
         ],
         "src/main.wi",
     );
-    assert!(err.contains("E0846"), "{err}");
+    assert!(err.contains("E0402"), "{err}");
 }
 
 #[test]

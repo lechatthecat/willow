@@ -2,13 +2,13 @@
 //!
 //! Perspectives:
 //!   1. a super call from an override checks clean and takes the base's type
-//!   2. `super` in a free function is E0851
-//!   3. `super` in a class without a base class is E0851
-//!   4. `super` in a static method is E0851
-//!   5. a bare `super` value is E0851
-//!   6. `super.field` is E0851: fields are read through `self`
-//!   7. a missing base method is a single E0502
-//!   8. a private base method is E0501
+//!   2. `super` in a free function is E0550
+//!   3. `super` in a class without a base class is E0550
+//!   4. `super` in a static method is E0550
+//!   5. a bare `super` value is E0550
+//!   6. `super.field` is E0550: fields are read through `self`
+//!   7. a missing base method is a single E0350
+//!   8. a private base method is E0402
 //!   9. `super` inside a lambda is an allowed `self` capture
 //!  10. an argument mismatch on a super call is a single E0201
 //!  11. a super call's result type is the base's return type
@@ -57,7 +57,7 @@ fn super_outside_an_instance_method_is_rejected() {
             "{BASE} class B extends A {{ pub static fn make() -> i64 {{ return super.value(1); }} }} fn main() {{}}"
         ),
     ] {
-        assert_codes(&source, &[ErrorCode::E0851]);
+        assert_codes(&source, &[ErrorCode::E0550]);
     }
 }
 
@@ -66,7 +66,7 @@ fn super_is_not_a_value() {
     for body in ["let s = super;", "let n = super.n;"] {
         assert_codes(
             &format!("{BASE} class B extends A {{ pub fn f(self) {{ {body} }} }} fn main() {{}}"),
-            &[ErrorCode::E0851],
+            &[ErrorCode::E0550],
         );
     }
 }
@@ -76,9 +76,9 @@ fn super_method_lookup_errors_do_not_cascade() {
     for (body, code) in [
         (
             "let x: i64 = super.nope(); let y = x + 1;",
-            ErrorCode::E0502,
+            ErrorCode::E0350,
         ),
-        ("let x = super.hidden();", ErrorCode::E0501),
+        ("let x = super.hidden();", ErrorCode::E0402),
         ("let x = super.value(true);", ErrorCode::E0201),
         ("let x: String = super.value(1);", ErrorCode::E0201),
     ] {

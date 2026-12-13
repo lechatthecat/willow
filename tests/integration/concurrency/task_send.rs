@@ -2,8 +2,8 @@ use super::*;
 
 // ── Task<T> Send: interface-value capture diagnostics ────────
 // An interface value passed to a spawned task follows the interface contract, so a
-// plain interface (neither Send nor Sync) → E2404; an interface that is Send but
-// not Sync → E2405; an interface that `extends Sync` is accepted. Gated by the
+// plain interface (neither Send nor Sync) → E2402; an interface that is Send but
+// not Sync → E2402; an interface that `extends Sync` is accepted. Gated by the
 // the always-on multi-worker data-race check.
 #[test]
 fn test_dgwo5_plain_interface_arg_e2404() {
@@ -16,7 +16,7 @@ fn main() { println((spawn run(new Dog())).join()); }
 "#,
     );
     assert!(!ok);
-    assert!(stderr.contains("error[E2404]"), "{stderr}");
+    assert!(stderr.contains("error[E2402]"), "{stderr}");
     assert!(stderr.contains("is not `Send`"), "{stderr}");
 }
 
@@ -32,7 +32,7 @@ fn main() { println((spawn run(new J())).join()); }
 "#,
     );
     assert!(!ok);
-    assert!(stderr.contains("error[E2405]"), "{stderr}");
+    assert!(stderr.contains("error[E2402]"), "{stderr}");
     assert!(stderr.contains("is not `Sync`"), "{stderr}");
 }
 
@@ -61,5 +61,5 @@ fn main() { println((spawn run(new Dog())).join()); }
         &[],
     );
     assert!(!ok);
-    assert!(stderr.contains("error[E2404]"), "{stderr}");
+    assert!(stderr.contains("error[E2402]"), "{stderr}");
 }

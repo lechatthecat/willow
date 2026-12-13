@@ -207,7 +207,7 @@ impl TypeChecker {
         {
             pending.reported = true;
         }
-        self.push(Self::error_at(ErrorCode::E1801,
+        self.push(Self::error_at(ErrorCode::E1001,
             "cannot use array contents before its element type is known",
             value.span(), "array element type is still ambiguous")
             .with_help("annotate the array or supply a typed push, assignment, or argument before reading elements"));
@@ -223,7 +223,7 @@ impl TypeChecker {
         ) && contains_array_placeholder(&ty)
         {
             self.push(Self::error_at(
-                ErrorCode::E1801,
+                ErrorCode::E1001,
                 "cannot store an array before its element type is known; annotate the containing value",
                 span,
                 "nested array element type is still ambiguous",
@@ -256,7 +256,7 @@ impl TypeChecker {
         }
         self.push(
             Self::error_at(
-                ErrorCode::E1801,
+                ErrorCode::E0201,
                 "cannot infer an element type for this array value",
                 value.span(),
                 "this value has a declared `Array<void>` type, not an inferable empty literal",
@@ -301,7 +301,7 @@ impl TypeChecker {
         {
             self.push(
                 Self::error_at(
-                    ErrorCode::E1801,
+                    ErrorCode::E0201,
                     "array element type must be a value type; `void` cannot supply an element type",
                     binding.span,
                     "array element type is still ambiguous",
@@ -431,7 +431,7 @@ impl TypeChecker {
                     .is_some_and(super::check_lambda_match::has_array_placeholder)
             {
                 self.push(Self::error_at(
-                    ErrorCode::E1801,
+                    ErrorCode::E1001,
                     "cannot infer discarded array element type; annotate the array",
                     value.span(), "array element type is still ambiguous",
                 ).with_help("bind the value with a concrete array type or supply a typed use in this scope"));
@@ -443,7 +443,7 @@ impl TypeChecker {
             {
                 pending.reported = true;
                 self.push(Self::error_at(
-                    ErrorCode::E1801,
+                    ErrorCode::E1001,
                     "cannot infer array element type; annotate the binding",
                     binding.span,
                     "no use in this scope determines the element type",
@@ -586,7 +586,7 @@ impl TypeChecker {
             if self.error_generation == generation {
                 self.push(
                     Self::error_at(
-                        ErrorCode::E1801,
+                        ErrorCode::E1001,
                         "cannot infer array element type from this push argument",
                         call.args[0].span,
                         "a value with a known element type is required",

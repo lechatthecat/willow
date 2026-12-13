@@ -98,7 +98,7 @@ fn unknown_static_on_a_primitive_names_the_member() {
         ),
     ] {
         let error = single(body);
-        assert_eq!(error.code, ErrorCode::E0502, "{name}: {error:?}");
+        assert_eq!(error.code, ErrorCode::E0350, "{name}: {error:?}");
         assert_eq!(error.message, message, "{name}");
         let helps = error.helps.join("\n");
         match help {

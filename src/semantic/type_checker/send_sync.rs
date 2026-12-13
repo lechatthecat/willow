@@ -250,15 +250,10 @@ impl TypeChecker {
             self.local.task_loan_args.insert(expr.id());
             return;
         }
-        // An interface value follows the interface contract, so give the
-        // interface-specific diagnostic: E2404 if it is not even Send, else
-        // E2405 (Send but not Sync).
+        // Preserve which structural marker failed in the shared rule's detail.
         if self.is_interface_type(ty) {
-            let (code, kind) = if !self.is_send(ty) {
-                (ErrorCode::E2404, "Send")
-            } else {
-                (ErrorCode::E2405, "Sync")
-            };
+            let code = ErrorCode::E2402;
+            let kind = if !self.is_send(ty) { "Send" } else { "Sync" };
             self.push(
                 Diagnostic::new(
                     Severity::Error,
@@ -333,7 +328,7 @@ impl TypeChecker {
         let (note, help, field) = self.marker_failure_with_field(ty, Marker::Sync);
         let mut diagnostic = Diagnostic::new(
             Severity::Error,
-            ErrorCode::E2402,
+            ErrorCode::E2408,
             format!(
                 "cannot lend `{}` to a spawned task: it is not `Sync`",
                 self.diagnostic_type_name(ty)
@@ -389,7 +384,7 @@ impl TypeChecker {
         } else {
             "Sync"
         };
-        self.push(Diagnostic::new(Severity::Error, ErrorCode::E2406,
+        self.push(Diagnostic::new(Severity::Error, ErrorCode::E2402,
             format!("class `{}` does not satisfy its implemented interface's `{name}` contract", c.name))
             .with_label(Label::primary(failure.field_span.unwrap_or(c.span),
                 format!("this field prevents `{}` from being `{name}`", c.name)))
@@ -1096,16 +1091,22 @@ mod tests {
         // ownership rules of the caller's own parameter.
         for form in 0..3 {
             for (ty, code, help) in [
-                ("Array<i64>", Some(ErrorCode::E2402), "FrozenArray"),
-                ("Map<i64, i64>", Some(ErrorCode::E2402), "FrozenMap"),
-                ("Sheet", Some(ErrorCode::E2402), "Mutex<Map"),
-                ("Moving", Some(ErrorCode::E2405), "extends Sync"),
+                ("Array<i64>", Some(ErrorCode::E2408), "FrozenArray"),
+                ("Map<i64, i64>", Some(ErrorCode::E2408), "FrozenMap"),
+                ("Sheet", Some(ErrorCode::E2408), "Mutex<Map"),
+                ("Moving", Some(ErrorCode::E2402), "extends Sync"),
                 ("FrozenArray<i64>", None, ""),
                 ("FrozenMap<i64, i64>", None, ""),
                 ("Mutex<Sheet>", None, ""),
                 ("i64", None, ""),
             ] {
                 for wait in ["direct", "parenthesized", "later", "bare"] {
+                    // A named handle proves the read-only array loan ends here.
+                    let code = if ty == "Array<i64>" && wait == "later" {
+                        None
+                    } else {
+                        code
+                    };
                     let (declaration, call) = match form {
                         0 => (
                             format!("fn take(value: {ty}) {{ yield(); }}"),
@@ -1142,7 +1143,20 @@ mod tests {
                         c.check_program(&program);
                         c
                     };
-                    let c = check(&source);
+                    let mut c = check(&source);
+                    // Array provenance is an independent obligation on an
+                    // ordinary receiver call, even when no task is started.
+                    let readonly: Vec<_> = c.errors.iter().filter(|d| d.undetermined).collect();
+                    assert_eq!(
+                        readonly.len(),
+                        usize::from(form == 1 && ty == "Array<i64>"),
+                        "{source}: {:?}",
+                        c.errors
+                    );
+                    assert!(readonly.iter().all(
+                        |d| d.code == ErrorCode::E2408 && d.message.contains("read-only array")
+                    ));
+                    c.errors.retain(|d| !d.undetermined);
                     if wait == "bare" {
                         assert!(
                             c.errors.iter().all(|d| d.severity != Severity::Error),
@@ -1196,13 +1210,13 @@ mod tests {
                     Some(ErrorCode::E2402),
                     "readers share it",
                 ),
-                ("Array<i64>", false, Some(ErrorCode::E2402), "FrozenArray"),
-                ("Map<i64, i64>", false, Some(ErrorCode::E2402), "FrozenMap"),
-                ("Plain", true, Some(ErrorCode::E2404), "interface"),
-                ("Moving", false, Some(ErrorCode::E2405), "interface"),
+                ("Array<i64>", false, Some(ErrorCode::E2408), "FrozenArray"),
+                ("Map<i64, i64>", false, Some(ErrorCode::E2408), "FrozenMap"),
+                ("Plain", true, Some(ErrorCode::E2402), "interface"),
+                ("Moving", false, Some(ErrorCode::E2402), "interface"),
                 ("Mutex<Sheet>", false, None, ""),
                 ("RwLock<i64>", false, None, ""),
-                ("Wrapped", true, Some(ErrorCode::E2402), "readers share it"),
+                ("Wrapped", true, Some(ErrorCode::E2408), "readers share it"),
             ] {
                 let signature = format!("ok: i64, bad: {ty}");
                 let (declaration, call, result_call) = match form {
@@ -1237,14 +1251,23 @@ mod tests {
                 let mut c = TypeChecker::new();
                 c.set_enforce_send_sync(true);
                 c.check_program(&program);
+                let readonly: Vec<_> = c.errors.iter().filter(|d| d.undetermined).collect();
+                assert_eq!(
+                    readonly.len(),
+                    usize::from(form == 1 && ty == "Array<i64>"),
+                    "{source}: {:?}",
+                    c.errors
+                );
+                assert!(
+                    readonly.iter().all(
+                        |d| d.code == ErrorCode::E2408 && d.message.contains("read-only array")
+                    )
+                );
                 let diagnostics: Vec<_> = c
                     .errors
                     .iter()
                     .filter(|d| {
-                        matches!(
-                            d.code,
-                            ErrorCode::E2402 | ErrorCode::E2404 | ErrorCode::E2405
-                        )
+                        !d.undetermined && matches!(d.code, ErrorCode::E2402 | ErrorCode::E2408)
                     })
                     .collect();
                 assert_eq!(

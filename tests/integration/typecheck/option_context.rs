@@ -184,7 +184,7 @@ fn option_context_18_bare_none_without_context_stays_unresolved() {
     assert_compile_error_contains(
         "fn main() { let value = None; }",
         &[
-            "error[E1801]",
+            "error[E1001]",
             "cannot infer type parameter `T` for `Option::None`",
         ],
     );
@@ -194,7 +194,7 @@ fn option_context_18_bare_none_without_context_stays_unresolved() {
 fn option_context_19_qualified_none_without_context_still_needs_annotation() {
     assert_compile_error_contains(
         "fn main() { let value = Option::None; }",
-        &["error[E1801]", "cannot infer type parameter `T`"],
+        &["error[E1001]", "cannot infer type parameter `T`"],
     );
 }
 

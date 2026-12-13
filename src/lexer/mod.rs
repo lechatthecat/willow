@@ -3,7 +3,7 @@ pub mod token;
 #[cfg(test)]
 mod unicode_tests;
 
-use crate::diagnostics::{Diagnostic, ErrorCode, FileId, Label, Severity, Span};
+use crate::diagnostics::{Diagnostic, DiagnosticPhase, ErrorCode, FileId, Label, Severity, Span};
 use crate::errors::LexError;
 use token::{Token, TokenKind};
 
@@ -40,7 +40,7 @@ impl<'a> Lexer<'a> {
             if let Err(diag) = self.skip_whitespace_and_comments() {
                 // An unterminated block comment consumes to end of input; record
                 // the error and let the next iteration emit `Eof` and finish.
-                errors.push(diag);
+                errors.push(diag.with_phase(DiagnosticPhase::Lexing));
             }
             if self.pos >= self.bytes.len() {
                 tokens.push(Token::new(TokenKind::Eof, self.span(self.pos, self.pos)));
@@ -58,7 +58,7 @@ impl<'a> Lexer<'a> {
                 }
                 Ok(None) => {}
                 Err(diag) => {
-                    errors.push(diag);
+                    errors.push(diag.with_phase(DiagnosticPhase::Lexing));
                 }
             }
         }
@@ -295,7 +295,7 @@ impl<'a> Lexer<'a> {
         let span = self.span_at(start, start + 1, line, col);
         Diagnostic::new(
             Severity::Error,
-            ErrorCode::E0051,
+            ErrorCode::E0050,
             "unterminated string literal",
         )
         .with_label(Label::primary(span, "string starts here but never ends"))
@@ -446,7 +446,7 @@ impl<'a> Lexer<'a> {
     ///   contextual type or the default `i64` range without discarding bits.
     /// - A decimal literal with a fraction or an exponent (`1e3`, `2.5E-4`) is
     ///   an `f64`. Its value is the runtime `f64::parse` of
-    ///   the text without separators; a value that rounds to infinity is E0055.
+    ///   the text without separators; a value that rounds to infinity is E0052.
     fn lex_number(&mut self) -> Result<TokenKind, Diagnostic> {
         let start = self.pos;
         let line = self.line;
@@ -650,7 +650,7 @@ impl<'a> Lexer<'a> {
                 let span = self.span_at(start + offset, start + offset + 1, line, col + offset);
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0054,
+                    ErrorCode::E0050,
                     format!("invalid digit `{digit}` in {kind} literal `{lit}`"),
                 )
                 .with_label(Label::primary(span, format!("not a {kind} digit")))
@@ -658,7 +658,7 @@ impl<'a> Lexer<'a> {
             }
             NumberError::NoDigits => Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0054,
+                ErrorCode::E0050,
                 format!("{kind} literal `{lit}` has no digits"),
             )
             .with_label(Label::primary(
@@ -667,7 +667,7 @@ impl<'a> Lexer<'a> {
             )),
             NumberError::MisplacedSeparator => Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0054,
+                ErrorCode::E0050,
                 format!("misplaced `_` in numeric literal `{lit}`"),
             )
             .with_label(Label::primary(span, "`_` must sit between two digits"))
@@ -677,7 +677,7 @@ impl<'a> Lexer<'a> {
             ),
             NumberError::UppercasePrefix => Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0054,
+                ErrorCode::E0050,
                 format!("uppercase radix prefix in `{lit}`"),
             )
             .with_label(Label::primary(span, "radix prefix must be lowercase"))
@@ -697,7 +697,7 @@ impl<'a> Lexer<'a> {
         match err {
             FloatError::NoExponentDigits => Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0054,
+                ErrorCode::E0050,
                 format!("float literal `{lit}` has no exponent digits"),
             )
             .with_label(Label::primary(span, "expected digits after the exponent"))
@@ -708,7 +708,7 @@ impl<'a> Lexer<'a> {
                 let fixed = lit.replacen('.', ".0", 1);
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0054,
+                    ErrorCode::E0050,
                     format!("float literal `{lit}` has no digits after `.`"),
                 )
                 .with_label(Label::primary(span, "expected digits after the point"))
@@ -716,7 +716,7 @@ impl<'a> Lexer<'a> {
             }
             FloatError::OutOfRange => Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0055,
+                ErrorCode::E0052,
                 format!("float literal `{lit}` out of range for `f64`"),
             )
             .with_label(Label::primary(span, "value rounds to infinity"))
@@ -851,7 +851,7 @@ impl<'a> Lexer<'a> {
         let span = self.span_at(start, start + 2, line, col);
         Err(Diagnostic::new(
             Severity::Error,
-            ErrorCode::E0053,
+            ErrorCode::E0050,
             "unterminated block comment",
         )
         .with_label(Label::primary(
@@ -1140,11 +1140,11 @@ mod tests {
 
     // ── Block comments: invalid ──────────────────────────────────────────────
 
-    // Perspective 12: an unterminated block comment is E0053.
+    // Perspective 12: an unterminated block comment is E0050.
     #[test]
     fn block_comment_unterminated() {
         let d = first_error("1 /* never closed");
-        assert_eq!(d.code, ErrorCode::E0053);
+        assert_eq!(d.code, ErrorCode::E0050);
         assert!(d.message.contains("unterminated block comment"));
     }
 
@@ -1153,14 +1153,14 @@ mod tests {
     #[test]
     fn block_comment_unterminated_nested() {
         let d = first_error("/* outer /* inner */ still open");
-        assert_eq!(d.code, ErrorCode::E0053);
+        assert_eq!(d.code, ErrorCode::E0050);
     }
 
     // Perspective 14: `/*/` is not self-closing — it is unterminated.
     #[test]
     fn block_comment_slash_star_slash_is_unterminated() {
         let d = first_error("/*/");
-        assert_eq!(d.code, ErrorCode::E0053);
+        assert_eq!(d.code, ErrorCode::E0050);
     }
 
     // ── Integer literals: valid ──────────────────────────────────────────────
@@ -1434,7 +1434,7 @@ mod tests {
         let error = Lexer::new("\"first\nsecond")
             .tokenize()
             .expect_err("missing closing quote");
-        assert_eq!(error.diagnostics[0].code, ErrorCode::E0051);
+        assert_eq!(error.diagnostics[0].code, ErrorCode::E0050);
         assert_eq!(error.diagnostics[0].primary_span().unwrap().start, 0);
     }
 
@@ -1570,11 +1570,11 @@ mod tests {
         );
     }
 
-    // Radix 8: invalid digits are E0054 pointing at the offending byte.
+    // Radix 8: invalid digits are E0050 pointing at the offending byte.
     #[test]
     fn radix_08_invalid_digit_span() {
         let d = first_error("0b102");
-        assert_eq!(d.code, ErrorCode::E0054);
+        assert_eq!(d.code, ErrorCode::E0050);
         assert!(d.message.contains("invalid digit `2` in binary literal"));
         let span = d.labels[0].span;
         assert_eq!((span.start, span.end, span.col), (4, 5, 5));
@@ -1585,7 +1585,7 @@ mod tests {
     fn radix_09_invalid_digit_per_radix() {
         assert!(first_error("0o78").message.contains("octal"));
         let d = first_error("0xFG");
-        assert_eq!(d.code, ErrorCode::E0054);
+        assert_eq!(d.code, ErrorCode::E0050);
         assert!(d.message.contains("`G`"));
     }
 
@@ -1594,7 +1594,7 @@ mod tests {
     fn radix_10_no_digits() {
         for src in ["0x", "0b", "0o", "0x_", "0x;"] {
             let d = first_error(src);
-            assert_eq!(d.code, ErrorCode::E0054, "{src}");
+            assert_eq!(d.code, ErrorCode::E0050, "{src}");
             assert!(d.message.contains("has no digits"), "{src}");
         }
     }
@@ -1603,10 +1603,10 @@ mod tests {
     #[test]
     fn radix_11_uppercase_prefix() {
         let d = first_error("0XFF");
-        assert_eq!(d.code, ErrorCode::E0054);
+        assert_eq!(d.code, ErrorCode::E0050);
         assert!(d.helps.iter().any(|h| h.contains("`0x`")));
-        assert_eq!(first_error("0B1").code, ErrorCode::E0054);
-        assert_eq!(first_error("0O7").code, ErrorCode::E0054);
+        assert_eq!(first_error("0B1").code, ErrorCode::E0050);
+        assert_eq!(first_error("0O7").code, ErrorCode::E0050);
     }
 
     // Radix 12: separators between digits are ignored in every radix.
@@ -1624,12 +1624,12 @@ mod tests {
         assert_eq!(ints("0x_FF 0b_1"), vec![255, 1]);
     }
 
-    // Radix 14: trailing, doubled, or prefix-doubled separators are E0054.
+    // Radix 14: trailing, doubled, or prefix-doubled separators are E0050.
     #[test]
     fn separator_14_misplaced() {
         for src in ["1_", "1__0", "0xFF_", "0x__FF", "0b1__0"] {
             let d = first_error(src);
-            assert_eq!(d.code, ErrorCode::E0054, "{src}");
+            assert_eq!(d.code, ErrorCode::E0050, "{src}");
             assert!(d.message.contains("misplaced `_`"), "{src}");
         }
     }
@@ -1655,8 +1655,8 @@ mod tests {
     // Radix 17: a misplaced separator next to the float point is rejected.
     #[test]
     fn separator_17_float_misplaced() {
-        assert_eq!(first_error("1_.5").code, ErrorCode::E0054);
-        assert_eq!(first_error("1.5_").code, ErrorCode::E0054);
+        assert_eq!(first_error("1_.5").code, ErrorCode::E0050);
+        assert_eq!(first_error("1.5_").code, ErrorCode::E0050);
     }
 
     // Radix 18: a float whose integer half exceeds `i64` is still a float.
@@ -1715,7 +1715,7 @@ mod tests {
         let codes: Vec<_> = errs.iter().map(|d| d.code).collect();
         assert_eq!(
             codes,
-            vec![ErrorCode::E0054, ErrorCode::E0052, ErrorCode::E0054]
+            vec![ErrorCode::E0050, ErrorCode::E0052, ErrorCode::E0050]
         );
     }
 
@@ -1814,12 +1814,12 @@ mod tests {
         assert_parse_identical("1e-99999999999999999999");
     }
 
-    // Exponent 9: overflow to infinity is E0055, not a silent `inf`.
+    // Exponent 9: overflow to infinity is E0052, not a silent `inf`.
     #[test]
     fn exponent_09_overflow_is_e0055() {
         for src in ["1e309", "1.8e308", "1e99999999999999999999"] {
             let d = first_error(src);
-            assert_eq!(d.code, ErrorCode::E0055, "{src}");
+            assert_eq!(d.code, ErrorCode::E0052, "{src}");
             assert!(d.message.contains("out of range for `f64`"), "{src}");
             assert!(d.helps.iter().any(|h| h.contains("1.7976931348623157e308")));
         }
@@ -1831,19 +1831,19 @@ mod tests {
         assert_eq!(floats("1.7976931348623157e308"), vec![f64::MAX]);
     }
 
-    // Exponent 11: a long decimal float that rounds to infinity is E0055 too.
+    // Exponent 11: a long decimal float that rounds to infinity is E0052 too.
     #[test]
     fn exponent_11_long_decimal_overflow() {
         let src = format!("1{}.0", "0".repeat(400));
-        assert_eq!(first_error(&src).code, ErrorCode::E0055);
+        assert_eq!(first_error(&src).code, ErrorCode::E0052);
     }
 
-    // Exponent 12: a marker without digits is a dedicated E0054.
+    // Exponent 12: a marker without digits is a dedicated E0050.
     #[test]
     fn exponent_12_missing_digits() {
         for src in ["1e", "1e+", "1E-", "1.5e", "1e_", "1ex"] {
             let d = first_error(src);
-            assert_eq!(d.code, ErrorCode::E0054, "{src}");
+            assert_eq!(d.code, ErrorCode::E0050, "{src}");
             assert!(d.message.contains("has no exponent digits"), "{src}");
         }
     }
@@ -1853,18 +1853,18 @@ mod tests {
     fn exponent_13_missing_fraction() {
         for (src, fixed) in [("1.e3", "1.0e3"), ("2.E-4", "2.0E-4"), ("7.e+1", "7.0e+1")] {
             let d = first_error(src);
-            assert_eq!(d.code, ErrorCode::E0054, "{src}");
+            assert_eq!(d.code, ErrorCode::E0050, "{src}");
             assert!(d.message.contains("no digits after `.`"), "{src}");
             assert!(d.helps.iter().any(|h| h.contains(fixed)), "{src}");
         }
     }
 
-    // Exponent 14: misplaced separators around the exponent are E0054.
+    // Exponent 14: misplaced separators around the exponent are E0050.
     #[test]
     fn exponent_14_misplaced_separators() {
         for src in ["1_e3", "1e_3", "1e3_", "1.5_e3", "1e+_3", "1e3__0"] {
             let d = first_error(src);
-            assert_eq!(d.code, ErrorCode::E0054, "{src}");
+            assert_eq!(d.code, ErrorCode::E0050, "{src}");
             assert!(d.message.contains("misplaced `_`"), "{src}");
         }
     }
@@ -1934,7 +1934,7 @@ mod tests {
         let codes: Vec<_> = errs.iter().map(|d| d.code).collect();
         assert_eq!(
             codes,
-            vec![ErrorCode::E0054, ErrorCode::E0055, ErrorCode::E0054]
+            vec![ErrorCode::E0050, ErrorCode::E0052, ErrorCode::E0050]
         );
     }
 
@@ -1983,7 +1983,7 @@ mod scalar_literal_tests {
         }
         for source in ["0x10000000000000000G", "18446744073709551616_", "0b222"] {
             let errors = Lexer::new(source).tokenize().unwrap_err();
-            assert_eq!(errors.diagnostics[0].code, ErrorCode::E0054);
+            assert_eq!(errors.diagnostics[0].code, ErrorCode::E0050);
         }
     }
 

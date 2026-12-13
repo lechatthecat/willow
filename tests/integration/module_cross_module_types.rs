@@ -1013,7 +1013,7 @@ fn main() { println(new Parcel(2).area()); }
         ),
     ]);
     assert!(
-        stderr.contains("E0844") && stderr.contains("unknown class `Parcel`"),
+        stderr.contains("E0350") && stderr.contains("unknown class `Parcel`"),
         "expected the entry's bare `Parcel` to be unknown:\n{stderr}"
     );
 }
@@ -1047,7 +1047,7 @@ fn main() { println(other::nope(2)); }
         ),
     ]);
     assert!(
-        stderr.contains("E0844") && stderr.contains("unknown class `Parcel`"),
+        stderr.contains("E0350") && stderr.contains("unknown class `Parcel`"),
         "expected the sibling module's `Parcel` to be unknown:\n{stderr}"
     );
 }

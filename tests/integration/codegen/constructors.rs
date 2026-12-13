@@ -15,12 +15,12 @@ use super::*;
 // 10. explicit init's arity is used (not memberwise) — 1 arg, 2 fields
 // 11. implicit memberwise with mixed field types
 // 12. missing field initialization is rejected (E0842)
-// 13. returning a value from init is rejected (E0841)
-// 14. declaring a return type on init is rejected (E0840)
-// 15. calling init via `Type::init(...)` is rejected (E0843)
-// 16. calling init via `obj.init(...)` is rejected (E0843)
-// 17. `new` on an unknown class is rejected (E0844)
-// 18. wrong constructor argument count is rejected (E0845)
+// 13. returning a value from init is rejected (E0102)
+// 14. declaring a return type on init is rejected (E0102)
+// 15. calling init via `Type::init(...)` is rejected (E0102)
+// 16. calling init via `obj.init(...)` is rejected (E0102)
+// 17. `new` on an unknown class is rejected (E0350)
+// 18. wrong constructor argument count is rejected (E0201)
 // 19. wrong constructor argument type is rejected
 // 20. GC stress: constructed object with a String field survives collection
 // 21. implicit memberwise constructor includes inherited instance fields
@@ -284,7 +284,7 @@ class User {
 }
 fn main() {}
 "#,
-        &["error[E0841]", "cannot return a value"],
+        &["error[E0102]", "cannot return a value"],
     );
 }
 
@@ -298,7 +298,7 @@ class User {
 }
 fn main() {}
 "#,
-        &["error[E0840]", "must not declare a return type"],
+        &["error[E0102]", "must not declare a return type"],
     );
 }
 
@@ -309,7 +309,7 @@ fn test_new_ctor_15_direct_static_call_rejected() {
 class U { init(self) {} }
 fn main() { U::init(); }
 "#,
-        &["error[E0843]", "can only be called with `new`"],
+        &["error[E0102]", "can only be called with `new`"],
     );
 }
 
@@ -324,7 +324,7 @@ class U {
 }
 fn main() {}
 "#,
-        &["error[E0843]", "can only be called with `new`"],
+        &["error[E0102]", "can only be called with `new`"],
     );
 }
 
@@ -334,7 +334,7 @@ fn test_new_ctor_17_unknown_class_rejected() {
         r#"
 fn main() { let x = new Missing(); }
 "#,
-        &["error[E0844]", "unknown class `Missing`"],
+        &["error[E0350]", "unknown class `Missing`"],
     );
 }
 
@@ -345,7 +345,7 @@ fn test_new_ctor_18_wrong_arg_count_rejected() {
 class Point { pub x: i64; pub y: i64; }
 fn main() { let p = new Point(1); }
 "#,
-        &["error[E0845]", "expects 2 argument(s) but got 1"],
+        &["error[E0201]", "expects 2 argument(s) but got 1"],
     );
 }
 
@@ -541,7 +541,7 @@ class Child extends Base {
 }
 fn main() {}
 "#,
-        &["error[E0846]", "constructor of `Base` is not visible"],
+        &["error[E0402]", "constructor of `Base` is not visible"],
     );
 }
 
@@ -605,7 +605,7 @@ class User {
 fn main() {}
 "#,
         &[
-            "error[E0849]",
+            "error[E0550]",
             "constructor `init` must declare `self` as its first parameter",
         ],
     );
@@ -620,7 +620,7 @@ class User {
 }
 fn main() {}
 "#,
-        &["error[E0849]", "constructor `self` parameter must be bare"],
+        &["error[E0550]", "constructor `self` parameter must be bare"],
     );
 }
 
@@ -636,7 +636,7 @@ fn main() {
     let secret = new Secret(1);
 }
 "#,
-        &["error[E0846]", "constructor of `Secret` is not visible"],
+        &["error[E0402]", "constructor of `Secret` is not visible"],
     );
 }
 
@@ -669,7 +669,7 @@ fn main() {
     let base = new Base();
 }
 "#,
-        &["error[E0846]", "constructor of `Base` is not visible"],
+        &["error[E0402]", "constructor of `Base` is not visible"],
     );
 }
 
@@ -709,7 +709,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0501]",
+            "error[E0402]",
             "field `value` of class `Secret` is private",
             "memberwise constructor initializes a private field",
         ],
@@ -750,7 +750,7 @@ class User {
 fn main() {}
 "#,
         &[
-            "error[E0850]",
+            "error[E0102]",
             "`static` is not allowed on constructor `init`",
         ],
     );
@@ -766,7 +766,7 @@ class User {
 fn main() {}
 "#,
         &[
-            "error[E0850]",
+            "error[E0102]",
             "method name `init` is reserved for constructors",
         ],
     );
@@ -782,7 +782,7 @@ class User {
 fn main() {}
 "#,
         &[
-            "error[E0850]",
+            "error[E0102]",
             "method name `init` is reserved for constructors",
         ],
     );
@@ -872,7 +872,7 @@ class User {
 }
 fn main() {}
 "#,
-        &["error[E0841]", "cannot return a value"],
+        &["error[E0102]", "cannot return a value"],
     );
 }
 

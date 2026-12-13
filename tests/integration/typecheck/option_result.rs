@@ -339,7 +339,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E1806]",
+            "error[E0201]",
             "requires `Result<T,E>` or `Option<T>`",
             "found `i64`",
         ],
@@ -360,7 +360,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E1807]",
+            "error[E0201]",
             "can only be used inside a function returning `Result",
         ],
     );
@@ -620,7 +620,7 @@ fn main() {
     let x = Option::Maybe(1);
 }
 "#,
-        &["error[E1801]", "unknown variant `Maybe` in `Option`"],
+        &["error[E0350]", "unknown variant `Maybe` in `Option`"],
     );
 }
 
@@ -632,6 +632,6 @@ fn main() {
     let x = Result::Value(1);
 }
 "#,
-        &["error[E1801]", "unknown variant `Value` in `Result`"],
+        &["error[E0350]", "unknown variant `Value` in `Result`"],
     );
 }

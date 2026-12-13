@@ -54,7 +54,7 @@ impl TypeChecker {
                         self.with_callable_kind_help(
                             Diagnostic::new(
                                 Severity::Error,
-                                self.type_mismatch_error_code(expected, &ty),
+                                ErrorCode::E0201,
                                 format!(
                                     "array element expects `{}`, found `{}`",
                                     self.diagnostic_type_name(expected),
@@ -107,7 +107,7 @@ impl TypeChecker {
             if sibling_context {
                 return Type::Array(Box::new(first_ty));
             }
-            self.push(Self::error_at(ErrorCode::E1801,
+            self.push(Self::error_at(ErrorCode::E1001,
                 "cannot infer nested array element type; annotate the containing array",
                 elements[0].span(), "nested element type is still ambiguous")
                 .with_help("give the containing array a concrete type or constrain its elements before storing them"));
@@ -291,7 +291,7 @@ impl TypeChecker {
                         .join(", ");
                     let mut diagnostic = Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0201,
+                        ErrorCode::E0350,
                         format!(
                             "no method `{}` on type `{}`",
                             spelling,
@@ -434,7 +434,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0201,
+                        ErrorCode::E0301,
                         format!("`FrozenArray` is immutable; `{}` is not allowed", spelling),
                     )
                     .with_label(Label::primary(
@@ -451,7 +451,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0201,
+                        ErrorCode::E0350,
                         format!(
                             "no method `{spelling}` on `FrozenArray<{}>`",
                             self.diagnostic_type_name(elem_ty)
@@ -553,7 +553,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0201,
+                    ErrorCode::E1001,
                     "cannot use map contents before key and value types are known",
                 )
                 .with_label(Label::primary(m.span, "map needs type information"))
@@ -639,7 +639,7 @@ impl TypeChecker {
                 let other = spelling;
                 let mut diagnostic = Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0201,
+                    ErrorCode::E0350,
                     format!(
                         "no method `{}` on type `Map<{}, {}>`",
                         other,
@@ -708,7 +708,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0201,
+                        ErrorCode::E0301,
                         format!("`FrozenMap` is immutable; `{}` is not allowed", spelling),
                     )
                     .with_label(Label::primary(m.span, "frozen maps cannot be mutated"))
@@ -720,7 +720,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0201,
+                        ErrorCode::E0350,
                         format!(
                             "no method `{spelling}` on `FrozenMap<{}, {}>`",
                             self.diagnostic_type_name(key_ty),

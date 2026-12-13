@@ -26,7 +26,7 @@ pub(super) fn contains_local_task(ty: &Type) -> bool {
 
 impl TypeChecker {
     pub(super) fn local_task_escape(&mut self, span: Span) {
-        self.push(Diagnostic::new(Severity::Error, ErrorCode::E2402,
+        self.push(Diagnostic::new(Severity::Error, ErrorCode::E2408,
             "LocalTask handles must remain in their lexical local executor")
             .with_label(Label::primary(span, "this use can escape the owner scope"))
             .with_help("bind and join, join_result, cancel or query is_cancelled inside `local { ... }`; do not return, store, capture or pass the handle"));

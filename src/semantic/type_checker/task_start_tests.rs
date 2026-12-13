@@ -148,7 +148,7 @@ fn task_start_ordinary_call_does_not_implicitly_produce_task() {
         "{found:?}"
     );
     assert!(
-        !found.iter().any(|d| d.code == ErrorCode::W0803),
+        !found.iter().any(|d| d.code == ErrorCode::W0802),
         "{found:?}"
     );
 }
@@ -290,7 +290,7 @@ fn task_start_select_task_join_is_a_readiness_operation() {
 fn task_start_select_join_rejects_an_ordinary_value() {
     let (_, found) =
         diagnostics("select { let v = work(1).join() => { println(v); } sleep(1) => {} }");
-    assert_eq!(codes(&found), [ErrorCode::E0805], "{found:?}");
+    assert_eq!(codes(&found), [ErrorCode::E0201], "{found:?}");
     assert!(found[0].message.contains("needs a task"), "{found:?}");
 }
 
@@ -327,13 +327,13 @@ fn task_start_detach_scope_loop_and_defer_forms_are_quiet() {
 fn task_start_spawn_operand_errors_are_parse_errors() {
     let source = "fn work() -> i64 { return 1; } fn main() { let t = spawn work(); let u = spawn t; t.join(); }";
     let errors = parse_errors(source);
-    assert_eq!(codes(&errors), [ErrorCode::E0818], "{errors:?}");
+    assert_eq!(codes(&errors), [ErrorCode::E0102], "{errors:?}");
     assert!(errors[0].helps[0].contains("spawn f(args)"));
 
     let source =
         "fn work() -> i64 { return 1; } fn main() { let t = spawn spawn work(); t.join(); }";
     let errors = parse_errors(source);
-    assert_eq!(codes(&errors), [ErrorCode::E0818], "{errors:?}");
+    assert_eq!(codes(&errors), [ErrorCode::E0102], "{errors:?}");
     let repaired = apply_fixes(source, &errors);
     assert!(repaired.contains("let t = spawn work();"), "{repaired}");
     assert!(parse_errors(&repaired).is_empty(), "{repaired}");
@@ -345,7 +345,7 @@ fn task_start_spawn_operand_errors_are_parse_errors() {
 fn task_start_removed_async_declaration_has_checked_removal_fix() {
     let source = "async fn work() -> i64 { return 1; } fn main() { println(work()); }";
     let errors = parse_errors(source);
-    assert_eq!(codes(&errors), [ErrorCode::E0816], "{errors:?}");
+    assert_eq!(codes(&errors), [ErrorCode::E0102], "{errors:?}");
     assert_eq!(errors[0].severity, Severity::Error);
     assert!(errors[0].message.contains("removed"));
     assert_source_clean(&apply_fixes(source, &errors));
@@ -355,7 +355,7 @@ fn task_start_removed_async_declaration_has_checked_removal_fix() {
 fn task_start_removed_call_site_async_requires_explicit_choice() {
     let source = "fn work() -> i64 { return 1; } fn main() { async work(); }";
     let errors = parse_errors(source);
-    assert_eq!(codes(&errors), [ErrorCode::E0816], "{errors:?}");
+    assert_eq!(codes(&errors), [ErrorCode::E0102], "{errors:?}");
     assert!(
         errors[0]
             .helps
@@ -388,7 +388,7 @@ fn task_start_removed_await_fixes_preserve_call_or_handle_intent() {
     ] {
         let source = format!("{WORK} fn main() {{ {body} }}");
         let errors = parse_errors(&source);
-        assert_eq!(codes(&errors), [ErrorCode::E0817], "{body}: {errors:?}");
+        assert_eq!(codes(&errors), [ErrorCode::E0102], "{body}: {errors:?}");
         let repaired = apply_fixes(&source, &errors);
         assert!(repaired.contains(expected), "{repaired}");
         assert_source_clean(&repaired);
@@ -414,13 +414,13 @@ fn task_start_generic_body_warns_once_across_instantiations() {
     );
     let source = "fn work(n: i64) -> i64 { return n; } fn hold<T>(value: T) -> T { let t = spawn work(1); return value; } fn main() { hold(1); hold(\"a\"); hold(true); }";
     let found = check_source(source);
-    assert_eq!(codes(&found), [ErrorCode::W0803], "{found:?}");
+    assert_eq!(codes(&found), [ErrorCode::W0802], "{found:?}");
 }
 
 #[test]
 fn task_start_unused_spawned_local_warns_at_binding_with_join_help() {
     let (source, found) = diagnostics("let t = spawn work(1);");
-    assert_eq!(codes(&found), [ErrorCode::W0803], "{found:?}");
+    assert_eq!(codes(&found), [ErrorCode::W0802], "{found:?}");
     assert_eq!(found[0].severity, Severity::Warning);
     let span = found[0].primary_span().unwrap();
     assert!(
@@ -437,7 +437,7 @@ fn task_start_unused_spawn_warning_tracks_shadowing_and_lambda_bodies() {
         "let f = || { let t = spawn work(1); return 1; }; f();",
     ] {
         let (_, found) = diagnostics(body);
-        assert_eq!(codes(&found), [ErrorCode::W0803], "{body}: {found:?}");
+        assert_eq!(codes(&found), [ErrorCode::W0802], "{body}: {found:?}");
     }
 }
 
@@ -461,7 +461,7 @@ fn task_start_diagnostic_counts_and_order_scale_with_call_sites() {
         let unused = "if true { let t = spawn work(1); }".repeat(count);
         let (_, found) = diagnostics(&unused);
         assert_eq!(found.len(), count, "count={count}: {found:?}");
-        assert!(found.iter().all(|d| d.code == ErrorCode::W0803));
+        assert!(found.iter().all(|d| d.code == ErrorCode::W0802));
         assert!(
             found
                 .windows(2)

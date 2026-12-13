@@ -141,7 +141,7 @@ fn main() { println(sign(3)); println(sign(0 - 3)); }
 }
 
 // 5. A statement `match` is an ending when EVERY arm is one. It is sound to
-//    stop at the listed arms because a non-exhaustive match is already E1206.
+//    stop at the listed arms because a non-exhaustive match is already E1202.
 #[test]
 fn missing_return_05_every_match_arm_returns() {
     assert_accepted(
@@ -308,7 +308,7 @@ fn main() { shout(4); }
     );
 }
 
-// 14. A constructor is `void` too, and one that returned a value would be E0841.
+// 14. A constructor is `void` too, and one that returned a value would be E0102.
 #[test]
 fn missing_return_14_a_constructor_owes_nothing() {
     assert_accepted(

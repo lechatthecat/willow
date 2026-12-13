@@ -218,7 +218,7 @@ fn dfr_23_sleep_cleanup_completes_before_outer_scope() {
 
 #[test]
 fn dfr_24_missing_semicolon_rejected() {
-    assert_dfr_compile_error("fn c() {}\nfn main() { defer c() }", "E0101");
+    assert_dfr_compile_error("fn c() {}\nfn main() { defer c() }", "E0102");
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn dfr_30_wrong_arg_type_rejected() {
 fn dfr_31_method_not_found_rejected() {
     assert_dfr_compile_error(
         "class C {}\nfn main() { let c = new C(); defer c.close(); }",
-        "E0502",
+        "E0350",
     );
 }
 

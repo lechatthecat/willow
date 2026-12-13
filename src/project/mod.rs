@@ -44,11 +44,11 @@ pub struct WillowSection {
 pub enum ManifestError {
     #[error("error[{code}]: manifest_invalid: {0}", code = crate::diagnostics::ErrorCode::E2012.as_str())]
     Invalid(String),
-    #[error("error[{code}]: dependency_alias_invalid: `{0}`", code = crate::diagnostics::ErrorCode::E2013.as_str())]
+    #[error("error[{code}]: dependency_alias_invalid: `{0}`", code = crate::diagnostics::ErrorCode::E2012.as_str())]
     InvalidAlias(String),
-    #[error("error[{code}]: unsupported_manifest_version: found {found}, supported {supported}", code = crate::diagnostics::ErrorCode::E2014.as_str())]
+    #[error("error[{code}]: unsupported_manifest_version: found {found}, supported {supported}", code = crate::diagnostics::ErrorCode::E2012.as_str())]
     UnsupportedVersion { found: u64, supported: u64 },
-    #[error("error[{code}]: rust_dependency_invalid: {0}", code = crate::diagnostics::ErrorCode::E2015.as_str())]
+    #[error("error[{code}]: rust_dependency_invalid: {0}", code = crate::diagnostics::ErrorCode::E2012.as_str())]
     RustDependencyInvalid(String),
 }
 
@@ -558,7 +558,7 @@ mod rust_manifest_tests {
     #[test]
     fn optional_true_is_rejected_and_optional_false_is_accepted() {
         let error = dependency_rejection("{ version = '1', optional = true }");
-        assert!(error.contains("error[E2015]"), "{error}");
+        assert!(error.contains("error[E2012]"), "{error}");
         assert!(error.contains("rust_dependency_invalid"), "{error}");
         assert!(
             error.contains("`optional = true` is not supported"),
@@ -658,7 +658,7 @@ mod rust_manifest_tests {
                 rejection(extra)
             };
             for expected in [
-                "error[E2015]",
+                "error[E2012]",
                 "rust_bridge_removed",
                 "src/<name>.rs",
                 "import <name>;",

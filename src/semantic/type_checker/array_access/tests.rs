@@ -368,7 +368,13 @@ fn array_argument_access_reason_diagnostics_and_output() {
             let errors = errors(&program);
             assert_eq!(errors.len(), 1, "{program}: {errors:?}");
             let diagnostic = &errors[0];
-            assert_eq!(diagnostic.code, ErrorCode::E1701);
+            let expected_code = match reason {
+                AccessReason::Store | AccessReason::Transfer | AccessReason::UnprovenCall => {
+                    ErrorCode::E2408
+                }
+                _ => ErrorCode::E0301,
+            };
+            assert_eq!(diagnostic.code, expected_code);
             let primary = diagnostic.primary_span().unwrap();
             let origin = diagnostic
                 .labels
@@ -391,7 +397,7 @@ fn array_argument_access_reason_diagnostics_and_output() {
             let expected = reason.diagnostic(primary, origin);
             assert_eq!(diagnostic, &expected, "{program}");
             let json = serde_json::to_value(diagnostic.public_view()).unwrap();
-            assert_eq!(json["code"], "E1701");
+            assert_eq!(json["code"], expected_code.as_str());
             assert_eq!(json["message"], diagnostic.message);
             assert_eq!(
                 json["labels"],
@@ -409,7 +415,7 @@ fn array_argument_access_reason_diagnostics_and_output() {
             )
             .unwrap();
             let human = String::from_utf8(output).unwrap();
-            assert!(human.contains("error[E1701]"));
+            assert!(human.contains(&format!("error[{}]", expected_code.as_str())));
             assert!(human.contains(&diagnostic.message));
             for label in &diagnostic.labels {
                 assert!(human.contains(&label.message));

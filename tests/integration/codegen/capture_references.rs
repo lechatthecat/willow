@@ -184,11 +184,11 @@ fn rejected_capture_reference_forms() {
     for (source, code) in [
         (
             "fn bump(n: &mut i64) {} fn main() { let n = 0; let f = || { bump(&mut n); }; }",
-            "E1009",
+            "E0301",
         ),
         (
             "fn bump(n: &mut i64) {} fn bad(n: &mut i64) -> fn() -> void { return || { bump(&mut n); }; } fn main() {}",
-            "E1009",
+            "E0301",
         ),
         (
             "fn pair(a: &mut i64, b: &mut i64) {} fn main() { let mut n = 0; let f = || { pair(&mut n, &mut n); }; }",
@@ -204,7 +204,7 @@ fn rejected_capture_reference_forms() {
         ),
         (
             "fn bump(n: &mut f64) {} fn main() { let mut n = 0; let f = || { bump(&mut n); }; }",
-            "E1705",
+            "E0201",
         ),
         (
             "fn bump(n: &mut i64) {} fn main() { let mut n = 0; let f = || { defer bump(&mut n); }; }",

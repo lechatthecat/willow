@@ -118,7 +118,7 @@ fn concise_surface_migration_diagnostics() {
             "class C { pub n: i64; } fn main() { new C(); }",
             "constructor",
         ),
-        ("class C { pub n: i64; } fn main() { C(1); }", "E0843"),
+        ("class C { pub n: i64; } fn main() { C(1); }", "E0102"),
     ] {
         let error = compile_error_stderr(source);
         assert!(error.contains(expected), "{source}: {error}");
@@ -212,7 +212,7 @@ fn main() {
             "@effects(no_io) fn f() { println(1); } fn main() {}",
             "E2610",
         ),
-        ("class C {} fn main() { defer C(); }", "E0843"),
+        ("class C {} fn main() { defer C(); }", "E0102"),
         (
             "class C { pub init(self, m: Mutex<i64>) { lock m as v { println(v); } } } fn main() { let m = Mutex<i64>::new(1); lock m as held { new C(m); } }",
             "E2605",

@@ -186,7 +186,7 @@ fn inferred_result_match_perspectives() {
     );
     assert_eq!(
         errors
-            .matches("error[E1803]: cannot infer error type `E` for `Result::Ok`")
+            .matches("error[E1001]: cannot infer error type `E` for `Result::Ok`")
             .count(),
         2,
         "{errors}"
@@ -237,7 +237,7 @@ fn imported_contract_and_nominal_identity_negative_controls() {
         "main.wi",
     );
     assert!(
-        errors.contains("E2404") && errors.contains("not `Send`"),
+        errors.contains("E2402") && errors.contains("not `Send`"),
         "{errors}"
     );
     let errors = compile_temp_project_error_stderr(
@@ -251,7 +251,7 @@ fn imported_contract_and_nominal_identity_negative_controls() {
         ],
         "main.wi",
     );
-    assert!(errors.contains("E0417"), "{errors}");
+    assert!(errors.contains("E0201"), "{errors}");
 }
 
 #[test]
@@ -335,7 +335,7 @@ fn inferred_result_rejects_conflicting_payloads_and_shadowed_values() {
         "fn main() { let r = match true { true => Err(1), false => Err(true) }; }",
     ] {
         let errors = compile_error_stderr(source);
-        assert!(errors.contains("E1201"), "{errors}");
+        assert!(errors.contains("E0201"), "{errors}");
     }
     let errors = compile_error_stderr(
         "fn main() { let Ok = 1; let r = match true { true => Ok(1), false => Ok(2) }; }",

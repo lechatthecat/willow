@@ -60,7 +60,7 @@ fn tmig_05_try_join_in_a_select_case_is_unsupported() {
         &[],
     );
     assert!(!ok);
-    assert!(stderr.contains("error[E0103]"), "{stderr}");
+    assert!(stderr.contains("error[E0102]"), "{stderr}");
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn tmig_06_bare_try_join_select_case_is_unsupported() {
         &[],
     );
     assert!(!ok);
-    assert!(stderr.contains("error[E0103]"), "{stderr}");
+    assert!(stderr.contains("error[E0102]"), "{stderr}");
 }
 
 #[test]

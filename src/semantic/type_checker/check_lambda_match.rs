@@ -36,7 +36,7 @@ impl TypeChecker {
                 self.push(
                             Diagnostic::new(
                                 Severity::Error,
-                                ErrorCode::E1807,
+                                ErrorCode::E0201,
                                 format!(
                                     "`?` on `Option<T>` can only be used inside a function returning `Option<U>`, found `{}`",
                                     self.diagnostic_type_name(other)
@@ -62,7 +62,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E1806,
+                        ErrorCode::E0201,
                         format!(
                             "the `?` operator requires `Result<T,E>` or `Option<T>`, found `{}`",
                             self.diagnostic_type_name(other)
@@ -97,7 +97,7 @@ impl TypeChecker {
                     self.push(
                         Diagnostic::new(
                             Severity::Error,
-                            ErrorCode::E1805,
+                            ErrorCode::E0201,
                             format!(
                                 "error type mismatch: function returns `Result<_, {}>` but `?` propagates `{}`",
                                 self.diagnostic_type_name(return_err),
@@ -119,7 +119,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E1807,
+                        ErrorCode::E0201,
                         format!(
                             "`?` can only be used inside a function returning `Result<T,E>`, found `{}`",
                             self.diagnostic_type_name(other)
@@ -236,7 +236,7 @@ impl TypeChecker {
                 pending.reported = true;
                 self.push(
                     Self::error_at(
-                        ErrorCode::E1801,
+                        ErrorCode::E1001,
                         "cannot capture an array before its element type is known",
                         l.span,
                         "array element type is still ambiguous",
@@ -257,7 +257,7 @@ impl TypeChecker {
             {
                 self.push(
                     Self::error_at(
-                        ErrorCode::E0201,
+                        ErrorCode::E1001,
                         "cannot capture a map before its key and value types are known",
                         l.span,
                         "map types are still ambiguous",
@@ -294,7 +294,7 @@ impl TypeChecker {
     fn push_capture_write(&mut self, name: &str, span: Span, declaration: Span) {
         let diagnostic = Diagnostic::new(
             Severity::Error,
-            ErrorCode::E1009,
+            ErrorCode::E0301,
             format!("cannot assign to captured variable `{name}`"),
         )
         .with_label(Label::primary(span, "cannot assign to a capture"))
@@ -627,7 +627,7 @@ impl TypeChecker {
                         self.with_callable_kind_help(
                             Diagnostic::new(
                                 Severity::Error,
-                                self.type_mismatch_error_code(ann, &body_ty),
+                                ErrorCode::E0201,
                                 format!(
                                     "lambda return type mismatch: expected `{}`, found `{}`",
                                     self.diagnostic_type_name(ann),
@@ -649,7 +649,7 @@ impl TypeChecker {
                             self.with_callable_kind_help(
                                 Diagnostic::new(
                                     Severity::Error,
-                                    self.type_mismatch_error_code(expected, &body_ty),
+                                    ErrorCode::E0201,
                                     format!(
                                         "lambda return type mismatch: expected `{}`, found `{}`",
                                         self.diagnostic_type_name(expected),
@@ -885,7 +885,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0203,
+                    ErrorCode::E0201,
                     format!(
                         "match guard must be `bool`, found `{}`",
                         self.diagnostic_type_name(&guard_ty)
@@ -1177,7 +1177,7 @@ impl TypeChecker {
                 if let Some(first) = seen.insert(binding.name, binding.span) {
                     self.push(
                         Self::error_at(
-                            ErrorCode::E1210,
+                            ErrorCode::E0351,
                             format!(
                                 "`{}` is bound more than once in the same pattern",
                                 binding.name
@@ -1477,13 +1477,13 @@ impl TypeChecker {
                 Self::bare_variant_not_nameable(&enum_name, variant, span)
             }
             Some(enum_name) => Self::error_at(
-                ErrorCode::E1208,
+                ErrorCode::E0350,
                 format!("no variant `{variant}` in enum `{enum_name}`"),
                 span,
                 "unknown enum variant",
             ),
             None => Self::error_at(
-                ErrorCode::E1205,
+                ErrorCode::E0201,
                 format!(
                     "variant pattern `{variant}(..)` cannot match a value of type `{}`",
                     self.diagnostic_type_name(ty)
@@ -1498,7 +1498,7 @@ impl TypeChecker {
 
     fn bare_variant_not_nameable(enum_name: &str, variant: &str, span: Span) -> Diagnostic {
         Self::error_at(
-            ErrorCode::E1211,
+            ErrorCode::E0350,
             format!("variant `{variant}` of `{enum_name}` cannot be named without its enum here"),
             span,
             "ambiguous bare variant",
@@ -1526,7 +1526,7 @@ impl TypeChecker {
         } else {
             debug_assert!(variant.payload_types.is_empty());
             Self::error_at(
-                ErrorCode::E1209,
+                ErrorCode::E0201,
                 format!(
                     "variant `{}::{name}` has no payload; remove `(..)`",
                     info.name
@@ -1595,7 +1595,7 @@ impl TypeChecker {
     ) {
         let mut diagnostic = Diagnostic::new(
             Severity::Error,
-            ErrorCode::E1205,
+            ErrorCode::E0201,
             format!(
                 "pattern type mismatch: expected `Option`, found `{}`",
                 self.diagnostic_type_name(scrutinee_ty)
@@ -1628,7 +1628,7 @@ impl TypeChecker {
         {
             self.push(
                 Self::error_at(
-                    ErrorCode::E1205,
+                    ErrorCode::E0102,
                     format!("constant `{name}` cannot be used as a match pattern"),
                     span,
                     "would bind a new variable",
@@ -1737,7 +1737,7 @@ impl TypeChecker {
                 Some(ref pts) => {
                     if pts.is_empty() {
                         self.push_error(
-                            ErrorCode::E1209,
+                            ErrorCode::E0201,
                             format!(
                                 "variant `{}::{}` has no payload; remove `(..)`",
                                 enum_name, variant
@@ -1773,7 +1773,7 @@ impl TypeChecker {
         if !scrut_is_interface {
             self.push(
                 Self::error_at(
-                    ErrorCode::E1205,
+                    ErrorCode::E0201,
                     format!(
                         "class pattern `{}(..)` requires an interface scrutinee, found `{}`",
                         class_name,
@@ -1793,7 +1793,7 @@ impl TypeChecker {
             );
         } else if !self.class_implements_interface(class_name, scrutinee_ty) {
             self.push_error(
-                ErrorCode::E0415,
+                ErrorCode::E0201,
                 format!(
                     "class `{}` does not implement `{}`, so this pattern can never match",
                     class_name,
@@ -1826,7 +1826,7 @@ impl TypeChecker {
         self.push(
             Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E1205,
+                ErrorCode::E0102,
                 format!("class pattern `{module}::{class}{payload}` cannot be module-qualified"),
             )
             .with_label(Label::primary(span, "module-qualified class pattern"))
@@ -1874,12 +1874,12 @@ impl TypeChecker {
     }
 
     fn push_pattern_type_mismatch(&mut self, message: String, span: Span) {
-        self.push_error(ErrorCode::E1205, message, span, "pattern type mismatch");
+        self.push_error(ErrorCode::E0201, message, span, "pattern type mismatch");
     }
 
     fn push_unknown_variant_pattern(&mut self, enum_name: &str, variant: &str, span: Span) {
         self.push_error(
-            ErrorCode::E1208,
+            ErrorCode::E0350,
             format!("no variant `{}` in enum `{}`", variant, enum_name),
             span,
             "unknown enum variant",
@@ -1895,7 +1895,7 @@ impl TypeChecker {
         span: Span,
     ) {
         self.push_error(
-            ErrorCode::E1209,
+            ErrorCode::E0201,
             format!("variant `{enum_name}::{variant}` expects {expected} field(s), found {found}"),
             span,
             "wrong number of bindings",
@@ -1960,7 +1960,7 @@ impl TypeChecker {
                     let help = self.common_supertype_help(existing, &arm_ty);
                     self.push(
                         Self::error_at(
-                            ErrorCode::E1201,
+                            ErrorCode::E0201,
                             format!(
                                 "match arms have incompatible types: `{}` and `{}`",
                                 self.diagnostic_type_name(existing),
@@ -2001,7 +2001,7 @@ impl TypeChecker {
             && !self.local.contextual_array_values.contains(&m.id)
         {
             self.push(Self::error_at(
-                ErrorCode::E1801,
+                ErrorCode::E1001,
                 "cannot infer nested array element type; annotate the containing array",
                 m.span,
                 "no match arm supplies a concrete element type",
@@ -2019,7 +2019,7 @@ impl TypeChecker {
         if m.block_arm_tail && !matches!(result, Type::Void | Type::Never) {
             self.push(
                 Self::error_at(
-                    ErrorCode::E0101,
+                    ErrorCode::E0102,
                     "block arms cannot yield a value",
                     m.span,
                     "value in a block arm",

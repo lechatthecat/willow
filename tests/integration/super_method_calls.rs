@@ -27,7 +27,7 @@
 //!  17. a local named `super` is an ordinary variable
 //!  18. a super call in release mode gives the same answers
 //!  19. the runnable example prints what it documents
-//!  20. a free-function `super` call fails to compile with E0851
+//!  20. a free-function `super` call fails to compile with E0550
 
 use super::support::{TestProject, compile_and_run_release, compile_with_env_and_run};
 
@@ -461,5 +461,5 @@ fn super_20_a_free_function_super_call_is_rejected() {
     let compiled = project.compile_with_env("main.wi", &PLAIN);
     let stderr = String::from_utf8_lossy(&compiled.stderr);
     assert!(!compiled.status.success(), "must not compile");
-    assert!(stderr.contains("E0851"), "{stderr}");
+    assert!(stderr.contains("E0550"), "{stderr}");
 }

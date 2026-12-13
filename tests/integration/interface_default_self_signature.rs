@@ -313,7 +313,7 @@ fn field_access_on_self_names_interface() {
         "main.wi",
         "interface Get { fn v(self) -> i64; fn me(self) -> Self { println(self.value); return self; } } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { println(new Box(1).v()); }",
     )]);
-    assert!(stderr.contains("E0502"), "{stderr}");
+    assert!(stderr.contains("E0835"), "{stderr}");
     assert!(
         stderr.contains("no field `value` on `Self` in a default of `Get`"),
         "{stderr}"

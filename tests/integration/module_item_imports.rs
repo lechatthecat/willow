@@ -976,7 +976,7 @@ fn main() {
         ),
     ]);
     assert!(
-        stderr.contains("E0844") && stderr.contains("unknown class `Box`"),
+        stderr.contains("E0350") && stderr.contains("unknown class `Box`"),
         "expected the sibling module's class name to be unknown:\n{stderr}"
     );
 }

@@ -4,7 +4,7 @@ use super::*;
 // Perspectives: 1 channel send->recv value visible; 2 channel order preserved;
 // 3 Mutex counter no lost updates; 4 AtomicI64 counter no lost updates; 5 await
 // makes a task's result visible; 6 a non-Send channel item is rejected under
-// the check (E2403); 7 it is also rejected by default; 8 Channel<i64> is accepted.
+// the check (E2402); 7 it is also rejected by default; 8 Channel<i64> is accepted.
 #[test]
 fn test_dgwo6_channel_send_recv_value_and_order() {
     let (out, ok) = compile_and_run(
@@ -110,7 +110,7 @@ fn main() {
 "#,
     );
     assert!(!ok);
-    assert!(stderr.contains("error[E2403]"), "{stderr}");
+    assert!(stderr.contains("error[E2402]"), "{stderr}");
     assert!(stderr.contains("must be `Send`"), "{stderr}");
 }
 
@@ -129,7 +129,7 @@ fn main() {
         &[],
     );
     assert!(!ok);
-    assert!(stderr.contains("error[E2403]"), "{stderr}");
+    assert!(stderr.contains("error[E2402]"), "{stderr}");
 }
 
 #[test]

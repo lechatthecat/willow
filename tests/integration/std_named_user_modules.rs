@@ -145,7 +145,7 @@ fn qualified_class_pattern_with_import_says_to_name_the_class_bare() {
         );
         let (ok, stderr) = check(&project(module, &format!("import {module};"), &body));
         assert!(!ok, "{module}: {stderr}");
-        assert_eq!(error_codes(&stderr), ["E1205"], "{module}: {stderr}");
+        assert_eq!(error_codes(&stderr), ["E0102"], "{module}: {stderr}");
         assert!(
             stderr.contains(&format!(
                 "class pattern `{module}::Dog(..)` cannot be module-qualified"
@@ -377,11 +377,7 @@ fn std_shadow_diagnostics_nested_paths_do_not_match_a_leaf_std_name() {
         );
         let (ok, stderr) = check(&project);
         assert!(!ok, "{stderr}");
-        let expected = if body.starts_with("let ") {
-            "E0502"
-        } else {
-            "E0350"
-        };
+        let expected = "E0350";
         assert_eq!(error_codes(&stderr), [expected], "{stderr}");
         assert!(!stderr.contains("shadows"), "{stderr}");
         assert!(!stderr.contains("import std::"), "{stderr}");

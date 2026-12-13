@@ -178,7 +178,7 @@ fn async_gc_reference_dispatch_diagnostics() {
                 "interface={interface} mode={mode} return escape: {out}"
             );
         }
-        for (bound, code) in [("", "E2404"), ("extends Send", "E2405")] {
+        for (bound, code) in [("", "E2402"), ("extends Send", "E2402")] {
             let source = format!(
                 "interface Payload {bound} {{}} class Data implements Payload {{}} {}",
                 dispatch_reference_source(
@@ -195,16 +195,23 @@ fn async_gc_reference_dispatch_diagnostics() {
             );
         }
         for mode in ["&", "&mut", ""] {
-            let arg = if mode.is_empty() { "text" } else { "&text" };
+            let arg = match mode {
+                "&" => "&text",
+                "&mut" => "&mut text",
+                _ => "text",
+            };
             let source = dispatch_reference_source(
                 interface,
                 mode,
                 "Array<String>",
                 &format!("let mut text: Array<String> = [\"borrowed\"]; spawn reader.read({arg});"),
             );
+            let source = format!("import std::collections::Array; {source}");
             let out = compile_error_stderr(&source);
+            let code = if mode.is_empty() { "E2408" } else { "E2402" };
+            assert!(!out.contains("E0350"), "{out}");
             assert!(
-                out.contains("E2402") && out.contains("not `Sync`"),
+                out.contains(code) && out.contains("not `Sync`"),
                 "interface={interface} mode={mode}: {out}"
             );
         }
@@ -463,7 +470,7 @@ fn async_gc_reference_heap_places_and_aliases() {
 #[test]
 fn async_gc_reference_diagnostics() {
     for (body, code) in [
-        ("let x = \"old\"; update(&mut x);", "E1701"),
+        ("let x = \"old\"; update(&mut x);", "E0301"),
         ("let mut x = \"old\"; update(x);", "E1702"),
         ("update(&mut (\"old\"));", "E1704"),
         (
@@ -488,12 +495,12 @@ fn async_gc_reference_diagnostics() {
             "import std::collections::Array; fn use_array(x: {mode} Array<String>) -> i64 {{ yield(); return x.len(); }}"
         );
         let (out, ok) = compile_and_run(&format!(
-            "{callee} fn main() {{ let mut x: Array<String> = [\"old\"]; println(use_array(&x)); }}"
+            "{callee} fn main() {{ let mut x: Array<String> = [\"old\"]; println(use_array({mode} x)); }}"
         ));
         assert!(ok, "{out}");
         assert_eq!(out, "1\n");
         let out = compile_error_stderr(&format!(
-            "{callee} fn main() {{ let mut x: Array<String> = [\"old\"]; let t = spawn use_array(&x); t.join(); }}"
+            "{callee} fn main() {{ let mut x: Array<String> = [\"old\"]; let t = spawn use_array({mode} x); t.join(); }}"
         ));
         assert!(out.contains("E2402") && out.contains("not `Sync`"), "{out}");
         assert!(!out.contains("E1707"), "{out}");

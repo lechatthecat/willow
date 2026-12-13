@@ -129,7 +129,7 @@ pub struct Snapshot {
 // Proven contract violations are comparison evidence, not invalid input.
 fn is_input_error(diagnostic: &Diagnostic) -> bool {
     diagnostic.severity == Severity::Error
-        && (diagnostic.code != ErrorCode::E2620 || diagnostic.undetermined)
+        && (!diagnostic.purity_obligation || diagnostic.undetermined)
         && !matches!(
             diagnostic.code,
             ErrorCode::E2630 | ErrorCode::E2631 | ErrorCode::E2632
@@ -147,7 +147,7 @@ pub fn capture(program: Program, options: &Options, cache: &mut ProofCache) -> S
     let purity_spans: BTreeSet<_> = checker
         .errors
         .iter()
-        .filter(|d| d.code == ErrorCode::E2620)
+        .filter(|d| d.purity_obligation)
         .flat_map(|d| d.labels.first())
         .map(|l| l.span.start)
         .collect();

@@ -181,7 +181,7 @@ fn std_function_values_mutable_selection_and_storage() {
 #[test]
 fn std_function_values_signature_and_effect_diagnostics() {
     for (name, source, expected) in [
-        ("arity", "fn main() { std::env::arg(); }", "E0203"),
+        ("arity", "fn main() { std::env::arg(); }", "E0201"),
         ("argument", "fn main() { std::env::arg(true); }", "E0201"),
         (
             "value_signature",
@@ -224,7 +224,7 @@ fn std_function_values_signature_and_effect_diagnostics() {
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success(), "{name}: unexpectedly accepted");
         assert!(stderr.contains(expected), "{name}: {stderr}");
-        assert!(!stderr.contains("E1012"), "{name}: {stderr}");
+        assert!(!stderr.contains("E1001"), "{name}: {stderr}");
     }
 }
 

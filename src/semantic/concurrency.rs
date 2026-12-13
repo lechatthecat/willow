@@ -1145,14 +1145,7 @@ fn tick() {
 }
 "#,
         );
-        assert!(
-            !analyzer
-                .errors
-                .iter()
-                .any(|error| error.code == ErrorCode::E0808),
-            "did not expect E0808, got {:#?}",
-            analyzer.errors
-        );
+        assert!(analyzer.errors.is_empty(), "{:#?}", analyzer.errors);
     }
 
     #[test]
@@ -1166,14 +1159,7 @@ fn once() {
 }
 "#,
         );
-        assert!(
-            !analyzer
-                .errors
-                .iter()
-                .any(|error| error.code == ErrorCode::E0808),
-            "did not expect E0808, got {:#?}",
-            analyzer.errors
-        );
+        assert!(analyzer.errors.is_empty(), "{:#?}", analyzer.errors);
     }
 
     #[test]

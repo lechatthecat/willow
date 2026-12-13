@@ -255,7 +255,7 @@ fn contextual_ctor_args_reject_wrong_contents() {
 fn contextual_ctor_args_without_context_reject_ambiguous_storage() {
     let (_, errors) = checked("fn f() { let m = Mutex::new([]); let h = wrap(Map::new()); }");
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert_eq!(errors[0].code, crate::diagnostics::ErrorCode::E1801);
+    assert_eq!(errors[0].code, crate::diagnostics::ErrorCode::E1001);
     assert!(
         errors[0].message.contains("cannot store an array"),
         "{errors:?}"

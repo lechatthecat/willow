@@ -142,7 +142,7 @@ fn c_double_format(format: &[u8], value: f64, capacity: usize) -> String {
 /// instead of running the multiplication loop. Raising (rather than aborting)
 /// keeps it recoverable like any other Willow panic. `file` is an optional
 /// WillowString pointer; a negative *literal* exponent is rejected at compile
-/// time (E0204), so only a negative value computed at runtime reaches here.
+/// time (E0202), so only a negative value computed at runtime reaches here.
 ///
 /// # Safety
 /// Each non-null string argument must point to a live, aligned Willow String with its

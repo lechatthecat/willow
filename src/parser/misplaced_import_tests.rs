@@ -69,7 +69,7 @@ fn misplaced_import_after_each_item() {
             let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
             let (program, errors) = Parser::new(tokens).parse();
             assert_eq!(errors.len(), 1, "{source}: {errors:?}");
-            assert_eq!(errors[0].code, ErrorCode::E0105);
+            assert_eq!(errors[0].code, ErrorCode::E0102);
             assert!(
                 errors[0].message.contains("imports must appear before"),
                 "{errors:?}"

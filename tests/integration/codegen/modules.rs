@@ -34,7 +34,7 @@ fn main() { println(8); }
 fn test_module_decl_std_rejected() {
     assert_compile_error_contains(
         "module std::io;\nfn main() {}\n",
-        &["error[E2010]", "reserved namespace"],
+        &["error[E2005]", "reserved namespace"],
     );
 }
 
@@ -43,7 +43,7 @@ fn test_module_decl_std_rejected() {
 fn test_module_decl_after_item_rejected() {
     assert_compile_error_contains(
         "fn helper() {}\nmodule myapp;\nfn main() {}\n",
-        &["error[E2008]", "must appear before imports and items"],
+        &["error[E0102]", "must appear before imports and items"],
     );
 }
 
@@ -52,7 +52,7 @@ fn test_module_decl_after_item_rejected() {
 fn test_module_decl_duplicate_rejected() {
     assert_compile_error_contains(
         "module a;\nmodule b;\nfn main() {}\n",
-        &["error[E2009]", "duplicate module declaration"],
+        &["error[E0351]", "duplicate module declaration"],
     );
 }
 
@@ -233,7 +233,7 @@ fn test_item_import_private_rejected() {
         ],
         "main.wi",
     );
-    assert!(stderr.contains("error[E2006]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0350]"), "stderr: {stderr}");
     assert!(stderr.contains("private"), "stderr: {stderr}");
 }
 
@@ -247,7 +247,7 @@ fn test_item_import_missing_rejected() {
         ],
         "main.wi",
     );
-    assert!(stderr.contains("error[E2006]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0350]"), "stderr: {stderr}");
     assert!(stderr.contains("no item `nope`"), "stderr: {stderr}");
 }
 
@@ -714,7 +714,7 @@ fn test_import_private_item_rejected() {
         &s5_project("import a::hidden;\nfn main() { println(hidden()); }\n"),
         "main.wi",
     );
-    assert!(stderr.contains("error[E2006]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0350]"), "stderr: {stderr}");
     assert!(stderr.contains("private"), "stderr: {stderr}");
 }
 
@@ -725,7 +725,7 @@ fn test_duplicate_item_import_rejected() {
         &s5_project("import a::dup;\nimport b::dup;\nfn main() { println(dup()); }\n"),
         "main.wi",
     );
-    assert!(stderr.contains("error[E2004]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0351]"), "stderr: {stderr}");
     assert!(
         stderr.contains("defined multiple times"),
         "stderr: {stderr}"
@@ -739,7 +739,7 @@ fn test_item_import_vs_local_fn_rejected() {
         &s5_project("import a::f;\nfn f() -> i64 { return 0; }\nfn main() { println(f()); }\n"),
         "main.wi",
     );
-    assert!(stderr.contains("error[E2003]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0351]"), "stderr: {stderr}");
     assert!(
         stderr.contains("import and a local declaration"),
         "stderr: {stderr}"
@@ -753,7 +753,7 @@ fn test_item_import_vs_local_class_rejected() {
         &s5_project("import a::f;\nclass f { pub v: i64; }\nfn main() {}\n"),
         "main.wi",
     );
-    assert!(stderr.contains("error[E2003]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0351]"), "stderr: {stderr}");
 }
 
 // Two module imports aliased to the same name collide.
@@ -763,7 +763,7 @@ fn test_module_alias_collision_rejected() {
         &s5_project("import a as x;\nimport b as x;\nfn main() { println(x::f()); }\n"),
         "main.wi",
     );
-    assert!(stderr.contains("error[E2004]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0351]"), "stderr: {stderr}");
 }
 
 // A module access-name colliding with a local declaration is rejected.
@@ -773,7 +773,7 @@ fn test_module_name_vs_local_fn_rejected() {
         &s5_project("import a;\nfn a() -> i64 { return 0; }\nfn main() {}\n"),
         "main.wi",
     );
-    assert!(stderr.contains("error[E2003]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0351]"), "stderr: {stderr}");
 }
 
 // Distinct imports and declarations compile and run.

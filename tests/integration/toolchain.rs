@@ -285,7 +285,7 @@ fn main() {}
 fn main() {}
 "#,
         &[
-            "error[E1302]",
+            "error[E0351]",
             "duplicate entry point `main`",
             "first `main` defined here",
         ],
@@ -1132,7 +1132,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E1801]",
+            "error[E1001]",
             "cannot infer type parameter `T` for `Option::None`",
             "add a type annotation",
         ],

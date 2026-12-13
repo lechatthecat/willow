@@ -27,7 +27,7 @@ impl TypeChecker {
                 for id in uses {
                     self.local.pending_map_uses.remove(&id);
                 }
-                self.push(Diagnostic::new(Severity::Error, ErrorCode::E0201,
+                self.push(Diagnostic::new(Severity::Error, ErrorCode::E1001,
                     "cannot infer map key and value types")
                     .with_label(Label::primary(binding.span, "map needs type information"))
                     .with_help("add a Map<K, V> annotation or insert a key and value before using its contents"));
@@ -49,7 +49,7 @@ impl TypeChecker {
     /// Type-check `lock <target> as [mut] <binding> { .. }`.
     ///
     /// Rules, in the order they are reported:
-    ///   * the target must be the lock type the mode requires (E2602),
+    ///   * the target must be the lock type the mode requires (E0201),
     ///   * no user-visible suspension inside the critical section (E2604),
     ///   * nested acquisitions must be provably distinct and ordered (E2605).
     ///
@@ -65,7 +65,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E2601,
+                    ErrorCode::E0102,
                     "lock walk requires one Mutex cursor variable and a distinct value binding",
                 )
                 .with_label(Label::primary(
@@ -119,7 +119,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E2601,
+                        ErrorCode::E0351,
                         "duplicate binding in simultaneous lock acquisition",
                     )
                     .with_label(Label::primary(
@@ -154,7 +154,7 @@ impl TypeChecker {
     }
 
     /// The protected value type `T` when `target_ty` is the lock type `s.mode`
-    /// requires, reporting E2602 and returning `None` when it is not.
+    /// requires, reporting E0201 and returning `None` when it is not.
     pub(super) fn lock_target_type(
         &mut self,
         mode: LockMode,
@@ -182,7 +182,7 @@ impl TypeChecker {
 
         let mut diagnostic = Diagnostic::new(
             Severity::Error,
-            ErrorCode::E2602,
+            ErrorCode::E0201,
             format!(
                 "`{}` requires `{required}<T>`, found `{}`",
                 mode.keyword(),
@@ -330,15 +330,15 @@ impl TypeChecker {
     }
 
     /// A `let` initializer incompatible with its annotation. Class-to-class
-    /// mismatches (E0704) name the variable and point at the annotation.
+    /// mismatches (E0201) name the variable and point at the annotation.
     pub(super) fn push_let_annotation_mismatch(
         &mut self,
         s: &LetStmt,
         ann: &Type,
         inferred: &Type,
     ) {
-        let code = self.type_mismatch_error_code(ann, inferred);
-        if code != ErrorCode::E0704 {
+        let code = ErrorCode::E0201;
+        if !(self.is_class_type(ann) && self.is_class_type(inferred)) {
             let diagnostic = self.type_mismatch_diagnostic(code, ann, inferred, s.span);
             self.push(self.with_task_join_help(diagnostic, ann, inferred, &s.init));
             return;
@@ -385,7 +385,7 @@ impl TypeChecker {
         }
         if obj_ty == Type::Named("PanicInfo".to_string()) {
             self.push_error(
-                ErrorCode::E0201,
+                ErrorCode::E0301,
                 "fields of `PanicInfo` are read-only",
                 s.span,
                 "runtime panic metadata cannot be modified",
@@ -449,7 +449,7 @@ impl TypeChecker {
                     let element = self.diagnostic_type_name(elem);
                     self.push(self.with_callable_kind_help(
                         Self::error_at(
-                            self.type_mismatch_error_code(elem, &val_ty),
+                            ErrorCode::E0201,
                             format!(
                                 "cannot assign `{}` to an element of `Array<{element}>`",
                                 self.diagnostic_type_name(&val_ty),
@@ -493,7 +493,7 @@ impl TypeChecker {
         if s.name == "self" {
             self.push(
                 Self::error_at(
-                    ErrorCode::E0552,
+                    ErrorCode::E0301,
                     format!("cannot assign to `{}`", s.name),
                     s.span,
                     "cannot assign to receiver",
@@ -583,7 +583,7 @@ impl TypeChecker {
         if info.is_param {
             self.push(
                 Self::error_at(
-                    ErrorCode::E0302,
+                    ErrorCode::E0301,
                     format!("cannot assign to immutable parameter `{}`", s.name),
                     s.span,
                     "cannot assign to parameter",
@@ -789,7 +789,7 @@ impl TypeChecker {
             && self.local.lexical_block_depth == 1
             && self.local.current_return_type != Type::Void
         {
-            self.push(Self::error_at(ErrorCode::E0905, "an outermost recovery scope cannot complete a non-void function", d.body.span(), "recovery here would leave the function without a return value").with_help(
+            self.push(Self::error_at(ErrorCode::E0205, "an outermost recovery scope cannot complete a non-void function", d.body.span(), "recovery here would leave the function without a return value").with_help(
                     "put the recovery-capable defer in a nested block and return a value after that block",
                 ));
         }
@@ -899,13 +899,13 @@ impl TypeChecker {
 
     pub(super) fn check_return_stmt(&mut self, s: &ReturnStmt) {
         // In a constructor, a bare `return;` is fine but `return <value>`
-        // is rejected (E0841).
+        // is rejected (E0102).
         if self.local.in_constructor {
             if let Some(v) = &s.value {
                 self.check_expr(v);
                 self.push(
                     Self::error_at(
-                        ErrorCode::E0841,
+                        ErrorCode::E0102,
                         "constructor `init` cannot return a value",
                         s.span,
                         "remove the returned value",

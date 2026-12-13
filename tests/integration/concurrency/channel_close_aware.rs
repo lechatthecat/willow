@@ -583,7 +583,7 @@ fn close_aware_22_argument_is_an_arity_error() {
 fn close_aware_23_non_channel_receiver_is_rejected() {
     assert_compile_error_contains(
         "fn main() { let x = 5; let v = x.recv_opt(); }\n",
-        &["error[E0806]", "cannot call `recv_opt` on `i64`"],
+        &["error[E0201]", "cannot call `recv_opt` on `i64`"],
     );
 }
 
@@ -642,6 +642,6 @@ fn main() {
     }
 }
 "#,
-        &["error[E0103]", "select `let` case must bind"],
+        &["error[E0102]", "select `let` case must bind"],
     );
 }

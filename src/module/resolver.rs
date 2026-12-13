@@ -321,7 +321,7 @@ pub(crate) fn resolve_imports_in_graph(
                     errors.push(
                         Diagnostic::new(
                             Severity::Error,
-                            ErrorCode::E2004,
+                            ErrorCode::E0351,
                             format!("import name `{name}` is defined multiple times"),
                         )
                         .with_label(Label::primary(import.span, "redefined here"))
@@ -1112,7 +1112,7 @@ mod tests {
         let entry = parse("import std::collections::{Array, Missing}; fn main() {}");
         let resolution = resolve_imports(&entry, &project.0);
         assert!(resolution.diagnostics.iter().any(|diagnostic| {
-            diagnostic.code == ErrorCode::E2006 && diagnostic.message.contains("Missing")
+            diagnostic.code == ErrorCode::E0350 && diagnostic.message.contains("Missing")
         }));
     }
 
@@ -1138,7 +1138,7 @@ mod tests {
         );
         let resolution = resolve_imports(&entry, &project.0);
         assert!(resolution.diagnostics.iter().any(|diagnostic| {
-            diagnostic.code == ErrorCode::E2004 && diagnostic.message.contains("Collection")
+            diagnostic.code == ErrorCode::E0351 && diagnostic.message.contains("Collection")
         }));
     }
 

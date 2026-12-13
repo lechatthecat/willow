@@ -84,7 +84,7 @@ fn main() {
 }
 "#,
     );
-    assert!(stderr.contains("error[E0204]"), "{stderr}");
+    assert!(stderr.contains("error[E0202]"), "{stderr}");
     assert!(
         stderr.contains("negative exponent in an integer `**`"),
         "{stderr}"

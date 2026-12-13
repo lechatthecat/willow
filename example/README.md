@@ -91,9 +91,9 @@ unsupported comparisons exit with code 3.
 ## Constructors and partially built objects
 
 Inside `init`, a field may be read only after it is assigned on every path
-(E0852), and `self` may be used for anything else (calling a method on it,
+(E0842), and `self` may be used for anything else (calling a method on it,
 `super.method(...)`, passing, binding, matching or capturing it) only after
-every field is assigned and `super.init(...)` has run (E0853). A lambda or
+every field is assigned and `super.init(...)` has run (E0842). A lambda or
 `defer` body is checked where it is created, since it can only run later.
 `super.init(...)` must be a top-level statement of the constructor and run on
 every path that returns (E0848). It does not have to come first: own fields
@@ -179,8 +179,8 @@ iteration and stops at the first value that does not match; `break` and
 A `match` arm may add a guard, `P if cond => ...`. The guard runs after `P`
 binds and sees its bindings. When the guard is false, the next arm is tried. A
 guarded arm never makes a match exhaustive, so `match n { x if x > 0 => 1, 0 =>
-2 }` is still error E1206; add an unguarded arm such as `_ => ...`. A guard must
-be `bool` (E0203).
+2 }` is still error E1202; add an unguarded arm such as `_ => ...`. A guard must
+be `bool` (E0201).
 
 ## Nested patterns and let chains
 
@@ -199,7 +199,7 @@ steps left to right and each step sees the earlier bindings; `||`, `?:` and
 ranges next to a chain need parentheses. Exhaustiveness checks nested
 payloads: a missing case is reported with a witness such as `Ok(Option::None)`
 (E1202), and an arm that can never match warns (W1201). Payload literals may be
-`bool` or integers; duplicate bindings in one pattern are E1210, a `let ... else`
+`bool` or integers; duplicate bindings in one pattern are E0351, a `let ... else`
 whose else block falls through is E1212, and a refutable tuple `let` is E1213.
 
 ## Asynchronous filesystem operations

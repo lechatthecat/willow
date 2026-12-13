@@ -4,8 +4,8 @@
 //!
 //! The provider resolves its own signatures (`fn peer(self) -> Get`) to the
 //! interface's identity, while the implementing class writes `util::Get`, an
-//! alias path or an item-imported bare name. Interface conformance (E0416 /
-//! E0417) and override matching (E0703) compare those types by identity, so
+//! alias path or an item-imported bare name. Interface conformance (E0201)
+//! and override signature matching (E0201) compare those types by identity, so
 //! one interface under two spellings conforms and two distinct interfaces
 //! under similar spellings still do not.
 //!
@@ -28,11 +28,11 @@
 //! 16. conformance checked inside a non-entry module implementing another
 //!     module's interface
 //! 17. a second provider interface referenced from the first one's signature
-//! 18. negative: return of a different provider interface (E0417)
-//! 19. negative: parameter of a different provider interface (E0416)
-//! 20. negative: generic interface with a different type argument (E0417)
-//! 21. negative: same-named entry interface is a different identity (E0417)
-//! 22. negative: cross-module override with a different interface (E0703)
+//! 18. negative: return of a different provider interface (E0201)
+//! 19. negative: parameter of a different provider interface (E0201)
+//! 20. negative: generic interface with a different type argument (E0201)
+//! 21. negative: same-named entry interface is a different identity (E0201)
+//! 22. negative: cross-module override with a different interface (E0201)
 
 use super::support::*;
 
@@ -346,7 +346,7 @@ fn rejects_different_interface_return() {
                 "import util; class Z implements util::Get { pub fn n(self) -> i64 { return 1; } pub fn peer(self) -> util::Other { return new Y(); } pub fn eat(self, g: util::Get) -> i64 { return 0; } } class Y implements util::Other { pub fn n(self) -> i64 { return 0; } } fn main() {}",
             ),
         ],
-        "E0417",
+        "E0201",
         "method `peer` returns `util::Other`, but interface `util::Get` requires `util::Get`",
     );
 }
@@ -361,7 +361,7 @@ fn rejects_different_interface_parameter() {
                 "import util; class Z implements util::Get { pub fn n(self) -> i64 { return 1; } pub fn peer(self) -> util::Get { return self; } pub fn eat(self, g: util::Other) -> i64 { return 0; } } fn main() {}",
             ),
         ],
-        "E0416",
+        "E0201",
         "method `eat` parameters do not match interface `util::Get`",
     );
 }
@@ -376,7 +376,7 @@ fn rejects_different_generic_argument() {
                 "import util; class B implements util::Box<i64> { pub fn get(self) -> i64 { return 1; } pub fn peer(self) -> util::Box<String> { return new S(); } pub fn take(self, o: util::Box<i64>) -> i64 { return 0; } } class S implements util::Box<String> { pub fn get(self) -> String { return \"s\"; } pub fn peer(self) -> util::Box<String> { return self; } pub fn take(self, o: util::Box<String>) -> String { return \"\"; } } fn main() {}",
             ),
         ],
-        "E0417",
+        "E0201",
         "requires `util::Box<i64>`",
     );
 }
@@ -391,7 +391,7 @@ fn rejects_same_named_entry_interface() {
                 "import util; interface Get { fn n(self) -> i64; } class L implements Get { pub fn n(self) -> i64 { return 0; } } class Z implements util::Get { pub fn n(self) -> i64 { return 1; } pub fn peer(self) -> Get { return new L(); } } fn main() {}",
             ),
         ],
-        "E0417",
+        "E0201",
         "method `peer` returns `Get`, but interface `util::Get` requires `util::Get`",
     );
 }
@@ -409,7 +409,7 @@ fn rejects_cross_module_override_with_different_interface() {
                 "import util; class D extends util::Base { pub override fn peer(self) -> util::Other { return new util::Leaf(); } } fn main() {}",
             ),
         ],
-        "E0703",
+        "E0201",
         "override `peer` does not match the inherited method signature",
     );
 }

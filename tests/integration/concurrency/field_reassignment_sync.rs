@@ -23,7 +23,7 @@ use super::*;
 // 12. Reassigning a Mutex field itself breaks `Sync`.
 // 13. `RwLock<C>` with a reassigned field in `C` is rejected (needs `Sync`).
 // 14. `Mutex<C>` with a reassigned field in `C` is accepted (needs `Send`).
-// 15. A class implementing a `Sync`-extending interface reports E2406.
+// 15. A class implementing a `Sync`-extending interface reports E2402.
 // 16. Generic classes are covered (`Box<T>` with a setter).
 // 17. Static field writes do not affect instance-field `Sync`.
 // 18. A same-named field written via `self` in ANOTHER class is unaffected.
@@ -353,7 +353,7 @@ interface Shareable extends Sync {}
 class C implements Shareable { pub n: i64; pub fn bump(self) { self.n += 1; } }
 fn main() {}
 "#,
-        &["error[E2406]", "field `n: i64` is reassigned"],
+        &["error[E2402]", "field `n: i64` is reassigned"],
     );
     assert_accepted(
         r#"

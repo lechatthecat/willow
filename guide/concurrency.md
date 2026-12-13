@@ -131,7 +131,7 @@ Proofs also apply when a pure function runs inside a task. All functions use
 call completes in the current task, and a proved callee contributes its contract
 to the caller's proof. See [verified task calls](../example/verified_tasks.wi).
 `spawn` and task joins belong outside the pure function. Sleep, clocks, channels,
-select, locks and waiting on a `Task` parameter are rejected with E2620 under
+select, locks and waiting on a `Task` parameter are rejected with E2610 under
 plain `@verified`. The separate `@verified(heap)` mode supports its documented
 local lock invariants.
 
@@ -164,7 +164,7 @@ The same diagnostics are available as structured JSON for tools. See the
 **`@effects(pure)`** forbids any interaction beyond arguments and results,
 including reads of mutable heap data and calls to unknown functions. It
 combines with other effects, as in `@effects(pure, no_panic)`. Purity alone
-allows panics and allocation. Impure bodies are rejected with E2620, also under
+allows panics and allocation. Impure bodies are rejected with E2610, also under
 `@verified` alone. `@pure` is an alias, and repeating a contract has no extra
 effect. An override that lists its effects must keep inherited purity (E2611);
 an override without a list inherits it.

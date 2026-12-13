@@ -153,7 +153,7 @@ impl Parser {
                         self.reject_as_cast()?;
                         if !self.eat(TokenKind::Colon) {
                             return Err(self
-                                .err(ErrorCode::E0903, "expected `:` in ternary expression")
+                                .err(ErrorCode::E0102, "expected `:` in ternary expression")
                                 .with_help(
                                     "write the ternary as `condition ? then_value : else_value`",
                                 ));
@@ -581,7 +581,7 @@ impl Parser {
         };
         let mut diagnostic = Diagnostic::new(
             Severity::Error,
-            ErrorCode::E0817,
+            ErrorCode::E0102,
             "`await` has been removed",
         )
         .with_label(Label::primary(keyword, "removed keyword"));
@@ -660,7 +660,7 @@ impl Parser {
         self.recovered_errors.push(
             Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0816,
+                ErrorCode::E0102,
                 "`async` has been removed",
             )
             .with_label(Label::primary(keyword, "removed keyword"))
@@ -704,7 +704,7 @@ impl Parser {
                 self.recovered_errors.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0818,
+                        ErrorCode::E0102,
                         "`spawn` must be followed by a call",
                     )
                     .with_label(Label::primary(keyword, "`spawn` needs a call"))
@@ -720,7 +720,7 @@ impl Parser {
             self.recovered_errors.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0818,
+                    ErrorCode::E0102,
                     "this call is already started with `spawn`",
                 )
                 .with_label(Label::primary(keyword, "repeated `spawn`"))
@@ -977,7 +977,7 @@ impl Parser {
                 let span = self.current_span();
                 self.advance();
                 self.recovered_errors.push(
-                    Diagnostic::new(Severity::Error, ErrorCode::E0201, "`nil` has been removed")
+                    Diagnostic::new(Severity::Error, ErrorCode::E0102, "`nil` has been removed")
                         .with_label(Label::primary(span, "removed absence literal"))
                         .with_help("replace `nil` with `None`"),
                 );
@@ -1652,7 +1652,7 @@ impl Parser {
                         let arg = m.args.remove(0);
                         if let CallArgMode::Reference { ampersand_span, .. } = arg.mode {
                             return Err(Self::err_at(
-                                ErrorCode::E1703,
+                                ErrorCode::E1702,
                                 "unexpected reference argument: `send` takes its value by value",
                                 ampersand_span,
                             ));
@@ -1669,7 +1669,7 @@ impl Parser {
                         let arg = c.args.remove(0);
                         if let CallArgMode::Reference { ampersand_span, .. } = arg.mode {
                             return Err(Self::err_at(
-                                ErrorCode::E1703,
+                                ErrorCode::E1702,
                                 "unexpected reference argument: `sleep` takes `i64` by value",
                                 ampersand_span,
                             ));
@@ -1742,7 +1742,7 @@ impl Parser {
     /// Error for a `select` `let` case that binds something unsupported.
     fn select_let_case_error(&self, _bound: &Expr) -> Diagnostic {
         self.err(
-            ErrorCode::E0103,
+            ErrorCode::E0102,
             "select `let` case must bind a `ch.recv()`, a `ch.recv_opt()`, a `t.join()` or a `t.join_result()`",
         )
     }
@@ -1750,7 +1750,7 @@ impl Parser {
     /// Error for a `select` case that is not a recognised wait condition.
     fn select_case_error(&self, _case: &Expr) -> Diagnostic {
         self.err(
-            ErrorCode::E0103,
+            ErrorCode::E0102,
             "select case must be `let v = ch.recv()`, `let v = ch.recv_opt()`, `ch.recv()`, `ch.send(x)`, `let v = t.join()`, `let r = t.join_result()`, `sleep(ms)`, or `default`",
         )
     }

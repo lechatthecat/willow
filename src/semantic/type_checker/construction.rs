@@ -108,7 +108,7 @@ impl TypeChecker {
         };
         self.push(
             Self::error_at(
-                ErrorCode::E0843,
+                ErrorCode::E0102,
                 format!("class `{name}` can only be constructed with `new`"),
                 expr.span(),
                 "`new` is missing",
@@ -209,7 +209,7 @@ mod tests {
                 let rejected = checker
                     .errors
                     .iter()
-                    .filter(|e| e.code == ErrorCode::E0843)
+                    .filter(|e| e.code == ErrorCode::E0102)
                     .count();
                 assert_eq!(rejected, if call_form { 2 * count } else { 0 });
                 assert_eq!(checker.errors.len(), rejected, "{:?}", checker.errors);

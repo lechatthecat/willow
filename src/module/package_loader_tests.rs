@@ -408,7 +408,7 @@ fn package_loader_duplicate_binding_diagnostics_are_preserved() {
         ("import dep::util; import dep::util;", ErrorCode::W2002),
         (
             "import dep::util as u; import same::util as u;",
-            ErrorCode::E2004,
+            ErrorCode::E0351,
         ),
     ] {
         let f = Fixture::new();

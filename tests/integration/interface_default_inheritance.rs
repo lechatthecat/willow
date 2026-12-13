@@ -9,7 +9,7 @@
 //!   * the copy on the subclass shadows the identical copy on the base, and the
 //!     override rules reported `E0702: method `m` overrides `Base` but is missing
 //!     `override`` against a method the user never wrote — there was no way to
-//!     silence it, because writing `override` then hit `E0703` on a base copy
+//!     silence it, because writing `override` then hit `E0701` on a base copy
 //!     that is not `open`;
 //!   * the copies are neither `open` nor `override`, so none of them gets a
 //!     vtable slot, and the backend hit `compiler invariant violated: method
@@ -37,7 +37,7 @@
 //!   14 genuinely ambiguous defaults are still E0425
 //!   15 a hand-written shadow without `override` is still E0702
 //!   16 `override` with no inherited method is still E0702
-//!   17 overriding a non-`open` base method is still E0703
+//!   17 overriding a non-`open` base method is still E0701
 //!   18 a module's own chain compiles and runs
 //!   19 an entry subclass of a module base reaches the module's default
 //!   20 the chain still works when the base itself overrides nothing
@@ -514,7 +514,7 @@ fn main() {
     );
 }
 
-// 17. E0703 still fires for a hand-written override of a base method that is
+// 17. E0701 still fires for a hand-written override of a base method that is
 //     not `open`.
 #[test]
 fn default_inheritance_17_overriding_a_sealed_method_is_still_rejected() {
@@ -535,7 +535,7 @@ fn main() {
 ",
     );
     assert!(
-        stderr.contains("E0703"),
+        stderr.contains("E0701"),
         "overriding a non-open method must still be reported:\n{stderr}"
     );
 }

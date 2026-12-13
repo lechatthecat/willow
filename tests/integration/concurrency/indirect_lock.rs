@@ -145,7 +145,7 @@ fn indirect_lock_08_waiting_lambda_local_call() {
 
 /// Perspective 9: calling a lambda that calls an async function only creates
 /// a Task, so it never waits in the critical section. (An async function
-/// itself is not a function value: E1012, lock method validation.)
+/// itself is not a function value: E1001, lock method validation.)
 #[test]
 fn indirect_lock_09_async_call_lambda_accepted() {
     accepted(

@@ -281,7 +281,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0201,
+                    ErrorCode::E0350,
                     format!("`Range<i64>` has no field `{field_name}`"),
                 )
                 .with_label(Label::primary(span, "unknown range field"))
@@ -315,7 +315,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0201,
+                        ErrorCode::E0835,
                         format!("type `{}` has no fields", self.diagnostic_type_name(obj_ty)),
                     )
                     .with_label(Label::primary(span, "field access on non-class type")),
@@ -332,7 +332,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0502,
+                    ErrorCode::E0835,
                     format!("no field `{field_name}` on `Self` in a default of `{interface}`"),
                 )
                 .with_label(Label::primary(span, "fields are not part of an interface"))
@@ -361,7 +361,7 @@ impl TypeChecker {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
-                        ErrorCode::E0502,
+                        ErrorCode::E0350,
                         format!(
                             "no field `{}` on class `{}`",
                             field_name,
@@ -387,7 +387,7 @@ impl TypeChecker {
                             self.push(
                                 Diagnostic::new(
                                     Severity::Error,
-                                    ErrorCode::E0503,
+                                    ErrorCode::E0402,
                                     format!("field `{}` of class `{}` is protected", field_name, self.diagnostic_class_name(&owner)),
                                 )
                                 .with_label(Label::primary(span, "protected field"))
@@ -402,7 +402,7 @@ impl TypeChecker {
                         self.push(
                             Diagnostic::new(
                                 Severity::Error,
-                                ErrorCode::E0501,
+                                ErrorCode::E0402,
                                 format!(
                                     "field `{}` of class `{}` is private",
                                     field_name,
@@ -580,7 +580,7 @@ impl TypeChecker {
             } else {
                 let mut diagnostic = Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0201,
+                    ErrorCode::E0350,
                     format!(
                         "no method `{method_name}` on type `{}`",
                         self.diagnostic_type_name(obj_ty)
@@ -638,7 +638,7 @@ impl TypeChecker {
             _ => {
                 let mut diagnostic = Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0201,
+                    ErrorCode::E0350,
                     format!(
                         "no method `{method_name}` on type `{}`",
                         self.diagnostic_type_name(obj_ty)
@@ -707,7 +707,7 @@ impl TypeChecker {
             self.push(
                 Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0843,
+                    ErrorCode::E0102,
                     "constructor `init` can only be called with `new`",
                 )
                 .with_label(Label::primary(span, "`init` called directly"))
@@ -719,7 +719,7 @@ impl TypeChecker {
             None => {
                 let mut diagnostic = Diagnostic::new(
                     Severity::Error,
-                    ErrorCode::E0502,
+                    ErrorCode::E0350,
                     format!(
                         "no method `{}` on class `{}`",
                         method_name,
@@ -772,7 +772,7 @@ impl TypeChecker {
                     self.push(
                         Diagnostic::new(
                             Severity::Error,
-                            ErrorCode::E0834,
+                            ErrorCode::E0835,
                             format!(
                                 "static method `{}::{}` cannot be called through an instance",
                                 owner, method_name
@@ -789,7 +789,7 @@ impl TypeChecker {
                             self.push(
                                 Diagnostic::new(
                                     Severity::Error,
-                                    ErrorCode::E0503,
+                                    ErrorCode::E0402,
                                     format!("method `{}` of class `{}` is protected", method_name, self.diagnostic_class_name(&owner)),
                                 )
                                 .with_label(Label::primary(span, "protected method"))
@@ -804,7 +804,7 @@ impl TypeChecker {
                         self.push(
                             Diagnostic::new(
                                 Severity::Error,
-                                ErrorCode::E0501,
+                                ErrorCode::E0402,
                                 format!(
                                     "method `{}` of class `{}` is private",
                                     method_name,
@@ -864,7 +864,7 @@ impl TypeChecker {
         let Some(m) = iface.methods.get(method_name) else {
             let mut diag = Diagnostic::new(
                 Severity::Error,
-                ErrorCode::E0418,
+                ErrorCode::E0350,
                 format!("no method `{}` on interface `{}`", method_name, iface.name),
             )
             .with_label(Label::primary(
@@ -915,7 +915,7 @@ impl TypeChecker {
                     self.with_callable_kind_help(
                         Diagnostic::new(
                             Severity::Error,
-                            self.type_mismatch_error_code(param_ty, &arg_ty),
+                            ErrorCode::E0201,
                             format!(
                                 "argument {} of `{}` expects `{}`, found `{}`",
                                 idx + 1,
@@ -1023,7 +1023,7 @@ impl TypeChecker {
             }
             self.push(
                 Self::error_at(
-                    ErrorCode::E0843,
+                    ErrorCode::E0102,
                     "constructor `init` can only be called with `new`",
                     span,
                     "`init` called directly",
@@ -1152,7 +1152,7 @@ impl TypeChecker {
         } = *call;
         let Some(variant) = enum_info.variants.iter().find(|v| v.name == method_name) else {
             self.push_error(
-                ErrorCode::E1208,
+                ErrorCode::E0350,
                 format!("no variant `{}` in enum `{}`", method_name, class_name),
                 span,
                 "unknown enum variant",
@@ -1226,7 +1226,7 @@ impl TypeChecker {
             // Unknown variant in generic enum
             let valid: Vec<&str> = enum_info.variants.iter().map(|v| v.name.as_str()).collect();
             self.push_error(
-                ErrorCode::E1801,
+                ErrorCode::E0350,
                 format!(
                     "unknown variant `{}` in `{}`; expected one of: {}",
                     method_name,
@@ -1626,7 +1626,7 @@ impl TypeChecker {
         }
         if args.len() != fi.params.len() {
             self.push_wrong_argument_count(
-                ErrorCode::E0203,
+                ErrorCode::E0201,
                 format!(
                     "function `{}::{}` expects {} argument(s), got {}",
                     class_name,
@@ -1811,7 +1811,7 @@ impl TypeChecker {
             .map(|(_, name, _)| *name)
             .collect();
         let mut diagnostic = Self::error_at(
-            ErrorCode::E0502,
+            ErrorCode::E0350,
             format!("no static function `{method_name}` on `{class_name}`"),
             span,
             "unknown static function",
@@ -1850,7 +1850,7 @@ impl TypeChecker {
             ..
         } = *call;
         let mut diagnostic = Self::error_at(
-            ErrorCode::E0502,
+            ErrorCode::E0350,
             format!(
                 "no method `{}` on class `{}`",
                 method_name,
@@ -1917,7 +1917,7 @@ impl TypeChecker {
             if !self.can_access_protected_member(class_name) {
                 self.push(
                     Self::error_at(
-                        ErrorCode::E0503,
+                        ErrorCode::E0402,
                         format!(
                             "method `{}` of class `{}` is protected",
                             method_name,
@@ -1936,7 +1936,7 @@ impl TypeChecker {
         } else if !self.can_access_private_member(class_name) {
             self.push(
                 Self::error_at(
-                    ErrorCode::E0501,
+                    ErrorCode::E0402,
                     format!(
                         "method `{}` of class `{}` is private",
                         method_name,
@@ -2223,7 +2223,7 @@ impl TypeChecker {
                             self.push(
                                 Diagnostic::new(
                                     Severity::Error,
-                                    ErrorCode::E0503,
+                                    ErrorCode::E0402,
                                     format!(
                                         "static property `{}::{}` is protected",
                                         self.diagnostic_class_name(&owner),
@@ -2237,7 +2237,7 @@ impl TypeChecker {
                         self.push(
                             Diagnostic::new(
                                 Severity::Error,
-                                ErrorCode::E0419,
+                                ErrorCode::E0402,
                                 format!(
                                     "static property `{}::{}` is private",
                                     self.diagnostic_class_name(&owner),
@@ -2272,7 +2272,7 @@ impl TypeChecker {
                     self.push(
                         Diagnostic::new(
                             Severity::Error,
-                            ErrorCode::E0502,
+                            ErrorCode::E0350,
                             format!(
                                 "no static property `{}::{}`",
                                 self.diagnostic_class_name(&resolved),

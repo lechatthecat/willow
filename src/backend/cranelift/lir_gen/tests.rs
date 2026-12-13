@@ -6348,8 +6348,8 @@ fn r24_new_names_its_class() {
 //
 // Three HIR shapes arrived together and only make sense together: a named
 // function used as a VALUE (`FnRef`), a lambda expression (a lifted
-// top-level function with no captured environment — the checker rejects a
-// capture outright, E1002), and a call whose callee is a local function
+// top-level function with an environment when it captures bindings), and a
+// call whose callee is a local function
 // value rather than a symbol. The `f*` tests pin the eligibility boundary;
 // the OUTPUT is pinned by the `lir_diff_*` differentials in
 // tests/integration/codegen.rs.

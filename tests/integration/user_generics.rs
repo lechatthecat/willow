@@ -181,7 +181,7 @@ fn p11_class_object_literal() {
         &format!(
             "{BOX} fn main() {{ let b = Box<String> {{ value: \"literal\" }}; println(b.get()); }}"
         ),
-        "error[E0847]",
+        "error[E0102]",
     );
 }
 
@@ -901,7 +901,7 @@ fn p65_non_generic_class_constructor_rejects_type_arguments() {
 fn p66_non_generic_class_literal_rejects_type_arguments() {
     rejects(
         "class C { pub value: i64; } fn main() { let c = C<i64> { value: 1 }; }",
-        "error[E0847]",
+        "error[E0102]",
     );
 }
 
@@ -1199,7 +1199,7 @@ fn literal_policy_diagnostics_regression() {
 
 #[track_caller]
 fn assert_literal_diagnostic(stderr: &str, name: &str, count: usize) {
-    assert_eq!(stderr.matches("error[E0847]").count(), count, "{stderr}");
+    assert_eq!(stderr.matches("error[E0102]").count(), count, "{stderr}");
     assert!(
         stderr.contains(&format!("object literal construction for `{name}`")),
         "{stderr}"
@@ -1281,7 +1281,7 @@ fn literal_policy_imported_classes_and_module_bodies() {
             );
             // Import resolution may canonicalize the public alias; neither
             // specialization names nor recovery markers may be displayed.
-            assert_eq!(stderr.matches("error[E0847]").count(), 1, "{stderr}");
+            assert_eq!(stderr.matches("error[E0102]").count(), 1, "{stderr}");
             assert!(
                 !stderr.contains("diagnostic-error") && !stderr.contains("$mono$"),
                 "{stderr}"
@@ -1357,7 +1357,7 @@ fn literal_policy_failed_match_does_not_infer_from_surviving_arm() {
             stderr.contains(&format!("aborting due to {count} error(s)")),
             "{stderr}"
         );
-        assert!(!stderr.contains("E1201"), "{stderr}");
+        assert!(!stderr.contains("E0201"), "{stderr}");
         if tail == "other()" {
             assert!(stderr.contains("cannot find function `other`"), "{stderr}");
         }
@@ -1512,7 +1512,7 @@ fn imported_template_collection_spelling_follows_provider_imports() {
         ],
         "main.wi",
     );
-    assert_eq!(stderr.matches("error[E2001]").count(), 1, "{stderr}");
+    assert_eq!(stderr.matches("error[E0350]").count(), 1, "{stderr}");
     assert!(stderr.contains("util.wi"), "{stderr}");
 }
 
@@ -1811,7 +1811,7 @@ fn imported_enum_stack_reference_diagnostic_uses_source_types() {
         ],
         "main.wi",
     );
-    assert!(error.contains("error[E1703]"), "{error}");
+    assert!(error.contains("error[E1702]"), "{error}");
     assert!(!error.contains("$type"), "{error}");
     assert!(
         error.contains("parameter expects `Op`, not `& Op`"),
@@ -1822,12 +1822,12 @@ fn imported_enum_stack_reference_diagnostic_uses_source_types() {
 #[test]
 fn imported_enum_stack_condition_diagnostics_use_source_types() {
     for (body, code) in [
-        ("if value { self.items.push(value); }", "E0203"),
-        ("while value { self.items.push(value); }", "E0203"),
-        ("let n = value ? 1 : 2; self.items.push(value);", "E0901"),
+        ("if value { self.items.push(value); }", "E0201"),
+        ("while value { self.items.push(value); }", "E0201"),
+        ("let n = value ? 1 : 2; self.items.push(value);", "E0201"),
         (
             "let n: i64 = value ? 1 : 2; self.items.push(value);",
-            "E0901",
+            "E0201",
         ),
     ] {
         let provider = ENUM_STACK.replace("self.items.push(value);", body);
@@ -1869,10 +1869,10 @@ fn imported_enum_stack_expression_diagnostics_use_source_types() {
             "requires `bool` or `i64`, found",
         ),
         ("let mut x = value; x = 1;", "E0201", "expected"),
-        ("let x = true ? value : 1;", "E0902", "this branch has type"),
+        ("let x = true ? value : 1;", "E0201", "this branch has type"),
         (
             "let x: i64 = true ? value : 1;",
-            "E0902",
+            "E0201",
             "this branch has type",
         ),
     ] {

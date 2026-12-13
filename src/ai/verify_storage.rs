@@ -502,6 +502,7 @@ mod tests {
                 vec![DiagnosticFact {
                     undetermined: false,
                     invalid_join: true,
+                    purity_obligation: false,
                     code: "E0201".into(),
                     severity: "error".into(),
                     message: "no method `join` on type `i64`".into(),

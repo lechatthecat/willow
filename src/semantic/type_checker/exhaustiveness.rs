@@ -615,7 +615,7 @@ impl TypeChecker {
         match scrutinee_ty {
             Type::Bool => self.push(
                 Self::error_at(
-                    ErrorCode::E1207,
+                    ErrorCode::E1202,
                     "non-exhaustive match: missing bool patterns",
                     m.span,
                     "match is not exhaustive",
@@ -632,7 +632,7 @@ impl TypeChecker {
             | Type::U8
             | Type::I64
             | Type::String => self.push_error(
-                ErrorCode::E1206,
+                ErrorCode::E1202,
                 format!(
                     "non-exhaustive match on `{}`: add a wildcard arm `_ => ...`",
                     self.diagnostic_type_name(scrutinee_ty)

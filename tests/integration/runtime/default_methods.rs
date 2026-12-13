@@ -116,7 +116,7 @@ fn main() {}
 
 #[test]
 fn default_method_07_no_self_default_rejected() {
-    // A default body requires a `self` receiver (E0420).
+    // A default body requires a `self` receiver (E0550).
     assert!(expect_compile_error(
         r#"
 interface I { fn f() { return; } }

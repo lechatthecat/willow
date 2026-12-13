@@ -623,7 +623,7 @@ fn std_additions_compile_time_rules() {
             "fn main() { let v: String = env::var(\"X\"); }",
             "found `Option<String>`",
         ),
-        ("import std::set::Nope; fn main() {}", "E2006"),
+        ("import std::set::Nope; fn main() {}", "E0350"),
         ("import std::sett; fn main() {}", "set"),
         (
             "@effects(no_io) fn f() -> bool { return env::var(\"X\").is_some(); } fn main() { f(); }",

@@ -89,7 +89,7 @@ fn unsupported_postfix_preserves_supported_syntax() {
 
 #[test]
 fn unsupported_postfix_preserves_missing_parenthesis() {
-    assert_eq!(errors("fn main() { println(x; }")[0].code, ErrorCode::E0104);
+    assert_eq!(errors("fn main() { println(x; }")[0].code, ErrorCode::E0102);
 }
 
 #[test]
@@ -135,15 +135,15 @@ fn generic_functions_accept_parameters_and_recover_malformed_lists() {
             assert_eq!(
                 diagnostics
                     .iter()
-                    .filter(|error| error.code == ErrorCode::E0816)
+                    .filter(|error| error.code == ErrorCode::E0102
+                        && error.message == "`async fn` has been removed")
                     .count(),
                 migrations,
                 "{source}: {diagnostics:?}"
             );
-            for migration in diagnostics
-                .iter()
-                .filter(|error| error.code == ErrorCode::E0816)
-            {
+            for migration in diagnostics.iter().filter(|error| {
+                error.code == ErrorCode::E0102 && error.message == "`async fn` has been removed"
+            }) {
                 assert_eq!(migration.message, "`async fn` has been removed");
                 let span = migration.labels[0].span;
                 assert_eq!(&source[span.start..span.end], "async");
@@ -355,7 +355,7 @@ fn following_item_boundaries() {
         let (expected, errors) = Parser::new(tokens).parse();
         let migrations = usize::from(following.starts_with("async"));
         assert_eq!(errors.len(), migrations, "{errors:?}");
-        assert!(errors.iter().all(|error| error.code == ErrorCode::E0816
+        assert!(errors.iter().all(|error| error.code == ErrorCode::E0102
             && error.message == "`async fn` has been removed"));
         for malformed in [false, true] {
             let header = if malformed { "<>" } else { "<T>" };

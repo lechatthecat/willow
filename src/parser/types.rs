@@ -156,7 +156,7 @@ impl Parser {
                 {
                     return Err(self
                         .err(
-                            ErrorCode::E0107,
+                            ErrorCode::E0102,
                             "`closure(...)` is no longer a type; write `fn(...)`",
                         )
                         .with_help(
@@ -191,7 +191,7 @@ impl Parser {
                 }
                 _ => {
                     return Err(self.err(
-                        ErrorCode::E0107,
+                        ErrorCode::E0102,
                         "expected type (`i64`, `f64`, `bool`, `void`, `fn(...)`, or type name)",
                     ));
                 }
@@ -209,13 +209,13 @@ impl Parser {
                         self.expect(TokenKind::Semicolon)?;
                         let TokenKind::Integer(size) = self.peek_kind().clone() else {
                             return Err(self.err(
-                                ErrorCode::E0107,
+                                ErrorCode::E0102,
                                 "expected a non-negative integer array length",
                             ));
                         };
                         if size < 0 {
                             return Err(
-                                self.err(ErrorCode::E0107, "array length must be non-negative")
+                                self.err(ErrorCode::E0102, "array length must be non-negative")
                             );
                         }
                         self.advance();

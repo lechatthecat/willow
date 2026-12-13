@@ -45,11 +45,11 @@ fn in_async_main(body: &str) -> (String, Vec<Diagnostic>) {
 fn defer_errors(source: &str, errors: &[Diagnostic]) -> Vec<(String, String)> {
     errors
         .iter()
-        .filter(|d| matches!(d.code, ErrorCode::E0905 | ErrorCode::E0817))
+        .filter(|d| matches!(d.code, ErrorCode::E0905 | ErrorCode::E0102))
         .map(|d| {
             let span = d.primary_span().expect("primary span");
             let task_wait = source[span.end..].trim_start().starts_with("t;");
-            let help = if d.code != ErrorCode::E0817 {
+            let help = if d.code != ErrorCode::E0102 {
                 HELP
             } else if task_wait {
                 "wait for a started `Task<T>` with `.join()`, or for all of several tasks with `join(a, b)`"
@@ -57,7 +57,7 @@ fn defer_errors(source: &str, errors: &[Diagnostic]) -> Vec<(String, String)> {
                 "if the call returns a `Task<T>`, wait for the task with `.join()`"
             };
             assert!(d.helps.iter().any(|h| h == help), "{d:?}");
-            if d.code == ErrorCode::E0817 {
+            if d.code == ErrorCode::E0102 {
                 assert_eq!(d.fix_suggestions.len(), if task_wait { 2 } else { 1 }, "{d:?}");
                 assert_eq!(d.fix_suggestions[0].replacement, "");
                 assert!(source[d.fix_suggestions[0].span.start..d.fix_suggestions[0].span.end].starts_with("await"));

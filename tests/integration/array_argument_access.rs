@@ -160,7 +160,7 @@ fn array_argument_access_unproven_imported_copy_diagnostic() {
         ],
         "main.wi",
     );
-    assert!(error.contains("error[E1701]"), "{error}");
+    assert!(error.contains("error[E2408]"), "{error}");
     assert!(error.contains("worker.wi"), "{error}");
     assert!(error.contains("buffer.extend(values)"), "{error}");
     assert!(
@@ -190,7 +190,9 @@ fn array_argument_access_cli_structured_reasons() {
         .collect();
     let diagnostics: Vec<_> = events
         .iter()
-        .filter(|event| event["event"] == "diagnostic" && event["code"] == "E1701")
+        .filter(|event| {
+            event["event"] == "diagnostic" && (event["code"] == "E0301" || event["code"] == "E2408")
+        })
         .collect();
     assert_eq!(diagnostics.len(), 2, "{events:?}");
     for (message, label, help) in [

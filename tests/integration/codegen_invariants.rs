@@ -660,7 +660,7 @@ fn main() {
 }
 
 /// Perspective 30: a downcast pattern on a non-interface scrutinee. There is no
-/// interface box to read a type id out of, and E1205 says so.
+/// interface box to read a type id out of, and E0201 says so.
 #[test]
 fn downcast_on_non_interface_scrutinee_never_reaches_codegen() {
     assert_rejected_before_codegen(
@@ -720,7 +720,7 @@ fn main() {
 /// Perspective 32: construction through the LIR generator, which is the emitter
 /// that used to stamp type id 0. (The object-literal form of the same bug is
 /// now unreachable from source at all: named-field construction is rejected
-/// with E0847.)
+/// with E0102.)
 #[test]
 fn lir_path_constructs_objects_without_tripping_an_invariant() {
     let (out, ok) = super::support::compile_with_env_and_run(

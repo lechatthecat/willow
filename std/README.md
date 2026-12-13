@@ -15,7 +15,7 @@ garbage collection of discarded storage.
 (`env`, `fs`, `net`, `parallel`, `path`, `text`, `time`) can be called as
 `module::function(...)` without an import, or through an alias
 (`import std::path as p;`). A misspelled module or item is a compile error
-(E2006/E2007) that suggests the nearest name.
+(E0350/E0350) that suggests the nearest name.
 
 ## Overview
 
