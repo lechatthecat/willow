@@ -84,6 +84,8 @@ pub(crate) struct Publication {
     promoted_died_bytes: AtomicU64,
     parks: AtomicU64,
     per_point: [AtomicU64; 8],
+    /// Test-only frame slot visits, registry snapshots, and materializations.
+    frame_slots: crate::observation::Value<[std::sync::atomic::AtomicUsize; 3]>,
     /// Per parked thread: the published root and the shared objects whose
     /// children the parked publication has not scanned yet. The minor treats
     /// all of them as in-place roots (their unshared children move with
@@ -656,19 +658,49 @@ pub(crate) fn publish_frame_slots_in(
         return;
     };
     let object = HeapObject::from_payload(payload);
-    let snapshot = registry_snapshot(owner);
-    let mut slots = Vec::new();
-    append_object_reference_slots(object, &snapshot.trace, &mut slots);
+    let metadata = object.trace_metadata();
     let wanted = only.map(|offset| frame as usize + offset);
-    for slot in slots {
+    let publish_slot = |slot: *mut *mut u8| {
+        owner.gc.publication.frame_slots.observe(|counts| {
+            counts[0].fetch_add(1, Ordering::Relaxed);
+        });
         if slot.is_null() || wanted.is_some_and(|wanted| wanted != slot as usize) {
-            continue;
+            return;
         }
         // SAFETY: the frame is a live old object; trace metadata names its
         // reference slots. Reloaded per slot: a park may update it.
         let value = unsafe { std::sync::atomic::AtomicPtr::from_ptr(slot) }.load(Ordering::Acquire);
         publish_in(owner, value, point, may_park);
+    };
+    // Generated inline/bitmap layouts need neither a registry snapshot nor a
+    // temporary slot vector. Their immutable descriptors and nonmoving frame
+    // keep slot addresses valid across a park; values are still reloaded above.
+    let (min, max) = registry::trace_type_range_in(&owner.gc);
+    if metadata.type_id >= min && metadata.type_id <= max {
+        owner.gc.publication.frame_slots.observe(|counts| {
+            counts[1].fetch_add(1, Ordering::Relaxed);
+        });
+        let snapshot = registry_snapshot(owner);
+        if let Some(trace) = snapshot.trace_hook(metadata.type_id) {
+            // Native hooks expose slots through a Vec and may describe storage
+            // beyond the inline layout. Enumerate them before publication can
+            // park, preserving the native tracing contract and slot order.
+            owner.gc.publication.frame_slots.observe(|counts| {
+                counts[2].fetch_add(1, Ordering::Relaxed);
+            });
+            let mut slots = Vec::new();
+            slots.extend(inline_reference_slots(object, metadata));
+            slots.extend(bitmap_reference_slots(object, metadata));
+            // SAFETY: the registered hook describes this live frame and
+            // exposes its initialized reference slots without safepointing.
+            unsafe { trace(frame, &mut slots) };
+            slots.into_iter().for_each(publish_slot);
+            return;
+        }
     }
+    inline_reference_slots(object, metadata)
+        .chain(bitmap_reference_slots(object, metadata))
+        .for_each(publish_slot);
 }
 
 /// Payload word of frame data slot 0, the task result.

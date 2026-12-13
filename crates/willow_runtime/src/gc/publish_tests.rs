@@ -570,6 +570,197 @@ fn spawn_publishes_every_frame_slot_and_task_return_only_slot_zero() {
     assert!(!shared(frame));
 }
 
+fn frame_slot_counts(owner: &Runtime) -> [usize; 3] {
+    std::array::from_fn(|i| owner.gc.publication.frame_slots[i].load(Ordering::Relaxed))
+}
+
+#[test]
+fn frame_publication_streams_inline_slots_without_scratch_or_registry_work() {
+    for refs in [0, 1, 8, 61] {
+        let fixture = Fixture::new();
+        let mask = (1u64 << refs) - 1;
+        let frame = crate::async_frame::willow_async_frame_alloc(refs, mask).cast::<u8>();
+        let value = young(0, 1);
+        publish_in(fixture.owner, value, PublicationPoint::Global, false);
+        for slot in 0..refs as usize {
+            set(frame, slot + 3, value);
+        }
+        for repetitions in [1, 8, 64] {
+            let before = frame_slot_counts(fixture.owner);
+            for _ in 0..repetitions {
+                publish_frame_slots_in(fixture.owner, frame, None, PublicationPoint::Spawn, false);
+            }
+            let after = frame_slot_counts(fixture.owner);
+            let delta = std::array::from_fn::<_, 3, _>(|i| after[i] - before[i]);
+            assert_eq!(delta, [refs as usize * repetitions, 0, 0]);
+            eprintln!(
+                "frame refs={refs} repetitions={repetitions} visits/snapshots/vectors={delta:?}"
+            );
+        }
+        assert!(!shared(frame));
+    }
+}
+
+#[test]
+fn frame_publication_filters_inline_and_bitmap_slots_without_publishing_scalars() {
+    for bitmap in [false, true] {
+        let fixture = Fixture::new();
+        let frame = if bitmap {
+            bitmap_task_frame(true)
+        } else {
+            crate::async_frame::willow_async_frame_alloc(3, 0b11).cast::<u8>()
+        };
+        let first = young(0, 1);
+        let second = young(0, 1);
+        let scalar = young(0, 1);
+        set(frame, 3, first);
+        set(frame, 4, second);
+        set(frame, 5, scalar);
+        publish_frame_slots_in(
+            fixture.owner,
+            frame,
+            Some(4 * 8),
+            PublicationPoint::Spawn,
+            false,
+        );
+        assert!(!shared(first) && shared(second) && !shared(scalar));
+        publish_frame_slots_in(
+            fixture.owner,
+            frame,
+            Some(5 * 8),
+            PublicationPoint::Spawn,
+            false,
+        );
+        assert!(!shared(first) && !shared(scalar));
+        publish_frame_slots_in(fixture.owner, frame, None, PublicationPoint::Spawn, false);
+        assert!(shared(first) && !shared(scalar) && !shared(frame));
+        assert_eq!(&frame_slot_counts(fixture.owner)[1..], &[0, 0]);
+    }
+}
+
+#[test]
+fn frame_publication_streams_sparse_wide_bitmaps_with_linear_slot_visits() {
+    for bitmap_words in [2usize, 8, 32] {
+        let fixture = Fixture::new();
+        // A sparse descriptor spans many empty words and names the first and
+        // last payload words after the frame header. It lives with the type.
+        let mut descriptor = vec![0; bitmap_words + 1];
+        descriptor[0] = bitmap_words as u64;
+        descriptor[1] = 1 << 3;
+        descriptor[bitmap_words] = 1 << 63;
+        let descriptor = Box::leak(descriptor.into_boxed_slice());
+        let bytes = (bitmap_words * 64 * 8) as i64;
+        let fingerprint = willow_abi::gc_bitmap_layout_id(
+            bytes,
+            i64::from(willow_abi::GC_BITMAP_FRAME_TYPE_ID),
+            willow_abi::gc_bitmap_fingerprint(&descriptor[1..]),
+        );
+        // SAFETY: immutable process-lifetime descriptor bounds both reference
+        // slots within the initialized, nonmoving frame.
+        let frame = unsafe {
+            crate::async_frame::willow_async_frame_alloc_bitmap(
+                fingerprint as i64,
+                bytes,
+                descriptor.as_ptr(),
+            )
+        };
+        let value = young(0, 1);
+        set(frame, 3, value);
+        set(frame, bitmap_words * 64 - 1, value);
+        for repetitions in [1, 8, 64] {
+            let before = frame_slot_counts(fixture.owner);
+            for _ in 0..repetitions {
+                publish_frame_slots_in(fixture.owner, frame, None, PublicationPoint::Spawn, false);
+            }
+            let after = frame_slot_counts(fixture.owner);
+            let delta = std::array::from_fn::<_, 3, _>(|i| after[i] - before[i]);
+            assert_eq!(delta, [2 * repetitions, 0, 0]);
+            eprintln!(
+                "frame bitmap_words={bitmap_words} repetitions={repetitions} visits/snapshots/vectors={delta:?}"
+            );
+        }
+        assert!(shared(value) && !shared(frame));
+    }
+}
+
+#[test]
+fn frame_publication_preserves_native_hook_slots_and_registry_range_gaps() {
+    unsafe fn native_slots(payload: *mut u8, slots: &mut Vec<*mut *mut u8>) {
+        // SAFETY: both dedicated fixture types contain three initialized words.
+        slots.push(unsafe { payload.cast::<*mut u8>().add(1) });
+        slots.push(std::ptr::null_mut());
+    }
+    let fixture = Fixture::new();
+    for type_id in [41001, 41003] {
+        // SAFETY: these isolated fixture IDs have the three-word layout above.
+        unsafe {
+            willow_register_type_capability(type_id, native_slots, NativeTraceCapability::StopOnly)
+        };
+    }
+    for type_id in [41001, 41002, 41003] {
+        // SAFETY: the mask traces word zero; the registered hook traces word one.
+        let frame = unsafe { allocate_old(0, type_id, 24, 1) };
+        let first = young(0, 1);
+        let second = young(0, 1);
+        set(frame, 0, first);
+        set(frame, 1, second);
+        let before = frame_slot_counts(fixture.owner);
+        publish_frame_slots_in(
+            fixture.owner,
+            frame,
+            Some(8),
+            PublicationPoint::Spawn,
+            false,
+        );
+        assert!(!shared(first));
+        assert_eq!(shared(second), type_id != 41002);
+        publish_frame_slots_in(fixture.owner, frame, None, PublicationPoint::Spawn, false);
+        assert!(shared(first));
+        let after = frame_slot_counts(fixture.owner);
+        assert_eq!(after[1] - before[1], 2);
+        assert_eq!(after[2] - before[2], if type_id == 41002 { 0 } else { 2 });
+    }
+}
+
+#[test]
+fn frame_publication_reloads_later_slots_after_a_requested_minor_stop() {
+    let fixture = Fixture::new();
+    let frame = crate::async_frame::willow_async_frame_alloc(2, 0b11).cast::<u8>();
+    let mut head = std::ptr::null_mut();
+    // SAFETY: the local slot stays writable through the matching pop.
+    unsafe { willow_push_root(&raw mut head) };
+    build_list(&raw mut head, 4096);
+    let later = young(0, 1);
+    set(frame, 3, head);
+    set(frame, 4, later);
+    root::add_task_frame_root_in(fixture.owner, frame);
+    // The rooted frame now owns both edges. Retaining an unrelocatable native
+    // shadow root would defer this minor instead of exercising slot reloads.
+    // SAFETY: removes this fixture's local slot after transferring ownership.
+    unsafe { willow_pop_root() };
+    let collector = std::thread::spawn(crate::runtime::serving(|| willow_gc_minor_collect()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !fixture.owner.gc.stop_requested.load(Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "minor stop never requested"
+        );
+        std::thread::yield_now();
+    }
+    let parks = fixture.stats().parks;
+    publish_frame_slots_in(fixture.owner, frame, None, PublicationPoint::Spawn, true);
+    collector.join().unwrap();
+    assert!(fixture.stats().parks > parks);
+    let moved = get(frame, 4);
+    assert_ne!(
+        moved, later,
+        "later slot was relocated while publishing the first graph"
+    );
+    assert!(shared(moved) && shared(get(frame, 3)) && !shared(frame));
+    assert_eq!(&frame_slot_counts(fixture.owner)[1..], &[0, 0]);
+    remove_runtime_root_in(fixture.owner, frame);
+}
+
 #[test]
 fn store_into_shared_object_through_indirect_reference_publishes() {
     let fixture = Fixture::new();

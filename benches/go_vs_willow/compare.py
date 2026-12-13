@@ -327,9 +327,9 @@ def render(
     if sched:
         out.append("## Scheduler phase CPU and throughput\n")
         out.append(
-            "CPU is whole-process `utime + stime` at 10 ms resolution. Willow's driver thread "
-            "busy-spins during parallel phases, so `Willow CPU − wall` "
-            "approximates worker CPU for comparison with the others.\n"
+            "CPU is whole-process `utime + stime` at 10 ms resolution. "
+            "`Willow CPU − wall` is only an arithmetic residual, not worker CPU: "
+            "the scheduler can park its driver, and CPU sampling is quantized.\n"
         )
         header = "| Case | " + " | ".join(f"{n} wall / CPU (ms)" for n in names) + " |"
         sep = "|---|" + "---:|" * len(langs)
