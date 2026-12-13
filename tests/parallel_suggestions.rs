@@ -49,6 +49,34 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn parallel_benefit_method_summary_fallback() {
+    let source = include_str!("../example/parallel_method_benefit.wi");
+    for (name, source, selector, expected) in [
+        ("distinct_receivers", source.to_owned(), "calculate", "LIKELY_NOT_BENEFICIAL"),
+        ("shared_receiver", source.replace("right.read()", "left.read()"), "calculate", "LIKELY_NOT_BENEFICIAL"),
+        ("discarded_results", source.replace("let a = left.read();", "left.read();").replace("let b = right.read();", "right.read();").replace("return a + b;", "return 0;"), "calculate", "LIKELY_NOT_BENEFICIAL"),
+        ("mixed_direct_method", source.replace("right.read()", "identity(9)") + " fn identity(x:i64)->i64{return x;}", "calculate", "LIKELY_NOT_BENEFICIAL"),
+        ("modeled_unknown_control", "fn choose(x:bool)->i64{if x{return 1;}return 2;} fn subject(x:bool){let a=choose(x);let b=choose(x);} fn main(){}".into(), "subject", "UNKNOWN"),
+    ] {
+        let f = Fixture::new(&source);
+        let report = f.query(Some(selector), &["--all"]);
+        let candidates = report["result"]["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "{name}: {report}");
+        let candidate = &candidates[0];
+        assert_eq!(candidate["eligibility"], "ELIGIBLE", "{name}: {report}");
+        assert_eq!(candidate["profitability"], expected, "{name}: {report}");
+        assert_eq!(candidate["estimated_work"].is_null(), expected == "UNKNOWN", "{name}: {report}");
+        let output = f.run(&["parallel", selector, "--source", "main.wi", "--format", "json", "--all"]);
+        assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stderr));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let opportunities = report["result"]["extended"]["opportunities"].as_array().unwrap();
+        assert_eq!(opportunities.len(), 1, "{name}: {report}");
+        assert_eq!(opportunities[0]["profitability"], expected, "{name}: {report}");
+        assert_eq!(opportunities[0]["estimated_work"], candidate["estimated_work"], "{name}: {report}");
+    }
+}
+
+#[test]
 fn parallel_suggestions_safety_perspectives() {
     let prefix = "fn id(x:i64)->i64{return x;} fn flag(x:i64)->i64{return x & 1;} fn main(){}";
     let cases = [

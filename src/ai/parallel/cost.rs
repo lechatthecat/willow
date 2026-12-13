@@ -15,6 +15,8 @@ const STEPS: usize = 262_144;
 
 #[derive(Default)]
 pub(super) struct Estimates {
+    // Absent sites use summary costs; present None means a modeled call's
+    // specialized cost is unknown and must not fall back to a summary.
     pub sites: HashMap<String, HashMap<usize, Cost>>,
     pub nodes: usize,
     pub states: usize,
@@ -207,7 +209,12 @@ impl Program {
             evaluator.steps = 0;
             for statement in &function.body {
                 let (_, _, task) = evaluator.statement(statement, &mut env, 0);
-                sites.insert(statement.start, task);
+                if let StatementKind::Bind(_, _, Expression::Call(target, _))
+                | StatementKind::Expr(Expression::Call(target, _)) = &statement.kind
+                    && self.functions.contains_key(target)
+                {
+                    sites.insert(statement.start, task);
+                }
             }
             estimates.sites.insert(id.clone(), sites);
             estimates.steps += evaluator.steps;
@@ -427,4 +434,86 @@ fn binary(op: &BinOp, a: i64, b: i64) -> Option<i64> {
         BinOp::Or => i64::from(a != 0 || b != 0),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_benefit_sites_distinguish_unmodeled_and_unknown() {
+        for n in [8, 32, 128] {
+            let mut program = Program::default();
+            for (id, kind) in [
+                (
+                    "known",
+                    StatementKind::Return(Some(Expression::Value(Some(1)))),
+                ),
+                ("unknown", StatementKind::Unknown),
+            ] {
+                program.functions.insert(
+                    id.into(),
+                    Function {
+                        params: Vec::new(),
+                        body: vec![Statement { start: 0, kind }],
+                    },
+                );
+            }
+            let mut body = Vec::new();
+            for i in 0..n {
+                for (offset, kind) in [
+                    (0, StatementKind::Expr(Expression::Unknown)),
+                    (
+                        1,
+                        StatementKind::Expr(Expression::Call("missing".into(), Vec::new())),
+                    ),
+                    (
+                        2,
+                        StatementKind::Bind(
+                            "value".into(),
+                            false,
+                            Expression::Call("known".into(), Vec::new()),
+                        ),
+                    ),
+                    (
+                        3,
+                        StatementKind::Expr(Expression::Call("unknown".into(), Vec::new())),
+                    ),
+                    (4, StatementKind::Expr(Expression::Value(Some(1)))),
+                ] {
+                    body.push(Statement {
+                        start: 5 * i + offset,
+                        kind,
+                    });
+                }
+            }
+            program.functions.insert(
+                "root".into(),
+                Function {
+                    params: Vec::new(),
+                    body,
+                },
+            );
+            let estimates = program.estimate();
+            let sites = &estimates.sites["root"];
+            assert_eq!(sites.len(), 2 * n);
+            for i in 0..n {
+                assert!(!sites.contains_key(&(5 * i)));
+                assert!(!sites.contains_key(&(5 * i + 1)));
+                assert_eq!(sites.get(&(5 * i + 2)), Some(&Some(1)));
+                assert_eq!(sites.get(&(5 * i + 3)), Some(&None));
+                assert!(!sites.contains_key(&(5 * i + 4)));
+            }
+            assert!(estimates.sites["known"].is_empty());
+            assert!(estimates.sites["unknown"].is_empty());
+            assert_eq!(estimates.states, 2);
+            assert!(estimates.steps <= 12 * n + 16);
+            eprintln!(
+                "groups={n} sites={} states={} steps={}",
+                sites.len(),
+                estimates.states,
+                estimates.steps
+            );
+        }
+    }
 }

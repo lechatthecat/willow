@@ -1,0 +1,18 @@
+// Run: willow run example/parallel_method_benefit.wi
+// Both queries report likely not beneficial: these immutable reads are tiny.
+// willow parallel calculate --source example/parallel_method_benefit.wi --all
+// willow suggest parallel calculate --source example/parallel_method_benefit.wi --all
+class Reading {
+    pub value: i64;
+    pub fn read(self) -> i64 { return self.value; }
+}
+
+fn calculate(left: Reading, right: Reading) -> i64 {
+    let a = left.read();
+    let b = right.read();
+    return a + b;
+}
+
+fn main() {
+    println(calculate(new Reading(7), new Reading(9)));
+}
