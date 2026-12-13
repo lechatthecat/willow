@@ -453,12 +453,12 @@ channel-heavy work. A few cases from the
 
 | Case | Willow (ms) | Go (ms) | Java (ms) |
 |---|---:|---:|---:|
-| idle_spawn: 100,000 parked tasks | **59.0** | 121.4 | 84.3 |
-| yield_switch: 100,000 tasks × 100 yields | **343.6** | 1,417.7 | 548.9 |
-| ping_pong: 1,000,000 channel round trips | 721.1 | **166.4** | 778.0 |
-| server_sim_c1000: 1,000 conns × 1,000 requests | 205.4 | **79.9** | 323.8 |
+| idle_spawn: 100,000 parked tasks | **51.0** | 115.8 | 85.7 |
+| yield_switch: 100,000 tasks × 100 yields | **323.0** | 1,441.1 | 573.1 |
+| ping_pong: 1,000,000 channel round trips | 455.1 | **173.4** | 794.4 |
+| server_sim_c1000: 1,000 conns × 1,000 requests | 202.9 | **79.1** | 337.5 |
 
-A parked task uses 757 bytes (Go 2,743, Java 1,348). Programs can read their
+A parked task uses 708 bytes (Go 2,738, Java 1,348). Programs can read their
 own GC pauses with `gc_pause_count()`, `gc_pause_total_ns()` and
 `gc_pause_max_ns()` ([example](example/gc_pause_stats.wi)).
 
