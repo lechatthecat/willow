@@ -1,0 +1,35 @@
+fn produce(out: Channel<i64>, value: i64) {
+    let mut count = 0;
+    while count < 100 {
+        out.send(value);
+        count = count + 1;
+    }
+}
+
+fn main() {
+    let first = Channel<i64>::with_capacity(1);
+    let second = Channel<i64>::with_capacity(1);
+    let third = Channel<i64>::with_capacity(1);
+    let fourth = Channel<i64>::with_capacity(1);
+    let p0 = spawn produce(first, 1);
+    let p1 = spawn produce(second, 2);
+    let p2 = spawn produce(third, 3);
+    let p3 = spawn produce(fourth, 4);
+    let mut received = 0;
+    let mut sum = 0;
+    while received < 400 {
+        select {
+            let value = first.recv() => { sum = sum + value; }
+            let value = second.recv() => { sum = sum + value; }
+            let value = third.recv() => { sum = sum + value; }
+            let value = fourth.recv() => { sum = sum + value; }
+        }
+        received = received + 1;
+    }
+    p0.join();
+    p1.join();
+    p2.join();
+    p3.join();
+    println(received);
+    println(sum);
+}

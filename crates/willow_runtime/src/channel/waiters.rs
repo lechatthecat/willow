@@ -4,9 +4,10 @@
 use crate::id_hash::IdMap;
 use std::collections::hash_map::Entry as MapEntry;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Entry {
     ticket: u64,
+    control: Option<std::sync::Weak<crate::panic_context::PanicContext>>,
     previous: Option<u64>,
     next: Option<u64>,
 }
@@ -17,6 +18,7 @@ pub(super) struct WaiterQueue {
     // inline until a second distinct task arrives; no hash lookup/allocation
     // is needed for the usual register/wake/unregister round trip.
     single: Option<(u64, u64)>,
+    single_control: Option<std::sync::Weak<crate::panic_context::PanicContext>>,
     entries: IdMap<u64, Entry>,
     head: Option<u64>,
     tail: Option<u64>,
@@ -54,6 +56,7 @@ impl WaiterQueue {
                     id,
                     Entry {
                         ticket: generation,
+                        control: self.single_control.take(),
                         previous: None,
                         next: None,
                     },
@@ -77,6 +80,7 @@ impl WaiterQueue {
                     .expect("channel waiter ticket exhausted");
                 entry.insert(Entry {
                     ticket,
+                    control: None,
                     previous: self.tail,
                     next: None,
                 });
@@ -106,6 +110,7 @@ impl WaiterQueue {
         if let Some(single) = self.single {
             if single == (task, ticket) {
                 self.single = None;
+                self.single_control = None;
                 return true;
             }
             return false;
@@ -114,11 +119,11 @@ impl WaiterQueue {
             MapEntry::Occupied(entry) if entry.get().ticket == ticket => entry.remove(),
             _ => return false,
         };
-        self.unlink(entry);
+        self.unlink(&entry);
         true
     }
 
-    fn unlink(&mut self, entry: Entry) {
+    fn unlink(&mut self, entry: &Entry) {
         if let Some(previous) = entry.previous {
             self.link_visits.observe(|count| count.set(count.get() + 1));
             self.entries
@@ -139,16 +144,39 @@ impl WaiterQueue {
         }
     }
 
-    pub(super) fn pop_front_ticket(&mut self) -> Option<(u64, u64)> {
-        if let Some(single) = self.single.take() {
+    pub(super) fn set_control(
+        &mut self,
+        task: u64,
+        control: std::sync::Weak<crate::panic_context::PanicContext>,
+    ) {
+        if self.single.is_some_and(|(id, _)| id == task) {
+            self.single_control = Some(control);
+        } else if let Some(entry) = self.entries.get_mut(&task) {
+            entry.control = Some(control);
+        }
+    }
+
+    pub(super) fn pop_front_owned_ticket(
+        &mut self,
+    ) -> Option<(
+        u64,
+        u64,
+        Option<std::sync::Weak<crate::panic_context::PanicContext>>,
+    )> {
+        if let Some((task, ticket)) = self.single.take() {
             self.link_visits.observe(|count| count.set(count.get() + 1));
-            return Some(single);
+            return Some((task, ticket, self.single_control.take()));
         }
         let task = self.head?;
         self.link_visits.observe(|count| count.set(count.get() + 1));
         let entry = self.entries.remove(&task).expect("indexed FIFO head");
-        self.unlink(entry);
-        Some((task, entry.ticket))
+        self.unlink(&entry);
+        Some((task, entry.ticket, entry.control))
+    }
+
+    pub(super) fn pop_front_ticket(&mut self) -> Option<(u64, u64)> {
+        self.pop_front_owned_ticket()
+            .map(|(task, ticket, _)| (task, ticket))
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -203,6 +231,21 @@ impl WaiterQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiter_control_is_weak_and_cannot_keep_a_terminal_context_alive() {
+        let mut queue = WaiterQueue::default();
+        let control = std::sync::Arc::new(crate::panic_context::PanicContext::new(7));
+        let (generation, _) = queue.register_ticket_fresh(7);
+        queue.set_control(7, std::sync::Arc::downgrade(&control));
+        assert_eq!(std::sync::Arc::strong_count(&control), 1);
+        assert_eq!(std::sync::Arc::weak_count(&control), 1);
+        drop(control);
+        let (task, actual, handle) = queue.pop_front_owned_ticket().unwrap();
+        assert_eq!((task, actual), (7, generation));
+        assert!(handle.unwrap().upgrade().is_none());
+        assert!(queue.is_empty());
+    }
 
     #[test]
     fn single_waiter_churn_never_allocates_a_table() {

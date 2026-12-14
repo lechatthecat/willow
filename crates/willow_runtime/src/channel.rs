@@ -5,11 +5,14 @@ mod abi;
 mod deferred;
 #[cfg(test)]
 mod deferred_tests;
+#[cfg(test)]
+mod select_cleanup_tests;
 pub use abi::*;
 
-use crate::id_hash::IdMap;
+mod reservations;
 use crate::native_memory::Mutex;
 use crate::task::{ChannelOwnershipToken, ChannelRole};
+use reservations::Reservations;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 
@@ -54,8 +57,8 @@ struct WillowChannelState {
     send_waiters: WaiterQueue,
     // Values remain in the traced queue; claims reserve availability, not slots
     // in movable task frames. Reservations cannot outnumber queued values.
-    recv_claims: IdMap<u64, u64>,
-    send_handoffs: IdMap<u64, u64>,
+    recv_claims: Reservations,
+    send_handoffs: Reservations,
     native_tables: [crate::native_memory::TableFootprint; 2],
     native_sum: crate::native_memory::FootprintSum<5>,
     deferred_wakes: [bool; 2],
@@ -161,7 +164,7 @@ unsafe fn trace_channel(payload: *mut u8, slots: &mut Vec<*mut *mut u8>) {
     // Queue operations preserve VecDeque's initialized-element invariant even
     // when another channel operation unwinds. Recover only for GC: bookkeeping
     // may be incomplete, but every remaining queued reference must stay alive.
-    let mut state = willow_abi::sync::recover_lock(channel.state.lock());
+    let mut state = lock_channel_state(channel);
     for value in &mut state.values {
         slots.push(std::ptr::addr_of_mut!(value.ptr_value).cast::<*mut u8>());
     }
@@ -184,7 +187,7 @@ unsafe fn snapshot_channel(payload: *mut u8, children: &mut Vec<*mut u8>) {
     if channel.is_ref {
         // As in STW tracing, poison must never suppress queued roots. Copy
         // directly into the caller's buffer; traversal/marking happens unlocked.
-        let state = willow_abi::sync::recover_lock(channel.state.lock());
+        let state = lock_channel_state(channel);
         children.extend(
             state
                 .values
@@ -410,6 +413,14 @@ fn refill_from_inbox(channel: &ChannelCore, state: &mut WillowChannelState) {
     }
 }
 
+#[inline]
+fn lock_channel_state(
+    channel: &ChannelCore,
+) -> crate::native_memory::MutexGuard<'_, WillowChannelState> {
+    crate::observation::record(crate::observation::Event::ChannelStateLocks, 1);
+    willow_abi::sync::recover_lock(channel.state.lock())
+}
+
 fn state_is_full(state: &WillowChannelState) -> bool {
     matches!(state.capacity, Some(cap) if state.values.len() + state.send_handoffs.len() >= cap)
 }
@@ -435,14 +446,59 @@ fn core_token(channel: &ChannelCore, role: ChannelRole, generation: u64) -> Chan
     }
 }
 
+trait ChannelRegistration {
+    fn install(
+        &mut self,
+        task: u64,
+        token: ChannelOwnershipToken,
+        retain: bool,
+    ) -> (
+        bool,
+        Option<std::sync::Weak<crate::panic_context::PanicContext>>,
+    );
+    fn clear(&mut self, task: u64, token: ChannelOwnershipToken);
+}
+
+struct CurrentRegistration;
+impl ChannelRegistration for CurrentRegistration {
+    fn install(
+        &mut self,
+        task: u64,
+        token: ChannelOwnershipToken,
+        retain: bool,
+    ) -> (
+        bool,
+        Option<std::sync::Weak<crate::panic_context::PanicContext>>,
+    ) {
+        crate::scheduler::install_channel_ownership_with_control(task, token, retain)
+    }
+    fn clear(&mut self, task: u64, token: ChannelOwnershipToken) {
+        crate::scheduler::clear_channel_ownership(task, token);
+    }
+}
+
 fn register_wait(raw: *mut c_void, queue: &mut WaiterQueue, task: u64, role: ChannelRole) -> bool {
+    register_wait_with(raw, queue, task, role, &mut CurrentRegistration)
+}
+
+fn register_wait_with(
+    raw: *mut c_void,
+    queue: &mut WaiterQueue,
+    task: u64,
+    role: ChannelRole,
+    registration: &mut (impl ChannelRegistration + ?Sized),
+) -> bool {
     if task == 0 {
         return false;
     }
     let (generation, fresh) = queue.register_ticket_fresh(task);
-    if !crate::scheduler::install_channel_ownership(task, token(raw, role, generation)) {
+    let (installed, control) = registration.install(task, token(raw, role, generation), fresh);
+    if !installed {
         queue.remove_ticket(task, generation);
         return false;
+    }
+    if let Some(control) = control {
+        queue.set_control(task, control);
     }
     #[cfg(feature = "deterministic-test-clock")]
     if fresh {
@@ -462,7 +518,7 @@ fn clear_wait(raw: *mut c_void, queue: &mut WaiterQueue, task: u64, role: Channe
     }
 }
 
-fn clear_reservation(raw: *mut c_void, owners: &mut IdMap<u64, u64>, task: u64, role: ChannelRole) {
+fn clear_reservation(raw: *mut c_void, owners: &mut Reservations, task: u64, role: ChannelRole) {
     if let Some(generation) = owners.remove(&task) {
         crate::scheduler::clear_channel_ownership(task, token(raw, role, generation));
     }
@@ -518,7 +574,7 @@ unsafe fn channel_try_send_value(raw: *mut c_void, value: WillowChannelValue) ->
     let current = crate::scheduler::willow_sched_current_task();
     crate::task::prepare_channel_wait_links();
     let (wake_receivers, wake_senders) = {
-        let mut state = willow_abi::sync::recover_lock(channel.state.lock());
+        let mut state = lock_channel_state(channel);
         // A sender that found the inbox closed may run after it reopened:
         // queue behind the values it holds.
         absorb_inbox(channel, &mut state);
@@ -631,7 +687,7 @@ pub(crate) fn purge_task_from_tokens(
         // cleanup.
         let channel = unsafe { &*(address as *const ChannelCore) };
         {
-            let mut state = willow_abi::sync::recover_lock(channel.state.lock());
+            let mut state = lock_channel_state(channel);
             for owner in owners {
                 remove_exact(&mut state, task_id, owner);
             }
@@ -642,6 +698,12 @@ pub(crate) fn purge_task_from_tokens(
 }
 
 fn remove_exact(state: &mut WillowChannelState, task: u64, owner: ChannelOwnershipToken) {
+    remove_exact_channel(state, task, owner);
+    crate::scheduler::clear_channel_ownership(task, owner);
+}
+
+/// Also used after the caller has already detached the exact reverse token.
+fn remove_exact_channel(state: &mut WillowChannelState, task: u64, owner: ChannelOwnershipToken) {
     match owner.role {
         ChannelRole::RecvWait => {
             if state.recv_claims.get(&task) == Some(&owner.generation) {
@@ -668,7 +730,6 @@ fn remove_exact(state: &mut WillowChannelState, task: u64, owner: ChannelOwnersh
             }
         }
     }
-    crate::scheduler::clear_channel_ownership(task, owner);
 }
 
 /// # Safety
@@ -797,8 +858,24 @@ unsafe fn willow_channel_send_value(raw: *mut c_void, value: WillowChannelValue)
     }
 }
 
+/// Stack-only select cleanup state. `root` points to a caller-owned relocatable
+/// root cell, not to a managed payload. No root or channel address is cached in
+/// the task's control. Native channel cores remain stable across collection.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SelectCleanup {
+    pub(crate) channel: usize,
+    pub(crate) keep: Option<ChannelRole>,
+    pub(crate) tokens: [Option<ChannelOwnershipToken>; 2],
+    root: *mut *mut c_void,
+    wake: [bool; 2],
+}
+
 const CHANNEL_WAKE_BATCH: usize = 32;
-type WakeCandidate = (u64, ChannelOwnershipToken);
+type WakeCandidate = (
+    u64,
+    ChannelOwnershipToken,
+    Option<std::sync::Weak<crate::panic_context::PanicContext>>,
+);
 
 /// Reserve at most one bounded batch under Channel -> TaskShard lock order.
 /// The last flag means availability or the waiter queue was exhausted.
@@ -808,7 +885,7 @@ fn reserve_waiter_batch<const N: usize>(
     candidates: &mut [WakeCandidate; N],
 ) -> (usize, bool, bool) {
     crate::observation::record(crate::observation::Event::ChannelReserveLocks, 1);
-    let mut state = willow_abi::sync::recover_lock(channel.state.lock());
+    let mut state = lock_channel_state(channel);
     reserve_waiter_batch_locked(channel, &mut state, receive, candidates)
 }
 
@@ -832,7 +909,7 @@ fn reserve_waiter_batch_locked(
         } else {
             &mut state.send_waiters
         };
-        let Some((task, wait)) = queue.pop_front_ticket() else {
+        let Some((task, wait, control)) = queue.pop_front_owned_ticket() else {
             return (count, state.closed, true);
         };
         crate::observation::record(crate::observation::Event::ChannelWaiterVisits, 1);
@@ -849,7 +926,7 @@ fn reserve_waiter_batch_locked(
         };
         debug_assert!(!map.contains_key(&task));
         map.insert(task, wait);
-        candidates[count] = (task, owner);
+        candidates[count] = (task, owner, control);
         count += 1;
     }
     let exhausted = if receive {
@@ -867,6 +944,9 @@ fn publish_waiter_batch(
     candidates: &[WakeCandidate],
     scratch: &mut crate::scheduler::WakeBatchScratch,
 ) -> bool {
+    if let [(task, owner, control)] = candidates {
+        return publish_one_waiter(channel, *task, *owner, control.as_ref());
+    }
     crate::observation::record(
         crate::observation::Event::ChannelWakeAttempts,
         candidates.len(),
@@ -875,17 +955,8 @@ fn publish_waiter_batch(
         return false;
     }
     crate::observation::record(crate::observation::Event::ChannelWakeBatches, 1);
-    // Keep the common ping-pong path allocation-free, without shard partitioning.
-    if let [(task, owner)] = candidates {
-        if crate::scheduler::wake_channel_owner(*task) {
-            return false;
-        }
-        let mut state = willow_abi::sync::recover_lock(channel.state.lock());
-        remove_exact(&mut state, *task, *owner);
-        return true;
-    }
     let mut ids = [0; CHANNEL_WAKE_BATCH];
-    for (id, (task, _)) in ids.iter_mut().zip(candidates) {
+    for (id, (task, _, _)) in ids.iter_mut().zip(candidates) {
         *id = *task;
     }
     crate::scheduler::wake_channel_owners(&ids[..candidates.len()], scratch);
@@ -895,8 +966,9 @@ fn publish_waiter_batch(
     // Scheduler results are shard-ordered. Index failures rather than rescanning
     // candidates for each terminal task; allocate only on this uncommon path.
     let terminal: HashSet<_> = scratch.terminal.iter().copied().collect();
-    let mut state = willow_abi::sync::recover_lock(channel.state.lock());
-    for &(task, owner) in candidates {
+    let mut state = lock_channel_state(channel);
+    for (task, owner, _) in candidates {
+        let (task, owner) = (*task, *owner);
         if terminal.contains(&task) {
             remove_exact(&mut state, task, owner);
         }
@@ -904,10 +976,36 @@ fn publish_waiter_batch(
     true
 }
 
+/// A single reservation needs neither batch scratch nor an ID array. Keep the
+/// exact-generation compensation shared with the bulk path.
+#[inline]
+fn publish_one_waiter(
+    channel: &ChannelCore,
+    task: u64,
+    owner: ChannelOwnershipToken,
+    control: Option<&std::sync::Weak<crate::panic_context::PanicContext>>,
+) -> bool {
+    crate::observation::record(crate::observation::Event::ChannelWakeAttempts, 1);
+    crate::observation::record(crate::observation::Event::ChannelWakeBatches, 1);
+    if control.map_or_else(
+        || crate::scheduler::wake_channel_owner(task),
+        |control| {
+            control
+                .upgrade()
+                .is_some_and(|control| crate::scheduler::wake_channel_control(&control))
+        },
+    ) {
+        return false;
+    }
+    let mut state = lock_channel_state(channel);
+    remove_exact(&mut state, task, owner);
+    true
+}
+
 fn wake_reserved_waiters(channel: &ChannelCore, receive: bool) {
     // Most notifications release one value/slot. Avoid initializing full batch
     // storage on this path; a remaining fanout uses bounded batches below.
-    let mut first = [(0, core_token(channel, ChannelRole::RecvClaim, 0))];
+    let mut first = [(0, core_token(channel, ChannelRole::RecvClaim, 0), None)];
     let (count, closed, exhausted) = reserve_waiter_batch(channel, receive, &mut first);
     publish_first_waiter(
         channel,
@@ -933,7 +1031,7 @@ fn reserve_first_waiter(
     state: &mut WillowChannelState,
     receive: bool,
 ) -> FirstWaiter {
-    let mut first = [(0, core_token(channel, ChannelRole::RecvClaim, 0))];
+    let mut first = [(0, core_token(channel, ChannelRole::RecvClaim, 0), None)];
     let (count, closed, exhausted) =
         reserve_waiter_batch_locked(channel, state, receive, &mut first);
     FirstWaiter {
@@ -951,7 +1049,8 @@ fn publish_first_waiter(channel: &ChannelCore, receive: bool, first: FirstWaiter
         closed,
         exhausted,
     } = first;
-    let released = publish_waiter_batch(channel, &first[..count], &mut Default::default());
+    let released =
+        count != 0 && publish_one_waiter(channel, first[0].0, first[0].1, first[0].2.as_ref());
     if exhausted && !released {
         if receive && closed {
             wake_closed_empty(channel);
@@ -977,7 +1076,8 @@ fn publish_first_waiter_bounded(
     // hook. Keep its optional relocation visible before creating a deferred job.
     let root = (count != 0 && crate::gc::gc_stress_enabled(StressKind::Scheduler))
         .then(|| crate::gc::GcRootHandle::new(raw.cast()));
-    let released = publish_waiter_batch(channel, &first[..count], &mut Default::default());
+    let released =
+        count != 0 && publish_one_waiter(channel, first[0].0, first[0].1, first[0].2.as_ref());
     let raw = root.as_ref().map_or(raw, |root| root.load().cast());
     if !exhausted || released || (receive && closed) {
         return deferred::schedule(raw, channel, receive);
@@ -986,7 +1086,7 @@ fn publish_first_waiter_bounded(
 }
 
 fn wake_waiters_bounded(raw: *mut c_void, channel: &ChannelCore, receive: bool) -> *mut c_void {
-    let mut first = [(0, core_token(channel, ChannelRole::RecvClaim, 0))];
+    let mut first = [(0, core_token(channel, ChannelRole::RecvClaim, 0), None)];
     let (count, closed, exhausted) = reserve_waiter_batch(channel, receive, &mut first);
     publish_first_waiter_bounded(
         raw,
@@ -1004,7 +1104,9 @@ fn wake_waiters_bounded(raw: *mut c_void, channel: &ChannelCore, receive: bool) 
 // Keep large scratch setup out of the frequent zero/single-waiter call frame.
 #[inline(never)]
 fn wake_reserved_batches(channel: &ChannelCore, receive: bool) {
-    let mut candidates = [(0, core_token(channel, ChannelRole::RecvClaim, 0)); CHANNEL_WAKE_BATCH];
+    let mut candidates = std::array::from_fn::<_, CHANNEL_WAKE_BATCH, _>(|_| {
+        (0, core_token(channel, ChannelRole::RecvClaim, 0), None)
+    });
     let mut scratch = crate::scheduler::WakeBatchScratch::default();
     loop {
         let (count, closed, exhausted) = reserve_waiter_batch(channel, receive, &mut candidates);
@@ -1060,7 +1162,7 @@ fn drain_waiters(
 fn wake_closed_empty(channel: &ChannelCore) {
     let mut wake = HashSet::new();
     {
-        let mut state = willow_abi::sync::recover_lock(channel.state.lock());
+        let mut state = lock_channel_state(channel);
         if !state.closed || !state.values.is_empty() {
             return;
         }
@@ -1177,7 +1279,7 @@ fn try_recv_or_closed(
     current: u64,
 ) -> std::task::Poll<Option<WillowChannelValue>> {
     let _no_preempt = crate::preempt::NoPreemptGuard::enter();
-    let mut state = willow_abi::sync::recover_lock(channel.state.lock());
+    let mut state = lock_channel_state(channel);
     refill_from_inbox(channel, &mut state);
     if let Some(value) = take_value(raw, &mut state, current) {
         open_inbox_if_idle(channel, &mut state);

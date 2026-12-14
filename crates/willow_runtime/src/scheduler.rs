@@ -110,6 +110,7 @@ enum PollOutcome {
     Invalid(i32),
 }
 
+#[derive(Clone, Copy)]
 struct ClaimedTaskWork {
     poll: Option<(RuntimePollFn, *mut c_void, *const c_void)>,
     cancel: Option<(RuntimeCancelFn, *mut c_void)>,
@@ -269,6 +270,7 @@ struct PaddedTaskShard(Mutex<TaskShard>);
 // task operation (or the unrelated blocked-syscall counter).
 #[derive(Debug)]
 #[repr(align(128))]
+#[cfg(test)]
 struct TerminalEpoch(AtomicU64);
 
 /// Task records partitioned by task id.
@@ -288,16 +290,9 @@ struct ShardedTaskTable {
     /// published while the same task shard is locked. Readers use it without
     /// taking the scheduler metadata mutex.
     blocked_syscall: AtomicUsize,
-    /// Advances after every `Terminal` transition and every record removal.
-    ///
-    ///
-    /// A drive whose target is still live keeps the epoch it read BEFORE its
-    /// last look at the target and looks again only once the epoch moves, so
-    /// the workers of a drive stop locking the target's shard on every loop
-    /// iteration. A transition publishes the state, then advances the epoch;
-    /// a watcher reads the epoch, then the state. Either the watcher's state
-    /// read sees the transition, or its epoch read precedes the advance and
-    /// the next iteration looks again.
+    /// Lifecycle instrumentation for the existing transition/removal tests.
+    /// Production drive watchers observe their own target's completion marker.
+    #[cfg(test)]
     terminal_epoch: TerminalEpoch,
     /// Cancel requests recorded in this table; running tasks cache their
     /// cancellation against it, so other runtimes' requests never invalidate it.
@@ -312,21 +307,28 @@ impl ShardedTaskTable {
                 .map(|_| PaddedTaskShard(Mutex::new(TaskShard::default())))
                 .collect(),
             blocked_syscall: AtomicUsize::new(0),
+            #[cfg(test)]
             terminal_epoch: TerminalEpoch(AtomicU64::new(0)),
             cancel_epoch: crate::task_state::CancelEpoch::new(),
         }
     }
 
+    #[cfg(test)]
     fn terminal_epoch(&self) -> u64 {
         self.terminal_epoch.0.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     fn advance_terminal_epoch(&self) {
         self.terminal_epoch.0.fetch_add(1, Ordering::Release);
     }
 
     fn shard_index(&self, id: RuntimeTaskId) -> usize {
-        id as usize % self.shards.len()
+        // Construction fixes this directory's size for its entire lifetime.
+        // Keep the divisor constant: every channel wait, wake and poll uses
+        // this path, and a dynamic remainder needs hardware division.
+        debug_assert_eq!(self.shards.len(), TASK_TABLE_SHARDS);
+        id as usize % TASK_TABLE_SHARDS
     }
 
     fn lock_shard(&self, index: usize) -> std::sync::MutexGuard<'_, TaskShard> {
@@ -354,6 +356,12 @@ impl ShardedTaskTable {
         id: RuntimeTaskId,
         mutate: impl FnOnce(&mut RuntimeTask) -> R,
     ) -> Option<R> {
+        CURRENT_EXECUTION.with(|slot| {
+            let mut execution = slot.borrow_mut();
+            if execution.owner == Some(id) {
+                execution.fast_boundary = false;
+            }
+        });
         let mut shard = self.lock_shard(self.shard_index(id));
         shard.get_mut(&id).map(mutate)
     }
@@ -364,6 +372,12 @@ impl ShardedTaskTable {
         second_id: RuntimeTaskId,
         mutate: impl FnOnce(Option<&mut RuntimeTask>, Option<&mut RuntimeTask>) -> R,
     ) -> R {
+        CURRENT_EXECUTION.with(|slot| {
+            let mut execution = slot.borrow_mut();
+            if execution.owner == Some(first_id) || execution.owner == Some(second_id) {
+                execution.fast_boundary = false;
+            }
+        });
         let first_shard = self.shard_index(first_id);
         let second_shard = self.shard_index(second_id);
         if first_shard == second_shard {
@@ -400,7 +414,8 @@ impl ShardedTaskTable {
     #[cfg(test)]
     fn remove(&self, id: RuntimeTaskId) -> Option<RuntimeTask> {
         let removed = self.lock_shard(self.shard_index(id)).remove(&id);
-        if removed.is_some() {
+        if let Some(task) = &removed {
+            task.publish_drive_completion();
             self.advance_terminal_epoch();
         }
         removed
@@ -429,6 +444,9 @@ impl ShardedTaskTable {
             tasks.extend(self.lock_shard(index).drain().map(|(_, task)| task));
         }
         self.blocked_syscall.store(0, Ordering::Release);
+        for task in &tasks {
+            task.publish_drive_completion();
+        }
         self.advance_terminal_epoch();
         tasks
     }
@@ -484,6 +502,7 @@ impl ShardedTaskTable {
             // SAFETY: The frame owner retains the initialized ABI status word through this
             // atomic access.
             unsafe { crate::async_frame::frame_publish_terminal(task.frame, terminal_status) };
+            task.publish_drive_completion();
         }
         self.reconcile_blocked_transition(before, task.state.lifecycle());
         if !transitioned {
@@ -491,6 +510,7 @@ impl ShardedTaskTable {
         }
         let task = shard.remove(&id);
         drop(shard);
+        #[cfg(test)]
         self.advance_terminal_epoch();
         task
     }
@@ -1259,7 +1279,10 @@ impl RuntimeScheduler {
         id: RuntimeTaskId,
         mutate: impl FnOnce(&mut RuntimeTask) -> R,
     ) -> Option<R> {
-        self.tasks.with_mut(id, mutate)
+        self.tasks.with_mut(id, |task| {
+            task.state.0.task_state.disable_dispatch_cache();
+            mutate(task)
+        })
     }
 
     /// Inspect each task once, holding one shard lock at a time. This is not
@@ -1520,6 +1543,10 @@ impl SpawnTarget<'_> {
         let mut affinity = global_components().affinities.acquire(worker);
         affinity.retain_for_local_task();
         task.worker_affinity = Some(affinity);
+        task.state
+            .0
+            .channel_fast_wake
+            .store(false, Ordering::Release);
         self.tasks.insert(id, task);
         self.run_queues.push_pinned(worker, id);
     }
@@ -1540,6 +1567,10 @@ impl SpawnTarget<'_> {
         let mut task = RuntimeTask::new(id);
         task.poll = Some(poll);
         task.cooperative_poll = cooperative_poll;
+        task.state
+            .0
+            .channel_fast_wake
+            .store(cooperative_poll, Ordering::Release);
         task.native_cancel_cleanup = native_cleanup;
         // Generated constructors run inside the caller's debug call frame.
         // The later explicit setter can race the first poll on another worker,
@@ -1952,6 +1983,50 @@ fn finish_poll_boundary_in(
 ) {
     let tasks = &components.tasks;
     let run_queues = &components.run_queues;
+    let direct = matches!(
+        boundary,
+        GlobalPollBoundary::Pending | GlobalPollBoundary::Runnable
+    ) && CURRENT_EXECUTION.with(|slot| {
+        let mut execution = slot.borrow_mut();
+        if execution.owner != Some(id) || !execution.fast_boundary {
+            return false;
+        }
+        // A generated poll may acquire a synchronous stack after its claim.
+        // Publish that stack through the task record before releasing ownership.
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(
+                target_os = "macos",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(target_os = "windows", target_env = "msvc", target_arch = "x86_64")
+        ))]
+        if execution.stack.is_some() {
+            return false;
+        }
+        execution.owner = None;
+        execution.owner_identity = 0;
+        execution.fast_boundary = false;
+        true
+    });
+    if direct {
+        let outcome = crate::panic_context::with_current_context(|context| {
+            let control = context.expect("claimed poll retains control");
+            if matches!(boundary, GlobalPollBoundary::Pending) {
+                control.task_state.park_with_cached_dispatch()
+            } else {
+                control.task_state.requeue_after_poll()
+            }
+        });
+        if outcome == BoundaryOutcome::Requeue {
+            run_queues.push_local(current_worker(), id);
+        }
+        return;
+    }
     tasks.with_mut(id, |task| {
         TaskExecution::publish(task);
         let before = task.state.lifecycle();
@@ -2052,6 +2127,7 @@ struct TaskExecution {
     /// Address identity only: the panic context's allocation stays fixed while
     /// its task lives. Numeric ids alone can alias between scheduler instances.
     owner_identity: usize,
+    fast_boundary: bool,
     /// Epoch of the claimed task's table. The table outlives every poll it
     /// claims; nested drives save and restore it with the rest of this state.
     cancel_epoch_source: *const crate::task_state::CancelEpoch,
@@ -2075,10 +2151,46 @@ struct TaskExecution {
 }
 
 impl TaskExecution {
+    fn claim_cached(
+        context: &crate::panic_context::PanicContext,
+        cancel_epoch: &crate::task_state::CancelEpoch,
+        static_name: Option<&'static str>,
+    ) {
+        CURRENT_EXECUTION.with(|slot| {
+            let mut current = slot.borrow_mut();
+            #[cfg(any(
+                all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "macos",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(target_os = "windows", target_env = "msvc", target_arch = "x86_64")
+            ))]
+            assert!(
+                current.stack.is_none(),
+                "cached handoff cannot own a native stack"
+            );
+            current.owner = Some(context.owner());
+            current.owner_identity = context.preempt_flag() as *const _ as usize;
+            current.fast_boundary = true;
+            current.static_name = static_name;
+            current.cancel_epoch_source = cancel_epoch;
+            current.cancel_epoch = cancel_epoch.load();
+            let state = context.task_state.load();
+            current.cancelled =
+                state.cancel_requested() || state.lifecycle() == TaskLifecycle::Cancelling;
+        });
+    }
+
     const fn new() -> Self {
         Self {
             owner: None,
             owner_identity: 0,
+            fast_boundary: false,
             cancel_epoch_source: std::ptr::null(),
             cancel_epoch: 0,
             cancelled: false,
@@ -2128,6 +2240,26 @@ impl TaskExecution {
             current.owner = Some(task.id);
             current.owner_identity = task.preempt_flag_ptr() as usize;
             current.static_name = task.static_name();
+            current.fast_boundary = task.cooperative_poll
+                && task.required_worker().is_none()
+                && task.wake_deadline.is_none()
+                && !task.yield_requested
+                && task.state.lifecycle() == TaskLifecycle::Running;
+            #[cfg(any(
+                all(
+                    target_os = "linux",
+                    target_env = "gnu",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "macos",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(target_os = "windows", target_env = "msvc", target_arch = "x86_64")
+            ))]
+            {
+                current.fast_boundary &= current.stack.is_none();
+            }
             // Observe the epoch before the state, so a later request always
             // invalidates this snapshot before a helper trusts it.
             current.cancel_epoch_source = cancel_epoch;

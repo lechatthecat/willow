@@ -11,6 +11,17 @@ use std::sync::atomic::AtomicBool;
 
 pub type RuntimeTaskId = u64;
 
+/// The existing stable context owns lifecycle and channel reverse ownership.
+/// Every lifecycle writer uses CAS, including writers holding the task shard.
+#[derive(Debug)]
+pub(crate) struct SharedTaskState(pub(crate) Arc<crate::panic_context::PanicContext>);
+impl std::ops::Deref for SharedTaskState {
+    type Target = AtomicTaskState;
+    fn deref(&self) -> &Self::Target {
+        &self.0.task_state
+    }
+}
+
 /// Channel-side phases. Reverse links use RecvWait/SendWait for the entire
 /// wait-to-reservation cycle, preserving one identity through consumption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -118,6 +129,168 @@ pub(crate) struct TaskWaitLinks {
         reason = "Avoid inline map metadata on small channel waits"
     )]
     channel_ownership_index: Option<Box<HashMap<ChannelOwnershipKey, usize>>>,
+}
+
+/// Stable channel reverse ownership. The task's existing context allocation owns
+/// this cell through migration and terminal cleanup. Channel operations take its
+/// mutex only after ChannelState; cleanup takes the links and releases this mutex
+/// before visiting channels. No managed pointer is stored here.
+#[derive(Debug, Default)]
+pub(crate) struct ChannelOwnership {
+    channels: Option<Box<TaskWaitLinks>>,
+}
+
+impl ChannelOwnership {
+    /// During an active select lease this cell records foreign removals, in
+    /// arrival order. No key lookup is needed: replay removes exact generations
+    /// and repeated or stale removals remain harmless. Storage is O(removals).
+    pub(crate) fn record_select_revocation(&mut self, token: ChannelOwnershipToken) {
+        let wait = self.channels.get_or_insert_with(take_spare_wait_links);
+        debug_assert!(wait.channel_ownership_index.is_none());
+        wait.wait_channels.push(token);
+    }
+
+    /// Install exact ownership; repeated publication of the same token succeeds.
+    pub(crate) fn install_channel_ownership(&mut self, token: ChannelOwnershipToken) -> bool {
+        let wait = self.channels.get_or_insert_with(take_spare_wait_links);
+        if wait.wait_channels.is_empty() {
+            debug_assert!(wait.channel_ownership_index.is_none());
+            // Terminal snapshots can recycle a box whose vector was taken.
+            // Preserve the two-slot budget on that cold reuse path as well.
+            wait.wait_channels.reserve_exact(2);
+            wait.wait_channels.push(token);
+            return true;
+        }
+        if let Some(index) = wait.channel_index(token.key()) {
+            return wait.wait_channels[index] == token;
+        }
+        if let Some(index) = &mut wait.channel_ownership_index {
+            index.insert(token.key(), wait.wait_channels.len());
+        } else if wait.wait_channels.len() == SMALL_CHANNEL_WAIT {
+            let mut index = HashMap::with_capacity(SMALL_CHANNEL_WAIT + 1);
+            for (slot, existing) in wait.wait_channels.iter().enumerate() {
+                index.insert(existing.key(), slot);
+            }
+            index.insert(token.key(), wait.wait_channels.len());
+            wait.channel_ownership_index = Some(Box::new(index));
+        }
+        wait.wait_channels.push(token);
+        true
+    }
+
+    pub(crate) fn clear_channel_ownership(&mut self, token: ChannelOwnershipToken) -> bool {
+        let Some(wait) = self.channels.as_mut() else {
+            return false;
+        };
+        // The ordinary handoff owns one slot. Recycle that same storage
+        // directly, without generic index repair or inspecting unrelated joins.
+        if wait.wait_channels.len() == 1 && wait.channel_ownership_index.is_none() {
+            crate::observation::record(crate::observation::Event::ChannelOwnershipScans, 1);
+            if wait.wait_channels[0] != token {
+                return false;
+            }
+            wait.wait_channels.clear();
+            recycle_wait_links(
+                self.channels
+                    .take()
+                    .expect("matched channel token belongs to present wait links"),
+            );
+            return true;
+        }
+        let Some(index) = wait.channel_index(token.key()) else {
+            return false;
+        };
+        if wait.wait_channels[index] != token {
+            return false;
+        }
+        wait.wait_channels.swap_remove(index);
+        if let Some(lookup) = &mut wait.channel_ownership_index {
+            lookup.remove(&token.key());
+            if let Some(moved) = wait.wait_channels.get(index) {
+                *lookup
+                    .get_mut(&moved.key())
+                    .expect("swap-removed channel ownership retains the moved token index") = index;
+            }
+        }
+        if wait.wait_channels.is_empty() {
+            wait.channel_ownership_index = None;
+            recycle_wait_links(
+                self.channels
+                    .take()
+                    .expect("emptied channel wait links remain present until recycling"),
+            );
+        }
+        true
+    }
+
+    /// Detach only the listed select's losing roles. The active poll owns these
+    /// tokens until the caller reconciles the channel generations, without a
+    /// safepoint or suspension in between. Other channels and the winning role
+    /// remain registered for cancellation.
+    pub(crate) fn take_select_channels(&mut self, channels: &mut [crate::channel::SelectCleanup]) {
+        for channel in channels {
+            for (slot, role) in [ChannelRole::RecvWait, ChannelRole::SendWait]
+                .into_iter()
+                .enumerate()
+            {
+                if channel.keep == Some(role) {
+                    continue;
+                }
+                let Some(wait) = self.channels.as_mut() else {
+                    break;
+                };
+                let Some(index) = wait.channel_index(ChannelOwnershipKey(channel.channel, role))
+                else {
+                    continue;
+                };
+                let token = wait.wait_channels.swap_remove(index);
+                if let Some(lookup) = &mut wait.channel_ownership_index {
+                    lookup.remove(&token.key());
+                    if let Some(moved) = wait.wait_channels.get(index) {
+                        *lookup
+                            .get_mut(&moved.key())
+                            .expect("moved channel token remains indexed") = index;
+                    }
+                }
+                channel.tokens[slot] = Some(token);
+            }
+        }
+        if self
+            .channels
+            .as_ref()
+            .is_some_and(|wait| wait.wait_channels.is_empty())
+        {
+            let mut wait = self
+                .channels
+                .take()
+                .expect("vacant channel links remain present");
+            wait.channel_ownership_index = None;
+            recycle_wait_links(wait);
+        }
+    }
+
+    /// Take exact reverse references for cancellation outside the task shard.
+    pub(crate) fn take_wait_channels(&mut self) -> Vec<ChannelOwnershipToken> {
+        let channels = match self.channels.as_mut() {
+            Some(wait) => {
+                // Release capacity too, even if other kinds of wait links remain.
+                wait.channel_ownership_index = None;
+                std::mem::take(&mut wait.wait_channels)
+            }
+            None => Vec::new(),
+        };
+        if let Some(links) = self.channels.take() {
+            recycle_wait_links(links);
+        }
+        channels
+    }
+
+    pub(crate) fn wait_channels(&self) -> &[ChannelOwnershipToken] {
+        match self.channels.as_ref() {
+            Some(wait) => &wait.wait_channels,
+            None => &[],
+        }
+    }
 }
 
 /// Independent allocation: pure joins retain one allocation, while a channel
@@ -234,9 +407,6 @@ pub(crate) struct TaskDebugInfo {
     /// Source location of the call that spawned this task (file, line), for
     /// panic/debug traces.
     spawn_site: Option<Box<(String, u32)>>,
-    /// Source locations are cold payloads. Release tasks still retain their
-    /// names without reserving a panic frame and owned strings for every task.
-    execution_site: Option<Box<crate::stack_trace::ExecutionSite>>,
 }
 
 /// A scheduler-owned task. Inspect it by borrowing; copying the record would
@@ -260,7 +430,7 @@ pub struct RuntimeTask {
     /// Atomic lifecycle and run-queue ownership. This is the only source of
     /// truth for Ready/Running/Parked/BlockedSyscall/Cancelling and replaces
     /// the former state + wake/cancel/in-queue fields.
-    pub(crate) state: AtomicTaskState,
+    pub(crate) state: SharedTaskState,
     /// Cooperative resume entry, or `None` for a bookkeeping-only placeholder.
     pub poll: Option<RuntimePollFn>,
     /// Generated polls manage their own lazy synchronous stack boundaries.
@@ -305,13 +475,8 @@ pub struct RuntimeTask {
     /// with the last. Private so every mutation goes through the
     /// accessors that maintain that invariant.
     wait: Option<Box<TaskOtherWaitLinks>>,
-    channels: Option<Box<TaskWaitLinks>>,
     /// Debug name and spawn site, allocated on the first tag.
     debug: Option<Box<TaskDebugInfo>>,
-    /// Recoverable language-panic state belongs to the task, never to the OS
-    /// worker that happens to poll it. The same allocation
-    /// carries the task's stable preemption request flag.
-    panic_context: Arc<crate::panic_context::PanicContext>,
 }
 
 // SAFETY: `RuntimeTask` is only moved between worker threads inside the global
@@ -339,7 +504,7 @@ impl RuntimeTask {
             ))]
             native_stack: None,
             id,
-            state: AtomicTaskState::new(),
+            state: SharedTaskState(Arc::new(crate::panic_context::PanicContext::new(id))),
             poll: None,
             cooperative_poll: false,
             worker_affinity: None,
@@ -354,14 +519,16 @@ impl RuntimeTask {
             started: false,
             netpoll_registered: false,
             wait: None,
-            channels: None,
             debug: None,
-            panic_context: Arc::new(crate::panic_context::PanicContext::new(id)),
         }
     }
 
     pub(crate) fn panic_context(&self) -> Arc<crate::panic_context::PanicContext> {
-        Arc::clone(&self.panic_context)
+        Arc::clone(&self.state.0)
+    }
+
+    pub(crate) fn publish_drive_completion(&self) {
+        self.state.0.publish_task_completion();
     }
 
     /// The only worker that may poll this task: a suspended native stack or a
@@ -405,13 +572,6 @@ impl RuntimeTask {
     fn release_wait_if_vacant(&mut self) {
         if self.wait.as_ref().is_some_and(|wait| wait.is_vacant()) {
             self.wait = None;
-        }
-        if self.channels.as_ref().is_some_and(|wait| wait.is_vacant()) {
-            recycle_wait_links(
-                self.channels
-                    .take()
-                    .expect("vacant channel wait links were checked as present"),
-            );
         }
     }
 
@@ -556,98 +716,24 @@ impl RuntimeTask {
         self.wait.as_ref().map_or(0, |wait| wait.awaiting.len())
     }
 
-    /// Install exact ownership; repeated publication of the same token succeeds.
     pub(crate) fn install_channel_ownership(&mut self, token: ChannelOwnershipToken) -> bool {
-        let wait = self.channels.get_or_insert_with(take_spare_wait_links);
-        if wait.wait_channels.is_empty() {
-            debug_assert!(wait.channel_ownership_index.is_none());
-            // Terminal snapshots can recycle a box whose vector was taken.
-            // Preserve the two-slot budget on that cold reuse path as well.
-            wait.wait_channels.reserve_exact(2);
-            wait.wait_channels.push(token);
-            return true;
-        }
-        if let Some(index) = wait.channel_index(token.key()) {
-            return wait.wait_channels[index] == token;
-        }
-        if let Some(index) = &mut wait.channel_ownership_index {
-            index.insert(token.key(), wait.wait_channels.len());
-        } else if wait.wait_channels.len() == SMALL_CHANNEL_WAIT {
-            let mut index = HashMap::with_capacity(SMALL_CHANNEL_WAIT + 1);
-            for (slot, existing) in wait.wait_channels.iter().enumerate() {
-                index.insert(existing.key(), slot);
-            }
-            index.insert(token.key(), wait.wait_channels.len());
-            wait.channel_ownership_index = Some(Box::new(index));
-        }
-        wait.wait_channels.push(token);
-        true
+        self.state.0.install_channel_token(token, None)
     }
 
     pub(crate) fn clear_channel_ownership(&mut self, token: ChannelOwnershipToken) -> bool {
-        let Some(wait) = self.channels.as_mut() else {
-            return false;
-        };
-        // The ordinary handoff owns one slot. Recycle that same storage
-        // directly, without generic index repair or inspecting unrelated joins.
-        if wait.wait_channels.len() == 1 && wait.channel_ownership_index.is_none() {
-            crate::observation::record(crate::observation::Event::ChannelOwnershipScans, 1);
-            if wait.wait_channels[0] != token {
-                return false;
-            }
-            wait.wait_channels.clear();
-            recycle_wait_links(
-                self.channels
-                    .take()
-                    .expect("matched channel token belongs to present wait links"),
-            );
-            return true;
-        }
-        let Some(index) = wait.channel_index(token.key()) else {
-            return false;
-        };
-        if wait.wait_channels[index] != token {
-            return false;
-        }
-        wait.wait_channels.swap_remove(index);
-        if let Some(lookup) = &mut wait.channel_ownership_index {
-            lookup.remove(&token.key());
-            if let Some(moved) = wait.wait_channels.get(index) {
-                *lookup
-                    .get_mut(&moved.key())
-                    .expect("swap-removed channel ownership retains the moved token index") = index;
-            }
-        }
-        if wait.wait_channels.is_empty() {
-            wait.channel_ownership_index = None;
-            recycle_wait_links(
-                self.channels
-                    .take()
-                    .expect("emptied channel wait links remain present until recycling"),
-            );
-        }
-        true
+        self.state.0.clear_channel_token(token)
     }
 
-    /// Take exact reverse references for cancellation outside the task shard.
     pub(crate) fn take_wait_channels(&mut self) -> Vec<ChannelOwnershipToken> {
-        let channels = match self.channels.as_mut() {
-            Some(wait) => {
-                // Release capacity too, even if other kinds of wait links remain.
-                wait.channel_ownership_index = None;
-                std::mem::take(&mut wait.wait_channels)
-            }
-            None => Vec::new(),
-        };
-        self.release_wait_if_vacant();
-        channels
+        self.state.0.take_channel_tokens()
     }
 
-    pub(crate) fn wait_channels(&self) -> &[ChannelOwnershipToken] {
-        match self.channels.as_ref() {
-            Some(wait) => &wait.wait_channels,
-            None => &[],
-        }
+    pub(crate) fn has_multiple_channel_waits(&self) -> bool {
+        self.state.0.has_multiple_channels()
+    }
+
+    pub(crate) fn wait_channels(&self) -> Vec<ChannelOwnershipToken> {
+        self.state.0.channel_ownership().wait_channels().to_vec()
     }
 
     // ── Lock wait link ─────────────────────────────────────
@@ -716,13 +802,14 @@ impl RuntimeTask {
     /// Whether this task currently owns a wait-relationship allocation. Used by
     /// the footprint measurements and the plateau tests.
     pub fn owns_wait_links(&self) -> bool {
-        self.wait.is_some() || self.channels.is_some()
+        self.wait.is_some() || self.state.0.channel_ownership().channels.is_some()
     }
 
     #[cfg(test)]
     pub(crate) fn wait_metadata_bytes(&self) -> usize {
         usize::from(self.wait.is_some()) * std::mem::size_of::<TaskOtherWaitLinks>()
-            + usize::from(self.channels.is_some()) * std::mem::size_of::<TaskWaitLinks>()
+            + usize::from(self.state.0.channel_ownership().channels.is_some())
+                * std::mem::size_of::<TaskWaitLinks>()
     }
 
     // ── Lazy debug metadata ──────────────────────────────────
@@ -742,18 +829,12 @@ impl RuntimeTask {
         self.debug.get_or_insert_with(Box::default).name = Some(name.into());
     }
 
-    pub(crate) fn execution_site(&self) -> Option<&crate::stack_trace::ExecutionSite> {
-        self.debug
-            .as_ref()
-            .and_then(|debug| debug.execution_site.as_deref())
+    pub(crate) fn execution_site(&self) -> Option<crate::stack_trace::ExecutionSite> {
+        self.state.0.execution_site()
     }
 
     pub(crate) fn set_execution_site(&mut self, site: crate::stack_trace::ExecutionSite) {
-        let slot = &mut self.debug.get_or_insert_with(Box::default).execution_site;
-        match slot {
-            Some(previous) => **previous = site,
-            None => *slot = Some(Box::new(site)),
-        }
+        self.state.0.set_execution_site(site);
     }
 
     pub fn spawn_site(&self) -> Option<(&str, u32)> {
@@ -778,7 +859,7 @@ impl RuntimeTask {
 
     /// Stable address passed to the worker's quantum lifecycle while polling.
     pub fn preempt_flag_ptr(&self) -> *const c_void {
-        (self.panic_context.preempt_flag() as *const AtomicBool).cast()
+        (self.state.0.preempt_flag() as *const AtomicBool).cast()
     }
 
     /// The live state of this record, or `None` once it is terminal.
@@ -1000,7 +1081,13 @@ mod footprint {
             for _ in 0..rounds {
                 prepare_channel_wait_links();
                 assert!(task.install_channel_ownership(token));
-                let address = task.channels.as_deref().unwrap() as *const TaskWaitLinks as usize;
+                let address = task
+                    .state
+                    .0
+                    .channel_ownership()
+                    .channels
+                    .as_deref()
+                    .unwrap() as *const TaskWaitLinks as usize;
                 assert!(addresses.contains(&address));
                 prepare_channel_wait_links();
                 assert!(task.clear_channel_ownership(token));
@@ -1084,8 +1171,16 @@ mod footprint {
     fn f23_small_channel_wait_reserves_exactly_two_tokens() {
         let mut task = RuntimeTask::new(1);
         assert!(task.install_channel_ownership(channel_token(0x1000)));
-        let capacity =
-            |task: &RuntimeTask| task.channels.as_ref().unwrap().wait_channels.capacity();
+        let capacity = |task: &RuntimeTask| {
+            task.state
+                .0
+                .channel_ownership()
+                .channels
+                .as_ref()
+                .unwrap()
+                .wait_channels
+                .capacity()
+        };
         assert_eq!(capacity(&task), 2, "F23: idle parked tasks own two slots");
         assert!(task.install_channel_ownership(channel_token(0x2000)));
         assert_eq!(capacity(&task), 2, "F23: a second channel fits in place");
@@ -1157,7 +1252,17 @@ mod footprint {
             allocs_before,
             "F25: the critical section reuses the spare box and token slots"
         );
-        assert_eq!(task.channels.as_ref().unwrap().wait_channels.capacity(), 2);
+        assert_eq!(
+            task.state
+                .0
+                .channel_ownership()
+                .channels
+                .as_ref()
+                .unwrap()
+                .wait_channels
+                .capacity(),
+            2
+        );
         // The spare is consumed: the next task without one allocates in place.
         let mut other = RuntimeTask::new(2);
         let allocs_before = counter::thread_allocations();
@@ -1183,7 +1288,7 @@ mod footprint {
             task.wait.is_none(),
             "drained dependencies release independently"
         );
-        assert!(task.channels.is_some());
+        assert!(task.state.0.channel_ownership().channels.is_some());
         task.clear_channel_ownership(channel_token(0x2000));
         assert!(!task.owns_wait_links(), "F8: released only after the last");
     }
@@ -1227,7 +1332,8 @@ mod footprint {
         assert!(named.owns_debug_info());
         assert!(std::mem::size_of::<TaskDebugInfo>() <= 40);
         let metadata = named.debug.as_ref().unwrap();
-        assert!(metadata.spawn_site.is_none() && metadata.execution_site.is_none());
+        assert!(metadata.spawn_site.is_none());
+        assert!(named.execution_site().is_none());
         assert!(
             !named.owns_wait_links(),
             "F10: naming allocates no wait box"
@@ -1409,7 +1515,10 @@ mod footprint {
         for channel in 1..=SMALL_CHANNEL_WAIT + 1 {
             assert!(task.install_channel_ownership(channel_token(channel)));
             assert_eq!(
-                task.channels
+                task.state
+                    .0
+                    .channel_ownership()
+                    .channels
                     .as_ref()
                     .unwrap()
                     .channel_ownership_index
@@ -1424,7 +1533,10 @@ mod footprint {
             assert!(task.install_channel_ownership(channel_token(2)));
             assert!(task.clear_channel_ownership(channel_token(2)));
             assert!(
-                task.channels
+                task.state
+                    .0
+                    .channel_ownership()
+                    .channels
                     .as_ref()
                     .unwrap()
                     .channel_ownership_index
@@ -1435,11 +1547,14 @@ mod footprint {
             assert!(task.clear_channel_ownership(channel_token(channel)));
         }
         assert!(task.clear_channel_ownership(channel_token(1)));
-        assert!(task.channels.is_none());
+        assert!(task.state.0.channel_ownership().channels.is_none());
         assert!(task.is_awaiting(2));
         assert!(task.install_channel_ownership(channel_token(1)));
         assert!(
-            task.channels
+            task.state
+                .0
+                .channel_ownership()
+                .channels
                 .as_ref()
                 .unwrap()
                 .channel_ownership_index

@@ -143,10 +143,15 @@ impl ExecutionSlots {
 
     /// Only a cold permit acquisition raises this flag. Ordinary poll boundaries
     /// read it, retaining their permit without contending on a shared counter.
-    pub(super) fn yield_to_returner(&self, owner: &crate::runtime::Runtime) {
+    pub(super) fn yield_to_returner(
+        &self,
+        owner: &crate::runtime::Runtime,
+        before_wait: impl FnOnce(),
+    ) {
         if self.waiting.load(Ordering::Acquire) == 0 {
             return;
         }
+        before_wait();
         // SAFETY: native permit synchronization only until GC ownership resumes.
         let idle = unsafe { crate::gc::IdleMutator::enter_in(owner) };
         self.release();

@@ -13,6 +13,7 @@ struct Evidence {
     dropped: AtomicUsize,
     wrong_owner: AtomicBool,
     finished: AtomicBool,
+    foreign_done: AtomicBool,
     notification: Mutex<Option<mpsc::Sender<u64>>>,
 }
 static EVIDENCE: crate::runtime::PerRuntime<Evidence> =
@@ -136,10 +137,21 @@ unsafe extern "C" fn parent_poll(_: *mut c_void) -> i32 {
     RUNTIME_POLL_READY
 }
 
+// A raw test thread is not a registered scheduler wake source. Keep explicit
+// runnable work until it publishes its wake/cancellation; otherwise run_until
+// can correctly return idle before the foreign thread is scheduled.
+unsafe extern "C" fn await_foreign_publication(_: *mut c_void) -> i32 {
+    if EVIDENCE.foreign_done.load(Ordering::Acquire) {
+        RUNTIME_POLL_READY
+    } else {
+        RUNTIME_POLL_YIELD
+    }
+}
+
 fn exercise(mode: usize, count: usize) {
     let _runtime = crate::runtime::isolated_runtime();
     let _watchdog = crate::test_sync::Watchdog::new("local executor owner wake and cleanup");
-    crate::runtime::current().workers.replace_override(4);
+    let _workers = crate::runtime::current().workers.override_for_test(4);
     reset_global_scheduler_for_test();
     EVIDENCE.started.store(0, Ordering::Release);
     EVIDENCE.dropped.store(0, Ordering::Release);
@@ -148,6 +160,7 @@ fn exercise(mode: usize, count: usize) {
     EVIDENCE.mode.store(mode, Ordering::Release);
     EVIDENCE.count.store(count, Ordering::Release);
     EVIDENCE.finished.store(mode >= 2, Ordering::Release);
+    EVIDENCE.foreign_done.store(false, Ordering::Release);
     let foreign = if mode < 2 {
         let (tx, rx) = mpsc::channel();
         *willow_abi::sync::recover_lock(EVIDENCE.notification.lock()) = Some(tx);
@@ -155,21 +168,37 @@ fn exercise(mode: usize, count: usize) {
             let id = rx
                 .recv_timeout(Duration::from_secs(20))
                 .expect("first owner poll must signal");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while willow_sched_task_state(id) != 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "local child must park before notification"
+                );
+                std::thread::yield_now();
+            }
             if mode == 1 {
                 willow_sched_cancel(id);
             } else {
                 EVIDENCE.finished.store(true, Ordering::Release);
                 willow_sched_wake(id);
             }
+            EVIDENCE.foreign_done.store(true, Ordering::Release);
         })))
     } else {
         None
     };
+    let publication = (mode < 2).then(|| {
+        // SAFETY: The callback uses per-runtime native state and no frame.
+        unsafe { willow_sched_spawn(await_foreign_publication, std::ptr::null_mut()) }
+    });
     // SAFETY: this fixture callback uses only per-runtime native state and no frame.
     let parent = unsafe { willow_sched_spawn(parent_poll, std::ptr::null_mut()) };
     willow_sched_run_until(parent);
     if let Some(foreign) = foreign {
         foreign.join().expect("foreign notification thread");
+    }
+    if let Some(publication) = publication {
+        willow_sched_run_until(publication);
     }
     assert!(!EVIDENCE.wrong_owner.load(Ordering::Acquire));
     assert_eq!(EVIDENCE.dropped.load(Ordering::Acquire), count);
@@ -201,9 +230,17 @@ fn local_executor_completed_membership_scales_with_live_children() {
 }
 
 #[test]
+fn local_executor_exercise_restores_worker_configuration() {
+    let _runtime = crate::runtime::isolated_runtime();
+    let previous = runtime_worker_config();
+    exercise(3, 1);
+    assert_eq!(runtime_worker_config(), previous);
+}
+
+#[test]
 fn local_executor_all_wake_paths_keep_non_stealable_queue_ownership() {
     let _runtime = crate::runtime::isolated_runtime();
-    crate::runtime::current().workers.replace_override(4);
+    let _workers = crate::runtime::current().workers.override_for_test(4);
     reset_global_scheduler_for_test();
     for path in 0..5 {
         let id = with_global(|sched| sched.spawn_parked_placeholder());

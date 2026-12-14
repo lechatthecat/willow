@@ -1680,6 +1680,7 @@ struct SuspensionState {
     /// poll emitter; source spans remain available only for diagnostics.
     lir_frame_offsets: HashMap<crate::ir::lowered::LirLocalId, i32>,
     lir_confined_maps: bool,
+    lir_preselected_receives: std::collections::HashSet<crate::ir::lowered::LirLocalId>,
     cleanup_selector_offset: Option<i32>,
     lir_defer_offsets: HashMap<crate::ir::lowered::LirDeferId, i32>,
     lir_send_offsets: HashMap<crate::ir::lowered::LirLocalId, i32>,

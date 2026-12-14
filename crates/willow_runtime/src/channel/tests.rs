@@ -83,7 +83,7 @@ fn ownership_cycle_keeps_one_identity_until_consumed_and_rejects_old_cleanup() {
                 assert_eq!(count, 1);
                 assert!(exhausted);
                 assert_eq!(
-                    candidates[0],
+                    (candidates[0].0, candidates[0].1),
                     (task, owner),
                     "reservation reuses the wait identity"
                 );

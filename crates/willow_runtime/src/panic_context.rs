@@ -10,7 +10,7 @@ pub(crate) mod joined;
 mod location;
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::gc::{willow_alloc_typed, willow_gc_add_runtime_root, willow_gc_remove_runtime_root};
@@ -88,6 +88,42 @@ struct PanicState {
     /// in a GC-visible Option/local and acknowledges the ownership transfer.
     returned_roots: Vec<usize>,
     panic_defer_depth: u32,
+    execution_site: Option<crate::stack_trace::ExecutionSite>,
+}
+
+#[derive(Debug, Default)]
+struct ContextData {
+    panic: Option<Box<PanicState>>,
+    channel: crate::task::ChannelOwnership,
+}
+
+const CHANNEL_MULTIPLE: u8 = 1;
+const CHANNEL_LEASED: u8 = 2;
+
+struct PanicGuard<'a>(std::sync::MutexGuard<'a, ContextData>);
+impl std::ops::Deref for PanicGuard<'_> {
+    type Target = Option<Box<PanicState>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0.panic
+    }
+}
+impl std::ops::DerefMut for PanicGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0.panic
+    }
+}
+
+pub(crate) struct ChannelGuard<'a>(std::sync::MutexGuard<'a, ContextData>);
+impl std::ops::Deref for ChannelGuard<'_> {
+    type Target = crate::task::ChannelOwnership;
+    fn deref(&self) -> &Self::Target {
+        &self.0.channel
+    }
+}
+impl std::ops::DerefMut for ChannelGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0.channel
+    }
 }
 
 /// Panic state owned by one Willow execution context (task or synchronous
@@ -96,9 +132,12 @@ struct PanicState {
 #[derive(Debug)]
 pub struct PanicContext {
     owner: u64,
+    pub(crate) task_state: crate::task_state::AtomicTaskState,
+    pub(crate) channel_fast_wake: AtomicBool,
+    channel_flags: AtomicU8,
     // Most tasks never unwind. Keep the stable preemption/depth addresses in
     // this allocation, and allocate record/root vectors only on first unwind.
-    state: Mutex<Option<Box<PanicState>>>,
+    state: Mutex<ContextData>,
     // Contexts can be shared across workers. Publish depth under the state lock;
     // readers need neither that lock nor a worker-local mirror.
     active_depth: AtomicUsize,
@@ -107,9 +146,177 @@ pub struct PanicContext {
     /// on task-table rehash, and the flag's address must stay valid while a
     /// worker polls the task. Unused by synchronous contexts.
     preempt_flag: AtomicBool,
+    /// The owning task has published its terminal frame status. Drive watchers
+    /// retain this stable allocation, without keeping the task record or its
+    /// GC frame alive. Synchronous contexts leave this unused.
+    task_completed: AtomicBool,
 }
 
 impl PanicContext {
+    /// Channel-state guards are held in canonical order by a bounded select.
+    /// One eligibility snapshot and ownership section cover its fair choice
+    /// and registration, so cancellation cannot turn an uncommitted choice
+    /// into an extra fairness-counter increment between those operations.
+    pub(crate) fn select_channel_ownership<R>(
+        &self,
+        site: Option<crate::stack_trace::ExecutionSite>,
+        select: impl FnOnce(&mut crate::task::ChannelOwnership, bool) -> (R, bool),
+    ) -> R {
+        let state = self.task_state.load();
+        let cleanup = (state.cancel_requested()
+            || state.lifecycle() == crate::task_state::TaskLifecycle::Cancelling)
+            && self.cancellation_cleanup_active();
+        let mut links = self.channel_ownership();
+        let state = self.task_state.load();
+        let eligible = !state.lifecycle().is_terminal()
+            && (!(state.cancel_requested()
+                || state.lifecycle() == crate::task_state::TaskLifecycle::Cancelling)
+                || cleanup);
+        let (result, published) = select(&mut links, eligible);
+        if published && let Some(site) = site {
+            links
+                .0
+                .panic
+                .get_or_insert_with(Box::default)
+                .execution_site = Some(site);
+        }
+        self.channel_flags
+            .store(u8::from(links.wait_channels().len() > 1), Ordering::Relaxed);
+        result
+    }
+
+    /// A select probe may own the reverse links while its poll remains active.
+    /// Foreign wakes use the stable state word; foreign removals log exact
+    /// revocations in the vacated cell. Restoration replays that log before
+    /// returning ownership. Never retain this lease across a poll boundary or
+    /// a nested task drive.
+    pub(crate) fn lease_select_channels(&self) -> crate::task::ChannelOwnership {
+        let mut links = self.channel_ownership();
+        assert_eq!(
+            self.channel_flags
+                .fetch_or(CHANNEL_LEASED, Ordering::Relaxed)
+                & CHANNEL_LEASED,
+            0,
+            "select leases cannot nest"
+        );
+        std::mem::take(&mut *links)
+    }
+
+    pub(crate) fn restore_select_channels(
+        &self,
+        mut channels: crate::task::ChannelOwnership,
+        site: Option<crate::stack_trace::ExecutionSite>,
+    ) {
+        let mut links = self.channel_ownership();
+        // Foreign close/wake compensation records exact revocations in the
+        // vacated cell. Apply them before publishing ownership back to the task,
+        // so a closed-aware winning arm cannot leave a dangling native token.
+        for token in links.take_wait_channels() {
+            channels.clear_channel_ownership(token);
+        }
+        *links = channels;
+        self.channel_flags
+            .store(u8::from(links.wait_channels().len() > 1), Ordering::Relaxed);
+        if let Some(site) = site {
+            links
+                .0
+                .panic
+                .get_or_insert_with(Box::default)
+                .execution_site = Some(site);
+        }
+    }
+
+    pub(crate) fn try_install_channel_token(
+        &self,
+        token: crate::task::ChannelOwnershipToken,
+        site: Option<crate::stack_trace::ExecutionSite>,
+    ) -> bool {
+        let state = self.task_state.load();
+        let cleanup = (state.cancel_requested()
+            || state.lifecycle() == crate::task_state::TaskLifecycle::Cancelling)
+            && self.cancellation_cleanup_active();
+        let mut links = self.channel_ownership();
+        let state = self.task_state.load();
+        if state.lifecycle().is_terminal()
+            || ((state.cancel_requested()
+                || state.lifecycle() == crate::task_state::TaskLifecycle::Cancelling)
+                && !cleanup)
+        {
+            return false;
+        }
+        if let Some(site) = site {
+            links
+                .0
+                .panic
+                .get_or_insert_with(Box::default)
+                .execution_site = Some(site);
+        }
+        let installed = links.install_channel_ownership(token);
+        self.channel_flags
+            .store(u8::from(links.wait_channels().len() > 1), Ordering::Relaxed);
+        installed
+    }
+    pub(crate) fn install_channel_token(
+        &self,
+        token: crate::task::ChannelOwnershipToken,
+        site: Option<crate::stack_trace::ExecutionSite>,
+    ) -> bool {
+        let mut links = self.channel_ownership();
+        if let Some(site) = site {
+            links
+                .0
+                .panic
+                .get_or_insert_with(Box::default)
+                .execution_site = Some(site);
+        }
+        let installed = links.install_channel_ownership(token);
+        self.channel_flags
+            .store(u8::from(links.wait_channels().len() > 1), Ordering::Relaxed);
+        installed
+    }
+    pub(crate) fn clear_channel_token(&self, token: crate::task::ChannelOwnershipToken) -> bool {
+        let mut links = self.channel_ownership();
+        if self.channel_flags.load(Ordering::Relaxed) & CHANNEL_LEASED != 0 {
+            links.record_select_revocation(token);
+            return false;
+        }
+        let removed = links.clear_channel_ownership(token);
+        self.channel_flags
+            .store(u8::from(links.wait_channels().len() > 1), Ordering::Relaxed);
+        removed
+    }
+    pub(crate) fn take_select_channels(&self, channels: &mut [crate::channel::SelectCleanup]) {
+        let mut links = self.channel_ownership();
+        links.take_select_channels(channels);
+        self.channel_flags
+            .store(u8::from(links.wait_channels().len() > 1), Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_channel_tokens(&self) -> Vec<crate::task::ChannelOwnershipToken> {
+        let mut links = self.channel_ownership();
+        let tokens = links.take_wait_channels();
+        self.channel_flags.store(0, Ordering::Relaxed);
+        tokens
+    }
+    pub(crate) fn has_multiple_channels(&self) -> bool {
+        self.channel_flags.load(Ordering::Relaxed) & CHANNEL_MULTIPLE != 0
+    }
+
+    pub(crate) fn channel_ownership(&self) -> ChannelGuard<'_> {
+        crate::observation::record(crate::observation::Event::ChannelOwnershipLocks, 1);
+        ChannelGuard(willow_abi::sync::recover_lock(self.state.lock()))
+    }
+
+    pub(crate) fn execution_site(&self) -> Option<crate::stack_trace::ExecutionSite> {
+        self.lock()
+            .as_ref()
+            .and_then(|state| state.execution_site.clone())
+    }
+
+    pub(crate) fn set_execution_site(&self, site: crate::stack_trace::ExecutionSite) {
+        self.lock().get_or_insert_with(Box::default).execution_site = Some(site);
+    }
+
     pub(crate) fn cancellation_cleanup_active(&self) -> bool {
         self.lock()
             .as_ref()
@@ -119,9 +326,13 @@ impl PanicContext {
     pub fn new(owner: u64) -> Self {
         Self {
             owner,
-            state: Mutex::new(None),
+            task_state: crate::task_state::AtomicTaskState::new(),
+            channel_fast_wake: AtomicBool::new(false),
+            channel_flags: AtomicU8::new(0),
+            state: Mutex::new(ContextData::default()),
             active_depth: AtomicUsize::new(0),
             preempt_flag: AtomicBool::new(false),
+            task_completed: AtomicBool::new(false),
         }
     }
 
@@ -129,12 +340,20 @@ impl PanicContext {
         &self.preempt_flag
     }
 
+    pub(crate) fn task_completed(&self) -> bool {
+        self.task_completed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn publish_task_completion(&self) {
+        self.task_completed.store(true, Ordering::Release);
+    }
+
     pub fn owner(&self) -> u64 {
         self.owner
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Box<PanicState>>> {
-        willow_abi::sync::recover_lock(self.state.lock())
+    fn lock(&self) -> PanicGuard<'_> {
+        PanicGuard(willow_abi::sync::recover_lock(self.state.lock()))
     }
 
     fn active(&self) -> bool {
@@ -261,7 +480,7 @@ impl PanicContext {
 impl Drop for PanicContext {
     fn drop(&mut self) {
         let state = willow_abi::sync::recover_lock(self.state.get_mut());
-        let Some(state) = state.as_mut() else {
+        let Some(state) = state.panic.as_mut() else {
             return;
         };
         for info in state
@@ -300,6 +519,14 @@ pub fn replace_current_context(context: Option<Arc<PanicContext>>) -> Option<Arc
 /// Borrow only long enough to publish the address; CURRENT_CONTEXT retains ownership.
 pub(crate) fn current_depth_ptr() -> Option<*mut AtomicUsize> {
     CURRENT_CONTEXT.with(|slot| slot.borrow().as_ref().map(|context| context.depth_ptr()))
+}
+
+pub(crate) fn with_current_context<R>(f: impl FnOnce(Option<&PanicContext>) -> R) -> R {
+    CURRENT_CONTEXT.with(|slot| f(slot.borrow().as_deref()))
+}
+
+pub(crate) fn with_current_context_arc<R>(f: impl FnOnce(Option<&Arc<PanicContext>>) -> R) -> R {
+    CURRENT_CONTEXT.with(|slot| f(slot.borrow().as_ref()))
 }
 
 pub fn current_context() -> Option<Arc<PanicContext>> {

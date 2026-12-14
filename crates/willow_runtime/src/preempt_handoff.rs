@@ -6,6 +6,9 @@ pub(crate) struct HandoffQuantum {
     budget: u64,
     deadline: Instant,
     check_interval: Duration,
+    inline_remaining: i32,
+    poll_stride: u64,
+    checked_at: Option<Instant>,
 }
 
 impl HandoffQuantum {
@@ -37,6 +40,9 @@ impl HandoffQuantum {
                 budget,
                 deadline: q.deadline.get()?,
                 check_interval: q.check_interval.get(),
+                inline_remaining: q.direct_countdown.get().max(0),
+                poll_stride: q.poll_stride.get(),
+                checked_at: q.checked_at.get(),
             })
         })
     }
@@ -52,12 +58,16 @@ impl HandoffQuantum {
             q.flag.set(flag.cast());
             q.budget.set(self.budget);
             q.deadline.set(Some(self.deadline));
-            q.checked_at.set(None);
+            q.checked_at.set(self.checked_at);
             q.check_interval.set(self.check_interval);
-            q.poll_stride.set(SYNC_POLL_STRIDE);
+            q.poll_stride.set(self.poll_stride);
             q.no_preempt_depth.set(0);
-            q.direct_countdown.set(0);
-            q.direct_granted.set(0);
+            // Capture already settled the previous poll's used grant. Lend
+            // only its unconsumed part: repeated channel handoffs cannot
+            // manufacture budget or a new deadline. The dispatcher checks
+            // that deadline before consuming runnext, as before.
+            q.direct_countdown.set(self.inline_remaining);
+            q.direct_granted.set(self.inline_remaining);
         });
         // SAFETY: The caller retains this flag until unbinding the quantum.
         if let Some(flag) = unsafe { flag_ref(flag) } {
@@ -187,6 +197,45 @@ mod tests {
         willow_preempt_end();
         assert!(HandoffQuantum::capture().is_none());
         assert_eq!(willow_preempt_check(), 0);
+    }
+
+    #[test]
+    fn runnext_inline_grant_is_consumed_once_across_increasing_handoff_counts() {
+        let _clock = test_clock::TestClock::new();
+        for transfers in [1, 16, 256, 4096] {
+            let budget = transfers as u64 + 2;
+            // SAFETY: This deterministic quantum binds no task flag.
+            unsafe {
+                begin_quantum(
+                    PreemptConfig {
+                        task_budget: budget,
+                        time_quantum_ms: 1000,
+                    },
+                    std::ptr::null(),
+                );
+            }
+            QUANTUM.with(|q| {
+                q.direct_granted.set(transfers + 1);
+                q.direct_countdown.set(transfers + 1);
+            });
+            for consumed in 1..=transfers {
+                QUANTUM.with(|q| q.direct_countdown.set(q.direct_countdown.get() - 1));
+                let handoff = HandoffQuantum::capture().unwrap();
+                assert_eq!(handoff.budget, budget - consumed as u64);
+                assert_eq!(handoff.inline_remaining, transfers + 1 - consumed);
+                willow_preempt_end();
+                // SAFETY: No allocated flag; each transfer owns the remaining quantum.
+                unsafe {
+                    handoff.begin(std::ptr::null());
+                }
+            }
+            // All earlier inline work is settled; the two remaining points
+            // exhaust exactly the original budget, regardless of transfers.
+            assert_eq!(charge_safepoints(1), 0);
+            assert_eq!(charge_safepoints(1), 1);
+            willow_preempt_end();
+            println!("handoffs={transfers} consumed={transfers} remaining_budget=2");
+        }
     }
 
     #[test]

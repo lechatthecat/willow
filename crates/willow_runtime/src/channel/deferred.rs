@@ -17,7 +17,7 @@ fn needed(state: &WillowChannelState, receive: bool) -> bool {
 pub(super) fn schedule(raw: *mut c_void, channel: &ChannelCore, receive: bool) -> *mut c_void {
     let index = usize::from(receive);
     {
-        let mut state = willow_abi::sync::recover_lock(channel.state.lock());
+        let mut state = lock_channel_state(channel);
         if state.deferred_wakes[index] || !needed(&state, receive) {
             return raw;
         }
@@ -148,7 +148,9 @@ unsafe fn poll(frame: *mut c_void, receive: bool) -> i32 {
     let channel = unsafe { channel_from_raw(raw) }.expect("rooted channel job");
     // Borrow only the stable core across publication's GC stress points.
     let channel: &ChannelCore = channel;
-    let mut candidates = [(0, core_token(channel, ChannelRole::RecvClaim, 0)); CHANNEL_WAKE_BATCH];
+    let mut candidates = std::array::from_fn::<_, CHANNEL_WAKE_BATCH, _>(|_| {
+        (0, core_token(channel, ChannelRole::RecvClaim, 0), None)
+    });
     let mut closed_ids = [0; CHANNEL_WAKE_BATCH];
     let mut scratch = crate::scheduler::WakeBatchScratch::default();
     let mut remaining = CHANNEL_WAKE_BATCH;
@@ -158,7 +160,7 @@ unsafe fn poll(frame: *mut c_void, receive: bool) -> i32 {
     loop {
         let mut closed_count = 0;
         let count = {
-            let mut state = willow_abi::sync::recover_lock(channel.state.lock());
+            let mut state = lock_channel_state(channel);
             if receive && state.closed && state.values.is_empty() {
                 for slot in &mut closed_ids[..remaining] {
                     let Some((task, generation)) = state.waiters.pop_front_ticket() else {
@@ -196,7 +198,7 @@ unsafe fn poll(frame: *mut c_void, receive: bool) -> i32 {
     // Recheck under the channel lock, including failed publication and concurrent
     // releases. Clearing the flag and observing no work is one transaction: a
     // later release either sees this worker's ownership or schedules its successor.
-    let mut state = willow_abi::sync::recover_lock(channel.state.lock());
+    let mut state = lock_channel_state(channel);
     if needed(&state, receive) {
         crate::task::RUNTIME_POLL_YIELD
     } else {

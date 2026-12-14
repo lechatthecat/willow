@@ -434,6 +434,9 @@ runtime_abi_schema! {
     SUSPEND_ALLOC; willow_channel_recv_take => ([Ptr, Ptr] -> Some(I32));
     ALLOC; willow_channel_unregister_waiter => ([Ptr] -> None);
     ALLOC; willow_channel_select_cleanup => ([Ptr, Ptr, I64] -> None);
+    ALLOC; willow_channel_select_cleanup_many => ([Ptr, Ptr, Ptr, I64] -> None);
+    ALLOC; willow_channel_select_probe => ([Ptr, Ptr, Ptr, Ptr] -> None);
+    ALLOC; willow_channel_select_recv_probe => ([Ptr, Ptr] -> Some(I64));
     PANIC_ALLOC; willow_channel_new_bounded => ([I64, I64] -> Some(Ptr));
     NONE; willow_channel_send_ready => ([Ptr] -> Some(I32));
     PANIC_ALLOC; willow_channel_try_send_i64 => ([Ptr, I64] -> Some(I32));

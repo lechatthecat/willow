@@ -4,8 +4,10 @@
 //! and tested here before any queue is moved out from under the global mutex.
 //!
 //! One atomic word per task holds the lifecycle state plus three independent
-//! flag bits. Every transition is a compare-exchange over the whole word, so a
+//! flag bits. Concurrent transitions compare-exchange the whole word, so a
 //! thread that loses a race re-reads and re-decides rather than assuming.
+//! Exclusive scheduler transitions use the same decisions with `&mut` access
+//! protected by the task shard; its mutex supplies publication ordering.
 //!
 //! ```text
 //! bits 0..2   lifecycle state (Ready/Running/Parked/BlockedSyscall/Cancelling/Terminal)
@@ -126,6 +128,8 @@ const STATE_MASK: u32 = 0b111;
 const QUEUED_BIT: u32 = 1 << 3;
 const WAKE_REQUESTED_BIT: u32 = 1 << 4;
 const CANCEL_REQUESTED_BIT: u32 = 1 << 5;
+const CACHED_DISPATCH_BIT: u32 = 1 << 6;
+const DISPATCH_CACHE_DISABLED_BIT: u32 = 1 << 7;
 
 /// A decoded snapshot of the atomic word. Cheap to copy; never stale-checked in
 /// place — callers re-read through the owning [`AtomicTaskState`].
@@ -296,44 +300,54 @@ impl AtomicTaskState {
     /// A stale entry is consumed by clearing its queue slot in the same CAS and
     /// returns [`ClaimOutcome::Drop`].
     pub fn claim_for_poll(&self) -> ClaimOutcome {
-        let mut word = self.word.load(Ordering::Acquire);
-        loop {
-            if word & QUEUED_BIT == 0 {
-                return ClaimOutcome::Drop;
+        self.transition(claim_transition)
+    }
+
+    /// Consume an ordinary cooperative handoff without changing a rejected
+    /// queue token. The eligible boundary and the frame claim share one word,
+    /// so a cancellation or a native/timer boundary cannot pass a stale hint.
+    pub(crate) fn claim_cached_dispatch(&self) -> bool {
+        self.transition(|word| {
+            if word & CACHED_DISPATCH_BIT == 0
+                || word & (CANCEL_REQUESTED_BIT | DISPATCH_CACHE_DISABLED_BIT) != 0
+            {
+                return (None, false);
             }
-            if TaskLifecycle::from_bits(word & STATE_MASK) != TaskLifecycle::Ready {
-                let next = word & !QUEUED_BIT;
-                match self.compare_exchange(word, next, Ordering::AcqRel) {
-                    Ok(_) => return ClaimOutcome::Drop,
-                    Err(seen) => word = seen,
-                }
-                continue;
-            }
-            // I4: cancellation is consumed here, at the scheduling boundary,
-            // never by interrupting a poll already in flight. The request bit is
-            // cleared as part of the same transition and the `Cancelling` state
-            // takes over as the record of it — leaving the bit set would make
-            // every later boundary re-decide to cancel a task that is already
-            // cancelling, and a cancelling task could never park.
-            let cancelling = word & CANCEL_REQUESTED_BIT != 0;
-            let next_state = if cancelling {
-                TaskLifecycle::Cancelling as u32
+            let (next, outcome) = claim_transition(word);
+            if outcome == ClaimOutcome::Poll {
+                (next, true)
             } else {
-                TaskLifecycle::Running as u32
-            };
-            // The claim also consumes the queue slot and any wake that arrived
-            // while the task sat in the queue: this poll will observe it.
-            let mut next = word & !STATE_MASK & !QUEUED_BIT & !WAKE_REQUESTED_BIT;
-            if cancelling {
-                next &= !CANCEL_REQUESTED_BIT;
+                (None, false)
             }
-            let next = next | next_state;
-            match self.compare_exchange(word, next, Ordering::AcqRel) {
-                Ok(_) if cancelling => return ClaimOutcome::Cancel,
-                Ok(_) => return ClaimOutcome::Poll,
-                Err(seen) => word = seen,
-            }
-        }
+        })
+    }
+
+    /// Public mutable task access can replace callback metadata. Existing
+    /// descriptors must never become eligible again for that task identity.
+    pub(crate) fn disable_dispatch_cache(&self) {
+        self.word
+            .fetch_or(DISPATCH_CACHE_DISABLED_BIT, Ordering::Release);
+    }
+
+    pub(crate) fn park_with_cached_dispatch(&self) -> BoundaryOutcome {
+        self.transition(|word| {
+            let (next, outcome) = suspend_transition(word, TaskLifecycle::Parked);
+            let next = next.map(|next| {
+                if word & DISPATCH_CACHE_DISABLED_BIT == 0 {
+                    next | CACHED_DISPATCH_BIT
+                } else {
+                    next
+                }
+            });
+            (next, outcome)
+        })
+    }
+
+    /// Exclusive access is supplied by the task shard. Its mutex publishes the
+    /// same transition without a second atomic read-modify-write inside it.
+    #[cfg(test)]
+    pub(crate) fn claim_for_poll_exclusive(&mut self) -> ClaimOutcome {
+        self.transition_exclusive(claim_transition)
     }
 
     /// Park after a poll returned Pending. See [`BoundaryOutcome`]: a wake or a
@@ -358,47 +372,12 @@ impl AtomicTaskState {
     /// a cancel slip in between and be suspended away, stranding the task in
     /// `Parked`/`BlockedSyscall` with nothing left to schedule it.
     fn suspend_after_poll(&self, target: TaskLifecycle) -> BoundaryOutcome {
-        let mut word = self.word.load(Ordering::Acquire);
-        loop {
-            let lifecycle = TaskLifecycle::from_bits(word & STATE_MASK);
-            // I6: refuse rather than assert. The CAS source state is the real
-            // guard; a caller that does not own the frame changes nothing.
-            if !lifecycle.owns_frame() {
-                return BoundaryOutcome::NotOwner;
-            }
-            let woken = word & WAKE_REQUESTED_BIT != 0;
-            // A cancel that landed while the frame was `Running` must reach a
-            // claim boundary so its cleanup starts; it cannot be suspended away.
-            // A task that is already `Cancelling` has consumed its request, so
-            // it may suspend — and re-arms the bit, so that when it is woken
-            // again the next claim resumes cleanup instead of resuming the body.
-            let cancel_pending =
-                word & CANCEL_REQUESTED_BIT != 0 && lifecycle == TaskLifecycle::Running;
-            let mut next = word & !STATE_MASK & !WAKE_REQUESTED_BIT;
-            if lifecycle == TaskLifecycle::Cancelling {
-                next |= CANCEL_REQUESTED_BIT;
-            }
-            if woken || cancel_pending {
-                debug_assert_eq!(
-                    word & QUEUED_BIT,
-                    0,
-                    "a task that owns its frame is never in a run queue (I2)"
-                );
-                // Take the queue slot as part of the same transition so no other
-                // thread can also decide to enqueue this id.
-                next |= QUEUED_BIT | TaskLifecycle::Ready as u32;
-                match self.compare_exchange(word, next, Ordering::AcqRel) {
-                    Ok(_) => return BoundaryOutcome::Requeue,
-                    Err(seen) => word = seen,
-                }
-                continue;
-            }
-            next |= target as u32;
-            match self.compare_exchange(word, next, Ordering::Release) {
-                Ok(_) => return BoundaryOutcome::Suspended,
-                Err(seen) => word = seen,
-            }
-        }
+        self.transition(|word| suspend_transition(word, target))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn park_after_poll_exclusive(&mut self) -> BoundaryOutcome {
+        self.transition_exclusive(|word| suspend_transition(word, TaskLifecycle::Parked))
     }
 
     /// Requeue a task voluntarily (`yield()`), keeping it runnable.
@@ -433,30 +412,51 @@ impl AtomicTaskState {
     /// Wake a task from any state. See [`WakeOutcome`] for the caller's
     /// obligation.
     pub fn wake(&self) -> WakeOutcome {
+        self.transition(wake_transition)
+    }
+
+    /// Native blocking transitions retain shard-serialized aggregate accounting.
+    /// All other channel wakes can resolve directly against the stable control.
+    pub(crate) fn wake_channel(&self) -> Option<WakeOutcome> {
+        self.transition(|word| {
+            if TaskLifecycle::from_bits(word & STATE_MASK) == TaskLifecycle::BlockedSyscall {
+                (None, None)
+            } else {
+                let (next, result) = wake_transition(word);
+                (next, Some(result))
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wake_exclusive(&mut self) -> WakeOutcome {
+        self.transition_exclusive(wake_transition)
+    }
+
+    #[inline]
+    fn transition<R>(&self, decide: impl Fn(u32) -> (Option<u32>, R)) -> R {
         let mut word = self.word.load(Ordering::Acquire);
         loop {
-            let lifecycle = TaskLifecycle::from_bits(word & STATE_MASK);
-            match lifecycle {
-                TaskLifecycle::Terminal => return WakeOutcome::Terminal,
-                // I3: never enqueue a task another worker is polling.
-                TaskLifecycle::Running | TaskLifecycle::Cancelling => {
-                    let next = word | WAKE_REQUESTED_BIT;
-                    match self.compare_exchange(word, next, Ordering::AcqRel) {
-                        Ok(_) => return WakeOutcome::DeferredToRunningPoll,
-                        Err(seen) => word = seen,
-                    }
-                }
-                TaskLifecycle::Ready | TaskLifecycle::Parked | TaskLifecycle::BlockedSyscall => {
-                    let already_queued = word & QUEUED_BIT != 0;
-                    let next = (word & !STATE_MASK) | QUEUED_BIT | TaskLifecycle::Ready as u32;
-                    match self.compare_exchange(word, next, Ordering::AcqRel) {
-                        Ok(_) if already_queued => return WakeOutcome::AlreadyQueued,
-                        Ok(_) => return WakeOutcome::Enqueue,
-                        Err(seen) => word = seen,
-                    }
-                }
+            let (next, result) = decide(word);
+            let Some(next) = next else { return result };
+            match self.compare_exchange(word, next, Ordering::AcqRel) {
+                Ok(_) => return result,
+                Err(seen) => word = seen,
             }
         }
+    }
+
+    #[inline]
+    #[cfg(test)]
+    fn transition_exclusive<R>(&mut self, decide: impl FnOnce(u32) -> (Option<u32>, R)) -> R {
+        // AtomicU32::get_mut proves that no atomic reader or writer can alias
+        // this access. Scheduler callers obtain it only under the task shard.
+        let word = self.word.get_mut();
+        let (next, result) = decide(*word);
+        if let Some(next) = next {
+            *word = next;
+        }
+        result
     }
 
     /// Request cancellation from any state (I4). See [`CancelOutcome`] for the
@@ -530,6 +530,74 @@ impl AtomicTaskState {
     }
 }
 
+// Shared decisions for concurrent CAS and shard-exclusive transitions. Every
+// flag is resolved from the same word, preserving wake/cancel/claim indivisibility.
+#[inline]
+fn claim_transition(word: u32) -> (Option<u32>, ClaimOutcome) {
+    if word & QUEUED_BIT == 0 {
+        return (None, ClaimOutcome::Drop);
+    }
+    if TaskLifecycle::from_bits(word & STATE_MASK) != TaskLifecycle::Ready {
+        return (Some(word & !QUEUED_BIT), ClaimOutcome::Drop);
+    }
+    let cancelling = word & CANCEL_REQUESTED_BIT != 0;
+    let mut next = word & !STATE_MASK & !QUEUED_BIT & !WAKE_REQUESTED_BIT & !CACHED_DISPATCH_BIT;
+    let (state, outcome) = if cancelling {
+        next &= !CANCEL_REQUESTED_BIT;
+        (TaskLifecycle::Cancelling, ClaimOutcome::Cancel)
+    } else {
+        (TaskLifecycle::Running, ClaimOutcome::Poll)
+    };
+    (Some(next | state as u32), outcome)
+}
+
+#[inline]
+fn suspend_transition(word: u32, target: TaskLifecycle) -> (Option<u32>, BoundaryOutcome) {
+    let lifecycle = TaskLifecycle::from_bits(word & STATE_MASK);
+    if !lifecycle.owns_frame() {
+        return (None, BoundaryOutcome::NotOwner);
+    }
+    let woken = word & WAKE_REQUESTED_BIT != 0;
+    let cancel_pending = word & CANCEL_REQUESTED_BIT != 0 && lifecycle == TaskLifecycle::Running;
+    let mut next = word & !STATE_MASK & !WAKE_REQUESTED_BIT & !CACHED_DISPATCH_BIT;
+    if lifecycle == TaskLifecycle::Cancelling {
+        // A resumed cleanup must remain a cleanup after its next claim.
+        next |= CANCEL_REQUESTED_BIT;
+    }
+    if woken || cancel_pending {
+        debug_assert_eq!(
+            word & QUEUED_BIT,
+            0,
+            "a task that owns its frame is never in a run queue (I2)"
+        );
+        (
+            Some(next | QUEUED_BIT | TaskLifecycle::Ready as u32),
+            BoundaryOutcome::Requeue,
+        )
+    } else {
+        (Some(next | target as u32), BoundaryOutcome::Suspended)
+    }
+}
+
+#[inline]
+fn wake_transition(word: u32) -> (Option<u32>, WakeOutcome) {
+    match TaskLifecycle::from_bits(word & STATE_MASK) {
+        TaskLifecycle::Terminal => (None, WakeOutcome::Terminal),
+        TaskLifecycle::Running | TaskLifecycle::Cancelling => (
+            Some(word | WAKE_REQUESTED_BIT),
+            WakeOutcome::DeferredToRunningPoll,
+        ),
+        TaskLifecycle::Ready | TaskLifecycle::Parked | TaskLifecycle::BlockedSyscall => (
+            Some((word & !STATE_MASK) | QUEUED_BIT | TaskLifecycle::Ready as u32),
+            if word & QUEUED_BIT != 0 {
+                WakeOutcome::AlreadyQueued
+            } else {
+                WakeOutcome::Enqueue
+            },
+        ),
+    }
+}
+
 /// Test perspectives for the atomic task state machine (S1–S35).
 ///
 /// ```text
@@ -577,6 +645,101 @@ impl AtomicTaskState {
 /// ```
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cached_dispatch_claim_racing_cancel_keeps_exactly_one_cleanup_obligation() {
+        use super::*;
+        for _ in 0..64 {
+            let state = AtomicTaskState::new();
+            let epoch = CancelEpoch::new();
+            state.claim_queue_slot();
+            assert_eq!(state.claim_for_poll(), ClaimOutcome::Poll);
+            state.park_with_cached_dispatch();
+            state.wake();
+            let barrier = std::sync::Barrier::new(2);
+            let claimed = std::thread::scope(|scope| {
+                let cancel = scope.spawn(|| {
+                    barrier.wait();
+                    state.request_cancel(&epoch)
+                });
+                barrier.wait();
+                let claimed = state.claim_cached_dispatch();
+                cancel.join().unwrap();
+                claimed
+            });
+            if claimed {
+                assert_eq!(state.lifecycle(), TaskLifecycle::Running);
+                assert!(state.load().cancel_requested());
+                assert_eq!(state.park_with_cached_dispatch(), BoundaryOutcome::Requeue);
+            }
+            assert!(state.load().is_queued());
+            assert!(!state.claim_cached_dispatch());
+            assert_eq!(state.claim_for_poll(), ClaimOutcome::Cancel);
+            assert!(!state.load().is_queued());
+            assert_eq!(state.claim_for_poll(), ClaimOutcome::Drop);
+        }
+    }
+
+    #[test]
+    fn cached_dispatch_claim_preserves_cancel_and_fallback_queue_obligations() {
+        use super::*;
+        for fallback in 0..4 {
+            let state = AtomicTaskState::new();
+            let epoch = CancelEpoch::new();
+            assert!(state.claim_queue_slot());
+            assert!(
+                !state.claim_cached_dispatch(),
+                "first dispatch must read its record"
+            );
+            assert_eq!(state.claim_for_poll(), ClaimOutcome::Poll);
+            assert_eq!(
+                state.park_with_cached_dispatch(),
+                BoundaryOutcome::Suspended
+            );
+            assert_eq!(state.wake(), WakeOutcome::Enqueue);
+            match fallback {
+                0 => {
+                    assert!(state.claim_cached_dispatch());
+                    assert_eq!(state.park_after_poll(), BoundaryOutcome::Suspended);
+                    assert_eq!(state.wake(), WakeOutcome::Enqueue);
+                }
+                1 => {
+                    state.request_cancel(&epoch);
+                }
+                2 => {
+                    state.disable_dispatch_cache();
+                }
+                _ => {
+                    assert!(state.claim_cached_dispatch());
+                    assert_eq!(state.block_on_syscall(), BoundaryOutcome::Suspended);
+                    assert_eq!(state.wake(), WakeOutcome::Enqueue);
+                }
+            }
+            let before = state.load();
+            assert!(!state.claim_cached_dispatch());
+            assert_eq!(
+                state.load(),
+                before,
+                "cache misses cannot consume a queue token"
+            );
+            assert_eq!(
+                state.claim_for_poll(),
+                if fallback == 1 {
+                    ClaimOutcome::Cancel
+                } else {
+                    ClaimOutcome::Poll
+                }
+            );
+            if fallback == 2 {
+                state.park_with_cached_dispatch();
+                state.wake();
+                assert!(
+                    !state.claim_cached_dispatch(),
+                    "metadata mutation disables reuse permanently"
+                );
+            }
+        }
+    }
+
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Barrier};
@@ -1218,6 +1381,97 @@ mod tests {
                 "S35: cancellation and completion share one queue slot"
             );
             assert_eq!(state.claim_for_poll(), ClaimOutcome::Cancel);
+        }
+    }
+}
+
+#[cfg(test)]
+mod exclusive_tests {
+    use super::*;
+
+    #[test]
+    fn shared_channel_wake_matches_normal_wake_except_blocked_accounting() {
+        for lifecycle in 0..=TaskLifecycle::Terminal as u32 {
+            for flags in 0..8 {
+                let word = lifecycle | (flags << 3);
+                let normal = AtomicTaskState {
+                    word: AtomicU32::new(word),
+                };
+                let direct = normal.clone();
+                let before = direct.load().word;
+                if direct.lifecycle() == TaskLifecycle::BlockedSyscall {
+                    assert_eq!(direct.wake_channel(), None);
+                    assert_eq!(direct.load().word, before);
+                } else {
+                    assert_eq!(direct.wake_channel(), Some(normal.wake()));
+                    assert_eq!(direct.load().word, normal.load().word);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exclusive_transitions_match_atomic_transitions_for_every_valid_word() {
+        for state in 0..=TaskLifecycle::Terminal as u32 {
+            for flags in 0..8 {
+                let word = state | (flags << 3);
+                let atomic = AtomicTaskState {
+                    word: AtomicU32::new(word),
+                };
+                let mut exclusive = atomic.clone();
+                assert_eq!(
+                    atomic.claim_for_poll(),
+                    exclusive.claim_for_poll_exclusive()
+                );
+                assert_eq!(atomic.load().word, exclusive.load().word);
+                let atomic = AtomicTaskState {
+                    word: AtomicU32::new(word),
+                };
+                let mut exclusive = atomic.clone();
+                assert_eq!(atomic.wake(), exclusive.wake_exclusive());
+                assert_eq!(atomic.load().word, exclusive.load().word);
+                if TaskLifecycle::from_bits(state).owns_frame() && word & QUEUED_BIT != 0 {
+                    continue;
+                }
+                let atomic = AtomicTaskState {
+                    word: AtomicU32::new(word),
+                };
+                let mut exclusive = atomic.clone();
+                assert_eq!(
+                    atomic.park_after_poll(),
+                    exclusive.park_after_poll_exclusive()
+                );
+                assert_eq!(atomic.load().word, exclusive.load().word);
+            }
+        }
+    }
+
+    #[test]
+    fn exclusive_boundaries_keep_cancellation_sticky_and_wakes_queued_once() {
+        let epoch = CancelEpoch::new();
+        for count in [1, 16, 256, 4096] {
+            let mut state = AtomicTaskState::new();
+            assert!(state.claim_queue_slot());
+            for _ in 0..count {
+                assert_eq!(state.claim_for_poll_exclusive(), ClaimOutcome::Poll);
+                assert_eq!(state.wake_exclusive(), WakeOutcome::DeferredToRunningPoll);
+                assert_eq!(state.park_after_poll_exclusive(), BoundaryOutcome::Requeue);
+                assert_eq!(state.wake_exclusive(), WakeOutcome::AlreadyQueued);
+            }
+            assert_eq!(state.claim_for_poll_exclusive(), ClaimOutcome::Poll);
+            assert_eq!(state.request_cancel(&epoch), CancelOutcome::Deferred);
+            assert_eq!(state.park_after_poll_exclusive(), BoundaryOutcome::Requeue);
+            assert_eq!(state.claim_for_poll_exclusive(), ClaimOutcome::Cancel);
+            assert_eq!(
+                state.park_after_poll_exclusive(),
+                BoundaryOutcome::Suspended
+            );
+            assert_eq!(state.wake_exclusive(), WakeOutcome::Enqueue);
+            assert_eq!(state.claim_for_poll_exclusive(), ClaimOutcome::Cancel);
+            assert!(state.finish_terminal());
+            assert_eq!(state.wake_exclusive(), WakeOutcome::Terminal);
+            assert_eq!(state.claim_for_poll_exclusive(), ClaimOutcome::Drop);
+            println!("rounds={count} exclusive_transitions={}", 4 * count + 8);
         }
     }
 }

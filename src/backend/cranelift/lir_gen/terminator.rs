@@ -6,6 +6,118 @@ use cranelift_codegen::ir::TrapCode;
 use willow_abi::runtime_symbols::names as rt;
 
 impl<'a, 'b> FuncGen<'a, 'b> {
+    fn emit_lir_channel_select_probe(
+        &mut self,
+        function: &LirFunction,
+        operations: &[LirSelectOp],
+        ready: &[Option<LirLocalId>],
+    ) -> bool {
+        let mut channels = Vec::new();
+        for (operation, ready) in operations.iter().zip(ready) {
+            let (channel, send) = match operation {
+                LirSelectOp::Recv { channel, .. } => (*channel, false),
+                LirSelectOp::Send { channel, .. } => (*channel, true),
+                LirSelectOp::Default => continue,
+                _ => return false,
+            };
+            channels.push((
+                channel,
+                send,
+                ready.expect("channel arm has a readiness local"),
+            ));
+        }
+        let preselected = bounded_receive_select(operations);
+        // General probes use a lease only when it removes ownership sections.
+        // The bounded receive-only path reserves only its chosen arm.
+        if channels.len() <= 2 && !preselected {
+            return false;
+        }
+        let roots_before = self.roots.gc_root_count;
+        let ptr_ty = reference_type(self.module.target_config());
+        let count = u32::try_from(channels.len()).expect("select arm count fits stack layout");
+        let roots = self.builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            count
+                .checked_mul(ptr_ty.bytes())
+                .expect("select roots fit stack layout"),
+            0,
+        ));
+        let send = (!preselected).then(|| {
+            self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                count,
+                0,
+            ))
+        });
+        let flags = (!preselected).then(|| {
+            self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                count,
+                0,
+            ))
+        });
+        for (index, &(channel, is_send, _)) in channels.iter().enumerate() {
+            let raw = self.load_lir_local(function, channel);
+            let root = self.emit_push_relocatable_root(raw);
+            let address = self.builder.ins().stack_addr(ptr_ty, root, 0);
+            self.builder.ins().stack_store(
+                ptr_ty,
+                address,
+                roots,
+                (index as u32 * ptr_ty.bytes()) as i32,
+            );
+            if let Some(send) = send {
+                let value = self.builder.ins().iconst(types::I8, i64::from(is_send));
+                self.builder
+                    .ins()
+                    .stack_store(ptr_ty, value, send, index as i32);
+            }
+        }
+        let roots_ptr = self.builder.ins().stack_addr(ptr_ty, roots, 0);
+        let count = self.builder.ins().iconst(ptr_ty, i64::from(count));
+        let selected =
+            if preselected {
+                Some(self.emit_value_runtime_call(
+                    rt::willow_channel_select_recv_probe,
+                    &[roots_ptr, count],
+                ))
+            } else {
+                let send_ptr = self.builder.ins().stack_addr(
+                    ptr_ty,
+                    send.expect("general select has send flags"),
+                    0,
+                );
+                let flags_ptr = self.builder.ins().stack_addr(
+                    ptr_ty,
+                    flags.expect("general select has readiness flags"),
+                    0,
+                );
+                self.emit_void_runtime_call(
+                    rt::willow_channel_select_probe,
+                    &[roots_ptr, send_ptr, flags_ptr, count],
+                );
+                None
+            };
+        for (index, &(_, _, ready)) in channels.iter().enumerate() {
+            let value = if let Some(selected) = selected {
+                self.builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, selected, index as i64)
+            } else {
+                self.builder.ins().stack_load(
+                    ptr_ty,
+                    types::I8,
+                    flags.expect("general select has readiness flags"),
+                    index as i32,
+                )
+            };
+            self.store_lir_local(function, ready, value);
+        }
+        self.emit_pop_roots_n(self.roots.gc_root_count - roots_before);
+        self.roots.gc_root_count = roots_before;
+        true
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "the select-instruction dispatch keeps probe, fair choice, losing-arm cleanup and commit lowering together so shared wrapper roots and generation ownership remain visible"
@@ -26,6 +138,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 operations, ready, ..
             } => {
                 self.emit_fault_site();
+                if self.emit_lir_channel_select_probe(function, operations, ready) {
+                    return;
+                }
                 for (operation, ready_local) in operations.iter().zip(ready) {
                     let Some(ready_local) = ready_local else {
                         continue;
@@ -100,8 +215,18 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
                 self.builder.switch_to_block(pick);
                 self.builder.seal_block(pick);
-                let rotation = self.emit_value_runtime_call(rt::willow_select_rotation, &[]);
-                let rank = self.builder.ins().urem(rotation, total);
+                let preselected =
+                    ready.iter().flatten().next().is_some_and(|ready| {
+                        self.suspension.lir_preselected_receives.contains(ready)
+                    });
+                let rank = if preselected {
+                    // The atomic probe already used the shared fairness seed
+                    // and published one ready flag. Never advance it twice.
+                    self.builder.ins().iconst(types::I64, 0)
+                } else {
+                    let rotation = self.emit_value_runtime_call(rt::willow_select_rotation, &[]);
+                    self.builder.ins().urem(rotation, total)
+                };
                 let mut accumulated = self.builder.ins().iconst(types::I64, 0);
                 let mut selected = self.builder.ins().iconst(types::I64, -1);
                 for (index, flag) in flags.into_iter().enumerate() {
@@ -149,40 +274,48 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 // rescanning the case list after each safepoint.
                 let roots_before = self.roots.gc_root_count;
                 let winner_root = self.emit_push_relocatable_root(winner_raw);
-                let receive_only = !operations
+                let channels: Vec<_> = operations
                     .iter()
-                    .any(|operation| matches!(operation, LirSelectOp::Send { .. }));
+                    .filter_map(|operation| match operation {
+                        LirSelectOp::Recv { channel, .. } | LirSelectOp::Send { channel, .. } => {
+                            Some(*channel)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !channels.is_empty() {
+                    let ptr_ty = reference_type(self.module.target_config());
+                    let bytes = u32::try_from(channels.len())
+                        .expect("select arm count fits stack layout")
+                        .checked_mul(ptr_ty.bytes())
+                        .expect("select roots fit stack layout");
+                    let slots = self.builder.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        bytes,
+                        0,
+                    ));
+                    for (index, channel) in channels.iter().enumerate() {
+                        let raw = self.load_lir_local(function, *channel);
+                        let root = self.emit_push_relocatable_root(raw);
+                        let address = self.builder.ins().stack_addr(ptr_ty, root, 0);
+                        self.builder.ins().stack_store(
+                            ptr_ty,
+                            address,
+                            slots,
+                            (index as u32 * ptr_ty.bytes()) as i32,
+                        );
+                    }
+                    let roots = self.builder.ins().stack_addr(ptr_ty, slots, 0);
+                    let count = self.builder.ins().iconst(ptr_ty, channels.len() as i64);
+                    let winner_raw = self.emit_reload_root(winner_root, winner_raw);
+                    self.emit_void_runtime_call(
+                        rt::willow_channel_select_cleanup_many,
+                        &[roots, count, winner_raw, direction],
+                    );
+                }
                 for operation in operations {
                     match operation {
-                        LirSelectOp::Recv { channel, .. } | LirSelectOp::Send { channel, .. } => {
-                            let winner_raw = self.emit_reload_root(winner_root, winner_raw);
-                            let channel = self.load_lir_local(function, *channel);
-                            // Exact-generation cleanup is idempotent and keeps
-                            // the winning direction even for aliased arms.
-                            // One call per arm avoids quadratic alias checks.
-                            // With no send arms, the winner has no losing send
-                            // ownership to release. Its receive commit clears
-                            // the retained claim/wait under the receive lock.
-                            let done = receive_only.then(|| {
-                                let cleanup = self.builder.create_block();
-                                let done = self.builder.create_block();
-                                let selected =
-                                    self.builder.ins().icmp(IntCC::Equal, channel, winner_raw);
-                                self.builder.ins().brif(selected, done, &[], cleanup, &[]);
-                                self.builder.switch_to_block(cleanup);
-                                self.builder.seal_block(cleanup);
-                                done
-                            });
-                            self.emit_void_runtime_call(
-                                rt::willow_channel_select_cleanup,
-                                &[channel, winner_raw, direction],
-                            );
-                            if let Some(done) = done {
-                                self.builder.ins().jump(done, &[]);
-                                self.builder.switch_to_block(done);
-                                self.builder.seal_block(done);
-                            }
-                        }
+                        LirSelectOp::Recv { .. } | LirSelectOp::Send { .. } => {}
                         LirSelectOp::Join { task, .. } => {
                             let task = self.load_lir_local(function, *task);
                             let id = self.builder.ins().load(
@@ -644,8 +777,11 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                         self.diagnostics.lir_reference_scopes = references;
                         self.diagnostics.callstack_frame_depth = depth;
                     }
-                    if task_stack_boundary(value)
-                        && let Some((suspends, frame)) = coop.as_mut()
+                    if resolved_task_stack_boundary(
+                        value,
+                        self.known_modules,
+                        self.builtin_module_aliases,
+                    ) && let Some((suspends, frame)) = coop.as_mut()
                     {
                         let symbol = task_boundary_symbol(function, block.id.0, inst_index);
                         self.emit_task_boundary(Some(value), &symbol, suspends, *frame);

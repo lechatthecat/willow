@@ -182,6 +182,10 @@ fn satb_deleted_subgraph_survives_then_dies_in_the_next_epoch() {
 /// Exercise real container mutations before any snapshot graph is scanned.
 /// No root/new-edge publication can keep the overwritten object alive here.
 pub(super) fn assert_satb_mutation_retains(old: *mut u8, mutation: impl FnOnce()) {
+    assert_satb_mutations_retain(&[old], mutation);
+}
+
+fn assert_satb_mutations_retain(old: &[*mut u8], mutation: impl FnOnce()) {
     let _elected = cycle_wait::CollectorGuard::try_acquire().expect("test owns collector election");
     let cycle = {
         let mut state = runtime().heap.lock().unwrap();
@@ -208,7 +212,9 @@ pub(super) fn assert_satb_mutation_retains(old: *mut u8, mutation: impl FnOnce()
         },
     );
     cycle.drain(usize::MAX);
-    assert!(cycle.is_marked(old as usize), "deleted edge was not traced");
+    for &old in old {
+        assert!(cycle.is_marked(old as usize), "deleted edge was not traced");
+    }
     assert!(cycle.queue.snapshot().is_drained());
     // Inline descendants and bounded batches can share a queue job. Verify
     // unique tracing by byte accounting rather than requiring one job/object.
@@ -229,6 +235,41 @@ pub(super) fn assert_satb_mutation_retains(old: *mut u8, mutation: impl FnOnce()
         .store(0, Ordering::Release);
     marking::set_concurrent_cycle(&mut runtime().heap.lock().unwrap(), None);
     assert_eq!(cycle.queue.end_epoch(), 0);
+}
+
+#[test]
+fn quiescent_runtime_root_batch_preserves_every_satb_edge() {
+    let _runtime = isolated_runtime();
+    for count in [1, 16, 256] {
+        let owner = crate::runtime::current();
+        let roots: Vec<_> = (0..count)
+            .map(|_| {
+                // SAFETY: The scalar object has one initialized, non-reference payload word.
+                let object = unsafe { allocate_old_in(owner, 0, 0, 8, 0) };
+                // SAFETY: This fresh live allocation reserves one aligned word.
+                unsafe {
+                    object.cast::<u64>().write(0);
+                }
+                root::add_task_frame_root_in(owner, object);
+                object
+            })
+            .collect();
+        let before = runtime_root_count();
+        let mut batch = roots.clone();
+        let released = std::cell::Cell::new(0);
+        assert_satb_mutations_retain(&roots, || {
+            root::remove_runtime_roots_in(
+                owner,
+                &mut batch,
+                |root| *root as usize,
+                |_| {
+                    released.set(released.get() + 1);
+                },
+            );
+        });
+        assert_eq!(released.get(), count);
+        assert_eq!(runtime_root_count(), before - count);
+    }
 }
 
 /// Count only the actual mutation under active marking, excluding setup stores.

@@ -9516,3 +9516,79 @@ fn root_alias_gc_free_copies_defer_to_representation_checked_lifetimes() {
     }
     assert_eq!(reads, 1);
 }
+
+#[test]
+fn resolved_namespace_boundaries_preserve_waiting_and_user_calls() {
+    let (_, function) =
+        planned_fixture("import std::time; fn probe() -> i64 { return time::now_ns(); }");
+    let value = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .find_map(|inst| match inst {
+            LirInst::Compute {
+                value: value @ crate::ir::lowered::LirRvalue::StaticCall { .. },
+                ..
+            } => Some(value.clone()),
+            _ => None,
+        })
+        .expect("resolved clock call");
+    let mut known = ModuleSymbols::default();
+    let mut aliases = HashMap::new();
+    let classify = |value: &crate::ir::lowered::LirRvalue,
+                    known: &ModuleSymbols,
+                    aliases: &HashMap<String, String>| {
+        resolved_task_stack_boundary(value, known, aliases)
+    };
+    assert!(!classify(&value, &known, &aliases));
+    let mut aliased = value.clone();
+    if let crate::ir::lowered::LirRvalue::StaticCall { class, .. } = &mut aliased {
+        *class = TypeId::from_source_name("clock");
+    }
+    assert!(classify(&aliased, &known, &aliases), "unresolved alias");
+    aliases.insert("clock".to_owned(), "time".to_owned());
+    assert!(!classify(&aliased, &known, &aliases));
+    known.insert("time".to_owned(), "user_time__".to_owned());
+    assert!(
+        classify(&value, &known, &aliases),
+        "user module takes precedence"
+    );
+    assert!(
+        !classify(&aliased, &known, &aliases),
+        "independent access path"
+    );
+    known.insert("clock".to_owned(), "user_clock__".to_owned());
+    assert!(classify(&aliased, &known, &aliases));
+    let known = ModuleSymbols::default();
+    let aliases = HashMap::new();
+    for (module, method, boundary) in [
+        ("time", "now_ns", false),
+        ("time", "unknown", true),
+        ("unknown", "now_ns", true),
+        ("env", "args_len", false),
+        ("env", "program_name", false),
+        ("env", "arg", false),
+        ("path", "join", false),
+        ("path", "is_absolute", false),
+        ("fs", "read_to_string", true),
+        ("fs", "exists", true),
+        // map constructs a task; its mapper runs only when that task is polled.
+        ("parallel", "map", false),
+    ] {
+        let mut call = value.clone();
+        if let crate::ir::lowered::LirRvalue::StaticCall {
+            class,
+            method: name,
+            ..
+        } = &mut call
+        {
+            *class = TypeId::from_source_name(module);
+            *name = method.to_owned();
+        }
+        assert_eq!(
+            classify(&call, &known, &aliases),
+            boundary,
+            "{module}::{method}"
+        );
+    }
+}

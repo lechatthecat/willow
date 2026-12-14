@@ -148,6 +148,13 @@ impl Fixture {
         // SAFETY: The test controls its isolated runtime at this reset boundary; no other
         // mutator or subsequent access relies on the discarded heap.
         unsafe { reset_internal() };
+        // Heap reset preserves the runtime's observation storage. Start each
+        // fixture's exact operation counts at its own sequence point.
+        owner.gc.publication.frame_slots.observe(|counts| {
+            for count in counts {
+                count.store(0, Ordering::Relaxed);
+            }
+        });
         willow_gc_register_mutator();
         run_as(owner, TASK_A);
         Self { owner, arc }

@@ -426,9 +426,30 @@ impl WorkerConfiguration {
     }
 
     #[cfg(test)]
+    pub(crate) fn override_for_test(&self, workers: usize) -> WorkerOverrideLease<'_> {
+        WorkerOverrideLease {
+            owner: self,
+            previous: self.replace_override(workers),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn single_worker(&self) -> SingleWorkerLease<'_> {
         self.single_worker_leases.fetch_add(1, Ordering::AcqRel);
         SingleWorkerLease { owner: self }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct WorkerOverrideLease<'a> {
+    owner: &'a WorkerConfiguration,
+    previous: usize,
+}
+
+#[cfg(test)]
+impl Drop for WorkerOverrideLease<'_> {
+    fn drop(&mut self) {
+        self.owner.replace_override(self.previous);
     }
 }
 
@@ -513,5 +534,24 @@ mod tests {
         assert_eq!(runtime.workers.effective().active_workers(), 8);
         assert_eq!(runtime.workers.replace_override(old), 8);
         assert_eq!(runtime.workers.effective().active_workers(), 4);
+    }
+
+    #[test]
+    fn worker_override_restores_its_owner_after_nested_unwind() {
+        let first = Runtime::new(four_workers);
+        let second = Runtime::new(eight_workers);
+        let override_first = first.workers.override_for_test(16);
+        let unwind = std::panic::catch_unwind(|| {
+            let _nested = first.workers.override_for_test(32);
+            let _other = second.workers.override_for_test(2);
+            assert_eq!(first.workers.effective().active_workers(), 32);
+            assert_eq!(second.workers.effective().active_workers(), 2);
+            panic!("restore both owner-scoped overrides");
+        });
+        assert!(unwind.is_err());
+        assert_eq!(first.workers.effective().active_workers(), 16);
+        assert_eq!(second.workers.effective().active_workers(), 8);
+        drop(override_first);
+        assert_eq!(first.workers.effective().active_workers(), 4);
     }
 }

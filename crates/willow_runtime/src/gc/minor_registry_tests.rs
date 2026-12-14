@@ -348,3 +348,21 @@ fn minor_registry_derived_drop_metadata_refreshes_and_generation_wraps() {
     // or subsequent access relies on the discarded heap.
     unsafe { reset_internal() };
 }
+
+#[test]
+fn clearing_hook_registry_resets_fast_range_without_invalidating_captured_epoch() {
+    let gc = GcRuntime::default();
+    // SAFETY: This detached collector has no objects; the hook reads no payload.
+    unsafe { register_hooks_in(&gc, 41001, trace_a, None, None, false) };
+    assert_eq!(trace_type_range_in(&gc), (41001, 41001));
+    let captured = minor_registry_snapshot_in(&gc);
+    clear_hook_registries_in(&gc);
+    let (min, max) = trace_type_range_in(&gc);
+    assert!(min > max);
+    assert!(minor_registry_snapshot_in(&gc).trace.is_empty());
+    assert!(captured.trace_hook(41001).is_some());
+    // SAFETY: As above, the private registry has no object consumers.
+    unsafe { register_hooks_in(&gc, 73, trace_b, None, None, false) };
+    assert_eq!(trace_type_range_in(&gc), (73, 73));
+    assert!(minor_registry_snapshot_in(&gc).trace_hook(73).is_some());
+}

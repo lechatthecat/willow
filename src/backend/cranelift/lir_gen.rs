@@ -94,6 +94,18 @@ std::thread_local! {
 mod rvalue;
 mod terminator;
 
+fn bounded_receive_select(operations: &[LirSelectOp]) -> bool {
+    let mut receives = 0;
+    for operation in operations {
+        match operation {
+            LirSelectOp::Recv { .. } => receives += 1,
+            LirSelectOp::Default => {}
+            _ => return false,
+        }
+    }
+    (2..=4).contains(&receives)
+}
+
 /// Immutable function layout shared by a block's emission.
 struct LirBlockLayout<'a> {
     function: &'a LirFunction,
@@ -763,6 +775,26 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let outer_nonnegative = std::mem::replace(&mut self.reuse.lir_nonnegative, proof);
         let outer_confined_maps = self.suspension.lir_confined_maps;
         self.suspension.lir_confined_maps = super::local_maps::confined_scalar_maps(f);
+        // Index each eligible probe once, independently of block emission
+        // order. Readiness locals uniquely identify its later fair-pick node.
+        let preselected = f
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instrs)
+            .filter_map(|inst| {
+                if let LirInst::SelectProbe {
+                    operations, ready, ..
+                } = inst
+                    && bounded_receive_select(operations)
+                {
+                    ready.iter().flatten().next().copied()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let outer_preselected =
+            std::mem::replace(&mut self.suspension.lir_preselected_receives, preselected);
         let incoming_frames =
             lir_call_frame_entries(f, |method| self.flat_method_frame_enabled(method))
                 .expect("validated method preparation frames");
@@ -1343,6 +1375,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         // after the LIR body. It seals all blocks once that ABI edge exists.
         self.locals.terminated = true;
         self.suspension.lir_confined_maps = outer_confined_maps;
+        self.suspension.lir_preselected_receives = outer_preselected;
         self.reuse.lir_nonnegative = outer_nonnegative;
         self.reuse.array_backedge = outer_backedge;
         self.reuse.loop_poll = outer_loop_poll;
@@ -1839,6 +1872,29 @@ pub(super) fn task_boundary_locals(
                 && seen.insert(*id)
         })
         .collect()
+}
+
+/// Resolve namespace calls exactly as emission does. A builtin leaf does not
+/// need a resumable native stack merely because its source spelling uses `::`.
+/// Unknown and user module calls retain the conservative classification.
+pub(super) fn resolved_task_stack_boundary(
+    value: &crate::ir::lowered::LirRvalue,
+    known_modules: &ModuleSymbols,
+    builtin_module_aliases: &HashMap<String, String>,
+) -> bool {
+    use crate::ir::lowered::LirRvalue as R;
+    use willow_abi::RuntimeEffects as E;
+    if let R::StaticCall { class, method, .. } = value
+        && let Some(entry) =
+            namespace_builtin_call(known_modules, builtin_module_aliases, &class.name(), method)
+    {
+        return willow_abi::runtime_symbol(entry.runtime).is_none_or(|symbol| {
+            symbol
+                .effects
+                .intersects(E::MAY_BLOCK.union(E::MAY_SUSPEND).union(E::MAY_PREEMPT))
+        });
+    }
+    task_stack_boundary(value)
 }
 
 pub(super) fn task_stack_boundary(value: &crate::ir::lowered::LirRvalue) -> bool {

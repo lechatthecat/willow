@@ -489,6 +489,19 @@ fn future_pointer_and_scalar_payloads_have_distinct_signatures() {
 
 #[test]
 fn channel_pointer_and_scalar_payloads_have_distinct_signatures() {
+    let _: unsafe extern "C" fn(*const *mut *mut c_void, *const u8, *mut u8, usize) =
+        channel::willow_channel_select_probe;
+    assert_schema("willow_channel_select_probe", &[Ptr, Ptr, Ptr, Ptr], None);
+    let _: unsafe extern "C" fn(*const *mut *mut c_void, usize) -> i64 =
+        channel::willow_channel_select_recv_probe;
+    assert_schema("willow_channel_select_recv_probe", &[Ptr, Ptr], Some(I64));
+    let _: unsafe extern "C" fn(*const *mut *mut c_void, usize, *mut c_void, i64) =
+        channel::willow_channel_select_cleanup_many;
+    assert_schema(
+        "willow_channel_select_cleanup_many",
+        &[Ptr, Ptr, Ptr, I64],
+        None,
+    );
     let _: extern "C" fn(i64, i64) -> *mut c_void = channel::willow_channel_new_bounded;
     let _: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32 =
         channel::willow_channel_try_send_ptr;

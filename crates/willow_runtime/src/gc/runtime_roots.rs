@@ -51,6 +51,18 @@ impl Roots {
                 .expect("swap-removed root retains the moved address index") = index;
         }
     }
+
+    fn remove_owner(&mut self, root: usize) {
+        if let Some(&index) = self.indices.get(&root)
+            && self.entries[index].1 > 0
+        {
+            if self.entries[index].1 > 1 {
+                self.entries[index].1 -= 1;
+            } else {
+                self.remove_entry(root, index);
+            }
+        }
+    }
 }
 
 /// Reference-counted roots owned by runtime structures. Each object belongs to
@@ -107,13 +119,48 @@ impl RuntimeRootSet {
         let root = object as usize;
         super::mutator_log::count_shared_lock();
         let mut roots = willow_abi::sync::recover_lock(self.shards[Self::shard_index(root)].lock());
-        if let Some(&index) = roots.indices.get(&root)
-            && roots.entries[index].1 > 0
-        {
-            if roots.entries[index].1 > 1 {
-                roots.entries[index].1 -= 1;
-            } else {
-                roots.remove_entry(root, index);
+        roots.remove_owner(root);
+    }
+
+    /// Counting partition uses the caller's retired-root storage. Each entry
+    /// is placed once; no root allocation or comparison sort is needed, and
+    /// each occupied shard is acquired once regardless of release batch size.
+    pub(super) fn remove_many<T>(
+        &self,
+        entries: &mut [T],
+        address: impl Fn(&T) -> usize,
+        removed: impl Fn(&T),
+    ) {
+        use crate::observation::{Event, record};
+        let mut counts = [0; SHARD_COUNT];
+        for entry in entries.iter() {
+            counts[Self::shard_index(address(entry))] += 1;
+            record(Event::RuntimeRootBatchVisits, 1);
+        }
+        let mut starts = [0; SHARD_COUNT];
+        for shard in 1..SHARD_COUNT {
+            starts[shard] = starts[shard - 1] + counts[shard - 1];
+        }
+        let mut next = starts;
+        for shard in 0..SHARD_COUNT {
+            while next[shard] < starts[shard] + counts[shard] {
+                let destination = Self::shard_index(address(&entries[next[shard]]));
+                entries.swap(next[shard], next[destination]);
+                next[destination] += 1;
+                record(Event::RuntimeRootBatchVisits, 1);
+            }
+        }
+        for shard in 0..SHARD_COUNT {
+            if counts[shard] == 0 {
+                continue;
+            }
+            super::mutator_log::count_shared_lock();
+            record(Event::RuntimeRootBatchLocks, 1);
+            let mut roots = willow_abi::sync::recover_lock(self.shards[shard].lock());
+            for entry in &entries[starts[shard]..starts[shard] + counts[shard]] {
+                roots.remove_owner(address(entry));
+                removed(entry);
+                record(Event::RuntimeRootBatchVisits, 1);
             }
         }
     }
@@ -251,6 +298,57 @@ impl RuntimeRootSet {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn quiescent_root_batch_preserves_counts_pending_scans_and_linear_partition() {
+        let _runtime = crate::gc::isolated_runtime();
+        use crate::observation::{Counter, Event};
+        for count in [0, 1, 16, 256, 4096] {
+            let roots = RuntimeRootSet::default();
+            let addresses: Vec<_> = (1..=count).map(|i| i * 4096 + 16).collect();
+            for &address in &addresses {
+                roots.add_pending(address as *mut u8);
+                roots.add(address as *mut u8);
+            }
+            let mut batch: Vec<_> = addresses.iter().rev().copied().collect();
+            let visits = Counter(Event::RuntimeRootBatchVisits).get();
+            let locks = Counter(Event::RuntimeRootBatchLocks).get();
+            roots.remove_many(&mut batch, |address| *address, |_| {});
+            assert_eq!(
+                Counter(Event::RuntimeRootBatchVisits).get() - visits,
+                3 * count
+            );
+            let shards: std::collections::HashSet<_> = addresses
+                .iter()
+                .map(|&address| RuntimeRootSet::shard_index(address))
+                .collect();
+            assert_eq!(
+                Counter(Event::RuntimeRootBatchLocks).get() - locks,
+                shards.len()
+            );
+            assert_eq!(roots.len(), count, "each root retains its second owner");
+            let mut removals: Vec<_> = addresses.iter().chain(&addresses).copied().collect();
+            roots.remove_many(&mut removals, |address| *address, |_| {});
+            assert_eq!(
+                roots.len(),
+                0,
+                "duplicate removals do not create negative roots"
+            );
+            assert_eq!(roots.net(), 0);
+            let mut pending = Vec::new();
+            roots.drain_pending(|address| pending.push(address));
+            pending.sort_unstable();
+            assert_eq!(
+                pending, addresses,
+                "initial-child scan obligations survive removal"
+            );
+            println!(
+                "released_roots={count} partition_visits={} root_shard_locks={}",
+                3 * count,
+                shards.len()
+            );
+        }
+    }
 
     #[test]
     fn pending_owners_survive_root_removal_until_scan_or_reclamation() {

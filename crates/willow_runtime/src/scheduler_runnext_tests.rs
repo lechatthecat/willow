@@ -33,6 +33,37 @@ fn runnext_backlog_uses_fifo_without_replacing_slot() {
 }
 
 #[test]
+fn runnext_empty_slot_accepts_a_partner_without_scanning_the_backlog() {
+    let _runtime = crate::gc::isolated_runtime();
+    for count in [1, 16, 256, 4096] {
+        let queues = RunQueues::new(1);
+        as_owner(&queues, 0, || {
+            for id in 1..=count {
+                queues.push_local(0, id);
+            }
+            for turn in 0..count {
+                queues.push_channel_wake(count + turn + 1, true);
+                assert_eq!(queues.locals[0].len.load(Ordering::Acquire), count as usize);
+                assert_eq!(queues.pop_runnext(0), Some(count + turn + 1));
+                assert_eq!(queues.len(), count as usize);
+            }
+            for id in 1..=count {
+                assert_eq!(queues.pop_for_worker(0), Some(id));
+            }
+            assert_eq!(queues.len(), 0);
+            let metrics = queues.metrics_snapshot();
+            assert_eq!(metrics.local_pushes, 2 * count);
+            assert_eq!(metrics.local_pop_hits, 2 * count);
+            assert_eq!(metrics.steal_attempts, 0);
+            println!(
+                "backlog={count} handoffs={count} local_operations={}",
+                4 * count
+            );
+        });
+    }
+}
+
+#[test]
 fn runnext_thief_takes_ordinary_lanes_before_slot() {
     let _runtime = crate::gc::isolated_runtime();
     let queues = RunQueues::new(2);
@@ -455,4 +486,193 @@ fn runnext_multi_channel_wait_preserves_normal_batching() {
     willow_sched_cancel(id);
     willow_sched_run();
     assert_eq!(global_run_queues().len(), 0);
+}
+
+#[test]
+fn shared_control_complete_waited_exchange_has_one_task_shard_section() {
+    let _runtime = crate::gc::isolated_runtime();
+    let _single = single_worker_for_test();
+    for exchanges in [1, 16, 256, 4096] {
+        reset_global_scheduler_for_test();
+        let raw = willow_channel_new_bounded(0, 1);
+        let root = crate::gc::GcRootHandle::new(raw.cast());
+        let frame = crate::async_frame::willow_async_frame_alloc(0, 0).cast();
+        // SAFETY: The callback does not access the live runtime-allocated frame.
+        let id = unsafe { willow_sched_spawn_cooperative(ready, frame) } as u64;
+        assert_eq!(claim_global_ready_for_worker(0, None).unwrap().0, id);
+        let control = current_channel_control(id).unwrap();
+        let tasks = global_task_table();
+        let before = tasks.lock_observation.current();
+        let links_before =
+            crate::observation::Counter(crate::observation::Event::ChannelOwnershipLocks).get();
+        let channel_before =
+            crate::observation::Counter(crate::observation::Event::ChannelStateLocks).get();
+        for value in 0..exchanges {
+            // SAFETY: The root retains this integer channel throughout the exchange.
+            assert_eq!(unsafe { willow_channel_recv_ready(root.load().cast()) }, 0);
+            finish_global_poll_boundary(id, GlobalPollBoundary::Pending);
+            set_current_task(None);
+            // SAFETY: The rooted channel stores integer values.
+            unsafe { willow_channel_send_i64(root.load().cast(), value) };
+            assert_eq!(claim_global_ready_for_worker(0, None).unwrap().0, id);
+            // SAFETY: The reservation is published and the channel remains rooted.
+            assert_eq!(
+                // SAFETY: The reservation and rooted integer channel remain live.
+                unsafe { willow_channel_recv_i64(root.load().cast()) },
+                value
+            );
+        }
+        let shards = tasks.lock_observation.current() - before;
+        let links = crate::observation::Counter(crate::observation::Event::ChannelOwnershipLocks)
+            .get()
+            - links_before;
+        assert_eq!(shards, exchanges as usize);
+        assert_eq!(links, 2 * exchanges as usize);
+        assert_eq!(
+            crate::observation::Counter(crate::observation::Event::ChannelStateLocks).get()
+                - channel_before,
+            3 * exchanges as usize,
+        );
+        assert_eq!(control.channel_ownership().wait_channels().len(), 0);
+        println!(
+            "exchanges={exchanges} shard_sections={shards} ownership_sections={links} channel_sections={}",
+            3 * exchanges
+        );
+        with_global(|sched| sched.complete(id));
+        set_current_task(None);
+    }
+}
+
+#[test]
+fn shared_control_cancel_and_terminal_wake_never_duplicate_queue_tokens() {
+    let _runtime = crate::gc::isolated_runtime();
+    let _single = single_worker_for_test();
+    reset_global_scheduler_for_test();
+    let frame = crate::async_frame::willow_async_frame_alloc(0, 0).cast();
+    // SAFETY: The callback accepts this live frame without dereferencing it.
+    let id = unsafe { willow_sched_spawn_cooperative(ready, frame) } as u64;
+    assert_eq!(claim_global_ready_for_worker(0, None).unwrap().0, id);
+    let control = current_channel_control(id).unwrap();
+    finish_global_poll_boundary(id, GlobalPollBoundary::Pending);
+    set_current_task(None);
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let control = &control;
+        let barrier = &barrier;
+        let wake = scope.spawn(crate::runtime::serving(move || {
+            barrier.wait();
+            wake_channel_control(control)
+        }));
+        barrier.wait();
+        willow_sched_cancel(id);
+        wake.join().unwrap();
+    });
+    assert_eq!(global_run_queues().len(), 1);
+    assert!(claim_global_ready_for_worker(0, None).is_none());
+    assert!(!wake_channel_control(&control));
+    assert_eq!(global_run_queues().len(), 0);
+    assert_eq!(control.channel_ownership().wait_channels().len(), 0);
+}
+
+#[test]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(
+        target_os = "macos",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_env = "msvc", target_arch = "x86_64")
+))]
+fn shared_control_boundary_publishes_a_stack_acquired_after_claim() {
+    let _runtime = crate::gc::isolated_runtime();
+    let _single = single_worker_for_test();
+    reset_global_scheduler_for_test();
+    let frame = crate::async_frame::willow_async_frame_alloc(0, 0).cast();
+    // SAFETY: The callback accepts the retained frame without accessing its storage.
+    let id = unsafe { willow_sched_spawn_cooperative(ready, frame) } as u64;
+    assert_eq!(claim_global_ready_for_worker(0, None).unwrap().0, id);
+    let stack = crate::native_stack::NativeStack::acquire(ready, frame);
+    CURRENT_EXECUTION.with(|slot| {
+        let mut current = slot.borrow_mut();
+        assert!(current.fast_boundary);
+        current.stack = Some(stack);
+    });
+    finish_global_poll_boundary(id, GlobalPollBoundary::Pending);
+    assert!(
+        global_task_table()
+            .with(id, |task| task.native_stack.is_some())
+            .unwrap()
+    );
+    CURRENT_EXECUTION.with(|slot| assert!(slot.borrow().stack.is_none()));
+    set_current_task(None);
+    with_global(|sched| sched.complete(id));
+}
+
+unsafe extern "C" fn shared_control_cleanup(_: *mut c_void) {}
+
+#[test]
+fn shared_control_cancellation_claim_discards_the_previous_timer_identity() {
+    let _runtime = crate::gc::isolated_runtime();
+    let _single = single_worker_for_test();
+    reset_global_scheduler_for_test();
+    let frame = crate::async_frame::willow_async_frame_alloc(0, 0).cast();
+    // SAFETY: Both callbacks accept the retained frame without reading its storage.
+    let id = unsafe {
+        spawn_global_task_initialized_inner(
+            ready,
+            frame,
+            Some(shared_control_cleanup),
+            |_| {},
+            true,
+            false,
+        )
+    };
+    assert_eq!(claim_global_ready_for_worker(0, None).unwrap().0, id);
+    let control = current_channel_control(id).unwrap();
+    let old = Instant::now();
+    global_task_table().with_mut(id, |task| task.wake_deadline = Some(old));
+    finish_global_poll_boundary(id, GlobalPollBoundary::Pending);
+    set_current_task(None);
+    assert!(wake_channel_control(&control));
+    willow_sched_cancel(id);
+    assert_eq!(claim_global_ready_for_worker(0, None).unwrap().0, id);
+    assert_eq!(control.task_state.lifecycle(), TaskLifecycle::Cancelling);
+    assert!(
+        global_task_table()
+            .with(id, |task| task.wake_deadline.is_none())
+            .unwrap()
+    );
+    finish_global_poll_boundary(id, GlobalPollBoundary::Pending);
+    set_current_task(None);
+    assert!(!timer_entry_is_current(
+        global_task_table(),
+        TimerWake {
+            task_id: id,
+            deadline: old
+        }
+    ));
+    with_global(|sched| sched.complete(id));
+}
+
+#[test]
+fn shared_control_current_handle_rejects_an_aliased_numeric_id() {
+    let _runtime = crate::gc::isolated_runtime();
+    let _single = single_worker_for_test();
+    reset_global_scheduler_for_test();
+    let frame = crate::async_frame::willow_async_frame_alloc(0, 0).cast();
+    // SAFETY: The callback accepts the retained frame without reading its storage.
+    let id = unsafe { willow_sched_spawn_cooperative(ready, frame) } as u64;
+    assert_eq!(claim_global_ready_for_worker(0, None).unwrap().0, id);
+    let actual = current_channel_control(id).unwrap();
+    let alias = Arc::new(crate::panic_context::PanicContext::new(id));
+    let old = crate::panic_context::replace_current_context(Some(alias));
+    assert!(current_channel_control(id).is_none());
+    crate::panic_context::replace_current_context(old);
+    assert!(Arc::ptr_eq(&current_channel_control(id).unwrap(), &actual));
+    with_global(|sched| sched.complete(id));
+    set_current_task(None);
 }

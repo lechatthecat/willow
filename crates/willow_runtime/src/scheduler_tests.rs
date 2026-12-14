@@ -7287,3 +7287,80 @@ fn private_runtime_drop_joins_live_workers_before_reclaiming_collector_storage()
 // Actual channel registrations exercise terminal cleanup before retirement.
 #[path = "scheduler_frame_terminal_tests.rs"]
 mod frame_terminal;
+
+#[test]
+fn completion_watch_ignores_unrelated_completions_without_task_table_lookups() {
+    let _runtime = isolated_runtime();
+    for count in [1, 16, 256, 4096] {
+        let tasks = ShardedTaskTable::new();
+        tasks.insert(1, RuntimeTask::new(1));
+        let shared = SharedTargetCheck::default();
+        let mut watchers: Vec<_> = (0..8)
+            .map(|_| TargetWatch::new_in(&tasks, Some(1), Some(&shared)))
+            .collect();
+        for id in 2..=count + 1 {
+            let task = RuntimeTask::new(id);
+            assert!(task.state.claim_queue_slot());
+            assert_eq!(task.state.claim_for_poll(), ClaimOutcome::Poll);
+            tasks.insert(id, task);
+            assert!(
+                tasks
+                    .finish_terminal_and_remove(
+                        id,
+                        crate::async_frame::WILLOW_FRAME_STATUS_COMPLETED
+                    )
+                    .is_some()
+            );
+            let before = tasks.lock_observation.current();
+            for watch in &mut watchers {
+                assert!(!watch.is_done());
+            }
+            assert_eq!(tasks.lock_observation.current(), before);
+        }
+        let task = tasks.remove(1).unwrap();
+        for watch in &mut watchers {
+            assert!(watch.is_done());
+        }
+        drop(task);
+        println!(
+            "unrelated_completions={count} watch_queries={} query_shard_locks=0",
+            8 * count
+        );
+    }
+}
+
+#[test]
+fn completion_watch_waits_for_frame_result_publication() {
+    let _runtime = isolated_runtime();
+    for status in [
+        crate::async_frame::WILLOW_FRAME_STATUS_COMPLETED,
+        crate::async_frame::WILLOW_FRAME_STATUS_CANCELLED,
+        crate::async_frame::WILLOW_FRAME_STATUS_PANICKED,
+    ] {
+        let tasks = ShardedTaskTable::new();
+        let mut frame = status_frame();
+        let mut task = RuntimeTask::new(1);
+        task.frame = frame_ptr(&mut frame);
+        assert!(task.state.claim_queue_slot());
+        assert_eq!(task.state.claim_for_poll(), ClaimOutcome::Poll);
+        tasks.insert(1, task);
+        let mut watch = TargetWatch::new_in(&tasks, Some(1), None);
+        assert!(!watch.is_done());
+        assert!(
+            tasks
+                .finish_terminal_and_remove_after(1, status, || {
+                    assert!(
+                        !watch.is_done(),
+                        "state transition alone must not publish completion"
+                    );
+                    assert_eq!(
+                        terminal_of(&mut frame),
+                        crate::async_frame::WILLOW_FRAME_STATUS_PENDING
+                    );
+                })
+                .is_some()
+        );
+        assert!(watch.is_done());
+        assert_eq!(terminal_of(&mut frame), status);
+    }
+}

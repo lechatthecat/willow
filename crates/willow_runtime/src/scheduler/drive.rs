@@ -365,21 +365,25 @@ fn release_quiescent_frame_roots_slow(
 ) {
     let retirements = &components.retirements;
     let bound = retirements.reclaim.release_bound();
-    let frames = retirements.take_quiescent_frames(bound, &components.frame_roots);
+    let mut frames = retirements.take_quiescent_frames(bound, &components.frame_roots);
     #[cfg(test)]
     retirements
         .released_below
         .fetch_max(bound, Ordering::SeqCst);
-    for retired in frames {
-        crate::gc::remove_runtime_root_in(owner, retired.frame as *mut u8);
-        owner.frame_lifetime.record_with_sweep(
-            crate::frame_lifetime::FrameEventKind::SchedulerRootReleased,
-            retired.frame,
-            retired.tag,
-            0,
-            0,
-        );
-    }
+    crate::gc::remove_runtime_roots_in(
+        owner,
+        &mut frames,
+        |retired| retired.frame,
+        |retired| {
+            owner.frame_lifetime.record_with_sweep(
+                crate::frame_lifetime::FrameEventKind::SchedulerRootReleased,
+                retired.frame,
+                retired.tag,
+                0,
+                0,
+            );
+        },
+    );
 }
 
 #[derive(Debug)]
@@ -409,14 +413,9 @@ pub(super) struct ParallelRunState {
     pub(super) slots: Option<Arc<execution_slots::ExecutionSlots>>,
 }
 
-/// One look at the drive target per terminal epoch for the whole pool. Every completion
-/// advances the epoch, and without this
-/// every worker would lock the target's shard after every completion.
+/// A completed target ends every watcher of the same drive.
 #[derive(Debug, Default)]
 pub(super) struct SharedTargetCheck {
-    /// One past the highest epoch some worker has claimed to check; 0 before
-    /// any check.
-    pub(super) checked: AtomicU64,
     /// Set once a check found the target done. Final.
     pub(super) done: AtomicBool,
 }
@@ -971,20 +970,13 @@ pub(super) fn target_is_done_in(tasks: &ShardedTaskTable, target: Option<Runtime
         .unwrap_or(false)
 }
 
-/// Per-loop view of `target_is_done` that locks the target's shard only after
-/// the task table's terminal epoch moves.
-///
-/// Every worker of a drive asks on every iteration. Before, each question
-/// locked the one shard holding the target, so the workers contended on it.
-/// A target is done once its record is `Terminal` or gone, and both are
-/// final, so a done answer is cached; a live answer holds only until the
-/// epoch advances. The pool workers of one drive share one look per epoch
-/// through [`SharedTargetCheck`].
+/// Retain the target's stable execution context once. Unrelated completions
+/// cannot invalidate it or cause target-shard contention across pool workers.
+/// Its release marker follows frame result publication, never just the state
+/// transition that precedes it. The retained context contains no frame pointer.
 pub(super) struct TargetWatch<'a> {
-    pub(super) tasks: &'a ShardedTaskTable,
-    pub(super) target: Option<RuntimeTaskId>,
+    completion: Option<Arc<crate::panic_context::PanicContext>>,
     pub(super) shared: Option<&'a SharedTargetCheck>,
-    pub(super) checked_at: Option<u64>,
     pub(super) done: bool,
 }
 
@@ -1002,44 +994,24 @@ impl<'a> TargetWatch<'a> {
         target: Option<RuntimeTaskId>,
         shared: Option<&'a SharedTargetCheck>,
     ) -> Self {
+        let completion = target.and_then(|id| tasks.with(id, RuntimeTask::panic_context));
         Self {
-            tasks,
-            target,
+            done: target.is_some() && completion.is_none(),
+            completion,
             shared,
-            checked_at: None,
-            done: false,
         }
     }
 
     pub(super) fn is_done(&mut self) -> bool {
-        if self.done || self.target.is_none() {
-            return self.done;
+        if !self.done {
+            self.done = self
+                .shared
+                .is_some_and(|shared| shared.done.load(Ordering::Acquire))
+                || self
+                    .completion
+                    .as_ref()
+                    .is_some_and(|context| context.task_completed());
         }
-        if let Some(shared) = self.shared
-            && shared.done.load(Ordering::Acquire)
-        {
-            self.done = true;
-            return true;
-        }
-        // Read the epoch BEFORE the state: a transition after this read
-        // advances the epoch past it, so a later call looks again.
-        let epoch = self.tasks.terminal_epoch();
-        if self.checked_at == Some(epoch) {
-            return false;
-        }
-        self.checked_at = Some(epoch);
-        if let Some(shared) = self.shared {
-            // Only the worker that raises `checked` past this epoch looks. A
-            // worker that raised it further read a later epoch, so its look
-            // also follows every transition this epoch covers.
-            let claim = epoch + 1;
-            if shared.checked.load(Ordering::Relaxed) >= claim
-                || shared.checked.fetch_max(claim, Ordering::Relaxed) >= claim
-            {
-                return false;
-            }
-        }
-        self.done = target_is_done_in(self.tasks, self.target);
         if self.done
             && let Some(shared) = self.shared
         {
@@ -1125,7 +1097,85 @@ pub(super) fn claim_ready_for_worker_in(
     shared: Option<&ParallelRunState>,
 ) -> Option<(RuntimeTaskId, ClaimedTaskWork)> {
     let scope = crate::preempt::HandoffScope::enter();
-    claim_ready_with_handoff(services, worker, shared, &scope)
+    claim_ready_with_handoff(
+        services,
+        worker,
+        shared,
+        &scope,
+        &mut false,
+        &mut HandoffCache::default(),
+    )
+}
+
+struct CachedDispatch {
+    id: RuntimeTaskId,
+    control: std::sync::Weak<crate::panic_context::PanicContext>,
+    work: ClaimedTaskWork,
+    static_name: Option<&'static str>,
+    epoch_source: *const crate::task_state::CancelEpoch,
+}
+
+/// The two sides of a local channel handoff. These weak descriptors never
+/// retain managed roots or authorize access by themselves. Only the shared
+/// lifecycle CAS certifying an eligible boundary grants frame ownership.
+#[derive(Default)]
+struct HandoffCache {
+    entries: [Option<CachedDispatch>; 2],
+    replace: usize,
+}
+
+impl HandoffCache {
+    fn remember(&mut self, id: RuntimeTaskId, work: ClaimedTaskWork) {
+        let metadata = CURRENT_EXECUTION.with(|slot| {
+            let execution = slot.borrow();
+            (execution.owner == Some(id) && execution.fast_boundary)
+                .then_some((execution.static_name, execution.cancel_epoch_source))
+        });
+        let Some((static_name, epoch_source)) = metadata else {
+            return;
+        };
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.id == id && entry.epoch_source == epoch_source)
+        {
+            entry.work = work;
+            entry.static_name = static_name;
+            entry.epoch_source = epoch_source;
+            return;
+        }
+        let control = crate::panic_context::with_current_context_arc(|context| {
+            Arc::downgrade(context.expect("claimed poll retains control"))
+        });
+        self.entries[self.replace] = Some(CachedDispatch {
+            id,
+            control,
+            work,
+            static_name,
+            epoch_source,
+        });
+        self.replace ^= 1;
+    }
+
+    fn claim(
+        &self,
+        id: RuntimeTaskId,
+        cancel_epoch: &crate::task_state::CancelEpoch,
+    ) -> Option<(ClaimedTaskWork, Arc<crate::panic_context::PanicContext>)> {
+        let entry = self
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.id == id && std::ptr::eq(entry.epoch_source, cancel_epoch))?;
+        let control = entry.control.upgrade()?;
+        if !control.task_state.claim_cached_dispatch() {
+            return None;
+        }
+        TaskExecution::claim_cached(&control, cancel_epoch, entry.static_name);
+        crate::observation::record(crate::observation::Event::CachedDispatchClaims, 1);
+        Some((entry.work, control))
+    }
 }
 
 fn claim_ready_with_handoff(
@@ -1133,6 +1183,8 @@ fn claim_ready_with_handoff(
     worker: usize,
     shared: Option<&ParallelRunState>,
     scope: &crate::preempt::HandoffScope,
+    active_poll: &mut bool,
+    cache: &mut HandoffCache,
 ) -> Option<(RuntimeTaskId, ClaimedTaskWork)> {
     enum Claim {
         Work(ClaimedTaskWork, Arc<crate::panic_context::PanicContext>),
@@ -1149,7 +1201,10 @@ fn claim_ready_with_handoff(
         // Publish the claim BEFORE the pop removes the id from every queue, and
         // keep it published until the claim has resolved into an active poll or
         // a requeue.
-        let mut in_flight = ClaimInFlight::enter_in(&components.claims);
+        // A retained poll already makes this worker non-quiescent through a
+        // handoff. No queue token can disappear between accounting domains.
+        let mut in_flight = (!*active_poll || shared.is_none())
+            .then(|| ClaimInFlight::enter_in(&components.claims));
         let next = if HandoffScope::is_live(scope) {
             queues.pop_runnext(worker)
         } else {
@@ -1159,9 +1214,19 @@ fn claim_ready_with_handoff(
             id
         } else {
             HandoffScope::clear(scope);
+            if *active_poll {
+                finish_active_poll(shared);
+                *active_poll = false;
+                queues.parking.notify_worker(0);
+            }
+            if in_flight.is_none() {
+                in_flight = Some(ClaimInFlight::enter_in(&components.claims));
+            }
             queues.pop_for_worker(worker)?
         };
-        in_flight.popped();
+        if let Some(in_flight) = &mut in_flight {
+            in_flight.popped();
+        }
         // Only a stop decision in progress sends the claim through the gate. Outside one, the
         // in-flight word already makes the
         // whole resolution, including a foreign-affinity reroute or a
@@ -1186,39 +1251,54 @@ fn claim_ready_with_handoff(
             }
             return None;
         }
-        let claim = tasks
-            .with_mut(id, |task| {
-                if let Some(owner) = task.required_worker()
-                    && owner != worker
-                {
-                    return Claim::Reroute(owner);
-                }
-                if task_should_spread(task, worker, queues, shared) {
-                    task.spread_hops = task.spread_hops.saturating_add(1);
-                    return Claim::Spread;
-                }
-                match task.claim_for_poll() {
-                    ClaimOutcome::Drop => Claim::Drop,
-                    ClaimOutcome::Poll => {
-                        task.yield_requested = false;
-                        task.started = true;
-                        Claim::Work(
-                            claimed_task_work(task, &tasks.cancel_epoch),
-                            task.panic_context(),
-                        )
+        let cached = next
+            .is_some()
+            .then(|| cache.claim(id, &tasks.cancel_epoch))
+            .flatten();
+        let claim = if let Some((work, control)) = cached {
+            Claim::Work(work, control)
+        } else {
+            tasks
+                .with_mut(id, |task| {
+                    if let Some(owner) = task.required_worker()
+                        && owner != worker
+                    {
+                        return Claim::Reroute(owner);
                     }
-                    ClaimOutcome::Cancel if task_requires_cancel_poll(task) => Claim::Work(
-                        claimed_task_work(task, &tasks.cancel_epoch),
-                        task.panic_context(),
-                    ),
-                    ClaimOutcome::Cancel => Claim::FinalizeCancelled,
-                }
-            })
-            .unwrap_or(Claim::Drop);
-        if matches!(claim, Claim::Work(..))
-            && let Some(state) = shared
-        {
-            state.begin_poll();
+                    if task_should_spread(task, worker, queues, shared) {
+                        task.spread_hops = task.spread_hops.saturating_add(1);
+                        return Claim::Spread;
+                    }
+                    match task.state.claim_for_poll() {
+                        ClaimOutcome::Drop => Claim::Drop,
+                        ClaimOutcome::Poll => {
+                            task.wake_deadline = None;
+                            task.yield_requested = false;
+                            task.started = true;
+                            Claim::Work(
+                                claimed_task_work(task, &tasks.cancel_epoch),
+                                task.panic_context(),
+                            )
+                        }
+                        ClaimOutcome::Cancel if task_requires_cancel_poll(task) => {
+                            // Direct channel wake leaves metadata untouched. Consume the old
+                            // timer identity before cleanup can arm another wait and park.
+                            task.wake_deadline = None;
+                            Claim::Work(
+                                claimed_task_work(task, &tasks.cancel_epoch),
+                                task.panic_context(),
+                            )
+                        }
+                        ClaimOutcome::Cancel => Claim::FinalizeCancelled,
+                    }
+                })
+                .unwrap_or(Claim::Drop)
+        };
+        if matches!(claim, Claim::Work(..)) && !*active_poll {
+            if let Some(state) = shared {
+                state.begin_poll();
+            }
+            *active_poll = true;
         }
         drop(claim_guard);
         match claim {
@@ -1673,6 +1753,31 @@ pub(super) fn scheduler_run_loop(
     )
 }
 
+/// A handoff can reuse this marker, but every exit or blocking scheduler
+/// path must release it. Native nested drives still pause/resume the same one
+/// active poll through SchedulerDriveGuard.
+struct ActivePoll<'a> {
+    shared: Option<&'a ParallelRunState>,
+    active: bool,
+    owner: &'a crate::runtime::Runtime,
+}
+impl ActivePoll<'_> {
+    fn finish(&mut self) -> bool {
+        if !std::mem::replace(&mut self.active, false) {
+            return false;
+        }
+        finish_active_poll(self.shared);
+        true
+    }
+}
+impl Drop for ActivePoll<'_> {
+    fn drop(&mut self) {
+        if self.finish() {
+            self.owner.parking.notify_worker(0);
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one scheduler turn keeps claim guards, GC safepoints, frame retirement and park-generation checks in lexical order; splitting its early exits obscures guard lifetimes on the hot poll path"
@@ -1690,7 +1795,13 @@ pub(super) fn scheduler_run_loop_in(
     let components = services.components();
     let frame_participant = components.retirements.reclaim.participant();
     let mut completed = 0i64;
+    let mut active_poll = ActivePoll {
+        shared,
+        active: false,
+        owner,
+    };
     let handoff_scope = crate::preempt::HandoffScope::enter();
+    let mut handoff_cache = HandoffCache::default();
     let mut target_watch = TargetWatch::new_in(
         &components.tasks,
         target,
@@ -1703,7 +1814,11 @@ pub(super) fn scheduler_run_loop_in(
         // must remain visible even if they race the later registration.
         let wake_generation = owner.parking.generation();
         if let Some(slots) = shared.and_then(|state| state.slots.as_ref()) {
-            slots.yield_to_returner(owner);
+            slots.yield_to_returner(owner, || {
+                if active_poll.finish() {
+                    owner.parking.notify_worker(0);
+                }
+            });
         }
         if SPAWN_NOTIFICATION_PENDING.with(|pending| pending.replace(false)) {
             owner.parking.notify_idle();
@@ -1729,6 +1844,9 @@ pub(super) fn scheduler_run_loop_in(
         // completed task may have been pruned (state None); treat that as done
         // too — the awaiter reads the result from the frame, not the task.
         if target_watch.is_done() {
+            if active_poll.finish() {
+                owner.parking.notify_worker(0);
+            }
             // Terminal publication precedes post-poll GC and can happen while
             // another poll is paused in a nested drive. Keep the pool running
             // until those polls finish; publishing stop early would also stop
@@ -1787,7 +1905,14 @@ pub(super) fn scheduler_run_loop_in(
         let next = if shared.is_some_and(|state| state.stop.load(Ordering::Acquire)) {
             None
         } else {
-            claim_ready_with_handoff(services, worker, shared, &handoff_scope)
+            claim_ready_with_handoff(
+                services,
+                worker,
+                shared,
+                &handoff_scope,
+                &mut active_poll.active,
+                &mut handoff_cache,
+            )
         };
         // A claim can finalize a cancel-requested task. Purge its captured
         // external registrations outside the scheduler lock before selecting
@@ -1800,6 +1925,9 @@ pub(super) fn scheduler_run_loop_in(
             crate::gc::stress_collect_in(owner, StressKind::Scheduler);
         }
         let Some((id, work)) = next else {
+            if active_poll.finish() {
+                owner.parking.notify_worker(0);
+            }
             crate::observation::SchedulerHooks::idle(|| owner, 0);
             // No ready task. If a parked task has a wake-deadline (e.g. it is
             // sleeping), block until the earliest one and wake it, then keep
@@ -1933,7 +2061,7 @@ pub(super) fn scheduler_run_loop_in(
                         crate::observability::record(event, Some(worker), id, i64::from(result));
                         set_current_task(None);
                         drop(unit);
-                        finish_active_poll(shared);
+                        active_poll.finish();
                         // As at the end of a regular poll: a runnable
                         // boundary published its requeue before this
                         // accounting ended, so a peer may already have
@@ -1998,7 +2126,7 @@ pub(super) fn scheduler_run_loop_in(
             drain_terminal_cleanups_in(owner, components);
             crate::gc::stress_collect_in(owner, StressKind::Scheduler);
             drop(unit);
-            finish_active_poll(shared);
+            active_poll.finish();
             owner.parking.notify_worker(0);
             if cleanup_panicked && !joined_panic {
                 crate::panic_context::finish_unhandled_with_async_chain(
@@ -2028,7 +2156,7 @@ pub(super) fn scheduler_run_loop_in(
             crate::gc::stress_collect_in(owner, StressKind::Await);
             crate::gc::stress_collect_in(owner, StressKind::Scheduler);
             drop(unit);
-            finish_active_poll(shared);
+            active_poll.finish();
             owner.parking.notify_worker(0);
             record_completed_task(&mut completed, shared);
             continue;
@@ -2111,13 +2239,12 @@ pub(super) fn scheduler_run_loop_in(
             false,
             false,
         );
-        if result == RUNTIME_POLL_PENDING
+        let inherited_quantum = result == RUNTIME_POLL_PENDING
+            && !native_cancelled
             && work.direct_poll
             && !suspended
-            && components.run_queues.sole_runnext(worker)
-        {
-            HandoffScope::capture(&handoff_scope);
-        }
+            && components.run_queues.has_runnext(worker)
+            && HandoffScope::capture(&handoff_scope);
         crate::preempt::willow_preempt_end();
         // Native runtime polls (e.g. parallel-map chunks) need not implement
         // the generated async cancellation epilogue. Preserve their registered
@@ -2134,6 +2261,9 @@ pub(super) fn scheduler_run_loop_in(
             result
         };
         let outcome = classify_poll_result(result);
+        if inherited_quantum && outcome == PollOutcome::Pending {
+            handoff_cache.remember(id, work);
+        }
         // SAFETY: The poll claim retains the initialized frame through publication.
         let joined_panic = outcome == PollOutcome::Panicked
             && unsafe { crate::panic_context::joined::retain(frame) };
@@ -2245,14 +2375,23 @@ pub(super) fn scheduler_run_loop_in(
         // return and collect at once, and must not find this worker still
         // covering the frames it retired.
         drop(unit);
-        finish_active_poll(shared);
+        // Keep one active-worker marker across a cooperative handoff chain.
+        // Each frame still ends its own reclamation unit and each poll keeps
+        // its diagnostics, GC safepoints and original quantum deadline.
+        let retain_poll = inherited_quantum && shared.is_some();
+        if !retain_poll {
+            active_poll.finish();
+        }
         // Only the coordinator must recheck timers/netpoll/idleness.
         // Waking the whole pool here would cost tasks * workers. A runnable
         // outcome on another worker still ends an active poll that worker 0
         // may be waiting on: the requeue above is published before this
         // accounting ends, so a peer can steal and finish the continuation
         // first, and no later poll is left to wake worker 0.
-        if worker != 0 || !matches!(outcome, PollOutcome::Yield | PollOutcome::Preempted) {
+        // In a parallel drive worker zero is the coordinator executing this
+        // boundary, so it cannot also be waiting for its own notification.
+        // Other workers must still signal it after their accounting ends.
+        if !retain_poll && (worker != 0 || shared.is_none()) {
             owner.parking.notify_worker(0);
         }
         if outcome == PollOutcome::Ready {
@@ -2271,4 +2410,246 @@ pub(super) fn scheduler_run_loop_in(
         }
     }
     completed
+}
+
+#[cfg(test)]
+mod handoff_accounting_tests {
+    use super::*;
+
+    #[test]
+    fn cached_dispatch_complete_channel_exchange_avoids_task_shard_reloads() {
+        let _runtime = crate::gc::isolated_runtime();
+        let _clock = crate::preempt::test_clock::TestClock::new();
+        use crate::channel::{
+            willow_channel_new_bounded, willow_channel_recv_i64, willow_channel_recv_ready,
+            willow_channel_send_i64,
+        };
+        use crate::observation::{Counter, Event};
+        for exchanges in [1, 16, 256, 4096] {
+            reset_global_scheduler_for_test();
+            replace_global_scheduler_for_test(1);
+            let raw = willow_channel_new_bounded(0, 1);
+            let root = crate::gc::GcRootHandle::new(raw.cast());
+            let frame = crate::async_frame::willow_async_frame_alloc(0, 0);
+            // SAFETY: The callback accepts the live frame and does not access its payload.
+            let id = unsafe { willow_sched_spawn_cooperative(ready, frame) } as u64;
+            let owner = crate::runtime::current();
+            let services = owner.scheduler();
+            let components = services.components();
+            let state = ParallelRunState::new(Arc::clone(&components.claims));
+            let previous_depth = SCHED_RUN_DEPTH.with(|depth| depth.replace(1));
+            components.run_queues.with_owner(0, || {
+                let scope = HandoffScope::enter();
+                let mut cache = HandoffCache::default();
+                let mut active = ActivePoll { shared: Some(&state), active: false, owner };
+                let (_, mut work) = claim_ready_with_handoff(services, 0, Some(&state), &scope, &mut active.active, &mut cache).unwrap();
+                cache.remember(id, work);
+                let shards = components.tasks.lock_observation.current();
+                let hits = Counter(Event::CachedDispatchClaims).get();
+                let channels = Counter(Event::ChannelStateLocks).get();
+                let ownership = Counter(Event::ChannelOwnershipLocks).get();
+                for value in 0..exchanges {
+                    // SAFETY: The root retains the scalar channel through the complete cycle.
+                    assert_eq!(unsafe { willow_channel_recv_ready(root.load().cast()) }, 0);
+                    let (_, _, flag) = work.poll.unwrap();
+                    // SAFETY: Current execution retains the stable flag through this quantum.
+                    unsafe { HandoffScope::begin(&scope, flag); }
+                    assert!(HandoffScope::capture(&scope));
+                    crate::preempt::willow_preempt_end();
+                    finish_poll_boundary_in(components, id, GlobalPollBoundary::Pending);
+                    set_current_task(None);
+                    // SAFETY: The root retains the scalar channel through wake publication.
+                    unsafe { willow_channel_send_i64(root.load().cast(), value as i64); }
+                    let (claimed, next) = claim_ready_with_handoff(services, 0, Some(&state), &scope, &mut active.active, &mut cache).unwrap();
+                    assert_eq!(claimed, id);
+                    work = next;
+                    let (poll, frame, _) = work.poll.unwrap();
+                    // SAFETY: The shared-state ownership CAS retains this callback's live frame.
+                    assert_eq!(unsafe { crate::generated_context::invoke(poll as *const (), frame) }, RUNTIME_POLL_READY);
+                    // SAFETY: The same task owns the channel reservation and rooted value.
+                    assert_eq!(unsafe { willow_channel_recv_i64(root.load().cast()) }, value as i64);
+                }
+                assert_eq!(components.tasks.lock_observation.current() - shards, 0);
+                assert_eq!(Counter(Event::CachedDispatchClaims).get() - hits, exchanges);
+                assert_eq!(Counter(Event::ChannelStateLocks).get() - channels, 3 * exchanges);
+                assert_eq!(Counter(Event::ChannelOwnershipLocks).get() - ownership, 2 * exchanges);
+                println!("cached_exchanges={exchanges} task_shards=0 cached_claims={exchanges} channel_sections={} ownership_sections={}", 3 * exchanges, 2 * exchanges);
+                components.terminal_target().finish(id, RuntimeTaskState::Completed);
+                set_current_task(None);
+            });
+            SCHED_RUN_DEPTH.with(|depth| depth.set(previous_depth));
+        }
+    }
+
+    #[test]
+    fn cached_dispatch_rejects_foreign_runtime_and_does_not_retain_roots() {
+        let _runtime = crate::gc::isolated_runtime();
+        assert!(size_of::<HandoffCache>() <= 256);
+        println!(
+            "dispatch_cache_bytes_per_driver={}",
+            size_of::<HandoffCache>()
+        );
+        let epoch = crate::task_state::CancelEpoch::new();
+        let foreign = crate::task_state::CancelEpoch::new();
+        let control = Arc::new(crate::panic_context::PanicContext::new(1));
+        let work = ClaimedTaskWork {
+            poll: Some((ready, std::ptr::null_mut(), std::ptr::null())),
+            cancel: None,
+            direct_poll: true,
+            direct_cancel: true,
+        };
+        let cache = HandoffCache {
+            entries: [
+                Some(CachedDispatch {
+                    id: 1,
+                    control: Arc::downgrade(&control),
+                    work,
+                    static_name: None,
+                    epoch_source: &epoch,
+                }),
+                None,
+            ],
+            replace: 1,
+        };
+        assert_eq!(Arc::strong_count(&control), 1);
+        assert!(control.task_state.claim_queue_slot());
+        assert_eq!(control.task_state.claim_for_poll(), ClaimOutcome::Poll);
+        control.task_state.park_with_cached_dispatch();
+        control.task_state.wake();
+        let before = control.task_state.load();
+        assert!(cache.claim(1, &foreign).is_none());
+        assert_eq!(control.task_state.load(), before);
+        drop(control);
+        assert!(
+            cache.claim(1, &epoch).is_none(),
+            "a weak descriptor cannot keep a retired context alive"
+        );
+    }
+
+    unsafe extern "C" fn ready(_: *mut c_void) -> i32 {
+        RUNTIME_POLL_READY
+    }
+
+    #[test]
+    fn handoff_chain_reuses_one_active_marker_and_never_looks_idle() {
+        let _runtime = crate::gc::isolated_runtime();
+        let _clock = crate::preempt::test_clock::TestClock::new();
+        for count in [1, 16, 256, 4096] {
+            reset_global_scheduler_for_test();
+            replace_global_scheduler_for_test(1);
+            let owner = crate::runtime::current();
+            let services = owner.scheduler();
+            let components = services.components();
+            let state = ParallelRunState::new(Arc::clone(&components.claims));
+            let mut task = RuntimeTask::new(1);
+            task.poll = Some(ready);
+            task.cooperative_poll = true;
+            task.started = true;
+            assert!(task.state.claim_queue_slot());
+            components.tasks.insert(1, task);
+            let previous_depth = SCHED_RUN_DEPTH.with(|depth| depth.replace(1));
+            components.run_queues.with_owner(0, || {
+                let scope = HandoffScope::enter();
+                let flag = AtomicBool::new(false);
+                // SAFETY: The local flag remains alive until this quantum ends.
+                unsafe {
+                    crate::preempt::willow_preempt_begin((&raw const flag).cast());
+                }
+                assert!(HandoffScope::capture(&scope));
+                crate::preempt::willow_preempt_end();
+                components.run_queues.push_channel_wake(1, true);
+                state.begin_poll();
+                let mut active = ActivePoll {
+                    shared: Some(&state),
+                    active: true,
+                    owner,
+                };
+                let claims = components.claims.snapshot();
+                for turn in 0..count {
+                    let (id, work) = claim_ready_with_handoff(
+                        services,
+                        0,
+                        Some(&state),
+                        &scope,
+                        &mut active.active,
+                        &mut HandoffCache::default(),
+                    )
+                    .expect("published handoff");
+                    assert_eq!(id, 1);
+                    assert_eq!(state.active_polls(), 1);
+                    assert!(!state.publish_stop_if(|state| !state.has_live_poll()));
+                    let (_, _, flag) = work.poll.unwrap();
+                    // SAFETY: The claimed task retains its stable preemption flag.
+                    unsafe {
+                        HandoffScope::begin(&scope, flag);
+                    }
+                    assert!(HandoffScope::capture(&scope));
+                    crate::preempt::willow_preempt_end();
+                    finish_poll_boundary_in(components, id, GlobalPollBoundary::Pending);
+                    set_current_task(None);
+                    if turn + 1 < count {
+                        assert!(wake_channel_owner(id));
+                    }
+                }
+                assert_eq!(
+                    components.claims.snapshot(),
+                    claims,
+                    "retained active ownership needs no extra pop/claim marker"
+                );
+                assert!(active.finish());
+                assert_eq!(state.active_polls(), 0);
+                assert!(state.publish_stop_if(|state| !state.has_live_poll()));
+                println!("handoffs={count} active_marker_pairs=1 extra_claim_markers=0");
+            });
+            SCHED_RUN_DEPTH.with(|depth| depth.set(previous_depth));
+            reset_global_scheduler_for_test();
+        }
+    }
+
+    #[test]
+    fn handoff_without_partner_releases_marker_before_idle() {
+        let _runtime = crate::gc::isolated_runtime();
+        reset_global_scheduler_for_test();
+        let owner = crate::runtime::current();
+        let components = owner.scheduler().components();
+        let state = ParallelRunState::new(Arc::clone(&components.claims));
+        state.begin_poll();
+        let mut active = ActivePoll {
+            shared: Some(&state),
+            active: true,
+            owner,
+        };
+        let scope = HandoffScope::enter();
+        assert!(
+            claim_ready_with_handoff(
+                owner.scheduler(),
+                0,
+                Some(&state),
+                &scope,
+                &mut active.active,
+                &mut HandoffCache::default(),
+            )
+            .is_none()
+        );
+        assert!(!active.active);
+        assert_eq!(state.active_polls(), 0);
+        assert!(state.publish_stop_if(|state| !state.has_live_poll()));
+    }
+
+    #[test]
+    fn exiting_a_handoff_drive_releases_its_active_marker() {
+        let _runtime = crate::gc::isolated_runtime();
+        let owner = crate::runtime::current();
+        let state = ParallelRunState::default();
+        state.begin_poll();
+        let active = ActivePoll {
+            shared: Some(&state),
+            active: true,
+            owner,
+        };
+        assert_eq!(state.active_polls(), 1);
+        drop(active);
+        assert_eq!(state.active_polls(), 0);
+        assert!(state.publish_stop_if(|state| !state.has_live_poll()));
+    }
 }

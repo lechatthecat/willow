@@ -227,7 +227,7 @@ fn task_metadata_bytes(task: &RuntimeTask) -> usize {
     };
     let waiters = task.queued_waiter_entries() * entry + task.waiter_count() * entry;
     let awaiting = task.awaiting_count() * id;
-    let channels = std::mem::size_of_val(task.wait_channels());
+    let channels = std::mem::size_of_val(task.wait_channels().as_slice());
     let preempt = std::mem::size_of::<std::sync::atomic::AtomicBool>();
     let name = task.name().map(|name| name.len()).unwrap_or(0);
     let spawn_site = task
@@ -236,7 +236,7 @@ fn task_metadata_bytes(task: &RuntimeTask) -> usize {
         .unwrap_or(0);
     let execution_site = task
         .execution_site()
-        .map(std::mem::size_of_val)
+        .map(|site| std::mem::size_of_val(&site))
         .unwrap_or(0);
     wait_box
         + debug_box

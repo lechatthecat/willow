@@ -1382,7 +1382,13 @@ impl UnitCodegenContext<'_> {
                             value,
                             &self.classes(),
                         );
-                        if native.is_none() && !super::lir_gen::task_stack_boundary(value) {
+                        if native.is_none()
+                            && !super::lir_gen::resolved_task_stack_boundary(
+                                value,
+                                &self.known_modules,
+                                &self.builtin_module_aliases,
+                            )
+                        {
                             continue;
                         }
                         let ordinary = native.map(|_| super::native_dispatch::ordinary_call(value));

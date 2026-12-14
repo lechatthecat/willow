@@ -119,6 +119,10 @@ fn clear_hook_registries_in(gc: &GcRuntime) {
     willow_abi::sync::recover_lock(gc.concurrent_slice_registry.lock()).clear();
     willow_abi::sync::recover_lock(gc.drop_registry.lock()).clear();
     cache.mutator_dependent.clear();
+    // A full registry reset invalidates the fast rejection range too. Keeping
+    // its previous span makes unrelated generated frames take registry locks.
+    gc.trace_type_range
+        .store(EMPTY_TRACE_TYPE_RANGE, Ordering::Release);
     cache.changed();
     gc.minor_registry_generation.fetch_add(1, Ordering::Release);
 }

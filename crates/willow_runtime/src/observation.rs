@@ -111,6 +111,12 @@ pub(crate) enum Event {
     ArrayBoundsChecks,
     ArrayInitCopies,
     ArrayInitBytes,
+    ChannelOwnershipLocks,
+    SelectCleanupChannelLocks,
+    ChannelStateLocks,
+    CachedDispatchClaims,
+    RuntimeRootBatchVisits,
+    RuntimeRootBatchLocks,
 }
 
 #[cfg(not(test))]
@@ -143,7 +149,7 @@ mod native_tests {
     use super::Event;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{LazyLock, Mutex};
-    const EVENTS: usize = 30;
+    const EVENTS: usize = 36;
     const AGGREGATE_EVENTS: usize = 12;
 
     pub(crate) struct Native {

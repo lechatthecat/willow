@@ -386,7 +386,7 @@ fn t8hq4_19_sort_and_partition_paths_agree_around_the_threshold() {
 #[test]
 fn local_executor_batched_wake_publications_scale_with_live_tasks() {
     let _runtime = crate::runtime::isolated_runtime();
-    crate::runtime::current().workers.replace_override(4);
+    let _workers = crate::runtime::current().workers.override_for_test(4);
     reset_global_scheduler_for_test();
     for count in [1, 8, 64] {
         let ids: Vec<_> = (0..count)

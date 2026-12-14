@@ -121,8 +121,9 @@ fn cancellation_in_middle_between_reservation_and_publication_cleans_up() {
         let (raw, tasks) = fixture(CHANNEL_WAKE_BATCH, receive);
         // SAFETY: The channel constructor places WillowAbiChannel in word-aligned GC storage.
         let channel = unsafe { channel_from_raw(raw) }.unwrap();
-        let mut candidates =
-            [(0, core_token(channel, ChannelRole::RecvClaim, 0)); CHANNEL_WAKE_BATCH];
+        let mut candidates = std::array::from_fn::<_, CHANNEL_WAKE_BATCH, _>(|_| {
+            (0, core_token(channel, ChannelRole::RecvClaim, 0), None)
+        });
         let (count, _, _) = reserve_waiter_batch(channel, receive, &mut candidates);
         assert_eq!(count, CHANNEL_WAKE_BATCH);
         let cancelled = tasks[count / 2];
@@ -163,8 +164,9 @@ fn close_between_reservation_and_publication_preserves_only_live_claims() {
         let (raw, tasks) = fixture(CHANNEL_WAKE_BATCH + 1, receive);
         // SAFETY: The channel constructor places WillowAbiChannel in word-aligned GC storage.
         let channel = unsafe { channel_from_raw(raw) }.unwrap();
-        let mut candidates =
-            [(0, core_token(channel, ChannelRole::RecvClaim, 0)); CHANNEL_WAKE_BATCH];
+        let mut candidates = std::array::from_fn::<_, CHANNEL_WAKE_BATCH, _>(|_| {
+            (0, core_token(channel, ChannelRole::RecvClaim, 0), None)
+        });
         let (count, _, _) = reserve_waiter_batch(channel, receive, &mut candidates);
         // SAFETY: The handle is null or the live channel retained for this operation.
         unsafe { willow_channel_close(raw) };
@@ -201,8 +203,9 @@ fn terminal_batch_cleanup_removes_exact_generations_without_task_purge() {
         let (raw, tasks) = fixture(7, receive);
         // SAFETY: The channel constructor places WillowAbiChannel in word-aligned GC storage.
         let channel = unsafe { channel_from_raw(raw) }.unwrap();
-        let mut candidates =
-            [(0, core_token(channel, ChannelRole::RecvClaim, 0)); CHANNEL_WAKE_BATCH];
+        let mut candidates = std::array::from_fn::<_, CHANNEL_WAKE_BATCH, _>(|_| {
+            (0, core_token(channel, ChannelRole::RecvClaim, 0), None)
+        });
         let (count, _, exhausted) = reserve_waiter_batch(channel, receive, &mut candidates);
         assert!(exhausted);
         crate::scheduler::with_global_for_test(|s| {
@@ -286,4 +289,26 @@ fn closed_empty_fanout_wakes_every_waiter_and_deduplicates_roles() {
             }
         });
     }
+}
+
+#[test]
+fn expired_control_recovers_reservation_without_waking_an_aliased_id() {
+    let _runtime = crate::gc::isolated_runtime();
+    let (raw, tasks) = fixture(1, true);
+    // SAFETY: The fixture retains the live initialized channel.
+    let channel = unsafe { channel_from_raw(raw) }.unwrap();
+    let mut candidates = [(0, core_token(channel, ChannelRole::RecvWait, 0), None)];
+    assert_eq!(reserve_waiter_batch(channel, true, &mut candidates).0, 1);
+    candidates[0].2 = Some(std::sync::Weak::new());
+    assert!(publish_waiter_batch(
+        channel,
+        &candidates,
+        &mut Default::default()
+    ));
+    let state = channel.state.lock().unwrap();
+    assert!(state.recv_claims.is_empty());
+    assert_eq!(state.values.len(), 1);
+    crate::scheduler::with_global_for_test(|s| {
+        assert_eq!(s.task_state(tasks[0]), Some(RuntimeTaskState::Parked));
+    });
 }

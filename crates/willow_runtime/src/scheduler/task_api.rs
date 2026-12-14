@@ -196,7 +196,7 @@ pub(crate) fn wake_channel_owner(id: u64) -> bool {
                 if let Some(worker) = task.local_worker() {
                     queues.push_pinned(worker, id);
                 } else {
-                    queues.push_channel_wake(id, task.wait_channels().len() <= 1);
+                    queues.push_channel_wake(id, !task.has_multiple_channel_waits());
                 }
             }
             let state = task.state.load();
@@ -281,14 +281,92 @@ pub unsafe extern "C" fn willow_sched_set_spawn_site(id: u64, file: *const u8, l
     });
 }
 
-/// Publish channel ownership under its task shard, without a safepoint.
+/// Borrow the stable control only while this worker owns the matching poll.
+/// Runtime identity and the stable flag address reject numeric-ID aliases.
+fn with_current_channel_control<R>(
+    id: u64,
+    f: impl FnOnce(&Arc<crate::panic_context::PanicContext>) -> R,
+) -> Option<R> {
+    if current_task_id() != Some(id) {
+        return None;
+    }
+    let identity = CURRENT_EXECUTION.with(|slot| {
+        let current = slot.borrow();
+        (current.owner == Some(id) && current.cancel_epoch_source == current_cancel_epoch())
+            .then_some(current.owner_identity)
+    })?;
+    crate::panic_context::with_current_context_arc(|context| {
+        context
+            .filter(|context| {
+                context.owner() == id && context.preempt_flag() as *const _ as usize == identity
+            })
+            .map(f)
+    })
+}
+
+pub(crate) fn current_channel_control(id: u64) -> Option<Arc<crate::panic_context::PanicContext>> {
+    with_current_channel_control(id, Arc::clone)
+}
+
+/// Wakes ordinary cooperative tasks without borrowing their movable record.
+/// Blocking-job accounting and local executors keep their shard-owned path.
+pub(crate) fn wake_channel_control(control: &crate::panic_context::PanicContext) -> bool {
+    if !control.channel_fast_wake.load(Ordering::Acquire) {
+        return wake_channel_owner(control.owner());
+    }
+    crate::gc::stress_collect(StressKind::Scheduler);
+    let Some(outcome) = control.task_state.wake_channel() else {
+        return wake_channel_owner(control.owner());
+    };
+    if outcome == WakeOutcome::Enqueue {
+        global_run_queues().push_channel_wake(control.owner(), !control.has_multiple_channels());
+        crate::observability::record(
+            crate::observability::RuntimeEventKind::TaskWake,
+            current_task_id().map(|_| current_worker()),
+            control.owner(),
+            0,
+        );
+    }
+    let state = control.task_state.load();
+    let eligible = !state.lifecycle().is_terminal()
+        && (!(state.lifecycle() == TaskLifecycle::Cancelling || state.cancel_requested())
+            || control.cancellation_cleanup_active());
+    crate::gc::stress_collect(StressKind::Scheduler);
+    outcome != WakeOutcome::Terminal && eligible
+}
+
+/// Publish exact reverse ownership without a safepoint. A newly registered
+/// waiter retains one weak control reference; duplicate registration and clearing
+/// borrow the current control without reference-count traffic.
+#[cfg(test)]
 pub(crate) fn install_channel_ownership(task_id: u64, token: ChannelOwnershipToken) -> bool {
-    // The waiting task's last published site, kept for the deadlock witness
-    // as await registration does; `None` off the task's own thread.
-    let site = (crate::scheduler::current_task_id() == Some(task_id))
+    install_channel_ownership_with_control(task_id, token, false).0
+}
+
+pub(crate) fn install_channel_ownership_with_control(
+    task_id: u64,
+    token: ChannelOwnershipToken,
+    retain: bool,
+) -> (
+    bool,
+    Option<std::sync::Weak<crate::panic_context::PanicContext>>,
+) {
+    let site = (current_task_id() == Some(task_id))
         .then(|| crate::stack_trace::wait_site_of(task_id))
         .flatten();
-    global_task_table()
+    if let Some(result) = with_current_channel_control(task_id, |control| {
+        let installed = control.try_install_channel_token(
+            token,
+            site.map(crate::stack_trace::ExecutionSite::Published),
+        );
+        (
+            installed,
+            (installed && retain).then(|| Arc::downgrade(control)),
+        )
+    }) {
+        return result;
+    }
+    let installed = global_task_table()
         .with_mut(task_id, |task| {
             if !channel_owner_eligible(task) {
                 return false;
@@ -298,7 +376,8 @@ pub(crate) fn install_channel_ownership(task_id: u64, token: ChannelOwnershipTok
             }
             task.install_channel_ownership(token)
         })
-        .unwrap_or(false)
+        .unwrap_or(false);
+    (installed, None)
 }
 
 #[inline(always)]
@@ -319,9 +398,24 @@ pub(super) fn channel_owner_eligible_snapshot(
 }
 
 pub(crate) fn clear_channel_ownership(task_id: u64, token: ChannelOwnershipToken) -> bool {
+    if let Some(removed) =
+        with_current_channel_control(task_id, |control| control.clear_channel_token(token))
+    {
+        return removed;
+    }
     global_task_table()
         .with_mut(task_id, |task| task.clear_channel_ownership(token))
         .unwrap_or(false)
+}
+
+/// The calling poll retains its frame while detached tokens are reconciled.
+pub(crate) fn take_select_channels(task_id: u64, channels: &mut [crate::channel::SelectCleanup]) {
+    if with_current_channel_control(task_id, |control| control.take_select_channels(channels))
+        .is_some()
+    {
+        return;
+    }
+    global_task_table().with_mut(task_id, |task| task.state.0.take_select_channels(channels));
 }
 
 pub(crate) fn take_channel_waits(task_id: u64) -> Vec<ChannelOwnershipToken> {

@@ -363,6 +363,33 @@ pub(crate) fn remove_runtime_root_in(owner: &crate::runtime::Runtime, object: *m
     owner.gc.runtime_roots.remove(object);
 }
 
+/// Release quiescent nonmoving roots using the caller's retirement storage.
+/// Deletion barriers precede every removal, including a batch spanning shards.
+pub(crate) fn remove_runtime_roots_in<T>(
+    owner: &crate::runtime::Runtime,
+    objects: &mut [T],
+    address: impl Fn(&T) -> usize,
+    removed: impl Fn(&T),
+) {
+    if objects.is_empty() {
+        return;
+    }
+    let _no_preempt = crate::preempt::NoPreemptGuard::enter();
+    let _coord = (!std::ptr::eq(owner, crate::runtime::current())
+        && !safepoint::current_thread_is_registered_in(&owner.gc))
+    .then(|| willow_abi::sync::recover_lock(owner.gc.coord.0.lock()));
+    for object in objects.iter() {
+        let object = address(object) as *mut u8;
+        if !object.is_null() {
+            barrier::satb_delete_in(owner, object);
+        }
+    }
+    owner
+        .gc
+        .runtime_roots
+        .remove_many(objects, address, removed);
+}
+
 /// Keep the object stored in `*slot` alive through runtime-owned storage that
 /// a moving collection may rewrite. A minor collection
 /// evacuates a young referent and stores its new address in `*slot`; the

@@ -73,8 +73,45 @@ fn select_cleanup_call_sites_scale_linearly_with_aliased_arms() {
         let calls = count_of(&names, |name| {
             name.ends_with("willow_channel_select_cleanup")
         });
-        assert_eq!(calls, cases);
-        println!("select cases={cases} cleanup_call_sites={calls}");
+        assert_eq!(calls, 0, "per-arm cleanup is replaced by one batch");
+        let batches = count_of(&names, |name| {
+            name.ends_with("willow_channel_select_cleanup_many")
+        });
+        assert_eq!(batches, 1);
+        println!("select cases={cases} cleanup_call_sites={batches}");
+    }
+}
+
+#[test]
+fn bounded_receive_select_uses_one_fair_choice_and_keeps_large_fallback_linear() {
+    for cases in [1, 2, 3, 4, 5, 16, 64] {
+        let mut source =
+            String::from("fn main() { let c = Channel<i64>::new(); c.send(1); select {");
+        for _ in 0..cases {
+            source.push_str("let value = c.recv() => { println(value); }");
+        }
+        source.push_str("} }");
+        let names = compile_and_collect_relocation_targets_all(&source, &PLAIN);
+        let bounded = count_of(&names, |name| {
+            name.ends_with("willow_channel_select_recv_probe")
+        });
+        let general = count_of(&names, |name| name.ends_with("willow_channel_select_probe"));
+        let rotations = count_of(&names, |name| name.ends_with("willow_select_rotation"));
+        assert_eq!(bounded, usize::from((2..=4).contains(&cases)));
+        assert_eq!(general, usize::from(cases > 4));
+        assert_eq!(
+            rotations,
+            usize::from(!(2..=4).contains(&cases)),
+            "the bounded probe performs its own single fair choice"
+        );
+        assert_eq!(
+            count_of(&names, |name| name
+                .ends_with("willow_channel_select_cleanup_many")),
+            1
+        );
+        println!(
+            "receive_arms={cases} bounded_probe={bounded} general_probe={general} generated_rotations={rotations}"
+        );
     }
 }
 

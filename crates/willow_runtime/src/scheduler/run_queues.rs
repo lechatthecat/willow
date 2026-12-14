@@ -41,6 +41,7 @@ pub(super) struct LocalRunQueue {
     pub(super) pinned: Injector<RuntimeTaskId>,
     /// One channel handoff, stolen only after the ordinary lanes. Zero is empty.
     pub(super) runnext: AtomicU64,
+    /// Ordinary lanes only; the atomic handoff slot is its own count.
     pub(super) len: AtomicUsize,
     pub(super) prefer_global: AtomicBool,
 }
@@ -65,14 +66,20 @@ impl LocalRunQueue {
         }
     }
 
+    fn total_len(&self) -> usize {
+        self.len.load(Ordering::Acquire) + usize::from(self.runnext.load(Ordering::Acquire) != 0)
+    }
+
     pub(super) fn looks_empty(&self) -> bool {
-        self.len.load(Ordering::Acquire) == 0
+        self.total_len() == 0
     }
 
     pub(super) fn publish(&self, id: RuntimeTaskId) -> usize {
         // Count before publication so an idle-stop snapshot cannot miss an
         // in-progress publisher. A failed early probe only causes a retry.
-        let backlog = self.len.fetch_add(1, Ordering::AcqRel) + 1;
+        let backlog = self.len.fetch_add(1, Ordering::AcqRel)
+            + 1
+            + usize::from(self.runnext.load(Ordering::Acquire) != 0);
         let published_to_owner = LOCAL_QUEUE_OWNER.with(|slot| {
             let slot = slot.borrow();
             if let Some(owner) = slot
@@ -95,7 +102,9 @@ impl LocalRunQueue {
     /// Publish a task that only this queue's worker may poll.
     pub(super) fn publish_pinned(&self, id: RuntimeTaskId) -> usize {
         // Count before publication, as in `publish`.
-        let backlog = self.len.fetch_add(1, Ordering::AcqRel) + 1;
+        let backlog = self.len.fetch_add(1, Ordering::AcqRel)
+            + 1
+            + usize::from(self.runnext.load(Ordering::Acquire) != 0);
         self.pinned.push(id);
         backlog
     }
@@ -118,14 +127,13 @@ impl LocalRunQueue {
         })
     }
 
-    /// Only the active owner calls this, after observing an empty local queue.
-    /// Foreign publishers cannot fill the slot; a thief clears it before
-    /// decrementing the queue count. Thus zero count implies an empty slot.
+    /// Only the active owner publishes into an empty slot. The slot's atomic
+    /// publication is also its length: there is no separate count to update
+    /// before publishing or after an owner/thief consumes it.
     fn publish_runnext(&self, id: RuntimeTaskId) -> usize {
-        let backlog = self.len.fetch_add(1, Ordering::AcqRel) + 1;
         debug_assert_eq!(self.runnext.load(Ordering::Relaxed), 0);
         self.runnext.store(id, Ordering::Release);
-        backlog
+        self.len.load(Ordering::Acquire) + 1
     }
 
     fn take_runnext(&self) -> Option<RuntimeTaskId> {
@@ -142,7 +150,7 @@ impl LocalRunQueue {
         if id.is_some() {
             self.len.fetch_sub(1, Ordering::AcqRel);
         }
-        id
+        id.or_else(|| self.take_runnext())
     }
 
     /// Steal for the worker that owns `thief`. Half of the victim's oldest
@@ -175,6 +183,7 @@ impl LocalRunQueue {
     }
 
     pub(super) fn pop(&self) -> Option<RuntimeTaskId> {
+        let mut counted = true;
         let from_owner = LOCAL_QUEUE_OWNER.with(|slot| {
             let slot = slot.borrow();
             let owner = slot
@@ -183,12 +192,13 @@ impl LocalRunQueue {
             let turn = owner.pops.get().wrapping_add(1);
             owner.pops.set(turn);
             // A non-inherited slot gets a bounded turn without adding another
-            // source to every FIFO/pinned selection. Backlog prevents refilling
-            // the slot, so this cannot monopolize ordinary lanes.
+            // source to every FIFO/pinned selection. Inherited handoffs keep
+            // the original deadline and budget, bounding their priority.
             if self.runnext.load(Ordering::Relaxed) != 0
                 && turn % RUNNEXT_TURN == 0
                 && let Some(id) = self.take_runnext()
             {
+                counted = false;
                 return Some(id);
             }
             let pinned = || steal_retry(&self.pinned, &self.retry_observation);
@@ -218,17 +228,16 @@ impl LocalRunQueue {
         let id = from_owner
             .or_else(|| steal_retry(&self.pinned, &self.retry_observation))
             .or_else(|| self.steal_without_count());
-        if id.is_some() {
+        if counted && id.is_some() {
             self.len.fetch_sub(1, Ordering::AcqRel);
         }
-        id
+        id.or_else(|| self.take_runnext())
     }
 
     pub(super) fn steal_without_count(&self) -> Option<RuntimeTaskId> {
         steal_retry(&self.spawned_stealer, &self.retry_observation)
             .or_else(|| steal_retry(&self.stealer, &self.retry_observation))
             .or_else(|| steal_retry(&self.inbox, &self.retry_observation))
-            .or_else(|| self.take_runnext())
     }
 }
 
@@ -523,18 +532,18 @@ impl RunQueues {
         }
     }
 
-    /// Channel-only publication. A backlog retains FIFO batching: replacing
-    /// its next task on every send would serialize a multi-producer fan-in.
-    /// Only an active owner with an empty local queue installs a handoff.
+    /// Channel-only publication. A single-channel partner can inherit the
+    /// current quantum even with ordinary work queued. An occupied slot is
+    /// never replaced, and multi-channel waiters retain FIFO batching.
     pub(super) fn push_channel_wake(&self, id: RuntimeTaskId, allow_handoff: bool) {
         let worker = SCHED_RUN_DEPTH.with(|depth| (depth.get() > 0).then(current_worker));
         let Some(worker) = worker.filter(|&worker| worker < self.locals.len()) else {
             return self.push_global(id);
         };
         let queue = &self.locals[worker];
-        let previous = queue.len.load(Ordering::Acquire);
+        let previous = queue.total_len();
         let backlog = if allow_handoff
-            && previous == 0
+            && queue.runnext.load(Ordering::Relaxed) == 0
             && LOCAL_QUEUE_OWNER.with(|slot| {
                 slot.borrow()
                     .as_ref()
@@ -557,23 +566,15 @@ impl RunQueues {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn has_runnext(&self, worker: usize) -> bool {
         self.locals
             .get(worker)
             .is_some_and(|queue| queue.runnext.load(Ordering::Relaxed) != 0)
     }
 
-    pub(super) fn sole_runnext(&self, worker: usize) -> bool {
-        self.locals.get(worker).is_some_and(|queue| {
-            queue.len.load(Ordering::Relaxed) == 1 && queue.runnext.load(Ordering::Relaxed) != 0
-        })
-    }
-
     pub(super) fn pop_runnext(&self, worker: usize) -> Option<RuntimeTaskId> {
         let queue = self.locals.get(worker)?;
         let id = queue.take_runnext()?;
-        queue.len.fetch_sub(1, Ordering::AcqRel);
         self.worker_metrics[worker]
             .local_pop_hits
             .fetch_add(1, Ordering::Relaxed);
@@ -587,7 +588,7 @@ impl RunQueues {
         let worker = SCHED_RUN_DEPTH.with(|depth| (depth.get() > 0).then(current_worker));
         if let Some(worker) = worker.filter(|&worker| worker < self.locals.len()) {
             let queue = &self.locals[worker];
-            let previous = queue.len.load(Ordering::Acquire);
+            let previous = queue.total_len();
             for &id in ids {
                 queue.publish(id);
             }
@@ -610,10 +611,7 @@ impl RunQueues {
 
     pub(super) fn flush_local_wake_notification(&self, worker: usize) -> bool {
         if LOCAL_WAKE_NOTIFICATION_PENDING.with(|pending| pending.replace(false)) {
-            let backlog = self
-                .locals
-                .get(worker)
-                .map_or(0, |queue| queue.len.load(Ordering::Acquire));
+            let backlog = self.locals.get(worker).map_or(0, LocalRunQueue::total_len);
             self.parking.notify_local(backlog);
             return backlog > 1;
         }
@@ -793,7 +791,6 @@ impl RunQueues {
                 .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                queue.len.fetch_sub(1, Ordering::AcqRel);
                 return true;
             }
             // Only an accessible owner can rotate its deque in place. Never
@@ -881,7 +878,7 @@ impl RunQueues {
             + self
                 .locals
                 .iter()
-                .map(|queue| queue.len.load(Ordering::Acquire))
+                .map(LocalRunQueue::total_len)
                 .sum::<usize>()
     }
 
@@ -990,6 +987,7 @@ impl RunQueues {
             self.global_len.fetch_sub(1, Ordering::AcqRel);
         }
         for queue in &self.locals {
+            queue.take_runnext();
             while queue
                 .steal_without_count()
                 .or_else(|| steal_retry(&queue.pinned, &self.retry_observation))
