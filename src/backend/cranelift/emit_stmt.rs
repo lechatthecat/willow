@@ -1492,6 +1492,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 context,
                 willow_abi::generated_context::SYNC_RESULT_OFFSET,
             ))
+        } else if matches!(name, rt::willow_array_new_literal | rt::willow_array_push) {
+            self.emit_preserving_runtime_call(fid, &args)
         } else {
             let call = self.builder.ins().call(fref, &args);
             assert!(

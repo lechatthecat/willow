@@ -55,7 +55,7 @@ class Box implements Value { pub n: i64; pub fn get(self) -> i64 { return self.n
 fn main() {
     let xs = [1, 2];
     let refs: Array<Value> = [new Box(3)];
-    sleep(1);
+    yield();
     xs[0] = 40;
     refs[0] = new Box(7);
     gc_minor_collect();
@@ -65,7 +65,7 @@ fn main() {
     gc_collect();
     println(nested[1][0]);
     let frozen = xs.freeze();
-    sleep(1);
+    yield();
     println(frozen.len());
     println(frozen[0]);
 }
@@ -114,10 +114,13 @@ fn main() {
 fn array_fast_paths_do_not_add_temporary_root_pairs_per_access() {
     let counts: Vec<_> = [1, 8, 32].into_iter().map(|sites| {
         let source = format!(
-            "import std::collections::Array; fn work(xs: Array<i64>, i: i64) {{ {} }} fn main() {{ work([1], 0); }}",
+            "import std::collections::Array; fn work(xs: &mut Array<i64>, i: i64) {{ {} }} fn main() {{ let mut xs = [1]; work(&mut xs, 0); println(xs[0]); }}",
             "xs[i] = xs[i] + xs.len();".repeat(sites),
         );
         let names = compile_and_collect_relocation_targets_mode(&source, &[], true);
+        let (out, ok) = compile_and_run_release(&source);
+        assert!(ok, "{out}");
+        assert_eq!(out, format!("{}\n", sites + 1));
         names.iter().filter(|name| name.as_str() == "willow_pop_roots").count()
     }).collect();
     // Synchronous roots are inline, including unwind cleanup.

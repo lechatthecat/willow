@@ -98,7 +98,9 @@ mod native_dispatch;
 mod nonnegative;
 mod option_repr;
 mod panic_effect;
+mod root_aliases;
 mod root_effect;
+mod scalar_append;
 mod scalar_codegen;
 mod stack_slots;
 mod std_collection;
@@ -201,6 +203,8 @@ struct EmissionState {
     unit_static_inits: HashMap<InitUnitId, UnitStaticInit>,
     gc_bitmap_descriptors: HashMap<Vec<u64>, (DataId, u64)>,
     gc_layout_descriptors: HashMap<willow_abi::GcLayoutDescriptor, DataId>,
+    gc_header_templates: HashMap<DataId, DataId>,
+    gc_array_templates: HashMap<(DataId, DataId, i64, i64), DataId>,
     async_frame_size_warnings: Vec<AsyncFrameSizeWarning>,
     symbol_owners: HashMap<String, SymbolOwner>,
     symbol_conflicts: Vec<SymbolConflict>,
@@ -467,6 +471,8 @@ impl Codegen {
                 unit_static_inits: HashMap::new(),
                 gc_bitmap_descriptors: HashMap::new(),
                 gc_layout_descriptors: HashMap::new(),
+                gc_header_templates: HashMap::new(),
+                gc_array_templates: HashMap::new(),
                 async_frame_size_warnings: Vec::new(),
                 symbol_owners: HashMap::new(),
                 symbol_conflicts: Vec::new(),
@@ -1463,6 +1469,8 @@ struct FuncGen<'a, 'b> {
     module: &'a mut ObjectModule,
     gc_bitmap_descriptors: &'a mut HashMap<Vec<u64>, (DataId, u64)>,
     gc_layout_descriptors: &'a mut HashMap<willow_abi::GcLayoutDescriptor, DataId>,
+    gc_header_templates: &'a mut HashMap<DataId, DataId>,
+    gc_array_templates: &'a mut HashMap<(DataId, DataId, i64, i64), DataId>,
     func_ids: &'a FunctionMap<'a, FuncId>,
     func_return_types: &'a FunctionMap<'a, Type>,
     fn_types: &'a FunctionMap<'a, Type>,
@@ -1593,6 +1601,9 @@ struct CleanupState {
 
 #[derive(Default)]
 struct LirReuseState {
+    scalar_appends: std::rc::Rc<scalar_append::Prepared>,
+    append_loop: Option<scalar_append::Cached>,
+    root_aliases: HashMap<crate::ir::lowered::LirLocalId, crate::ir::lowered::LirLocalId>,
     /// Array loads the current GC-free run of LIR instructions can reuse;
     /// `None` outside such a run.
     lir_reuse: Option<transient_roots::LirReuse>,
@@ -1855,6 +1866,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             module: &mut unit.output.module,
             gc_bitmap_descriptors: &mut unit.output.gc_bitmap_descriptors,
             gc_layout_descriptors: &mut unit.output.gc_layout_descriptors,
+            gc_header_templates: &mut unit.output.gc_header_templates,
+            gc_array_templates: &mut unit.output.gc_array_templates,
             func_ids: &unit.func_ids,
             func_return_types: &unit.func_return_types,
             fn_types: &unit.fn_types,

@@ -707,6 +707,13 @@ impl<'a> MinorCollector<'a> {
                 0 => {}
                 8 => std::ptr::copy_nonoverlapping(from, to, 8),
                 16 => std::ptr::copy_nonoverlapping(from, to, 16),
+                size @ 17..=32 => {
+                    // Two fixed-width copies cover every byte, including
+                    // packed tails. The overlap is within the destination;
+                    // source and destination allocations remain disjoint.
+                    std::ptr::copy_nonoverlapping(from, to, 16);
+                    std::ptr::copy_nonoverlapping(from.add(size - 16), to.add(size - 16), 16);
+                }
                 size => std::ptr::copy_nonoverlapping(from, to, size),
             }
         }

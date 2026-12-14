@@ -634,21 +634,31 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let ok_ty = resolved.args.first().unwrap_or(&void);
         let err_ty = resolved.args.get(1).unwrap_or(&void);
         let roots_before = self.roots.gc_root_count;
-        // The operands stay rooted for the whole method. Every combinator
-        // reads the receiver and its arguments before its first GC point (the
-        // callback call, an allocation or a panic), never after one, so the
-        // roots may relocate without reloads. A combinator that needs an
-        // operand after a GC point must reload it from a relocatable root;
-        // `option_result_combinators_read_receivers_before_gc_points` runs
-        // every combinator under moving, poisoning stress.
-        for (&value, ty) in args.iter().zip(arg_types) {
-            if is_gc_managed(ty, self.enum_infos) {
-                self.emit_push_relocatable_root(value);
+        // Pure tag/payload operations cannot collect on a continuing path.
+        // Default unwrap messages are created only in their diverging failure
+        // branch. Callable combinators retain their operands across callbacks.
+        let nonallocating = matches!(
+            method,
+            AdtMethod::IsSome
+                | AdtMethod::IsNone
+                | AdtMethod::IsOk
+                | AdtMethod::IsErr
+                | AdtMethod::Unwrap
+                | AdtMethod::UnwrapErr
+                | AdtMethod::Expect
+                | AdtMethod::UnwrapOr
+        );
+        if !nonallocating {
+            for (&value, ty) in args.iter().zip(arg_types) {
+                if is_gc_managed(ty, self.enum_infos) {
+                    self.emit_push_relocatable_root(value);
+                }
+            }
+            if is_gc_managed(receiver_ty, self.enum_infos) {
+                self.emit_push_relocatable_root(recv);
             }
         }
-        if is_gc_managed(receiver_ty, self.enum_infos) {
-            self.emit_push_relocatable_root(recv);
-        }
+        use super::super::emit_option_result::UnwrapMessage;
         let value = match (resolved.id, method) {
             (B::Option, AdtMethod::IsSome) => self.emit_option_is_some(recv, ok_ty),
             (B::Option, AdtMethod::IsNone) => {
@@ -657,11 +667,11 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.builder.ins().icmp(IntCC::Equal, some, zero)
             }
             (B::Option, AdtMethod::Unwrap) => {
-                let msg = self.emit_string_literal("called `Option::unwrap()` on a `None` value");
+                let msg = UnwrapMessage::Static("called `Option::unwrap()` on a `None` value");
                 self.emit_option_unwrap(recv, ok_ty, msg, Some(span))
             }
             (B::Option, AdtMethod::Expect) => {
-                let msg = args[0];
+                let msg = UnwrapMessage::Value(args[0]);
                 self.emit_option_unwrap(recv, ok_ty, msg, Some(span))
             }
             (B::Option, AdtMethod::UnwrapOr) => {
@@ -681,16 +691,15 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.builder.ins().icmp(IntCC::Equal, tag, want)
             }
             (B::Result, AdtMethod::Unwrap) => {
-                let msg = self.emit_string_literal("called `Result::unwrap()` on an `Err` value");
+                let msg = UnwrapMessage::Static("called `Result::unwrap()` on an `Err` value");
                 self.emit_enum_unwrap(recv, ok_ty, OK_TAG, msg, Some(span))
             }
             (B::Result, AdtMethod::UnwrapErr) => {
-                let msg =
-                    self.emit_string_literal("called `Result::unwrap_err()` on an `Ok` value");
+                let msg = UnwrapMessage::Static("called `Result::unwrap_err()` on an `Ok` value");
                 self.emit_enum_unwrap(recv, err_ty, ERR_TAG, msg, Some(span))
             }
             (B::Result, AdtMethod::Expect) => {
-                let msg = args[0];
+                let msg = UnwrapMessage::Value(args[0]);
                 self.emit_enum_unwrap(recv, ok_ty, OK_TAG, msg, Some(span))
             }
             (B::Result, AdtMethod::UnwrapOr) => {

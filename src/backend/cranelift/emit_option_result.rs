@@ -3,6 +3,13 @@ use cranelift_module::Module;
 
 use super::*;
 
+/// Built-in unwrap messages are materialized only after the failing tag test.
+/// An `expect` argument has already been evaluated at its source position.
+pub(super) enum UnwrapMessage {
+    Static(&'static str),
+    Value(cranelift_codegen::ir::Value),
+}
+
 impl<'a, 'b> FuncGen<'a, 'b> {
     /// Read an enum payload at its full representation width.
     pub(super) fn emit_enum_payload_bits(
@@ -49,18 +56,23 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         &mut self,
         ptr: cranelift_codegen::ir::Value,
         inner_ty: &Type,
-        msg: cranelift_codegen::ir::Value,
+        msg: UnwrapMessage,
         span: Option<crate::diagnostics::Span>,
     ) -> cranelift_codegen::ir::Value {
         let is_some = self.emit_option_is_some(ptr, inner_ty);
         let some_block = self.builder.create_block();
         let none_block = self.builder.create_block();
+        self.builder.set_cold_block(none_block);
         self.builder
             .ins()
             .brif(is_some, some_block, &[], none_block, &[]);
 
         self.builder.switch_to_block(none_block);
         self.builder.seal_block(none_block);
+        let msg = match msg {
+            UnwrapMessage::Static(text) => self.emit_string_literal(text),
+            UnwrapMessage::Value(value) => value,
+        };
         self.emit_language_panic(msg, span);
 
         self.builder.switch_to_block(some_block);
@@ -106,7 +118,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         ptr: cranelift_codegen::ir::Value,
         payload_ty: &Type,
         success_tag: i64,
-        msg: cranelift_codegen::ir::Value,
+        msg: UnwrapMessage,
         span: Option<crate::diagnostics::Span>,
     ) -> cranelift_codegen::ir::Value {
         let tag = self.emit_load_enum_tag(ptr);
@@ -115,12 +127,17 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 
         let ok_block = self.builder.create_block();
         let fail_block = self.builder.create_block();
+        self.builder.set_cold_block(fail_block);
         self.builder
             .ins()
             .brif(is_ok, ok_block, &[], fail_block, &[]);
 
         self.builder.switch_to_block(fail_block);
         self.builder.seal_block(fail_block);
+        let msg = match msg {
+            UnwrapMessage::Static(text) => self.emit_string_literal(text),
+            UnwrapMessage::Value(value) => value,
+        };
         self.emit_language_panic(msg, span);
 
         self.builder.switch_to_block(ok_block);

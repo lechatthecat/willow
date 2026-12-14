@@ -179,6 +179,7 @@ pub(crate) struct Context {
     pub(crate) cancel_epoch_source: Cell<*const crate::task_state::CancelEpoch>,
     pub(crate) cancel_epoch: Cell<u64>,
     sync_result: Cell<i32>,
+    alloc_scratch: [Cell<u64>; 5],
     root_storage: RefCell<Vec<*mut *mut u8>>,
     parent: Cell<*const Context>,
     parent_depth: Cell<usize>,
@@ -204,6 +205,7 @@ impl Context {
             cancel_epoch_source: Cell::new(&raw const FIXED_CANCEL_EPOCH),
             cancel_epoch: Cell::new(1),
             sync_result: Cell::new(0),
+            alloc_scratch: [const { Cell::new(0) }; 5],
             root_storage: RefCell::new(Vec::new()),
             parent: Cell::new(std::ptr::null()),
             parent_depth: Cell::new(0),
@@ -322,6 +324,10 @@ pub(crate) fn revoke_barrier_buffers() {
 }
 
 const _: () = {
+    assert!(
+        std::mem::offset_of!(Context, alloc_scratch)
+            == willow_abi::generated_context::ALLOC_SCRATCH_OFFSET as usize
+    );
     assert!(
         std::mem::offset_of!(Context, sync_result)
             == willow_abi::generated_context::SYNC_RESULT_OFFSET as usize

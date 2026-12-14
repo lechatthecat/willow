@@ -1097,7 +1097,9 @@ pub mod generated_context {
     /// runtime points it at `GC_CARD_EPOCH_SYMBOL`.
     pub const CARD_EPOCH_CELL_OFFSET: i32 = 104;
     /// Size of the generated-code-visible prefix; runtime storage follows it.
-    pub const SIZE: usize = 136;
+    pub const SIZE: usize = 176;
+    /// Allocation adapter arguments, overwritten with its result before return.
+    pub const ALLOC_SCRATCH_OFFSET: i32 = 136;
     /// Scratch result written by the register-preserving poll adapter after
     /// returning from the runtime; read immediately by its generated caller.
     pub const SYNC_RESULT_OFFSET: i32 = 128;

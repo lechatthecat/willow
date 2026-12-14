@@ -2017,17 +2017,11 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             return self.emit_pair(tag, payload);
         }
         let layout = self.enum_payload_layout(class, variant, enum_ty);
-        // No GC point sits between these roots and the store below.
-        let before = self.roots.gc_root_count;
-        if layout.is_heap {
-            self.emit_push_relocatable_root(object);
-        }
-        if is_gc_managed(source_ty, self.enum_infos) {
-            self.emit_push_relocatable_root(value);
-        }
+        // Coercion builds only inline interface pairs; the store's barrier
+        // never parks. No transient root window is needed for this operation.
         let (target, offset) = &layout.fields[index];
         let value = self.coerce_to_target(value, source_ty, target);
-        let result = if self.option_repr(enum_ty) == Some(OptionRepr::NullableGcPointer) {
+        if self.option_repr(enum_ty) == Some(OptionRepr::NullableGcPointer) {
             assert_eq!(index, 0);
             value
         } else {
@@ -2040,9 +2034,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 GcStoreDestination::EnumPayload,
             );
             object
-        };
-        self.emit_pop_roots_n(self.roots.gc_root_count - before);
-        self.roots.gc_root_count = before;
-        result
+        }
     }
 }

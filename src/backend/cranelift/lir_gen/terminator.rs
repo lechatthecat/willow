@@ -582,7 +582,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             self.emit_sync_safepoint(poll, in_loop);
         }
         for (inst_index, inst) in block.instrs.iter().enumerate() {
-            if self.locals.terminated {
+            if self.locals.terminated
+                || self
+                    .reuse
+                    .scalar_appends
+                    .skipped
+                    .contains(&(block.id.0, inst_index))
+            {
                 continue;
             }
             // Debug builds report runtime-raised faults (array bounds, a
@@ -603,6 +609,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.reuse.lir_reuse = None;
             } else if self.reuse.lir_reuse.is_none() {
                 self.reuse.lir_reuse = Some(Default::default());
+            }
+            if let Some(state) = self.reuse.append_loop {
+                self.install_append_loop(state);
             }
             match inst {
                 LirInst::Compute { local, value, span } => {
@@ -644,7 +653,17 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     }
                     self.suspension.initializing_callee =
                         self.suspension.direct_await_tasks.contains(local);
-                    let result = self.emit_lir_local_rvalue(function, Some(*local), value, *span);
+                    let append = self
+                        .reuse
+                        .scalar_appends
+                        .plans
+                        .get(&(block.id.0, inst_index))
+                        .cloned();
+                    let result = if let Some(plan) = append {
+                        self.emit_scalar_append(function, &plan)
+                    } else {
+                        self.emit_lir_local_rvalue(function, Some(*local), value, *span)
+                    };
                     self.suspension.initializing_callee = false;
                     if !self.locals.terminated
                         && (function.locals[local.0 as usize].is_gc_owner()

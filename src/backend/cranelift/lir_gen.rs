@@ -809,11 +809,42 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             (coop.is_none() && !unpolled && loop_polls).then(|| self.emit_sync_poll_spare());
         let sync_poll = (coop.is_none() && !deferred_poll && !unpolled)
             .then(|| self.emit_sync_poll_gates(poll_spare));
+        let appends = if coop.is_none() && self.module.debug.is_none() {
+            super::scalar_append::prepare(f)
+        } else {
+            Default::default()
+        };
+        let outer_appends =
+            std::mem::replace(&mut self.reuse.scalar_appends, std::rc::Rc::new(appends));
+        let nullable_options = f
+            .locals
+            .iter()
+            .filter_map(|local| {
+                (self.option_repr(&local.ty) == Some(OptionRepr::NullableGcPointer))
+                    .then_some(local.id)
+            })
+            .collect();
         let mut unrooted = if coop.is_none() {
-            super::transient_roots::unrooted_call_temps(f, !self.diagnostics.call_trace)
+            super::transient_roots::unrooted_with_appends(
+                f,
+                !self.diagnostics.call_trace,
+                &self.reuse.scalar_appends,
+                &nullable_options,
+            )
         } else {
             HashSet::new()
         };
+        let aliases =
+            if coop.is_none() && self.module.debug.is_none() && !self.diagnostics.call_trace {
+                super::root_aliases::analyze(f)
+            } else {
+                HashMap::new()
+            };
+        for (&alias, &source) in &aliases {
+            unrooted.insert(alias);
+            unrooted.remove(&source);
+        }
+        let outer_root_aliases = std::mem::replace(&mut self.reuse.root_aliases, aliases);
         if self.module.debug.is_some() {
             unrooted.retain(|id| !f.locals[id.0 as usize].is_debug_binding());
         }
@@ -822,10 +853,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             // GC locals that are dead at every suspension deliberately stay
             // out of the heap frame, but still need a native shadow-stack
             // root while the current poll invocation can allocate.
-            self.bind_lir_gc_locals(f);
+            self.bind_lir_gc_locals(f, &unrooted);
         } else {
             self.bind_lir_reused_roots(f, &unrooted);
-            self.bind_lir_gc_locals(f);
+            self.bind_lir_gc_locals(f, &unrooted);
         }
         self.bind_lir_locals(f, &unrooted);
         self.bind_debug_storage(f);
@@ -902,6 +933,35 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             loop_counters[b] = Some(cache);
             loop_exits[e] = Some(cache);
         }
+        if coop.is_none()
+            && !deferred_poll
+            && self.module.debug.is_none()
+            && self.diagnostics.build_mode == crate::BuildMode::Release
+            && !f.has_suspension()
+        {
+            for (h, b, e) in super::array_loop::allocation_counter_plans(f, &reuse_preds) {
+                if !poll_blocks[h]
+                    || poll_blocks[b]
+                    || array_headers[h].is_some()
+                    || counter_headers[h].is_some()
+                {
+                    continue;
+                }
+                let hot = self.builder.create_block();
+                let cache = super::emit_stmt::LoopPoll {
+                    pointer: sync_poll
+                        .expect("loop poll")
+                        .loop_counter()
+                        .expect("loop countdown"),
+                    remaining: self.builder.declare_var(types::I32),
+                    induction: None,
+                };
+                counter_headers[h] = Some((hot, cache));
+                array_backedges[b] = Some(hot);
+                loop_counters[b] = Some(cache);
+                loop_exits[e] = Some(cache);
+            }
+        }
         let mut remainder_headers = vec![None; f.blocks.len()];
         let mut loop_remainders: Vec<_> = array_bodies
             .iter()
@@ -921,7 +981,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     continue;
                 };
                 if array_headers[h].is_some()
-                    || counter_headers[h].is_some()
                     || !poll_blocks[h]
                     || poll_blocks[plan.body]
                     || !self
@@ -935,7 +994,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 {
                     continue;
                 }
-                let hot = self.builder.create_block();
+                let hot = counter_headers[h]
+                    .map(|(hot, _)| hot)
+                    .unwrap_or_else(|| self.builder.create_block());
                 let remainder = super::array_loop::RollingRemainder {
                     local: plan.local,
                     divisor: plan.divisor,
@@ -946,6 +1007,27 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 loop_remainders[plan.body] = Some(remainder);
             }
         }
+        let mut append_loops = vec![None; f.blocks.len()];
+        if counter_headers.iter().any(Option::is_some) && super::array_loop::confined_headers(f) {
+            for (h, counter) in counter_headers.iter().enumerate() {
+                if counter.is_none() {
+                    continue;
+                }
+                let Terminator::Branch { then_block, .. } = f.blocks[h].terminator else {
+                    continue;
+                };
+                let growing =
+                    super::scalar_append::loop_owner(f, then_block.0, &self.reuse.scalar_appends);
+                if let Some(owner) =
+                    growing.or_else(|| super::scalar_append::fixed_loop_owner(f, then_block.0))
+                    && let Some(state) = self.prepare_append_loop(f, owner, growing.is_none())
+                {
+                    append_loops[h] = Some(state);
+                    append_loops[then_block.0] = Some(state);
+                }
+            }
+        }
+        let outer_append_loop = self.reuse.append_loop;
         let outer_backedge = self.reuse.array_backedge;
         let outer_loop_poll = self.reuse.loop_poll;
         let outer_remainder = self.reuse.rolling_remainder;
@@ -1036,6 +1118,12 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 // budget one without changing the lowered source CFG.
                 self.emit_coop_statement_safepoint(suspends, frame);
             }
+            self.reuse.append_loop = append_loops[i];
+            if let Some(state) = append_loops[i]
+                && counter_headers[i].is_none()
+            {
+                self.install_append_loop(state);
+            }
             self.reuse.array_backedge = array_backedges[i];
             self.reuse.rolling_remainder = loop_remainders[i];
             self.reuse.loop_poll = loop_counters[i];
@@ -1047,7 +1135,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.publish_loop_poll(cache);
             }
             if let Some((index, hot, remainder)) = remainder_headers[i] {
-                self.emit_remainder_loop_header(f, index, hot, remainder);
+                let counter = counter_headers[i]
+                    .map(|(_, cache)| (block_poll.take().expect("counter header poll"), cache));
+                self.emit_remainder_loop_header(f, index, hot, remainder, counter);
             }
             if let Some((plan, hot, cache, state)) = array_headers[i] {
                 let poll = block_poll.take().expect("cached loop has a header poll");
@@ -1056,7 +1146,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             if let Some((plan, state)) = array_bodies[i] {
                 self.install_rotated_body(f, plan, state);
             }
-            if let Some((hot, cache)) = counter_headers[i] {
+            if let Some((hot, cache)) = counter_headers[i]
+                && remainder_headers[i].is_none()
+            {
                 self.emit_counter_loop_header(
                     hot,
                     block_poll.take().expect("counter header poll"),
@@ -1091,6 +1183,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         // Each original iteration still performs its own poll. Body SSA facts
         // are rebuilt at the new two-predecessor join, never inherited from
         // only the initial header.
+        // These outlined scalar blocks own their own header facts. The last
+        // block in emission order may have belonged to an allocation loop;
+        // its cache must not replace this loop's bounds or relocated buffer.
+        self.reuse.append_loop = None;
         let rotation_outer_active = self.cleanup.sync_native_active;
         for (i, header) in array_headers.iter().enumerate() {
             let Some((plan, _, cache, state)) = header else {
@@ -1208,6 +1304,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         }
         self.cleanup.sync_native_active = rotation_outer_active;
         self.reuse.loop_poll = None;
+        self.reuse.append_loop = None;
         self.reuse.array_backedge = None;
         self.reuse.rolling_remainder = None;
         self.reuse.lir_reuse = None;
@@ -1250,6 +1347,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.reuse.array_backedge = outer_backedge;
         self.reuse.loop_poll = outer_loop_poll;
         self.reuse.rolling_remainder = outer_remainder;
+        self.reuse.scalar_appends = outer_appends;
+        self.reuse.append_loop = outer_append_loop;
+        self.reuse.root_aliases = outer_root_aliases;
     }
 
     /// Pre-bind the locals selected by LIR liveness to their LIR-owned frame
@@ -1269,6 +1369,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         function: &LirFunction,
         local: LirLocalId,
     ) -> cranelift_codegen::ir::Value {
+        if let Some(&source) = self.reuse.root_aliases.get(&local) {
+            return self.load_lir_local(function, source);
+        }
         let name = &function.locals[local.0 as usize].name;
         let storage = self
             .locals
@@ -1403,19 +1506,22 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         }
     }
 
-    /// Give every GC-managed `let` of this function one entry-allocated, rooted
-    /// stack slot (see the module docs). The slot is null-initialized so a
+    /// Give each GC-managed `let` that can cross a GC point an entry-allocated,
+    /// rooted stack slot (see the module docs). The slot is null-initialized so a
     /// collection that happens before the `let` executes reads an empty root
     /// rather than uninitialized stack memory. GC-managed *parameters* already
     /// got the same treatment from `bind_param`, so they are skipped here.
-    fn bind_lir_gc_locals(&mut self, f: &LirFunction) {
+    fn bind_lir_gc_locals(&mut self, f: &LirFunction, unrooted: &HashSet<LirLocalId>) {
         let mut null = None;
         for block in &f.blocks {
             for inst in &block.instrs {
-                let LirInst::Let { name, ty, .. } = inst else {
+                let LirInst::Let {
+                    local, name, ty, ..
+                } = inst
+                else {
                     continue;
                 };
-                if !is_gc_managed(ty, self.enum_infos) {
+                if !is_gc_managed(ty, self.enum_infos) || unrooted.contains(local) {
                     continue;
                 }
                 if self.locals.vars.contains_key(name) {

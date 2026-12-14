@@ -66,6 +66,13 @@ impl ConcurrentMarkBits {
             );
         }
     }
+    /// Merge starts while the caller exclusively owns this map's writer role.
+    /// Readers may still acquire-load words; publish each completed batch once.
+    pub(super) fn merge_word_stopped(&self, index: usize, bits: u64) {
+        let word = &self.words[index];
+        word.store(word.load(Ordering::Relaxed) | bits, Ordering::Release);
+    }
+
     pub(super) fn unset(&self, index: usize) {
         if let Some(word) = self.words.get(index / 64) {
             word.fetch_and(!(1u64 << (index % 64)), Ordering::Release);

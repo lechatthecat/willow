@@ -39,14 +39,22 @@ fn scalar(ty: &Type) -> bool {
 }
 
 /// O(locals + instructions + operands + edges). No per-loop whole-body walk.
-fn confined(f: &LirFunction) -> bool {
+pub(super) fn confined(f: &LirFunction) -> bool {
+    confined_headers(f)
+        && !f
+            .locals
+            .iter()
+            .any(|l| matches!(&l.ty, Type::Array(t) if !scalar(t)))
+}
+
+/// Every array originates within this function and can only reach other arrays
+/// in the same closed graph. Unknown producers, borrows, captures, fields and
+/// calls exposing an array reject the proof, including nested array owners.
+pub(super) fn confined_headers(f: &LirFunction) -> bool {
     if f.has_suspension()
         || !f.captures.is_empty()
         || array(&f.return_type)
         || f.params.iter().any(|p| p.by_reference || array(&p.ty))
-        || f.locals
-            .iter()
-            .any(|l| matches!(&l.ty, Type::Array(t) if !scalar(t)))
     {
         return false;
     }
@@ -67,15 +75,14 @@ fn confined(f: &LirFunction) -> bool {
                     let uses = operands.iter().filter(|o| is_array(o)).count();
                     let source = !produces
                         || matches!(value, V::ArrayAlloc { .. })
-                        || matches!(value, V::Use(o) if is_array(o));
+                        || matches!(value, V::Use(o) if is_array(o))
+                        || matches!(value, V::Index { array, .. } if is_array(array));
                     let use_ok = uses == 0
                         || match value {
                             V::Use(_) => produces,
-                            V::Index { array, element, .. } => {
-                                uses == 1 && is_array(array) && scalar(element)
-                            }
-                            V::ArrayStore { array, element, .. } => {
-                                uses == 1 && is_array(array) && scalar(element)
+                            V::Index { array, .. } => uses == 1 && is_array(array),
+                            V::ArrayStore { array, value, .. } => {
+                                is_array(array) && uses == 1 + usize::from(is_array(value))
                             }
                             V::IntrinsicCall {
                                 intrinsic: Intrinsic::ArrayLen | Intrinsic::ArrayResize,
@@ -117,7 +124,7 @@ fn unit_step(
 ) -> Option<Option<(LirLocalId, i64)>> {
     let mut aliases = HashMap::new();
     let mut increment = None;
-    let mut candidate = None;
+    let mut candidate: Option<(LirLocalId, i64)> = None;
     let mut updated = false;
     for inst in &f.blocks[body].instrs {
         visit();
@@ -162,7 +169,16 @@ fn unit_step(
                 if *op == BinOp::Add && *rhs == 1 {
                     increment = Some(*local);
                 }
-                if *op == BinOp::Rem && *rhs > 1 && candidate.is_none() {
+                if *op == BinOp::Rem
+                    && *rhs > 1
+                    && (candidate.is_none()
+                        || candidate.is_some_and(|(_, divisor)| {
+                            (divisor as u64).is_power_of_two() && !(*rhs as u64).is_power_of_two()
+                        }))
+                {
+                    // Powers of two already lower to one mask. Spend the one
+                    // carried state on a remainder that would need multiply/
+                    // shift/subtract, without adding another live loop value.
                     candidate = Some((*local, *rhs));
                 }
             }
@@ -500,6 +516,62 @@ pub(super) fn counter_plan(
     None
 }
 
+/// Closed two-block allocation loops can keep scalar poll debt in SSA.
+/// Each allocating slow path publishes and reloads it; no managed address is
+/// cached. Reject cleanup/calls whose effects are not covered by that protocol.
+pub(super) fn allocation_counter_plans(
+    f: &LirFunction,
+    preds: &[Option<usize>],
+) -> Vec<(usize, usize, usize)> {
+    let mut plans = Vec::new();
+    for h in &f.blocks {
+        let Terminator::Branch {
+            then_block,
+            else_block,
+            ..
+        } = h.terminator
+        else {
+            continue;
+        };
+        let b = &f.blocks[then_block.0];
+        if h.id.0 == 0
+            || !h.recovery.is_empty()
+            || !b.recovery.is_empty()
+            || preds[b.id.0] != Some(h.id.0)
+            || preds[else_block.0] != Some(h.id.0)
+            || !matches!(b.terminator, Terminator::Jump(id) if id == h.id)
+            || h.instrs.len() + b.instrs.len() > 64
+        {
+            continue;
+        }
+        let valid = h.instrs.iter().chain(&b.instrs).all(|i| {
+            visit();
+            if let LirInst::Compute { value, .. } = i {
+                match value {
+                    V::ObjectAlloc { .. }
+                    | V::EnumAlloc { .. }
+                    | V::ArrayAlloc { .. }
+                    | V::Index { .. }
+                    | V::ArrayStore { .. }
+                    | V::FieldLoad { .. }
+                    | V::FieldStore { .. } => return true,
+                    V::IntrinsicCall {
+                        intrinsic: Intrinsic::ArrayLen | Intrinsic::ArrayResize,
+                        ..
+                    } => return true,
+                    V::Binary { op: BinOp::Pow, .. } => return false,
+                    _ => {}
+                }
+            }
+            super::transient_roots::gc_free(f, i)
+        });
+        if valid {
+            plans.push((h.id.0, b.id.0, else_block.0));
+        }
+    }
+    plans
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct CachedHeader {
     slot: StackSlot,
@@ -528,6 +600,10 @@ impl FuncGen<'_, '_> {
         poll: super::emit_stmt::SyncPoll,
         cache: super::emit_stmt::LoopPoll,
     ) {
+        if let Some(state) = self.reuse.append_loop {
+            self.emit_append_loop_header(state, hot, poll, cache);
+            return;
+        }
         let ready = self.builder.create_block();
         self.reuse.loop_poll = None;
         self.emit_sync_safepoint(poll, true);
@@ -546,12 +622,20 @@ impl FuncGen<'_, '_> {
         index: LirLocalId,
         hot: Block,
         remainder: RollingRemainder,
+        counter: Option<(super::emit_stmt::SyncPoll, super::emit_stmt::LoopPoll)>,
     ) {
         let ready = self.builder.create_block();
         let index = self.load_lir_local(f, index);
         let divisor = self.builder.ins().iconst(types::I64, remainder.divisor);
         let value = self.builder.ins().urem(index, divisor);
         self.builder.def_var(remainder.value, value);
+        if let Some((poll, cache)) = counter {
+            self.emit_counter_loop_header(hot, poll, cache);
+            self.builder.ins().jump(ready, &[]);
+            self.builder.switch_to_block(ready);
+            self.reuse.lir_reuse = None;
+            return;
+        }
         self.builder.ins().jump(ready, &[]);
         self.builder.switch_to_block(hot);
         self.builder.ins().jump(ready, &[]);
@@ -583,20 +667,12 @@ impl FuncGen<'_, '_> {
                 self.builder.create_block(),
                 self.builder.declare_var(types::I8),
             ),
-            unrolled: (induction
-                && plan.direct_guard
-                && plan.remainder.is_none()
-                && f.blocks[plan.body].instrs.len() <= 16
-                && !f.blocks[plan.body].instrs.iter().any(|i| {
-                    matches!(
-                        i,
-                        LirInst::Compute {
-                            value: V::ArrayStore { .. },
-                            ..
-                        }
-                    )
-                }))
-            .then(|| std::array::from_fn(|_| self.builder.create_block())),
+            // The plan admits only scalar accesses to the same confined
+            // array. Stores cannot resize its header; carried remainders
+            // advance at each copied body's original backedge. Both retain
+            // the same per-iteration stop check and shared deadline bound.
+            unrolled: (induction && plan.direct_guard && f.blocks[plan.body].instrs.len() <= 16)
+                .then(|| std::array::from_fn(|_| self.builder.create_block())),
             remainder: plan
                 .index
                 .filter(|id| self.reuse.lir_nonnegative.contains(&O::Local(*id)))
@@ -739,7 +815,7 @@ impl FuncGen<'_, '_> {
         self.install_cached_header(state);
     }
 
-    fn install_array_loop_facts(
+    pub(super) fn install_array_loop_facts(
         &mut self,
         slot: StackSlot,
         owner: Value,

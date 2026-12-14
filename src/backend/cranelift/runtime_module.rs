@@ -17,6 +17,7 @@ pub(super) struct RuntimeObjectModule {
     runtime: Vec<bool>,
     direct: bool,
     preserving_poll: Option<FuncId>,
+    preserving_calls: std::collections::HashMap<(FuncId, bool, Option<i64>), FuncId>,
     pub(super) debug: Option<super::debug_info::DebugInfo>,
     /// Native-callable task adapters are needed only by a spawn or an erased
     /// callable slot. Keep their IR until all code/data references are known.
@@ -68,6 +69,7 @@ impl RuntimeObjectModule {
             runtime: Vec::new(),
             direct,
             preserving_poll: None,
+            preserving_calls: Default::default(),
             debug: None,
             optional: Default::default(),
             required: Vec::new(),
@@ -132,6 +134,120 @@ impl RuntimeObjectModule {
         builder.finalize(self.inner.target_config());
         self.optional.insert(id, function);
         self.preserving_poll = Some(id);
+        Ok(id)
+    }
+
+    /// Shared cold adapter; allocation obtains its leading TLAB argument from
+    /// the active context. All other arguments and results use task scratch.
+    pub(super) fn preserving_alloc(&mut self, runtime: FuncId) -> ModuleResult<FuncId> {
+        self.preserving_runtime_inner(runtime, true, None)
+    }
+
+    pub(super) fn preserving_runtime(&mut self, runtime: FuncId) -> ModuleResult<FuncId> {
+        self.preserving_runtime_inner(runtime, false, None)
+    }
+
+    /// Embed a barrier's destination contract in the shared adapter, so a
+    /// cold-only constant does not occupy a register in its caller's loop.
+    pub(super) fn preserving_runtime_constant_last(
+        &mut self,
+        runtime: FuncId,
+        constant: i64,
+    ) -> ModuleResult<FuncId> {
+        self.preserving_runtime_inner(runtime, false, Some(constant))
+    }
+
+    fn preserving_runtime_inner(
+        &mut self,
+        runtime: FuncId,
+        tlab: bool,
+        constant: Option<i64>,
+    ) -> ModuleResult<FuncId> {
+        use cranelift_codegen::ir::{InstBuilder, MemFlagsData, UserFuncName};
+        use cranelift_codegen::isa::CallConv;
+        use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+        if let Some(&id) = self.preserving_calls.get(&(runtime, tlab, constant)) {
+            return Ok(id);
+        }
+        let native = self
+            .inner
+            .declarations()
+            .get_function_decl(runtime)
+            .signature
+            .clone();
+        assert!(native.params.len() <= 5 && native.returns.len() <= 1);
+        assert!(
+            constant.is_none()
+                || (!tlab
+                    && native
+                        .params
+                        .last()
+                        .is_some_and(|p| p.value_type == cranelift_codegen::ir::types::I64))
+        );
+        assert!(
+            native
+                .params
+                .iter()
+                .chain(&native.returns)
+                .all(|p| p.value_type.bytes() <= 8)
+        );
+        let mut signature = self.inner.make_signature();
+        signature.call_conv = CallConv::PreserveAll;
+        let suffix = constant.map_or_else(String::new, |value| format!("_c{:x}", value as u64));
+        let id = self.declare_optional_function(
+            &format!(
+                "__willow_preserving_runtime_{}_{}{suffix}",
+                runtime.as_u32(),
+                u8::from(tlab)
+            ),
+            &signature,
+        )?;
+        let mut function =
+            Function::with_name_signature(UserFuncName::user(0, id.as_u32()), signature);
+        let runtime_ref = self.inner.declare_func_in_func(runtime, &mut function);
+        function.dfg.ext_funcs[runtime_ref].colocated = self.direct;
+        let mut context = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut function, &mut context);
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        let context = builder
+            .ins()
+            .get_pinned_reg(self.inner.target_config().pointer_type());
+        let args: Vec<_> = native
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, param)| {
+                if i + 1 == native.params.len()
+                    && let Some(value) = constant
+                {
+                    return builder.ins().iconst(param.value_type, value);
+                }
+                let offset = if tlab && i == 0 {
+                    willow_abi::generated_context::TLAB_OFFSET
+                } else {
+                    willow_abi::generated_context::ALLOC_SCRATCH_OFFSET
+                        + (i - usize::from(tlab)) as i32 * 8
+                };
+                builder
+                    .ins()
+                    .load(param.value_type, MemFlagsData::trusted(), context, offset)
+            })
+            .collect();
+        let call = builder.ins().call(runtime_ref, &args);
+        if let Some(&result) = builder.inst_results(call).first() {
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                result,
+                context,
+                willow_abi::generated_context::ALLOC_SCRATCH_OFFSET,
+            );
+        }
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize(self.inner.target_config());
+        self.optional.insert(id, function);
+        self.preserving_calls.insert((runtime, tlab, constant), id);
         Ok(id)
     }
 
@@ -627,6 +743,118 @@ mod tests {
                 }
             }
             assert_eq!(count, 1, "{target}");
+        }
+    }
+
+    #[test]
+    fn preserving_runtime_adapters_share_code_and_compile_for_native_abis() {
+        use cranelift_codegen::ir::{AbiParam, InstBuilder, UserFuncName, types};
+        use cranelift_codegen::settings::Configurable;
+        use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+        let targets = if cfg!(target_arch = "aarch64") {
+            ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"]
+        } else {
+            ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+        };
+        for target in targets {
+            let mut flags = settings::builder();
+            flags.set("enable_pinned_reg", "true").unwrap();
+            let isa = cranelift_codegen::isa::lookup(target.parse().unwrap())
+                .unwrap()
+                .finish(settings::Flags::new(flags))
+                .unwrap();
+            let mut module = RuntimeObjectModule::new(
+                ObjectBuilder::new(
+                    isa,
+                    "cold_runtime_adapters",
+                    cranelift_module::default_libcall_names(),
+                )
+                .unwrap(),
+                true,
+            );
+            let mut adapters = std::collections::HashSet::new();
+            for (name, arguments, tlab, constant) in [
+                ("allocate_probe", 5, true, None),
+                ("literal_probe", 2, false, None),
+                ("barrier_probe", 5, false, None),
+                (
+                    "barrier_probe",
+                    5,
+                    false,
+                    Some(1 | willow_abi::GC_STORE_OWNER_HAS_HEADER),
+                ),
+                (
+                    "barrier_probe",
+                    5,
+                    false,
+                    Some(2 | willow_abi::GC_STORE_OWNER_HAS_HEADER),
+                ),
+            ] {
+                let mut signature = module.make_signature();
+                signature
+                    .params
+                    .extend(vec![AbiParam::new(types::I64); arguments]);
+                signature.returns.push(AbiParam::new(types::I64));
+                let runtime = module.declare_runtime_function(name, &signature).unwrap();
+                let adapter = module
+                    .preserving_runtime_inner(runtime, tlab, constant)
+                    .unwrap();
+                assert!(
+                    adapters.insert(adapter),
+                    "distinct argument contracts must not alias"
+                );
+                let body = &module.optional[&adapter];
+                assert!(body.signature.params.is_empty() && body.signature.returns.is_empty());
+                let instructions: usize = body
+                    .layout
+                    .blocks()
+                    .map(|b| body.layout.block_insts(b).count())
+                    .sum();
+                assert_eq!(instructions, arguments + 4);
+                if let Some(value) = constant {
+                    assert!(body.layout.blocks().flat_map(|b| body.layout.block_insts(b)).any(|inst| matches!(body.dfg.insts[inst], cranelift_codegen::ir::InstructionData::UnaryImm { opcode: cranelift_codegen::ir::Opcode::Iconst, imm } if i64::from(imm) == value)));
+                }
+                for sites in [1, 16, 256] {
+                    for _ in 0..sites {
+                        assert_eq!(
+                            module
+                                .preserving_runtime_inner(runtime, tlab, constant)
+                                .unwrap(),
+                            adapter
+                        );
+                    }
+                    eprintln!(
+                        "target={target} runtime={name} constant={constant:?} sites={sites} adapters=1 instructions={instructions}"
+                    );
+                }
+                let signature = module.make_signature();
+                let caller = module
+                    .declare_function(
+                        &format!(
+                            "caller_{name}_{}",
+                            constant.map_or_else(String::new, |v| format!("{v:x}"))
+                        ),
+                        Linkage::Export,
+                        &signature,
+                    )
+                    .unwrap();
+                let mut context = module.make_context();
+                context.func.signature = signature;
+                context.func.name = UserFuncName::user(0, caller.as_u32());
+                let reference = module.declare_func_in_func(adapter, &mut context.func);
+                let mut frontend = FunctionBuilderContext::new();
+                let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+                let entry = builder.create_block();
+                builder.switch_to_block(entry);
+                builder.ins().call(reference, &[]);
+                builder.ins().return_(&[]);
+                builder.seal_all_blocks();
+                builder.finalize(module.target_config());
+                module.define_function(caller, &mut context).unwrap();
+            }
+            assert_eq!(module.preserving_calls.len(), 5);
+            module.finish_optional_functions().unwrap();
+            assert!(!module.finish().emit().unwrap().is_empty());
         }
     }
 

@@ -191,6 +191,75 @@ fn layout_descriptor(
     })
 }
 
+/// One immutable, relocated header vector per descriptor, shared by all
+/// allocation sites. One vector store initializes both words before the cursor
+/// release; no observer can see the intermediate header.
+fn header_template(
+    module: &mut ObjectModule,
+    templates: &mut HashMap<DataId, DataId>,
+    descriptor: DataId,
+) -> DataId {
+    *templates.entry(descriptor).or_insert_with(|| {
+        let id = module
+            .declare_anonymous_data(false, false)
+            .expect("GC header template");
+        let mut data = DataDescription::new();
+        let mut bytes = vec![0u8; 16];
+        bytes[..8].copy_from_slice(&YOUNG_HEADER_FLAG_WORD.to_ne_bytes());
+        data.define(bytes.into_boxed_slice());
+        data.set_align(16);
+        let reference = module.declare_data_in_data(descriptor, &mut data);
+        data.write_data_addr(8, reference, 0);
+        module
+            .define_data(id, &data)
+            .expect("GC header template definition");
+        id
+    })
+}
+
+/// The immutable prefix contains both headers and every constant handle field.
+/// The buffer pointer is filled before the initialized cursor is published.
+fn array_template(
+    module: &mut ObjectModule,
+    templates: &mut HashMap<(DataId, DataId, i64, i64), DataId>,
+    handle: DataId,
+    buffer: DataId,
+    len: i64,
+    flags: i64,
+) -> DataId {
+    *templates
+        .entry((handle, buffer, len, flags))
+        .or_insert_with(|| {
+            let id = module
+                .declare_anonymous_data(false, false)
+                .expect("array template");
+            let mut data = DataDescription::new();
+            let bytes: Vec<_> = [
+                YOUNG_HEADER_FLAG_WORD,
+                0,
+                len as u64,
+                len as u64,
+                flags as u64,
+                0,
+                YOUNG_HEADER_FLAG_WORD,
+                0,
+            ]
+            .into_iter()
+            .flat_map(u64::to_ne_bytes)
+            .collect();
+            data.define(bytes.into_boxed_slice());
+            data.set_align(32);
+            for (offset, descriptor) in [(8, handle), (56, buffer)] {
+                let reference = module.declare_data_in_data(descriptor, &mut data);
+                data.write_data_addr(offset, reference, 0);
+            }
+            module
+                .define_data(id, &data)
+                .expect("array template definition");
+            id
+        })
+}
+
 /// Shared allocation path for wide class objects and async frames.
 pub(super) fn emit_bitmap_alloc(
     module: &mut ObjectModule,
@@ -301,7 +370,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     pub(super) fn emit_gc_alloc(&mut self, layout: GcLayoutMetadata) -> Value {
         if !layout.bitmap.is_empty() {
             let alloc = self.func_id(rt::willow_gc_alloc_bitmap);
-            return emit_bitmap_alloc(
+            if let Some(cache) = self.reuse.loop_poll {
+                self.publish_loop_poll(cache);
+            }
+            let result = emit_bitmap_alloc(
                 self.module,
                 self.gc_bitmap_descriptors,
                 self.builder,
@@ -310,6 +382,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 layout.payload_size,
                 &layout.bitmap,
             );
+            if let Some(cache) = self.reuse.loop_poll {
+                self.reload_loop_poll(cache);
+            }
+            if let Some(state) = self.reuse.append_loop {
+                self.reload_append_loop(state);
+            }
+            return result;
         }
         debug_assert_eq!(GC_TLAB_STATE_SIZE, 24, "compiler/runtime TLAB ABI changed");
         let pointer_bytes = reference_type(self.module.target_config()).bytes();
@@ -345,20 +424,18 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .ins()
             .load(ptr_ty, MemFlagsData::trusted(), limit_addr, 0);
         let new_cursor = self.builder.ins().iadd_imm_s(cursor, total_size);
-        let nonempty = self.builder.ins().icmp_imm_s(IntCC::NotEqual, cursor, 0);
-        let no_overflow =
+        // The owner sees either (0, 0) or an ordered cursor/limit inside a
+        // live chunk. Testing the remaining capacity also rejects an empty
+        // TLAB and proves the subsequent addition cannot wrap.
+        let remaining = self.builder.ins().isub(limit, cursor);
+        let usable =
             self.builder
                 .ins()
-                .icmp(IntCC::UnsignedGreaterThanOrEqual, new_cursor, cursor);
-        let fits = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThanOrEqual, new_cursor, limit);
-        let usable = self.builder.ins().band(nonempty, no_overflow);
-        let usable = self.builder.ins().band(usable, fits);
+                .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, remaining, total_size);
 
         let fast_block = self.builder.create_block();
         let slow_block = self.builder.create_block();
+        self.builder.set_cold_block(slow_block);
         let done_block = self.builder.create_block();
         self.builder.append_block_param(done_block, ptr_ty);
         self.builder
@@ -388,25 +465,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     }
 
     /// Initialize the shared descriptor/header ABI in fresh zeroed TLAB storage.
-    fn emit_young_header(&mut self, cursor: Value, layout: &GcLayoutMetadata, total_size: i64) {
-        let ptr_ty = reference_type(self.module.target_config());
-        // Fresh TLAB chunks are zero-filled and never reuse swept holes. Write
-        // every nonzero/semantic header field before the payload is exposed:
-        // the whole flag word in one store (allocated; young, age zero, not
-        // owned, remembered or shared), so a later header-word load of the
-        // inline store filter forwards from this store instead of stalling on
-        // several byte stores.
-        let flags = self
-            .builder
-            .ins()
-            .iconst(types::I64, YOUNG_HEADER_FLAG_WORD as i64);
-        self.builder.ins().store(
-            MemFlagsData::trusted(),
-            flags,
-            cursor,
-            GC_HEADER_MARKED_OFFSET,
-        );
-        let descriptor = layout_descriptor(
+    fn gc_descriptor(&mut self, layout: &GcLayoutMetadata, total_size: i64) -> DataId {
+        layout_descriptor(
             self.module,
             self.gc_layout_descriptors,
             willow_abi::GcLayoutDescriptor {
@@ -415,17 +475,90 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 gc_ref_mask: layout.gc_ref_mask,
                 size: total_size as u64,
             },
+        )
+    }
+
+    fn emit_array_prefix(
+        &mut self,
+        cursor: Value,
+        handle: &GcLayoutMetadata,
+        buffer: &GcLayoutMetadata,
+        buffer_total: i64,
+        len: i64,
+        flags: i64,
+    ) {
+        let handle = self.gc_descriptor(handle, 48);
+        let buffer = self.gc_descriptor(buffer, buffer_total);
+        let template = array_template(
+            self.module,
+            self.gc_array_templates,
+            handle,
+            buffer,
+            len,
+            flags,
         );
         let global = self
             .module
-            .declare_data_in_func(descriptor, self.builder.func);
-        let address = self.builder.ins().symbol_value(ptr_ty, global);
-        self.builder.ins().store(
-            MemFlagsData::trusted(),
-            address,
-            cursor,
-            GC_HEADER_DESCRIPTOR_OFFSET,
-        );
+            .declare_data_in_func(template, self.builder.func);
+        let address = self.builder.ins().symbol_value(types::I64, global);
+        // Keep vectors at 128 bits: the native preserving-call ABI saves
+        // 128-bit vector registers even when the CPU supports wider vectors.
+        let mut memory = MemFlagsData::trusted();
+        memory.set_readonly();
+        for offset in [0, 16, 48] {
+            let words = self
+                .builder
+                .ins()
+                .load(types::I64X2, memory, address, offset);
+            self.builder
+                .ins()
+                .store(MemFlagsData::trusted(), words, cursor, offset);
+        }
+        if flags != 0 {
+            let value = self.builder.ins().iconst(types::I64, flags);
+            self.builder
+                .ins()
+                .store(MemFlagsData::trusted(), value, cursor, 32);
+        }
+    }
+
+    fn emit_young_header(&mut self, cursor: Value, layout: &GcLayoutMetadata, total_size: i64) {
+        let ptr_ty = reference_type(self.module.target_config());
+        let descriptor = self.gc_descriptor(layout, total_size);
+        if ptr_ty == types::I64 {
+            let template = header_template(self.module, self.gc_header_templates, descriptor);
+            let global = self
+                .module
+                .declare_data_in_func(template, self.builder.func);
+            let address = self.builder.ins().symbol_value(ptr_ty, global);
+            let mut flags = MemFlagsData::trusted();
+            flags.set_readonly();
+            let header = self.builder.ins().load(types::I64X2, flags, address, 0);
+            self.builder
+                .ins()
+                .store(MemFlagsData::trusted(), header, cursor, 0);
+        } else {
+            let flags = self
+                .builder
+                .ins()
+                .iconst(types::I64, YOUNG_HEADER_FLAG_WORD as i64);
+            self.builder.ins().store(
+                MemFlagsData::trusted(),
+                flags,
+                cursor,
+                GC_HEADER_MARKED_OFFSET,
+            );
+            let global = self
+                .module
+                .declare_data_in_func(descriptor, self.builder.func);
+            let address = self.builder.ins().symbol_value(ptr_ty, global);
+            self.builder.ins().store(
+                MemFlagsData::trusted(),
+                address,
+                cursor,
+                GC_HEADER_DESCRIPTOR_OFFSET,
+            );
+        }
     }
 
     /// Reserve both array objects atomically with respect to GC points. Neither
@@ -453,7 +586,12 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let Some(buffer_size) =
             buffer_size.filter(|size| *size <= GC_TLAB_MAX_OBJECT_SIZE - header_size)
         else {
-            return self.emit_value_runtime_call(rt::willow_array_new_literal, &[length, refs]);
+            let result =
+                self.emit_value_runtime_call(rt::willow_array_new_literal, &[length, refs]);
+            if let Some(state) = self.reuse.append_loop {
+                self.reload_append_loop(state);
+            }
+            return result;
         };
         let handle = GcLayoutMetadata::new(
             GcObjectKind::ArrayHandle,
@@ -494,43 +632,50 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             willow_abi::tlab::limit_offset(pointer_bytes) as i32,
         );
         let next = self.builder.ins().iadd_imm_s(cursor, total);
-        let nonempty = self.builder.ins().icmp_imm_s(IntCC::NotEqual, cursor, 0);
-        let no_overflow = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, next, cursor);
-        let fits = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThanOrEqual, next, limit);
-        let usable = self.builder.ins().band(nonempty, no_overflow);
-        let usable = self.builder.ins().band(usable, fits);
+        let remaining = self.builder.ins().isub(limit, cursor);
+        let usable =
+            self.builder
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, remaining, total);
         let fast = self.builder.create_block();
         let slow = self.builder.create_block();
         self.builder.set_cold_block(slow);
         let done = self.builder.create_block();
         self.builder.append_block_param(done, ptr_ty);
+        self.builder.append_block_param(done, ptr_ty);
         self.builder.ins().brif(usable, fast, &[], slow, &[]);
         self.builder.switch_to_block(fast);
         self.builder.seal_block(fast);
         let buffer_header = self.builder.ins().iadd_imm_s(cursor, handle_size);
-        self.emit_young_header(cursor, &handle, handle_size);
-        self.emit_young_header(buffer_header, &buffer, buffer_total);
         let payload = self.builder.ins().iadd_imm_s(cursor, header_size);
         let buffer_payload = self.builder.ins().iadd_imm_s(buffer_header, header_size);
-        for (field, value) in [
-            (array::H_LEN, length),
-            (array::H_CAP, length),
-            (array::H_IS_REF, refs),
-            (array::H_BUF, buffer_payload),
-        ] {
+        if ptr_ty == types::I64 {
+            debug_assert_eq!(handle_size, 48);
+            self.emit_array_prefix(cursor, &handle, &buffer, buffer_total, len as i64, flags);
+        } else {
+            self.emit_young_header(cursor, &handle, handle_size);
+            self.emit_young_header(buffer_header, &buffer, buffer_total);
+            for field in [array::H_LEN, array::H_CAP] {
+                self.builder.ins().store(
+                    MemFlagsData::trusted(),
+                    length,
+                    payload,
+                    array::handle_offset(field),
+                );
+            }
             self.builder.ins().store(
                 MemFlagsData::trusted(),
-                value,
+                refs,
                 payload,
-                array::handle_offset(field),
+                array::handle_offset(array::H_IS_REF),
             );
         }
+        self.builder.ins().store(
+            MemFlagsData::trusted(),
+            buffer_payload,
+            payload,
+            array::handle_offset(array::H_BUF),
+        );
         self.builder
             .ins()
             .store(MemFlagsData::trusted(), length, buffer_payload, 0);
@@ -541,49 +686,155 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             next,
             self.module.isa().triple().architecture,
         );
-        self.builder.ins().jump(done, &[payload.into()]);
+        self.builder
+            .ins()
+            .jump(done, &[payload.into(), buffer_payload.into()]);
         self.builder.switch_to_block(slow);
         self.builder.seal_block(slow);
         let result = self.emit_value_runtime_call(rt::willow_array_new_literal, &[length, refs]);
-        self.builder.ins().jump(done, &[result.into()]);
+        if let Some(state) = self.reuse.append_loop {
+            self.reload_append_loop(state);
+        }
+        let buffer = self.builder.ins().load(
+            ptr_ty,
+            MemFlagsData::trusted(),
+            result,
+            array::handle_offset(array::H_BUF),
+        );
+        self.builder
+            .ins()
+            .jump(done, &[result.into(), buffer.into()]);
         self.builder.switch_to_block(done);
         self.builder.seal_block(done);
-        self.builder.block_params(done)[0]
+        let result = self.builder.block_params(done)[0];
+        let buffer = self.builder.block_params(done)[1];
+        // Both branches establish a non-null, exact-length literal. Preserve
+        // that proof for the subsequent element initializers in this GC-free run.
+        self.reuse
+            .lir_reuse
+            .get_or_insert_with(Default::default)
+            .arrays
+            .insert(
+                result,
+                super::transient_roots::ArrayFacts {
+                    len: length,
+                    buffer: Some(buffer),
+                },
+            );
+        result
     }
 
     fn emit_gc_alloc_slow(&mut self, layout: GcLayoutMetadata) -> Value {
-        let context = self
-            .builder
-            .ins()
-            .get_pinned_reg(reference_type(self.module.target_config()));
-        let tlab = self.builder.ins().load(
-            reference_type(self.module.target_config()),
+        let ptr_ty = reference_type(self.module.target_config());
+        let context = self.builder.ins().get_pinned_reg(ptr_ty);
+        for (i, value) in [
+            layout.layout_id as i64,
+            layout.runtime_type_id,
+            layout.payload_size,
+            layout.gc_ref_mask as i64,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value = self.builder.ins().iconst(types::I64, value);
+            self.builder.ins().store(
+                MemFlagsData::trusted(),
+                value,
+                context,
+                willow_abi::generated_context::ALLOC_SCRATCH_OFFSET + i as i32 * 8,
+            );
+        }
+        if let Some(cache) = self.reuse.loop_poll {
+            self.publish_loop_poll(cache);
+        }
+        let alloc_id = self.func_id(rt::willow_gc_alloc_slow);
+        let adapter = self
+            .module
+            .preserving_alloc(alloc_id)
+            .expect("declare allocation adapter");
+        let alloc_ref = self.module.declare_func_in_func(adapter, self.builder.func);
+        self.builder.ins().call(alloc_ref, &[]);
+        let result = self.builder.ins().load(
+            ptr_ty,
             MemFlagsData::trusted(),
             context,
-            willow_abi::generated_context::TLAB_OFFSET,
+            willow_abi::generated_context::ALLOC_SCRATCH_OFFSET,
         );
-        let layout_id = self
-            .builder
-            .ins()
-            .iconst(types::I64, layout.layout_id as i64);
-        let type_id = self
-            .builder
-            .ins()
-            .iconst(types::I64, layout.runtime_type_id);
-        let size = self.builder.ins().iconst(types::I64, layout.payload_size);
-        let mask = self
-            .builder
-            .ins()
-            .iconst(types::I64, layout.gc_ref_mask as i64);
-        let alloc_id = self.func_id(rt::willow_gc_alloc_slow);
-        let alloc_ref = self
+        if let Some(cache) = self.reuse.loop_poll {
+            self.reload_loop_poll(cache);
+        }
+        if let Some(state) = self.reuse.append_loop {
+            self.reload_append_loop(state);
+        }
+        result
+    }
+
+    fn emit_preserving_store_call(&mut self, name: &str, args: &[Value]) {
+        let runtime = self.func_id(name);
+        self.emit_preserving_runtime_call(runtime, args);
+    }
+
+    pub(super) fn emit_preserving_runtime_call(
+        &mut self,
+        runtime: FuncId,
+        args: &[Value],
+    ) -> Option<Value> {
+        self.emit_preserving_runtime_call_inner(runtime, args, None)
+    }
+
+    fn emit_preserving_barrier_call(&mut self, name: &str, args: &[Value], destination: i64) {
+        let runtime = self.func_id(name);
+        self.emit_preserving_runtime_call_inner(runtime, args, Some(destination));
+    }
+
+    fn emit_preserving_runtime_call_inner(
+        &mut self,
+        runtime: FuncId,
+        args: &[Value],
+        constant: Option<i64>,
+    ) -> Option<Value> {
+        debug_assert_eq!(
+            self.module
+                .declarations()
+                .get_function_decl(runtime)
+                .signature
+                .params
+                .len(),
+            args.len() + usize::from(constant.is_some())
+        );
+        let ptr = reference_type(self.module.target_config());
+        let context = self.builder.ins().get_pinned_reg(ptr);
+        for (i, &value) in args.iter().enumerate() {
+            self.builder.ins().store(
+                MemFlagsData::trusted(),
+                value,
+                context,
+                willow_abi::generated_context::ALLOC_SCRATCH_OFFSET + i as i32 * 8,
+            );
+        }
+        let result_ty = self
             .module
-            .declare_func_in_func(alloc_id, self.builder.func);
-        let call = self
-            .builder
-            .ins()
-            .call(alloc_ref, &[tlab, layout_id, type_id, size, mask]);
-        self.builder.inst_results(call)[0]
+            .declarations()
+            .get_function_decl(runtime)
+            .signature
+            .returns
+            .first()
+            .map(|result| result.value_type);
+        let adapter = match constant {
+            Some(value) => self.module.preserving_runtime_constant_last(runtime, value),
+            None => self.module.preserving_runtime(runtime),
+        }
+        .expect("declare cold runtime adapter");
+        let callee = self.module.declare_func_in_func(adapter, self.builder.func);
+        self.builder.ins().call(callee, &[]);
+        result_ty.map(|ty| {
+            self.builder.ins().load(
+                ty,
+                MemFlagsData::trusted(),
+                context,
+                willow_abi::generated_context::ALLOC_SCRATCH_OFFSET,
+            )
+        })
     }
 
     /// Store a typed value into GC-managed heap memory.
@@ -739,6 +990,75 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         );
     }
 
+    /// A matching task-local card tag permits a plain reference-array store
+    /// only outside concurrent marking. Every miss takes the complete filter.
+    fn emit_array_card_fast_path(
+        &mut self,
+        owner: Value,
+        slot: Value,
+        refinement: BarrierRefinement,
+        phase: Value,
+        plain: cranelift_codegen::ir::Block,
+    ) {
+        let ptr_ty = reference_type(self.module.target_config());
+        let epoch_addr = self.barrier_gate(willow_abi::generated_context::CARD_EPOCH_CELL_OFFSET);
+        let epoch = self
+            .builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), epoch_addr);
+        let filter = self.builder.create_block();
+        self.builder.set_cold_block(filter);
+        // Short-circuit the proof instead of keeping every predicate and
+        // the slow filter's operands live in the allocation loop.
+        let context = self.builder.ins().get_pinned_reg(ptr_ty);
+        for (offset, expected) in [
+            (willow_abi::generated_context::CARD_OWNER_OFFSET, owner),
+            (willow_abi::generated_context::CARD_EPOCH_OFFSET, epoch),
+        ] {
+            let cached = self
+                .builder
+                .ins()
+                .load(ptr_ty, MemFlagsData::trusted(), context, offset);
+            let same = self.builder.ins().icmp(IntCC::Equal, cached, expected);
+            let next = self.builder.create_block();
+            self.builder.ins().brif(same, next, &[], filter, &[]);
+            self.builder.switch_to_block(next);
+            self.builder.seal_block(next);
+        }
+        let card = if let BarrierRefinement::ArrayIndex(index) = refinement {
+            // Bounds validation proves a real word slot. Divide its
+            // element index directly rather than undoing pointer arithmetic.
+            self.builder.ins().ushr_imm_s(
+                index,
+                (willow_abi::GC_ARRAY_CARD_BYTES / 8).trailing_zeros() as i64,
+            )
+        } else {
+            let relative = self.builder.ins().isub(slot, owner);
+            let relative = self.builder.ins().iadd_imm_s(
+                relative,
+                -(willow_abi::array_layout::BUFFER_HEADER_WORDS as i64 * 8),
+            );
+            self.builder.ins().ushr_imm_s(
+                relative,
+                willow_abi::GC_ARRAY_CARD_BYTES.trailing_zeros() as i64,
+            )
+        };
+        let cached = self.builder.ins().load(
+            ptr_ty,
+            MemFlagsData::trusted(),
+            context,
+            willow_abi::generated_context::CARD_INDEX_OFFSET,
+        );
+        let inactive = self.builder.create_block();
+        self.builder.ins().brif(phase, filter, &[], inactive, &[]);
+        self.builder.switch_to_block(inactive);
+        self.builder.seal_block(inactive);
+        let same = self.builder.ins().icmp(IntCC::Equal, cached, card);
+        self.builder.ins().brif(same, plain, &[], filter, &[]);
+        self.builder.switch_to_block(filter);
+        self.builder.seal_block(filter);
+    }
+
     /// Barriered store of the managed `value` into `slot`, the referenced
     /// storage of a reference cell whose base is `base` (a payload start, or
     /// null for a native stack slot). Only word zero of an inline pair is
@@ -836,27 +1156,21 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             phase,
             phase_addr,
             plain,
-            refinement,
         } = filter;
         let header = -(gc_header::size(reference_type(self.module.target_config()).bytes()) as i32);
         // The generational predicate and the publication predicate (a
         // non-null reference stored into a shared owner) share one
         // branch, so a store that needs neither costs what it did
         // before ownership: `| shared` on the same header word.
-        let (marking, needs) = barrier_need(self.builder, phase, new_edge, refinement);
+        let (marking, needs) = barrier_need(self.builder, phase, new_edge);
         let owner_shared = self
             .builder
             .ins()
             .icmp_imm_s(IntCC::NotEqual, owner_shared, 0);
         let publish_candidate = self.builder.ins().band(owner_shared, nonnull);
-        let publish_candidate = match refinement {
-            BarrierRefinement::BufferIsRef(is_ref) => {
-                self.builder.ins().band(is_ref, publish_candidate)
-            }
-            _ => publish_candidate,
-        };
         let slow = self.builder.ins().bor(needs, publish_candidate);
         let slow_block = self.builder.create_block();
+        self.builder.set_cold_block(slow_block);
         self.builder.ins().brif(slow, slow_block, &[], plain, &[]);
         self.builder.switch_to_block(slow_block);
         self.builder.seal_block(slow_block);
@@ -870,12 +1184,14 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         // after it. Mirrors the runtime `publication_point` for owner
         // payloads.
         let check_published = self.builder.create_block();
+        self.builder.set_cold_block(check_published);
         let publish_value = self.builder.create_block();
         self.builder.set_cold_block(publish_value);
         // The generational filter takes the phase and its predicates as
         // block parameters: the paths that publish nothing reuse the
         // ones computed above, only a publication re-reads the phase.
         let generational = self.builder.create_block();
+        self.builder.set_cold_block(generational);
         let phase_param = self.builder.append_block_param(generational, types::I8);
         let marking_param = self.builder.append_block_param(generational, types::I8);
         let needs_param = self.builder.append_block_param(generational, types::I8);
@@ -904,16 +1220,12 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .brif(value_shared, generational, &unchanged, publish_value, &[]);
         self.builder.switch_to_block(publish_value);
         self.builder.seal_block(publish_value);
-        let publish_id = self.func_id(rt::willow_gc_publish_stored_value);
-        let publish_ref = self
-            .module
-            .declare_func_in_func(publish_id, self.builder.func);
-        self.builder.ins().call(publish_ref, &[word]);
+        self.emit_preserving_store_call(rt::willow_gc_publish_stored_value, &[word]);
         let reloaded =
             self.builder
                 .ins()
                 .atomic_load(types::I8, MemFlagsData::trusted(), phase_addr);
-        let (marking, needs) = barrier_need(self.builder, reloaded, new_edge, refinement);
+        let (marking, needs) = barrier_need(self.builder, reloaded, new_edge);
         self.builder.ins().jump(
             generational,
             &[
@@ -925,6 +1237,46 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.builder.switch_to_block(generational);
         self.builder.seal_block(generational);
         (marking_param, needs_param, phase_param)
+    }
+
+    /// Allocation initialization misses have a complete runtime barrier. Keep
+    /// that filter out of the allocation loop so its cold constants and
+    /// temporaries do not lengthen hot live ranges. All publication, marking
+    /// and generational work still runs before the atomic store.
+    fn emit_initialization_miss(
+        &mut self,
+        owner: Value,
+        slot: Value,
+        word: Value,
+        destination: GcStoreDestination,
+        flags: MemFlagsData,
+        continuation: (cranelift_codegen::ir::Block, cranelift_codegen::ir::Block),
+    ) {
+        let (plain, done) = continuation;
+        let ty = self.builder.func.dfg.value_type(word);
+        let previous = self.builder.ins().atomic_load(ty, flags, slot);
+        let kind = destination as i64 | willow_abi::GC_STORE_OWNER_HAS_HEADER;
+        if destination == GcStoreDestination::ArrayElement {
+            self.emit_preserving_barrier_call(
+                rt::willow_gc_array_write_barrier,
+                &[owner, slot, previous, word],
+                kind,
+            );
+        } else {
+            self.emit_preserving_barrier_call(
+                rt::willow_gc_write_barrier,
+                &[owner, previous, word],
+                kind,
+            );
+        }
+        self.builder.ins().atomic_store(flags, word, slot);
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(plain);
+        self.builder.seal_block(plain);
+        self.builder.ins().store(flags, word, slot, 0);
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(done);
+        self.builder.seal_block(done);
     }
 
     /// Store a reference `word` into `slot` inside the GC object whose payload
@@ -968,19 +1320,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         // buffer, and publishing a cached one advances the epoch), so with
         // no marking epoch the store is plain.
         if destination == GcStoreDestination::ArrayElement {
-            let epoch_addr =
-                self.barrier_gate(willow_abi::generated_context::CARD_EPOCH_CELL_OFFSET);
-            let epoch =
-                self.builder
-                    .ins()
-                    .atomic_load(types::I64, MemFlagsData::trusted(), epoch_addr);
-            let hit = emit_remembered_card_hit(self.builder, ptr_ty, owner, slot, epoch);
-            let inactive = self.builder.ins().icmp_imm_s(IntCC::Equal, phase, 0);
-            let skip = self.builder.ins().band(hit, inactive);
-            let filter = self.builder.create_block();
-            self.builder.ins().brif(skip, plain, &[], filter, &[]);
-            self.builder.switch_to_block(filter);
-            self.builder.seal_block(filter);
+            self.emit_array_card_fast_path(owner, slot, refinement, phase, plain);
         }
 
         // One owner header-word load and one phase load serve every check
@@ -989,6 +1329,34 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         // set concurrently, which only makes a stale zero call the barrier
         // conservatively), and nothing here reaches a safepoint.
         let header_word = self.builder.ins().load(types::I64, flags, owner, header);
+        // The frequent initialization case has a young, private owner. It
+        // cannot create an old-to-young edge or publish its value. Marking
+        // still takes the complete SATB path, including insertion logging.
+        let mask = (0xffu64 << (8 * gc_header::GENERATION_OFFSET))
+            | (0xffu64 << (8 * gc_header::SHARED_OFFSET));
+        let owner_state = self.builder.ins().band_imm_u(header_word, mask as i64);
+        let young_private = self.builder.ins().icmp_imm_s(IntCC::Equal, owner_state, 0);
+        let inactive = self.builder.ins().icmp_imm_s(IntCC::Equal, phase, 0);
+        let plain_initialization = self.builder.ins().band(young_private, inactive);
+        let full_filter = self.builder.create_block();
+        self.builder.set_cold_block(full_filter);
+        self.builder
+            .ins()
+            .brif(plain_initialization, plain, &[], full_filter, &[]);
+        self.builder.switch_to_block(full_filter);
+        self.builder.seal_block(full_filter);
+        let fresh_object = destination == GcStoreDestination::ObjectField
+            && self
+                .reuse
+                .lir_reuse
+                .as_ref()
+                .is_some_and(|r| r.fresh_object == Some(owner));
+        if fresh_object
+            || (destination == GcStoreDestination::ArrayElement && self.private_loop_buffer(owner))
+        {
+            self.emit_initialization_miss(owner, slot, word, destination, flags, (plain, done));
+            return;
+        }
         let header_byte = |builder: &mut FunctionBuilder<'_>, offset: u32| {
             let shifted = builder
                 .ins()
@@ -1010,7 +1378,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             // An async frame is its task's stack: never shared, so a store
             // into it is never a publication point (a frame hands values to
             // other tasks only at spawn and task return, which publish them).
-            let (marking, needs) = barrier_need(self.builder, phase, new_edge, refinement);
+            let (marking, needs) = barrier_need(self.builder, phase, new_edge);
             (marking, needs, phase)
         } else {
             let owner_shared = header_byte(self.builder, gc_header::SHARED_OFFSET);
@@ -1022,13 +1390,14 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 phase,
                 phase_addr,
                 plain,
-                refinement,
             })
         };
         if refinement == BarrierRefinement::OldValueSkips {
             // Reached only when marking or when `word` is non-null.
             let check_marking = self.builder.create_block();
+            self.builder.set_cold_block(check_marking);
             let check_value = self.builder.create_block();
+            self.builder.set_cold_block(check_value);
             self.builder
                 .ins()
                 .brif(needs_barrier, check_marking, &[], plain, &[]);
@@ -1088,7 +1457,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             let inactive = self.builder.ins().icmp_imm_s(IntCC::Equal, phase, 0);
             let skip = self.builder.ins().band(hit, inactive);
             let shared_plain = self.builder.create_block();
+            self.builder.set_cold_block(shared_plain);
             let call = self.builder.create_block();
+            self.builder.set_cold_block(call);
             self.builder.ins().brif(skip, shared_plain, &[], call, &[]);
             self.builder.switch_to_block(shared_plain);
             self.builder.seal_block(shared_plain);
@@ -1100,6 +1471,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let word_ty = self.builder.func.dfg.value_type(word);
         let previous = self.builder.ins().atomic_load(word_ty, flags, slot);
         let publish = self.builder.create_block();
+        self.builder.set_cold_block(publish);
         emit_inline_satb_enqueue(
             self.builder,
             ptr_ty,
@@ -1117,28 +1489,21 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         };
         // This helper already reads the owner's header above; preserve that
         // proof for the concurrent-marking runtime path as well.
-        let destination = self.builder.ins().iconst(
-            types::I64,
-            destination_kind | willow_abi::GC_STORE_OWNER_HAS_HEADER,
-        );
+        let destination = destination_kind | willow_abi::GC_STORE_OWNER_HAS_HEADER;
         if is_array_element {
             // Pass the element slot so a large old buffer is remembered per
             // card and a minor scans only the written cards.
-            let barrier_id = self.func_id(rt::willow_gc_array_write_barrier);
-            let barrier_ref = self
-                .module
-                .declare_func_in_func(barrier_id, self.builder.func);
-            self.builder
-                .ins()
-                .call(barrier_ref, &[owner, slot, previous, word, destination]);
+            self.emit_preserving_barrier_call(
+                rt::willow_gc_array_write_barrier,
+                &[owner, slot, previous, word],
+                destination,
+            );
         } else {
-            let barrier_id = self.func_id(rt::willow_gc_write_barrier);
-            let barrier_ref = self
-                .module
-                .declare_func_in_func(barrier_id, self.builder.func);
-            self.builder
-                .ins()
-                .call(barrier_ref, &[owner, previous, word, destination]);
+            self.emit_preserving_barrier_call(
+                rt::willow_gc_write_barrier,
+                &[owner, previous, word],
+                destination,
+            );
         }
         self.builder.ins().jump(publish, &[]);
         self.builder.switch_to_block(publish);
@@ -1206,9 +1571,13 @@ fn emit_inline_satb_enqueue(
     let slow = builder.create_block();
     builder.set_cold_block(slow);
     let check_buffer = builder.create_block();
+    builder.set_cold_block(check_buffer);
     let check_capacity = builder.create_block();
+    builder.set_cold_block(check_capacity);
     let check_closing = builder.create_block();
+    builder.set_cold_block(check_closing);
     let append = builder.create_block();
+    builder.set_cold_block(append);
     let concurrent = builder
         .ins()
         .icmp_imm_s(IntCC::Equal, phase, abi::CONCURRENT_PHASE);
@@ -1278,9 +1647,8 @@ fn emit_inline_satb_enqueue(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BarrierRefinement {
     None,
-    /// Dynamically typed buffers: the barrier applies only when this flag
-    /// (the buffer's `H_IS_REF` word, compared non-zero) is set.
-    BufferIsRef(Value),
+    /// Bounds-checked reference-array index, measured in storage words.
+    ArrayIndex(Value),
     /// Non-null words are GC payloads (class instances): a would-be new edge
     /// outside marking reads the value's generation byte and skips the call
     /// for an old value, which records no edge either.
@@ -1312,7 +1680,6 @@ struct PublicationFilter {
     phase: Value,
     phase_addr: Value,
     plain: cranelift_codegen::ir::Block,
-    refinement: BarrierRefinement,
 }
 
 /// The marking predicate and whether the generational barrier call is
@@ -1321,14 +1688,9 @@ fn barrier_need(
     builder: &mut FunctionBuilder<'_>,
     phase: Value,
     new_edge: Value,
-    refinement: BarrierRefinement,
 ) -> (Value, Value) {
     let marking = builder.ins().icmp_imm_s(IntCC::NotEqual, phase, 0);
     let needs = builder.ins().bor(marking, new_edge);
-    let needs = match refinement {
-        BarrierRefinement::BufferIsRef(is_ref) => builder.ins().band(is_ref, needs),
-        _ => needs,
-    };
     (marking, needs)
 }
 
@@ -1526,6 +1888,88 @@ mod tests {
             println!(
                 "sites={sites} repeated_shape_records=1 distinct_shape_records=4 descriptor_bytes=128"
             );
+        }
+    }
+
+    #[test]
+    fn generated_header_templates_share_one_record_per_shape() {
+        for sites in [1, 16, 256, 4096] {
+            let mut build = Codegen::for_tests(&CompilerOptions::debug()).unwrap();
+            let codegen = build.declaration_context();
+            let mut templates = HashMap::new();
+            for shape in [16, 24, 32, 48] {
+                let layout = willow_abi::GcLayoutDescriptor {
+                    type_id: 0,
+                    layout_id: shape,
+                    gc_ref_mask: 0,
+                    size: shape,
+                };
+                let descriptor = layout_descriptor(
+                    &mut codegen.output.module,
+                    &mut codegen.output.gc_layout_descriptors,
+                    layout,
+                );
+                let first = header_template(&mut codegen.output.module, &mut templates, descriptor);
+                for _ in 1..sites {
+                    assert_eq!(
+                        header_template(&mut codegen.output.module, &mut templates, descriptor),
+                        first
+                    );
+                }
+            }
+            assert_eq!(templates.len(), 4);
+            eprintln!("header_sites={} shapes=4 template_bytes=64", sites * 4);
+        }
+    }
+
+    #[test]
+    fn generated_array_templates_share_records_across_allocation_sites() {
+        use willow_abi::array_layout as a;
+        assert_eq!(willow_abi::gc_header::size(8), 16);
+        assert_eq!(a::HANDLE_WORDS * i64::from(a::WORD_BYTES), 32);
+        assert_eq!(
+            [a::H_LEN, a::H_CAP, a::H_IS_REF, a::H_BUF].map(a::handle_offset),
+            [0, 8, 16, 24]
+        );
+        for sites in [1, 16, 256, 4096] {
+            let mut build = Codegen::for_tests(&CompilerOptions::debug()).unwrap();
+            let codegen = build.declaration_context();
+            let descriptor = layout_descriptor(
+                &mut codegen.output.module,
+                &mut codegen.output.gc_layout_descriptors,
+                willow_abi::GcLayoutDescriptor {
+                    type_id: 0,
+                    layout_id: 0,
+                    gc_ref_mask: 0,
+                    size: 48,
+                },
+            );
+            let mut templates = HashMap::new();
+            for (len, flags) in [(0, 0), (3, 0), (3, 1), (3, a::storage_flags(1, false))] {
+                let first = array_template(
+                    &mut codegen.output.module,
+                    &mut templates,
+                    descriptor,
+                    descriptor,
+                    len,
+                    flags,
+                );
+                for _ in 1..sites {
+                    assert_eq!(
+                        array_template(
+                            &mut codegen.output.module,
+                            &mut templates,
+                            descriptor,
+                            descriptor,
+                            len,
+                            flags
+                        ),
+                        first
+                    );
+                }
+            }
+            assert_eq!(templates.len(), 4);
+            eprintln!("array_sites={} shapes=4 template_bytes=256", sites * 4);
         }
     }
 

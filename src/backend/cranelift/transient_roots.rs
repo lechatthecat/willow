@@ -1,4 +1,4 @@
-//! Array and function-value temporaries that need no shadow-stack root.
+//! Managed values whose lifetimes need no shadow-stack root.
 //!
 //! Lowering copies a method receiver into a synthetic temporary, so
 //! `while i < values.len()` evaluates `t = values; t.len()` on every trip,
@@ -10,14 +10,17 @@
 //! A root is only needed while a collection can move the referent, that is,
 //! across a GC point. A temporary qualifies for a plain SSA value when:
 //!
-//! * it is synthetic, typed `Array<T>`/`FrozenArray<T>` or a function type,
-//!   and written by exactly one `Compute`;
+//! * it is written once in one block. Conservative callers restrict this to
+//!   array/function temporaries; optimized synchronous code also admits class
+//!   values and local bindings. Debug-visible bindings retain their storage;
 //! * every read is a later instruction of the same block that only inspects
 //!   the array (`len`, a scalar-element index, or a scalar-element store) or
 //!   calls the function value (as the callee only, not also as an argument);
 //! * every instruction after the write and before its last read is GC-free
 //!   on all paths that continue: scalar arithmetic, copies, scalar array
-//!   reads, scalar array stores and lengths, and root clears. Faults in them
+//!   reads, scalar array stores and lengths, nonallocating field/payload
+//!   stores, and root clears. A final resize roots its receiver on the slow
+//!   path. Faults in these operations
 //!   (bounds, null, overflow, zero divisor) raise and never rejoin, so a
 //!   recovered panic resumes in another block, where the temporary is dead.
 //!   An array inspection is itself GC-free. An indirect call reads its callee
@@ -43,13 +46,16 @@ use crate::ir::ir_variants;
 use crate::ir::lowered::{LirFunction, LirInst, LirLocalId, LirOperand, LirRvalue, Terminator};
 use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
 use crate::semantic::ids::SemanticType as Type;
-use crate::semantic::intrinsics::Intrinsic;
+use crate::semantic::intrinsics::{AdtMethod, Intrinsic};
 use cranelift_codegen::ir::{StackSlot, Value};
 use std::collections::{HashMap, HashSet};
 
 /// Facts established by the current GC-free run (see the module docs).
 #[derive(Clone, Default)]
 pub(super) struct LirReuse {
+    /// Most recently allocated object in this GC-free run. This only selects
+    /// the complete runtime barrier on a filter miss; it never elides a check.
+    pub(super) fresh_object: Option<Value>,
     /// Array owner last loaded from a root slot; a store to the slot drops it.
     pub(super) slots: HashMap<StackSlot, Value>,
     /// Header of a non-null array handle.
@@ -99,12 +105,86 @@ pub(super) fn unrooted_transient_temps(f: &LirFunction) -> HashSet<LirLocalId> {
     unrooted_call_temps(f, false)
 }
 
+#[cfg(test)]
 pub(super) fn unrooted_call_temps(f: &LirFunction, method_receivers: bool) -> HashSet<LirLocalId> {
+    unrooted_with_appends(
+        f,
+        method_receivers,
+        &Default::default(),
+        &Default::default(),
+    )
+}
+
+fn pointer_types(
+    f: &LirFunction,
+    method_receivers: bool,
+    nullable_options: &HashSet<LirLocalId>,
+) -> HashSet<Type> {
+    let mut classes = HashSet::new();
+    if method_receivers {
+        for inst in f.blocks.iter().flat_map(|block| &block.instrs) {
+            if let LirInst::Compute { value, .. } = inst {
+                match value {
+                    LirRvalue::ObjectAlloc { class } => {
+                        classes.insert(Type::Named(*class));
+                    }
+                    LirRvalue::FieldLoad { object_ty, .. }
+                    | LirRvalue::FieldStore { object_ty, .. } => {
+                        classes.insert(object_ty.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    classes.extend(
+        nullable_options
+            .iter()
+            .map(|id| f.locals[id.0 as usize].ty.clone()),
+    );
+    classes
+}
+
+fn inspected_nullable(
+    inst: &LirInst,
+    nullable_options: &HashSet<LirLocalId>,
+) -> Option<LirLocalId> {
+    match inst {
+        LirInst::Compute {
+            value:
+                LirRvalue::EnumMethod {
+                    receiver: LirOperand::Local(id),
+                    method,
+                    args,
+                    ..
+                },
+            ..
+        } if nullable_options.contains(id)
+            && args.is_empty()
+            && matches!(
+                method,
+                AdtMethod::IsSome | AdtMethod::IsNone | AdtMethod::Unwrap
+            ) =>
+        {
+            Some(*id)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn unrooted_with_appends(
+    f: &LirFunction,
+    method_receivers: bool,
+    appends: &super::scalar_append::Prepared,
+    nullable_options: &HashSet<LirLocalId>,
+) -> HashSet<LirLocalId> {
+    let pointers = pointer_types(f, method_receivers, nullable_options);
+    let pointer = |ty: &Type| is_array(ty) || is_function(ty) || pointers.contains(ty);
     let mut states: Vec<State> = f
         .locals
         .iter()
         .map(|local| {
-            if (local.synthetic || is_function(&local.ty))
+            if (local.synthetic || is_function(&local.ty) || method_receivers)
                 && !local.parameter
                 && !local.is_gc_owner()
                 && (is_array(&local.ty)
@@ -122,6 +202,9 @@ pub(super) fn unrooted_call_temps(f: &LirFunction, method_receivers: bool) -> Ha
             *state = State::Rejected;
         }
     };
+    // A nullable Option constructor initially writes zero. Its payload store
+    // starts the actual pointer lifetime; that null placeholder needs no root.
+    let mut null_placeholder = vec![false; f.locals.len()];
     // Prefix counts of instructions that may reach a GC point, per block.
     let mut gc_points: Vec<Vec<u32>> = Vec::with_capacity(f.blocks.len());
     for (block_index, block) in f.blocks.iter().enumerate() {
@@ -129,6 +212,19 @@ pub(super) fn unrooted_call_temps(f: &LirFunction, method_receivers: bool) -> Ha
         let mut count = 0;
         prefix.push(count);
         for (at, inst) in block.instrs.iter().enumerate() {
+            if appends.skipped.contains(&(block_index, at)) {
+                if let LirInst::Compute { local, .. } = inst {
+                    // A removed copy has no remaining read. Its clear need
+                    // not reserve or write a shadow-stack slot either.
+                    states[local.0 as usize] = State::Defined {
+                        block: block_index,
+                        at,
+                        last_read: at,
+                    };
+                }
+                prefix.push(count);
+                continue;
+            }
             let preparation = method_receivers
                 && matches!(
                     inst,
@@ -137,10 +233,30 @@ pub(super) fn unrooted_call_temps(f: &LirFunction, method_receivers: bool) -> Ha
                         ..
                     }
                 );
-            count += u32::from(!gc_free(f, inst) && !preparation);
+            let nullable_inspection = inspected_nullable(inst, nullable_options);
+            count += u32::from(!gc_free(f, inst) && !preparation && nullable_inspection.is_none());
             prefix.push(count);
             if let LirInst::Compute { local, value, .. } = inst {
+                let initializes_null = nullable_options.contains(local)
+                    && matches!(value, LirRvalue::EnumAlloc { .. });
+                let replaces_null = null_placeholder[local.0 as usize]
+                    && matches!(value, LirRvalue::EnumPayloadStore { object: LirOperand::Local(id), .. } if id == local);
+                let resizing = if method_receivers {
+                    match value {
+                        LirRvalue::IntrinsicCall {
+                            intrinsic: Intrinsic::ArrayResize,
+                            receiver: LirOperand::Local(id),
+                            receiver_ty: Type::Array(element),
+                            ..
+                        } if scalar(element) => Some(*id),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let inspected = inspected_array(value)
+                    .or(nullable_inspection)
+                    .or(resizing)
                     .or_else(|| called_value(value))
                     .or_else(|| method_receivers.then(|| called_receiver(value)).flatten())
                     .or_else(|| {
@@ -152,12 +268,34 @@ pub(super) fn unrooted_call_temps(f: &LirFunction, method_receivers: bool) -> Ha
                             None
                         }
                     });
+                let aggregate = method_receivers
+                    && match value {
+                        LirRvalue::FieldLoad { .. } => true,
+                        LirRvalue::FieldStore { .. } | LirRvalue::EnumPayloadStore { .. } => true,
+                        LirRvalue::Use(value) => {
+                            value.is_plain_value()
+                                && value.ty(&f.locals).is_some_and(|ty| pointer(&ty))
+                        }
+                        // Aggregate reads of interface/inline-pair elements
+                        // retain their ordinary roots. Only representations
+                        // recognized by this pointer-lifetime analysis qualify.
+                        LirRvalue::Index { element, .. } => scalar(element) || pointer(element),
+                        LirRvalue::ArrayStore { element, value, .. } => {
+                            pointer(element) && value.ty(&f.locals).as_ref() == Some(element)
+                        }
+                        _ => false,
+                    };
                 for operand in value.operands() {
                     for id in operand.locals() {
+                        if replaces_null && id == *local {
+                            continue;
+                        }
                         let direct = matches!(operand, LirOperand::Local(_));
                         match states.get(id.0 as usize).copied() {
                             Some(State::Defined { block, at: def, .. })
-                                if direct && block == block_index && inspected == Some(id) =>
+                                if direct
+                                    && block == block_index
+                                    && (inspected == Some(id) || aggregate) =>
                             {
                                 states[id.0 as usize] = State::Defined {
                                     block,
@@ -175,12 +313,24 @@ pub(super) fn unrooted_call_temps(f: &LirFunction, method_receivers: bool) -> Ha
                         at,
                         last_read: at,
                     },
+                    State::Defined { block, .. } if replaces_null && block == block_index => {
+                        State::Defined {
+                            block: block_index,
+                            at,
+                            last_read: at,
+                        }
+                    }
                     _ => State::Rejected,
                 };
+                null_placeholder[local.0 as usize] =
+                    initializes_null && matches!(states[local.0 as usize], State::Defined { .. });
                 continue;
             }
             if let LirInst::Let { local, value, .. } | LirInst::Assign { local, value, .. } = inst
-                && is_function(&f.locals[local.0 as usize].ty)
+                && (is_function(&f.locals[local.0 as usize].ty)
+                    || (method_receivers
+                        && pointer(&f.locals[local.0 as usize].ty)
+                        && value.ty(&f.locals).as_ref() == Some(&f.locals[local.0 as usize].ty)))
                 && value.is_plain_value()
             {
                 for id in value.locals() {
@@ -222,7 +372,9 @@ pub(super) fn unrooted_call_temps(f: &LirFunction, method_receivers: bool) -> Ha
                 block,
                 at,
                 last_read,
-            } if gc_points[block][last_read.max(at + 1)] == gc_points[block][at + 1] => {
+            } if null_placeholder[index]
+                || gc_points[block][last_read.max(at + 1)] == gc_points[block][at + 1] =>
+            {
                 Some(f.locals[index].id)
             }
             _ => None,
@@ -377,12 +529,29 @@ pub(super) fn gc_free(f: &LirFunction, inst: &LirInst) -> bool {
         LirInst::Compute { value, .. } => match value {
             LirRvalue::Use(operand) => operand.is_plain_value(),
             LirRvalue::Binary { operand_ty, .. } => scalar(operand_ty),
+            LirRvalue::FieldLoad { .. } => true,
+            LirRvalue::EnumMethod { method, .. } => matches!(
+                method,
+                AdtMethod::IsSome
+                    | AdtMethod::IsNone
+                    | AdtMethod::IsOk
+                    | AdtMethod::IsErr
+                    | AdtMethod::Unwrap
+                    | AdtMethod::UnwrapErr
+                    | AdtMethod::Expect
+                    | AdtMethod::UnwrapOr
+            ),
+            LirRvalue::FieldStore { .. } | LirRvalue::EnumPayloadStore { .. } => true,
             // All other rvalues delegate to the exhaustive inline array-access classification.
             value => inspected_array(value).is_some(),
         },
-        LirInst::Let { ty, value, .. } => value.is_plain_value() && copyable(ty),
+        LirInst::Let { ty, value, .. } => {
+            value.is_plain_value() && (copyable(ty) || value.ty(&f.locals).as_ref() == Some(ty))
+        }
         LirInst::Assign { local, value, .. } => {
-            value.is_plain_value() && copyable(&f.locals[local.0 as usize].ty)
+            value.is_plain_value()
+                && (copyable(&f.locals[local.0 as usize].ty)
+                    || value.ty(&f.locals).as_ref() == Some(&f.locals[local.0 as usize].ty))
         }
         LirInst::ClearScopeRoots { .. } => true,
         ir_variants!(

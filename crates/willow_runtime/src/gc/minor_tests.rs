@@ -2728,3 +2728,53 @@ fn private_survivor_admission_charges_selected_native_budget() {
     assert_eq!(first.gc.native_accounting.bytes.load(Ordering::Relaxed), 1);
     assert_eq!(second.gc.native_accounting.bytes.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn minor_small_payload_copies_preserve_boundaries_and_bytes() {
+    let _guard = isolated_runtime();
+    // SAFETY: this isolated fixture owns every mutator and allocation.
+    unsafe { reset_internal() };
+    let tls = tlab_state_for_test();
+    let sizes = [1usize, 8, 15, 16, 17, 23, 24, 25, 31, 32, 33, 64, 257];
+    let mut roots = Vec::with_capacity(sizes.len());
+    for (ordinal, &size) in sizes.iter().enumerate() {
+        // SAFETY: the payload is scalar and this stable TLS belongs to the fixture.
+        let payload = unsafe { willow_gc_alloc_slow(tls.as_ptr(), 0, 0, size as i64, 0) };
+        assert!(!payload.is_null());
+        for byte in 0..size {
+            // SAFETY: this byte lies inside the newly allocated payload.
+            unsafe {
+                *payload.add(byte) = (ordinal as u8).wrapping_mul(19).wrapping_add(byte as u8)
+            };
+        }
+        roots.push(payload);
+    }
+    let original = roots.clone();
+    let registry = minor_registry_snapshot();
+    let mut state = runtime().heap.lock().unwrap();
+    retire_all_tlabs_unindexed(&mut state);
+    let mut stop = Default::default();
+    let collector = MinorCollector::new(crate::runtime::current(), &mut state, registry, &mut stop);
+    collector.run(
+        MinorRoots {
+            slots: roots.iter_mut().map(|root| root as *mut *mut u8).collect(),
+            values: Vec::new(),
+        },
+        Default::default(),
+    );
+    for (ordinal, (&size, &payload)) in sizes.iter().zip(&roots).enumerate() {
+        assert_ne!(payload, original[ordinal], "size={size}");
+        for byte in 0..size {
+            // SAFETY: the collector rewrote each root to its live payload.
+            let actual = unsafe { *payload.add(byte) };
+            assert_eq!(
+                actual,
+                (ordinal as u8).wrapping_mul(19).wrapping_add(byte as u8),
+                "size={size} byte={byte}"
+            );
+        }
+    }
+    drop(state);
+    // SAFETY: no fixture pointer is accessed after this isolated reset.
+    unsafe { reset_internal() };
+}

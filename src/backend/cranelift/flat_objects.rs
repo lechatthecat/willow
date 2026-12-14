@@ -106,7 +106,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             self.builder.seal_block(initialize);
             let boxed = self.emit_to_storage_word(value, element_ty);
             let array = self.stack_load(reference_type(self.module.target_config()), array_root);
-            self.emit_word_array_store(array, index, boxed);
+            self.emit_word_array_store(array, index, boxed, true);
             self.builder.ins().jump(done, &[]);
             self.builder.switch_to_block(done);
             self.builder.seal_block(done);
@@ -118,56 +118,95 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let source_ty = Self::flat_operand_type(function, value);
         // A frame-backed local is only an interior edge of the rooted frame.
         // Inline pairs, whose storage word allocates a box, returned above.
-        // Neither the coercion (an inline interface pair, inline interface pairs) nor
+        // Neither coercion into an inline interface pair nor
         // a non-pair storage word reaches a GC point, so `array` stays valid.
         let index = self.emit_lir_operand(function, index);
         let value = self.emit_lir_operand(function, value);
         let value = self.coerce_to_target(value, &source_ty, element_ty);
         let value = self.emit_to_storage_word(value, element_ty);
-        self.emit_word_array_store(array, index, value);
+        self.emit_word_array_store(
+            array,
+            index,
+            value,
+            super::type_helpers::storage_is_gc_managed(element_ty, self.enum_infos),
+        );
         self.builder.ins().iconst(types::I64, 0)
     }
 
-    /// Inline bounds-checked store of a non-scalar element word. Like `willow_array_set`, the
-    /// buffer's `H_IS_REF`
-    /// word selects the barrier, which the shared header-flag filter of
+    /// Inline bounds-checked store of a non-scalar element word. The checked
+    /// element layout selects the barrier, which the shared header-flag filter of
     /// `emit_filtered_reference_store` skips when it is a no-op. Invalid
     /// accesses take the panicking runtime store.
-    fn emit_word_array_store(&mut self, array: Value, index: Value, word: Value) {
+    fn emit_word_array_store(&mut self, array: Value, index: Value, word: Value, is_ref: bool) {
+        if !is_ref {
+            self.emit_array_access(array, Some(index), Some(word));
+            return;
+        }
         use willow_abi::array_layout as layout;
         let ptr_ty = reference_type(self.module.target_config());
         let inspect = self.builder.create_block();
         let access = self.builder.create_block();
         let slow = self.builder.create_block();
         self.builder.set_cold_block(slow);
+        for operand in [array, index, word] {
+            self.builder
+                .append_block_param(slow, self.builder.func.dfg.value_type(operand));
+        }
+        let fault_args = [array.into(), index.into(), word.into()];
         let done = self.builder.create_block();
 
-        let null = self.builder.ins().icmp_imm_s(IntCC::Equal, array, 0);
-        self.builder.ins().brif(null, slow, &[], inspect, &[]);
-        self.builder.switch_to_block(inspect);
-        self.builder.seal_block(inspect);
-        let len = self.builder.ins().load(
-            types::I64,
-            MemFlagsData::new(),
-            array,
-            layout::handle_offset(layout::H_LEN),
-        );
-        let in_bounds = self.builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
-        let nonnegative = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, len, 0);
-        let valid = self.builder.ins().band(in_bounds, nonnegative);
-        self.builder.ins().brif(valid, access, &[], slow, &[]);
-
+        let known = self
+            .reuse
+            .lir_reuse
+            .as_ref()
+            .and_then(|reuse| reuse.arrays.get(&array).copied());
+        let len = if let Some(facts) = known {
+            self.builder.ins().jump(inspect, &[]);
+            self.builder.switch_to_block(inspect);
+            self.builder.seal_block(inspect);
+            facts.len
+        } else {
+            let null = self.builder.ins().icmp_imm_s(IntCC::Equal, array, 0);
+            self.builder
+                .ins()
+                .brif(null, slow, &fault_args, inspect, &[]);
+            self.builder.switch_to_block(inspect);
+            self.builder.seal_block(inspect);
+            self.builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                array,
+                layout::handle_offset(layout::H_LEN),
+            )
+        };
+        if self.fixed_array_bound(array, index, false) {
+            self.builder.ins().jump(access, &[]);
+        } else {
+            let in_bounds = self.builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
+            let valid = if known.is_some() {
+                in_bounds
+            } else {
+                let nonnegative =
+                    self.builder
+                        .ins()
+                        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, len, 0);
+                self.builder.ins().band(in_bounds, nonnegative)
+            };
+            self.builder
+                .ins()
+                .brif(valid, access, &[], slow, &fault_args);
+        }
         self.builder.switch_to_block(access);
         self.builder.seal_block(access);
-        let buffer = self.builder.ins().load(
-            ptr_ty,
-            MemFlagsData::new(),
-            array,
-            layout::handle_offset(layout::H_BUF),
-        );
+        self.fixed_array_bound(array, index, true);
+        let buffer = known.and_then(|facts| facts.buffer).unwrap_or_else(|| {
+            self.builder.ins().load(
+                ptr_ty,
+                MemFlagsData::new(),
+                array,
+                layout::handle_offset(layout::H_BUF),
+            )
+        });
         let offset = self
             .builder
             .ins()
@@ -182,29 +221,17 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             slot,
             i64::from(layout::BUFFER_HEADER_WORDS as i32 * layout::WORD_BYTES),
         );
-        let is_ref = self.builder.ins().load(
-            types::I64,
-            MemFlagsData::new(),
-            array,
-            layout::handle_offset(layout::H_IS_REF),
-        );
-        let is_ref = self.builder.ins().icmp_imm_s(IntCC::NotEqual, is_ref, 0);
         self.emit_filtered_reference_store(
             buffer,
             slot,
             word,
             GcStoreDestination::ArrayElement,
-            super::gc_codegen::BarrierRefinement::BufferIsRef(is_ref),
+            super::gc_codegen::BarrierRefinement::ArrayIndex(index),
             MemFlagsData::trusted(),
         );
         self.builder.ins().jump(done, &[]);
 
-        self.builder.switch_to_block(slow);
-        self.builder.seal_block(slow);
-        self.emit_void_runtime_call(rt::willow_array_set, &[array, index, word]);
-        self.builder.ins().jump(done, &[]);
-        self.builder.switch_to_block(done);
-        self.builder.seal_block(done);
+        self.emit_array_fault_path(slow, done);
     }
 
     pub(super) fn emit_flat_index(
@@ -214,10 +241,16 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         index: &LirOperand,
         element_ty: &Type,
     ) -> Value {
+        let nonnegative = self.reuse.lir_nonnegative.contains(index);
         let array = self.emit_lir_operand(function, array);
         let index = self.emit_lir_operand(function, index);
-        let value =
-            self.emit_sized_array_access(array, Some(index), None, element_ty.scalar_width());
+        let value = self.emit_array_access_with_index_proof(
+            array,
+            Some(index),
+            None,
+            element_ty.scalar_width(),
+            nonnegative,
+        );
         self.emit_from_storage_word(value, element_ty)
     }
 
@@ -252,9 +285,33 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         word: Option<Value>,
         width: u32,
     ) -> Value {
+        self.emit_array_access_with_index_proof(array, index, word, width, false)
+    }
+
+    fn emit_array_access_with_index_proof(
+        &mut self,
+        array: Value,
+        index: Option<Value>,
+        word: Option<Value>,
+        width: u32,
+        nonnegative: bool,
+    ) -> Value {
         use willow_abi::array_layout as layout;
         // A scalar store leaves the header alone, so reads and stores share
         // the facts of the current GC-free run.
+        // A proven nonnegative index rejects both negative lengths and
+        // out-of-range indices with one signed comparison. The LIR proof
+        // includes checked/unchecked induction bounds, not just constants.
+        let nonnegative_index = nonnegative
+            || index.is_some_and(|index| {
+                use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+                let index = self.builder.func.dfg.resolve_aliases(index);
+                let ValueDef::Result(inst, _) = self.builder.func.dfg.value_def(index) else {
+                    return false;
+                };
+                matches!(self.builder.func.dfg.insts[inst],
+                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } if i64::from(imm) >= 0)
+            });
         let known = self
             .reuse
             .lir_reuse
@@ -282,8 +339,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     array,
                     layout::handle_offset(layout::H_LEN),
                 );
-                let negative = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, len, 0);
-                self.emit_array_guard(negative, slow, &slow_args);
+                if !nonnegative_index {
+                    let negative = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, len, 0);
+                    self.emit_array_guard(negative, slow, &slow_args);
+                }
                 super::transient_roots::ArrayFacts { len, buffer: None }
             }
         };
@@ -295,13 +354,16 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 .lir_reuse
                 .as_ref()
                 .is_some_and(|reuse| reuse.bound == Some((index, facts.len)));
-            if !bounded {
-                let out_of_bounds =
-                    self.builder
-                        .ins()
-                        .icmp(IntCC::UnsignedGreaterThanOrEqual, index, facts.len);
+            if !bounded && !self.fixed_array_bound(array, index, false) {
+                let condition = if nonnegative_index {
+                    IntCC::SignedGreaterThanOrEqual
+                } else {
+                    IntCC::UnsignedGreaterThanOrEqual
+                };
+                let out_of_bounds = self.builder.ins().icmp(condition, index, facts.len);
                 self.emit_array_guard(out_of_bounds, slow, &slow_args);
             }
+            self.fixed_array_bound(array, index, true);
             let ptr_ty = reference_type(self.module.target_config());
             let buffer = match facts.buffer {
                 Some(buffer) => buffer,
@@ -354,6 +416,17 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let done = self.builder.create_block();
         self.builder.ins().jump(done, &[]);
 
+        self.emit_array_fault_path(slow, done);
+        result
+    }
+
+    /// Invalid array accesses always raise. Spill only the cold operands and
+    /// never join a successful access after the panicking runtime call.
+    fn emit_array_fault_path(
+        &mut self,
+        slow: cranelift_codegen::ir::Block,
+        done: cranelift_codegen::ir::Block,
+    ) {
         self.builder.switch_to_block(slow);
         self.builder.seal_block(slow);
         let params = self.builder.block_params(slow).to_vec();
@@ -396,7 +469,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.locals.terminated = false;
         self.builder.switch_to_block(done);
         self.builder.seal_block(done);
-        result
     }
 
     /// Leave for `slow` when `failed`, continuing in a fresh fast-path block.
@@ -510,6 +582,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let name = class.to_string();
         let ptr = self.emit_gc_alloc(GcLayoutMetadata::class(type_id, &layout, self.enum_infos));
         self.emit_store_class_descriptor(ptr, &name);
+        self.reuse
+            .lir_reuse
+            .get_or_insert_with(Default::default)
+            .fresh_object = Some(ptr);
         ptr
     }
 
@@ -553,7 +629,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let (offset, target_ty) = layout.field(field).expect("checked field");
         let object = self.emit_lir_operand(function, object);
         let source_ty = Self::flat_operand_type(function, value);
-        // Neither the coercion (an inline interface pair, inline interface pairs) nor
+        // Neither coercion into an inline interface pair nor
         // the store and its barrier reach a safepoint, so `object` stays
         // valid without a root.
         let value = self.emit_lir_operand(function, value);

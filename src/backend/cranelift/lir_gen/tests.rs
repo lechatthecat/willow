@@ -2,6 +2,7 @@ use super::*;
 use crate::backend::cranelift::symbols::{backend_symbol_component, class_member_symbol};
 use crate::backend::cranelift::type_index::TypeMap;
 use crate::id_collections::IdMap;
+use crate::ir::lowered::LirRvalue;
 use crate::ir::typed_ast::HirCallBinding;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
@@ -3474,7 +3475,7 @@ fn j07_widening_array_literal_boxes_each_element() {
 #[test]
 fn j08_boxed_array_push_eligible() {
     let src = format!(
-        "import std::collections::Array; {NAMED} fn f(xs: Array<Named>) -> i64 {{ \
+        "import std::collections::Array; {NAMED} fn f(xs: &mut Array<Named>) -> i64 {{ \
              xs.push(new Item(\"a\")); return xs.len(); }}"
     );
     assert!(eligible_checked(&src, "f", &["f"]));
@@ -3519,7 +3520,7 @@ fn j12_interface_field_read_eligible() {
 #[test]
 fn j13_boxed_index_assign_eligible() {
     let src = format!(
-        "import std::collections::Array; {NAMED} fn f(xs: Array<Named>) -> i64 {{ xs[0] = new Item(\"a\"); return xs.len(); }}"
+        "import std::collections::Array; {NAMED} fn f(xs: &mut Array<Named>) -> i64 {{ xs[0] = new Item(\"a\"); return xs.len(); }}"
     );
     assert!(eligible_checked(&src, "f", &["f"]));
 }
@@ -7862,7 +7863,7 @@ fn transient_array_temps_skip_roots_only_inside_gc_free_runs() {
 fn transient_array_temps_cover_scalar_stores() {
     let plain = "import std::collections::Array;
                      fn g(i: i64) -> i64 { println(i); return i; }
-                     fn f(xs: Array<i64>) -> i64 {
+                     fn f(xs: &mut Array<i64>) -> i64 {
                          let mut i = 0;
                          while i < xs.len() { xs[i] = i + 1; i = i + 1; }
                          return i;
@@ -7889,7 +7890,7 @@ fn transient_array_temps_cover_scalar_stores() {
     // A reference element store may run a barrier: it stays rooted.
     let strings = "import std::collections::Array;
                        fn g(i: i64) -> i64 { return i; }
-                       fn f(xs: Array<String>) -> i64 {
+                       fn f(xs: &mut Array<String>) -> i64 {
                            let mut i = 0;
                            while i < xs.len() { xs[i] = \"s\"; i = i + 1; }
                            return i;
@@ -9214,4 +9215,304 @@ fn rolling_remainder_plans_reject_cleanup_and_recovery() {
         .instrs
         .insert(0, crate::ir::lowered::LirInst::FlushDefers { scopes: 0 });
     assert!(super::super::array_loop::remainder_plans(&cleanup, &preds)[header].is_none());
+}
+
+#[test]
+fn scalar_append_plans_are_bounded_and_keep_argument_order() {
+    use crate::backend::cranelift::scalar_append::{VISITS, prepare};
+    for count in [1, 8, 64, 256] {
+        let body = "xs.push(i);".repeat(count);
+        let source = format!(
+            "import std::collections::Array; fn f(i: i64) {{ let xs: Array<i64> = []; {body} }}"
+        );
+        let (f, _) = lir_fn_and_tables(&source, "f", &["f"]);
+        VISITS.set(0);
+        let prepared = prepare(&f);
+        assert_eq!(prepared.plans.len(), count);
+        let instructions: usize = f.blocks.iter().map(|b| b.instrs.len()).sum();
+        assert!(
+            VISITS.get() <= instructions * 3,
+            "{} visits for {instructions} instructions",
+            VISITS.get()
+        );
+        assert_eq!(prepared.skipped.len(), count * 3);
+        eprintln!(
+            "appends={count} instructions={instructions} visits={} skipped={}",
+            VISITS.get(),
+            prepared.skipped.len()
+        );
+    }
+}
+
+#[test]
+fn scalar_append_plan_rejects_unknown_work_between_resize_and_store() {
+    use crate::backend::cranelift::scalar_append::prepare;
+    let (mut f, _) = lir_fn_and_tables(
+        "import std::collections::Array; fn f(i: i64) { let xs: Array<i64> = []; xs.push(i); }",
+        "f",
+        &["f"],
+    );
+    let prepared = prepare(&f);
+    let (&(block, at), _) = prepared.plans.iter().next().unwrap();
+    // An assignment may replace a receiver or change the stored value: the
+    // proof must never cross it, even when this particular fixture is scalar.
+    let local = f
+        .locals
+        .iter()
+        .find(|local| local.name == f.params[0].name)
+        .unwrap()
+        .id;
+    f.blocks[block].instrs.insert(
+        at + 1,
+        LirInst::Assign {
+            local,
+            name: f.locals[local.0 as usize].name.clone(),
+            value: crate::ir::lowered::LirOperand::Int(7),
+            span: Span::dummy(),
+        },
+    );
+    assert!(prepare(&f).plans.is_empty());
+}
+
+#[test]
+fn allocation_array_cache_proof_matrix_and_scaling() {
+    use crate::backend::cranelift::{array_loop, scalar_append};
+    for (label, init, body, tail, expected) in [
+        (
+            "objects",
+            "let xs = [new Box(0)];",
+            "xs[0] = new Box(i);",
+            "",
+            true,
+        ),
+        ("nested", "let xs = [[0]];", "xs[0] = [i];", "", true),
+        (
+            "alias",
+            "let xs = [[0]]; let ys = xs;",
+            "ys[0] = [i];",
+            "",
+            true,
+        ),
+        (
+            "replace",
+            "let mut xs = [[0]];",
+            "xs = [[i]]; xs[0] = [i];",
+            "",
+            false,
+        ),
+        ("resize", "let xs = [[0]];", "xs.push([i]);", "", false),
+        (
+            "escape",
+            "let xs = [[0]]; g(xs);",
+            "xs[0] = [i];",
+            "",
+            false,
+        ),
+        (
+            "capture",
+            "let xs = [[0]]; let get = || xs[0];",
+            "xs[0] = [i];",
+            "println(get().len());",
+            false,
+        ),
+        (
+            "unknown-call",
+            "let xs = [[0]];",
+            "xs[0] = [i]; println(i);",
+            "",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "import std::collections::Array; class Box {{ pub n: i64; }} fn g(xs: Array<Array<i64>>) {{ println(xs.len()); }} fn f() {{ {init} let mut i = 0; while i < 10 {{ {body} i = i + 1; }} {tail} }}"
+        );
+        let (f, _) = lir_fn_and_tables(&source, "f", &["f", "g"]);
+        let found = array_loop::confined_headers(&f)
+            && f.blocks
+                .iter()
+                .any(|b| scalar_append::fixed_loop_owner(&f, b.id.0).is_some());
+        assert_eq!(found, expected, "{label}: {f:#?}");
+    }
+    for count in [1, 8, 64, 256] {
+        let source = format!(
+            "import std::collections::Array; fn f() {{ let xs = [[0]]; {} }}",
+            "if true { let mut i = 0; while i < 10 { xs[0] = [i]; i = i + 1; } }".repeat(count)
+        );
+        let (f, _) = lir_fn_and_tables(&source, "f", &["f"]);
+        scalar_append::VISITS.set(0);
+        let owners: Vec<_> = f
+            .blocks
+            .iter()
+            .filter_map(|b| scalar_append::fixed_loop_owner(&f, b.id.0).map(|o| (b.id.0, o)))
+            .collect();
+        assert_eq!(owners.len(), count);
+        let instructions: usize = f.blocks.iter().map(|b| b.instrs.len()).sum();
+        assert!(scalar_append::VISITS.get() <= instructions * 2);
+        eprintln!(
+            "cached_loops={count} instructions={instructions} visits={}",
+            scalar_append::VISITS.get()
+        );
+    }
+}
+
+#[test]
+fn root_alias_intervals_reject_source_writes_clears_and_unknown_calls() {
+    use crate::backend::cranelift::root_aliases::analyze;
+    let source = "import std::collections::Array; fn f() { let xs: Array<Array<i64>> = [[0]]; xs[0] = [1]; println(xs[0][0]); }";
+    let (f, _) = lir_fn_and_tables(source, "f", &["f"]);
+    let aliases = analyze(&f);
+    assert_eq!(aliases.len(), 1, "{f:#?}");
+    let (&alias, &source) = aliases.iter().next().unwrap();
+    let (block, at) = f
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block
+                .instrs
+                .iter()
+                .position(|inst| matches!(inst, LirInst::Compute { local, .. } if *local == alias))
+                .map(|at| (block.id.0, at))
+        })
+        .unwrap();
+    for inserted in [
+        LirInst::Assign {
+            local: source,
+            name: f.locals[source.0 as usize].name.clone(),
+            value: crate::ir::lowered::LirOperand::Local(source),
+            span: Span::dummy(),
+        },
+        LirInst::ClearScopeRoots {
+            locals: vec![source],
+        },
+    ] {
+        let mut changed = f.clone();
+        changed.blocks[block].instrs.insert(at + 1, inserted);
+        assert!(!analyze(&changed).contains_key(&alias));
+    }
+    let (f, _) = lir_fn_and_tables(
+        "import std::collections::Array; fn g() -> Array<i64> { println(0); return [1]; } fn f() { let xs: Array<Array<i64>> = [[0]]; xs[0] = g(); println(xs[0][0]); }",
+        "f",
+        &["f", "g"],
+    );
+    assert!(analyze(&f).is_empty());
+}
+
+#[test]
+fn root_alias_resize_keeps_the_relocatable_source_root() {
+    let (f, _) = lir_fn_and_tables(
+        "import std::collections::Array; fn f() { let xs: Array<i64> = []; let mut i = 0; while i < 100 { xs.push(i); i = i + 1; } println(xs.len()); }",
+        "f",
+        &["f"],
+    );
+    let aliases = super::super::root_aliases::analyze(&f);
+    let owner = f.locals.iter().find(|l| l.name == "xs").unwrap().id;
+    assert!(aliases.values().any(|&source| source == owner), "{f:#?}");
+}
+
+#[test]
+fn root_alias_analysis_scales_with_copy_intervals() {
+    use crate::backend::cranelift::root_aliases::{VISITS, analyze};
+    for count in [1, 8, 64, 256] {
+        let source = format!(
+            "import std::collections::Array; fn f() {{ let xs: Array<Array<i64>> = [[0]]; {} println(xs[0][0]); }}",
+            "xs[0] = [1];".repeat(count)
+        );
+        let (f, _) = lir_fn_and_tables(&source, "f", &["f"]);
+        VISITS.set(0);
+        assert_eq!(analyze(&f).len(), count);
+        let instructions: usize = f.blocks.iter().map(|b| b.instrs.len()).sum();
+        assert_eq!(VISITS.get(), instructions * 3);
+        eprintln!(
+            "root_copies={count} instructions={instructions} visits={}",
+            VISITS.get()
+        );
+    }
+}
+
+#[test]
+fn nullable_constructor_roots_begin_at_the_payload_store() {
+    use crate::backend::cranelift::transient_roots::unrooted_with_appends;
+    let source = "class Node { pub n: i64; } fn f() { let x: Option<Node> = Some(new Node(7)); gc_minor_collect(); println(x.unwrap().n); }";
+    let (f, _) = lir_fn_and_tables(source, "f", &["f"]);
+    let nullable: HashSet<_> = f
+        .locals
+        .iter()
+        .filter(|l| super::super::option_repr::option_inner(&l.ty).is_some())
+        .map(|l| l.id)
+        .collect();
+    let unrooted = unrooted_with_appends(&f, true, &Default::default(), &nullable);
+    let (block, at, local) = f
+        .blocks
+        .iter()
+        .find_map(|b| {
+            b.instrs
+                .iter()
+                .enumerate()
+                .find_map(|(at, inst)| match inst {
+                    LirInst::Compute {
+                        local,
+                        value: LirRvalue::EnumPayloadStore { .. },
+                        ..
+                    } => Some((b.id.0, at, *local)),
+                    _ => None,
+                })
+        })
+        .unwrap();
+    assert!(unrooted.contains(&local));
+    let original = f.locals.iter().find(|l| l.name == "x").unwrap().id;
+    assert!(
+        !unrooted.contains(&original),
+        "the live payload crosses a collection"
+    );
+    let collect = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instrs)
+        .find(|inst| {
+            matches!(
+                inst,
+                LirInst::Compute {
+                    value: LirRvalue::BuiltinCall { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap()
+        .clone();
+    let mut moved = f.clone();
+    moved.blocks[block].instrs.insert(at + 1, collect);
+    assert!(!unrooted_with_appends(&moved, true, &Default::default(), &nullable).contains(&local));
+}
+
+#[test]
+fn root_alias_gc_free_copies_defer_to_representation_checked_lifetimes() {
+    let source = "import std::collections::Array; interface Value { fn get(self) -> i64; } class Item implements Value { pub n: i64; pub fn get(self) -> i64 { return self.n; } } fn f() -> i64 { let xs: Array<Value> = [new Item(1)]; return xs[0].get(); }";
+    let (f, _) = lir_fn_and_tables(source, "f", &["f"]);
+    let aliases = super::super::root_aliases::analyze(&f);
+    let unrooted = super::super::transient_roots::unrooted_call_temps(&f, true);
+    let mut reads = 0;
+    for block in &f.blocks {
+        for inst in &block.instrs {
+            if let LirInst::Compute {
+                value:
+                    LirRvalue::Index {
+                        array: crate::ir::lowered::LirOperand::Local(id),
+                        ..
+                    },
+                ..
+            } = inst
+            {
+                reads += 1;
+                assert!(
+                    !aliases.contains_key(id),
+                    "GC-free reads use lifetime analysis"
+                );
+                assert!(
+                    !unrooted.contains(id),
+                    "inline-pair reads retain ordinary roots"
+                );
+            }
+        }
+    }
+    assert_eq!(reads, 1);
 }
