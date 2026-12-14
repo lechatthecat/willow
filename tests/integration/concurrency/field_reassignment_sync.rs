@@ -78,7 +78,7 @@ fn test_field_write_sync_repro_rejected() {
     assert_not_sync(
         REPRO,
         &[
-            "error[E2402]",
+            "error[E2408]",
             "cannot lend `Counter` to a spawned task: it is not `Sync`",
             "field `n: i64` is reassigned after construction, so tasks sharing a `Counter` would race on it",
         ],
@@ -122,7 +122,7 @@ fn read(c: C) -> i64 { sleep(1); return c.n; }
 fn forward(c: C) { println((spawn read(c)).join()); }
 fn main() { forward(new C(3)); }
 "#,
-        &["error[E2402]", REASSIGNED],
+        &["error[E2408]", REASSIGNED],
     );
 }
 
@@ -135,7 +135,7 @@ fn reset(c: C) { c.n = 0; }
 fn read(c: C) -> i64 { sleep(1); return c.n; }
 fn forward(c: C) { reset(c); println((spawn read(c)).join()); } fn main() { forward(new C(3)); }
 "#,
-        &["error[E2402]", "field `n: i64` is reassigned"],
+        &["error[E2408]", "field `n: i64` is reassigned"],
     );
 }
 
@@ -163,7 +163,7 @@ fn read(c: C) -> i64 { sleep(1); return c.n; }
 fn forward(c: C) { inc(&mut c.n); println((spawn read(c)).join()); }
 fn main() { forward(new C(1)); }
 "#,
-        &["error[E2402]", REASSIGNED],
+        &["error[E2408]", REASSIGNED],
     );
 }
 
@@ -353,7 +353,7 @@ interface Shareable extends Sync {}
 class C implements Shareable { pub n: i64; pub fn bump(self) { self.n += 1; } }
 fn main() {}
 "#,
-        &["error[E2402]", "field `n: i64` is reassigned"],
+        &["error[E2408]", "field `n: i64` is reassigned"],
     );
     assert_accepted(
         r#"
@@ -373,7 +373,7 @@ fn read(b: Box<i64>) -> i64 { sleep(1); return b.v; }
 fn forward(b: Box<i64>) { println((spawn read(b)).join()); }
 fn main() { forward(new Box<i64>(1)); }
 "#,
-        &["error[E2402]", "field `v: i64` is reassigned"],
+        &["error[E2408]", "field `v: i64` is reassigned"],
     );
 }
 
@@ -450,7 +450,7 @@ fn forward(c: Counter) { writer::bump(c); println((spawn read(c)).join()); } fn 
         ],
         "main.wi",
     );
-    assert!(stderr.contains("error[E2402]"), "{stderr}");
+    assert!(stderr.contains("error[E2408]"), "{stderr}");
     assert!(stderr.contains("field `n: i64` is reassigned"), "{stderr}");
 }
 
@@ -466,7 +466,7 @@ fn main() { forward(new Counter(1)); }
         &[("counter.wi", COUNTER_MODULE), ("main.wi", main)],
         "main.wi",
     );
-    assert!(stderr.contains("error[E2402]"), "{stderr}");
+    assert!(stderr.contains("error[E2408]"), "{stderr}");
     // The field lives in another file: the note names it instead of a label.
     assert!(stderr.contains("field `n: i64` is reassigned"), "{stderr}");
 }
@@ -489,7 +489,7 @@ fn main() { println(new C().x); }
 "#;
     let stderr =
         compile_temp_project_error_stderr(&[("base.wi", base), ("main.wi", main)], "main.wi");
-    assert!(stderr.contains("error[E2402]"), "{stderr}");
+    assert!(stderr.contains("error[E2408]"), "{stderr}");
     assert!(stderr.contains("field `x: i64` is reassigned"), "{stderr}");
 }
 
@@ -513,7 +513,7 @@ fn main() { let c = id(new Counter(1)); writer::bump(c); println((spawn read(c))
         ],
         "main.wi",
     );
-    assert!(stderr.contains("error[E2402]"), "{stderr}");
+    assert!(stderr.contains("error[E2408]"), "{stderr}");
     assert!(stderr.contains("field `n: i64` is reassigned"), "{stderr}");
 }
 
@@ -624,7 +624,7 @@ fn test_sync_receiver_sync_receiver_matrix() {
                 "{name} {reader}: {stderr}"
             );
             if !accepted {
-                assert!(stderr.contains("E2402"), "{name}: {stderr}");
+                assert!(stderr.contains("E2408"), "{name}: {stderr}");
             }
         }
     }
@@ -663,7 +663,7 @@ fn test_sync_receiver_sync_module_declarations() {
                 "{import} {reader}: {stderr}"
             );
             if !accepted {
-                assert!(stderr.contains("E2402"), "{stderr}");
+                assert!(stderr.contains("E2408"), "{stderr}");
             } else {
                 let output = project.package_command("build");
                 assert!(
@@ -757,7 +757,7 @@ fn test_sync_receiver_sync_genuine_shared_stats_rejected() {
     let output = project.package_command("check");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !output.status.success() && stderr.contains("E2402") && stderr.contains("levels"),
+        !output.status.success() && stderr.contains("E2408") && stderr.contains("levels"),
         "{stderr}"
     );
 }
@@ -790,7 +790,7 @@ fn test_sync_receiver_sync_inherited_import_alias() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.success(), accepted, "{reader}: {stderr}");
         if !accepted {
-            assert!(stderr.contains("E2402"), "{stderr}");
+            assert!(stderr.contains("E2408"), "{stderr}");
         }
     }
 }
@@ -825,7 +825,7 @@ fn test_sync_receiver_sync_same_module_path_in_distinct_packages() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.success(), accepted, "{reader}: {stderr}");
         if !accepted {
-            assert!(stderr.contains("E2402"), "{stderr}");
+            assert!(stderr.contains("E2408"), "{stderr}");
         }
     }
 }

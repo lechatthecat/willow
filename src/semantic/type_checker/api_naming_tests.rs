@@ -114,7 +114,7 @@ fn retired_to_string_names_new_method_on_every_builtin_receiver() {
             d.message,
             format!("no method `toString` on type `{ty}`; it was renamed to `to_string`")
         );
-        assert_eq!(d.code, crate::diagnostics::ErrorCode::E0201, "{d:?}");
+        assert_eq!(d.code, crate::diagnostics::ErrorCode::E0350, "{d:?}");
         assert!(
             d.helps
                 .iter()

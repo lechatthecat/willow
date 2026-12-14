@@ -250,7 +250,14 @@ failure. A Result accumulator does not short-circuit callback invocation.
 The [report example](../example/expense_report.wi) propagates parsing, overflow
 and file errors without unwrapping user data.
 
-The functions do not mutate the input. Map/filter return independent shallow
+The value-array APIs accept read-only input. Callbacks receiving mutable reference
+elements need explicit writable access: use `map_mut(&mut values, transform)`,
+`filter_mut(&mut values, predicate)`, or `fold_mut(&mut values, initial, combine)`
+with a `let mut values` binding. These variants have the same traversal, result,
+error and suspension behavior; the mutable reference authorizes access to the
+shared elements. The ordinary APIs remain available for read-only inputs.
+
+The functions themselves do not mutate the input. Map/filter return independent shallow
 arrays: changing their slots does not change input slots, but reference
 elements can still share mutable objects. Callbacks must not structurally
 mutate the input array (push/pop/insert/remove), including through aliases.

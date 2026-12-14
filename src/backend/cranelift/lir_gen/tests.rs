@@ -3736,7 +3736,7 @@ fn k04_dispatch_on_call_result_receiver_eligible() {
 fn k05_dispatch_on_array_element_receiver_eligible() {
     let src = format!(
         "import std::collections::Array; {NAMED} \
-             fn f(xs: Array<Named>) -> String {{ return xs[0].name(); }}"
+             fn f(xs: &mut Array<Named>) -> String {{ return xs[0].name(); }}"
     );
     assert!(eligible_checked(&src, "f", &["f"]));
 }
@@ -7787,7 +7787,7 @@ fn layout_orients_only_call_free_loops() {
                             pub side: i64;
                             pub fn area(self) -> i64 { return self.side * self.side; }
                         }
-                        fn f(shapes: Array<Shape>, n: i64) -> i64 {
+                        fn f(shapes: &mut Array<Shape>, n: i64) -> i64 {
                             let mut sum = 0;
                             let mut i = 0;
                             while i < n { sum = sum + shapes[i].area(); i = i + 1; }

@@ -56,7 +56,7 @@ fn main() {{ let m = Map::new(); m.insert("a", 1); {insertion} }}"#
 fn map_inference_requires_evidence_for_empty_map() {
     assert_compile_error_contains(
         "import std::collections::Map; fn main() { let m = Map::new(); println(m.len()); }",
-        &["error[E0201]", "cannot infer map key and value types"],
+        &["error[E1001]", "cannot infer map key and value types"],
     );
 }
 
@@ -82,7 +82,7 @@ fn map_inference_reports_early_content_use() {
     assert_compile_error_contains(
         r#"import std::collections::Map;
 fn main() { let m = Map::new(); m.get("k"); m.insert("k", 3); }"#,
-        &["error[E0201]", "before key and value types are known"],
+        &["error[E1001]", "before key and value types are known"],
     );
 }
 
@@ -148,10 +148,10 @@ fn contextual_empty_array_allocation_sites_scale_linearly() {
             source.push_str("println(work(flag ? [] : []));");
         }
         source.push_str("} fn main() { batch(true); }");
-        let names = compile_and_collect_relocation_targets_all(&source, &[]);
+        let names = compile_and_collect_panic_events_mode(&source, &[], false);
         let allocations = names
             .iter()
-            .filter(|name| *name == "willow_array_new_literal")
+            .filter(|name| *name == "array_literal_allocation")
             .count();
         let library = *library_sites.get_or_insert(allocations - sites * 2);
         assert_eq!(allocations, sites * 2 + library);
@@ -330,10 +330,10 @@ fn enum_array_payload_allocation_scaling() {
             source.push_str(&format!("let b{index} = Bag::Items([]);"));
         }
         source.push('}');
-        let names = compile_and_collect_relocation_targets_all(&source, &[]);
+        let names = compile_and_collect_panic_events_mode(&source, &[], false);
         let allocations = names
             .iter()
-            .filter(|name| *name == "willow_array_new_literal")
+            .filter(|name| *name == "array_literal_allocation")
             .count();
         let library = *library_sites.get_or_insert(allocations - sites);
         assert_eq!(allocations, sites + library);
@@ -380,10 +380,10 @@ fn empty_arrays_later_use_allocation_scaling() {
             ));
         }
         source.push('}');
-        let names = compile_and_collect_relocation_targets_all(&source, &[]);
+        let names = compile_and_collect_panic_events_mode(&source, &[], false);
         let allocations = names
             .iter()
-            .filter(|name| *name == "willow_array_new_literal")
+            .filter(|name| *name == "array_literal_allocation")
             .count();
         let shared = *shared_sites.get_or_insert(allocations - n);
         assert_eq!(allocations, n + shared);

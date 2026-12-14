@@ -569,6 +569,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         is_ref: bool,
         width: u32,
     ) -> Value {
+        if *crate::diagnostic_settings::PANIC_DEPTH_LOAD_LOG {
+            eprintln!("[array-literal-allocation]");
+        }
         use willow_abi::array_layout as array;
         let ptr_ty = reference_type(self.module.target_config());
         let pointer_bytes = ptr_ty.bytes();

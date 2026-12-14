@@ -87,11 +87,15 @@ runs!(
     "class A { pub static x: i64 = true ? 42 : B::y; } class B { pub static y: i64 = 99; } fn main() { println(A::x); }",
     "42\n"
 );
-runs!(
-    dependency_14_mutable_static,
-    "class A { pub static mut x: i64 = B::y; } class B { pub static y: i64 = 41; } fn main() { A::x = A::x + 1; println(A::x); }",
-    "42\n"
-);
+#[test]
+fn dependency_14_mutable_static() {
+    let (out, ok) = compile_and_run_with_env(
+        "class A { pub static mut x: i64 = B::y; } class B { pub static y: i64 = 41; } fn main() { A::x = A::x + 1; println(A::x); }",
+        &[("WILLOW_WORKERS", "1")],
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "42\n");
+}
 cycle!(
     dependency_15_self_cycle,
     "class A { pub static x: i64 = A::x; } fn main() {}",

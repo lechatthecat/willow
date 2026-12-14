@@ -529,7 +529,16 @@ impl TypeChecker {
     ) {
         let receiver = self.expr_types.get(&data.object.id());
         let array = receiver.and_then(array_element);
-        let name = data.method.as_str();
+        // Method checking recovers a retired builtin spelling to its current
+        // signature. Reuse that identity here too; a rejected spelling is not
+        // an additional opaque call exposing read-only data.
+        let name = if let Some((current, _)) = data.method.kind().replacement()
+            && receiver.is_some_and(|ty| !self.type_declares_method(ty, data.method.as_str()))
+        {
+            current
+        } else {
+            data.method.as_str()
+        };
         let reader_builtin = receiver
             .and_then(builtin_types::resolve)
             .is_some_and(|resolved| {

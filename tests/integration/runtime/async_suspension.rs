@@ -360,15 +360,15 @@ fn gc_survivor_age_two_and_short_lived_batch() {
     let source = r#"
 import std::collections::Array;
 class Payload { pub value: i64; }
-fn fill(values: Array<Payload>) {
+fn fill(values: &mut Array<Payload>) {
     for i in 0..32 { values.push(new Payload(i)); }
 }
-fn drain(values: Array<Payload>) {
+fn drain(values: &mut Array<Payload>) {
     while values.len() > 0 { values.pop(); }
 }
 fn main() {
-    let values: Array<Payload> = [];
-    fill(values);
+    let mut values: Array<Payload> = [];
+    fill(&mut values);
     let promoted = gc_promoted_objects();
     let copied = gc_survivor_copies();
     gc_minor_collect();
@@ -378,13 +378,13 @@ fn main() {
     gc_minor_collect();
     println(gc_tenured_objects());
     println(values[31].value);
-    let temporary: Array<Payload> = [];
-    fill(temporary);
+    let mut temporary: Array<Payload> = [];
+    fill(&mut temporary);
     // Discard obsolete array buffers from growth before measuring lifetime.
     gc_collect();
     let before = gc_promoted_objects();
     gc_minor_collect();
-    drain(temporary);
+    drain(&mut temporary);
     gc_minor_collect();
     println(gc_promoted_objects() - before);
     println(gc_survivor_space_live());

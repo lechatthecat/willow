@@ -4,7 +4,7 @@ use super::*;
 fn test_dgwo9_workers_env_enables_data_race_check() {
     let (ok, stderr) = compile_with_compiler_env(NONSYNC_ARG_SRC, &[("WILLOW_WORKERS", "4")]);
     assert!(!ok, "WILLOW_WORKERS>1 should enable Send/Sync checks");
-    assert!(stderr.contains("error[E2402]"), "{stderr}");
+    assert!(stderr.contains("error[E2408]"), "{stderr}");
     assert!(stderr.contains("not `Sync`"), "{stderr}");
 }
 
@@ -15,7 +15,7 @@ fn test_dgwo9_default_workers_keep_data_race_check() {
         !ok,
         "the default configuration must enforce Send/Sync checks"
     );
-    assert!(stderr.contains("error[E2402]"), "{stderr}");
+    assert!(stderr.contains("error[E2408]"), "{stderr}");
 }
 
 #[test]
@@ -25,7 +25,7 @@ fn test_dgwo9_workers_one_keeps_checks_on() {
         !ok,
         "single-worker scheduling must preserve Send/Sync checks"
     );
-    assert!(stderr.contains("error[E2402]"), "{stderr}");
+    assert!(stderr.contains("error[E2408]"), "{stderr}");
 }
 
 #[test]
@@ -36,18 +36,21 @@ fn test_dgwo9_invalid_workers_fall_back_to_default_checks() {
         !ok,
         "invalid WILLOW_WORKERS must preserve Send/Sync checks: {stderr}"
     );
-    assert!(stderr.contains("error[E2402]"), "{stderr}");
+    assert!(stderr.contains("error[E2408]"), "{stderr}");
 }
 
 #[test]
 fn test_dgwo9_single_worker_cannot_disable_capture_or_frame_checks() {
-    for source in [NONSYNC_ARG_SRC, NONSEND_ASYNC_FRAME_SRC] {
+    for (source, code) in [
+        (NONSYNC_ARG_SRC, "E2408"),
+        (NONSEND_ASYNC_FRAME_SRC, "E2402"),
+    ] {
         let (ok, stderr) = compile_with_compiler_env(
             source,
             &[("WILLOW_WORKERS", "1"), ("WILLOW_DATA_RACE_CHECK", "0")],
         );
         assert!(!ok, "single worker must retain type safety");
-        assert!(stderr.contains("error[E2402]"), "{stderr}");
+        assert!(stderr.contains(&format!("error[{code}]")), "{stderr}");
     }
 }
 

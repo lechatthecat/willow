@@ -39,22 +39,20 @@
 //!  11 a String property               23 a `let` in a defer is still refused
 //!  12 an Array property               24 the example, with no fallback at all
 
-use super::support::{
-    compile_with_compiler_env, compile_with_env_and_run, compile_with_env_and_run_under,
-};
+use super::support::{compile_with_compiler_env, compile_with_env_and_run_under};
 
 /// No extra compiler environment: the ordinary build.
 const PLAIN: [(&str, &str); 0] = [];
 const LIR_LOG: [(&str, &str); 1] = [("WILLOW_LIR_LOG", "1")];
-const ALLOC_STRESS: [(&str, &str); 1] = [("WILLOW_GC_STRESS", "alloc")];
-const MINOR_STRESS: [(&str, &str); 1] = [("WILLOW_GC_STRESS", "minor")];
+const ALLOC_STRESS: [(&str, &str); 2] = [("WILLOW_GC_STRESS", "alloc"), ("WILLOW_WORKERS", "1")];
+const MINOR_STRESS: [(&str, &str); 2] = [("WILLOW_GC_STRESS", "minor"), ("WILLOW_WORKERS", "1")];
 
 /// The build runs and prints `expected`. Since the lowered-IR cutover every body is
 /// compiled from lowered IR, so a body the walker cannot take is a compile
 /// error here rather than a second emitter's answer.
 #[track_caller]
 fn assert_project_output(source: &str, expected: &str) {
-    let (out, ok) = compile_with_env_and_run(source, &PLAIN);
+    let (out, ok) = compile_with_env_and_run_under(source, &PLAIN, &[("WILLOW_WORKERS", "1")]);
     assert!(ok, "run failed: {out}");
     assert_eq!(out, expected, "wrong output");
 }

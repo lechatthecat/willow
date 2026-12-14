@@ -19,7 +19,7 @@ class Number implements Value {
     pub fn get(self) -> i64 { return self.value; }
 }
 fn main() {
-    let values: Array<Value> = [new Number(42)];
+    let mut values: Array<Value> = [new Number(42)];
     sleep(0);
     println(values[0].get());
 }
@@ -27,10 +27,10 @@ fn main() {
     assert_same_task_retention(source, "42");
     let transfer = source.replace(
         "sleep(0);",
-        "let task = spawn consume(values); task.join();",
+        "let task = spawn consume(&mut values); task.join();",
     );
     let transfer =
-        format!("{transfer} fn consume(values: Array<Value>) {{ println(values[0].get()); }}");
+        format!("{transfer} fn consume(values: &mut Array<Value>) {{ println(values[0].get()); }}");
     assert_spawn_rejected(&transfer);
 }
 

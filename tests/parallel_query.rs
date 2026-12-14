@@ -1027,16 +1027,38 @@ fn parallel_query_argument_effects_prevent_overlap() {
 #[test]
 fn parallel_query_contract_failure_is_not_hidden_by_pure_body() {
     let f = Fixture::new(
-        "@pure @verified fn checked(x:i64)->i64 requires x>=0 {return x;} fn test(){let a=checked(1);let b=checked(2);} fn main(){}",
+        "@pure @verified fn checked(x:i64)->i64 requires x>=0 {return x;} fn test(){let a=checked(-1);let b=checked(-2);} fn main(){}",
     );
     let value = f.query("test", &[]);
-    assert!(has_code(&value, "effect.panic"), "{value}");
+    // Pure children may overlap, but their contract failures must remain
+    // visible at source-order joins. A pure body is not a no-panic proof.
+    let segments = value["result"]["segments"].as_array().unwrap();
+    let operations: Vec<_> = segments
+        .iter()
+        .flat_map(|s| s["operations"].as_array().into_iter().flatten())
+        .collect();
+    assert_eq!(operations.len(), 2);
+    for operation in operations {
+        assert!(
+            operation["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["code"] == "effect.panic"),
+            "{value}"
+        );
+    }
     assert!(
-        groups(&value)
+        segments
             .iter()
-            .all(|g| g["rewrite_safety"] != "proven")
+            .flat_map(|s| s["event_dependencies"].as_array().into_iter().flatten())
+            .any(|edge| edge["from"] == "o0.join"
+                && edge["to"] == "o1.join"
+                && edge["reason"]["code"] == "join.order"),
+        "{value}"
     );
 }
+
 #[test]
 fn parallel_query_project_imports_and_filter_reuse() {
     let f =

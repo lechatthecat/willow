@@ -2520,7 +2520,9 @@ fn test_runnable_example_files_compile_and_run() {
     for &(path, expected) in runnable_example_cases() {
         let (out, ok) = if matches!(
             path,
-            "tests/regressions/lir_self_statics.wi" | "tests/regressions/gc_barrier_variants.wi"
+            "tests/regressions/lir_self_statics.wi"
+                | "tests/regressions/gc_barrier_variants.wi"
+                | "example/typed_symbol_markers.wi"
         ) {
             // `static mut` state with task execution requires one worker.
             let source = fs::read_to_string(path).unwrap();
@@ -2897,4 +2899,12 @@ fn test_primitive_type_names_example() {
     let (out, ok) = compile_file_and_run("example/primitive_type_names.wi");
     assert!(ok, "{out}");
     assert_eq!(out, "32\n64.0\ntrue\n");
+}
+
+#[test]
+fn typed_symbol_markers_single_worker_example() {
+    let source = fs::read_to_string("example/typed_symbol_markers.wi").unwrap();
+    let (out, ok) = compile_and_run_with_env(&source, &[("WILLOW_WORKERS", "1")]);
+    assert!(ok, "{out}");
+    assert_eq!(out, "42\n44\n");
 }

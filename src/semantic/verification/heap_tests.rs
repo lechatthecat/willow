@@ -446,7 +446,7 @@ fn verified_heap_requires_checked_ownership_and_preserves_effect_contracts() {
     assert_eq!(good.verification.reports[0].status, Status::Proven);
     let bad = comparison::capture(
         tests::parse(&format!(
-            "{source} fn g()->i64 {{let c=new C(0);let a=c;let n=f(c);return a.x;}}"
+            "{source} @verified(heap) fn g()->i64 {{let c=new C(0);let a=c;let n=f(c);return a.x;}}"
         )),
         &tests::options(),
         &mut cache,
@@ -456,7 +456,21 @@ fn verified_heap_requires_checked_ownership_and_preserves_effect_contracts() {
         bad.verification
             .reports
             .iter()
+            .filter(|r| r.function == "g")
             .all(|r| r.status != Status::Proven)
+    );
+
+    assert!(
+        bad.verification
+            .reports
+            .iter()
+            .any(|r| r.function == "g" && r.status != Status::Proven)
+    );
+    assert!(
+        bad.verification
+            .reports
+            .iter()
+            .any(|r| r.function == "f" && r.status == Status::Proven)
     );
 
     for (attribute, accepted) in [

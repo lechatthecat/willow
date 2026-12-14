@@ -3284,7 +3284,7 @@ fn f(value: Option<i64>) -> bool {
     return value == Option::None;
 }
 "#,
-        ErrorCode::E0201,
+        ErrorCode::E0202,
         "`Option<T>` does not support `==`",
     );
 }

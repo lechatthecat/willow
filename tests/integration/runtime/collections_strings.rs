@@ -591,7 +591,6 @@ fn test_map_iteration_rejects_invalid_arguments() {
         "m.keys(1)",
         "m.values(1)",
         "m.entries(1)",
-        "m.freeze().remove(1)",
     ] {
         assert_compile_error_contains(
             &format!(
@@ -600,4 +599,8 @@ fn test_map_iteration_rejects_invalid_arguments() {
             &["error[E0201]"],
         );
     }
+    assert_compile_error_contains(
+        "import std::collections::Map; fn main() { let m: Map<i64,i64> = Map::new(); m.freeze().remove(1); }",
+        &["error[E0301]", "frozen maps cannot be mutated"],
+    );
 }

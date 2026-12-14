@@ -50,7 +50,7 @@ fn method_call_on_type_parameter_names_both_alternatives() {
         "fn join<T>(xs: Array<T>) -> String { let mut s = \"\"; for x in xs { s = s + x.show(); } return s; }\nfn main() { println(join([new N(1)])); }\n",
     );
     assert!(
-        stderr.contains("error[E0201]: type parameter `T` has no method `show`"),
+        stderr.contains("error[E0350]: type parameter `T` has no method `show`"),
         "{stderr}"
     );
     assert!(

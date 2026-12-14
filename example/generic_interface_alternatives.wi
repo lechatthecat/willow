@@ -22,8 +22,9 @@ class Name implements Show {
 }
 
 // 1. Take the interface itself. Calls dispatch through `Show`, and one array
-//    can hold different implementing classes.
-fn join_shown(items: Array<Show>) -> String {
+//    can hold different implementing classes. An opaque interface method may
+//    modify its receiver, so this helper requests an explicit mutable loan.
+fn join_shown(items: &mut Array<Show>) -> String {
     let mut out = "";
     for item in items {
         out = out + item.show() + " ";
@@ -42,8 +43,8 @@ fn join_with<T>(items: Array<T>, show: fn(T) -> String) -> String {
 }
 
 fn main() {
-    let mixed: Array<Show> = [new Point(1, 2), new Name("willow")];
-    println(join_shown(mixed));
+    let mut mixed: Array<Show> = [new Point(1, 2), new Name("willow")];
+    println(join_shown(&mut mixed));
     println(join_with([new Point(3, 4)], |p| p.show()));
     println(join_with([1, 2, 3], |n| (n * 10).to_string()));
 }

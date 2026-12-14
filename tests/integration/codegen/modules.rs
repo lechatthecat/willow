@@ -375,7 +375,7 @@ fn test_module_name_as_param_type_rejected() {
         ],
         "main.wi",
     );
-    assert!(stderr.contains("error[E0350]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0835]"), "stderr: {stderr}");
     assert!(
         stderr.contains("is a module, not a type"),
         "stderr: {stderr}"
@@ -646,7 +646,7 @@ fn test_module_dot_access_rejected() {
         ],
         "main.wi",
     );
-    assert!(stderr.contains("error[E0350]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0835]"), "stderr: {stderr}");
     assert!(stderr.contains("is a module; use `::`"), "stderr: {stderr}");
 }
 
@@ -663,7 +663,7 @@ fn test_module_alias_dot_access_rejected() {
         ],
         "main.wi",
     );
-    assert!(stderr.contains("error[E0350]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0835]"), "stderr: {stderr}");
 }
 
 // After aliasing, the original module name is not in scope.

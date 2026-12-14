@@ -48,7 +48,7 @@
 //! The walk's own guard has unit tests in `src/ir/lower.rs`.
 
 use super::support::{
-    TestProject, compile_temp_project_and_run, compile_temp_project_error_stderr,
+    TestProject, compile_temp_project_error_stderr, compile_temp_project_with_env_and_run_under,
 };
 
 /// The module root every perspective extends as `shapes::Sized`.
@@ -67,8 +67,12 @@ pub open class Rect extends Sized {
 
 #[track_caller]
 fn assert_runs(main: &str, expected: &str) {
-    let (out, ok) =
-        compile_temp_project_and_run(&[("shapes.wi", SHAPES), ("main.wi", main)], "main.wi");
+    let (out, ok) = compile_temp_project_with_env_and_run_under(
+        &[("shapes.wi", SHAPES), ("main.wi", main)],
+        "main.wi",
+        &[],
+        &[("WILLOW_WORKERS", "1")],
+    );
     assert!(ok, "expected the project to compile");
     assert_eq!(out, expected);
 }
@@ -322,7 +326,7 @@ fn short_name_21_same_named_subclass_builds_in_release_mode() {
         "release compile failed: {}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let run = project.run();
+    let run = project.run_with_env(&[("WILLOW_WORKERS", "1")]);
     assert!(run.status.success(), "binary failed");
     assert_eq!(String::from_utf8_lossy(&run.stdout), "30\n");
 }

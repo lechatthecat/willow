@@ -609,7 +609,15 @@ pub(super) fn collect_codegen_events_with_overflow(
     inline_reads: bool,
     overflow_checks: Option<bool>,
 ) -> Vec<(String, String)> {
-    collect_codegen_events_detail(source, env, release, inline_reads, overflow_checks, false)
+    collect_codegen_events_detail(
+        source,
+        env,
+        release,
+        inline_reads,
+        overflow_checks,
+        false,
+        false,
+    )
 }
 
 /// Attribute text relocations to their emitting function, while data retains
@@ -619,7 +627,15 @@ pub(super) fn compile_and_collect_relocations_by_function(
     env: &[(&str, &str)],
     release: bool,
 ) -> Vec<(String, String)> {
-    collect_codegen_events_detail(source, env, release, false, None, true)
+    collect_codegen_events_detail(source, env, release, false, None, true, false)
+}
+
+/// Count optimized call instructions, retaining data slots and inline operations.
+pub(super) fn compile_and_collect_operation_events(
+    source: &str,
+    release: bool,
+) -> Vec<(String, String)> {
+    collect_codegen_events_detail(source, &[], release, true, None, true, true)
 }
 
 fn collect_codegen_events_detail(
@@ -629,6 +645,7 @@ fn collect_codegen_events_detail(
     inline_reads: bool,
     overflow_checks: Option<bool>,
     function_roles: bool,
+    call_sites: bool,
 ) -> Vec<(String, String)> {
     use object::read::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
 
@@ -653,7 +670,7 @@ fn collect_codegen_events_detail(
     for (key, value) in env {
         command.env(key, value);
     }
-    if inline_reads {
+    if inline_reads || call_sites {
         command.env("WILLOW_PANIC_DEPTH_LOAD_LOG", "1");
     }
     let output = command.test_output().expect("failed to run compiler");
@@ -688,11 +705,28 @@ fn collect_codegen_events_detail(
     }
     let mut names: Vec<(String, String)> = Vec::new();
     for section in object.sections() {
+        // Debug/unwind metadata also points at function bodies. Those records
+        // are neither call instructions nor class/interface table entries.
+        let section_name = section.name().unwrap_or("");
+        if section.kind() == object::SectionKind::Debug
+            || [".debug", ".zdebug", "__debug"]
+                .iter()
+                .any(|prefix| section_name.starts_with(prefix))
+            || matches!(
+                section.name().unwrap_or(""),
+                ".eh_frame" | "__eh_frame" | "__compact_unwind" | ".pdata" | ".xdata"
+            )
+        {
+            continue;
+        }
         let role = if section.kind() == object::SectionKind::Text {
             "text"
         } else {
             "data"
         };
+        if call_sites && role == "text" {
+            continue;
+        }
         for (offset, relocation) in section.relocations() {
             // AArch64 Mach-O PIC address loads have two relocation records.
             if object.architecture() == object::Architecture::Aarch64
@@ -725,6 +759,29 @@ fn collect_codegen_events_detail(
             }
         }
     }
+    if call_sites {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let adapters: std::collections::HashMap<String, String> = stderr
+            .lines()
+            .filter_map(|line| {
+                Some(
+                    serde_json::from_str(line.strip_prefix("[runtime-adapter]")?)
+                        .expect("adapter record"),
+                )
+            })
+            .collect();
+        names.extend(stderr.lines().filter_map(|line| {
+            let row = line.strip_prefix("[call-site]")?;
+            let (owner, target): (String, String) =
+                serde_json::from_str(row).expect("call-site record");
+            // Attribute a shared runtime adapter at its callers, not its body.
+            if adapters.contains_key(&owner) {
+                return None;
+            }
+            let target = adapters.get(&target).cloned().unwrap_or(target);
+            Some((owner, target))
+        }));
+    }
     if inline_reads {
         names.extend(
             String::from_utf8_lossy(&output.stderr)
@@ -734,6 +791,7 @@ fn collect_codegen_events_detail(
                     "[sync-gate-load]" => Some("inline_sync_gate"),
                     "[mark-phase-load]" => Some("inline_mark_phase"),
                     "[indirect-leaf-expand]" => Some("indirect_leaf_expand"),
+                    "[array-literal-allocation]" => Some("array_literal_allocation"),
                     _ => None,
                 })
                 .map(|event| ("inline-read".to_string(), event.to_string())),
@@ -1330,7 +1388,11 @@ pub(super) fn compile_temp_project_and_run(files: &[(&str, &str)], entry: &str) 
 
     let out = project.run();
 
-    (String::from_utf8_lossy(&out.stdout).into_owned(), true)
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.status.success() {
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    (text, out.status.success())
 }
 
 /// [`compile_temp_project_and_run`] with compiler environment variables. On a
@@ -1350,7 +1412,11 @@ pub(super) fn compile_temp_project_with_env_and_run(
 
     let out = project.run();
 
-    (String::from_utf8_lossy(&out.stdout).into_owned(), true)
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.status.success() {
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    (text, out.status.success())
 }
 
 /// [`compile_temp_project_with_env_and_run`] that also passes environment
@@ -2345,4 +2411,19 @@ pub fn test_set_time(millis: i64) {
         String::from_utf8_lossy(&output.stderr).into_owned(),
         output.status.success() && !timed_out,
     )
+}
+
+#[test]
+fn project_execution_helpers_preserve_runtime_failure() {
+    let files = [("main.wi", "fn main() { panic(\"project exit\"); }")];
+    for (out, ok) in [
+        compile_temp_project_and_run(&files, "main.wi"),
+        compile_temp_project_with_env_and_run(&files, "main.wi", &[]),
+    ] {
+        assert!(
+            !ok,
+            "a successful build must not hide the program's failure"
+        );
+        assert!(out.contains("project exit"), "{out}");
+    }
 }

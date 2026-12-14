@@ -43,6 +43,10 @@
 use super::support::*;
 
 fn runs(files: &[(&str, &str)], expected: &str) {
+    runs_under(files, expected, &[]);
+}
+
+fn runs_under(files: &[(&str, &str)], expected: &str, env: &[(&str, &str)]) {
     let project = TestProject::new("xmod_generic_iface_default", files);
     let compiled = project.compile("main.wi");
     assert!(
@@ -50,7 +54,7 @@ fn runs(files: &[(&str, &str)], expected: &str) {
         "{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let output = project.run();
+    let output = project.run_with_env(env);
     assert!(
         output.status.success(),
         "{}",
@@ -232,7 +236,7 @@ fn provider_private_enum() {
 
 #[test]
 fn provider_private_class_statics() {
-    runs(
+    runs_under(
         &[
             (
                 "util.wi",
@@ -244,6 +248,7 @@ fn provider_private_class_statics() {
             ),
         ],
         "1\n2\n3\n",
+        &[("WILLOW_WORKERS", "1")],
     );
 }
 

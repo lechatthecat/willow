@@ -677,6 +677,7 @@ mod alloc_effects_tests {
         rt::willow_local_executor_exit,
         // Task waits: a park can run a collection while this task is off-CPU.
         rt::willow_select_park,
+        rt::willow_shared_array_finish,
         rt::willow_task_join,
         rt::willow_rust_bridge_async_join,
         rt::willow_task_lock_park,

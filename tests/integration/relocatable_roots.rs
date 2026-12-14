@@ -731,7 +731,7 @@ fn spread(lo: &mut i64, hi: &mut i64) {
     lo = lo - 1;
     hi = hi + 1;
 }
-fn pop_then_store(xs: Array<Node>, slot: &mut Node) -> i64 {
+fn pop_then_store(xs: &mut Array<Node>, slot: &mut Node) -> i64 {
     let popped = xs.pop();
     churn(4);
     // The slot is past the logical length now; the store and the referent
@@ -786,7 +786,7 @@ fn main() {
     println(names[0]);
     // 9. Element popped through an alias, then stored through the reference.
     let mut stack: Array<Node> = [new Node(1), new Node(2), new Node(3)];
-    println(pop_then_store(stack, &mut stack[2]));
+    println(pop_then_store(&mut stack, &mut stack[2]));
     println(stack.len());
     stack.push(new Node(4));
     println(stack[2].value);
@@ -1127,7 +1127,10 @@ fn inline_shadow_roots_reserve_peak_depth_not_total_sites() {
                 .max()
                 .unwrap();
             assert!(peak > 0);
-            if let Some(before) = previous {
+            if !release {
+                // Debugger-visible bindings each keep a distinct rooted slot.
+                assert_eq!(peak, sites + 1, "debug source bindings plus the temporary");
+            } else if let Some(before) = previous {
                 assert_eq!(peak, before, "sequential scopes reuse capacity");
             }
             previous = Some(peak);

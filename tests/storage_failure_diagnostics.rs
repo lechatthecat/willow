@@ -282,8 +282,8 @@ int main(int argc, char **argv) {
         use willow_compiler::toolchain::{HostToolchain, Toolchain};
         let archive = fixture.root.join("runtime.a");
         if !archive.exists() {
-            // Use the compiler's normal auto-build and retain its immutable
-            // snapshot. A clean checkout/archive runner needs no prior build.
+            // Use the matching archive built alongside the compiler and retain
+            // its immutable snapshot. This never opts into a runtime rebuild.
             let mut options = willow_compiler::CompilerOptions::debug();
             options.target.cargo_target_dir =
                 std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
@@ -296,14 +296,45 @@ int main(int argc, char **argv) {
         archive
     }
 
+    // Match the build identity while deliberately omitting the runtime ABI.
+    // An unmarked empty archive fails validation before reaching the linker.
+    fn incomplete_runtime(fixture: &Fixture) -> PathBuf {
+        let source = fixture.root.join("runtime_stamp.c");
+        let object = fixture.root.join("runtime_stamp.o");
+        let archive = fixture.root.join("incomplete.a");
+        fs::write(
+            &source,
+            format!(
+                "const unsigned char willow_runtime_build_{} = 0;\n",
+                env!("WILLOW_RUNTIME_STAMP")
+            ),
+        )
+        .unwrap();
+        let output = Command::new("cc")
+            .arg("-c")
+            .arg(&source)
+            .arg("-o")
+            .arg(&object)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let output = Command::new("ar")
+            .arg("crs")
+            .arg(&archive)
+            .arg(&object)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        archive
+    }
+
     #[test]
     fn storage_failure_real_linker_efbig_and_undefined_symbols() {
         let f = Fixture::new();
         f.write("main.wi", "fn main() { println(42); }");
         let limited_bin = linker_limit(&f);
         let runtime = runtime(&f);
-        let empty = f.root.join("empty.a");
-        fs::write(&empty, b"!<arch>\n").unwrap();
+        let empty = incomplete_runtime(&f);
         for undefined in [false, true] {
             for command in ["build", "run"] {
                 for project in [false, true] {
@@ -402,14 +433,13 @@ int main(int argc, char **argv) {
     fn storage_failure_linker_spawn_error_is_structured() {
         let f = Fixture::new();
         f.write("main.wi", "fn main() {}");
-        let empty = f.root.join("empty.a");
-        fs::write(&empty, b"!<arch>\n").unwrap();
+        let archive = runtime(&f);
         for command in ["build", "run"] {
             for format in ["human", "ndjson"] {
                 let output = f
                     .command(command, false, format)
                     .arg("--runtime-lib")
-                    .arg(&empty)
+                    .arg(&archive)
                     .env("PATH", f.root.join("no-linker"))
                     .output()
                     .unwrap();

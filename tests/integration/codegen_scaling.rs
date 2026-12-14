@@ -52,8 +52,8 @@
 //!  23 call instructions are counted apart from table slots
 
 use super::support::{
-    compile_and_collect_defined_symbols, compile_and_collect_relocation_targets_all,
-    compile_and_collect_relocations_by_function, compile_and_collect_relocations_by_section,
+    compile_and_collect_defined_symbols, compile_and_collect_operation_events,
+    compile_and_collect_relocation_targets_all, compile_and_collect_relocations_by_section,
     compile_and_run, compile_and_run_gc_stress,
 };
 
@@ -375,7 +375,7 @@ fn into_references(source: &str) -> usize {
 /// the emitter decided to make; a data slot holding it is a vtable or
 /// class-descriptor entry that exists once per class either way.
 fn into_references_by_role(source: &str) -> (usize, usize) {
-    let relocations = compile_and_collect_relocations_by_function(source, &PLAIN, false);
+    let relocations = compile_and_collect_operation_events(source, false);
     let mut text = 0;
     let mut data = 0;
     let mut init_slots = 0;
@@ -643,11 +643,11 @@ fn scaling_23_call_instructions_are_counted_apart_from_table_slots() {
 // Cleanup-only native callees need no task adapter. Assert its absence while
 // retaining the exact cleanup-count constraints on user bodies.
 fn cleanup_body_call_count(source: &str) -> usize {
-    let relocations = compile_and_collect_relocations_by_function(source, &PLAIN, false);
+    let relocations = compile_and_collect_operation_events(source, false);
     let mut adapters = 0;
     let mut body = 0;
     for (owner, target) in relocations {
-        if target.ends_with("finish_handle") {
+        if owner != "data" && target.ends_with("finish_handle") {
             if owner.ends_with("finish_handle$init$run") {
                 adapters += 1;
             } else {
@@ -664,8 +664,9 @@ fn cleanup_body_call_count(source: &str) -> usize {
 
 // runtime-call cancellation edges share a terminal flush.
 fn cancellation_sites(defers: usize, sites: usize, branches: bool) -> String {
-    let mut source =
-        String::from("import std::collections::Array;\nfn work(xs: Array<i64>, i: i64) -> i64 {\n");
+    let mut source = String::from(
+        "import std::collections::Array;\nfn work(xs: &mut Array<i64>, i: i64) -> i64 {\n",
+    );
     for index in 0..defers {
         source.push_str(&format!("defer println({index});\n"));
     }
@@ -678,7 +679,8 @@ fn cancellation_sites(defers: usize, sites: usize, branches: bool) -> String {
             source.push_str("xs[i] = xs[i] + xs.len();\n");
         }
     }
-    source.push_str("return xs[i]; }\nfn main() { println(work([1], 0)); }\n");
+    source
+        .push_str("return xs[i]; }\nfn main() { let mut xs = [1]; println(work(&mut xs, 0)); }\n");
     source
 }
 
@@ -747,10 +749,10 @@ fn scaling_26_cancellation_inside_defer_shares_only_unconsumed_actions() {
             let body = "xs[i] = xs[i] + xs.len();\n".repeat(sites);
             let source = format!(
                 "import std::collections::Array;\n\
-                 fn work(xs: Array<i64>, i: i64) -> i64 {{\n\
+                 fn work(xs: &mut Array<i64>, i: i64) -> i64 {{\n\
                  defer println(1); defer println(2); defer println(3);\n\
                  defer {{ {body} }} return xs[i]; }}\n\
-                 fn main() {{ println(work([1], 0)); }}"
+                 fn main() {{ let mut xs = [1]; println(work(&mut xs, 0)); }}"
             );
             let relocations = compile_and_collect_relocations_by_section(&source, &PLAIN, release);
             let actions = relocations
@@ -858,7 +860,8 @@ fn native_cleanup_prepared_reference_try_exits_share_actions() {
         source.push_str(&"consume(&mut total, maybe(n)?);".repeat(exits));
         source.push_str("return Ok(total); } fn main() { match work(0) { Ok(v)=>println(v), Err(e)=>println(e) } }");
         let calls = cleanup_body_call_count(&source);
-        assert_eq!(calls, 5 * bindings, "bindings={bindings} exits={exits}");
+        // Four emitted cleanup paths share each action; table/debug addresses are excluded.
+        assert_eq!(calls, 4 * bindings, "bindings={bindings} exits={exits}");
         println!("prepared_try bindings={bindings} exits={exits} cleanup_calls={calls}");
         let (output, ok) = compile_and_run(&source);
         assert!(ok, "{output}");
@@ -920,7 +923,7 @@ fn native_cleanup_abandoned_preparations_preserve_outer_calls() {
             for (bindings, exits) in [(2, 1), (2, 4), (4, 1), (4, 4), (16, 16)] {
                 let call = if method { "c.consume" } else { "consume" };
                 let mut source = format!(
-                    "fn finish_handle(n:i64) {{ println(n); }} fn consume(total:&mut i64,n:void) {{ total=total+1; }} class C {{ pub fn consume(self,total:&mut i64,n:void) {{ total=total+1; }} }} fn work(n:i64)->i64 {{ let c=new C(); let mut first=0; while first<2 {{ first=first+1; if first==1 {{ continue; }} break; }} let mut total=0; {call}(&total, match n {{ _ => {{ let mut i=0; while i<2 {{"
+                    "fn finish_handle(n:i64) {{ println(n); }} fn consume(total:&mut i64,n:void) {{ total=total+1; }} class C {{ pub fn consume(self,total:&mut i64,n:void) {{ total=total+1; }} }} fn work(n:i64)->i64 {{ let c=new C(); let mut first=0; while first<2 {{ first=first+1; if first==1 {{ continue; }} break; }} let mut total=0; {call}(&mut total, match n {{ _ => {{ let mut i=0; while i<2 {{"
                 );
                 for i in 0..bindings {
                     source.push_str(&format!("defer finish_handle({i});"));
@@ -928,7 +931,7 @@ fn native_cleanup_abandoned_preparations_preserve_outer_calls() {
                 source.push_str("i=i+1;");
                 for i in 0..exits {
                     source.push_str(&format!(
-                        "{call}(&total, match n {{ {i} => {{ {jump}; }}, _ => {{}} }});"
+                        "{call}(&mut total, match n {{ {i} => {{ {jump}; }}, _ => {{}} }});"
                     ));
                 }
                 source.push_str(

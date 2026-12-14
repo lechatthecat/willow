@@ -211,13 +211,15 @@ fn loop_keeps_poll() {
 
 #[test]
 fn call_keeps_root_and_poll() {
-    let body = "(self) -> i64 { return helper(self.n); }";
+    // Keep self live across a collecting call. An inlineable scalar helper
+    // becomes a leaf in unchecked release and cannot exercise this boundary.
+    let body = "(self) -> i64 { let value = helper(self.n); return value + self.n; }";
     let with_helper = |symbol| {
         MODES.map(|mode| {
             let source = |n: usize| {
                 let methods: String = (0..n).map(|i| format!("pub fn m{i}{body}\n")).collect();
                 format!(
-                    "fn helper(x: i64) -> i64 {{ return x + 1; }}\n\
+                    "fn helper(x: i64) -> i64 {{ gc_collect(); return x + 1; }}\n\
                      class C {{ pub n: i64;\n{methods}}}\n\
                      fn main() {{ let c = new C(1); println(c.m0()); }}"
                 )
@@ -559,7 +561,8 @@ fn leaf_method_and_call_counts_scale_without_runtime_overhead() {
         let counts = [ROOT, POLL, PANIC_DEPTH].map(|symbol| count(&source, &[], UNCHECKED, symbol));
         // Call-site roots share reused entry slots, so the
         // root count does not grow with the number of calls.
-        assert_eq!(counts, [3, 1, 0], "methods/calls={n}");
+        // The owner has one root; proven native leaf calls need no temporary root.
+        assert_eq!(counts, [1, 1, 0], "methods/calls={n}");
         let checked = [ROOT, POLL, PANIC_DEPTH].map(|symbol| count(&source, &[], RELEASE, symbol));
         assert!(checked[2] > 0, "methods/calls={n}: {checked:?}");
     }

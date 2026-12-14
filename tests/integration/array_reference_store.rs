@@ -380,7 +380,10 @@ fn array_reference_store_sites_match_scalar_store_runtime_calls() {
              fn main() {{ let mut xs = {array}; work(&mut xs, {value}, 0); }}",
             "xs[i] = n;".repeat(sites),
         );
-        let names = compile_and_collect_panic_events_mode(&source, &[], true);
+        let names: Vec<_> = compile_and_collect_operation_events(&source, true)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
         TRACKED.map(|target| names.iter().filter(|name| *name == target).count())
     };
     let scalar = [1, 8, 32].map(|sites| counts("i64", "[1]", "2", sites));

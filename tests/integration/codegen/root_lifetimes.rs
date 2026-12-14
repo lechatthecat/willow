@@ -283,7 +283,8 @@ fn main() {
 
 #[test]
 fn gc_clears_unused_object_before_inner_collect() {
-    let (out, ok) = compile_and_run(
+    // Release clears dead values; debug retains source bindings for inspection.
+    let (out, ok) = compile_and_run_release(
         r#"
 class Box { pub v: i64; }
 fn make_and_collect() -> i64 {

@@ -33,10 +33,10 @@ fn main() {
     println(byte_copy.content_equals(bytes));
     println(seq::filter(bytes, |v| v != 0).len());
     println(seq::fold(bytes, 0, |a, v| a + 1));
-    let boxes = [new Box(4)];
-    let aliases = seq::filter(boxes, |b| true);
+    let mut boxes = [new Box(4)];
+    let aliases = seq::filter_mut(&mut boxes, |b| true);
     aliases[0].value = 8; println(boxes[0].value);
-    let projected = seq::map(boxes, |b| b); projected[0].value = 9;
+    let projected = seq::map_mut(&mut boxes, |b| b); projected[0].value = 9;
     println(boxes[0].value);
     let parsed = seq::map(["12", "bad"], |s| i64::parse(s));
     println(parsed[0].unwrap()); println(parsed[1].is_err());
@@ -379,4 +379,104 @@ fn sequence_text_semantic_cli_sees_each_public_api() {
         }
     }
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn sequence_mutable_elements_preserve_permissions_aliases_and_linear_work() {
+    let source = r#"
+import std::collections::Array;
+import std::sequence as seq;
+class Box { pub value: i64; }
+fn main() {
+    for n in [0, 1, 8, 64] {
+        let mut values: Array<Box> = [];
+        let mut i = 0;
+        while i < n { values.push(new Box(i)); i = i + 1; }
+        let visits: Array<i64> = [];
+        let mapped = seq::map_mut(&mut values, |v| {
+            visits.push(v.value); yield(); v.value = v.value + 1; return v;
+        });
+        if visits.len() != n || mapped.len() != n { panic("map count"); }
+        i = 0;
+        while i < n {
+            if visits[i] != i || values[i].value != i + 1 { panic("map order/alias"); }
+            i = i + 1;
+        }
+        while visits.len() > 0 { visits.pop(); }
+        let selected = seq::filter_mut(&mut values, |v| {
+            visits.push(v.value); yield(); return true;
+        });
+        if visits.len() != n || selected.len() != n { panic("filter count"); }
+        while visits.len() > 0 { visits.pop(); }
+        let none = seq::filter_mut(&mut values, |v| {
+            visits.push(v.value); return false;
+        });
+        if visits.len() != n || none.len() != 0 { panic("filter none"); }
+        while visits.len() > 0 { visits.pop(); }
+        let sum = seq::fold_mut(&mut values, 0, |sum, v| {
+            visits.push(v.value); yield(); v.value = v.value + 1; return sum + v.value;
+        });
+        if visits.len() != n || sum != n * (n + 3) / 2 { panic("fold count"); }
+        gc_collect();
+        if n > 0 {
+            selected[0].value = 80;
+            if values[0].value != 80 || mapped[0].value != 80 { panic("shallow aliases"); }
+            selected[0] = new Box(90);
+            if values[0].value != 80 { panic("independent slots"); }
+        }
+        println(n);
+    }
+}
+"#;
+    for run in [
+        compile_and_run,
+        compile_and_run_release,
+        compile_and_run_gc_stress,
+    ] {
+        let (out, ok) = run(source);
+        assert!(ok, "{out}");
+        assert_eq!(out, "0\n1\n8\n64\n");
+    }
+}
+
+#[test]
+fn sequence_mutable_callbacks_preserve_panic_and_effect_checks() {
+    for call in [
+        "seq::map_mut(&mut values, |v| -> i64 { panic(\"callback sentinel\"); })",
+        "seq::filter_mut(&mut values, |v| -> bool { panic(\"callback sentinel\"); })",
+        "seq::fold_mut(&mut values, 0, |a, v| -> i64 { panic(\"callback sentinel\"); })",
+    ] {
+        let source = format!(
+            "import std::sequence as seq; fn main() {{ let mut values = [1]; defer {{ if let Some(info) = recover() {{ println(info.message); }} }} {call}; panic(\"callback did not panic\"); }}"
+        );
+        let (out, ok) = compile_and_run(&source);
+        assert!(ok, "{out}");
+        assert_eq!(out, "callback sentinel\n");
+    }
+    for call in [
+        "s::map_mut(&mut values, |v| { println(v); return v; })",
+        "s::filter_mut(&mut values, |v| { println(v); return true; })",
+        "s::fold_mut(&mut values, 0, |a, v| { println(v); return a; })",
+    ] {
+        let source = format!(
+            "import std::sequence as s; @effects(no_io) fn bad() {{ let mut values = [1]; {call}; }} fn main() {{ bad(); }}"
+        );
+        let err = compile_error_stderr(&source);
+        assert!(err.contains("error[") && err.contains("no_io"), "{err}");
+    }
+}
+
+#[test]
+fn sequence_mutable_variants_cannot_upgrade_readonly_inputs() {
+    for call in [
+        "s::map_mut(&mut values, |v| v)",
+        "s::filter_mut(&mut values, |v| true)",
+        "s::fold_mut(&mut values, 0, |a, v| a + v)",
+    ] {
+        let source = format!(
+            "import std::collections::Array; import std::sequence as s; fn bad(values: Array<i64>) {{ {call}; }} fn main() {{ bad([1]); }}"
+        );
+        let err = compile_error_stderr(&source);
+        assert!(err.contains("E0301"), "{err}");
+    }
 }

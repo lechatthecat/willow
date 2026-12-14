@@ -806,6 +806,13 @@ mod tests {
     }
 
     fn assert_compact_loops(source: &str, expected_loops: usize) -> Vec<LoopShape> {
+        // These perspectives pin the general array path. Confined arrays use
+        // rotated/unrolled loops, covered by confined_array_machine_code_scales_with_loop_count.
+        let source = format!(
+            "{} fn observe(xs: Array<i64>) -> i64 {{ return xs.len(); }}",
+            source.replace("let mut i", "observe(values); let mut i")
+        );
+        let source = source.as_str();
         let native_source = format!(
             "{} fn main() {{ probe(); }}",
             source.replace("fn main()", "fn probe()")
@@ -814,7 +821,7 @@ mod tests {
             .iter()
             .flat_map(loop_shapes)
             .collect();
-        assert_eq!(shapes.len(), expected_loops, "{source}");
+        assert_eq!(shapes.len(), expected_loops, "{source}: {shapes:?}");
         let main_shapes: Vec<_> = compiled_named_function(source, "main")
             .iter()
             .flat_map(loop_shapes)
@@ -857,9 +864,9 @@ mod tests {
 
     // The array_read_sum_only phase: inline len/index slow paths
     // and the safepoint runtime calls must all sit outside the hot loop. Per
-    // trip the read loop loads the GC stop flag, the countdown, the owner
-    // from its root slot, the length, the buffer and the element, and stores
-    // only the countdown: the receiver temporaries need no root stores, and
+    // trip the read loop loads the GC stop flag, the owner
+    // from its root slot, the length, the buffer and the element. The poll
+    // countdown stays in a register, so there are no hot stores: the receiver temporaries need no root stores, and
     // the index reuses the length and owner the condition loaded.
     #[test]
     fn array_read_loop_is_contiguous_and_call_free() {
@@ -878,14 +885,14 @@ mod tests {
             2,
         );
         let read = shapes.last().expect("read loop");
-        assert_eq!((read.hot_loads, read.hot_stores), (6, 1));
+        assert_eq!((read.hot_loads, read.hot_stores), (5, 0));
     }
 
     // The array_write_only phase: the store's receiver copy
     // needs no root, and the store reuses the owner, length and buffer the
-    // condition validated. Per trip: the GC stop flag, the countdown, the
-    // owner, the length and the buffer are loaded; the countdown and the
-    // element are stored.
+    // condition validated. Per trip: the GC stop flag, the
+    // owner, the length and the buffer are loaded; only the element is stored.
+    // The poll countdown stays in a register.
     #[test]
     fn array_write_loop_reuses_condition_facts() {
         let shapes = assert_compact_loops(
@@ -901,7 +908,7 @@ mod tests {
             2,
         );
         let write = shapes.last().expect("write loop");
-        assert_eq!((write.hot_loads, write.hot_stores), (5, 2));
+        assert_eq!((write.hot_loads, write.hot_stores), (4, 1));
     }
 
     #[test]

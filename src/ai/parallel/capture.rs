@@ -1082,8 +1082,15 @@ impl Builder<'_, '_> {
             .zip(self.array_lengths.get(&root))
             .is_some_and(|(i, len)| i < *len)
     }
-    fn indexed_access(&self, op: &mut RawOperation, array: &Expr, index: &Expr, write: bool) {
-        self.indexed_root_access(op, self.root(array, false), index, array.span(), write);
+    fn indexed_access(
+        &self,
+        op: &mut RawOperation,
+        array: &Expr,
+        index: &Expr,
+        span: Span,
+        write: bool,
+    ) {
+        self.indexed_root_access(op, self.root(array, false), index, span, write);
     }
     fn indexed_root_access(
         &self,
@@ -1107,7 +1114,7 @@ impl Builder<'_, '_> {
             .entry(owner.index(constant))
             .or_insert_with(|| location(self.path, span));
         if !bounded {
-            self.reason(op, "effect.panic", Certainty::MayConflict, index.span());
+            self.reason(op, "effect.panic", Certainty::MayConflict, span);
         }
     }
     fn fresh(&self, expression: &Expr) -> bool {
@@ -1380,7 +1387,7 @@ impl Builder<'_, '_> {
                 let owner = self.root(&s.array, false);
                 self.expression(op, &s.index);
                 self.expression(op, &s.value);
-                self.indexed_root_access(op, owner, &s.index, s.array.span(), true);
+                self.indexed_root_access(op, owner, &s.index, s.span, true);
             }
             Stmt::FieldAssign(s)
                 if self.checked.is_some()
@@ -2401,7 +2408,7 @@ impl Builder<'_, '_> {
                         .checked
                         .is_some_and(|f| f.reference_arg_modes.contains_key(&e.id()))
                     {
-                        self.indexed_access(op, array, index, false);
+                        self.indexed_access(op, array, index, e.span(), false);
                     } else if !self.bounded_index(array, index) {
                         self.reason(op, "effect.panic", Certainty::MayConflict, e.span());
                     }

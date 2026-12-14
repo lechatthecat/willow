@@ -1137,3 +1137,40 @@ fn source_runtime_names_example() {
     assert!(ok, "{stdout}");
     assert_eq!(stdout, "7\n9\n");
 }
+
+#[test]
+fn imported_generic_reference_debug_keeps_namespace_and_parameter_metadata() {
+    for mode in ["&", "&mut"] {
+        for (import, callee) in [
+            ("import values;", "values::fail"),
+            ("import values as v;", "v::fail"),
+            ("import values::fail;", "fail"),
+        ] {
+            for (value, ty) in [
+                ("1", "i64"),
+                ("true", "bool"),
+                ("\"value\"", "String"),
+                ("[1]", "Array<i64>"),
+            ] {
+                let library =
+                    format!("pub fn fail<T>(x: {mode} T) {{ panic(\"reference sentinel\"); }}");
+                let main = format!(
+                    "{import} fn main() {{ let mut value = {value}; {callee}({mode} value); }}"
+                );
+                let report = panic_report(
+                    &[("values.wi", &library), ("main.wi", &main)],
+                    "reference sentinel",
+                );
+                assert!(
+                    report.contains(&format!("parameter `x` {mode} {ty}")),
+                    "{report}"
+                );
+                assert!(report.contains("fail<"), "{report}");
+                assert!(
+                    !report.contains("$mono$") && !report.contains("<unknown>"),
+                    "{report}"
+                );
+            }
+        }
+    }
+}

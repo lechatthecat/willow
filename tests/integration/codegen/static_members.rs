@@ -584,7 +584,7 @@ fn test_static_prop_12_initializer_type_mismatch_rejected() {
 class C { static x: i64 = true; }
 fn main() {}
 "#,
-        &["error[E0301]"],
+        &["error[E0201]"],
     );
 }
 
@@ -724,7 +724,7 @@ fn main() {
 
 #[test]
 fn test_static_mut_01_i64_reassign() {
-    let (out, ok) = compile_and_run(
+    let (out, ok) = run_static(
         r#"
 class S { pub static mut n: i64 = 1; }
 fn main() {
@@ -739,7 +739,7 @@ fn main() {
 
 #[test]
 fn test_static_mut_02_update_relative_to_self() {
-    let (out, ok) = compile_and_run(
+    let (out, ok) = run_static(
         r#"
 class S { pub static mut n: i64 = 10; }
 fn main() {
@@ -754,7 +754,7 @@ fn main() {
 
 #[test]
 fn test_static_mut_03_string_reassign() {
-    let (out, ok) = compile_and_run(
+    let (out, ok) = run_static(
         r#"
 class S { pub static mut s: String = "a"; }
 fn main() {
@@ -769,7 +769,7 @@ fn main() {
 
 #[test]
 fn test_static_mut_04_bool_reassign() {
-    let (out, ok) = compile_and_run(
+    let (out, ok) = run_static(
         r#"
 class S { pub static mut flag: bool = false; }
 fn main() {
@@ -784,7 +784,7 @@ fn main() {
 
 #[test]
 fn test_static_mut_05_f64_reassign() {
-    let (out, ok) = compile_and_run(
+    let (out, ok) = run_static(
         r#"
 class S { pub static mut r: f64 = 1.0; }
 fn main() {
@@ -799,7 +799,7 @@ fn main() {
 
 #[test]
 fn test_static_mut_06_mutated_by_static_method() {
-    let (out, ok) = compile_and_run(
+    let (out, ok) = run_static(
         r#"
 class S {
     pub static mut n: i64 = 0;
@@ -842,7 +842,7 @@ fn main() {
 
 #[test]
 fn test_static_mut_08_shared_across_calls() {
-    let (out, ok) = compile_and_run(
+    let (out, ok) = run_static(
         r#"
 class S {
     pub static mut n: i64 = 0;
@@ -909,7 +909,7 @@ fn main() { C::x = true; }
 
 #[test]
 fn test_static_mut_13_starts_from_initializer() {
-    let (out, ok) = compile_and_run(
+    let (out, ok) = run_static(
         r#"
 class S { pub static mut n: i64 = 99; }
 fn main() { println(S::n); }
@@ -921,7 +921,7 @@ fn main() { println(S::n); }
 
 #[test]
 fn test_static_mut_14_two_props_independent() {
-    let (out, ok) = compile_and_run(
+    let (out, ok) = run_static(
         r#"
 class S {
     pub static mut a: i64 = 0;
@@ -941,7 +941,7 @@ fn main() {
 
 #[test]
 fn test_static_mut_15_i64_reassign_gc_stress() {
-    let (out, ok) = compile_and_run_gc_stress(
+    let (out, ok) = run_static_gc_stress(
         r#"
 class S { pub static mut n: i64 = 0; }
 fn main() {
@@ -959,7 +959,7 @@ fn main() {
 fn test_static_mut_16_string_reassign_gc_stress() {
     // The slot is a permanent GC root, so the reassigned String stays live and
     // the old one becomes collectible — must be safe under GC stress.
-    let (out, ok) = compile_and_run_gc_stress(
+    let (out, ok) = run_static_gc_stress(
         r#"
 class S { pub static mut s: String = "old"; }
 fn main() {
@@ -974,7 +974,7 @@ fn main() {
 
 #[test]
 fn test_static_mut_17_string_many_reassigns_gc_stress() {
-    let (out, ok) = compile_and_run_gc_stress(
+    let (out, ok) = run_static_gc_stress(
         r#"
 class S {
     pub static mut s: String = "0";
@@ -994,7 +994,7 @@ fn main() {
 
 #[test]
 fn test_static_mut_18_read_from_other_class() {
-    let (out, ok) = compile_and_run(
+    let (out, ok) = run_static(
         r#"
 class State { pub static mut n: i64 = 0; }
 class Reader {
@@ -1012,7 +1012,7 @@ fn main() {
 
 #[test]
 fn test_static_mut_19_bool_toggled_in_loop() {
-    let (out, ok) = compile_and_run(
+    let (out, ok) = run_static(
         r#"
 class S { pub static mut n: i64 = 0; }
 fn main() {
@@ -1183,7 +1183,7 @@ fn main() { println(Child::doubled()); }
 
 #[test]
 fn test_static_s4_10_inherited_static_mut_assignable_via_subclass() {
-    let (out, ok) = compile_and_run(
+    let (out, ok) = run_static(
         r#"
 open class Base { pub static mut n: i64 = 0; }
 class Child extends Base {}
@@ -1407,4 +1407,15 @@ fn inherited_static_method_calls_preserve_rejections() {
         "open class Base { static fn secret() {} } class Child extends Base { pub static fn bad() { Self::secret(); } } fn main() {}",
     );
     assert!(stderr.contains("error[E0402]"), "{stderr}");
+}
+
+// Mutable-static execution uses its documented single-worker mode.
+fn run_static(source: &str) -> (String, bool) {
+    compile_and_run_with_env(source, &[("WILLOW_WORKERS", "1")])
+}
+fn run_static_gc_stress(source: &str) -> (String, bool) {
+    compile_and_run_with_env(
+        source,
+        &[("WILLOW_WORKERS", "1"), ("WILLOW_GC_STRESS", "alloc")],
+    )
 }

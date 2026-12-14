@@ -665,7 +665,7 @@ fn static_frozen_array_freeze_hint_perspectives() {
         assert!(parse.is_empty(), "{name}: {parse:?}");
         let mut checker = TypeChecker::new();
         checker.check_program(&program);
-        let mismatch = checker.errors.iter().find(|d| d.code == ErrorCode::E0301);
+        let mismatch = checker.errors.iter().find(|d| d.code == ErrorCode::E0201);
         assert_eq!(
             mismatch.is_some_and(|d| d.helps.iter().any(|h| h.contains(".freeze()"))),
             hint,
@@ -701,7 +701,7 @@ fn static_frozen_array_freeze_hint_scales_per_initializer() {
         let mut checker = TypeChecker::new();
         checker.check_program(&program);
         assert_eq!(checker.errors.len(), count);
-        assert!(checker.errors.iter().all(|d| d.code == ErrorCode::E0301
+        assert!(checker.errors.iter().all(|d| d.code == ErrorCode::E0201
             && d.helps.len() == 1
             && d.helps[0].contains(".freeze()")));
         eprintln!("initializers={count} diagnostics={count} hints={count}");

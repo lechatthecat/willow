@@ -22,3 +22,25 @@ pub fn fold<T, A>(values: Array<T>, initial: A, combine: fn(A, T) -> A) -> A {
     for value in values { result = combine(result, value); }
     return result;
 }
+
+// Explicit writable access permits callbacks to use mutable reference elements.
+// As above, callbacks must not structurally mutate values during iteration.
+pub fn map_mut<T, U>(values: &mut Array<T>, transform: fn(T) -> U) -> Array<U> {
+    let result: Array<U> = [];
+    for value in values { result.push(transform(value)); }
+    return result;
+}
+
+pub fn filter_mut<T>(values: &mut Array<T>, predicate: fn(T) -> bool) -> Array<T> {
+    let result: Array<T> = [];
+    for value in values {
+        if predicate(value) { result.push(value); }
+    }
+    return result;
+}
+
+pub fn fold_mut<T, A>(values: &mut Array<T>, initial: A, combine: fn(A, T) -> A) -> A {
+    let mut result = initial;
+    for value in values { result = combine(result, value); }
+    return result;
+}

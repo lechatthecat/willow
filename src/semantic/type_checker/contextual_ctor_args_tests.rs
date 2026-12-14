@@ -494,7 +494,7 @@ fn contextual_new_rejects_invalid_construction() {
         );
         if name == "no context" || name == "different class" {
             assert!(
-                errors.iter().any(|error| error.code == ErrorCode::E0201
+                errors.iter().any(|error| error.code == ErrorCode::E1001
                     && error
                         .helps
                         .iter()

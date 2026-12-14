@@ -299,12 +299,12 @@ fn scalar_widths_generic_storage_arrays_references_tasks_and_channels() {
  let values: Array<{ty}> = [{low}, value]; values.push(value);
  println(values.len()); println(values.pop());
  let sliced = values.slice(0, 2); println(sliced[0]); println(sliced[1]);
- set_{ty}(&values[0]); println(values[0]); println(values[1]);
+ set_{ty}(&mut values[0]); println(values[0]); println(values[1]);
  let frozen = values.freeze(); println(frozen[0]);
  let fixed: [{ty}; 2] = [{low}, {high}]; println(fixed[1]);
  let captured = || value; println(captured());
  let callable = pass_{ty}; println(callable(value));
- let mut mutable: {ty} = {low}; set_{ty}(&mutable); println(mutable);
+ let mut mutable: {ty} = {low}; set_{ty}(&mut mutable); println(mutable);
  let channel = Channel<{ty}>::with_capacity(1); channel.send(value); println(channel.recv());
  println(task_{ty}(value)); gc_collect(); println(values[1]);
  println(match value {{ {high} => true, _ => false }});

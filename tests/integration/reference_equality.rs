@@ -159,7 +159,7 @@ rejected!(
     ref_eq_20_arrays_have_no_equality,
     r#"fn main() { let a = [1, 2]; let b = a; println(a == b); }"#,
     &[
-        "error[E0201]",
+        "error[E0202]",
         "`Array<i64>` does not support `==`",
         "reference identity",
     ]
@@ -168,14 +168,14 @@ rejected!(
 rejected!(
     ref_eq_21_payload_enums_have_no_equality,
     r#"enum Shape { Dot(i64), Empty } fn main() { let a = Shape::Dot(1); println(a != Shape::Empty); }"#,
-    &["error[E0201]", "`Shape` does not support `!=`"]
+    &["error[E0202]", "`Shape` does not support `!=`"]
 );
 
 rejected!(
     ref_eq_22_result_has_no_equality,
     r#"fn main() { let a: Result<i64, String> = Result::Ok(1); println(a == a); }"#,
     &[
-        "error[E0201]",
+        "error[E0202]",
         "`Result<i64, String>` does not support `==`"
     ]
 );
@@ -183,17 +183,17 @@ rejected!(
 rejected!(
     ref_eq_23_function_values_have_no_equality,
     r#"fn f() -> i64 { return 1; } fn main() { let a = f; println(a == a); }"#,
-    &["error[E0201]", "`fn() -> i64` does not support `==`"]
+    &["error[E0202]", "`fn() -> i64` does not support `==`"]
 );
 
 rejected!(
     ref_eq_24_void_has_no_equality,
     r#"fn f() {} fn main() { println(f() == f()); }"#,
-    &["error[E0201]", "`void` does not support `==`"]
+    &["error[E0202]", "`void` does not support `==`"]
 );
 
 rejected!(
     ref_eq_25_option_keeps_its_specific_diagnostic,
     r#"fn main() { let a: Option<i64> = Some(1); println(a == a); }"#,
-    &["error[E0201]", "`Option<T>` does not support `==`"]
+    &["error[E0202]", "`Option<T>` does not support `==`"]
 );

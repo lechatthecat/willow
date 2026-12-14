@@ -203,21 +203,29 @@ fn production_rust_files_stay_within_limit() {
     files.extend(roots.iter().cloned());
     let mut graph = HashMap::new();
     let mut lines = HashMap::new();
-    for file in &files {
-        let source = std::fs::read_to_string(file).unwrap();
+    // Explicit module paths can leave src/, including build-script helpers.
+    // Traverse those edges too, so every reachable production file is measured.
+    let mut pending: Vec<_> = files.iter().cloned().collect();
+    while let Some(file) = pending.pop() {
+        let source = std::fs::read_to_string(&file).unwrap();
         lines.insert(file.clone(), source.lines().count());
         let syntax = syn::parse_file(&source).unwrap_or_else(|error| {
             panic!("{}: {error}", file.display());
         });
         let parent = file.parent().unwrap();
-        let directory = if roots.contains(file) || file.ends_with("mod.rs") {
+        let directory = if roots.contains(&file) || file.ends_with("mod.rs") {
             parent.to_path_buf()
         } else {
             file.with_extension("")
         };
         let mut edges = Vec::new();
         module_edges(&syntax.items, &directory, parent, false, &mut edges);
-        graph.insert(file.clone(), edges);
+        for (path, _) in &edges {
+            if files.insert(path.clone()) {
+                pending.push(path.clone());
+            }
+        }
+        graph.insert(file, edges);
     }
     let mut exceptions: HashMap<_, _> = ALLOWLIST.iter().copied().collect();
     assert_eq!(exceptions.len(), ALLOWLIST.len(), "duplicate exception");

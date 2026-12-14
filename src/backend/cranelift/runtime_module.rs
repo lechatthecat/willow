@@ -248,6 +248,26 @@ impl RuntimeObjectModule {
         builder.finalize(self.inner.target_config());
         self.optional.insert(id, function);
         self.preserving_calls.insert((runtime, tlab, constant), id);
+        if *crate::diagnostic_settings::PANIC_DEPTH_LOAD_LOG {
+            let adapter = self
+                .inner
+                .declarations()
+                .get_function_decl(id)
+                .name
+                .as_deref()
+                .expect("adapter name");
+            let target = self
+                .inner
+                .declarations()
+                .get_function_decl(runtime)
+                .name
+                .as_deref()
+                .expect("runtime name");
+            eprintln!(
+                "[runtime-adapter]{}",
+                serde_json::to_string(&(adapter, target)).expect("adapter names")
+            );
+        }
         Ok(id)
     }
 
@@ -308,6 +328,9 @@ impl RuntimeObjectModule {
             debug.instrument(&mut context.func);
         }
         self.inner.define_function(id, context)?;
+        if *crate::diagnostic_settings::PANIC_DEPTH_LOAD_LOG {
+            super::call_audit::log_calls(&self.inner, id, &context.func);
+        }
         if let Some(debug) = &mut self.debug {
             debug.collect(id, context, self.inner.isa());
         }

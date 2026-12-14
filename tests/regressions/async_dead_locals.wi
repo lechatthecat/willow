@@ -9,7 +9,7 @@ class Number implements Value {
     pub fn get(self) -> i64 { return self.value; }
 }
 
-fn total(values: Array<Value>) -> i64 {
+fn total(values: &mut Array<Value>) -> i64 {
     let mut result = 0;
     for value in values { result = result + value.get(); }
     return result;
@@ -85,8 +85,8 @@ fn main() {
     let skipped = false && never_called();
     match true { _ if false => { sleep(0); callback(0); }, _ => {} }
     callback(0);
-    let values: Array<Value> = [new Number(19), new Number(23)];
-    let answer = total(values);
+    let mut values: Array<Value> = [new Number(19), new Number(23)];
+    let answer = total(&mut values);
     // `values` is dead here; only the scalar answer crosses this await.
     sleep(0);
     println(answer);

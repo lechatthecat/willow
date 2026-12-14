@@ -178,11 +178,15 @@ perspective!(
     r#"class Holder { pub pair: Result<i64, bool>; pub text: String; } fn main() { let h = new Holder(Ok(79), "kept" + "!"); gc_minor_collect(); gc_collect(); println(h.pair.unwrap()); println(h.text); }"#,
     "79\nkept!\n"
 );
-perspective!(
-    pair_32_static_pair,
-    "class Store { pub static mut value: Option<i64> = Some(83); } fn main() { println(Store::value.unwrap()); Store::value = None; gc_collect(); println(Store::value.is_none()); Store::value = Some(89); println(Store::value.unwrap()); }",
-    "83\ntrue\n89\n"
-);
+#[test]
+fn pair_32_static_pair() {
+    let (out, ok) = compile_and_run_with_env(
+        "class Store { pub static mut value: Option<i64> = Some(83); } fn main() { println(Store::value.unwrap()); Store::value = None; gc_collect(); println(Store::value.is_none()); Store::value = Some(89); println(Store::value.unwrap()); }",
+        &[("WILLOW_WORKERS", "1")],
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "83\ntrue\n89\n");
+}
 perspective!(
     pair_33_enum_pair_before_reference,
     r#"enum Packet { Data(Option<i64>, String), Empty } fn main() { let value = Packet::Data(Option::Some(97), "kept" + "!"); gc_minor_collect(); gc_collect(); match value { Packet::Data(n, s) => { println(n.unwrap()); println(s); }, Packet::Empty => println("empty") } }"#,

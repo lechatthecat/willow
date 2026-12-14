@@ -49,8 +49,18 @@ const LIR_LOG: [(&str, &str); 1] = [("WILLOW_LIR_LOG", "1")];
 /// `expected` must come out of all three configurations, and `functions` must
 /// each be named in the walker's selection log.
 fn assert_arm_control_flow(source: &str, expected: &str, functions: &[&str]) {
+    assert_arm_control_flow_under(source, expected, functions, &[]);
+}
+
+fn assert_arm_control_flow_under(
+    source: &str,
+    expected: &str,
+    functions: &[&str],
+    run_env: &[(&str, &str)],
+) {
     for env in [&PLAIN[..], &STRESS[..]] {
-        let (out, ok) = compile_and_run_with_env(source, env);
+        let env = [env, run_env].concat();
+        let (out, ok) = compile_and_run_with_env(source, &env);
         assert!(ok, "run failed under {env:?}: {out}");
         assert_eq!(out, expected, "wrong output under {env:?}");
     }
@@ -794,22 +804,23 @@ fn arm_flow_29_a_for_inside_an_arm() {
 //     HIR-island dispatcher with another copy of each rule.
 #[test]
 fn arm_flow_30_array_and_static_stores_inside_an_arm() {
-    assert_arm_control_flow(
+    assert_arm_control_flow_under(
         &format!(
             "import std::collections::Array;\n\
              {SHAPE}\
              class State {{ pub static mut total: i64 = 0; }}\n\
-             fn update(s: Shape, values: Array<i64>) -> i64 {{\n\
+             fn update(s: Shape, values: &mut Array<i64>) -> i64 {{\n\
              \x20   match s {{\n\
              \x20       Shape::Square(value) => {{ values[0] = value; State::total = value + 1; }}\n\
              \x20       Shape::Circle(r) => {{ values[0] = r; State::total = r; }}\n\
              \x20   }}\n\
              \x20   return values[0] + State::total;\n\
              }}\n\
-             fn main() {{ println(update(Shape::Square(4), [0])); }}\n"
+             fn main() {{ let mut values = [0]; println(update(Shape::Square(4), &mut values)); }}\n"
         ),
         "9\n",
         &["update", "main"],
+        &[("WILLOW_WORKERS", "1")],
     );
 }
 

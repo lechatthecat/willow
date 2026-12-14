@@ -1645,9 +1645,12 @@ mod tests {
     #[test]
     fn no_alloc_storage_lowering_paths() {
         for (source, allocation) in [
-            ("fn f(a:Array<I>,v:I) { a[0]=v; }", true),
-            ("fn f(a:Array<Option<i64>>,v:Option<i64>) { a[0]=v; }", true),
-            ("fn f(a:Array<i64>,v:i64) { a[0]=v; }", false),
+            ("fn f(a:&mut Array<I>,v:I) { a[0]=v; }", true),
+            (
+                "fn f(a:&mut Array<Option<i64>>,v:Option<i64>) { a[0]=v; }",
+                true,
+            ),
+            ("fn f(a:&mut Array<i64>,v:i64) { a[0]=v; }", false),
             (
                 "fn f(a:Map<Option<i64>,i64>,v:Option<i64>) { a.contains(v); }",
                 true,

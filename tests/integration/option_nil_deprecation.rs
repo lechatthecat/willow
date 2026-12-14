@@ -5,7 +5,7 @@ use super::support::*;
 fn removal_error(source: &str) -> String {
     let (ok, stderr) = compile_with_compiler_env(source, &[]);
     assert!(!ok, "source `nil` must be rejected: {stderr}");
-    assert!(stderr.contains("error[E0201]"), "{stderr}");
+    assert!(stderr.contains("error[E0102]"), "{stderr}");
     assert!(stderr.contains("`nil` has been removed"), "{stderr}");
     assert!(
         stderr.contains("help: replace `nil` with `None`"),

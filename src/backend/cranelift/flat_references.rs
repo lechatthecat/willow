@@ -176,7 +176,11 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let mut interface = false;
         if let Some(owner) = callee.owner_type() {
             interface = self.classes.is_interface(&owner);
-            if interface {
+            if let Some(prefix) = self.known_modules.linker_prefix(&owner.to_string()) {
+                // Qualified free calls carry their namespace in this LIR identity.
+                // Resolve their parameter metadata without class dispatch.
+                symbol = module_item_symbol(prefix, callee.name().as_ref());
+            } else if interface {
                 user_callee = callee.name().to_string();
             } else if callee.name().as_ref() == "init" {
                 // Constructors are statically selected, including super.init;

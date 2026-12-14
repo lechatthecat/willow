@@ -69,6 +69,7 @@ struct SlotTarget {
 mod ast_passes;
 mod async_codegen;
 mod block_layout;
+mod call_audit;
 mod class_view;
 mod suspension_plan;
 use class_view::ClassView;

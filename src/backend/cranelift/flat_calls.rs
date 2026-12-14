@@ -105,11 +105,15 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         } else {
             self.emit_callstack_push(method, span)
         };
-        // Frame-backed receivers need a root until the callee roots `self`;
-        // nothing between here and the call allocates, and the caller never
-        // reuses `self_ptr` afterwards, so the referent may move.
-        let receiver_roots = usize::from(!receiver_rooted);
-        if !receiver_rooted {
+        // A direct native leaf cannot collect. Reuse the once-per-body proof;
+        // frame initialization and unresolved dispatch still require a root.
+        let direct_leaf = !frame_entry
+            && virtual_slot.is_none()
+            && self
+                .interface_leaf_methods
+                .contains(&self.func_ids.scope().lookup_id(mangled));
+        let receiver_roots = usize::from(!receiver_rooted && !direct_leaf);
+        if receiver_roots != 0 {
             self.emit_push_call_root(self_ptr);
         }
         // An indirect call cannot be cleared by one implementation's summary:

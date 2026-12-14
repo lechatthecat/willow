@@ -203,7 +203,7 @@ fn task_start_cli_rejects_non_sync_argument_to_spawn() {
     );
     let out = f.run(&["check", "."]);
     assert!(!out.status.success());
-    assert!(text(&out).contains("E2402"), "{}", text(&out));
+    assert!(text(&out).contains("E2408"), "{}", text(&out));
 }
 
 // Effects attribute the task start to the `spawn` keyword, impact reaches
