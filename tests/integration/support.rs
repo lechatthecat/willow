@@ -477,6 +477,25 @@ pub(super) fn compile_and_run_gc_stress_mode(source: &str, mode: &str) -> (Strin
 /// stable; on binary failure it is stdout followed by stderr, so the runtime
 /// diagnostic is visible in the test failure.
 pub(super) fn compile_and_run_with_env(source: &str, env: &[(&str, &str)]) -> (String, bool) {
+    compile_and_run_with_args_env(source, &[], env)
+}
+
+/// Release build with `env` set for both the compiler and the program. Debug
+/// builds keep source bindings rooted until their scope ends for debuggers, so
+/// last-use release is observable only without debug information.
+#[allow(dead_code, reason = "Used by the GC-stress lifetime test binary")]
+pub(super) fn compile_and_run_release_with_env(
+    source: &str,
+    env: &[(&str, &str)],
+) -> (String, bool) {
+    compile_and_run_with_args_env(source, &["--release"], env)
+}
+
+fn compile_and_run_with_args_env(
+    source: &str,
+    build_args: &[&str],
+    env: &[(&str, &str)],
+) -> (String, bool) {
     let id = unique_test_id();
     let src_path = temp_path(format!("willow_env_test_{}.wi", id));
     let bin_path = temp_path(format!("willow_env_test_{}", id));
@@ -485,7 +504,9 @@ pub(super) fn compile_and_run_with_env(source: &str, env: &[(&str, &str)]) -> (S
 
     let compiler = env!("CARGO_BIN_EXE_willow");
     let mut compiler_cmd = Command::new(compiler);
-    compiler_cmd.args(["build", &src_path, "-o", &bin_path]);
+    compiler_cmd
+        .args(["build", &src_path, "-o", &bin_path])
+        .args(build_args);
     for (key, value) in env {
         compiler_cmd.env(key, value);
     }

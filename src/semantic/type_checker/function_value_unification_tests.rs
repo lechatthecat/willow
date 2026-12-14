@@ -115,7 +115,7 @@ fn only_task_local_function_values_are_kept_from_other_tasks() {
         "{DECLS}\n{stage_task}\nfn keep() {{ let mut n = 0; let s = new Stage(|x: i64| {{ n = n + x; return n; }}); }}\nfn main() {{ println((spawn use_stage(new Stage(inc))).join()); }}"
     ));
     assert!(
-        errors.iter().any(|e| e.code == ErrorCode::E2402
+        errors.iter().any(|e| e.code == ErrorCode::E2408
             && e.helps
                 .iter()
                 .any(|h| h.contains("every value the program stores"))),
@@ -131,7 +131,7 @@ fn a_mutable_container_of_shareable_values_does_not_widen_in_place() {
         "{DECLS}\nfn main() {{ let fs = [inc]; let mut n = 0; fs.push(|x: i64| {{ n += x; return n; }}); println((spawn run_all(fs, 1)).join()); }}"
     ));
     assert!(
-        errors.iter().any(|e| e.code == ErrorCode::E2402),
+        errors.iter().any(|e| e.code == ErrorCode::E2408),
         "{errors:?}"
     );
     // An already shareable container must still never widen in place. These

@@ -94,7 +94,11 @@ pub(super) unsafe fn publish_owner_frame(frame: *mut c_void, scope: Option<&Arc<
     }
     let target = components.spawn_target();
     let id = target.reserve_task_id();
-    drive::require_static_mut_task_start(id);
+    // A synchronous root (no scope) blocks its caller until it completes, as
+    // the inline call it replaces did; it starts no concurrent task.
+    if scope.is_some() {
+        drive::require_static_mut_task_start(components.begin_task_start());
+    }
     let runtime = crate::runtime::current();
     let mut root = task_api::PendingSpawnRoot::new(runtime, frame.cast());
     // SAFETY: the initialized compiler prefix reserves this task identity slot.

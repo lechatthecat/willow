@@ -1625,10 +1625,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let roots: Vec<Root> = locals
             .iter()
             .filter_map(|local| function.locals.get(local.0 as usize))
-            // A debugger can observe a source binding after its last language
-            // use. Retain its real root until frame destruction in debug mode;
-            // lexical DWARF ranges still hide bindings outside their scope.
-            .filter(|local| self.module.debug.is_none() || !local.is_debug_binding())
             .filter_map(|local| match self.locals.vars.get(local.name.as_str()) {
                 Some(VarStorage::Stack { slot, ty })
                     if local.is_gc_owner() || is_gc_managed(ty, self.enum_infos) =>

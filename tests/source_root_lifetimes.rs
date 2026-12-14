@@ -181,7 +181,10 @@ fn main() {{
 }}
 "#
         );
-        let (output, ok) = support::compile_and_run_with_env(&source, &[("WILLOW_WORKERS", "1")]);
+        // Debug builds keep parameters readable by a debugger for the whole
+        // body, so last-use release is a release-build property.
+        let (output, ok) =
+            support::compile_and_run_release_with_env(&source, &[("WILLOW_WORKERS", "1")]);
         assert!(ok, "{output}");
         let expected = if read { "1048576\ntrue\n" } else { "true\n" };
         assert_eq!(output, expected, "{call} / {use_value}");

@@ -300,6 +300,6 @@ fn range_value_p16_non_i64_bound_is_error() {
 fn range_value_p17_unknown_field_is_error() {
     assert_compile_error_contains(
         "fn main() { let r = 0..5; println(r.middle); }",
-        &["error[E0201]", "has no field `middle`"],
+        &["error[E0350]", "has no field `middle`"],
     );
 }

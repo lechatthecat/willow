@@ -172,7 +172,7 @@ fn method_call_on_a_primitive_points_to_the_function() {
         ),
     ] {
         let error = single(body);
-        assert_eq!(error.code, ErrorCode::E0201, "{name}: {error:?}");
+        assert_eq!(error.code, ErrorCode::E0350, "{name}: {error:?}");
         let helps = error.helps.join("\n");
         assert!(helps.contains(help), "{name}: {helps}");
         assert!(helps.contains("available methods"), "{name}: {helps}");

@@ -63,6 +63,8 @@ pub(super) struct Checked {
     pub immutable_types: Arc<HashMap<Type, bool>>,
     pub builtin_calls:
         Arc<crate::id_collections::IdMap<ExprId, crate::semantic::intrinsics::Intrinsic>>,
+    /// Calls to std builtins whose runtime catalog entry performs external I/O.
+    pub io_calls: Arc<crate::id_collections::IdSet<ExprId>>,
     pub expression_types: Arc<crate::id_collections::IdMap<ExprId, Type>>,
     /// None means proven provenance; Some(span) identifies a whole-body blocker.
     pub array_loans: Arc<crate::id_collections::IdMap<ExprId, Option<crate::diagnostics::Span>>>,
@@ -379,6 +381,24 @@ fn capture_expression_facts(
     Arc::new(calls)
 }
 
+/// One pass over the module's resolved calls. Std I/O functions are not value
+/// intrinsics, so their catalog effects classify them as external I/O.
+fn io_calls(
+    declarations: &crate::compiler_db::CheckedUnit,
+) -> crate::id_collections::IdSet<ExprId> {
+    declarations
+        .analysis_calls
+        .iter()
+        .filter(|(_, target)| {
+            target
+                .as_ref()
+                .and_then(crate::semantic::intrinsics::builtin_target_effects)
+                .is_some_and(|effects| effects.intersects(Effects::MAY_IO))
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 pub(super) fn capture(
     frontend: &Frontend,
     snapshot: &Snapshot,
@@ -462,6 +482,7 @@ pub(super) fn capture(
             &mut immutable,
             &mut finite_intrinsics,
         );
+        let io_calls = Arc::new(io_calls(&declarations));
         visit_return_types(&program, |ty| {
             purity::immutable_type(&declarations.symbols, ty, &mut immutable);
         });
@@ -534,6 +555,7 @@ pub(super) fn capture(
                     reference_arg_modes: Arc::clone(&reference_arg_modes),
                     expression_types: Arc::clone(&checked_types),
                     builtin_calls: Arc::clone(&builtin_calls),
+                    io_calls: Arc::clone(&io_calls),
                 },
             );
         };
@@ -585,7 +607,9 @@ pub(super) fn capture(
 #[cfg(test)]
 fn assert_fact_work(snapshot: &Snapshot, visits: usize) {
     let edges: usize = snapshot.functions.iter().map(|f| f.callees.len()).sum();
-    assert!(visits <= 6 * snapshot.functions.len() + 10 * edges);
+    // Each of the six peels visits every function once and every call edge
+    // at most twice: once when indexing targets, once when releasing a caller.
+    assert!(visits <= 6 * snapshot.functions.len() + 12 * edges);
     eprintln!(
         "checked functions={} edges={edges} graph_visits={visits}",
         snapshot.functions.len()
@@ -670,6 +694,7 @@ fn finish_facts(
                     reference_arg_modes: Default::default(),
                     expression_types: Default::default(),
                     builtin_calls: Default::default(),
+                    io_calls: Default::default(),
                 },
             );
         }

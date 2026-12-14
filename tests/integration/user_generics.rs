@@ -1435,8 +1435,8 @@ fn generic_variant_context_rejects_concrete_void_payload() {
 #[test]
 fn generic_parameter_method_diagnostics_specializations() {
     let declarations = [
-        "pub fn bad<T>(xs: Array<T>) -> T { return xs.pop().unwrap(); }",
-        "pub class Bad<T> { pub xs: Array<T>; pub fn get(self) -> T { return self.xs.pop().unwrap(); } }",
+        "fn first<T>(xs: Array<T>) -> T { return xs[0]; } pub fn bad<T>(xs: Array<T>) -> T { return first(xs).unwrap(); }",
+        "fn first<T>(xs: Array<T>) -> T { return xs[0]; } pub class Bad<T> { pub xs: Array<T>; pub fn get(self) -> T { return first(self.xs).unwrap(); } }",
     ];
     for (index, declaration) in declarations.iter().enumerate() {
         for imported in [false, true] {
@@ -1467,7 +1467,7 @@ fn generic_parameter_method_diagnostics_specializations() {
                 } else {
                     compile_error_stderr(&source)
                 };
-                assert_eq!(stderr.matches("error[E0201]").count(), 1, "{stderr}");
+                assert_eq!(stderr.matches("error[E0350]").count(), 1, "{stderr}");
                 assert!(
                     stderr.contains("type parameter `T` has no method `unwrap`"),
                     "{stderr}"
@@ -1477,7 +1477,6 @@ fn generic_parameter_method_diagnostics_specializations() {
                     "{stderr}"
                 );
                 assert!(stderr.contains("aborting due to 1 error(s)"), "{stderr}");
-                assert!(!stderr.contains("error[E0350]"), "{stderr}");
                 assert!(
                     !stderr.contains("no method `unwrap` on type `i64`"),
                     "{stderr}"
@@ -1545,7 +1544,7 @@ fn generic_parameter_method_diagnostics_distinct_errors_preserved() {
     let stderr = compile_error_stderr(
         "fn bad<T,U>(x: T, y: U) { x.missing(); y.missing(); } fn main() { bad(1, true); bad(2.0, false); unknown(); }",
     );
-    assert_eq!(stderr.matches("error[E0201]").count(), 2, "{stderr}");
+    assert_eq!(stderr.matches("error[E0350]").count(), 3, "{stderr}");
     assert!(
         stderr.contains("type parameter `T` has no method `missing`"),
         "{stderr}"

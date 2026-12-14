@@ -945,23 +945,26 @@ mod source_forwarding_tests {
         let body =
             "let index = self.__abi_len(); self.__abi_resize(index + 1); self[index] = value;";
         for (declaration, expected) in [
-            (format!("pub fn append(value: T) {{ {body} }}"), true),
-            (
-                format!("pub fn push(value: T) {{ {} }}", body.replace("+ 1", "+ 2")),
-                false,
-            ),
-            (
-                format!("pub fn push(value: T) {{ println(1); {body} }}"),
-                false,
-            ),
-            (
-                format!("pub fn push(value: T) {{ yield(); {body} }}"),
-                false,
-            ),
-            (format!("pub fn push(value: i64) {{ {body} }}"), false),
+            (format!("pub fn append(self, value: T) {{ {body} }}"), true),
             (
                 format!(
-                    "pub fn push(value: T) {{ {} }}",
+                    "pub fn push(self, value: T) {{ {} }}",
+                    body.replace("+ 1", "+ 2")
+                ),
+                false,
+            ),
+            (
+                format!("pub fn push(self, value: T) {{ println(1); {body} }}"),
+                false,
+            ),
+            (
+                format!("pub fn push(self, value: T) {{ yield(); {body} }}"),
+                false,
+            ),
+            (format!("pub fn push(self, value: i64) {{ {body} }}"), false),
+            (
+                format!(
+                    "pub fn push(self, value: T) {{ {} }}",
                     body.replace("let index", "let mut index")
                 ),
                 false,

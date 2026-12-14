@@ -583,7 +583,7 @@ impl Parser {
         };
         if variant.is_some() {
             self.default_import_usage.restore(scope);
-            return Err(self.err(ErrorCode::E0102, "lock accepts invariants, not a variant"));
+            return Err(self.err_structural("lock accepts invariants, not a variant"));
         }
         let result = self.parse_block();
         self.default_import_usage.restore(scope);

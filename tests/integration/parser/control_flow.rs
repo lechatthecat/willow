@@ -798,12 +798,13 @@ fn main() {
         assert!(ok, "{out}");
         assert_eq!(out, expected);
     }
-    for source in [
-        "fn main() { println(\"x\".len(1)); }",
-        "fn main() { println(1.len()); }",
-        "fn main() { let s: String = \"x\".len(); }",
+    for (source, code) in [
+        ("fn main() { println(\"x\".len(1)); }", "E0201"),
+        ("fn main() { println(1.len()); }", "E0350"),
+        ("fn main() { let s: String = \"x\".len(); }", "E0201"),
     ] {
-        assert!(compile_error_stderr(source).contains("E0201"));
+        let stderr = compile_error_stderr(source);
+        assert!(stderr.contains(code), "{source}: {stderr}");
     }
 }
 

@@ -353,7 +353,7 @@ fn main() {
     m.clear();
 }
 "#,
-        &["error[E0201]", "no method `clear` on type `Map<"],
+        &["error[E0350]", "no method `clear` on type `Map<"],
     );
 }
 

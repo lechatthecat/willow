@@ -10,7 +10,9 @@ import preds::Named;
 import items::Item;
 import items::Tag;
 
-fn count(ps: Array<Pred<Item>>, x: Item) -> i64 {
+// Interface calls on elements need a mutable array: the checker cannot prove
+// a dynamic dispatch only reads a read-only array argument.
+fn count(ps: &mut Array<Pred<Item>>, x: Item) -> i64 {
     let mut n = 0;
     for p in ps {
         if p.test(x) {
@@ -23,7 +25,8 @@ fn count(ps: Array<Pred<Item>>, x: Item) -> i64 {
 fn main() {
     let q: Pred<Item> = new Big();
     println(q.test(new Item(7)));                          // true
-    println(count([new Big(), new Small()], new Item(9)));  // 1
+    let mut ps: Array<Pred<Item>> = [new Big(), new Small()];
+    println(count(&mut ps, new Item(9)));                  // 1
     let t: Pred<Tag> = new Named();
     println(t.test(new Tag("ok")));                        // true
 }

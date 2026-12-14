@@ -14,9 +14,14 @@ impl Builder<'_, '_> {
         let lengths = self.array_lengths.clone();
         let escaped = self.escaped_roots.clone();
         let captured = self.captured_bindings.clone();
+        // The index is lexical-scope work with its own budget, accounted
+        // like `scopes` so the summary capture keeps its separate bound.
+        let before = (self.work.statements, self.work.expressions);
         self.scope_mode = true;
         self.loop_hazards = self.loop_events(block);
         self.scope_mode = false;
+        self.work.scoped_statements += self.work.statements - before.0;
+        self.work.scoped_expressions += self.work.expressions - before.1;
         self.statements = 0;
         self.expressions = 0;
         self.roots = roots;

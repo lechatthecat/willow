@@ -1168,7 +1168,10 @@ fn main() {
     println(gc_promoted_objects() - promotions);
 }
 "#;
-    assert_project_output(source, "42\ntrue\n0\n");
+    // Debug builds keep `p` readable by a debugger until its scope ends.
+    let (out, ok) = compile_and_run_release(source);
+    assert!(ok, "release run failed: {out}");
+    assert_eq!(out, "42\ntrue\n0\n");
 }
 
 #[test]

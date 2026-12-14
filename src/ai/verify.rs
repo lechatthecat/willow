@@ -1620,11 +1620,7 @@ impl Baseline {
                     .filter(|d| d.code == "E2604")
                     .cloned()
                     .collect(),
-                newly_invalid_joins: added
-                    .iter()
-                    .filter(|d| d.code == "E0201" && d.invalid_join)
-                    .cloned()
-                    .collect(),
+                newly_invalid_joins: added.iter().filter(|d| d.invalid_join).cloned().collect(),
             },
             affected_callers: reached.difference(&seeds).cloned().collect(),
             diagnostics: Delta { added, removed },

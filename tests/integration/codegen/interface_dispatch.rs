@@ -93,11 +93,12 @@ fn main() { println(announce(new Rect(2, 5))); }
 
 #[test]
 fn lir_diff_k29_array_element_receiver_in_a_loop() {
-    // Every element is a box; the receiver is re-loaded each iteration.
+    // Every element is a box; the receiver is re-loaded each iteration. A
+    // dynamic call cannot be proven read-only, so the array is `&mut`.
     assert_program_output(
         &dispatch_source(
             r#"
-fn total(xs: Array<Shape>) -> i64 {
+fn total(xs: &mut Array<Shape>) -> i64 {
     let mut i = 0;
     let mut sum = 0;
     while i < xs.len() { sum = sum + xs[i].area(); i = i + 1; }
@@ -105,10 +106,10 @@ fn total(xs: Array<Shape>) -> i64 {
 }
 fn main() {
     let first: Shape = new Square(3);
-    let xs: Array<Shape> = [first];
+    let mut xs: Array<Shape> = [first];
     xs.push(new Rect(2, 5));
     xs.push(new Square(4));
-    println(total(xs));
+    println(total(&mut xs));
 }
 "#,
         ),

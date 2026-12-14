@@ -1976,7 +1976,22 @@ fn l27_synthetic_locals_have_identity_without_source_spans() {
     let f = func(&p, "f");
     let synthetic: Vec<_> = f.locals.iter().filter(|local| local.synthetic).collect();
     assert!(!synthetic.is_empty());
-    assert!(synthetic.iter().all(|local| local.source_span.is_none()));
+    // Compiler-only temporaries have no source identity; the desugared `for`
+    // element is the one synthetic local that is also a source debug binding.
+    let (bindings, temporaries): (Vec<&LirLocal>, Vec<&LirLocal>) =
+        synthetic.iter().partition(|local| local.is_debug_binding());
+    assert!(
+        temporaries.iter().all(|local| local.source_span.is_none()),
+        "{synthetic:?}"
+    );
+    assert_eq!(
+        bindings
+            .iter()
+            .map(|local| local.name.as_str())
+            .collect::<Vec<_>>(),
+        ["x"],
+        "{synthetic:?}"
+    );
     let ids: std::collections::HashSet<_> = synthetic.iter().map(|local| local.id).collect();
     assert_eq!(ids.len(), synthetic.len());
     assert!(
@@ -2347,8 +2362,8 @@ fn nested_conditionals_are_evaluated_before_eager_parents() {
         "fn f(c: bool, x: i64) -> i64 { return x + (c ? 10 : 20); }",
         "fn g(a: i64, b: i64) -> i64 { return a + b; } fn f(c: bool, x: i64) -> i64 { return g(x, c ? 10 : 20); }",
         "fn f(c: bool, xs: Array<i64>) -> i64 { return xs[c ? 0 : 1]; }",
-        "fn f(c: bool, xs: Array<i64>) { xs[c ? 0 : 1] = c ? 10 : 20; }",
-        "fn g(a: &mut i64, b: i64) { a = b; } fn f(c: bool, xs: Array<i64>) { g(&mut xs[c ? 0 : 1], c ? 10 : 20); }",
+        "fn f(c: bool, xs: &mut Array<i64>) { xs[c ? 0 : 1] = c ? 10 : 20; }",
+        "fn g(a: &mut i64, b: i64) { a = b; } fn f(c: bool, xs: &mut Array<i64>) { g(&mut xs[c ? 0 : 1], c ? 10 : 20); }",
     ] {
         let p = lir_checked(source);
         let f = func(&p, "f");

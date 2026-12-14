@@ -176,6 +176,6 @@ fn main() {
     println(x.join());
 }
 "#,
-        &["error[E0201]", "no method `join` on type `i64`"],
+        &["error[E0350]", "no method `join` on type `i64`"],
     );
 }

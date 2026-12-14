@@ -503,7 +503,7 @@ mod tests {
                     undetermined: false,
                     invalid_join: true,
                     purity_obligation: false,
-                    code: "E0201".into(),
+                    code: "E0350".into(),
                     severity: "error".into(),
                     message: "no method `join` on type `i64`".into(),
                     locations: vec![],

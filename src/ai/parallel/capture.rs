@@ -1976,6 +1976,12 @@ impl Builder<'_, '_> {
         {
             return "sync.wait";
         }
+        if self
+            .checked
+            .is_some_and(|fact| fact.io_calls.contains(&expr.id()))
+        {
+            return "effect.io";
+        }
         let operation = self
             .index
             .expressions

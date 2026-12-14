@@ -394,11 +394,11 @@ fn return_annotation_diagnostic_spans() {
                 .iter()
                 .filter(|d| {
                     matches!(d.code, ErrorCode::E0350)
-                        || (annotation == "Array" && d.code == ErrorCode::E0201)
+                        || (annotation == "Array" && d.code == ErrorCode::E1001)
                 })
                 .collect();
             let expected = if annotation == "Array" {
-                ErrorCode::E0201
+                ErrorCode::E1001
             } else {
                 ErrorCode::E0350
             };

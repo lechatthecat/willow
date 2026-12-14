@@ -113,9 +113,9 @@ fn semantic_verify_nonawaitable_diagnostic_and_recovery() {
     let r = a.compare(&b).unwrap();
     assert!(r.complete, "{r:?}");
     assert!(!r.effects.newly_invalid_joins.is_empty(), "{r:?}");
-    assert!(r.diagnostics.added.iter().any(|d| d.code == "E0201"));
+    assert!(r.diagnostics.added.iter().any(|d| d.code == "E0350"));
     let r = b.compare(&a).unwrap();
-    assert!(r.diagnostics.removed.iter().any(|d| d.code == "E0201"));
+    assert!(r.diagnostics.removed.iter().any(|d| d.code == "E0350"));
 }
 #[test]
 fn semantic_verify_parser_error_is_not_unchanged() {

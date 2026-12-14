@@ -716,7 +716,7 @@ fn exact_interface_arguments_validate_without_rebuilding_bindings() {
                 &format!(
                     "interface View<T> {{}}
                 interface Sink<T> {{ fn take(self, x: T, wrapped: View<T>) -> i64; }}
-                fn probe(s: Sink<{t}>, x: {t}, wrapped: View<{t}>) -> Array<i64> {{
+                fn probe(s: Sink<{t}>, x: &mut {t}, wrapped: View<{t}>) -> Array<i64> {{
                     return [{calls}];
                 }}"
                 ),

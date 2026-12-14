@@ -67,6 +67,22 @@ pub unsafe fn create(
     out: *mut Token,
     factory: impl FnOnce(&Executor, Value) -> Result<Handle, Status>,
 ) -> Status {
+    // Exported adapters are expanded in other crates, which cannot apply the
+    // runtime-internal `ffi_boundary` attribute; this call is their boundary.
+    // SAFETY: the caller's contract is forwarded unchanged.
+    crate::failure::ffi_boundary("willow_future_adapter_create", || unsafe {
+        create_unguarded(executor, input, out, factory)
+    })
+}
+
+/// # Safety
+/// Same contract as [`create`].
+unsafe fn create_unguarded(
+    executor: *const Executor,
+    input: View,
+    out: *mut Token,
+    factory: impl FnOnce(&Executor, Value) -> Result<Handle, Status>,
+) -> Status {
     if out.is_null() {
         return Status::InvalidState;
     }

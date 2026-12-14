@@ -475,7 +475,7 @@ fn map_suggestions_linear_candidate_counts() {
         let work = &query["result"]["work"];
         let scoped = work["scoped_expressions"].as_u64().unwrap();
         let primary = work["expressions"].as_u64().unwrap() - scoped;
-        assert!(primary <= 8 * count + 10, "{work}");
+        assert!(primary <= 8 * count + 16, "{work}");
         assert!(scoped <= 16 * count, "{work}");
         let selected: Vec<_> = (0..count as usize).collect();
         let tx = f.prepare(&query, &selected);

@@ -677,15 +677,17 @@ fn parses_mutable_reference_parameter_with_marker_and_type_spans() {
 #[test]
 fn method_parameter_list_delimiters_and_diagnostics() {
     for (prefix, suffix) in [("class C { fn f(", " {} }"), ("interface I { fn f(", "; }")] {
-        for list in [
-            "",
-            "self",
-            "self,",
-            "self, x: i64, y: bool",
-            "x: i64,",
-            "x: i64, y: bool",
-        ] {
+        for list in ["self", "self,", "self, x: i64, y: bool"] {
             parse_ok(&format!("{prefix}{list}){suffix}"));
+        }
+        // Instance methods declare `self` first; a receiverless list is one E0550.
+        for list in ["", "x: i64,", "x: i64, y: bool"] {
+            let source = format!("{prefix}{list}){suffix}");
+            let errors = parse_errors(&source);
+            let [error] = errors.as_slice() else {
+                panic!("{source}: {errors:?}")
+            };
+            assert_eq!(error.code, ErrorCode::E0550, "{source}");
         }
         for (tail, token, code, message) in [
             (
@@ -703,13 +705,13 @@ fn method_parameter_list_delimiters_and_diagnostics() {
                 "expected `)` to close parenthesis",
             ),
             (
-                "x: i64,",
+                "self, x: i64",
                 "",
                 ErrorCode::E0102,
                 "expected `)` to close parenthesis",
             ),
             (
-                "x)",
+                "self, x)",
                 ")",
                 ErrorCode::E0102,
                 "expected `:` after parameter name",

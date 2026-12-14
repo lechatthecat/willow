@@ -353,7 +353,7 @@ interface Shareable extends Sync {}
 class C implements Shareable { pub n: i64; pub fn bump(self) { self.n += 1; } }
 fn main() {}
 "#,
-        &["error[E2408]", "field `n: i64` is reassigned"],
+        &["error[E2402]", "field `n: i64` is reassigned"],
     );
     assert_accepted(
         r#"

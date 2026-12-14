@@ -665,7 +665,7 @@ mod structured_reason_tests {
             ("try_join", false),
             ("other", false),
         ] {
-            let mut d = Diagnostic::new(Severity::Error, ErrorCode::E0201, "old wording")
+            let mut d = Diagnostic::new(Severity::Error, ErrorCode::E0350, "old wording")
                 .with_missing_method(method);
             d.message = "completely revised wording".into();
             let restored: Diagnostic =

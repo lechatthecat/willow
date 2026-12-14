@@ -583,7 +583,7 @@ fn indirect_spawn_checks_arguments_as_well_as_the_callable() {
         if spawned {
             assert_eq!(errors.len(), 1, "{source}: {errors:?}");
             assert!(
-                errors.iter().all(|e| e.code == ErrorCode::E2402),
+                errors.iter().all(|e| e.code == ErrorCode::E2408),
                 "{source}: {errors:?}"
             );
             assert!(

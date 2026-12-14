@@ -873,8 +873,8 @@ mod tests {
     #[test]
     fn task_frame_fallback_labels_only_signatures() {
         for source in [
-            "class Bad { f: fn(i64) -> i64; } fn bad(b: Bad) -> i64 { return 1; } fn keep() { let mut n = 0; let b = new Bad(|x: i64| { n = n + x; return n; }); spawn bad(b); } fn main() {}",
-            "class Bad { f: fn(i64) -> i64; pub fn run(self) { println(1); } } fn keep() { let mut n = 0; let b = new Bad(|x: i64| { n = n + x; return n; }); spawn b.run(); } fn main() {}",
+            "class Bad { pub f: fn(i64) -> i64; } fn bad(b: Bad) -> i64 { return 1; } fn keep() { let mut n = 0; let b = new Bad(|x: i64| { n = n + x; return n; }); spawn bad(b); } fn main() {}",
+            "class Bad { pub f: fn(i64) -> i64; pub fn run(self) { println(1); } } fn keep() { let mut n = 0; let b = new Bad(|x: i64| { n = n + x; return n; }); spawn b.run(); } fn main() {}",
         ] {
             let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
             assert!(errors.is_empty(), "{errors:?}");
@@ -884,7 +884,7 @@ mod tests {
             let diagnostic = c
                 .errors
                 .iter()
-                .find(|d| d.code == ErrorCode::E2402)
+                .find(|d| d.code == ErrorCode::E2408)
                 .expect("real non-shareable task capture");
             let span = diagnostic.primary_span().unwrap();
             assert!(
@@ -980,7 +980,7 @@ mod tests {
                 let captures: Vec<_> = c
                     .errors
                     .iter()
-                    .filter(|d| d.code == ErrorCode::E2402)
+                    .filter(|d| d.code == ErrorCode::E2408)
                     .collect();
                 assert_eq!(
                     captures.len(),

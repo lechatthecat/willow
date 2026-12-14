@@ -662,7 +662,13 @@ fn parallel_query_budget_is_distinct_from_display_truncation() {
     assert!(!r.coverage.complete);
     assert!(!r.coverage.truncated);
     assert!(codes(&r).contains(&"analysis.budget"));
-    assert_eq!(r.budget.work.statements, OP_LIMIT + 1); // helper return plus the bounded selected body
+    // Helper return plus the bounded selected body; the conservative
+    // loop-event index has its own scoped budget.
+    assert_eq!(
+        r.budget.work.statements - r.budget.work.scoped_statements,
+        OP_LIMIT + 1
+    );
+    assert!(r.budget.work.scoped_statements <= OP_LIMIT);
 }
 
 #[test]
@@ -1330,8 +1336,10 @@ fn parallel_shared_budget_preserves_known_blockers() {
     let tail = (0..OP_LIMIT)
         .map(|i| format!("let v{i}=1;"))
         .collect::<String>();
+    // Both calls write the same cell. Panics no longer block a pair because
+    // joins keep source order, so the known blocker is a data dependency.
     let source = format!(
-        "fn risky(x:i64)->i64{{return x+1;}} fn subject(){{let a=risky(1);let b=risky(2);{tail}}} fn main(){{}}"
+        "class Cell{{pub n:i64;}} fn bump(c:Cell)->i64{{c.n=c.n+1;return c.n;}} fn subject(c:Cell){{let a=bump(c);let b=bump(c);{tail}}} fn main(){{}}"
     );
     let report = Fixture::new(&source).report("subject");
     assert!(report.budget.exhausted);
@@ -1344,19 +1352,15 @@ fn parallel_shared_budget_preserves_known_blockers() {
             .iter()
             .any(|o| o.reason_code == "ANALYSIS_LIMIT")
     );
-    let shared: Vec<_> = groups(&report)
-        .into_iter()
-        .filter(|group| {
-            group.operations.contains(&"o0".to_owned())
-                && group.operations.contains(&"o1".to_owned())
-        })
-        .collect();
-    assert!(!shared.is_empty());
     assert!(
-        shared
+        pairs[0]
+            .obligations
             .iter()
-            .all(|group| group.rewrite_safety == Proof::Blocked)
+            .any(|o| o.reason_code == "DATA_DEPENDENCY" && o.status == "FAILED")
     );
+    assert!(!groups(&report).iter().any(|group| {
+        group.operations.contains(&"o0".to_owned()) && group.operations.contains(&"o1".to_owned())
+    }));
 }
 
 #[test]
@@ -1507,21 +1511,15 @@ fn parallel_std_builtin_array_footprints_are_parameter_relative() {
             .find(|f| f.name == name)
             .unwrap();
         let summary = &inputs.summaries[&function.id];
-        assert!(
-            summary
-                .regions
-                .reads
-                .contains_key(&regions::Root::Parameter(0)),
-            "{name}"
-        );
-        assert_eq!(
-            summary
-                .regions
-                .writes
-                .contains_key(&regions::Root::Parameter(0)),
-            writes,
-            "{name}"
-        );
+        // A read-only array parameter has its own root; `&mut` keeps the
+        // ordinary parameter root.
+        let root = if writes {
+            regions::Root::Parameter(0)
+        } else {
+            regions::Root::ReadOnlyParameter(0)
+        };
+        assert!(summary.regions.reads.contains_key(&root), "{name}");
+        assert_eq!(summary.regions.writes.contains_key(&root), writes, "{name}");
         assert!(!summary.reasons.contains_key("native.boundary"), "{name}");
         if writes {
             assert!(summary.reasons.contains_key("effect.panic"));

@@ -1741,17 +1741,13 @@ impl Parser {
 
     /// Error for a `select` `let` case that binds something unsupported.
     fn select_let_case_error(&self, _bound: &Expr) -> Diagnostic {
-        self.err(
-            ErrorCode::E0102,
-            "select `let` case must bind a `ch.recv()`, a `ch.recv_opt()`, a `t.join()` or a `t.join_result()`",
+        self.err_structural("select `let` case must bind a `ch.recv()`, a `ch.recv_opt()`, a `t.join()` or a `t.join_result()`",
         )
     }
 
     /// Error for a `select` case that is not a recognised wait condition.
     fn select_case_error(&self, _case: &Expr) -> Diagnostic {
-        self.err(
-            ErrorCode::E0102,
-            "select case must be `let v = ch.recv()`, `let v = ch.recv_opt()`, `ch.recv()`, `ch.send(x)`, `let v = t.join()`, `let r = t.join_result()`, `sleep(ms)`, or `default`",
+        self.err_structural("select case must be `let v = ch.recv()`, `let v = ch.recv_opt()`, `ch.recv()`, `ch.send(x)`, `let v = t.join()`, `let r = t.join_result()`, `sleep(ms)`, or `default`",
         )
     }
 

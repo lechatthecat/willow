@@ -17,7 +17,7 @@ use super::*;
 // 12. cancellation deregisters a channel wait inside a nested frame
 // 13. a callee panic is recovered by the caller's defer, callee defers first
 // 14. an unrecovered callee panic still fails the program with the chain
-// 15. a spawned task's panic stays fatal to its joiner
+// 15. a spawned task's panic is raised at `join()`, where `defer` can recover it
 // 16. GC objects held by nested frames survive collections across suspension
 // 17. a busy nested loop is preempted on one worker
 // 18. a channel deadlock inside a nested frame is still reported
@@ -26,7 +26,7 @@ use super::*;
 // 21. a ordinary waiting call inside a spawned task stays in that task
 // 22. select over a spawned task inside a nested frame
 // 23. a non-Sync class argument is accepted by a ordinary waiting call and shared
-// 24. the same argument at `spawn` is still E2402
+// 24. the same argument at `spawn` is still E2408
 // 25. a non-Sync value lent to a spawned task stays unavailable until joined
 // 26. an outstanding spawn loan still blocks a ordinary waiting call borrowing the value
 // 27. repeated ordinary waiting calls with `&mut` arguments update the caller's local
@@ -222,7 +222,7 @@ fn main() { guard(); println("after"); }
 }
 
 #[test]
-fn same_task_14_15_unrecovered_and_spawned_panics_stay_fatal() {
+fn same_task_14_15_unrecovered_panic_is_fatal_and_joined_panic_recovers() {
     let (out, ok) = compile_and_run_check_exit(
         "fn inner() -> i64 { yield(); panic(\"lost\"); }\nfn outer() -> i64 { return inner(); }\nfn main() { println(outer()); println(\"after\"); }",
     );
@@ -234,9 +234,10 @@ fn same_task_14_15_unrecovered_and_spawned_panics_stay_fatal() {
     let (out, ok) = compile_and_run_check_exit(
         "fn inner() -> i64 { yield(); panic(\"task\"); }\nfn main() { defer match recover() { Some(i) => println(\"caught\"), None => println(\"none\"), } let t = spawn inner(); println(t.join()); }",
     );
-    assert!(!ok, "{out}");
-    assert!(out.contains("task"), "{out}");
-    assert!(!out.contains("caught"), "{out}");
+    // `join()` raises the task's panic in the joining task, where a
+    // surrounding `defer` recovers it.
+    assert!(ok, "{out}");
+    assert_eq!(out, "caught\n");
 }
 
 #[test]
@@ -406,7 +407,7 @@ fn same_task_24_non_sync_argument_at_spawn_is_still_rejected() {
     );
     let (ok, stderr) = compile_with_data_race_check(&source);
     assert!(!ok, "{stderr}");
-    assert!(stderr.contains("error[E2402]"), "{stderr}");
+    assert!(stderr.contains("error[E2408]"), "{stderr}");
     assert!(stderr.contains("spawned task"), "{stderr}");
     // The direct form of the same call compiles.
     let direct = format!(
@@ -422,7 +423,7 @@ fn same_task_25_spawn_loan_keeps_the_value_until_awaited() {
         "import std::collections::Array;\nfn read(xs: Array<i64>) { yield(); let observed = xs[0]; }\nfn main() { let xs = [1, 2]; let t = spawn read(xs); xs.push(9); t.join(); }",
     );
     assert!(!ok, "{stderr}");
-    assert!(stderr.contains("error[E2402]"), "{stderr}");
+    assert!(stderr.contains("error[E2408]"), "{stderr}");
     let (out, ok) = compile_and_run(
         "import std::collections::Array;\nfn push(xs: &mut Array<i64>) { yield(); xs.push(3); }\nfn main() { let mut xs = [1, 2]; push(&mut xs); xs.push(9); println(xs.len()); }",
     );

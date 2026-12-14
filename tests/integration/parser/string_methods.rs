@@ -362,7 +362,7 @@ fn string_find_sentinel_comparison_is_a_type_error() {
 #[test]
 fn renamed_method_diagnostic_is_rendered() {
     let stderr = compile_error_stderr("fn main() { println(1.toString()); }");
-    assert!(stderr.contains("E0201"), "{stderr}");
+    assert!(stderr.contains("E0350"), "{stderr}");
     assert!(
         stderr.contains("no method `toString` on type `i64`; it was renamed to `to_string`"),
         "{stderr}"

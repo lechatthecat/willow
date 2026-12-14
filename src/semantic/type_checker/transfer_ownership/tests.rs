@@ -127,9 +127,9 @@ fn task_loans_accept_owned_and_reject_alias_hazards() {
             true,
         ),
         (
-            "second task",
+            "shared readers",
             "let a = [1]; let t = spawn take(a); let u = spawn take(a); t.join(); u.join();",
-            true,
+            false,
         ),
         (
             "wrong join",
@@ -213,7 +213,6 @@ fn task_loans_accept_owned_and_reject_alias_hazards() {
 #[test]
 fn task_loans_borrowed_arguments_cannot_escape() {
     for body in [
-        "let t = spawn take(a); t.join();",
         "let m = Mutex::new(a);",
         "let c: Channel<Array<i64>> = Channel::new(); c.send(a);",
         "let c = BlockingCell::new(a);",
@@ -234,6 +233,12 @@ fn task_loans_borrowed_arguments_cannot_escape() {
             "{body}: {errors:?}"
         );
     }
+    // A read-only array parameter may be lent to a joined reader task.
+    let errors = check(
+        "let task = spawn leak([1]); task.join();",
+        "fn take(a: Array<i64>) {} fn leak(a: Array<i64>) -> Array<i64> { let t = spawn take(a); t.join(); return [1]; }",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
@@ -248,7 +253,7 @@ fn task_loans_later_argument_permanent_transfer() {
         assert!(
             errors
                 .iter()
-                .any(|e| e.code == ErrorCode::E2402
+                .any(|e| e.code == ErrorCode::E2408
                     && e.message.contains("after permanent transfer")),
             "{body}: {errors:?}"
         );
@@ -307,7 +312,7 @@ fn ordinary_nonretaining_calls_are_uses_not_loans_or_escapes() {
     ] {
         let errors = check(body, extra);
         assert!(
-            errors.iter().any(|e| e.code == ErrorCode::E2402),
+            errors.iter().any(|e| e.code == ErrorCode::E2408),
             "{body}: {errors:?}"
         );
     }
@@ -357,7 +362,7 @@ fn ordinary_call_escape_proofs_are_order_independent_and_transitive() {
         "fn keep(a: Array<i64>) { let saved = || a[0]; } fn relay(a: Array<i64>, f: fn(Array<i64>) -> void) { f(a); } fn take(a: Array<i64>) {}",
     );
     assert!(
-        errors.iter().any(|error| error.code == ErrorCode::E2402),
+        errors.iter().any(|error| error.code == ErrorCode::E2408),
         "{errors:?}"
     );
 }
@@ -461,7 +466,7 @@ fn task_loans_owned_classes_and_field_aliases() {
         assert_eq!(!errors.is_empty(), bad, "{body}: {errors:?}");
         if bad {
             assert!(
-                errors.iter().any(|e| e.code == ErrorCode::E2402),
+                errors.iter().any(|e| e.code == ErrorCode::E2408),
                 "{errors:?}"
             );
         }
@@ -481,7 +486,7 @@ fn task_loans_owned_classes_and_field_aliases() {
             &format!("{extra} fn borrowed(b: Buffer) {{ {body} }}"),
         );
         assert!(
-            errors.iter().any(|e| e.code == ErrorCode::E2402),
+            errors.iter().any(|e| e.code == ErrorCode::E2408),
             "{body}: {errors:?}"
         );
     }
@@ -575,7 +580,7 @@ fn ownership_reference_replacement_witness_tracks_live_loan() {
         .filter(|e| e.severity == Severity::Error)
         .collect();
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert_eq!(errors[0].code, ErrorCode::E2402);
+    assert_eq!(errors[0].code, ErrorCode::E2408);
     assert!(
         errors[0]
             .labels
@@ -1229,7 +1234,7 @@ fn shared_array_task_loans_reject_external_writers_and_locked_cleanup() {
             ),
         );
         assert!(
-            errors.iter().any(|d| d.code == ErrorCode::E2402),
+            errors.iter().any(|d| d.code == ErrorCode::E2408),
             "{source}: {errors:?}"
         );
     }

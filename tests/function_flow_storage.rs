@@ -118,43 +118,43 @@ fn verify(label: &str, library: &str, declarations: &str, body: &str, waits: boo
 fn function_flow_external_storage_calls() {
     for target in ["safe", "slow"] {
         let library = format!(
-            "import std::collections::Array; fn safe(x:i64)->i64 {{ return x; }} fn slow(x:i64)->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} pub fn replace(a:Array<fn(i64)->i64>) {{ a.push({target}); }} pub fn operator()->fn(Array<fn(i64)->i64>) {{ return replace; }} pub class Holder {{ pub f:fn(i64)->i64; }} pub fn replace_holder(h:Holder) {{ h.f={target}; }} pub fn make()->Holder {{ return new Holder({target}); }} pub fn make_array()->Array<fn(i64)->i64> {{ return [{target}]; }} pub fn use_holder(callback:fn(Holder)->i64)->i64 {{ return callback(new Holder({target})); }}"
+            "import std::collections::Array; fn safe(x:i64)->i64 {{ return x; }} fn slow(x:i64)->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} pub fn replace(a:&mut Array<fn(i64)->i64>) {{ a.push({target}); }} pub fn operator()->fn(&mut Array<fn(i64)->i64>) {{ return replace; }} pub class Holder {{ pub f:fn(i64)->i64; }} pub fn replace_holder(h:Holder) {{ h.f={target}; }} pub fn make()->Holder {{ return new Holder({target}); }} pub fn make_array()->Array<fn(i64)->i64> {{ return [{target}]; }} pub fn use_holder(callback:fn(Holder)->i64)->i64 {{ return callback(new Holder({target})); }}"
         );
         for (label, declarations, body) in [
             (
                 "direct",
                 "",
-                "let a=[safe]; lib::replace(a); let f=a[1]; return f(1);",
+                "let mut a=[safe]; lib::replace(&mut a); let f=a[1]; return f(1);",
             ),
             (
                 "dynamic",
                 "",
-                "let a=[safe]; let op=lib::replace; op(a); let f=a[1]; return f(1);",
+                "let mut a=[safe]; let op=lib::replace; op(&mut a); let f=a[1]; return f(1);",
             ),
             (
                 "forwarded",
-                "fn apply(op:fn(Array<fn(i64)->i64>),a:Array<fn(i64)->i64>) { op(a); }",
-                "let a=[safe]; apply(lib::replace,a); let f=a[1]; return f(1);",
+                "fn apply(op:fn(&mut Array<fn(i64)->i64>),a:&mut Array<fn(i64)->i64>) { op(&mut a); }",
+                "let mut a=[safe]; apply(lib::replace,&mut a); let f=a[1]; return f(1);",
             ),
             (
                 "returned",
-                "fn operator()->fn(Array<fn(i64)->i64>) { return lib::replace; }",
-                "let a=[safe]; let op=operator(); op(a); let f=a[1]; return f(1);",
+                "fn operator()->fn(&mut Array<fn(i64)->i64>) { return lib::replace; }",
+                "let mut a=[safe]; let op=operator(); op(&mut a); let f=a[1]; return f(1);",
             ),
             (
                 "alias",
                 "",
-                "let a=[safe]; let b=a; let op=lib::replace; op(b); let f=a[1]; return f(1);",
+                "let a=[safe]; let mut b=a; let op=lib::replace; op(&mut b); let f=a[1]; return f(1);",
             ),
             (
                 "stored-callee",
                 "",
-                "let a=[safe]; let ops=[lib::replace]; let op=ops[0]; op(a); let f=a[1]; return f(1);",
+                "let mut a=[safe]; let ops=[lib::replace]; let op=ops[0]; op(&mut a); let f=a[1]; return f(1);",
             ),
             (
                 "unknown-callee",
                 "",
-                "let a=[safe]; let op=lib::operator(); op(a); let f=a[1]; return f(1);",
+                "let mut a=[safe]; let op=lib::operator(); op(&mut a); let f=a[1]; return f(1);",
             ),
             (
                 "object-argument",
@@ -194,8 +194,8 @@ fn function_flow_local_storage_call_keeps_precision() {
     verify(
         "local-storage",
         "",
-        "fn replace(a:Array<fn(i64)->i64>) { a.push(safe); }",
-        "let unused=slow; let a=[safe]; let op=replace; op(a); let f=a[1]; return f(1);",
+        "fn replace(a:&mut Array<fn(i64)->i64>) { a.push(safe); }",
+        "let unused=slow; let mut a=[safe]; let op=replace; op(&mut a); let f=a[1]; return f(1);",
         false,
         false,
     );

@@ -109,10 +109,10 @@ fn finish_source(source: lowered::SourceProgram) -> lowered::LirProgram {
 /// Preserve invariant diagnostics at the compiler boundary, including unused
 /// functions. A missing fact must not degrade into a later "no lowered body".
 fn require_complete_facts(diagnostics: &[Diagnostic]) -> Result<()> {
-    if let Some(error) = diagnostics
-        .iter()
-        .find(|d| d.code == crate::diagnostics::ErrorCode::E0800)
-    {
+    if let Some(error) = diagnostics.iter().find(|d| {
+        d.code == crate::diagnostics::ErrorCode::E0800
+            && d.message.starts_with(crate::ir::lower::MISSING_FACT_PREFIX)
+    }) {
         anyhow::bail!("{}", error.message);
     }
     Ok(())
@@ -294,6 +294,8 @@ impl LirQueries {
                     &hir,
                     self.overflow_checks,
                     self.call_trace,
+                    // Native debug metadata accompanies every traced build.
+                    self.call_trace,
                 );
                 let mut result = LirInventory {
                     diagnostics,
@@ -387,6 +389,7 @@ impl LirQueries {
         let source = lowered::lower_source_program_with_diagnostics(
             &hir,
             self.overflow_checks,
+            self.call_trace,
             self.call_trace,
         );
         let source = finish_source(source);
@@ -659,7 +662,7 @@ mod tests {
             let tables = SemanticFacts::from_checker(&checker);
             let (hir, gaps) = lower::lower_program_with(&program, &tables);
             assert!(gaps.is_empty(), "{gaps:?}");
-            let expected = lowered::lower_program(&hir);
+            let expected = lowered::lower_debug_program(&hir);
             assert_eq!(expected.lambdas.len(), width);
             let artifacts = UnitArtifacts::new().unwrap();
             let queries = LirQueries::new(Rc::clone(&artifacts.store), true.into());
@@ -848,7 +851,7 @@ mod tests {
         let tables = SemanticFacts::from_checker(&checker);
         let (hir, gaps) = lower::lower_program_with(&program, &tables);
         assert!(gaps.is_empty(), "{gaps:?}");
-        let expected = lowered::lower_program(&hir);
+        let expected = lowered::lower_debug_program(&hir);
         let count = expected.functions.len() + expected.lambdas.len();
         let artifacts = UnitArtifacts::new().unwrap();
         let queries = LirQueries::new(Rc::clone(&artifacts.store), true.into());

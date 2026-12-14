@@ -77,7 +77,11 @@ fn async_gc_reference_importer_dispatch_diagnostics() {
             assert!(out.contains(code), "interface={interface} {body}: {out}");
         }
         for mode in ["&", "&mut", ""] {
-            let arg = if mode.is_empty() { "text" } else { "&text" };
+            let arg = match mode {
+                "" => "text",
+                "&" => "&text",
+                _ => "&mut text",
+            };
             let (api, main) = importer_dispatch_project(
                 interface,
                 mode,
@@ -90,13 +94,17 @@ fn async_gc_reference_importer_dispatch_diagnostics() {
             );
             // A by-value non-Sync argument is a task loan: it needs a
             // statically known async target, which dynamic dispatch lacks.
-            let expected = if mode.is_empty() {
-                "non-Sync task loans require a statically known callee"
+            // A reference argument is a structural `Sync` error instead.
+            let (code, expected) = if mode.is_empty() {
+                (
+                    "E2408",
+                    "non-Sync task loans require a statically known callee",
+                )
             } else {
-                "to a spawned task"
+                ("E2402", "to a spawned task")
             };
             assert!(
-                out.contains("E2402")
+                out.contains(code)
                     && out.contains("not `Sync`")
                     && out.contains(expected)
                     && out.contains("api.wi"),
@@ -389,12 +397,13 @@ fn async_gc_reference_paths() {
                 4 => "deferred(&mut x);",
                 5 => "let s = TaskScope::new(); s.add(spawn update(&mut x)); s.finish().join();",
                 6 => "let mut i = 0; while i < 3 { update(&mut x); i = i + 1; }",
-                _ => "update(&mut x); read(&mut x);",
+                _ => "update(&mut x); read(&x);",
             };
             let main = if element {
                 format!(
-                    "let values: Array<String> = [\"old\"]; {} gc_collect(); println(values[0]);",
-                    body.replace("&x", "&values[0]")
+                    "let mut values: Array<String> = [\"old\"]; {} gc_collect(); println(values[0]);",
+                    body.replace("&mut x", "&mut values[0]")
+                        .replace("&x", "&values[0]")
                 )
             } else {
                 format!("let mut x: {ty} = {initial}; {body} gc_collect(); println({print});")
@@ -581,12 +590,12 @@ fn async_gc_reference_forwarding_scaling() {
         );
         for i in 1..depth {
             source.push_str(&format!(
-                "fn f{i}(x: &mut String) {{ yield(); f{}(&x); gc_collect(); }}",
+                "fn f{i}(x: &mut String) {{ yield(); f{}(&mut x); gc_collect(); }}",
                 i - 1
             ));
         }
         source.push_str(&format!(
-            "fn main() {{ let mut x = \"old\"; f{}(&x); println(x); }}",
+            "fn main() {{ let mut x = \"old\"; f{}(&mut x); println(x); }}",
             depth - 1
         ));
         let (out, ok) = compile_and_run_gc_stress_mode(&source, "relocate");

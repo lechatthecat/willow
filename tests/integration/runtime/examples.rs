@@ -13,6 +13,13 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "1\n1\n9\n2\n100\n9\n77\n9\n",
         ),
         ("example/array_bulk_init.wi", "bulk initialization ok\n"),
+        ("example/allocation_scalar_paths.wi", "8128\n128\n8128\n"),
+        (
+            "example/compiled_scalar_paths.wi",
+            "20\n2.5\n3.5\n4.5\n4.5\n20\n",
+        ),
+        ("example/parallel_human_output.wi", "235\n3\n"),
+        ("example/select_ownership.wi", "400\n1000\n"),
         ("example/proof_recovery.wi", "42\n"),
         ("example/async_fault_location.wi", "located=true\n"),
         ("example/channel_handoff.wi", "10000\n42\n"),

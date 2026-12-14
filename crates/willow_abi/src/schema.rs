@@ -142,7 +142,9 @@ mod tests {
                 for finalizer in [false, true] {
                     let expected = match row.type_id {
                         ARRAY_REF_TYPE_ID => trace && !finalizer,
-                        CANCELLATION_TOKEN_TYPE_ID | NETWORK_HANDLE_TYPE_ID => !trace && finalizer,
+                        CANCELLATION_TOKEN_TYPE_ID
+                        | JOIN_PANIC_TYPE_ID
+                        | NETWORK_HANDLE_TYPE_ID => !trace && finalizer,
                         GC_BITMAP_TYPE_ID | GC_BITMAP_FRAME_TYPE_ID => false,
                         _ => trace && finalizer,
                     };

@@ -1423,6 +1423,8 @@ fn parallel_suggestions_execution_evidence_across_contexts() {
     }
 }
 
+// Possible panics and nontermination of pure callees no longer block a pair:
+// joins observe panics in source order.
 const QUALIFIED_CALLABLE_CASES: &[(&str, &str, usize, &str)] = &[
     (
         "constants",
@@ -1554,7 +1556,7 @@ const QUALIFIED_CALLABLE_CASES: &[(&str, &str, usize, &str)] = &[
         "hazardous_named",
         r#"fn id(x:i64)->i64{return x;} fn run(f:fn(i64)->i64,x:i64)->i64{return f(x);} fn hazard(x:i64)->i64{return x+1;} fn subject(){let a=run(hazard,1);let b=run(hazard,2);} fn main(){}"#,
         1,
-        "PANIC_ORDER",
+        "",
     ),
     (
         "effectful_named",
@@ -1566,7 +1568,7 @@ const QUALIFIED_CALLABLE_CASES: &[(&str, &str, usize, &str)] = &[
         "recursive_named",
         r#"fn id(x:i64)->i64{return x;} fn run(f:fn(i64)->i64,x:i64)->i64{return f(x);} fn hazard(x:i64)->i64{return hazard(x);} fn subject(){let a=run(hazard,1);let b=run(hazard,2);} fn main(){}"#,
         1,
-        "MAY_NOT_TERMINATE",
+        "",
     ),
     (
         "unknown_callable",
@@ -1584,7 +1586,7 @@ const QUALIFIED_CALLABLE_CASES: &[(&str, &str, usize, &str)] = &[
         "hazardous_lambda",
         r#"fn id(x:i64)->i64{return x;} fn run(f:fn(i64)->i64,x:i64)->i64{return f(x);} fn subject(){let a=run(|x:i64| x+1,1);let b=run(|x:i64| x+1,2);} fn main(){}"#,
         1,
-        "PANIC_ORDER",
+        "",
     ),
     (
         "return_effectful_target",
@@ -1596,7 +1598,7 @@ const QUALIFIED_CALLABLE_CASES: &[(&str, &str, usize, &str)] = &[
         "invoke_returned_hazard",
         r#"fn id(x:i64)->i64{return x;} fn run(f:fn(i64)->i64,x:i64)->i64{return f(x);} fn hazard(x:i64)->i64{return x+1;} fn give()->fn(i64)->i64{return hazard;} fn subject(){let f=give();let marker=0;let a=f(1);let b=f(2);} fn main(){}"#,
         1,
-        "PANIC_ORDER",
+        "",
     ),
     (
         "static_return",
@@ -2911,13 +2913,13 @@ const CONSTRUCTOR_CASES: &[(&str, &str, bool, &str)] = &[
     ),
     (
         "ctor_escape",
-        r#"import std::collections::Array; class Cell{pub value:i64;pub init(self,n:i64,sink:Array<Cell>){self.value=n;sink.push(self);}} fn put(c:Cell){c.value=7;} fn subject(){let sink:Array<Cell>=[];let a=new Cell(1,sink);let b=new Cell(2,sink);put(a);put(b);} fn main(){}"#,
+        r#"import std::collections::Array; class Cell{pub value:i64;pub init(self,n:i64,sink:&mut Array<Cell>){self.value=n;sink.push(self);}} fn put(c:Cell){c.value=7;} fn subject(){let mut sink:Array<Cell>=[];let a=new Cell(1,&mut sink);let b=new Cell(2,&mut sink);put(a);put(b);} fn main(){}"#,
         false,
         "ALIAS_UNKNOWN",
     ),
     (
         "ctor_escape_transitive",
-        r#"import std::collections::Array; class Cell{pub value:i64;pub init(self,n:i64,sink:Array<Cell>){self.value=n;save(self,sink);}} fn save(c:Cell,sink:Array<Cell>){sink.push(c);} fn put(c:Cell){c.value=7;} fn subject(){let sink:Array<Cell>=[];let a=new Cell(1,sink);let b=new Cell(2,sink);put(a);put(b);} fn main(){}"#,
+        r#"import std::collections::Array; class Cell{pub value:i64;pub init(self,n:i64,sink:&mut Array<Cell>){self.value=n;save(self,&mut sink);}} fn save(c:Cell,sink:&mut Array<Cell>){sink.push(c);} fn put(c:Cell){c.value=7;} fn subject(){let mut sink:Array<Cell>=[];let a=new Cell(1,&mut sink);let b=new Cell(2,&mut sink);put(a);put(b);} fn main(){}"#,
         false,
         "ALIAS_UNKNOWN",
     ),

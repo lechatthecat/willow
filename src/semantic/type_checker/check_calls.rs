@@ -1640,6 +1640,12 @@ impl TypeChecker {
                 retained: false,
             },
         );
+        if let Some((name, declaration)) = self.local.capture_reference_writes.remove(&arg.span)
+            && require_mutable
+        {
+            self.local.capture_writes.insert(arg.span);
+            self.push_capture_write(&name, arg.span, declaration);
+        }
         if require_mutable && let Some(reason) = place.immutable_reason {
             self.push(
                 Diagnostic::new(Severity::Error, ErrorCode::E0301, reason)

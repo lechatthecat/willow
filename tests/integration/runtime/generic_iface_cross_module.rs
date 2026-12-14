@@ -29,7 +29,7 @@ use super::*;
 //   P18 negative: a LOCAL class named `Item` is a different type → E0201
 //   P19 negative: swapped arguments (`Pair<String, Item>`) → E0201
 //   P20 negative: nested vs. flat argument (`Pred<Array<Item>>`) → E0201
-//   P21 negative: downcast to a class not implementing `Pred<Item>` → E0415
+//   P21 negative: downcast to a class not implementing `Pred<Item>` → E0201
 
 const ITEMS: &str = r#"
 pub class Item { pub n: i64; }
@@ -305,5 +305,5 @@ fn main() {
 }
 "#,
     );
-    assert!(stderr.contains("error[E0415]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E0201]"), "stderr: {stderr}");
 }

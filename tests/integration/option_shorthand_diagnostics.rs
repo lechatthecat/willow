@@ -82,7 +82,7 @@ fn option_short_08_bare_some_is_not_a_first_class_constructor() {
     assert_compile_error_contains(
         "fn main() { let constructor = Some; }",
         &[
-            "error[E0202]",
+            "error[E1001]",
             "shorthand `Some` needs an expected `Option` type",
         ],
     );
@@ -93,7 +93,7 @@ fn option_short_09_option_equality_is_rejected() {
     assert_compile_error_contains(
         "fn main() { let a: Option<i64> = Some(1); let b: Option<i64> = Some(1); println(a == b); }",
         &[
-            "error[E0201]",
+            "error[E0202]",
             "`Option<T>` does not support `==`",
             "use `is_none()`, `is_some()`, or `match`",
         ],

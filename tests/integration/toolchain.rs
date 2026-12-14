@@ -1368,7 +1368,7 @@ fn main() {
 }
 "#,
         &[
-            "error[E0201]",
+            "error[E0202]",
             "`Option<T>` does not support `==`",
             "use `value.is_none()`",
         ],

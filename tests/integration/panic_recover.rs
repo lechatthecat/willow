@@ -173,7 +173,7 @@ fn main() {{}}
 "#
             ),
             &[
-                "E0905",
+                "E0205",
                 "outermost recovery scope",
                 "without a return value",
             ],

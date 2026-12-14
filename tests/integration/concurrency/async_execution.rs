@@ -69,7 +69,9 @@ fn task_locals_stay_out_of_the_heap_frame() {
     let dead = source
         .replace("    yield();\n", "")
         .replace("    println(total);", "    println(total); yield();");
-    let (ok, stderr) = compile_with_compiler_env(&dead, &[]);
+    // Debug builds keep in-scope bindings in the frame so a debugger can
+    // read them after the suspension; liveness trimming is a release property.
+    let (ok, stderr) = compile_release_with_compiler_env(&dead, &[]);
     assert!(ok, "{stderr}");
     assert!(
         !stderr.contains("warning[W0801]"),

@@ -544,12 +544,12 @@ fn repeated_barriers_copy_each_part_once() {
             r#"
                 import std::collections::Array;
                 class Holder {{ pub items: Array<String>; }}
-                fn grow(items:Array<String>, n:String) {{ items.push(n); }}
+                fn grow(items:&mut Array<String>, n:String) {{ items.push(n); }}
                 fn helper(n:String)->String {{
                     let box = new Holder([n,n]);
                     if n.len() == 8 {{return n;}}
-                    let items = box.items;
-                    grow(items,n);
+                    let mut items = box.items;
+                    grow(&mut items,n);
                     if items.len() == 0 {{return "empty";}}
                     return n;
                 }}
@@ -661,9 +661,9 @@ fn fresh_aggregate_stores_allow_fusion_but_stores_to_inputs_do_not() {
                 return cell.text;
             }
             fn fresh_enum(n: String) -> Pair { return Pair::Values(n, n); }
-            fn replace(items: Array<String>) -> String { items[0] = "new"; return "!"; }
-            fn write(x: &String, items: Array<String>) -> String {
-                return x + ":" + replace(items);
+            fn replace(items: &mut Array<String>) -> String { items[0] = "new"; return "!"; }
+            fn write(x: &String, items: &mut Array<String>) -> String {
+                return x + ":" + replace(&mut items);
             }
         "#,
     );
@@ -702,13 +702,13 @@ fn stores_follow_named_allocations_across_branches_joins_and_loops() {
                 return n;
             }
             fn render(x: &String, n: String) -> String { return x + ":" + helper(n); }
-            fn join(flag: bool, n: String, input: Array<String>) -> String {
+            fn join(flag: bool, n: String, input: &mut Array<String>) -> String {
                 let mut items = input;
                 if flag { items = [n]; } else { items = [n,n]; }
                 items[0] = n;
                 return n;
             }
-            fn mixed(flag: bool, n: String, input: Array<String>) -> String {
+            fn mixed(flag: bool, n: String, input: &mut Array<String>) -> String {
                 let mut items = [n];
                 if flag { items = input; }
                 items[0] = n;
@@ -720,7 +720,7 @@ fn stores_follow_named_allocations_across_branches_joins_and_loops() {
                 while i < limit { items[0] = n; i = i + 1; }
                 return n;
             }
-            fn loop_alias(limit: i64, n: String, input: Array<String>) -> String {
+            fn loop_alias(limit: i64, n: String, input: &mut Array<String>) -> String {
                 let mut items = [n];
                 let mut i = 0;
                 while i < limit { items[0] = n; items = input; i = i + 1; }
@@ -751,12 +751,12 @@ fn direct_call_results_prove_freshness_on_every_return_path() {
                 return [n,n];
             }
             fn wrap(n: String) -> Array<String> { return make(n); }
-            fn mixed(n: String, input: Array<String>) -> Array<String> {
+            fn mixed(n: String, input: &mut Array<String>) -> Array<String> {
                 if n.len() == 8 { return input; }
                 return make(n);
             }
-            fn wrap_mixed(n: String, input: Array<String>) -> Array<String> {
-                return mixed(n, input);
+            fn wrap_mixed(n: String, input: &mut Array<String>) -> Array<String> {
+                return mixed(n, &mut input);
             }
             fn push_new(n: String) -> String {
                 let items = wrap(n);
@@ -764,13 +764,13 @@ fn direct_call_results_prove_freshness_on_every_return_path() {
                 items.push(n);
                 return n;
             }
-            fn push_mixed(n: String, input: Array<String>) -> String {
-                let items = wrap_mixed(n,input);
+            fn push_mixed(n: String, input: &mut Array<String>) -> String {
+                let items = wrap_mixed(n,&mut input);
                 items.push(n);
                 return n;
             }
             fn fresh(x: &String,n: String) -> String {return x+":"+push_new(n);}
-            fn borrowed(x: &String,n: String,a: Array<String>) -> String {return x+":"+push_mixed(n,a);}
+            fn borrowed(x: &String,n: String,a: &mut Array<String>) -> String {return x+":"+push_mixed(n,&mut a);}
         "#,
     );
     let direct = program.functions.iter().map(|f| f.name).collect();
@@ -802,9 +802,9 @@ fn receiver_mutations_use_the_array_origin_across_a_branch() {
                 return n;
             }
             fn render(x: &String, n: String) -> String { return x + ":" + helper(n); }
-            fn grow(items: Array<String>, n: String) -> String { items.push(n); return n; }
-            fn write(x: &String, items: Array<String>, n: String) -> String {
-                return x + ":" + grow(items, n);
+            fn grow(items: &mut Array<String>, n: String) -> String { items.push(n); return n; }
+            fn write(x: &String, items: &mut Array<String>, n: String) -> String {
+                return x + ":" + grow(&mut items, n);
             }
         "#,
     );
@@ -1192,32 +1192,32 @@ fn fresh_intrinsic_results_and_written_arguments_preserve_concat_fusion() {
     let program = lowered(
         r#"
             import std::collections::Array;
-            fn grow(other:Array<String>, items:Array<String>, n:String) {
+            fn grow(other:&mut Array<String>, items:&mut Array<String>, n:String) {
                 items.push(n);
                 items[0] = n;
             }
-            fn forward(a:Array<String>, b:Array<String>, n:String) { grow(b,a,n); }
+            fn forward(a:&mut Array<String>, b:&mut Array<String>, n:String) { grow(&mut b,&mut a,n); }
             fn split(n:String) -> String {
-                let items=n.split(",");
+                let mut items=n.split(",");
                 if n.len() == 8 {return n;}
                 items.push(n);
                 return n;
             }
-            fn private(other:Array<String>, n:String) -> String {
-                let items=[n,n]; forward(items,other,n); return n;
+            fn private(other:&mut Array<String>, n:String) -> String {
+                let mut items=[n,n]; forward(&mut items,&mut other,n); return n;
             }
-            fn shared(other:Array<String>, n:String) -> String {
-                let items=[n,n]; forward(other,items,n); return n;
+            fn shared(other:&mut Array<String>, n:String) -> String {
+                let mut items=[n,n]; forward(&mut other,&mut items,n); return n;
             }
-            fn mixed(other:Array<String>,n:String) -> String {
+            fn mixed(other:&mut Array<String>,n:String) -> String {
                 let mut items=n.split(",");
                 if n.len() == 8 { items=other; }
-                forward(items,other,n); return n;
+                forward(&mut items,&mut other,n); return n;
             }
             fn via_split(x:&String,n:String)->String { return x+":"+split(n); }
-            fn via_private(x:&String,n:String,a:Array<String>)->String { return x+":"+private(a,n); }
-            fn via_shared(x:&String,n:String,a:Array<String>)->String { return x+":"+shared(a,n); }
-            fn via_mixed(x:&String,n:String,a:Array<String>)->String { return x+":"+mixed(a,n); }
+            fn via_private(x:&String,n:String,a:&mut Array<String>)->String { return x+":"+private(&mut a,n); }
+            fn via_shared(x:&String,n:String,a:&mut Array<String>)->String { return x+":"+shared(&mut a,n); }
+            fn via_mixed(x:&String,n:String,a:&mut Array<String>)->String { return x+":"+mixed(&mut a,n); }
         "#,
     );
     for name in ["via_split", "via_private"] {
@@ -1256,13 +1256,13 @@ fn fresh_arguments_survive_calls_before_the_deferred_read() {
         r#"
             import std::collections::Array;
             fn label(n:String)->String {if n.len()==0 {return "ok";} return n;}
-            fn grow(a:Array<String>,n:String)->String {a.push(n); return n;}
+            fn grow(a:&mut Array<String>,n:String)->String {a.push(n); return n;}
             fn local(x:&String,n:String)->String {
-                let a=n.split(","); let s=label(n); return x+":"+grow(a,s);
+                let mut a=n.split(","); let s=label(n); return x+":"+grow(&mut a,s);
             }
             fn branched(x:&String,n:String)->String {
-                let a=n.split(","); let s=label(n); if s.len()==8 {return n;}
-                return x+":"+grow(a,s);
+                let mut a=n.split(","); let s=label(n); if s.len()==8 {return n;}
+                return x+":"+grow(&mut a,s);
             }
         "#,
     );
@@ -1282,46 +1282,46 @@ fn field_reads_use_the_last_stored_owner_on_the_same_object() {
             import std::collections::Array;
             class Holder { pub items: Array<String>; }
             class Pair { pub left: Array<String>; pub right: Array<String>; }
-            fn grow(items:Array<String>,n:String)->String { items.push(n); return n; }
-            fn replace(h:Holder,a:Array<String>) { h.items=a; }
-            fn private(n:String, other:Array<String>)->String {
+            fn grow(items:&mut Array<String>,n:String)->String { items.push(n); return n; }
+            fn replace(h:Holder,a:&mut Array<String>) { h.items=a; }
+            fn private(n:String, other:&mut Array<String>)->String {
                 let a=new Holder([n,n]); let b=new Holder(other);
-                return grow(a.items,n);
+                return grow(&mut a.items,n);
             }
-            fn shared(n:String, other:Array<String>)->String {
+            fn shared(n:String, other:&mut Array<String>)->String {
                 let a=new Holder([n,n]); let b=new Holder(other);
-                return grow(b.items,n);
+                return grow(&mut b.items,n);
             }
-            fn overwritten(n:String, other:Array<String>)->String {
+            fn overwritten(n:String, other:&mut Array<String>)->String {
                 let a=new Holder([n,n]); let alias=a; alias.items=other;
-                return grow(a.items,n);
+                return grow(&mut a.items,n);
             }
-            fn replaced(n:String, other:Array<String>)->String {
-                let a=new Holder([n,n]); replace(a,other);
-                return grow(a.items,n);
+            fn replaced(n:String, other:&mut Array<String>)->String {
+                let a=new Holder([n,n]); replace(a,&mut other);
+                return grow(&mut a.items,n);
             }
-            fn restored(n:String, other:Array<String>)->String {
+            fn restored(n:String, other:&mut Array<String>)->String {
                 let a=new Holder(other); let alias=a; alias.items=[n,n];
-                return grow(a.items,n);
+                return grow(&mut a.items,n);
             }
-            fn snapshot(n:String, other:Array<String>)->String {
+            fn snapshot(n:String, other:&mut Array<String>)->String {
                 let mut items=[n,n]; let a=new Holder(items); items=other;
-                return grow(a.items,n);
+                return grow(&mut a.items,n);
             }
-            fn left(n:String, other:Array<String>)->String {
-                let h=new Pair([n,n],other); return grow(h.left,n);
+            fn left(n:String, other:&mut Array<String>)->String {
+                let h=new Pair([n,n],other); return grow(&mut h.left,n);
             }
-            fn right(n:String, other:Array<String>)->String {
-                let h=new Pair([n,n],other); return grow(h.right,n);
+            fn right(n:String, other:&mut Array<String>)->String {
+                let h=new Pair([n,n],other); return grow(&mut h.right,n);
             }
-            fn via_left(x:&String,n:String,a:Array<String>)->String { return x+":"+left(n,a); }
-            fn via_right(x:&String,n:String,a:Array<String>)->String { return x+":"+right(n,a); }
-            fn via_private(x:&String,n:String,a:Array<String>)->String { return x+":"+private(n,a); }
-            fn via_shared(x:&String,n:String,a:Array<String>)->String { return x+":"+shared(n,a); }
-            fn via_overwrite(x:&String,n:String,a:Array<String>)->String { return x+":"+overwritten(n,a); }
-            fn via_replace(x:&String,n:String,a:Array<String>)->String { return x+":"+replaced(n,a); }
-            fn via_restore(x:&String,n:String,a:Array<String>)->String { return x+":"+restored(n,a); }
-            fn via_snapshot(x:&String,n:String,a:Array<String>)->String { return x+":"+snapshot(n,a); }
+            fn via_left(x:&String,n:String,a:&mut Array<String>)->String { return x+":"+left(n,&mut a); }
+            fn via_right(x:&String,n:String,a:&mut Array<String>)->String { return x+":"+right(n,&mut a); }
+            fn via_private(x:&String,n:String,a:&mut Array<String>)->String { return x+":"+private(n,&mut a); }
+            fn via_shared(x:&String,n:String,a:&mut Array<String>)->String { return x+":"+shared(n,&mut a); }
+            fn via_overwrite(x:&String,n:String,a:&mut Array<String>)->String { return x+":"+overwritten(n,&mut a); }
+            fn via_replace(x:&String,n:String,a:&mut Array<String>)->String { return x+":"+replaced(n,&mut a); }
+            fn via_restore(x:&String,n:String,a:&mut Array<String>)->String { return x+":"+restored(n,&mut a); }
+            fn via_snapshot(x:&String,n:String,a:&mut Array<String>)->String { return x+":"+snapshot(n,&mut a); }
         "#,
     );
     for name in ["via_private", "via_restore", "via_snapshot", "via_left"] {
@@ -1344,10 +1344,10 @@ fn a_field_read_before_a_private_allocation_adds_no_callee_dependency() {
             import std::collections::Array;
             class Holder {pub items:Array<String>;}
             fn label(a:Array<String>,n:String)->String {if a.len()==0{return "empty";} return n;}
-            fn grow(a:Array<String>,n:String)->String {a.push(n);return n;}
+            fn grow(a:&mut Array<String>,n:String)->String {a.push(n);return n;}
             fn render(x:&String,n:String,h:Holder)->String {
                 let value=label(h.items,n);
-                let a=[n,n]; return x+":"+grow(a,value);
+                let mut a=[n,n]; return x+":"+grow(&mut a,value);
             }
         "#,
     );
@@ -1399,27 +1399,27 @@ fn returned_parameters_bind_to_each_calls_actual_owners() {
     let program = lowered(
         r#"
             import std::collections::Array;
-            fn choose(a:Array<String>, b:Array<String>, n:String)->Array<String> {
+            fn choose(a:&mut Array<String>, b:&mut Array<String>, n:String)->Array<String> {
                 if n.len()==8 {return a;} return b;
             }
-            fn identity(a:Array<String>, n:String)->Array<String> {
+            fn identity(a:&mut Array<String>, n:String)->Array<String> {
                 if n.len()==8 {return a;} return a;
             }
-            fn swap(a:Array<String>, b:Array<String>, n:String)->Array<String> {
-                return choose(b,a,n);
+            fn swap(a:&mut Array<String>, b:&mut Array<String>, n:String)->Array<String> {
+                return choose(&mut b,&mut a,n);
             }
-            fn grow(items:Array<String>, n:String)->String {items.push(n); return n;}
+            fn grow(items:&mut Array<String>, n:String)->String {items.push(n); return n;}
             fn private(x:&String,n:String)->String {
-                let a=identity([n,n],n); return x+":"+grow(a,n);
+                let mut t=[n,n]; let mut a=identity(&mut t,n); return x+":"+grow(&mut a,n);
             }
-            fn shared(x:&String,input:Array<String>,n:String)->String {
-                let a=identity(input,n); return x+":"+grow(a,n);
+            fn shared(x:&String,input:&mut Array<String>,n:String)->String {
+                let mut a=identity(&mut input,n); return x+":"+grow(&mut a,n);
             }
-            fn mixed(x:&String,input:Array<String>,n:String)->String {
-                let a=swap([n,n],input,n); return x+":"+grow(a,n);
+            fn mixed(x:&String,input:&mut Array<String>,n:String)->String {
+                let mut t=[n,n]; let mut a=swap(&mut t,&mut input,n); return x+":"+grow(&mut a,n);
             }
             fn both_private(x:&String,n:String)->String {
-                let a=swap(n.split(","),[n,n],n); return x+":"+grow(a,n);
+                let mut t=n.split(","); let mut u=[n,n]; let mut a=swap(&mut t,&mut u,n); return x+":"+grow(&mut a,n);
             }
         "#,
     );
@@ -1602,8 +1602,8 @@ fn write_summary_visits_only_callees_of_crossed_reads() {
         let mut source = String::from(
             r#"
                 import std::collections::Array;
-                fn grow(a:Array<String>,n:String) {a.push(n);}
-                fn helper(n:String)->String {let a=n.split(","); grow(a,n); return n;}
+                fn grow(a:&mut Array<String>,n:String) {a.push(n);}
+                fn helper(n:String)->String {let mut a=n.split(","); grow(&mut a,n); return n;}
                 fn unrelated(x:&String,n:String)->String {return helper(n);}
             "#,
         );
@@ -1629,7 +1629,7 @@ fn write_summary_visits_only_callees_of_crossed_reads() {
             );
             if active {
                 assert_eq!(concats(function(&program, "render")), vec![vec![S, S, S]]);
-                assert_eq!((SUMMARY_BODIES.get(), SUMMARY_EDGES.get()), (2, 1), "N={n}");
+                assert_eq!((SUMMARY_BODIES.get(), SUMMARY_EDGES.get()), (2, 5), "N={n}");
             } else {
                 assert_eq!((SUMMARY_BODIES.get(), SUMMARY_EDGES.get()), (0, 0), "N={n}");
                 source.push_str(

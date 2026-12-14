@@ -210,7 +210,14 @@ fn a_task_local_store_keeps_each_slot_shape_off_tasks() {
         );
         let (ok, out) = compile_with_compiler_env(&source, &[]);
         assert!(!ok, "{decls}: {out}");
-        assert!(out.contains("error[E2402]"), "{decls}: {out}");
+        // A class object is lent to the task (E2408); an enum value is
+        // checked structurally for `Sync` (E2402).
+        let code = if decls.starts_with("class") {
+            "error[E2408]"
+        } else {
+            "error[E2402]"
+        };
+        assert!(out.contains(code), "{decls}: {out}");
         assert!(
             out.contains("every value the program stores"),
             "{decls}: {out}"

@@ -26,7 +26,7 @@ fn builtin_contract_diagnostics() {
                 "and_then",
                 "or_else",
             ],
-            16844426018587819948,
+            1795052529480713986,
         ),
         (
             "Result<i64, String>",
@@ -42,17 +42,17 @@ fn builtin_contract_diagnostics() {
                 "and_then",
                 "or_else",
             ],
-            6242959553783097528,
+            11050559710197045630,
         ),
         (
             "Channel<i64>",
             &["send", "recv", "recv_opt", "close"],
-            18329703439523484957,
+            16456706288834386642,
         ),
         (
             "Task<i64>",
             &["result", "cancel", "is_cancelled", "join", "try_join"],
-            4356003309704484011,
+            5007401862090353743,
         ),
         (
             "CancellationToken",
@@ -65,7 +65,7 @@ fn builtin_contract_diagnostics() {
                 "add",
                 "missing",
             ],
-            15002659838638071152,
+            12272479017824855143,
         ),
         (
             "TaskScope",
@@ -78,7 +78,7 @@ fn builtin_contract_diagnostics() {
                 "add",
                 "missing",
             ],
-            9096179418204547670,
+            6526045949379893387,
         ),
         (
             "AtomicI64",
@@ -91,22 +91,22 @@ fn builtin_contract_diagnostics() {
                 "compare_exchange",
                 "missing",
             ],
-            5412459918737279441,
+            15731657083104349419,
         ),
         (
             "AtomicBool",
             &["load", "store", "add", "swap", "compare_exchange"],
-            3199226373889910338,
+            5120904941082026844,
         ),
         (
             "BlockingCell<i64>",
             &["get", "set", "missing"],
-            160423504177804577,
+            2746212305467590693,
         ),
         (
             "BlockingRwCell<i64>",
             &["read", "write", "missing"],
-            2165023077348075317,
+            7739921902972798865,
         ),
         (
             "Map<String, i64>",
@@ -122,17 +122,17 @@ fn builtin_contract_diagnostics() {
                 "freeze",
                 "to_string",
             ],
-            5576490135111172341,
+            2744871404850066489,
         ),
         (
             "Array<i64>",
             &["push", "pop", "len", "get", "set"],
-            2071022398253178807,
+            18380108022557252416,
         ),
         (
             "i64",
             &["to_string", "send", "recv", "close"],
-            15077849157273075124,
+            5423206640812381628,
         ),
     ];
     let mut mismatches = Vec::new();
@@ -211,7 +211,7 @@ fn builtin_contract_constructors() {
     let hash = snapshot.bytes().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     });
-    assert_eq!(hash, 9381832134413499109, "{snapshot}");
+    assert_eq!(hash, 13557740475859855991, "{snapshot}");
 }
 
 #[test]
