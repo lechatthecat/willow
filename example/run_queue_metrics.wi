@@ -1,12 +1,14 @@
 // Run-queue metrics are cumulative, relaxed reads. Compare deltas rather than
-// assuming a fixed schedule or a transaction across several getters.
+// assuming a fixed schedule or a transaction across several getters. Each spawn
+// is published once, to the spawning worker's local queue or to the global
+// queue, so only the sum of both push counters has a fixed lower bound.
 fn measured_worker(done: Channel<i64>) {
     yield();
     done.send(1);
 }
 
 fn main() {
-    let before = sched_global_pushes();
+    let before = sched_global_pushes() + sched_local_pushes();
     let done = Channel<i64>::new();
     let mut i = 0;
     while i < 16 {
@@ -18,8 +20,8 @@ fn main() {
         done.recv();
         i = i + 1;
     }
-    println(sched_global_pushes() > before);
-    println(sched_local_pushes() > 0);
+    println(sched_global_pushes() + sched_local_pushes() >= before + 16);
+    println(sched_global_pushes() >= 0);
     println(sched_local_pop_hits() >= 0);
     println(sched_global_pop_hits() >= 0);
     println(sched_global_pop_attempts() >= 0);
