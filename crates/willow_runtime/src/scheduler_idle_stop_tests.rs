@@ -53,7 +53,9 @@ use std::sync::Barrier;
 
 #[test]
 fn driver_ownership_wait_parks_across_collections() {
-    let _runtime = isolated_runtime();
+    // Isolated runtimes are pooled: drop runnable work an earlier test left,
+    // so the empty drive below completes nothing.
+    let _runtime = fresh_scheduler();
     let _watchdog = crate::test_sync::Watchdog::new("driver ownership wait");
     let owner = crate::runtime::current();
     let _mutator = crate::gc::MutatorRegistration::new();
