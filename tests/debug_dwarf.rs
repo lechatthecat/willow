@@ -162,6 +162,10 @@ fn inspect(bytes: &[u8]) -> Info {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
 fn debug_dwarf_covers_parameters_locals_lines_and_native_execution() {
     let source = include_str!("../example/debug_session.wi");
     let build = Build::new(source, &["--debug"]);
@@ -188,6 +192,10 @@ fn debug_dwarf_covers_parameters_locals_lines_and_native_execution() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
 fn release_omits_willow_dwarf_but_release_debug_retains_it() {
     let source = "fn main() { println(42); }";
     let release = Build::new(source, &["--release"]);
@@ -205,6 +213,10 @@ fn release_omits_willow_dwarf_but_release_debug_retains_it() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
 fn branches_loops_defer_and_shadowed_bindings_keep_behavior() {
     let source = "fn sum(n: i64) -> i64 {\nlet mut total = 0;\nlet mut i = 0;\nwhile i < n {\nif i == 2 { let total = 10; println(total); }\ntotal = total + i;\ni = i + 1;\n}\ndefer { println(99); }\nreturn total;\n}\nfn main() { println(sum(4)); }\n";
     let build = Build::new(source, &["--debug"]);
@@ -232,6 +244,10 @@ fn branches_loops_defer_and_shadowed_bindings_keep_behavior() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
 fn immediate_assignments_and_return_operands_retain_source_lines() {
     let build = Build::new(
         "fn choose(flag: bool) -> i64 {\nlet mut value = 1;\nprintln(value);\nvalue = 2;\nprintln(value);\nif flag { return value; }\nreturn 7;\n}\nfn main() { println(choose(true)); }\n",
@@ -245,6 +261,10 @@ fn immediate_assignments_and_return_operands_retain_source_lines() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
 fn independent_defer_locals_keep_distinct_declarations() {
     let build = Build::new(
         "fn main() {\ndefer { let x = 1; println(x); }\ndefer { let x = 2.5; println(x); }\n}\n",
@@ -263,6 +283,10 @@ fn independent_defer_locals_keep_distinct_declarations() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
 fn dead_reassignment_cannot_report_an_aliased_old_value() {
     let build = Build::new(
         "fn main() {\nlet mut x = 1;\nlet y = x;\nx = 2;\nprintln(y);\n}\n",
@@ -278,6 +302,10 @@ fn dead_reassignment_cannot_report_an_aliased_old_value() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
 fn scalar_types_and_heap_backed_locals_do_not_fabricate_locations() {
     let source = "fn values(n: i64, x: f64, ok: bool) {\nlet text = \"hi\";\nprintln(n); println(x); println(ok); println(text);\n}\nfn main() { values(-7, 1.5, true); }\n";
     let build = Build::new(source, &["--debug"]);
@@ -291,6 +319,10 @@ fn scalar_types_and_heap_backed_locals_do_not_fabricate_locations() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
 fn debug_storage_has_bounded_generated_code_overhead() {
     let build = Build::new(include_str!("../example/debug_session.wi"), &["--debug"]);
     let without = build
@@ -489,6 +521,10 @@ end"##,
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
 fn rooted_reference_aggregate_and_scope_debug_storage() {
     let build = Build::new(include_str!("../example/debug_storage.wi"), &["--debug"]);
     assert_eq!(build.output(), "hello world!\n11\n7\nhello world!\n5\n");
@@ -514,6 +550,10 @@ fn rooted_reference_aggregate_and_scope_debug_storage() {
 const ASYNC_DEBUG_SOURCE: &str = "fn worker(seed: i64) -> i64 {\nlet mut kept = seed + 10;\nlet greeting = \"hello\" + \" async\";\nsleep(1);\nkept = kept + 1;\ngc_collect();\nprintln(greeting);\nreturn kept;\n}\nfn main() { println(worker(2)); }\n";
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
 fn async_frame_debug_locations_survive_resume_and_gc() {
     let source = ASYNC_DEBUG_SOURCE;
     let build = Build::new(source, &["--debug"]);
@@ -562,6 +602,10 @@ fn evaluated_address(bytes: &[u8], relocated_base: u64) -> u64 {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
 fn emitted_reference_expression_follows_relocated_cell_base() {
     let build = Build::new(
         "fn change(reference_value: &mut i64) { reference_value = reference_value + 1; }\nfn main() { let mut rooted_value = 1; change(&mut rooted_value); println(rooted_value); }",
@@ -746,6 +790,10 @@ end"#,
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
 fn interface_pairs_and_reference_dispatch_keep_native_behavior() {
     let build = Build::new(
         include_str!("regressions/interface_reference_params.wi"),

@@ -744,7 +744,14 @@ fn parallel_query_time_and_native_state_are_not_pure() {
     );
     let v = f.query("test", &[]);
     assert!(groups(&v).is_empty());
-    assert!(has_code(&v, "native.boundary") || has_code(&v, "dispatch.incomplete"));
+    // The std catalog marks clock reads as external I/O; a native boundary or
+    // incomplete dispatch blocks them as well.
+    assert!(
+        ["effect.io", "native.boundary", "dispatch.incomplete"]
+            .iter()
+            .any(|code| has_code(&v, code)),
+        "{v}"
+    );
 }
 #[test]
 fn parallel_query_nested_callable_declaration_does_not_execute_body() {

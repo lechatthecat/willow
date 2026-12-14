@@ -387,6 +387,7 @@ debugger. `--batch --command 'continue'` runs a scripted session; repeat
 `--command` for more commands and pass program arguments after `--`.
 The command returns the debugger's exit status. Native debug builds retain
 source variable storage; aggregate values expose their runtime representation.
+Windows MSVC builds do not keep DWARF yet, so source debugging needs Linux or macOS.
 
 See [installation and toolchain requirements](RELEASE_README.md).
 

@@ -1086,7 +1086,8 @@ mod tests {
                 }
             }
             builder.seal_all_blocks();
-            let isa = cranelift_codegen::isa::lookup("x86_64-unknown-linux-gnu".parse().unwrap())
+            // The host ISA: release builds only enable the backend they run on.
+            let isa = cranelift_native::builder()
                 .unwrap()
                 .finish(cranelift_codegen::settings::Flags::new(
                     cranelift_codegen::settings::builder(),

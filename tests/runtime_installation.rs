@@ -26,7 +26,10 @@ impl Install {
             "[project]\nname = \"plain-runtime\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
-        Self(fs::canonicalize(root).unwrap())
+        // Doctor reports plain paths; Windows canonicalization adds a verbatim `\\?\` prefix.
+        let root = fs::canonicalize(root).unwrap();
+        let plain = root.to_str().and_then(|path| path.strip_prefix(r"\\?\"));
+        Self(plain.map_or(root.clone(), PathBuf::from))
     }
     fn command(&self) -> Command {
         let mut cmd = Command::new(self.0.join("bin").join(binary()));

@@ -1063,7 +1063,11 @@ mod tests {
             }
             let bytes = counter::thread_bytes() - bytes;
             assert_eq!(counter::thread_allocations() - allocations, count);
-            assert!(bytes <= 64 * count);
+            // Arc counts plus the context. macOS std `Mutex` holds a pointer
+            // to its lazily boxed pthread mutex where Linux and Windows hold
+            // an inline futex word, so its poison flag pads one more word.
+            let budget = if cfg!(target_os = "macos") { 72 } else { 64 };
+            assert!(bytes <= budget * count, "bytes={bytes} count={count}");
             // macOS initializes its native mutex lazily. This is lock storage,
             // independent of the lazy PanicState and its record/root vectors.
             let before_locks = counter::thread_allocations();
