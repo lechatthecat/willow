@@ -3,8 +3,8 @@
 //! This is the contract the scheduler lock decomposition is built on, specified
 //! and tested here before any queue is moved out from under the global mutex.
 //!
-//! One atomic word per task holds the lifecycle state plus three independent
-//! flag bits. Concurrent transitions compare-exchange the whole word, so a
+//! One atomic word per task holds the lifecycle state plus independent
+//! scheduling flags. Concurrent transitions compare-exchange the whole word, so a
 //! thread that loses a race re-reads and re-decides rather than assuming.
 //! Exclusive scheduler transitions use the same decisions with `&mut` access
 //! protected by the task shard; its mutex supplies publication ordering.
@@ -14,6 +14,8 @@
 //! bit  3      queued           — exactly one run queue holds this task id
 //! bit  4      wake_requested   — a wake arrived while the task was Running
 //! bit  5      cancel_requested — cancellation asked for, consumed at a boundary
+//! bit  6      cached_dispatch  — parked at an eligible boundary; a cached claim may consume it
+//! bit  7      cache_disabled   — callback metadata may change; never reuse a cached descriptor
 //! ```
 //!
 //! Invariants (I1–I6):
