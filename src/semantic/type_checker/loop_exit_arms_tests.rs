@@ -175,7 +175,10 @@ fn loop_exit_arm_analysis_ignores_nested_loops() {
         ("fn f() { for i in 0..2 { break; } }", false),
         ("fn f() { while true { continue; } }", false),
         ("fn f() { if true { break; } else { return; } }", true),
-        ("fn f() { if true { break; } }", false),
+        ("fn f() { if true { break; } }", true),
+        ("fn f() { { break; } }", true),
+        ("fn f() { if false { break; } }", false),
+        ("fn f(flag: bool) { if flag { break; } }", false),
     ] {
         let program = parse(src);
         assert_eq!(

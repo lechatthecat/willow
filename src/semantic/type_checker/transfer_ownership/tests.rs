@@ -30,7 +30,7 @@ fn structured_ownership_reasons_preserve_help_categories() {
         ),
         (
             OwnershipReason::LoanConditionalJoin,
-            "write the join in the same block as the call that lent the value, outside any branch, or stop using the value after the call",
+            "join before the lending block exits, directly or in a nested straight-line block, or stop using the value after the call",
         ),
         (OwnershipReason::LoanDefer, "start the task outside `defer`"),
         (
@@ -168,7 +168,7 @@ fn task_loans_accept_owned_and_reject_alias_hazards() {
         ),
         (
             "conditional join",
-            "let a = [1]; let t = spawn take(a); if true { t.join(); } println(a[0]);",
+            "let a = [1]; let t = spawn take(a); let flag = true; if flag { t.join(); } println(a[0]);",
             true,
         ),
         (

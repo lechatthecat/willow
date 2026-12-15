@@ -586,3 +586,54 @@ with checked Unicode conversion through a `u32` wire representation for char.
 are reserved. Using one as a declaration or member name produces a diagnostic
 explaining that it is a type name and suggesting a different identifier.
 `f32` is an ordinary identifier; Willow does not currently have an `f32` type.
+
+## Standalone blocks
+
+`{ statements }` is a statement wherever a statement is allowed. Each block
+introduces a lexical scope: inner bindings can shadow outer names, outer
+assignments persist, and inner names disappear at `}`. Defers run when their
+block exits; block-local GC roots are cleared then. Escaping closures and
+returned objects retain their captured or returned values. Borrowed tasks must
+obey the ordinary scoped-task rules; reference-borrowed tasks must be explicitly
+joined, directly or through their TaskScope, before their owning block exits.
+The join, finish, or task attachment may occur in a nested standalone block (or
+`if true` without `else`): those scopes execute straight through. An unknown
+conditional, a loop, a deferred body, or another callable cannot discharge an
+outer block's loan. A recovery-capable block also cannot prove an outer join:
+recovery can skip it and resume after the block. A task borrowing an inner local
+must still finish before that inner block exits. This also applies when recovery
+exits the task's own block: a possibly panicking operation before its join cannot
+prove completion. Join before that operation, or keep the task in an outer block
+and join it after recovery. Cleanup can panic during `return`, `?`, `break`, or
+`continue`, so a join after such an exit is not completion evidence. A completed
+join remains valid if later work or cleanup panics; return operands execute
+before their exit cleanup.
+A `lock` still owns its guard until its own body exits.
+
+```willow
+let value = 40;
+{
+    let value = value + 2;
+    defer println("leaving inner");
+    println(value); // 42
+}
+println(value); // 40, after the inner defer
+```
+
+A standalone block is **not a value expression**: `let x = { 42 };`,
+`return { 42 };`, and passing `{ 42 }` as an argument are rejected. As with a
+terminal statement `if`, a block at the end of a function, method or closure
+can contain that callable's trailing expression: `fn answer() -> i64 { { 42 } }`.
+Elsewhere expression statements need `;`; explicit `return`, `break`, and
+`continue` leave their usual enclosing function or loop and run scope cleanup.
+Blocks do not introduce a loop or an independent return destination.
+Recovery resumes after its lexical block. A block with a registered
+recovery-capable defer does not prove that a value-returning function returns;
+provide a return or callable tail after that block.
+
+Value forms of `if` and `match` remain expressions. Match block arms remain
+statement bodies and cannot yield a trailing value, including through a nested
+standalone block; use an expression arm or a helper function. No semicolon is
+needed after a standalone block. Braces at statement start always mean a scope,
+not an object or map: construct objects with `new Class(...)` and maps with
+`Map<K, V>::new()`. See [the runnable block example](standalone_blocks.wi).

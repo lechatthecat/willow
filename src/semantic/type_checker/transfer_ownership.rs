@@ -189,6 +189,10 @@ struct OwnershipState {
     match_scrutinees: IdSet<ExprId>,
     shared_reads: HashSet<Span>,
     region_ends: HashMap<usize, usize>,
+    recovery: super::recovery_loans::RecoveryLoans<usize>,
+    /// Straight-line nested scopes share completion proofs, but retain their
+    /// own lexical end ticks so an inner loan cannot be discharged too late.
+    completion_regions: HashMap<usize, usize>,
     /// Captured mutable slots cannot be replaced by a new local value version.
     captured_bindings: HashSet<usize>,
     /// Possible sources of object-slot replacement values, retained for escape checks.
@@ -210,7 +214,7 @@ struct OwnershipState {
     task_scopes: Vec<LoanScope>,
     /// Open blocks as `(region id, conditional depth at entry)`. Code runs
     /// straight through a block unless it leaves it entirely, so a join
-    /// unconditional in the same block instance ends a loan started there.
+    /// unconditional in the same completion region ends a loan before its lexical exit.
     regions: Vec<(usize, usize)>,
     loan_errors: Vec<(Span, OwnershipReason)>,
     /// One source location per boundary and one causal edge per reported use.
@@ -244,6 +248,7 @@ struct Loan {
     loop_id: usize,
     region: Option<usize>,
     shared: bool,
+    recovery_exit: usize,
 }
 
 impl OwnershipState {
@@ -326,7 +331,7 @@ impl OwnershipState {
         }
     }
 
-    fn enter_control(&mut self, event: AstEvent<'_>) {
+    fn enter_control(&mut self, event: AstEvent<'_>, straight_scope: bool) {
         if let AstEvent::Expr(Expr {
             kind: ExprKind::Match { data },
             ..
@@ -341,6 +346,12 @@ impl OwnershipState {
             _ => {}
         }
         match event {
+            // A standalone scope is a literal-true branch without an else.
+            // Replacing a local there is unconditional, just as outside the
+            // scope; do not merge the fresh value with its discarded alias.
+            // Keep branches with an else conservative: this source walk also
+            // visits their unreachable arm.
+            AstEvent::Stmt(Stmt::If(_)) | AstEvent::ExitStmt(Stmt::If(_)) if straight_scope => {}
             AstEvent::Stmt(Stmt::If(_) | Stmt::While(_) | Stmt::For(_))
             | AstEvent::Expr(
                 Expr {
@@ -513,6 +524,13 @@ impl OwnershipState {
             .last()
             .filter(|(_, depth)| *depth == self.conditional)
             .map(|(id, _)| *id)
+    }
+
+    fn completion_region(&self, region: usize) -> usize {
+        self.completion_regions
+            .get(&region)
+            .copied()
+            .unwrap_or(region)
     }
 }
 
@@ -717,6 +735,7 @@ impl TypeChecker {
         let mut state = OwnershipState::default();
         state.graph.scopes.push(Vec::new());
         state.regions.push((0, 0));
+        state.recovery.enter_scope(0);
         if let AstEvent::Block(body) = root
             && let Some((id, returns, params)) = &self.local.sending_body
             && *id == body.id
@@ -731,15 +750,53 @@ impl TypeChecker {
             }
         }
         let mut walk = AstWalk::new(root);
+        let mut straight_block = None;
+        let mut straight_scope = false;
         while let Some(event) = walk.next() {
             state.graph.ticks += 1;
-            state.enter_control(event);
+            for loan in state.recovery.statement_event(event, 0) {
+                state.loans[loan].recovery_exit = state.graph.ticks;
+            }
+            let straight = match event {
+                AstEvent::Stmt(Stmt::If(branch)) | AstEvent::ExitStmt(Stmt::If(branch)) => {
+                    branch.is_unconditional_scope()
+                        && !super::analysis::block_may_recover(
+                            &branch.then_block,
+                            &self.builtin_calls,
+                        )
+                }
+                _ => false,
+            };
+            state.enter_control(event, straight);
             match event {
+                AstEvent::Stmt(Stmt::If(branch)) if straight => {
+                    straight_block = Some(branch.then_block.id);
+                }
+                AstEvent::Block(block) => {
+                    straight_scope = straight_block.take() == Some(block.id);
+                }
                 AstEvent::EnterScope => {
+                    state.recovery.enter_scope(0);
+                    let completion = if std::mem::take(&mut straight_scope) {
+                        state
+                            .regions
+                            .last()
+                            .map_or(state.graph.ticks, |&(region, _)| {
+                                state.completion_region(region)
+                            })
+                    } else {
+                        state.graph.ticks
+                    };
+                    state
+                        .completion_regions
+                        .insert(state.graph.ticks, completion);
                     state.graph.scopes.push(Vec::new());
                     state.regions.push((state.graph.ticks, state.conditional));
                 }
                 AstEvent::ExitScope => {
+                    for loan in state.recovery.exit_scope(0) {
+                        state.loans[loan].recovery_exit = state.graph.ticks;
+                    }
                     if let Some((region, _)) = state.regions.pop() {
                         state.region_ends.insert(region, state.graph.ticks);
                     }
@@ -757,8 +814,13 @@ impl TypeChecker {
                             .pop();
                     }
                 }
-                AstEvent::Stmt(Stmt::Defer(_)) => state.deferred += 1,
-                AstEvent::ExitStmt(Stmt::Defer(_)) => state.deferred -= 1,
+                AstEvent::Stmt(Stmt::Defer(defer)) => {
+                    state.deferred += 1;
+                    state
+                        .recovery
+                        .enter_defer(0, super::recovery_loans::captured_call(&defer.body));
+                }
+                AstEvent::ExitStmt(Stmt::Defer(defer)) => self.finish_loan_defer(&mut state, defer),
                 AstEvent::Stmt(stmt @ (Stmt::While(_) | Stmt::For(_))) => {
                     if let Stmt::For(for_loop) = stmt {
                         state
@@ -825,7 +887,7 @@ impl TypeChecker {
                         state.leave_scrutinee(expr);
                     }
                 }
-                AstEvent::ExitExpr(expr) => self.exit_transfer_expr(&mut state, expr),
+                AstEvent::ExitExpr(expr) => self.exit_transfer_expr_with_recovery(&mut state, expr),
                 AstEvent::ExitStmt(Stmt::Assign(assign)) => state.assign(assign),
                 AstEvent::ExitStmt(Stmt::FieldAssign(assign)) => {
                     state.graph.use_value(&assign.object);
@@ -870,6 +932,26 @@ impl TypeChecker {
         }
         state.merge_borrowed_inputs();
         self.finish_transfer_ownership(&mut state);
+    }
+
+    fn finish_loan_defer(&self, state: &mut OwnershipState, defer: &DeferStmt) {
+        state.deferred -= 1;
+        for loan in state.recovery.exit_defer(
+            super::recovery_loans::defer_recovers(&defer.body, &self.builtin_calls),
+            0,
+        ) {
+            state.loans[loan].recovery_exit = state.graph.ticks;
+        }
+    }
+
+    /// Record completion before a join can propagate failure to recovery.
+    fn exit_transfer_expr_with_recovery(&mut self, state: &mut OwnershipState, expr: &Expr) {
+        self.exit_transfer_expr(state, expr);
+        if super::recovery_loans::may_panic(expr, &self.expr_types, &self.builtin_calls) {
+            for loan in state.recovery.expression_panic(expr.id(), 0) {
+                state.loans[loan].recovery_exit = state.graph.ticks;
+            }
+        }
     }
 
     /// A `@sending` function's caller owns its result exclusively, so every
@@ -1878,6 +1960,7 @@ impl TypeChecker {
                 if let (Some(value_id), Some(task)) =
                     (state.graph.values.get(&value.id()).copied(), result)
                 {
+                    state.recovery.insert(state.loans.len());
                     state.loans.push(Loan {
                         value: value_id,
                         task,
@@ -1886,6 +1969,7 @@ impl TypeChecker {
                         loop_id: state.graph.loop_id,
                         region: state.region(),
                         shared,
+                        recovery_exit: usize::MAX,
                     });
                     if state.deferred > 0 {
                         state
@@ -2143,7 +2227,9 @@ fn loan_intervals(
             && !state.graph.borrowed[task]
             && !state.graph.escaped[task]
         {
-            completed.entry((task, region)).or_insert(tick);
+            completed
+                .entry((task, state.completion_region(region)))
+                .or_insert(tick);
         }
     }
     complete_scope_loans(state, &mut completed);
@@ -2159,7 +2245,17 @@ fn loan_intervals(
         }
         let end = loan
             .region
-            .and_then(|region| completed.get(&(task, region)).copied())
+            .and_then(|region| {
+                completed
+                    .get(&(task, state.completion_region(region)))
+                    .copied()
+                    .filter(|end| {
+                        state
+                            .region_ends
+                            .get(&region)
+                            .is_none_or(|limit| end < limit)
+                    })
+            })
             .filter(|end| *end > start && task_counts[&task] == 1)
             .or_else(|| {
                 loan.shared
@@ -2169,6 +2265,7 @@ fn loan_intervals(
                     })
                     .flatten()
             })
+            .filter(|end| *end <= loan.recovery_exit)
             .unwrap_or(usize::MAX);
         let reason = if state.graph.locks[value].is_some() {
             Some(OwnershipReason::LoanProtected)
@@ -2288,6 +2385,7 @@ fn complete_scope_loans(
         let mut close = scope.close;
         let mut joined = None;
         if valid && let Some(region) = scope.region {
+            let region = state.completion_region(region);
             for &finish in &scope.finishes {
                 let finish = state.graph.root(finish);
                 if let Some(&tick) = completed.get(&(finish, region)) {
@@ -2299,7 +2397,10 @@ fn complete_scope_loans(
                 close = close.min(parent_close);
                 if parent_valid
                     && scope.start < parent_close
-                    && state.task_scopes[parent].region == scope.region
+                    && state.task_scopes[parent]
+                        .region
+                        .map(|r| state.completion_region(r))
+                        == scope.region.map(|r| state.completion_region(r))
                     && let Some(tick) = parent_joined
                 {
                     joined = Some(joined.map_or(tick, |old| old.min(tick)));
@@ -2310,7 +2411,7 @@ fn complete_scope_loans(
                     let task = state.graph.root(task);
                     if registered < close
                         && registered < joined
-                        && member_region == scope.region
+                        && member_region.map(|r| state.completion_region(r)) == Some(region)
                         && !state.graph.borrowed[task]
                         && !state.graph.escaped[task]
                     {
@@ -2350,7 +2451,7 @@ fn loan_help(reason: OwnershipReason) -> &'static str {
     } else if matches!(reason, OwnershipReason::LoanLoop) {
         "create the value inside the loop body so each iteration lends its own value, or share it through Mutex"
     } else if matches!(reason, OwnershipReason::LoanConditionalJoin) {
-        "write the join in the same block as the call that lent the value, outside any branch, or stop using the value after the call"
+        "join before the lending block exits, directly or in a nested straight-line block, or stop using the value after the call"
     } else if matches!(reason, OwnershipReason::LoanDefer) {
         "start the task outside `defer`"
     } else if matches!(reason, OwnershipReason::LoanProtected) {

@@ -25,6 +25,7 @@ use crate::qualified_name::QualifiedName;
 use crate::semantic::async_borrows::ReferenceArgMode;
 pub(crate) mod analysis;
 pub(crate) mod body;
+pub(crate) mod recovery_loans;
 use crate::semantic::intrinsics::{
     AdtMethod, Intrinsic, MethodLookup, MethodName, OutputBuiltin, ResolvedMethod,
 };

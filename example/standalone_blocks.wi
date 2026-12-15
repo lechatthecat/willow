@@ -1,0 +1,16 @@
+// Standalone blocks introduce lexical scopes. Their cleanup runs at `}`.
+fn answer() -> i64 {
+    // Callable tails can pass through a final block, like a final `if`.
+    { 42 }
+}
+
+fn main() {
+    let value = 40;
+    {
+        let value = value + 2;
+        defer println("leaving inner");
+        println("inner=" + value.to_string());
+    }
+    println("outer=" + value.to_string());
+    println(answer());
+}

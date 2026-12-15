@@ -1692,6 +1692,26 @@ fn native_ownership_diagnostics_and_escape() {
         ),
         (
             "let h = native::Handle::new(1); if true { h.finish(); } h.read();",
+            true,
+            false,
+        ),
+        (
+            "let h = native::Handle::new(1); h.close(); { h.read(); }",
+            true,
+            false,
+        ),
+        (
+            "let h = native::Handle::new(1); h.close(); { h.read(); } h.read();",
+            true,
+            false,
+        ),
+        (
+            "let h = native::Handle::new(1); { h.close(); } h.read();",
+            true,
+            false,
+        ),
+        (
+            "let h = native::Handle::new(1); h.close(); let flag = true; if flag { h.read(); }",
             false,
             false,
         ),
@@ -1723,6 +1743,37 @@ fn native_ownership_diagnostics_and_escape() {
 }
 
 #[test]
+fn native_standalone_blocks_preserve_consumed_handle_diagnostics() {
+    let f = Fixture::new();
+    f.write("src/native.rs", OWNED_NATIVE);
+    f.write("src/main.wi", "import native; fn main() {}");
+    f.approve_native();
+    for (body, count) in [
+        ("h.close(); { h.read(); }", 1),
+        ("h.close(); { h.read(); } h.read();", 2),
+        ("{ h.close(); } h.read();", 1),
+        ("h.close(); if true { h.read(); } h.read();", 2),
+        (
+            "h.close(); let flag = true; if flag { h.read(); } h.read();",
+            0,
+        ),
+    ] {
+        f.write(
+            "src/main.wi",
+            &format!("import native; fn main() {{ let h = native::Handle::new(1); {body} }}"),
+        );
+        let result = f.command(&["check", ".", "--offline"]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(
+            stderr.matches("error[E0906]").count(),
+            count,
+            "{body}: {stderr}"
+        );
+        assert_eq!(result.status.success(), count == 0, "{stderr}");
+    }
+}
+
+#[test]
 fn native_ownership_await_and_runtime_alias() {
     let f = Fixture::new();
     f.write("src/native.rs", OWNED_NATIVE);
@@ -1740,7 +1791,7 @@ fn main() { worker(); println(native::drops()); }
     assert_eq!(out.stdout, b"7\n42\n1\n");
     for body in [
         "let h = native::Handle::new(1); let alias = h; if true { h.finish(); } alias.read();",
-        "let h = native::Handle::new(1); if true { h.finish(); } h.read();",
+        "let h = native::Handle::new(1); let flag = true; if flag { h.finish(); } h.read();",
     ] {
         f.write(
             "src/main.wi",

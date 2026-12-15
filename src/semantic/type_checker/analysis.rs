@@ -125,6 +125,17 @@ pub(crate) fn reference_place_key(mut expr: &Expr) -> Option<String> {
     }
 }
 
+/// Whether a direct deferred handler can resume after this lexical scope.
+pub(crate) fn block_may_recover(
+    block: &Block,
+    builtins: &crate::semantic::intrinsics::BuiltinCalls,
+) -> bool {
+    block.stmts.iter().any(|stmt| {
+        matches!(stmt, Stmt::Defer(defer)
+            if super::check::defer_body_contains_direct_recover(&defer.body, builtins))
+    })
+}
+
 /// Whether every path through a `match` arm's block leaves the arm without
 /// reaching its end: by `return`, or by a `break`/`continue` of a loop that
 /// encloses the `match`. Such an arm hands no value to the
@@ -132,15 +143,16 @@ pub(crate) fn reference_place_key(mut expr: &Expr) -> Option<String> {
 /// so their own `break`/`continue` never count.
 #[cfg(test)]
 pub(crate) fn block_always_leaves_arm(block: &Block) -> bool {
-    cached_arm_leaves(block, &mut std::collections::HashMap::new())
+    cached_arm_leaves(block, &mut std::collections::HashMap::new(), None)
 }
 
-/// Syntax-only facts, scoped to an immutable AST/body-query result.
+/// Exit facts, scoped to an immutable AST and its resolved builtin calls.
 pub(crate) fn cached_arm_leaves(
     block: &Block,
     cache: &mut std::collections::HashMap<BodyId, bool>,
+    builtins: Option<&crate::semantic::intrinsics::BuiltinCalls>,
 ) -> bool {
-    always_leaves(ReturnNode::Block(block), cache)
+    always_leaves(ReturnNode::Block(block), cache, builtins)
 }
 
 #[cfg(test)]
@@ -160,6 +172,7 @@ enum ReturnNode<'a> {
 fn always_leaves(
     mut node: ReturnNode<'_>,
     cache: &mut std::collections::HashMap<BodyId, bool>,
+    builtins: Option<&crate::semantic::intrinsics::BuiltinCalls>,
 ) -> bool {
     enum Frame<'a> {
         Save(BodyId),
@@ -180,7 +193,18 @@ fn always_leaves(
                 #[cfg(test)]
                 ARM_BLOCK_VISITS.with(|count| count.set(count.get() + 1));
                 frames.push(Frame::Save(block.id));
-                let mut stmts = block.stmts.iter();
+                // A registered recovery handler may resume after this block,
+                // so later exits cannot make this arm Never. Earlier exits
+                // still count: the handler would never have been registered.
+                let limit = block
+                    .stmts
+                    .iter()
+                    .position(|stmt| {
+                        matches!(stmt, Stmt::Defer(defer) if builtins.is_some_and(|calls|
+                        super::check::defer_body_contains_direct_recover(&defer.body, calls)))
+                    })
+                    .unwrap_or(block.stmts.len());
+                let mut stmts = block.stmts[..limit].iter();
                 if let Some(stmt) = stmts.next() {
                     frames.push(Frame::Any(stmts));
                     node = ReturnNode::Stmt(stmt);
@@ -189,6 +213,17 @@ fn always_leaves(
                 false
             }
             ReturnNode::Stmt(stmt) => match stmt {
+                Stmt::If(branch) if matches!(branch.cond.kind, ExprKind::Bool { value: true }) => {
+                    node = ReturnNode::Block(&branch.then_block);
+                    continue;
+                }
+                Stmt::If(branch) if matches!(branch.cond.kind, ExprKind::Bool { value: false }) => {
+                    if let Some(other) = &branch.else_block {
+                        node = ReturnNode::Block(other);
+                        continue;
+                    }
+                    false
+                }
                 Stmt::If(branch) => {
                     if let Some(other) = &branch.else_block {
                         frames.push(Frame::ThenElse(other));
@@ -319,11 +354,11 @@ mod tests {
                         } else {
                             index
                         }];
-                        cached_arm_leaves(block, &mut cache);
+                        cached_arm_leaves(block, &mut cache, None);
                     }
                     assert_eq!(ARM_BLOCK_VISITS.get(), blocks.len());
                     for block in &blocks {
-                        cached_arm_leaves(block, &mut cache);
+                        cached_arm_leaves(block, &mut cache, None);
                     }
                     assert_eq!(ARM_BLOCK_VISITS.get(), blocks.len());
                     assert_eq!(cache[&function.body.id], leaf == "return;");
@@ -363,6 +398,28 @@ mod tests {
     }
 
     #[test]
+    fn standalone_blocks_and_constant_arms_preserve_exit_facts() {
+        for (body, exits) in [
+            ("{ return; }", true),
+            ("{ let n = 1; }", false),
+            ("if true { return; } else {}", true),
+            ("if false { return; } else {}", false),
+            ("if false {} else { return; }", true),
+            ("if true {} else { return; }", false),
+        ] {
+            let source = format!("fn f() {{ {body} }}");
+            let (program, errors) =
+                crate::parser::Parser::new(crate::lexer::Lexer::new(&source).tokenize().unwrap())
+                    .parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            let Item::Function(function) = &program.items[0] else {
+                panic!()
+            };
+            assert_eq!(block_always_leaves_arm(&function.body), exits, "{body}");
+        }
+    }
+
+    #[test]
     fn return_analysis_handles_fifty_thousand_branches_on_small_stack() {
         std::thread::Builder::new()
             .stack_size(1024 * 1024)
@@ -379,7 +436,9 @@ mod tests {
                         id: crate::parser::ast::BodyId::fresh(),
                         stmts: vec![Stmt::If(IfStmt {
                             cond: Expr {
-                                kind: ExprKind::Bool { value: true },
+                                kind: ExprKind::Var {
+                                    name: "condition".into(),
+                                },
                                 span,
                                 id: ExprId::fresh(),
                             },

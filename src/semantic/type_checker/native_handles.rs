@@ -277,10 +277,11 @@ impl TypeChecker {
 }
 
 fn control_statement(stmt: &Stmt) -> bool {
-    matches!(
-        stmt,
-        Stmt::If(_) | Stmt::While(_) | Stmt::For(_) | Stmt::Defer(_)
-    )
+    match stmt {
+        Stmt::If(branch) => !branch.is_unconditional_scope(),
+        Stmt::While(_) | Stmt::For(_) | Stmt::Defer(_) => true,
+        _ => false,
+    }
 }
 fn control_expression(expr: &Expr) -> bool {
     matches!(

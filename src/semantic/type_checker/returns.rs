@@ -22,7 +22,7 @@
 //!   it. Rejecting those would be gratuitous — the shape is how a worker or an
 //!   event loop is written, and the function genuinely never returns.
 //!
-//! `if` needs both arms, and a statement `match` needs every arm; the match case
+//! Nonconstant `if` needs both arms; a statement `match` needs every arm. The match case
 //! is sound because a non-exhaustive `match` is already E1202, so the arms it
 //! lists are the only ways through. `for` never counts however its body ends: an
 //! empty range runs zero iterations. `defer` never counts either — its body runs
@@ -141,11 +141,20 @@ impl TypeChecker {
 
     /// Whether every path through `block` leaves the enclosing function.
     fn block_diverges(&self, block: &Block) -> bool {
-        // A diverging statement makes the rest of the block unreachable, so one
-        // anywhere is enough.
+        // A registered recovery-capable defer can resume AFTER this scope,
+        // including when an exit or its cleanup panics. As with the outermost
+        // recovery restriction, that scope cannot prove a value is returned.
+        // A handler after an already-diverging statement is never registered.
+        let mut recovers = false;
         for stmt in &block.stmts {
+            if let Stmt::Defer(defer) = stmt {
+                recovers |= super::check::defer_body_contains_direct_recover(
+                    &defer.body,
+                    &self.builtin_calls,
+                );
+            }
             if self.stmt_diverges(stmt) {
-                return true;
+                return !recovers;
             }
         }
         false
@@ -154,6 +163,14 @@ impl TypeChecker {
     fn stmt_diverges(&self, stmt: &Stmt) -> bool {
         match stmt {
             Stmt::Return(_) => true,
+            // Standalone scopes use the same constant-branch representation.
+            Stmt::If(s) if matches!(s.cond.kind, ExprKind::Bool { value: true }) => {
+                self.block_diverges(&s.then_block)
+            }
+            Stmt::If(s) if matches!(s.cond.kind, ExprKind::Bool { value: false }) => s
+                .else_block
+                .as_ref()
+                .is_some_and(|block| self.block_diverges(block)),
             Stmt::If(s)
                 if matches!(&s.cond.kind,
                 ExprKind::Call { data } if data.callee == "$local_executor_enter") =>

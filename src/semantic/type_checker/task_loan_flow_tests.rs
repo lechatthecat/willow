@@ -3,8 +3,8 @@
 //! These cases use `spawn`: a direct `f(x)` runs in the same task and
 //! only borrows its arguments for the call instead of taking task loans.
 //!
-//! A loan ends at a join that runs unconditionally in the same block
-//! instance as the call that lent the value. Inside a loop only values created
+//! A loan ends at a join that runs unconditionally before the lending block
+//! exits, including through a nested straight-line scope. Inside a loop only values created
 //! in the current iteration can be lent.
 use crate::diagnostics::{Diagnostic, ErrorCode, Severity};
 
@@ -45,7 +45,7 @@ fn task_loans_block_lambdas_audit_whole_body_once() {
     for body in [
         "let f = || { let c: Array<i64> = [1]; let t = spawn take(c); println(c.len()); t.join(); };",
         "let f = || { let c: Array<i64> = [1]; spawn take(c); println(c.len()); };",
-        "let f = || { let c: Array<i64> = [1]; let t = spawn take(c); if true { t.join(); } println(c.len()); };",
+        "let f = || { let c: Array<i64> = [1]; let t = spawn take(c); let flag = true; if flag { t.join(); } println(c.len()); };",
     ] {
         let diagnostics = errors(body);
         assert!(
@@ -152,19 +152,25 @@ fn task_loans_reject_unsound_paths_with_a_specific_reason() {
             "join only in nested branch",
             "for i in 0..2 { let c = [i]; let t = spawn take(c); if i > 0 { t.join(); } println(c[0]); }",
             "stays lent",
-            "same block",
+            "nested straight-line block",
         ),
         (
             "branch loan joined after branch",
             "let a = [1]; let mut t = spawn take([0]); if a.len() > 0 { t = spawn take(a); } t.join(); println(a[0]);",
             "stays lent",
-            "same block",
+            "nested straight-line block",
         ),
         (
             "lent task variable reassigned before join",
             "let a = [1]; let mut t = spawn take(a); t = spawn take([0]); t.join(); a.push(2);",
             "unavailable until its task has been joined",
             "join the task",
+        ),
+        (
+            "recovery may skip nested join",
+            "let a = [1]; let t = spawn take(a); { defer { let info = recover(); } panic(\"stop\"); t.join(); } println(a[0]);",
+            "stays lent",
+            "nested straight-line block",
         ),
         (
             "join in short-circuit operand",
@@ -298,7 +304,7 @@ fn task_scope_join_discharges_only_completed_local_loans() {
     for body in [
         "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); s.finish(); println(a[0]);",
         "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); s.cancel(); println(a[0]);",
-        "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); if true { s.finish().join(); } println(a[0]);",
+        "let a=[1]; let s=TaskScope::new(); s.add(spawn take(a)); let flag = true; if flag { s.finish().join(); } println(a[0]);",
         "let a=[1]; let s=TaskScope::new(); let child=s.child(); s.add(spawn take(a)); child.finish().join(); println(a[0]);",
         "let a=[1]; let s=TaskScope::new(); s.finish(); s.add(spawn take(a)); s.finish().join(); println(a[0]);",
         "let a=[1]; let mut s=TaskScope::new(); s.add(spawn take(a)); s=TaskScope::new(); s.finish().join(); println(a[0]);",
@@ -373,6 +379,72 @@ fn task_scope_loan_completion_scales_linearly() {
                 (c - b) * (n1 - n0) <= (b - a) * (n2 - n1),
                 "{shape}: {counts:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn recovery_exits_limit_value_loan_completion() {
+    for body in [
+        "let a = [5]; { defer { let info = recover(); } let t = spawn take(a); panic(\"stop\"); t.join(); } a.push(6);",
+        "let a = [5]; { defer { let info = recover(); } let s = TaskScope::new(); s.add(spawn take(a)); panic(\"stop\"); s.finish().join(); } a.push(6);",
+        "let a = [5]; { defer { let info = recover(); } let t = spawn take(a); { defer panic(\"cleanup\"); } t.join(); } a.push(6);",
+        "let a = [5]; { defer { let info = recover(); } let t = spawn take(a); let n = [1][9]; t.join(); } a.push(6);",
+        "let a = [5]; { defer { let info = recover(); } let t = spawn take(a); defer println(plain().len()); t.join(); } a.push(6);",
+    ] {
+        let found = errors(body);
+        assert!(
+            found.iter().any(|d| d.code == ErrorCode::E2408),
+            "{body}: {found:?}"
+        );
+    }
+    for body in [
+        "let a = [5]; { defer { let info = recover(); } let t = spawn take(a); t.join(); panic(\"stop\"); } a.push(6);",
+        "let a = [5]; { defer { let info = recover(); } let s = TaskScope::new(); s.add(spawn take(a)); s.finish().join(); panic(\"stop\"); } a.push(6);",
+        "let a = [5]; let t = spawn take(a); { defer { let info = recover(); } panic(\"stop\"); } t.join(); a.push(6);",
+        "let a = [5]; let s = TaskScope::new(); s.add(spawn take(a)); { defer { let info = recover(); } panic(\"stop\"); } s.finish().join(); a.push(6);",
+    ] {
+        let found = errors(body);
+        assert!(found.is_empty(), "{body}: {found:?}");
+    }
+}
+
+#[test]
+fn early_cleanup_recovery_limits_value_joins_at_each_exit() {
+    for scoped in [false, true] {
+        for exit in ["return;", "if leave { return; }", "break;", "continue;"] {
+            let (start, join) = if scoped {
+                (
+                    "let s = TaskScope::new(); s.add(spawn take(a));",
+                    "s.finish().join();",
+                )
+            } else {
+                ("let t = spawn take(a);", "t.join();")
+            };
+            for complete_first in [false, true] {
+                let work = if complete_first {
+                    format!("{start} {join} {exit}")
+                } else {
+                    format!("{start} {exit} {join}")
+                };
+                let body = format!(
+                    "let a = [5]; let leave = true; {{ defer {{ let info = recover(); }} defer panic(\"cleanup\"); {work} }} a.push(6);"
+                );
+                let body = if matches!(exit, "break;" | "continue;") {
+                    format!("for i in 0..1 {{ {body} }}")
+                } else {
+                    body
+                };
+                let found = errors(&body);
+                if complete_first {
+                    assert!(found.is_empty(), "{body}: {found:?}");
+                } else {
+                    assert!(
+                        found.iter().any(|d| d.code == ErrorCode::E2408),
+                        "{body}: {found:?}"
+                    );
+                }
+            }
         }
     }
 }

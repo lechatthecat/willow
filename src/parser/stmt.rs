@@ -404,6 +404,24 @@ impl Parser {
             }));
         }
         match self.peek_kind().clone() {
+            TokenKind::LBrace => {
+                // Reuse lexical scope, capture and cleanup handling. Constant
+                // branches lower directly into their body, without a runtime
+                // condition or jump. Callable tails follow statement `if`s;
+                // match-arm block restrictions follow them too.
+                let body = self.parse_if_statement_block()?;
+                let span = body.span;
+                Ok(Stmt::If(IfStmt {
+                    cond: Expr {
+                        kind: ExprKind::Bool { value: true },
+                        span,
+                        id: ExprId::fresh(),
+                    },
+                    then_block: body,
+                    else_block: None,
+                    span,
+                }))
+            }
             TokenKind::Let => self.parse_let(),
             TokenKind::Const => Err(self
                 .err(
@@ -1496,6 +1514,38 @@ struct PatternBinding {
 mod tail_tests {
     use super::*;
     use crate::parser::iter::{AstEvent, AstWalk};
+
+    #[test]
+    fn standalone_blocks_parse_in_linear_work() {
+        for nested in [false, true] {
+            let mut previous = None;
+            for count in [16, 32, 64, 128] {
+                let body = if nested {
+                    format!("{}println(1);{}", "{ ".repeat(count), " }".repeat(count))
+                } else {
+                    "{ println(1); }".repeat(count)
+                };
+                let source = format!("fn main() {{ {body} }}");
+                super::super::PARSER_TOKEN_READS.with(|n| n.set(0));
+                let (program, errors) =
+                    Parser::new(crate::lexer::Lexer::new(&source).tokenize().unwrap()).parse();
+                assert!(errors.is_empty(), "{errors:?}");
+                let reads = super::super::PARSER_TOKEN_READS.with(|n| n.get());
+                let Item::Function(f) = &program.items[0] else {
+                    panic!()
+                };
+                let scopes = AstWalk::new(AstEvent::Block(&f.body))
+                    .filter(|event| matches!(event, AstEvent::Stmt(Stmt::If(_))))
+                    .count();
+                assert_eq!(scopes, count);
+                if let Some((old_count, old_reads)) = previous {
+                    assert!(reads <= old_reads * count / old_count);
+                }
+                eprintln!("standalone blocks: nested={nested} scopes={count} token_reads={reads}");
+                previous = Some((count, reads));
+            }
+        }
+    }
 
     #[test]
     fn callable_tail_token_and_node_work_is_linear() {

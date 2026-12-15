@@ -3117,3 +3117,65 @@ fn inferred_result_callback_repacking_has_linear_cfg_size() {
         );
     }
 }
+
+#[test]
+fn standalone_blocks_add_no_cfg_branches_and_linear_scope_markers() {
+    for nested in [false, true] {
+        for count in [1, 8, 32, 128] {
+            let body = if nested {
+                format!("{}n += 1;{}", "{ ".repeat(count), " }".repeat(count))
+            } else {
+                "{ n += 1; }".repeat(count)
+            };
+            let program = lir_checked(&format!(
+                "fn f(value: i64) -> i64 {{ let mut n = value; {body} return n; }}"
+            ));
+            let f = func(&program, "f");
+            assert!(
+                !f.blocks
+                    .iter()
+                    .any(|block| matches!(block.terminator, SourceTerminator::Branch { .. }))
+            );
+            let instructions: usize = f.blocks.iter().map(|b| b.instrs.len()).sum();
+            assert!(instructions <= 8 * count + 8, "{count}: {instructions}");
+            eprintln!(
+                "standalone blocks: nested={nested} scopes={count} blocks={} instructions={instructions}",
+                f.blocks.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn standalone_blocks_clear_local_roots_before_later_work() {
+    let program =
+        lir_checked("fn f() -> i64 { { let a = [1]; println(a[0]); } gc_collect(); return 2; }");
+    let f = func(&program, "f");
+    let array = f
+        .locals
+        .iter()
+        .find(|local| local.ty == Type::Array(Box::new(Type::I64)))
+        .expect("array local")
+        .id;
+    let instructions: Vec<_> = f.blocks.iter().flat_map(|b| &b.instrs).collect();
+    let clear = instructions.iter().position(|inst| matches!(inst, SourceInst::ClearScopeRoots { locals } if locals.contains(&array))).expect("block root clear");
+    let collect = instructions.iter().position(|inst| matches!(inst, SourceInst::Compute { value: LirRvalue::BuiltinCall { callee, .. }, .. } if callee.name().as_ref() == "gc_collect")).expect("collection call");
+    assert!(clear < collect);
+}
+
+#[test]
+fn standalone_blocks_nested_root_clears_are_linear() {
+    for count in [1, 8, 32, 128] {
+        let source = format!(
+            "fn f() {{ {}println(1);{} }}",
+            "{ let a = [1];".repeat(count),
+            " }".repeat(count)
+        );
+        let program = lir_checked(&source);
+        let f = func(&program, "f");
+        let clears = scope_clear_entries(f);
+        // Each array has one temporary last-use clear and one lexical binding clear.
+        assert_eq!(clears, 2 * count);
+        eprintln!("standalone blocks: nested_locals={count} root_clear_entries={clears}");
+    }
+}

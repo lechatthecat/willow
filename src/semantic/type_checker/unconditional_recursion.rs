@@ -248,10 +248,19 @@ impl Flow<'_> {
             Stmt::Return(s) => then(s.value.as_ref().map_or(NEXT, |e| self.expr(e)), RETURN),
             Stmt::Break(_) => BREAK,
             Stmt::Continue(_) => CONTINUE,
-            Stmt::If(s) => then(
-                self.expr(&s.cond),
-                self.block(&s.then_block) | s.else_block.as_ref().map_or(NEXT, |b| self.block(b)),
-            ),
+            Stmt::If(s) => {
+                let exits = match s.cond.kind {
+                    ExprKind::Bool { value: true } => self.block(&s.then_block),
+                    ExprKind::Bool { value: false } => {
+                        s.else_block.as_ref().map_or(NEXT, |b| self.block(b))
+                    }
+                    _ => {
+                        self.block(&s.then_block)
+                            | s.else_block.as_ref().map_or(NEXT, |b| self.block(b))
+                    }
+                };
+                then(self.expr(&s.cond), exits)
+            }
             Stmt::While(s) => {
                 let body = self.block(&s.body);
                 let mut exits = body & (RETURN | RECURSE | STOP);

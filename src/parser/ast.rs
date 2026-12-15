@@ -717,8 +717,8 @@ pub enum Stmt {
     /// `continue;` — skip to the next iteration of the innermost loop.
     Continue(crate::diagnostics::Span),
     /// `defer <call>;`, `defer match ... { ... }`, or `defer { ... }` — run the
-    /// body when the enclosing SCOPE exits (LIFO; fallthrough/return/`?`/
-    /// break/continue; not on panic).
+    /// body when the enclosing scope exits (LIFO; fallthrough/return/`?`/
+    /// break/continue, panic unwinding and cancellation).
     /// A direct call's receiver and arguments are evaluated at registration.
     Defer(DeferStmt),
     /// `lock <expr> as [mut] <ident> { ... }` — a compiler-managed critical
@@ -955,6 +955,14 @@ pub struct IfStmt {
     pub span: Span,
 }
 
+impl IfStmt {
+    /// Standalone lexical blocks use this representation. Source walks can
+    /// treat it as straight-line code because there is no skipped else body.
+    pub(crate) fn is_unconditional_scope(&self) -> bool {
+        self.else_block.is_none() && matches!(self.cond.kind, ExprKind::Bool { value: true })
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DeferStmt {
     pub body: DeferBody,
@@ -965,7 +973,7 @@ pub struct DeferStmt {
 pub enum DeferBody {
     /// The parser accepts an expression here so the type checker can issue
     /// E0905 for unsupported forms. Valid forms are a direct call/print or a
-    /// `match` expression.
+    /// `match` or `select` expression.
     Expr(Expr),
     Block(Block),
 }

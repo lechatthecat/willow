@@ -2498,6 +2498,7 @@ fn lower_match(
                     crate::semantic::type_checker::analysis::cached_arm_leaves(
                         block,
                         &mut ctx.arm_leaves,
+                        ctx.tables.builtin_calls,
                     )
                 }) {
                     Type::Never

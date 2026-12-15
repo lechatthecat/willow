@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::builtin_types::{self, BuiltinTypeId};
 use super::intrinsics::{BuiltinCalls, Intrinsic};
+use super::type_checker::recovery_loans::{self, RecoveryLoans};
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::parser::ast::*;
 use crate::parser::iter::{AstEvent, AstWalk};
@@ -235,10 +236,10 @@ impl Checker<'_> {
         let mut diagnostic = Diagnostic::new(
             Severity::Error, ErrorCode::E1708,
             "task reference borrow escapes its discharge block",
-        ).with_label(Label::primary(span, "task must be joined directly or by its scope in its originating block"))
+        ).with_label(Label::primary(span, "task must finish before its originating block exits"))
          .with_label(Label::secondary(task.origin, "task captures reference arguments here"))
          .with_label(Label::secondary(task.block, "borrow discharge block"))
-         .with_help("join the task or join its owning TaskScope.finish() result in the same block before any transfer or exit");
+         .with_help("join the task or its TaskScope.finish() result before any transfer or exit; a nested straight-line block is allowed, a conditional, loop, defer or callable is not");
         for &(reference, mutable) in &task.references {
             diagnostic = diagnostic.with_label(Label::secondary(
                 reference,
@@ -261,7 +262,9 @@ impl Checker<'_> {
     )]
     fn walk<'a>(&mut self, root: AstEvent<'a>, boundary: Span, escape_label: Option<Span>) {
         let mut state = WalkState::default();
+        state.recovery.enter_scope(0);
         let mut next_block = None;
+        let mut straight_block = None;
         let mut statements = Vec::new();
         let mut callable = 0usize;
         let mut loops = 0usize;
@@ -273,13 +276,27 @@ impl Checker<'_> {
         let mut conditional_depth = 0usize;
         for event in AstWalk::new(root) {
             count_event();
+            for call in state.recovery.statement_event(event, callable) {
+                state.escape(self, call, state.blocks.last().map_or(boundary, |b| b.span));
+            }
             match event {
-                AstEvent::Block(block) => next_block = Some(block.span),
+                AstEvent::Block(block) => {
+                    let straight = straight_block.take() == Some(block.id)
+                        && !super::type_checker::analysis::block_may_recover(block, self.calls);
+                    next_block = Some((block.span, straight));
+                }
                 AstEvent::EnterScope => {
+                    state.recovery.enter_scope(callable);
                     state.scopes.push(Vec::new());
-                    if let Some(span) = next_block.take() {
+                    if let Some((span, straight)) = next_block.take() {
+                        let region = if straight {
+                            state.blocks.last().map_or(state.blocks.len(), |b| b.region)
+                        } else {
+                            state.blocks.len()
+                        };
                         state.blocks.push(BlockState {
                             span,
+                            region,
                             scope: state.scopes.len(),
                             pending: HashMap::new(),
                             scoped: Vec::new(),
@@ -289,6 +306,9 @@ impl Checker<'_> {
                     }
                 }
                 AstEvent::ExitScope => {
+                    for call in state.recovery.exit_scope(callable) {
+                        state.escape(self, call, state.blocks.last().map_or(boundary, |b| b.span));
+                    }
                     if let Some(block) = state
                         .blocks
                         .pop_if(|block| block.scope == state.scopes.len())
@@ -328,6 +348,11 @@ impl Checker<'_> {
                         .push(name);
                 }
                 AstEvent::Stmt(stmt) => {
+                    if let Stmt::If(branch) = stmt
+                        && branch.is_unconditional_scope()
+                    {
+                        straight_block = Some(branch.then_block.id);
+                    }
                     let mut statement = StatementState {
                         allowed_call: None,
                         new_binding: None,
@@ -336,9 +361,12 @@ impl Checker<'_> {
                         transferred: None,
                         attach: None,
                     };
-                    if matches!(stmt, Stmt::Defer(_)) {
+                    if let Stmt::Defer(defer) = stmt {
                         deferred += 1;
                         callable += 1;
+                        state
+                            .recovery
+                            .enter_defer(callable, recovery_loans::captured_call(&defer.body));
                     }
                     let block_span = state.blocks.last().map_or(boundary, |b| b.span);
                     if let Stmt::Let(binding) = stmt
@@ -372,6 +400,7 @@ impl Checker<'_> {
                                 callable,
                                 loops,
                                 block: block_span,
+                                conditional_depth,
                             },
                         );
                     }
@@ -396,7 +425,12 @@ impl Checker<'_> {
                             .blocks
                             .last_mut()
                             .and_then(|block| block.pending.remove(binding.name.as_str()));
-                        if let Some(call) = old {
+                        if let Some(call) = old
+                            && statements
+                                .last()
+                                .and_then(|s| s.attach.map(|(_, call, _)| call))
+                                != Some(call)
+                        {
                             state.escape(self, call, binding.span);
                         }
                     }
@@ -408,9 +442,15 @@ impl Checker<'_> {
                     if matches!(stmt, Stmt::While(_) | Stmt::For(_)) {
                         loops -= 1;
                     }
-                    if matches!(stmt, Stmt::Defer(_)) {
+                    if let Stmt::Defer(defer) = stmt {
                         deferred -= 1;
                         callable -= 1;
+                        for call in state.recovery.exit_defer(
+                            recovery_loans::defer_recovers(&defer.body, self.calls),
+                            callable,
+                        ) {
+                            state.escape(self, call, defer.span);
+                        }
                     }
                     let statement = statements
                         .pop()
@@ -450,19 +490,16 @@ impl Checker<'_> {
                     }
                     if let Some((scope, call, binding)) = statement.attach {
                         state.task_scopes[scope].tasks.push(call);
+                        // Attachment does not shorten the original loan's
+                        // lexical lifetime when it occurs in a nested scope.
+                        let owner = state.origin_blocks[&call];
                         state
                             .blocks
-                            .last_mut()
-                            .expect("pending tasks are registered inside an active block")
+                            .get_mut(owner)
+                            .expect("an active task retains its originating block")
                             .scoped
                             .push(call);
                         if let Some(name) = binding {
-                            state
-                                .blocks
-                                .last_mut()
-                                .expect("pending tasks are registered inside an active block")
-                                .pending
-                                .insert(name, call);
                             state
                                 .names
                                 .get_mut(name)
@@ -597,15 +634,18 @@ impl Checker<'_> {
                         } = operand
                         {
                             if state.join_in_callable(name, callable)
-                                && let Some(block) = state.blocks.last_mut()
-                                && block.conditional_depth == conditional_depth
-                                && block.deferred == deferred
-                                && let Some(call) = block.pending.remove(name.as_str())
+                                && let Some(call) = state.named_task(name)
+                                && state.can_discharge(call, conditional_depth, deferred)
                             {
                                 state.remove(call);
                             }
                         } else {
                             state.remove(operand.id());
+                        }
+                    }
+                    if recovery_loans::may_panic(expr, self.types, self.calls) {
+                        for call in state.recovery.expression_panic(expr.id(), callable) {
+                            state.escape(self, call, expr.span());
                         }
                     }
                     match expr {
@@ -665,6 +705,9 @@ fn reference_places<'a>(
 
 struct BlockState<'a> {
     span: Span,
+    /// Shared by an outer block and its straight-line nested scopes. Lexical
+    /// ownership still uses the actual block, so inner loans cannot escape.
+    region: usize,
     scope: usize,
     pending: HashMap<&'a str, ExprId>,
     scoped: Vec<ExprId>,
@@ -693,6 +736,8 @@ struct WalkState<'a> {
     next_binding: usize,
     places: HashMap<(usize, String), PlaceLoans>,
     task_places: IdMap<ExprId, Vec<(usize, String)>>,
+    origin_blocks: IdMap<ExprId, usize>,
+    recovery: RecoveryLoans<ExprId>,
     blocks: Vec<BlockState<'a>>,
     active: IdMap<ExprId, (BorrowedTask, usize, usize)>,
     by_callable: HashMap<usize, IdSet<ExprId>>,
@@ -744,9 +789,28 @@ struct ScopePosition {
     callable: usize,
     loops: usize,
     block: Span,
+    conditional_depth: usize,
 }
 
 impl<'a> WalkState<'a> {
+    fn named_task(&self, name: &str) -> Option<ExprId> {
+        self.names.get(name)?.last()?.1
+    }
+
+    fn can_discharge(&self, call: ExprId, conditional_depth: usize, deferred: usize) -> bool {
+        #[cfg(test)]
+        DISCHARGE_LOOKUPS.with(|count| count.set(count.get() + 1));
+        let Some(&owner) = self.origin_blocks.get(&call) else {
+            return false;
+        };
+        let origin = &self.blocks[owner];
+        self.blocks.last().is_some_and(|current| {
+            origin.region == current.region
+                && origin.conditional_depth == conditional_depth
+                && origin.deferred == deferred
+        })
+    }
+
     fn join_in_callable(&self, name: &str, callable: usize) -> bool {
         let Some((_, Some(call))) = self.names.get(name).and_then(|names| names.last()) else {
             return true;
@@ -790,7 +854,7 @@ impl<'a> WalkState<'a> {
         &mut self,
         checker: &mut Checker<'_>,
         scope: usize,
-        finish: Option<Span>,
+        finish: Option<(usize, usize)>,
         span: Span,
     ) {
         let mut work = vec![scope];
@@ -802,10 +866,8 @@ impl<'a> WalkState<'a> {
             let tasks = std::mem::take(&mut node.tasks);
             for call in tasks {
                 count_scope_work();
-                if finish.is_some_and(|block| {
-                    self.active
-                        .get(&call)
-                        .is_some_and(|(task, _, _)| task.block == block)
+                if finish.is_some_and(|(conditional, deferred)| {
+                    self.can_discharge(call, conditional, deferred)
                 }) {
                     self.remove(call);
                 } else {
@@ -833,6 +895,7 @@ impl<'a> WalkState<'a> {
             callable,
             loops,
             block,
+            conditional_depth,
         } = position;
         let binding = match stmt {
             Stmt::Let(s) => Some(s.name.as_str()),
@@ -878,7 +941,12 @@ impl<'a> WalkState<'a> {
             && let Some(scope) = self.scope_receiver(checker, &call.object, callable, loops)
         {
             statement.scope_receiver = Some(call.object.id());
-            self.drain_scope(checker, scope, Some(block), _call_span.to_owned());
+            self.drain_scope(
+                checker,
+                scope,
+                Some((conditional_depth, 0)),
+                _call_span.to_owned(),
+            );
             return;
         }
         let Expr {
@@ -936,11 +1004,8 @@ impl<'a> WalkState<'a> {
                 kind: ExprKind::Var { name },
                 ..
             } = arg
-                && let Some(call) = self
-                    .blocks
-                    .last()
-                    .and_then(|b| b.pending.get(name.as_str()))
-                    .copied()
+                && let Some(call) = self.named_task(name)
+                && self.can_discharge(call, conditional_depth, 0)
                 && self.active.contains_key(&call)
             {
                 statement.transferred = Some(arg.id());
@@ -998,6 +1063,10 @@ impl<'a> WalkState<'a> {
     }
 
     fn retain_places(&mut self, task: &BorrowedTask, keys: Vec<(usize, String)>) {
+        self.recovery.insert(task.call);
+        if let Some(owner) = self.blocks.len().checked_sub(1) {
+            self.origin_blocks.insert(task.call, owner);
+        }
         for ((_, mutable, span), key) in task.places.iter().zip(&keys) {
             let loans = self.places.entry(key.clone()).or_default();
             if *mutable {
@@ -1010,6 +1079,7 @@ impl<'a> WalkState<'a> {
     }
     fn remove(&mut self, call: ExprId) -> Option<BorrowedTask> {
         let (task, callable, loops) = self.active.remove(&call)?;
+        self.origin_blocks.remove(&call);
         for key in self.task_places.remove(&call).into_iter().flatten() {
             if let Some(loans) = self.places.get_mut(&key) {
                 loans.mutable.remove(&call);
@@ -1096,6 +1166,8 @@ fn count_place_lookup() {
 }
 #[cfg(test)]
 thread_local! { static PLACE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+thread_local! { static DISCHARGE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
 thread_local! { static AST_EVENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
@@ -1281,7 +1353,7 @@ mod tests {
         for body in [
             "s.add(spawn borrow(&mut x));",
             "s.add(spawn borrow(&mut x)); s.finish();",
-            "s.add(spawn borrow(&mut x)); if true { s.finish().join(); }",
+            "s.add(spawn borrow(&mut x)); let flag = true; if flag { s.finish().join(); }",
             "s.add(spawn borrow(&mut x)); while false { s.finish().join(); }",
             "s.add(spawn borrow(&mut x)); return; s.finish().join();",
             "s.add(spawn borrow(&mut x)); if true { return; } s.finish().join();",
@@ -1298,7 +1370,7 @@ mod tests {
             "let t = s.add(spawn borrow(&mut x)); consume(t); s.finish().join();",
             "return s.add(spawn borrow(&mut x));",
             "let t = s.add(spawn borrow(&mut x)); return t;",
-            "let t = spawn borrow(&mut x); if true { s.add(t); } s.finish().join();",
+            "let t = spawn borrow(&mut x); let flag = true; if flag { s.add(t); } s.finish().join();",
             "while false { s.add(spawn borrow(&mut x)); s.finish().join(); }",
             "s.add(spawn borrow(&mut x)); let s = TaskScope::new(); s.finish().join();",
         ] {
@@ -1307,6 +1379,179 @@ mod tests {
                 borrows.iter().any(|d| d.code == ErrorCode::E1708),
                 "{body}: {borrows:?}"
             );
+        }
+    }
+
+    #[test]
+    fn standalone_discharge_work_is_independent_of_nesting_depth() {
+        for scoped in [false, true] {
+            for depth in [1, 16, 64, 128] {
+                for tasks in [1, 8, 32] {
+                    let mut body = String::from("let s = TaskScope::new();");
+                    for i in 0..tasks {
+                        if scoped {
+                            body.push_str("s.add(spawn borrow(&x));");
+                        } else {
+                            body.push_str(&format!("let t{i} = spawn borrow(&x);"));
+                        }
+                    }
+                    body.push_str(&"{ ".repeat(depth));
+                    if scoped {
+                        body.push_str("s.finish().join();");
+                    } else {
+                        for i in 0..tasks {
+                            body.push_str(&format!("t{i}.join();"));
+                        }
+                    }
+                    body.push_str(&" }".repeat(depth));
+                    DISCHARGE_LOOKUPS.set(0);
+                    let (borrows, errors) = analyze(&body);
+                    assert!(errors.is_empty(), "{errors:?}");
+                    assert!(borrows.is_empty(), "{borrows:?}");
+                    let lookups = DISCHARGE_LOOKUPS.get();
+                    assert_eq!(lookups, tasks);
+                    eprintln!(
+                        "scoped={scoped} depth={depth} tasks={tasks} discharge_lookups={lookups}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_blocks_discharge_outer_reference_tasks() {
+        for body in [
+            "let t = spawn borrow(&mut x); { t.join(); }",
+            "let t = spawn borrow(&mut x); { let r = t.join(); println(r); }",
+            "let t = spawn borrow(&mut x); if true { t.join(); }",
+            "let t = spawn borrow(&mut x); { { t.join_result(); } }",
+            "let s = TaskScope::new(); s.add(spawn borrow(&mut x)); { s.finish().join(); }",
+            "let s = TaskScope::new(); s.add(spawn borrow(&mut x)); if true { s.finish().join(); }",
+            "let s = TaskScope::new(); let t = spawn borrow(&mut x); { s.add(t); } s.finish().join();",
+            "let s = TaskScope::new(); let t = spawn borrow(&mut x); { let t = s.add(t); { t.join(); } }",
+            "let s = TaskScope::new(); let t = spawn borrow(&mut x); { let h = s.add(t); } { s.finish().join(); }",
+            "let s = TaskScope::new(); let t = spawn borrow(&mut x); { s.add(t); s.finish().join(); }",
+            "let s = TaskScope::new(); { let c = s.child(); c.add(spawn borrow(&mut x)); { s.finish().join(); } }",
+            "let t = spawn borrow(&mut x); { let t = t.join(); println(t); }",
+            "let t = spawn borrow(&mut x); { defer { let info = recover(); } panic(\"stop\"); t.join(); } t.join();",
+        ] {
+            let (borrows, errors) = analyze(body);
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+            assert!(borrows.is_empty(), "{body}: {borrows:?}");
+        }
+    }
+
+    #[test]
+    fn duplicate_scope_attachment_binding_reports_without_panicking() {
+        let (_, errors) = analyze(
+            "let s = TaskScope::new(); let t = spawn borrow(&mut x); let t = s.add(t); { t.join(); }",
+        );
+        assert!(
+            errors.iter().any(|error| error.code == ErrorCode::E0351),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn standalone_blocks_do_not_discharge_conditional_or_escaping_loans() {
+        for body in [
+            "let t = spawn borrow(&mut x); let flag = true; if flag { { t.join(); } }",
+            "let t = spawn borrow(&mut x); while false { { t.join(); } }",
+            "let t = spawn borrow(&mut x); defer { { t.join(); } }",
+            "let t = spawn borrow(&mut x); { let f = || { t.join(); }; }",
+            "let t = spawn borrow(&mut x); { let t = spawn other(); t.join(); }",
+            "let t = spawn borrow(&mut x); { return; t.join(); }",
+            "let t = spawn borrow(&mut x); { defer { let info = recover(); } panic(\"stop\"); t.join(); }",
+            "let s = TaskScope::new(); { let y = 2; s.add(spawn borrow(&mut y)); } s.finish().join();",
+            "let s = TaskScope::new(); s.add(spawn borrow(&mut x)); let flag = true; if flag { { s.finish().join(); } }",
+            "let s = TaskScope::new(); s.add(spawn borrow(&mut x)); while false { { s.finish().join(); } }",
+            "let s = TaskScope::new(); s.add(spawn borrow(&mut x)); defer { { s.finish().join(); } }",
+        ] {
+            let (borrows, _) = analyze(body);
+            assert!(
+                borrows.iter().any(|d| d.code == ErrorCode::E1708),
+                "{body}: {borrows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_exits_reject_inner_reference_completion_after_panic() {
+        for body in [
+            "{ defer { let info = recover(); } let t = spawn borrow(&mut x); panic(\"stop\"); t.join(); }",
+            "{ let t = spawn borrow(&mut x); defer { let info = recover(); } panic(\"stop\"); t.join(); }",
+            "{ defer { let info = recover(); } let s = TaskScope::new(); s.add(spawn borrow(&mut x)); panic(\"stop\"); s.finish().join(); }",
+            "{ defer { let info = recover(); } { let t = spawn borrow(&mut x); panic(\"stop\"); t.join(); } }",
+            "{ defer { let info = recover(); } let t = spawn borrow(&mut x); { defer panic(\"cleanup\"); } t.join(); }",
+            "{ defer { let info = recover(); } let t = spawn borrow(&mut x); let n = [1][9]; t.join(); }",
+            "{ defer { let info = recover(); } let t = spawn borrow(&mut x); other(); t.join(); }",
+            "{ defer { let info = recover(); } let t = spawn borrow(&mut x); defer println(other()); t.join(); }",
+            "{ defer { let info = recover(); } let a = [1]; let t = spawn borrow(&mut x); a[9] = 2; t.join(); }",
+        ] {
+            let (borrows, errors) = analyze(body);
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+            assert!(
+                borrows.iter().any(|d| d.code == ErrorCode::E1708),
+                "{body}: {borrows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_exits_preserve_completed_and_outer_reference_loans() {
+        for body in [
+            "{ defer { let info = recover(); } let t = spawn borrow(&mut x); t.join(); panic(\"stop\"); }",
+            "{ defer { let info = recover(); } let s = TaskScope::new(); s.add(spawn borrow(&mut x)); s.finish().join(); panic(\"stop\"); }",
+            "let t = spawn borrow(&mut x); { defer { let info = recover(); } panic(\"stop\"); } t.join();",
+            "let s = TaskScope::new(); s.add(spawn borrow(&mut x)); { defer { let info = recover(); } panic(\"stop\"); } s.finish().join();",
+            "{ defer { let info = recover(); } let t = spawn borrow(&mut x); let f = || { panic(\"unused\"); }; t.join(); }",
+            "{ defer { let info = recover(); } let t = spawn borrow(&mut x); defer panic(\"cleanup\"); t.join(); }",
+            "{ defer { let info = recover(); } other(); let t = spawn borrow(&mut x); t.join(); }",
+        ] {
+            let (borrows, errors) = analyze(body);
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+            assert!(borrows.is_empty(), "{body}: {borrows:?}");
+        }
+    }
+
+    #[test]
+    fn early_cleanup_recovery_preserves_reference_exit_rules() {
+        for scoped in [false, true] {
+            for exit in ["return;", "if leave { return; }", "break;", "continue;"] {
+                let (start, join) = if scoped {
+                    (
+                        "let s = TaskScope::new(); s.add(spawn borrow(&mut x));",
+                        "s.finish().join();",
+                    )
+                } else {
+                    ("let t = spawn borrow(&mut x);", "t.join();")
+                };
+                for complete_first in [false, true] {
+                    let work = if complete_first {
+                        format!("{start} {join} {exit}")
+                    } else {
+                        format!("{start} {exit} {join}")
+                    };
+                    let body = format!(
+                        "let leave = true; {{ defer {{ let info = recover(); }} defer panic(\"cleanup\"); {work} }}"
+                    );
+                    let body = if matches!(exit, "break;" | "continue;") {
+                        format!("for i in 0..1 {{ {body} }}")
+                    } else {
+                        body
+                    };
+                    let (borrows, errors) = analyze(&body);
+                    assert!(errors.is_empty(), "{body}: {errors:?}");
+                    if complete_first {
+                        assert!(borrows.is_empty(), "{body}: {borrows:?}");
+                    } else {
+                        assert!(
+                            borrows.iter().any(|d| d.code == ErrorCode::E1708),
+                            "{body}: {borrows:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1791,7 +2036,7 @@ mod tests {
                 true,
             ),
             (
-                "let s = TaskScope::new(); s.add(spawn borrow(&mut x)); s.cancel(); if true { s.finish().join(); }",
+                "let s = TaskScope::new(); s.add(spawn borrow(&mut x)); s.cancel(); let flag = true; if flag { s.finish().join(); }",
                 true,
             ),
         ] {
@@ -1853,7 +2098,7 @@ mod tests {
             "let task = spawn borrow(&mut x); task.cancel(); task.join();",
             "let task = spawn borrow(&mut x); task = spawn other(); task.join();",
             "let task = spawn borrow(&mut x); if true { return; } task.join();",
-            "let task = spawn borrow(&mut x); if true { task.join(); }",
+            "let task = spawn borrow(&mut x); let flag = true; if flag { task.join(); }",
             "let task = spawn borrow(&mut x); while false { task.join(); }",
             "while true { let task = spawn borrow(&mut x); break; }",
             "while true { let task = spawn borrow(&mut x); continue; }",

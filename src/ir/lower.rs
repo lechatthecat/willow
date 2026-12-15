@@ -176,7 +176,7 @@ pub struct PartialCheckerTables<'a> {
     pub(crate) checked: bool,
     /// One unit-wide index, shared by all lowered functions and nested lambdas.
     pub mutable_capture_declarations: std::sync::OnceLock<std::collections::HashSet<Span>>,
-    /// Syntax-only block exit facts computed by checking.
+    /// Block exit facts computed by checking, including resolved recovery calls.
     pub arm_leaves: Option<&'a HashMap<crate::parser::ast::BodyId, bool>>,
     /// Canonical global declarations copied into the owned HIR snapshot.
     pub symbols: Option<&'a symbols::SymbolTable>,

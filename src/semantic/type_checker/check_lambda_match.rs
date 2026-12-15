@@ -2129,6 +2129,7 @@ impl TypeChecker {
                 if crate::semantic::type_checker::analysis::cached_arm_leaves(
                     block,
                     &mut self.arm_leaves,
+                    Some(&self.builtin_calls),
                 ) {
                     Type::Never
                 } else {
