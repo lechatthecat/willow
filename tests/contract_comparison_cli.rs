@@ -1026,3 +1026,112 @@ fn purity_spelling_verify_edit_and_protected_lock_are_equivalent() {
         }
     }
 }
+
+#[test]
+fn verify_edit_source_location_ranges_cli() {
+    let root = std::env::temp_dir().join(format!("willow-location-cli-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.name", "Fixture"]);
+    git(&root, &["config", "user.email", "fixture@example.invalid"]);
+    // Keep Git from normalizing the captured CRLF bytes on any host.
+    git(&root, &["config", "core.autocrlf", "false"]);
+    for newline in ["\n", "\r\n"] {
+        for (source, expected, effect, span_text) in [
+            (
+                "// 日本\nfn main() {\n    println(1);\n}\n",
+                "main.wi:3:5-12",
+                "may-io",
+                "println",
+            ),
+            (
+                include_str!("../example/verify_edit_locations.wi"),
+                "main.wi:3:13-4:8",
+                "may-allocate",
+                "\"first\nsecond\"",
+            ),
+        ] {
+            let source = source.replace('\n', newline);
+            fs::write(root.join("main.wi"), "fn main() {}\n").unwrap();
+            git(&root, &["add", "main.wi"]);
+            git(&root, &["commit", "--allow-empty", "-qm", "No effects"]);
+            let empty_base = git(&root, &["rev-parse", "HEAD"]);
+            fs::write(root.join("main.wi"), &source).unwrap();
+            for removed in [false, true] {
+                let base = if removed {
+                    git(&root, &["add", "main.wi"]);
+                    git(&root, &["commit", "-qm", "Effect evidence"]);
+                    let base = git(&root, &["rev-parse", "HEAD"]);
+                    fs::write(
+                        root.join("main.wi"),
+                        "// relocated target\n\n\nfn main() {}\n",
+                    )
+                    .unwrap();
+                    base
+                } else {
+                    empty_base.clone()
+                };
+                for format in ["text", "json"] {
+                    let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+                        .args(["verify-edit", "--root"])
+                        .arg(&root)
+                        .args(["--base", &base, "--format", format, "--explain"])
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "stdout={} stderr={}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    let text = String::from_utf8(output.stdout).unwrap();
+                    if format == "text" {
+                        assert!(text.contains(&format!("    {expected}\n")), "{text}");
+                        assert!(!text.contains("source location unavailable"), "{text}");
+                        assert!(
+                            text.contains(if removed {
+                                "cause: base "
+                            } else {
+                                "cause: target "
+                            }),
+                            "{text}"
+                        );
+                    } else {
+                        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let causes = report["changes"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .flat_map(|change| change["cause"].as_array().unwrap());
+                        let location = causes
+                            .filter(|cause| {
+                                cause["effect"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .any(|name| name == effect)
+                            })
+                            .find_map(|cause| {
+                                cause.get("location").filter(|location| !location.is_null())
+                            })
+                            .unwrap();
+                        let start = location["start"].as_u64().unwrap() as usize;
+                        let end = location["end"].as_u64().unwrap() as usize;
+                        assert_eq!(&source[start..end], span_text.replace('\n', newline));
+                        assert!(
+                            location.get("line").is_none(),
+                            "wire schema must retain raw offsets"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,5 @@
+// Multiline effect evidence should display an editor-ready source range.
+fn main() {
+    println("first
+second");
+}

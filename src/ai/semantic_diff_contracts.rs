@@ -114,6 +114,7 @@ pub fn incomplete(reason: String) -> Report {
     let original = SemanticDiff::incomplete(reason);
     SemanticDiff {
         display_names: original.display_names,
+        human_locations: Default::default(),
         schema: "willow.semantic-diff.v4",
         status: original.status,
         base: original.base,
@@ -369,6 +370,7 @@ pub fn verify(options: &Options, policy: &Policy) -> Result<Report> {
     summary.contract_diagnostic_positions.clear();
     Ok(SemanticDiff {
         display_names: report.display_names,
+        human_locations: Default::default(),
         schema: "willow.semantic-diff.v4",
         status,
         base: Some(RevisionDescription {

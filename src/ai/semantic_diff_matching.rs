@@ -464,6 +464,7 @@ mod tests {
     #[test]
     fn semantic_diff_rename_human_names_cover_evidence() {
         let report = SemanticDiff {
+            human_locations: Default::default(),
             display_names: (
                 [(
                     "main.wi::function::$dispatch$C::f".to_owned(),

@@ -7,6 +7,8 @@ mod tree;
 pub use tree::resolve_base;
 #[path = "semantic_diff_impact.rs"]
 mod impact;
+#[path = "semantic_diff_locations.rs"]
+mod locations;
 #[path = "semantic_diff_matching.rs"]
 mod matching;
 #[path = "semantic_diff_state.rs"]
@@ -207,6 +209,8 @@ fn serialize_wire<S: serde::Serializer, T: Serialize>(
 pub struct SemanticDiff<C = SymbolChange, S = ReportSummary> {
     #[serde(skip)]
     display_names: DisplayNames,
+    #[serde(skip)]
+    human_locations: locations::HumanLocations,
     pub schema: &'static str,
     pub status: ReportStatus,
     pub base: Option<RevisionDescription>,
@@ -231,6 +235,7 @@ impl SemanticDiff {
     pub fn incomplete(reason: String) -> Self {
         Self {
             display_names: Default::default(),
+            human_locations: Default::default(),
             schema: "willow.semantic-diff.v3",
             status: ReportStatus::Incomplete,
             base: None,
@@ -285,16 +290,13 @@ impl SemanticDiff {
                 for (function, contracts) in functions {
                     for (contract, evidence) in contracts {
                         text.push_str(&format!(
-                            "{contract} {side} {}: assumption at {}:{}\n",
+                            "{contract} {side} {}: assumption at {}\n",
                             matching::human_name(function, &self.display_names),
-                            evidence
-                                .location
-                                .as_ref()
-                                .and_then(|location| location.path.as_deref())
-                                .unwrap_or("?"),
-                            evidence.location.as_ref().map_or_else(
-                                || "null".into(),
-                                |location| location.start.to_string()
+                            self.human_locations.format(
+                                Some(side),
+                                evidence.location.as_ref().and_then(|location| {
+                                    Some((location.path.as_deref()?, location.start, location.end))
+                                }),
                             ),
                         ));
                     }
@@ -391,8 +393,11 @@ impl SemanticDiff {
                     ));
                     if let Some(location) = &cause.location {
                         text.push_str(&format!(
-                            "    {}:{}-{}\n",
-                            location.path, location.start, location.end
+                            "    {}\n",
+                            self.human_locations.format(
+                                cause.side,
+                                Some((&location.path, location.start, location.end)),
+                            )
                         ));
                     }
                 }
@@ -1131,9 +1136,7 @@ fn compare_keys(
         if before.ambiguous.contains(stem) || after.ambiguous.contains(stem) {
             continue;
         }
-        if added != 0 {
-            growth += 1;
-        }
+        growth += usize::from(added != 0);
         let targets_b = b.map(|f| &f.callees);
         let targets_changed = if renames.is_empty() {
             raw_targets_changed
@@ -1219,6 +1222,7 @@ fn compare_keys(
     };
     Ok(SemanticDiff {
         display_names: (before.display_names.clone(), after.display_names.clone()),
+        human_locations: Default::default(),
         schema: "willow.semantic-diff.v3",
         status,
         base: None,
@@ -1314,6 +1318,7 @@ pub fn verify(options: &Options) -> Result<SemanticDiff> {
         revision: "working-tree".into(),
         digest: target_digest.clone(),
     });
+    report.human_locations = locations::HumanLocations::new(&report, &before, &target);
     check_target(&mut report, &root, &target_digest)?;
     Ok(report)
 }

@@ -244,6 +244,29 @@ fn foreign_assumption_verify_edit_keeps_unchanged_and_edited_evidence() {
         assumptions(&unchanged, "target")
     );
 
+    let human = fixture.success(&[
+        "verify-edit",
+        "--base",
+        "HEAD",
+        "--format",
+        "text",
+        "--explain",
+    ]);
+    let human = String::from_utf8(human.stdout).unwrap();
+    let expected = format!(
+        "assumption at src/native.rs:1:1-{}",
+        NATIVE.lines().next().unwrap().len() + 1,
+    );
+    let locations: Vec<_> = human
+        .lines()
+        .filter(|line| line.contains("assumption at"))
+        .collect();
+    assert!(!locations.is_empty(), "{human}");
+    assert!(
+        locations.iter().all(|line| line.ends_with(&expected)),
+        "{human}"
+    );
+
     fixture.write("src/main.wi", CONSTANT);
     let removed = fixture.verify(true);
     assert_assumed(assumptions(&removed, "base"));
