@@ -15,13 +15,18 @@ fn runs(source: &str, expected: &str) {
 fn builtin_name_resolution_every_free_name_uses_user_type_and_body() {
     let mut source = String::new();
     let mut calls = String::new();
-    for builtin in FreeBuiltin::ALL {
-        let name = builtin.name();
+    // `$`-prefixed names are compiler-internal and not source identifiers.
+    let names: Vec<_> = FreeBuiltin::ALL
+        .iter()
+        .map(|builtin| builtin.name())
+        .filter(|name| !name.starts_with('$'))
+        .collect();
+    for name in &names {
         source.push_str(&format!("fn {name}(x: i64) -> i64 {{ return x + 1; }}\n"));
         calls.push_str(&format!("println({name}(41) + 0);\n"));
     }
     source.push_str(&format!("fn main() {{ {calls} }}"));
-    runs(&source, &"42\n".repeat(FreeBuiltin::ALL.len()));
+    runs(&source, &"42\n".repeat(names.len()));
 }
 
 #[test]

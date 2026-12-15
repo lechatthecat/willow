@@ -75,9 +75,10 @@ pub(super) unsafe fn spawn_global_task_initialized_inner(
     // the callback because native initialization may allocate or explicitly
     // collect. A panic leaves an id gap but the guard rolls the unpublished
     // runtime root back.
-    let target = global_components().spawn_target();
+    let components = global_components();
+    let target = components.spawn_target();
     let id = target.reserve_task_id();
-    drive::require_static_mut_task_start(id);
+    drive::require_static_mut_task_start(components.begin_task_start());
     let runtime = crate::runtime::current();
     let mut root = PendingSpawnRoot::new(runtime, frame as *mut u8);
     initialize(id);

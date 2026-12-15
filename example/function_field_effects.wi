@@ -25,7 +25,7 @@ class Heap<T> {
     }
 }
 
-fn heap_sort<T>(items: Array<T>, before: fn(T, T) -> bool) -> Array<T> {
+fn heap_sort<T>(items: &mut Array<T>, before: fn(T, T) -> bool) -> Array<T> {
     let heap = new Heap<T>([], before);
     for item in items {
         heap.push(item);
@@ -38,7 +38,8 @@ fn main() {
     if !heap.ordered(1, 2) {
         panic("comparator result");
     }
-    let sorted = heap_sort([3, 1, 2], |a: i64, b: i64| a < b);
+    let mut input = [3, 1, 2];
+    let sorted = heap_sort(&mut input, |a: i64, b: i64| a < b);
     for value in sorted {
         println(value);
     }

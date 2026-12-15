@@ -214,13 +214,15 @@ fn main() {
 fn object_field_store_sites_add_one_cold_barrier_and_phase_load_each() {
     // Count relocation targets and inline context reads (the per-site
     // mark-phase byte load through the pinned context's gate cell) for
-    // 1/8/32 store sites. A reference field
-    // store adds exactly one cold barrier call and two mark-phase loads per
-    // site (the hot filter's, and the cold re-read after publishing a
-    // private value) relative to an i64 field store, and no root or panic
-    // bracket. A
-    // static (global) store keeps one unconditional barrier call and never
-    // reads the mark phase.
+    // 1/8/32 store sites. Cold runtime calls go through shared
+    // register-preserving adapters, so a site's cold call is a relocation to
+    // `willow_preserving_runtime_*` (or a direct runtime call). A reference
+    // field store adds exactly two cold calls per site (the barrier, and the
+    // publication of a private value into a shared owner) and two mark-phase
+    // loads (the hot filter's, and the cold re-read after publishing)
+    // relative to an i64 field store, and no root or panic bracket. A static
+    // (global) store keeps one unconditional barrier call and never reads the
+    // mark phase.
     const TRACKED: [&str; 5] = [
         "root_push",
         "root_pop",
@@ -237,7 +239,16 @@ fn object_field_store_sites_add_one_cold_barrier_and_phase_load_each() {
             body.repeat(sites),
         );
         let names = compile_and_collect_panic_events_mode(&source, &[], true);
-        TRACKED.map(|target| names.iter().filter(|name| *name == target).count())
+        TRACKED.map(|target| {
+            names
+                .iter()
+                .filter(|name| {
+                    *name == target
+                        || (target == "willow_gc_write_barrier"
+                            && name.starts_with("willow_preserving_runtime_"))
+                })
+                .count()
+        })
     };
     let scalar = [1, 8, 32].map(|sites| counts("b.i = i;", sites));
     let reference = [1, 8, 32].map(|sites| counts("b.n = n;", sites));
@@ -253,7 +264,7 @@ fn object_field_store_sites_add_one_cold_barrier_and_phase_load_each() {
                 "{target}: scalar={scalar:?} reference={reference:?}"
             );
         }
-        assert_eq!(per_site(&reference, 3), added, "{reference:?}");
+        assert_eq!(per_site(&reference, 3), 2 * added, "{reference:?}");
         assert_eq!(per_site(&reference, 4), 2 * added, "{reference:?}");
         assert_eq!(per_site(&global, 3), added, "{global:?}");
         assert_eq!(per_site(&global, 4), 0, "{global:?}");

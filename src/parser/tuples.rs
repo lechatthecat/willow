@@ -237,7 +237,7 @@ mod tests {
                 assert!(
                     diagnostics
                         .iter()
-                        .any(|d| d.code == crate::diagnostics::ErrorCode::E0905
+                        .any(|d| d.code == crate::diagnostics::ErrorCode::E0205
                             && d.message.contains("outermost recovery scope")),
                     "{source}: {diagnostics:?}"
                 );
@@ -268,7 +268,7 @@ mod tests {
                 checker
                     .errors
                     .iter()
-                    .any(|d| d.code == crate::diagnostics::ErrorCode::E0905
+                    .any(|d| d.code == crate::diagnostics::ErrorCode::E0205
                         && d.message.contains("outermost recovery scope")),
                 "{:?}",
                 checker.errors

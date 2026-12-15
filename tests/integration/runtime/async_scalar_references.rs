@@ -288,12 +288,12 @@ fn async_mut_scalar_reference_forwarding_chain() {
         let mut source = String::from("fn f0(x: &mut i64) { yield(); x = x + 1; }");
         for i in 1..depth {
             source.push_str(&format!(
-                "fn f{i}(x: &mut i64) {{ yield(); f{}(&x); x = x + 1; }}",
+                "fn f{i}(x: &mut i64) {{ yield(); f{}(&mut x); x = x + 1; }}",
                 i - 1
             ));
         }
         source.push_str(&format!(
-            "fn main() {{ let mut x = 0; f{}(&x); println(x); }}",
+            "fn main() {{ let mut x = 0; f{}(&mut x); println(x); }}",
             depth - 1
         ));
         let (out, ok) = compile_and_run_gc_stress_mode(&source, "relocate");
@@ -327,8 +327,11 @@ fn async_mut_scalar_reference_preserves_diagnostics() {
 fn async_mut_scalar_reference_sync_overlap_diagnostics() {
     for (ty, initial, _, _) in SCALARS {
         for (async_mode, sync_mode) in [("&mut", "&mut"), ("&mut", "&"), ("&", "&mut")] {
+            // Each call site spells its parameter's mode: `&mut place` or `&place`.
+            let marker = |mode: &str| if mode == "&mut" { "&mut " } else { "&" };
+            let (async_arg, sync_arg) = (marker(async_mode), marker(sync_mode));
             let source = format!(
-                "fn borrow(x: {async_mode} {ty}) {{ yield(); }} fn sync_use(x: {sync_mode} {ty}) {{}} fn main() {{ let mut x = {initial}; let t = spawn borrow(&x); sync_use(&x); t.join(); }}"
+                "fn borrow(x: {async_mode} {ty}) {{ yield(); }} fn sync_use(x: {sync_mode} {ty}) {{}} fn main() {{ let mut x = {initial}; let t = spawn borrow({async_arg}x); sync_use({sync_arg}x); t.join(); }}"
             );
             let errors = compile_error_stderr(&source);
             assert!(errors.contains("E1706"), "{source}\n{errors}");

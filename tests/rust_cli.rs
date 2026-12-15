@@ -355,7 +355,7 @@ fn frontend_errors_keep_structured_locations_without_stderr_leaks() {
 #[test]
 fn frontend_diagnostic_json_excludes_internal_join_and_capture_metadata() {
     for (source, code, witness) in [
-        ("fn main() { (1).join(); }", "E0201", false),
+        ("fn main() { (1).join(); }", "E0350", false),
         (
             "fn run(f: fn() -> i64) -> i64 { return f(); } fn main() { let mut n = 0; let _ = spawn run(|| { n = n + 1; return n; }); }",
             "E2402",

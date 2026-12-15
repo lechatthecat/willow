@@ -296,10 +296,7 @@ impl Parser {
         let modifiers = self.parse_item_modifiers();
         let public = modifiers.contains(Modifiers::PUBLIC);
         if !contracts.is_empty() && !self.check(TokenKind::Fn) {
-            return Err(self.err(
-                ErrorCode::E0102,
-                "effect contracts require a function or method",
-            ));
+            return Err(self.err_structural("effect contracts require a function or method"));
         }
         match self.peek_kind() {
             TokenKind::Fn => {
@@ -314,22 +311,19 @@ impl Parser {
                 self.parse_class(modifiers & (Modifiers::PUBLIC | Modifiers::OPEN))?,
             ))),
             TokenKind::Enum => Ok(Some(Item::Enum(self.parse_enum_decl(public)?))),
-            TokenKind::Const if modifiers.contains(Modifiers::OPEN) => Err(self.err(
-                ErrorCode::E0102,
-                "`open` cannot be used on a `const` declaration",
-            )),
+            TokenKind::Const if modifiers.contains(Modifiers::OPEN) => {
+                Err(self.err_structural("`open` cannot be used on a `const` declaration"))
+            }
             TokenKind::Const => Ok(self
                 .parse_const(modifiers & Modifiers::PUBLIC)?
                 .map(Item::Function)),
-            TokenKind::Interface if modifiers.contains(Modifiers::OPEN) => Err(self.err(
-                ErrorCode::E0102,
-                "`open` cannot be used on an interface declaration",
-            )),
+            TokenKind::Interface if modifiers.contains(Modifiers::OPEN) => {
+                Err(self.err_structural("`open` cannot be used on an interface declaration"))
+            }
             TokenKind::Interface => Ok(Some(Item::Interface(self.parse_interface(public)?))),
-            _ => Err(self.err(
-                ErrorCode::E0102,
-                "expected `fn`, `class`, `enum`, `interface`, or `const`",
-            )),
+            _ => {
+                Err(self.err_structural("expected `fn`, `class`, `enum`, `interface`, or `const`"))
+            }
         }
     }
 
@@ -654,10 +648,9 @@ impl Parser {
                     .with_label(Label::primary(span, "interfaces declare methods only"))
                     .with_help("move state into the implementing class"));
                 }
-                return Err(self.err(
-                    ErrorCode::E0102,
-                    "expected an interface method (`fn name(...) -> Type;`)",
-                ));
+                return Err(
+                    self.err_structural("expected an interface method (`fn name(...) -> Type;`)")
+                );
             }
             let mut method = self.parse_interface_method()?;
             Self::reject_sending(&contracts, &method.params, "interface methods")?;
@@ -818,8 +811,7 @@ impl Parser {
             ));
         }
         if !is_static && initializer.is_some() {
-            return Err(self.err(
-                ErrorCode::E0102,
+            return Err(self.err_structural(
                 "instance fields cannot have an initializer; assign them in `init`",
             ));
         }

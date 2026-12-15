@@ -795,10 +795,10 @@ fn parallel_suggestion_edit_discarded_and_nested_joins() {
         assert_eq!(f.compile_and_observe("transformed"), original);
     }
     for source in [
-        "fn child(x:i64)->i64{return x+1;} fn subject(x:i64){(spawn child(x)).join();(spawn child(x)).join();} fn main(){}",
+        // Pure children that may panic or not terminate are eligible: joins
+        // observe them in source order. I/O and waits stay blocked.
         "fn child(){println(1);} fn subject(){(spawn child()).join();(spawn child()).join();} fn main(){}",
         "fn child(){sleep(1);} fn subject(){(spawn child()).join();(spawn child()).join();} fn main(){}",
-        "fn child()->i64{return child();} fn subject(){(spawn child()).join();(spawn child()).join();} fn main(){}",
     ] {
         let f = Fixture::new(source);
         let query = f.query("subject");
@@ -1306,7 +1306,7 @@ fn parallel_suggestion_generic_method_loan_gates() {
     ] {
         let f = Fixture::new(&format!("{declarations} fn main(){{{body}}}"));
         let output = f.run(&["check", "main.wi"]);
-        rejected(&output, "E2402");
+        rejected(&output, "E2408");
         assert!(
             !text(&output).contains("statically known callee"),
             "{}",
@@ -1316,6 +1316,7 @@ fn parallel_suggestion_generic_method_loan_gates() {
     let f = Fixture::new(
         "open class Cell<T>{pub value:T;pub open fn set(self,x:T){self.value=x;}} fn main(){let a=new Cell<i64>(1);let t=spawn a.set(7);t.join();}",
     );
+    // Virtual dispatch passes the receiver; structural Sync is still required.
     rejected(&f.run(&["check", "main.wi"]), "E2402");
 }
 
@@ -1400,7 +1401,7 @@ fn parallel_suggestion_edit_storage_alias_conflicts() {
             "let mut a=new Cell(1);let b=new Cell(2);a=b;",
             "put(a)",
             "put(b)",
-            "E2402",
+            "E2408",
         ),
     ] {
         let f = Fixture::new(&format!("{defs} fn main(){{{prefix}{first};{second};}}"));
@@ -1515,14 +1516,14 @@ fn parallel_suggestion_edit_constructor_escape_conflicts() {
             r#"let a=new Cell(1);let b=a;"#,
             r#"put(a)"#,
             r#"put(b)"#,
-            r#"E2402"#,
+            r#"E2408"#,
         ),
         (
-            r#"import std::collections::Array; class Cell{pub value:i64;pub init(self,n:i64,sink:Array<Cell>){self.value=n;save(self,sink);}} fn save(c:Cell,sink:Array<Cell>){sink.push(c);} fn put(c:Cell){c.value=7;}"#,
-            r#"let sink:Array<Cell>=[];let a=new Cell(1,sink);let b=new Cell(2,sink);"#,
+            r#"import std::collections::Array; class Cell{pub value:i64;pub init(self,n:i64,sink:&mut Array<Cell>){self.value=n;save(self,&mut sink);}} fn save(c:Cell,sink:&mut Array<Cell>){sink.push(c);} fn put(c:Cell){c.value=7;}"#,
+            r#"let mut sink:Array<Cell>=[];let a=new Cell(1,&mut sink);let b=new Cell(2,&mut sink);"#,
             r#"put(a)"#,
             r#"put(b)"#,
-            r#"E2402"#,
+            r#"E2408"#,
         ),
     ] {
         let f = Fixture::new(&format!("{defs} fn main(){{{prefix}{first};{second};}}"));
@@ -1697,7 +1698,7 @@ fn parallel_suggestion_edit_late_value_and_object_read_conflicts() {
         success(&prepared);
         let prepared = protocol_result(&prepared);
         let transaction = prepared["transaction"].as_str().unwrap();
-        rejected(&f.edit_output("validate", transaction), "E2402");
+        rejected(&f.edit_output("validate", transaction), "E2408");
         rejected(&f.edit_output("apply", transaction), "validated");
         assert_eq!(f.source(), source);
     }

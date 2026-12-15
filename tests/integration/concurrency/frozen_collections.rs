@@ -31,7 +31,7 @@ fn main() {
 fn test_frozen_array_push_rejected() {
     assert_compile_error_contains(
         "import std::collections::Array;\nfn main() { let f = [1, 2].freeze(); f.push(3); }\n",
-        &["error[E0201]", "immutable"],
+        &["error[E0301]", "immutable"],
     );
 }
 
@@ -39,7 +39,7 @@ fn test_frozen_array_push_rejected() {
 fn test_frozen_array_pop_rejected() {
     assert_compile_error_contains(
         "import std::collections::Array;\nfn main() { let f = [1, 2].freeze(); f.pop(); }\n",
-        &["error[E0201]", "immutable"],
+        &["error[E0301]", "immutable"],
     );
 }
 
@@ -55,7 +55,7 @@ fn test_frozen_array_index_assign_rejected() {
 fn test_frozen_array_unknown_method_rejected() {
     assert_compile_error_contains(
         "import std::collections::Array;\nfn main() { let f = [1, 2].freeze(); f.frob(); }\n",
-        &["error[E0201]", "no method `frob`"],
+        &["error[E0350]", "no method `frob`"],
     );
 }
 
@@ -143,7 +143,7 @@ fn main() {
 fn test_frozen_map_insert_rejected() {
     assert_compile_error_contains(
         "import std::collections::Map;\nfn main() { let f = Map<String, i64>::new().freeze(); f.insert(\"x\", 1); }\n",
-        &["error[E0201]", "immutable"],
+        &["error[E0301]", "immutable"],
     );
 }
 
@@ -151,7 +151,7 @@ fn test_frozen_map_insert_rejected() {
 fn test_frozen_map_unknown_method_rejected() {
     assert_compile_error_contains(
         "import std::collections::Map;\nfn main() { let f = Map<String, i64>::new().freeze(); f.frob(); }\n",
-        &["error[E0201]", "no method `frob`"],
+        &["error[E0350]", "no method `frob`"],
     );
 }
 

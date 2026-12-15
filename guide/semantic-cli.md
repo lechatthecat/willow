@@ -54,6 +54,9 @@ decided about safety:
   is treated as possible. Unresolved calls and trusted native declarations
   are listed.
 - `impact`: the callers and callees an edit can reach, across modules.
+- [`verify-edit`](#verify-an-edit): what an edit changed, function by
+  function — effects added or removed, contracts, public API and call
+  targets — between a Git revision and the working tree.
 - [Contract comparison](#compare-scalar-contracts-across-an-edit): whether
   an edit keeps a function's contracts.
 - `willow edit prepare / preview / validate / apply / recover`: structured
@@ -87,6 +90,102 @@ and contextual range failures can both use E0052. A shared code also does not
 establish that two diagnostics have the same cause. Use the reported causes and
 witnesses. Under E2610, `undetermined` distinguishes uncertain effect evidence
 from a known violating operation.
+
+## Verify an edit
+
+`willow check` says whether the edited program compiles. `willow verify-edit`
+says what the edit changed. It analyzes a Git revision and the working tree,
+including uncommitted edits, and compares them declaration by declaration.
+
+```sh
+git rev-parse HEAD                      # choose the base before editing
+# ... the agent edits ...
+willow check . --format ndjson
+willow verify-edit --base HEAD --format json
+```
+
+An agent adds `println("eval", score);` to `Pos::eval` in a parallel chess
+search. The diff is one line; the report shows where it reaches:
+
+```text
+$ willow verify-edit --base HEAD --entry main.wi --fail-on effect-growth --explain
+Semantic verification: complete
+...
+main.wi::function::negamax: exact
+  Effects added: may-io; removed: none
+  Contract unchanged: none -> none
+  Contract violations: base none; target none
+  cause: target may-io via main.wi::function::negamax -> main.wi::function::quiesce -> main.wi::method::Pos::eval (conservative-bound)
+    main.wi:7438-7445
+  Impacted callers: main.wi::function::main, main.wi::function::search_child, main.wi::function::search_parallel, main.wi::function::search_sequential, main.wi::function::think
+...
+main.wi::method::Pos::eval: exact
+  Effects added: may-allocate, may-io; removed: none
+  Contract unchanged: none -> none
+  Contract violations: base none; target none
+  cause: target may-allocate via main.wi::method::Pos::eval (conservative-bound)
+    main.wi:7446-7452
+  cause: target may-io via main.wi::method::Pos::eval (conservative-bound)
+    main.wi:7438-7445
+  ...
+Contract violations: 0; policy violations: 8
+```
+
+For each changed declaration the report gives:
+
+- **Match:** `exact`, or `renamed` with `renamed_to` when a declaration was
+  renamed without changing its signature or body structure.
+- **Effects:** the effects on each side, and which were added or removed.
+- **Causes:** for each added effect, the call chain that reaches it, its
+  source location and its certainty (`--explain` in text, always in JSON).
+- **Impacted callers:** declarations whose behavior the change can reach.
+- **Contracts:** declared contracts on each side, and violations.
+- **Public API** and **call targets**, when they change.
+
+### Options
+
+| Option | Meaning |
+|---|---|
+| `--base REV` | Git revision to compare against (required). Any revision Git resolves: `HEAD`, a branch, a commit. |
+| `--root DIR` | Workspace root (default `.`). Evidence paths are relative to it. |
+| `--entry FILE` | Entry file, relative to the root. Default: project analysis when `project.toml` exists, otherwise `main.wi`. |
+| `--project` | Use project analysis. |
+| `--format json\|text` | One `willow.semantic-diff.v3` JSON document, or text (default). |
+| `--explain` | Add causes and impacted callers to the text output. |
+| `--fail-on effect-growth` | Treat added effects as policy violations (exit 1). Without it, effect growth is reported but doesn't fail. |
+| `--schema v4` | Contract approval policy: `--protected-base COMMIT`, `--approval-evidence FILE --approval-verifier EXECUTABLE`, `--write-contracts-lock`. See [contract comparison](#compare-scalar-contracts-across-an-edit). |
+
+### Exit codes
+
+| Exit | Meaning |
+|---:|---|
+| 0 | Complete, no contract or policy violations. |
+| 1 | A contract violation, or a policy violation you opted into. Contract violations already present in the base are still reported and return 1. |
+| 2 | Invalid arguments, or a base revision that can't be resolved. |
+| 3 | Incomplete — for example, either side doesn't compile, the analysis scope changed, or the working tree changed during analysis. |
+
+Incomplete takes precedence over violations. Never treat exit 3 as success,
+even when the change list is empty.
+
+### Reading the report
+
+- `effect_growth` and `impacted_callers` in `summary` count the changes; each
+  entry in `changes` has `symbol`, `match`, `effects`, `cause`,
+  `impacted_callers`, `contract`, `public_api`, `signature` and `targets`.
+- A cause `location` has a workspace-relative `path` and zero-based byte
+  offsets `start`/`end`. The text output prints the same offsets.
+- Calls through a class method also have a dispatch summary. In JSON its
+  `symbol` contains `$dispatch$`; the text output prints it by source name as
+  `function::Class::method`, next to the method's own `method::Class::method`
+  entry. Both are counted.
+- `certainty` is `conservative-bound` when the analysis assumes the effect
+  is possible, and `missing-source` when a declaration's source wasn't
+  available.
+
+The command reads local Git objects and doesn't check out the base, fetch
+dependencies, build executables, run tests or modify the working tree. The
+full report format, matching rules and input limits are in
+[structured edits](../protocol/ai_toolchain/STRUCTURED_EDITS.md#git-revision-verification).
 
 ## Find work that can run in parallel
 

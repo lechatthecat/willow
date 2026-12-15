@@ -319,6 +319,13 @@ impl OwnershipState {
         result
     }
 
+    /// A match scrutinee runs unconditionally; its arms do not.
+    fn leave_scrutinee(&mut self, expr: &Expr) {
+        if self.match_scrutinees.contains(&expr.id()) {
+            self.conditional += 1;
+        }
+    }
+
     fn enter_control(&mut self, event: AstEvent<'_>) {
         if let AstEvent::Expr(Expr {
             kind: ExprKind::Match { data },
@@ -813,6 +820,9 @@ impl TypeChecker {
                 AstEvent::Expr(expr) => {
                     if self.enter_transfer_expr(&mut state, expr) {
                         walk.skip_children();
+                        // A pruned subtree has no exit event, so a pruned
+                        // match scrutinee leaves its unconditional span here.
+                        state.leave_scrutinee(expr);
                     }
                 }
                 AstEvent::ExitExpr(expr) => self.exit_transfer_expr(&mut state, expr),
@@ -854,10 +864,8 @@ impl TypeChecker {
                 }
                 _ => {}
             }
-            if let AstEvent::ExitExpr(expr) = event
-                && state.match_scrutinees.contains(&expr.id())
-            {
-                state.conditional += 1;
+            if let AstEvent::ExitExpr(expr) = event {
+                state.leave_scrutinee(expr);
             }
         }
         state.merge_borrowed_inputs();

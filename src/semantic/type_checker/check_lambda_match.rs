@@ -280,18 +280,24 @@ impl TypeChecker {
         }
         // Each write is diagnosed by its own lambda, not again by every
         // enclosing environment that forwards the same capture.
-        for (name, span) in syntax.writes {
+        for (name, span, reference) in syntax.writes {
             if let Some(info) = self.symbols.lookup_var(&name).cloned()
                 && (!info.mutable || info.is_param)
             {
-                self.local.capture_writes.insert(span);
-                self.push_capture_write(&name, span, info.declaration_span);
+                if reference {
+                    self.local
+                        .capture_reference_writes
+                        .insert(span, (name, info.declaration_span));
+                } else {
+                    self.local.capture_writes.insert(span);
+                    self.push_capture_write(&name, span, info.declaration_span);
+                }
             }
         }
         captures
     }
 
-    fn push_capture_write(&mut self, name: &str, span: Span, declaration: Span) {
+    pub(super) fn push_capture_write(&mut self, name: &str, span: Span, declaration: Span) {
         let diagnostic = Diagnostic::new(
             Severity::Error,
             ErrorCode::E0301,
@@ -2155,7 +2161,8 @@ pub struct LambdaCapture {
 pub(super) struct CaptureSyntax {
     names: indexmap::IndexMap<String, bool>,
     /// Only this lambda's own writes; descendants propagate the boolean above.
-    writes: Vec<(String, Span)>,
+    /// The flag marks a `&mut` argument rather than an assignment.
+    writes: Vec<(String, Span, bool)>,
 }
 
 /// Walk a nested lambda tree once. A use is propagated towards its binding
@@ -2179,7 +2186,10 @@ impl<'a> CaptureScan<'a> {
         }
     }
 
-    fn note_use(&mut self, name: &str, write: Option<Span>) {
+    /// `write` carries the span of an assignment or `&mut` argument and
+    /// whether it is the latter: a `&mut` argument may reborrow read-only into
+    /// an `&T` parameter, so it is diagnosed once the callee is resolved.
+    fn note_use(&mut self, name: &str, write: Option<(Span, bool)>) {
         let name = if name == "super"
             && self.scopes.get("super").is_none()
             && self.checker.symbols.lookup_var("super").is_none()
@@ -2208,13 +2218,13 @@ impl<'a> CaptureScan<'a> {
                 captures.names.insert(name.to_owned(), write.is_some());
             }
         }
-        if let Some(span) = write {
+        if let Some((span, reference)) = write {
             self.active
                 .last_mut()
                 .expect("active lambda")
                 .1
                 .writes
-                .push((name.into(), span));
+                .push((name.into(), span, reference));
         }
     }
 
@@ -2237,7 +2247,7 @@ impl<'a> CaptureScan<'a> {
             {
                 // Borrow the shared cell, never an environment's value copy.
                 // Field/element references mutate the referent, not the binding.
-                self.note_use(name, Some(arg.span));
+                self.note_use(name, Some((arg.span, true)));
             }
         }
     }
@@ -2260,7 +2270,7 @@ impl<'a> CaptureScan<'a> {
                     ..
                 }) => self.note_use(&call.callee, None),
                 AstEvent::ExitStmt(Stmt::Assign(assign)) => {
-                    self.note_use(&assign.name, Some(assign.span))
+                    self.note_use(&assign.name, Some((assign.span, false)))
                 }
                 AstEvent::ExitExpr(Expr {
                     kind: ExprKind::Lambda { .. },

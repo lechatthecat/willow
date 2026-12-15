@@ -302,7 +302,7 @@ fn static_init_14_a_mistyped_initializer_is_a_diagnostic() {
     let src = "class Cfg { pub static n: i64 = \"text\"; }\nfn main() { println(Cfg::n); }\n";
     let (ok, err) = compile_with_compiler_env(src, &PLAIN);
     assert!(!ok, "a mistyped initializer must not build");
-    assert!(err.contains("E0301"), "unexpected diagnostic:\n{err}");
+    assert!(err.contains("E0201"), "unexpected diagnostic:\n{err}");
 }
 
 /// Perspective 26: the whole example, with every initializer form in one

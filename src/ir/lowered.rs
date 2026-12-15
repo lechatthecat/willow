@@ -749,16 +749,19 @@ pub(crate) fn lower_source_program_with(
     program: &HirProgram,
     overflow_checks: OverflowChecks,
 ) -> SourceProgram {
-    lower_source_program_with_diagnostics(program, overflow_checks, true)
+    lower_source_program_with_diagnostics(program, overflow_checks, true, false)
 }
 
 /// Ordinary release code retains fault locations but has no source call trace.
 /// Its bounded recursive expansion may therefore copy checked operations while
 /// retaining every guard and span. Traced builds preserve the original frames.
+/// With `debug_bindings`, source bindings stay rooted until their lexical scope
+/// ends instead of their last use, so a debugger can still read them.
 pub(crate) fn lower_source_program_with_diagnostics(
     program: &HirProgram,
     overflow_checks: OverflowChecks,
     call_trace: bool,
+    debug_bindings: bool,
 ) -> SourceProgram {
     let resolution = LoweringDeclarations::new(&program.resolution);
     let mut functions = Vec::with_capacity(program.functions.len());
@@ -801,7 +804,7 @@ pub(crate) fn lower_source_program_with_diagnostics(
         .iter_mut()
         .chain(lambdas.iter_mut().map(|lambda| &mut lambda.function))
     {
-        let liveness = lifetime::clear_dead_temporaries(function);
+        let liveness = lifetime::clear_dead_temporaries(function, debug_bindings);
         let _ = liveness;
         function.visit_expr_roots_mut(|expr| {
             expr.visit_mut_preorder(true, |node| {
@@ -2424,6 +2427,18 @@ pub use final_ir::{
 
 pub fn lower_program(program: &HirProgram) -> LirProgram {
     final_ir::finish_program(lower_source_program(program))
+}
+
+/// [`lower_program`] as a traced build lowers it: source bindings stay rooted
+/// for the debugger until their scope ends.
+#[cfg(test)]
+pub(crate) fn lower_debug_program(program: &HirProgram) -> LirProgram {
+    final_ir::finish_program(lower_source_program_with_diagnostics(
+        program,
+        true.into(),
+        true,
+        true,
+    ))
 }
 
 /// Finish one independently stored body after the unit's shared optimization.

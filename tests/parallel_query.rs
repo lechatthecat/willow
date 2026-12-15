@@ -744,7 +744,14 @@ fn parallel_query_time_and_native_state_are_not_pure() {
     );
     let v = f.query("test", &[]);
     assert!(groups(&v).is_empty());
-    assert!(has_code(&v, "native.boundary") || has_code(&v, "dispatch.incomplete"));
+    // The std catalog marks clock reads as external I/O; a native boundary or
+    // incomplete dispatch blocks them as well.
+    assert!(
+        ["effect.io", "native.boundary", "dispatch.incomplete"]
+            .iter()
+            .any(|code| has_code(&v, code)),
+        "{v}"
+    );
 }
 #[test]
 fn parallel_query_nested_callable_declaration_does_not_execute_body() {
@@ -2007,16 +2014,18 @@ fn parallel_extended_entry_facts_survive_only_sound_scope_edges() {
 fn parallel_extended_dependency_proof_is_separate_from_schedule_safety() {
     for (definition, safety) in [
         (
+            // Possible panics are observed at source-order joins.
             "fn div(x:i64)->i64{return 1/x;}fn subject(x:i64,y:i64){div(x);div(y);}",
-            "blocked",
+            "proven",
         ),
         (
             "fn id(x:i64)->i64{return x;}@effects(no_suspend)fn subject(x:i64,y:i64){id(x);id(y);}",
             "blocked",
         ),
         (
+            // Pure calls may run concurrently even when termination is unknown.
             "fn recurse(x:i64)->i64{return recurse(x);}fn subject(x:i64,y:i64){recurse(x);recurse(y);}",
-            "unknown",
+            "proven",
         ),
     ] {
         let q =
@@ -2024,7 +2033,7 @@ fn parallel_extended_dependency_proof_is_separate_from_schedule_safety() {
         let c = &q["result"]["extended"]["opportunities"][0];
         assert_eq!(c["independence"], "proven", "{q}");
         assert_eq!(c["rewrite_safety"], safety, "{q}");
-        assert_eq!(c["edit_available"], false);
+        assert_eq!(c["edit_available"], safety == "proven", "{q}");
     }
 }
 
@@ -2875,7 +2884,7 @@ fn parallel_readonly_array_whole_body_provenance_matches_edit_validation() {
             let checked = fixture.run(&["check", "main.wi"]);
             assert!(
                 !checked.status.success()
-                    && String::from_utf8_lossy(&checked.stderr).contains("E2402"),
+                    && String::from_utf8_lossy(&checked.stderr).contains("E2408"),
                 "{name}: {}",
                 String::from_utf8_lossy(&checked.stderr)
             );

@@ -327,7 +327,7 @@ fn map_method_helps(method: &str) -> Vec<String> {
     );
     let errors = check_errors(&source);
     assert_eq!(errors.len(), 1, "{method}: {errors:?}");
-    assert_eq!(errors[0].code, ErrorCode::E0201, "{method}");
+    assert_eq!(errors[0].code, ErrorCode::E0350, "{method}");
     errors[0].helps.clone()
 }
 

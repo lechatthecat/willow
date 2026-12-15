@@ -178,7 +178,7 @@ fn option_sugar_18_nil_is_removed_before_inference() {
     assert_compile_error_contains(
         "fn main() { let value = nil; }",
         &[
-            "error[E0201]",
+            "error[E0102]",
             "`nil` has been removed",
             "replace `nil` with `None`",
         ],

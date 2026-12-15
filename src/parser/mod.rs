@@ -445,7 +445,17 @@ impl Parser {
                 .with_fix(FixSuggestion::insertion(after, ";", "add `;`")))
         } else {
             let (code, msg) = token_expect_message(&kind);
-            Err(self.err(code, msg))
+            debug_assert_eq!(code, ErrorCode::E0102);
+            if matches!(
+                kind,
+                TokenKind::Semicolon | TokenKind::RParen | TokenKind::RBrace | TokenKind::Fn
+            ) {
+                // A missing delimiter or declaration keyword is not a name
+                // position: a following keyword starts the next construct.
+                Err(self.err_structural(msg))
+            } else {
+                Err(self.err(code, msg))
+            }
         }
     }
 
@@ -518,6 +528,15 @@ impl Parser {
             ));
         }
         diagnostic
+    }
+
+    /// A structural syntax error at the current token. Unlike [`Self::err`],
+    /// a keyword here is not a name the user meant to write, so no
+    /// reserved-keyword rename hint is attached.
+    fn err_structural(&self, msg: impl Into<String>) -> Diagnostic {
+        let msg = msg.into();
+        Diagnostic::new(Severity::Error, ErrorCode::E0102, msg.clone())
+            .with_label(Label::primary(self.current_span(), msg))
     }
 
     /// Like [`Self::err`], but labels a span the parser already has instead of

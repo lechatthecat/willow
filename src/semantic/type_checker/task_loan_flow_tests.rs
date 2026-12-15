@@ -49,7 +49,7 @@ fn task_loans_block_lambdas_audit_whole_body_once() {
     ] {
         let diagnostics = errors(body);
         assert!(
-            diagnostics.iter().any(|d| d.code == ErrorCode::E2402),
+            diagnostics.iter().any(|d| d.code == ErrorCode::E2408),
             "{body}: {diagnostics:?}"
         );
     }
@@ -230,7 +230,7 @@ fn task_loans_report_one_primary_error_per_value() {
         let found = errors(body);
         let mut spans: Vec<_> = found
             .iter()
-            .filter(|d| d.code == ErrorCode::E2402)
+            .filter(|d| d.code == ErrorCode::E2408)
             .map(|d| d.labels[0].span)
             .collect();
         let total = spans.len();
@@ -308,7 +308,7 @@ fn task_scope_join_discharges_only_completed_local_loans() {
     ] {
         let found = errors(body);
         assert!(
-            found.iter().any(|error| error.code == ErrorCode::E2402),
+            found.iter().any(|error| error.code == ErrorCode::E2408),
             "{body}: {found:?}"
         );
     }

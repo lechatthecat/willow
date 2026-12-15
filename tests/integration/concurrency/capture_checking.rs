@@ -4,7 +4,7 @@ use super::*;
 fn test_dgwo4_nonsync_gc_arg_rejected_under_check() {
     let (ok, stderr) = compile_with_data_race_check(NONSYNC_ARG_SRC);
     assert!(!ok, "non-Sync Array arg should be rejected");
-    assert!(stderr.contains("error[E2402]"), "{stderr}");
+    assert!(stderr.contains("error[E2408]"), "{stderr}");
     assert!(stderr.contains("not `Sync`"), "{stderr}");
     assert!(stderr.contains("spawned task"), "{stderr}");
     assert!(stderr.contains("exclusive access"), "{stderr}");
@@ -17,7 +17,7 @@ fn test_dgwo4_low_worker_override_still_rejects_nonsync_arg() {
         !ok,
         "single-worker scheduling must preserve Send/Sync checks"
     );
-    assert!(stderr.contains("error[E2402]"), "{stderr}");
+    assert!(stderr.contains("error[E2408]"), "{stderr}");
     assert!(stderr.contains("spawned task"), "{stderr}");
 }
 
@@ -41,7 +41,7 @@ fn main() {}
 "#,
     );
     assert!(!ok);
-    assert!(stderr.contains("error[E2402]"), "{stderr}");
+    assert!(stderr.contains("error[E2408]"), "{stderr}");
     assert!(stderr.contains("spawned task"), "{stderr}");
     assert!(
         stderr.contains("FrozenMap") && stderr.contains("Mutex<Map"),
@@ -70,7 +70,7 @@ fn main() {}
     );
     assert!(!ok, "{stderr}");
     for text in [
-        "error[E2402]",
+        "error[E2408]",
         "field `cells:",
         "spawned task",
         "FrozenMap",
@@ -220,7 +220,7 @@ fn main() { let xs: Array<i64> = [7, 8]; println(use_xs(xs)); }
 
 #[test]
 fn test_dgwo4_only_offending_args_flagged() {
-    // 15 + 18: with several args, exactly the non-Sync ones report E2402.
+    // 15 + 18: with several args, exactly the non-Sync ones report E2408.
     let (ok, stderr) = compile_with_data_race_check(
         r#"
 import std::collections::Array;
@@ -233,7 +233,7 @@ fn main() {}
 "#,
     );
     assert!(!ok);
-    assert_eq!(stderr.matches("error[E2402]").count(), 2, "{stderr}");
+    assert_eq!(stderr.matches("error[E2408]").count(), 2, "{stderr}");
 }
 
 #[test]
@@ -264,7 +264,14 @@ fn test_closure_async_e2402_help() {
     ] {
         let (ok, stderr) = compile_with_data_race_check(source);
         assert!(!ok, "{stderr}");
-        assert!(stderr.contains("E2402"), "{stderr}");
+        // A class object is lent to the task (E2408); a function value is
+        // checked structurally for `Sync` (E2402).
+        let code = if source.starts_with("class") {
+            "E2408"
+        } else {
+            "E2402"
+        };
+        assert!(stderr.contains(code), "{stderr}");
         assert!(stderr.contains(help), "{stderr}");
         assert!(!stderr.contains("environment-free"), "{stderr}");
         assert!(!stderr.contains("closure"), "{stderr}");
@@ -370,7 +377,7 @@ fn mutate(m: Mutex<Array<i64>>) {
 }
 fn take(a: Array<i64>, m: Mutex<Array<i64>>) {
     let child = spawn mutate(m);
-    a[0] = 3;
+    println(a[0]);
     child.join();
 }
 fn main() {
@@ -381,7 +388,7 @@ fn main() {
 "#;
     let (ok, errors) = compile_with_data_race_check(source);
     assert!(
-        !ok && errors.contains("E2402") && errors.contains("after permanent transfer"),
+        !ok && errors.contains("E2408") && errors.contains("after permanent transfer"),
         "{errors}"
     );
     // The same callee is valid when the mutex owns an independent collection.

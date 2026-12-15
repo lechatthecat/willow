@@ -190,8 +190,7 @@ impl Parser {
                     }
                 }
                 _ => {
-                    return Err(self.err(
-                        ErrorCode::E0102,
+                    return Err(self.err_structural(
                         "expected type (`i64`, `f64`, `bool`, `void`, `fn(...)`, or type name)",
                     ));
                 }
@@ -208,15 +207,12 @@ impl Parser {
                     Some(Frame::FixedArray) => {
                         self.expect(TokenKind::Semicolon)?;
                         let TokenKind::Integer(size) = self.peek_kind().clone() else {
-                            return Err(self.err(
-                                ErrorCode::E0102,
-                                "expected a non-negative integer array length",
-                            ));
+                            return Err(
+                                self.err_structural("expected a non-negative integer array length")
+                            );
                         };
                         if size < 0 {
-                            return Err(
-                                self.err(ErrorCode::E0102, "array length must be non-negative")
-                            );
+                            return Err(self.err_structural("array length must be non-negative"));
                         }
                         self.advance();
                         self.expect(TokenKind::RBracket)?;

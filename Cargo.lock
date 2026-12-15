@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "willow"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -1387,7 +1387,7 @@ dependencies = [
 
 [[package]]
 name = "willow_abi"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "serde",
  "serde_json",
@@ -1399,7 +1399,7 @@ version = "0.1.0"
 
 [[package]]
 name = "willow_continuations"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "willow_runtime"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "corosensei",
  "crossbeam-deque",
@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "willow_runtime_macros"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "quote",
  "syn 3.0.7",

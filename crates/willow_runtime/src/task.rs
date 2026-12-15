@@ -1224,6 +1224,12 @@ mod footprint {
         );
     }
 
+    /// Lock the task's context once. macOS initializes its native mutex on
+    /// first lock: lock storage, not a per-wait cost.
+    fn warm_context_lock(task: &RuntimeTask) {
+        drop(task.state.0.channel_ownership());
+    }
+
     #[test]
     fn f25_prepared_spare_installs_a_channel_wait_without_allocating() {
         use crate::scheduler::scaling_measurements::counting_allocator as counter;
@@ -1244,6 +1250,7 @@ mod footprint {
             "F25: an existing spare is kept, not replaced"
         );
         let mut task = RuntimeTask::new(1);
+        warm_context_lock(&task);
         let allocs_before = counter::thread_allocations();
         assert!(task.install_channel_ownership(channel_token(0x1000)));
         assert!(task.install_channel_ownership(channel_token(0x2000)));
@@ -1265,6 +1272,7 @@ mod footprint {
         );
         // The spare is consumed: the next task without one allocates in place.
         let mut other = RuntimeTask::new(2);
+        warm_context_lock(&other);
         let allocs_before = counter::thread_allocations();
         assert!(other.install_channel_ownership(channel_token(0x1000)));
         assert_eq!(counter::thread_allocations() - allocs_before, 2);
@@ -1492,6 +1500,7 @@ mod footprint {
         for channels in [1, 2] {
             for tasks in [1, 64, 1024] {
                 let mut owners: Vec<_> = (0..tasks).map(RuntimeTask::new).collect();
+                owners.iter().for_each(warm_context_lock);
                 let bytes_before = counter::thread_bytes();
                 let allocs_before = counter::thread_allocations();
                 for task in &mut owners {

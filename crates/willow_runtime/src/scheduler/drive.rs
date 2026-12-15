@@ -708,8 +708,8 @@ pub extern "C" fn willow_sched_require_single_worker_statics() {
 
 /// Starting any task besides the entry task makes `static mut` storage shared
 /// between tasks, which is sound only on a single configured worker.
-pub(super) fn require_static_mut_task_start(id: RuntimeTaskId) {
-    if id > 1
+pub(super) fn require_static_mut_task_start(entry: bool) {
+    if !entry
         && crate::runtime::current()
             .single_worker_statics
             .load(Ordering::Acquire)

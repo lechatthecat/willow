@@ -42,43 +42,43 @@ fn shared_access_rejects_with_boundary_witnesses() {
         (
             "two writers",
             "let c = new Cell(0); let a = spawn change(c); let b = spawn change(c); a.join(); b.join();",
-            ErrorCode::E2402,
+            ErrorCode::E2408,
             "c",
         ),
         (
             "writer and parent reader",
             "let c = new Cell(0); let a = spawn change(c); println(c.n); a.join();",
-            ErrorCode::E2402,
+            ErrorCode::E2408,
             "c",
         ),
         (
             "writer and parent writer",
             "let c = new Cell(0); let a = spawn change(c); c.set(2); a.join();",
-            ErrorCode::E2402,
+            ErrorCode::E2408,
             "c",
         ),
         (
             "capture alias",
             "let c = new Cell(0); let alias = c; let a = spawn change(c); alias.set(2); a.join();",
-            ErrorCode::E2402,
+            ErrorCode::E2408,
             "c",
         ),
         (
             "shared field",
             "let h = new Holder(new Cell(0)); let a = spawn nested(h); h.cell.set(2); a.join();",
-            ErrorCode::E2402,
+            ErrorCode::E2408,
             "h",
         ),
         (
             "field alias",
             "let h = new Holder(new Cell(0)); let alias = h.cell; let a = spawn nested(h); alias.set(2); a.join();",
-            ErrorCode::E2402,
+            ErrorCode::E2408,
             "h",
         ),
         (
             "array writer",
             "let xs = [0]; let a = spawn array(xs); xs[0] = 2; a.join();",
-            ErrorCode::E2402,
+            ErrorCode::E2408,
             "xs",
         ),
         (
@@ -208,7 +208,7 @@ fn shared_access_witness_distinguishes_arguments_of_one_task() {
         let (source, errors) = check(&format!(
             "let left = new Cell(0); let right = new Cell(0); let t = spawn pair(left, right); {used}.set(3); t.join();"
         ));
-        let diagnostic = errors.iter().find(|d| d.code == ErrorCode::E2402).unwrap();
+        let diagnostic = errors.iter().find(|d| d.code == ErrorCode::E2408).unwrap();
         let origin = diagnostic
             .labels
             .iter()

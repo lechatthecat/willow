@@ -1855,11 +1855,17 @@ fn unsupported(span: Span, what: &str) -> Diagnostic {
     .with_label(crate::diagnostics::Label::primary(span, "here"))
 }
 
+/// Message prefix of the one E0800 that reports a checked semantic fact absent
+/// at lowering; the compiler boundary refuses only these, not ordinary
+/// unsupported-construct gaps that share the code.
+pub(crate) const MISSING_FACT_PREFIX: &str =
+    "internal compiler error: missing required semantic fact: ";
+
 fn missing_fact(span: Span, fact: &str) -> Diagnostic {
     Diagnostic::new(
         Severity::Error,
         ErrorCode::E0800,
-        format!("internal compiler error: missing required semantic fact: {fact}"),
+        format!("{MISSING_FACT_PREFIX}{fact}"),
     )
     .with_label(crate::diagnostics::Label::primary(
         span,

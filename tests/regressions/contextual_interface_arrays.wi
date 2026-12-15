@@ -9,17 +9,21 @@ class Holder {
     pub static defaults: Array<Search> = [new B(), new A()];
 }
 fn all() -> Array<Search> { return [new A(), new B()]; }
-fn sum(xs: Array<Search>) -> i64 {
+// Interface calls on elements need write access to the array argument.
+fn sum(xs: &mut Array<Search>) -> i64 {
     return xs[0].value() + xs[1].value();
 }
 fn main() {
-    let xs: Array<Search> = [new A(), new B()];
-    println(sum(xs));
-    println(sum(all()));
-    println(sum([new B(), new A()]));
-    let holder = new Holder([new A(), new B()]);
-    println(sum(holder.values));
-    println(sum(Holder::defaults));
-    let nested: Array<Array<Search>> = [[new A(), new B()]];
-    println(sum(nested[0]));
+    let mut xs: Array<Search> = [new A(), new B()];
+    println(sum(&mut xs));
+    let mut returned = all();
+    println(sum(&mut returned));
+    let mut literal: Array<Search> = [new B(), new A()];
+    println(sum(&mut literal));
+    let mut holder = new Holder([new A(), new B()]);
+    println(sum(&mut holder.values));
+    let mut defaults = Holder::defaults;
+    println(sum(&mut defaults));
+    let mut nested: Array<Array<Search>> = [[new A(), new B()]];
+    println(sum(&mut nested[0]));
 }

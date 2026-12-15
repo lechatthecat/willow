@@ -349,8 +349,8 @@ fn main() {
  println("after");
 }
 "#;
-    // A spawned task is a separate task: its failure is not recovered by the
-    // awaiting task and ends the program.
+    // A spawned task's failure is raised again by `join()`, so the joining
+    // task's recover catches it the same way.
     let spawned = direct.replace("println(f());", "let t = spawn f(); println(t.join());");
     let ordinary = |source: &str| {
         source
@@ -361,19 +361,12 @@ fn main() {
         for (source, message) in [
             (direct.to_string(), "contract violation: ensures"),
             (ordinary(direct), "ordinary task panic"),
-        ] {
-            let (out, err, ok) = run(&source, release);
-            assert!(ok, "{out}\n{err}");
-            assert_eq!(out, format!("{message}\nafter\n"), "{err}");
-        }
-        for (source, message) in [
             (spawned.clone(), "contract violation: ensures"),
             (ordinary(&spawned), "ordinary task panic"),
         ] {
             let (out, err, ok) = run(&source, release);
-            assert!(!ok, "{out}\n{err}");
-            assert!(err.contains(message), "{err}");
-            assert!(!out.contains("after"), "{out}");
+            assert!(ok, "{out}\n{err}");
+            assert_eq!(out, format!("{message}\nafter\n"), "{err}");
         }
     }
 }

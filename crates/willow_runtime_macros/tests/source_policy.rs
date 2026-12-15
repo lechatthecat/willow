@@ -99,7 +99,16 @@ impl<'ast> Visit<'ast> for Scan {
         for (offset, _) in tokens.match_indices("extern \"C\" fn") {
             let prefix = &tokens[previous..offset];
             let prefix = prefix.rsplit('}').next().unwrap();
-            if !prefix.contains("[willow_runtime_macros :: ffi_boundary]") {
+            // An exported adapter expands in other crates, which cannot use
+            // the runtime-internal attribute: its body must forward to
+            // `wire::create`, which runs inside the runtime's boundary.
+            let body = &tokens[offset..];
+            let body = &body[..body[1..]
+                .find("extern \"C\" fn")
+                .map_or(body.len(), |end| end + 1)];
+            let exported_adapter = self.path.ends_with("future_task.rs")
+                && body.contains("crate :: future_task :: wire :: create");
+            if !prefix.contains("[willow_runtime_macros :: ffi_boundary]") && !exported_adapter {
                 self.failures.push(format!(
                     "{}: unguarded macro C function",
                     self.path.display()

@@ -85,6 +85,11 @@ pub(super) struct BodyState {
     /// without this the same statement would also be reported as an ordinary
     /// mutability error, which points the reader at the wrong fix.
     pub(super) capture_writes: HashSet<Span>,
+    /// `&mut name` arguments that would write a capture which cannot be
+    /// written (immutable local or captured parameter), keyed by argument
+    /// span. Reported only once the callee's parameter is known to be `&mut`:
+    /// an `&T` parameter reborrows the capture read-only.
+    pub(super) capture_reference_writes: HashMap<Span, (String, Span)>,
     /// Binding identities captured by the lambda currently being checked.
     pub(super) current_capture_declarations: HashSet<Span>,
     pub(super) current_return_type: Type,
@@ -160,6 +165,7 @@ impl Default for BodyState {
             inferred_maps: HashMap::new(),
             pending_map_uses: Default::default(),
             capture_writes: HashSet::new(),
+            capture_reference_writes: HashMap::new(),
             current_capture_declarations: HashSet::new(),
             current_return_type: Type::Void,
             lambda_return_stack: Vec::new(),

@@ -288,7 +288,7 @@ fn generic_parameter_method_diagnostics_declaration_shapes() {
     for receiver in ["x", "xs.pop()", "identity(x)", "xs[0]", "(x)"] {
         for method in ["unwrap", "missing", "to_string", "len"] {
             let source = format!(
-                "import std::collections::Array; fn identity<T>(x: T) -> T {{ return x; }} fn bad<T>(x: T, xs: Array<T>) {{ {receiver}.{method}(); }}"
+                "import std::collections::Array; fn identity<T>(x: T) -> T {{ return x; }} fn bad<T>(x: T, xs: &mut Array<T>) {{ {receiver}.{method}(); }}"
             );
             let diagnostics = check_source(&source);
             assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");

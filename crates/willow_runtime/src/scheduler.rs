@@ -1428,6 +1428,9 @@ struct SchedulerComponents {
     timers: Arc<TimerQueue>,
     retirements: Arc<TerminalRetirements>,
     next_task_id: Arc<AtomicU64>,
+    /// Task starts that may share `static mut` storage; the first is the
+    /// program's entry task. Synchronous roots are not counted.
+    task_starts: AtomicU64,
     frame_roots: Arc<AtomicUsize>,
     claims: Arc<AccountingWords>,
 }
@@ -1455,9 +1458,17 @@ impl SchedulerComponents {
             timers: Arc::new(TimerQueue::new()),
             retirements: Arc::new(TerminalRetirements::new(reclaim)),
             next_task_id: Arc::new(AtomicU64::new(1)),
+            task_starts: AtomicU64::new(0),
             frame_roots: Arc::new(AtomicUsize::new(0)),
             claims: Arc::new(AccountingWords::new()),
         }
+    }
+
+    /// Count one task start and report whether it is the entry task. Task ids
+    /// cannot tell: synchronous roots such as static initializers also reserve
+    /// ids, but they block their caller and share no storage concurrently.
+    fn begin_task_start(&self) -> bool {
+        self.task_starts.fetch_add(1, Ordering::Relaxed) == 0
     }
 
     fn spawn_target(&self) -> SpawnTarget<'_> {

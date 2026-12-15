@@ -12,7 +12,7 @@ fn shared_access_cli_reports_causal_boundary() {
     for (body, code) in [
         (
             "let c = new Cell(0); let t = spawn change(c); c.set(2); t.join();",
-            "E2402",
+            "E2408",
         ),
         (
             "let ch: Channel<Cell> = Channel::new(); let c = new Cell(0); ch.send(c); c.set(2);",
@@ -20,7 +20,7 @@ fn shared_access_cli_reports_causal_boundary() {
         ),
         (
             "let h = new Holder(new Cell(0)); let t = spawn nested(h); h.cell.set(2); t.join();",
-            "E2402",
+            "E2408",
         ),
     ] {
         let source = format!(

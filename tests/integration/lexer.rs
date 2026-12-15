@@ -148,13 +148,13 @@ fn lexer_diag_misplaced_separator_e0054() {
 }
 
 // End-to-end: a hex literal with the sign bit set is an `i64` range error
-// (E0201), not `-1`.
+// (E0052), not `-1`.
 #[test]
 fn lexer_diag_hex_sign_bit_is_i64_range_error() {
     assert_compile_error_contains(
         "fn main() { println(0xFFFF_FFFF_FFFF_FFFF); }\n",
         &[
-            "error[E0201]",
+            "error[E0052]",
             "integer literal `18446744073709551615` is outside -9223372036854775808..=9223372036854775807 for `i64`",
         ],
     );

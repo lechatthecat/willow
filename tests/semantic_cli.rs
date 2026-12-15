@@ -2304,7 +2304,7 @@ fn async_capture_diagnostic_explains_nested_field_without_package_hash() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(text.contains("E2402"), "{text}");
+    assert!(text.contains("E2408"), "{text}");
     assert!(!text.contains("$pkg"), "{text}");
     for part in [
         "order::Bank",
@@ -3101,7 +3101,7 @@ fn async_task_await_parks_instead_of_blocking() {
     assert!(!rejected.status.success());
     let diagnostics = String::from_utf8_lossy(&rejected.stderr);
     assert!(
-        diagnostics.contains("E0201") && diagnostics.contains("Future<i64>"),
+        diagnostics.contains("E0350") && diagnostics.contains("Future<i64>"),
         "{diagnostics}"
     );
 }
@@ -7351,13 +7351,13 @@ fn sentinel_assert_diagnostics(f: &Fixture, source: &str, count: usize, independ
 #[test]
 fn sentinel_diagnostics_generic_static_calls() {
     let f = Fixture::new();
-    for receiver in ["Gen", "Gen<i64, i64>"] {
+    for (receiver, code) in [("Gen", "E1001"), ("Gen<i64, i64>", "E0201")] {
         for method in ["make", "missing", "init"] {
             for (args, count) in [("", 1), ("absent", 2), ("absent, other", 3)] {
                 let source = format!(
                     "class Gen<T> {{ pub static fn make() -> i64 {{ return 1; }} }} fn main() {{ {receiver}::{method}({args}); }}"
                 );
-                sentinel_assert_diagnostics(&f, &source, count, "E0201");
+                sentinel_assert_diagnostics(&f, &source, count, code);
             }
         }
     }
@@ -7372,7 +7372,7 @@ fn sentinel_diagnostics_generic_static_calls() {
         &f,
         "class Gen<T> { pub static fn make() -> i64 { return 1; } } fn main() { let x = Gen::make(); println(x); }",
         1,
-        "E0201",
+        "E1001",
     );
 }
 
@@ -8493,8 +8493,8 @@ fn inherited_method_effects_show_override_witness_chain() {
 #[test]
 fn inherited_method_effects_keep_imported_override_and_std_chain() {
     let f = Fixture::new();
-    fs::write(f.0.join("src/base.wi"), "module base; import std::collections::Array; pub open class Base { pub fn charge(self, xs: Array<i64>) -> i64 { return self.cost(xs); } pub open fn cost(self, xs: Array<i64>) -> i64 { return 0; } }").unwrap();
-    fs::write(f.0.join("src/main.wi"), "import base; import std::collections::Array; class Child extends base::Base { pub override fn cost(self, xs: Array<i64>) -> i64 { return xs.freeze().len(); } pub fn work(self, xs: Array<i64>) -> i64 { return self.charge(xs); } } fn main() { println(new Child().work([1, 2])); }").unwrap();
+    fs::write(f.0.join("src/base.wi"), "module base; import std::collections::Array; pub open class Base { pub fn charge(self, xs: &mut Array<i64>) -> i64 { return self.cost(&mut xs); } pub open fn cost(self, xs: &mut Array<i64>) -> i64 { return 0; } }").unwrap();
+    fs::write(f.0.join("src/main.wi"), "import base; import std::collections::Array; class Child extends base::Base { pub override fn cost(self, xs: &mut Array<i64>) -> i64 { return xs.freeze().len(); } pub fn work(self, xs: &mut Array<i64>) -> i64 { return self.charge(&mut xs); } } fn main() { let mut xs = [1, 2]; println(new Child().work(&mut xs)); }").unwrap();
     for source in [false, true] {
         let mut args = vec!["effects", "main::Child::work", "--explain"];
         if source {

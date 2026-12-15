@@ -1454,6 +1454,7 @@ fn mid(a: i64, x: f64) -> f64 { println(d(a, a)); return f(x, x); }
                     &hir,
                     true.into(),
                     trace,
+                    false,
                 );
                 let mut total_calls = 0;
                 let mut total_checks = 0;
@@ -1498,8 +1499,12 @@ fn managed(n: i64, s: String) -> i64 { if n < 2 { return 1; } return managed(n-1
         assert!(errors.is_empty(), "{errors:?}");
         let (hir, errors) = crate::ir::lower::lower_program(&ast);
         assert!(errors.is_empty(), "{errors:?}");
-        let program =
-            super::super::lowered::lower_source_program_with_diagnostics(&hir, true.into(), false);
+        let program = super::super::lowered::lower_source_program_with_diagnostics(
+            &hir,
+            true.into(),
+            false,
+            false,
+        );
         for f in &program.functions {
             let calls = f
                 .blocks

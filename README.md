@@ -5,103 +5,81 @@
 [![CI](https://github.com/lechatthecat/willow/actions/workflows/ci.yml/badge.svg)](https://github.com/lechatthecat/willow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**Willow is a language for people who write code with coding agents.** Its compiler answers
-questions an agent can't safely guess — *may this function wait, allocate or
-panic, and where?* — as machine-readable facts, and it rejects the concurrency
-mistakes that are invisible at a call site.
+**Willow is a language whose compiler reviews your coding agent's edits.**
+
+Your agent writes, checks and verifies — and gets a machine answer at every
+step, before a human ever reads the diff.
+
+```text
+  write ──▶ willow check         compile errors, with causes and fixes
+    ▲         │
+    │         ▼
+    │     willow effects/impact  what may this wait on, allocate, panic? who calls it?
+    │         │
+    │         ▼
+    └──── willow verify-edit     what did this edit change? (exit 0 / 1 / 2 / 3)
+```
+
+Ordinary compilers stop at "it compiles". Waiting inside a lock, a debug
+print that now runs on every node of a parallel search — those usually wait
+for a human reviewer, or for production. Willow answers them too, as JSON and
+exit codes, so the agent's trial-and-error loop runs to the end without a
+human in it.
 
 Underneath, Willow is a statically typed, garbage-collected language with
 Go-style lightweight tasks, compiled to native code through
-[Cranelift](https://cranelift.dev/).
+[Cranelift](https://cranelift.dev/). It is experimental and not ready for
+production use.
 
-Willow is experimental and not ready for production use.
+## The diff says one line. The compiler says eight functions.
 
-## Caught at compile time
+An agent adds a debug print to the evaluation function of a parallel chess
+search:
 
-`handle` holds the lock while `audit` waits for a value, and `deposit` needs
-the same lock to send it. Code like this usually compiles and then hangs
-at run time:
-
-```willow
-fn audit(ch: Channel<i64>) { let v = ch.recv(); }
-
-fn handle(balance: Mutex<i64>, ch: Channel<i64>) {
-    lock balance as mut value {
-        audit(ch);
-    }
-}
-
-fn deposit(balance: Mutex<i64>, ch: Channel<i64>) {
-    lock balance as mut value {
-        ch.send(5);
-    }
-}
+```diff
+     pub fn eval(self) -> i64 {
+         ...
++        println("eval", score);
+         score * self.side
+     }
 ```
 
-Willow doesn't compile it. Both waits are found, including the one hidden
-inside `audit`:
+The diff looks harmless. `willow verify-edit` compares the program before and
+after the edit:
 
 ```text
-error[E2604]: cannot suspend or block while holding a Willow lock
- --> main.wi:11:12
-   |
-11 |         ch.send(5);
-   |            ^^^^ `Channel.send` suspends the task inside the critical section
-
-error[E2604]: cannot call a waiting helper while holding a Willow lock
- --> main.wi:5:9
-  |
-1 | fn audit(ch: Channel<i64>) { let v = ch.recv(); }
-  |                                         ---- `Channel.recv` causes this transitive effect
+$ willow verify-edit --base HEAD --entry main.wi --fail-on effect-growth
+Semantic verification: complete
+main.wi::method::Pos::eval: exact
+  Effects added: may-allocate, may-io; removed: none
+main.wi::function::negamax: exact
+  Effects added: may-io; removed: none
+main.wi::function::search_parallel: exact
+  Effects added: may-io; removed: none
 ...
-5 |         audit(ch);
-  |         ^^^^^ `audit` may suspend the task before returning
+Contract violations: 0; policy violations: 8
+$ echo $?
+1
 ```
 
-An agent that moves one call into a critical section gets this error on its
-next check, not a hang in production.
+The evaluation function now does I/O and allocates, and that reaches every
+node of the search, including the tasks it spawns. The edit fails the policy
+before anyone has to notice it in review.
 
-## What's new here
+The exit code is the contract an agent can rely on:
 
-Willow's parts are not new on their own. Effect systems, lock-order
-checking and compiler databases all exist in research and in tools.
-What Willow changes is where they live: in an ordinary Go-style language,
-on by default, with no annotations to write.
+| Exit | Meaning |
+|---:|---|
+| 0 | Verification complete, no policy violations |
+| 1 | Contract or requested policy violations |
+| 2 | The command failed |
+| 3 | Evidence incomplete — never treat this as success |
 
-- **Effects are inferred, then followed through every call.** You never
-  write `async`, effect rows or `throws`. The compiler still knows which
-  functions may wait, allocate or panic, and points at the line that
-  causes it, however deep it is.
-- **A lock body can't wait, even indirectly.** A wait three calls away,
-  reached through a function pointer or an interface method, is rejected
-  like one written inside the lock.
-- **Tasks can borrow your locals.** Pass `&x` to a spawned task the way
-  you'd pass it to a function. The compiler makes sure the task is joined
-  before `x` goes out of scope, and that no two tasks write to it at once.
-- **Proofs fail with an input.** When a `@verified` contract can't be
-  proved, Z3's counterexample is in the error, so an agent can fix the code
-  on the next try.
-- **The compiler's database is the agent's API.** Queries run on the same
-  frontend and cache as the build, so the answer an agent gets and the
-  result the compiler gives can't disagree.
+## The loop: ask, edit, check, verify
 
-## Why an agent can trust it
-
-An agent edits code it has only partly read. Willow is designed so that a
-wrong edit fails loudly instead of compiling quietly:
-
-- **The compiler follows effects through calls.** A helper that waits three
-  calls deep is still a waiting helper.
-- **Unknown means no.** When an analysis can't prove something, Willow rejects
-  or reports `UNKNOWN` — it never reports "safe" or "proven" on a guess.
-- **One frontend for everything.** The semantic CLI runs on the same frontend
-  and query database as `willow build`, so a query answer and a compile result
-  can't disagree.
-- **Stable machine output.** Every command has a versioned JSON / NDJSON
-  schema and documented exit codes. Agents read the schema, never the human
-  text.
-
-## The loop: ask, edit, check
+Willow's semantic CLI runs on the same frontend and query database as
+`willow build`. What it tells an agent and what the compiler does can't
+disagree.
 
 **1. Ask before editing.** `willow effects` reports what a function may do,
 with a witness location for each effect:
@@ -120,7 +98,23 @@ may-io: none
 no_panic: UNPROVEN (unproven; runtime checks retained)
 ```
 
-**2. Make the edit.** Suppose the agent moves `audit` inside the lock:
+`willow impact` lists the callers and callees an edit can reach, and
+`willow refs` finds every reference the compiler resolved — not every line
+that happens to contain the same name.
+
+**2. Edit by symbol, not by text.** `willow rename` resolves the symbol,
+prepares the edit, validates it and applies it atomically:
+
+```sh
+willow rename main::total sum --dry-run --diff   # inspect
+willow rename main::total sum                    # apply
+```
+
+Commands that propose a change return a transaction tied to the source
+revision they analyzed. If the files changed in between, the edit is refused
+instead of being applied to code the analysis never saw.
+
+**3. Check.** Suppose the agent moves `audit` inside a lock:
 
 ```willow
 fn audit(ch: Channel<i64>) { let v = ch.recv(); }
@@ -133,7 +127,7 @@ fn handle(balance: Mutex<i64>, ch: Channel<i64>) {
 }
 ```
 
-**3. Check.** The compiler traces the wait back to its cause:
+The compiler traces the wait back to its cause:
 
 ```text
 error[E2604]: cannot call a waiting helper while holding a Willow lock
@@ -163,8 +157,48 @@ willow check main.wi --format ndjson
  "helps":["move the helper call outside the critical section"], ...}
 ```
 
-`willow agent sync` writes these instructions into `AGENTS.md` or
-`CLAUDE.md`. See the [semantic CLI guide](guide/semantic-cli.md).
+**4. Verify the whole edit.** Before handing the change back, the agent runs
+`willow verify-edit --base BASE --format json` against the commit it started
+from. Effects that grew, contracts that changed and guarantees that were lost
+are reported per function. `--fail-on effect-growth` turns growth into a
+failure; `--explain` adds the witness chain for humans.
+
+**Set your agent up.** `willow agent sync` writes these instructions into
+`AGENTS.md` or `CLAUDE.md`. `willow agent instructions claude` prints them.
+See the [semantic CLI guide](guide/semantic-cli.md).
+
+## The semantic CLI
+
+```sh
+willow overview                # modules, types and functions, one screen
+willow effects main::handle    # may it wait, allocate, panic? and where
+willow refs    main::handle    # every reference, resolved by the compiler
+willow impact  main::handle    # callers and callees an edit can reach
+willow type    src/main.wi:12:9  # the inferred type at a position
+willow rename  main::total sum --dry-run --diff
+willow check   --format ndjson # diagnostics with causes and fixes
+willow verify-edit --base HEAD --fail-on effect-growth  # what an edit changed
+willow suggest parallel main   # calls that can provably run in parallel
+```
+
+Every command has a versioned JSON / NDJSON schema and documented exit codes.
+Agents read the schema, never the human text.
+
+## Why an agent can trust it
+
+An agent edits code it has only partly read. Willow is designed so that a
+wrong edit fails loudly instead of compiling quietly:
+
+- **The compiler follows effects through calls.** A helper that waits three
+  calls deep is still a waiting helper — including through function pointers
+  and interface methods.
+- **Unknown means no.** When an analysis can't prove something, Willow rejects
+  or reports `UNKNOWN` — it never reports "safe" or "proven" on a guess.
+- **One frontend for everything.** Queries, edits and builds share one
+  frontend and one cache.
+- **Stable machine output.** Versioned schemas, documented exit codes,
+  coverage and truncation reported with every answer, so "not found" and
+  "not checked" are never confused.
 
 ## What the compiler rejects
 
@@ -179,11 +213,68 @@ None of these need annotations.
 | E1706 | A local can't be lent mutably to a task while another task still borrows it. |
 | E1708 | A task holding a borrow must be joined in the block that lent it. |
 
+Both of these wait while holding a lock. Code like this usually compiles and
+then hangs at run time; Willow finds both waits, including the one hidden
+inside `audit`:
+
+```willow
+fn audit(ch: Channel<i64>) { let v = ch.recv(); }
+
+fn handle(balance: Mutex<i64>, ch: Channel<i64>) {
+    lock balance as mut value {
+        audit(ch);
+    }
+}
+
+fn deposit(balance: Mutex<i64>, ch: Channel<i64>) {
+    lock balance as mut value {
+        ch.send(5);
+    }
+}
+```
+
+```text
+error[E2604]: cannot suspend or block while holding a Willow lock
+ --> main.wi:11:12
+   |
+11 |         ch.send(5);
+   |            ^^^^ `Channel.send` suspends the task inside the critical section
+
+error[E2604]: cannot call a waiting helper while holding a Willow lock
+ --> main.wi:5:9
+  |
+1 | fn audit(ch: Channel<i64>) { let v = ch.recv(); }
+  |                                         ---- `Channel.recv` causes this transitive effect
+...
+5 |         audit(ch);
+  |         ^^^^^ `audit` may suspend the task before returning
+```
+
 At run time, if `main` and all its tasks are stuck on channels or joins, the
 program prints which tasks wait on what and exits
 ([deadlock detection](guide/concurrency.md#runtime-channeljoin-deadlock-detection)).
 Integer overflow, division overflow and out-of-bounds access panic with a
 source location.
+
+## What's new here
+
+Willow's parts are not new on their own. Effect systems, lock-order
+checking and compiler databases all exist in research and in tools.
+What Willow changes is where they live: in an ordinary Go-style language,
+on by default, with no annotations to write — and exposed to agents as an API.
+
+- **Effects are inferred, then followed through every call.** You never
+  write `async`, effect rows or `throws`. The compiler still knows which
+  functions may wait, allocate or panic, and points at the line that
+  causes it, however deep it is.
+- **Edits are judged by what they change.** `verify-edit` compares effects
+  and contracts between two revisions, function by function.
+- **Tasks can borrow your locals.** Pass `&x` to a spawned task the way
+  you'd pass it to a function. The compiler makes sure the task is joined
+  before `x` goes out of scope, and that no two tasks write to it at once.
+- **Proofs fail with an input.** When a `@verified` contract can't be
+  proved, Z3's counterexample is in the error, so an agent can fix the code
+  on the next try.
 
 ## Lend locals to tasks
 
@@ -266,28 +357,10 @@ Other contracts:
 - [`requires` / `ensures`](guide/concurrency.md#pure-and-run-time-contracts)
   without `@verified`: checked at run time.
 
-## The semantic CLI
+When contracts change, `verify-edit --schema v4 --protected-base COMMIT`
+reports lost guarantees and counterexamples against an approved commit.
 
-```sh
-willow overview                # modules, types and functions, one screen
-willow effects main::handle    # may it wait, allocate, panic? and where
-willow refs    main::handle    # every reference, resolved by the compiler
-willow impact  main::handle    # callers and callees an edit can reach
-willow rename  main::total sum --dry-run --diff
-willow check   --format ndjson # diagnostics with causes and fixes
-```
-
-`rename` and `refs` work on resolved symbols, not text, so they don't confuse
-two functions that share a name.
-
-### Edits bound to a revision
-
-Commands that propose a change return a transaction tied to the source
-revision they analyzed. The agent previews, validates and applies it with
-`willow edit`. If the files changed in between, the edit is refused instead of
-being applied to code the analysis never saw.
-
-### Parallel work
+## Parallel work
 
 `willow parallel` shows the dependency graph inside a function.
 `willow suggest parallel` finds adjacent calls it can prove safe to overlap
@@ -346,6 +419,7 @@ willow --version
 willow init hello
 cd hello
 willow run
+willow agent sync    # teach your coding agent the semantic CLI
 ```
 
 To build from source (Rust 1.96+):
@@ -356,6 +430,9 @@ cd willow
 cargo build --release
 ./target/release/willow --version
 ```
+
+<details>
+<summary>Runtime archive, rebuilding the runtime, and debugging</summary>
 
 Source builds (`cargo build` or `cargo build --release`) also run plain Willow
 programs without Cargo, rustc, or rustup. Keep the resulting runtime archive
@@ -377,7 +454,6 @@ compiler repository's `rust-toolchain.toml`. `RUSTUP_TOOLCHAIN` or explicit Rust
 tool paths can override this selection; the chosen Rust toolchain must be
 compatible with the runtime archive.
 
-
 Debug a source program with `willow debug src/main.wi`. This builds native debug
 information and a source map, then starts GDB (or LLDB on macOS) stopped at the
 first statement of `main`. Install GDB or LLDB and use `--debugger gdb|lldb` to
@@ -387,6 +463,9 @@ debugger. `--batch --command 'continue'` runs a scripted session; repeat
 `--command` for more commands and pass program arguments after `--`.
 The command returns the debugger's exit status. Native debug builds retain
 source variable storage; aggregate values expose their runtime representation.
+Windows MSVC builds do not keep DWARF yet, so source debugging needs Linux or macOS.
+
+</details>
 
 See [installation and toolchain requirements](RELEASE_README.md).
 
@@ -500,8 +579,8 @@ join deadlocks are detected at run time instead.
 
 ## Documentation
 
-- [Semantic CLI](guide/semantic-cli.md): queries, parallelism suggestions,
-  structured edits, query cache
+- [Semantic CLI](guide/semantic-cli.md): queries, edit verification,
+  parallelism suggestions, structured edits, query cache
 - [Concurrency, contracts and proofs](guide/concurrency.md)
 - [Language reference](guide/language.md): syntax, tasks, overflow checks
 - [Runtime and Rust interop](guide/runtime.md): runtime installation, task

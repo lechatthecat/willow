@@ -8,15 +8,22 @@ use std::collections::{HashMap, HashSet};
 /// Insert last-use root clears into `function` and its defer bodies. Returns
 /// the root body's liveness, so async frame planning
 /// reuses it instead of solving the same equations again.
-pub(super) fn clear_dead_temporaries(function: &mut SourceFunction) -> Liveness {
-    let root = clear_function(function);
+///
+/// With `debug_bindings`, source bindings keep their lexical scope-exit clears
+/// instead: a debugger may read them after their last use, but DWARF scopes
+/// hide them once their scope ends, so retaining them longer only pins memory.
+pub(super) fn clear_dead_temporaries(
+    function: &mut SourceFunction,
+    debug_bindings: bool,
+) -> Liveness {
+    let root = clear_function(function, debug_bindings);
     let mut functions = vec![function];
     while let Some(function) = functions.pop() {
         for block in &mut function.blocks {
             for instruction in &mut block.instrs {
                 match instruction {
                     SourceInst::Defer { body, .. } => {
-                        clear_function(body.function.as_mut());
+                        clear_function(body.function.as_mut(), debug_bindings);
                         functions.push(body.function.as_mut());
                     }
                     ir_variants!(
@@ -102,7 +109,7 @@ fn clear_destinations(blocks: &[super::SourceBlock]) -> Vec<usize> {
     destinations
 }
 
-fn clear_function(function: &mut SourceFunction) -> Liveness {
+fn clear_function(function: &mut SourceFunction, debug_bindings: bool) -> Liveness {
     let names: HashMap<_, _> = function
         .locals
         .iter()
@@ -150,6 +157,7 @@ fn clear_function(function: &mut SourceFunction) -> Liveness {
         if local.storage_kind != super::LirStorageKind::ReferenceCell
             && (!local.parameter || owned_parameters.contains(&local.id))
             && !captured.contains(&local.id)
+            && !(debug_bindings && local.is_debug_binding())
             && (local.storage_kind == super::LirStorageKind::GcOwner
                 || matches!(
                     local.ty,
@@ -439,7 +447,7 @@ mod tests {
                 devirtualize_function_values(&mut function, &HashMap::new())
             });
             check("last use including block liveness", &mut || {
-                clear_function(&mut function);
+                clear_function(&mut function, false);
             });
             assert_eq!(function.blocks[0].instrs.len(), narrow + 2);
         }
@@ -772,7 +780,7 @@ mod tests {
                 vec![],
             ),
         ];
-        let solved = clear_function(&mut function);
+        let solved = clear_function(&mut function, false);
         for index in [0, 1] {
             assert!(!function.blocks[index].instrs.iter().any(|instruction| matches!(instruction,SourceInst::ClearScopeRoots { locals } if locals.contains(&LirLocalId(0)))));
         }

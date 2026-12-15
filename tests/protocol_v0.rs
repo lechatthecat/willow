@@ -296,7 +296,11 @@ fn linker_failure_is_structured_and_intermediate_is_removed() {
 fn linker_stdout_does_not_corrupt_protocol() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new("fn main() {}");
-    fs::write(f.0.join("empty.a"), b"!<arch>\n").unwrap();
+    // The runtime archive is validated before linking, so use the real one
+    // built beside the CLI; only the linker shim fails.
+    let runtime =
+        std::path::Path::new(env!("CARGO_BIN_EXE_willow")).with_file_name("libwillow_runtime.a");
+    let runtime = format!("--runtime-lib={}", runtime.display());
     let shim = f.0.join("cc");
     fs::write(
         &shim,
@@ -307,14 +311,7 @@ fn linker_stdout_does_not_corrupt_protocol() {
     let output = Command::new(env!("CARGO_BIN_EXE_willow"))
         .current_dir(&f.0)
         .env("PATH", &f.0)
-        .args([
-            "build",
-            "main.wi",
-            "-o",
-            "bad",
-            "--runtime-lib=empty.a",
-            "--format=ndjson",
-        ])
+        .args(["build", "main.wi", "-o", "bad", &runtime, "--format=ndjson"])
         .output()
         .unwrap();
     events(&output, 1, "WT2001");

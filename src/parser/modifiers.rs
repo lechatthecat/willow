@@ -111,7 +111,7 @@ impl Parser {
         let mut modifiers = self.visibility(Site::Member);
         if self.is_constructor_init_ahead() {
             if !contracts.is_empty() {
-                return Err(self.err(ErrorCode::E0102, "effect contracts require a method"));
+                return Err(self.err_structural("effect contracts require a method"));
             }
             return Ok(MemberHead::Constructor(modifiers));
         }
@@ -140,18 +140,14 @@ impl Parser {
             return Ok(MemberHead::Method(modifiers));
         }
         if !contracts.is_empty() {
-            return Err(self.err(ErrorCode::E0102, "effect contracts require a method"));
+            return Err(self.err_structural("effect contracts require a method"));
         }
         if modifiers.intersects(Modifiers::OPEN | Modifiers::OVERRIDE) {
-            return Err(self.err(
-                ErrorCode::E0102,
-                "`open` and `override` can only be used on methods",
-            ));
+            return Err(self.err_structural("`open` and `override` can only be used on methods"));
         }
         if self.eat(TokenKind::Mut) {
             if !modifiers.contains(Modifiers::STATIC) {
-                return Err(self.err(
-                    ErrorCode::E0102,
+                return Err(self.err_structural(
                     "`mut` on a class field is only allowed on a `static` property",
                 ));
             }

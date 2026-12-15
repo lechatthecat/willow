@@ -113,14 +113,22 @@ unsafe extern "C" fn parent_poll(_: *mut c_void) -> i32 {
                 .with(id, |task| task.required_worker()),
             Some(Some(worker))
         );
-        // No thief sees even a never-polled local task.
+        // No thief sees even a never-polled local task. Other runnable work
+        // (the foreign-publication waiter) may be stealable; hand it back.
         for thief in 0..4 {
             if thief != worker {
-                assert!(
-                    global_components().run_queues.locals[worker]
-                        .steal()
-                        .is_none()
-                );
+                let queues = &global_components().run_queues;
+                if let Some(stolen) = queues.locals[worker].steal() {
+                    assert_ne!(stolen, id, "local child was stealable");
+                    assert_eq!(
+                        global_components()
+                            .tasks
+                            .with(stolen, |task| task.required_worker()),
+                        Some(None),
+                        "worker-bound task {stolen} was stealable"
+                    );
+                    queues.push_global(stolen);
+                }
             }
         }
         if EVIDENCE.mode.load(Ordering::Acquire) == 2 {

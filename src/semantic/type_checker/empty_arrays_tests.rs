@@ -522,7 +522,7 @@ fn empty_arrays_boundaries_generic_arguments() {
                 } else {
                     format!("{formal}, x: T")
                 };
-                let arg = if mode.is_empty() { "xs" } else { "&xs" };
+                let arg = format!("{mode}xs");
                 let args = if reverse {
                     format!("val(xs), {arg}")
                 } else {
