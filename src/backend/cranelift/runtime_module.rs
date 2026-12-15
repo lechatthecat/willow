@@ -14,6 +14,7 @@ use target_lexicon::{
 /// by symbol name at every call site.
 pub(super) struct RuntimeObjectModule {
     inner: ObjectModule,
+    cache: super::function_cache::FunctionCache,
     runtime: Vec<bool>,
     direct: bool,
     preserving_poll: Option<FuncId>,
@@ -66,6 +67,7 @@ impl RuntimeObjectModule {
         let direct = static_runtime && supports_direct_runtime_calls(inner.isa().triple());
         Self {
             inner,
+            cache: Default::default(),
             runtime: Vec::new(),
             direct,
             preserving_poll: None,
@@ -327,7 +329,37 @@ impl RuntimeObjectModule {
         if let Some(debug) = &self.debug {
             debug.instrument(&mut context.func);
         }
-        self.inner.define_function(id, context)?;
+        if let Some(mut slot) = self.cache.slot() {
+            let (_, reused) =
+                context.compile_with_cache(self.inner.isa(), &mut slot, &mut Default::default())?;
+            let compiled = context
+                .compiled_code()
+                .expect("compiled or restored function");
+            let alignment = compiled.buffer.alignment as u64;
+            let relocs: Vec<_> = compiled
+                .buffer
+                .relocs()
+                .iter()
+                .map(|reloc| {
+                    cranelift_module::ModuleReloc::from_mach_reloc(reloc, &context.func, id)
+                })
+                .collect();
+            // ObjectBuilder's automatic unwind writer is not enabled here.
+            // Willow's DebugInfo collector below reads the restored CompiledCode,
+            // including unwind, value-label and source-location metadata.
+            self.inner
+                .define_function_bytes(id, alignment, compiled.buffer.data(), &relocs)?;
+            self.cache.record(reused, &slot);
+            if crate::diagnostic_settings::QUERY_LOG.text() {
+                eprintln!(
+                    "[codegen-cache-function] reused={reused} symbol={:?}",
+                    self.inner.declarations().get_function_decl(id).name,
+                );
+            }
+        } else {
+            self.inner.define_function(id, context)?;
+            self.cache.record_uncached();
+        }
         if *crate::diagnostic_settings::PANIC_DEPTH_LOAD_LOG {
             super::call_audit::log_calls(&self.inner, id, &context.func);
         }
@@ -379,6 +411,10 @@ impl RuntimeObjectModule {
         Ok(())
     }
 
+    pub(super) fn configure_cache(&mut self, root: Option<std::path::PathBuf>) {
+        self.cache = super::function_cache::FunctionCache::new(root);
+    }
+
     pub(super) fn enable_debug_info(&mut self, enabled: bool) {
         self.debug = enabled.then(super::debug_info::DebugInfo::default);
     }
@@ -393,6 +429,7 @@ impl RuntimeObjectModule {
     }
 
     pub(super) fn finish(self) -> ObjectProduct {
+        self.cache.finish();
         let mut product = self.inner.finish();
         if product.object.format() == object::BinaryFormat::Coff {
             // COFF linkers resolve even unreferenced external declarations.

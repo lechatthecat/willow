@@ -31,7 +31,7 @@ harness = false
 [dependencies]
 bitflags = "2"
 cc = "1.7.0"
-cranelift-codegen = "0.136.2"
+cranelift-codegen = { version = "0.136.2", features = ["incremental-cache"] }
 cranelift-frontend = "0.136.2"
 cranelift-module = "0.136.2"
 cranelift-object = "0.136.2"

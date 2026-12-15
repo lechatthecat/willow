@@ -19,7 +19,9 @@ mod handle_debug;
 mod runtime_names;
 use cleanup_stack::Chain;
 mod debug_info;
+mod function_cache;
 mod runtime_module;
+pub(crate) use function_cache::cache_path as function_cache_path;
 use runtime_module::RuntimeObjectModule as ObjectModule;
 pub use runtime_module::supports_direct_runtime_calls;
 use std::collections::{HashMap, HashSet};
@@ -367,9 +369,18 @@ impl Codegen {
     }
     /// Builds a backend that reads class/interface facts from the session's
     /// `layouts` tables; it never allocates tables of its own.
+    #[cfg(test)]
     pub(crate) fn new(
         opts: &CompilerOptions,
         layouts: std::rc::Rc<crate::compiler_db::layout::LayoutQueries>,
+    ) -> Result<Self> {
+        Self::new_cached(opts, layouts, None)
+    }
+
+    pub(crate) fn new_cached(
+        opts: &CompilerOptions,
+        layouts: std::rc::Rc<crate::compiler_db::layout::LayoutQueries>,
+        cache: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         let isa_builder = cranelift_native::builder().map_err(|e| anyhow::anyhow!("{}", e))?;
         let mut flag_builder = settings::builder();
@@ -423,6 +434,7 @@ impl Codegen {
         // Only the built-in static-runtime link model promises direct calls.
         let mut module = ObjectModule::new(obj_builder, opts.target.runtime_lib.is_none());
         module.enable_debug_info(opts.target.emit_debug_info);
+        module.configure_cache(cache);
 
         let type_scope = TypeScope::default();
         let function_scope = crate::semantic::ids::FunctionScope::default();

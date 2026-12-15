@@ -1,0 +1,6 @@
+// Build twice with WILLOW_QUERY_STATS=1 to see machine-code reuse.
+// Changing answer() regenerates that body; callers retain their machine code
+// because the call signature and effects are unchanged.
+fn answer() -> i64 { return 42; }
+fn twice() -> i64 { return answer() * 2; }
+fn main() { println(twice()); }

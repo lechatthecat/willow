@@ -554,8 +554,15 @@ pub(super) fn run_backend(
     // uses, so a debug build hydrates each unit no more often than a release
     // build. Entry first, then modules in graph order.
     let emit_debug_metadata = opts.target.emit_debug_info || opts.target.emit_source_map;
-    let mut codegen =
-        backend::Codegen::new(opts, std::rc::Rc::clone(&db.layouts)).map_err(|error| {
+    let cache = backend::cranelift::function_cache_path(
+        db.inputs()
+            .query_cache_root
+            .as_deref()
+            .unwrap_or(&db.inputs().project_root),
+        std::path::Path::new(src),
+    );
+    let mut codegen = backend::Codegen::new_cached(opts, std::rc::Rc::clone(&db.layouts), cache)
+        .map_err(|error| {
             emit_codegen_error(
                 errors::CodegenError::new(errors::CodegenStage::Initialize, error),
                 map,

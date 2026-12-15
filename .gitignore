@@ -125,6 +125,7 @@ AGENTS.md
 
 # Compiler analysis caches beside standalone sources.
 **/target/willow-query-cache/
+**/target/willow-codegen-cache/
 
 # Public GC acceptance harness; generated captures remain local.
 !/benches/gc_acceptance/

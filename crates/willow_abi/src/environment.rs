@@ -63,6 +63,8 @@ settings! {
     PanicEffects => "WILLOW_PANIC_EFFECTS",
     PanicEffectsLog => "WILLOW_PANIC_EFFECTS_LOG",
     PanicSnapshotReuse => "WILLOW_PANIC_SNAPSHOT_REUSE",
+    CodegenCache => "WILLOW_CODEGEN_CACHE",
+    CodegenCacheDir => "WILLOW_CODEGEN_CACHE_DIR",
     QueryCache => "WILLOW_QUERY_CACHE",
     QueryCacheDir => "WILLOW_QUERY_CACHE_DIR",
     QueryCacheStats => "WILLOW_QUERY_CACHE_STATS",

@@ -44,7 +44,9 @@ defaults, diagnostics or sampling lifetimes changed in this consolidation.
 | --- | --- |
 | `WILLOW_GC_CONCURRENT_MARK`, `WILLOW_GC_ASSIST`, `WILLOW_GC_PACER`, `WILLOW_PANIC_SNAPSHOT_REUSE` | Enabled unless the value is exactly `0`; unset, empty, `false`, whitespace and non-Unicode values enable it |
 | `WILLOW_PANIC_EFFECTS` | Enabled unless exactly `0` or ASCII case-insensitive `false`; no trimming; unset/non-Unicode enables it |
-| `WILLOW_QUERY_CACHE` | Automatic admission by default; exactly `0` disables all persistent-cache work. Exactly `1` retains explicit incremental reuse for diagnostics, bypassing automatic performance admission |
+| `WILLOW_CODEGEN_CACHE` | Enabled by default for builds; exactly `0` disables per-function machine-code reuse. Independent of the analysis-cache admission policy |
+| `WILLOW_CODEGEN_CACHE_DIR` | Optional storage root for machine-code entries; defaults to `target/willow-codegen-cache` in the project/source directory. Entries are separated by entry-file path |
+| `WILLOW_QUERY_CACHE` | Automatic admission by default; exactly `0` disables persistent analysis-cache work. Exactly `1` retains explicit incremental reuse for diagnostics, bypassing automatic performance admission |
 
 The first successful check/build can populate and calibrate a persistent snapshot.
 This initial work has a cost; subsequent automatic invocations reuse it only when
@@ -96,3 +98,19 @@ A single setting read retains its environment lookup plus linear parsing in the
 value length, with constant auxiliary parser space. Unrelated variables are not
 read. Existing lazy locks continue to keep environment lookup off the preemption
 poll path.
+
+### Machine-code reuse
+
+Builds cache Cranelift instruction stencils per function, including generated
+adapters. Unchanged instructions reuse compiled code with current symbol
+relocations and debug locations. Changes to signatures, layouts, effects,
+compiler version, target features or code-generation options invalidate the
+corresponding stencils. Identical stencils share an entry. Each build retires
+entries it no longer uses; unavailable, oversized or corrupt entries take the
+normal compilation path. Cache storage is optional and can be deleted.
+
+`WILLOW_QUERY_STATS=1` reports `[codegen-cache]` function, regeneration and reuse
+counts. `WILLOW_QUERY_LOG=text` also reports individual symbols. These counts
+measure machine-code generation; source checking, IR construction, object
+assembly and linking still run. No compiled program behavior or runtime checks
+are skipped. `example/incremental_build.wi` is a small rebuild example.
