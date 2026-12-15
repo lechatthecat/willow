@@ -140,6 +140,10 @@ pub struct SymbolChange {
     pub contract: Option<ContractDifference>,
     pub effects: Option<EffectDifference>,
     pub impacted_callers: Vec<String>,
+    /// A direct self-call exists on either side; self appears once in callers.
+    pub recursive: bool,
+    /// Compiler forwarding evidence, not an independent source body.
+    pub forwarding: bool,
     #[serde(rename = "match")]
     pub matching: MatchKind,
     pub public_api: PublicApiChange,
@@ -299,8 +303,13 @@ impl SemanticDiff {
         }
         for change in &self.changes {
             text.push_str(&format!(
-                "{}: {}\n",
+                "{}{}: {}\n",
                 matching::human_name(&change.symbol, &self.display_names),
+                if change.forwarding {
+                    " (forwarding summary)"
+                } else {
+                    ""
+                },
                 change.matching
             ));
             if let Some(Some(target)) = &change.renamed_to {
@@ -387,9 +396,24 @@ impl SemanticDiff {
                         ));
                     }
                 }
+                let callers: Vec<_> = change
+                    .impacted_callers
+                    .iter()
+                    .map(|name| {
+                        let mut display = matching::human_name(name, &self.display_names);
+                        if change.recursive && name == &change.symbol {
+                            display.push_str(" (recursive)");
+                        }
+                        display
+                    })
+                    .collect();
                 text.push_str(&format!(
                     "  Impacted callers: {}\n",
-                    list(&change.impacted_callers, &self.display_names)
+                    if callers.is_empty() {
+                        "none".into()
+                    } else {
+                        callers.join(", ")
+                    }
                 ));
             }
         }
@@ -1044,6 +1068,8 @@ fn compare_keys(
             effects: None,
             cause: vec![],
             impacted_callers: vec![],
+            recursive: false,
+            forwarding: false,
             contract: None,
             public_api: PublicApiChange::Unknown,
             targets: None,
@@ -1162,6 +1188,8 @@ fn compare_keys(
             }),
             cause: causes,
             impacted_callers: vec![],
+            recursive: false,
+            forwarding: false,
             contract: Some(contract),
             public_api,
             targets: Some(TargetDifference {
@@ -1175,12 +1203,8 @@ fn compare_keys(
             }),
         });
     }
-    impact::assign(&mut changes, old, new)?;
-    let impacted: BTreeSet<_> = changes
-        .iter()
-        .flat_map(|change| &change.impacted_callers)
-        .collect();
-    let impacted_count = impacted.len();
+    impact::assign(&mut changes, before, after)?;
+    let impacted_count = impact::count(&changes);
     let violations = old
         .diagnostics
         .iter()

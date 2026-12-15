@@ -1174,7 +1174,17 @@ impl Baseline {
             let Some(ranges) = owners.get_mut(path) else {
                 continue;
             };
-            ranges.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
+            // Default copies share the source method's exact span. Attribute
+            // references to the declaration, never an arbitrary forwarding copy
+            // selected by snapshot iteration order.
+            ranges.sort_by_cached_key(|(start, end, owner)| {
+                (
+                    *start,
+                    std::cmp::Reverse(*end),
+                    facts[*owner].signature.is_some(),
+                    *owner,
+                )
+            });
             refs.sort_by_key(|(location, _)| location.start);
             let mut next = 0;
             let mut stack: Vec<(usize, usize, &str)> = Vec::new();

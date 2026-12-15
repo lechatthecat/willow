@@ -602,6 +602,8 @@ fn semantic_diff_shared_caller_work_on_dense_graphs() {
                 contract: None,
                 effects: None,
                 impacted_callers: vec![],
+                recursive: false,
+                forwarding: false,
                 matching: MatchKind::Exact,
                 public_api: PublicApiChange::Unchanged,
                 renamed_to: Some(None),
@@ -610,7 +612,7 @@ fn semantic_diff_shared_caller_work_on_dense_graphs() {
                 targets: None,
             })
             .collect();
-        let unions = impact::assign(&mut changes, &a.baseline, &b.baseline).unwrap();
+        let unions = impact::assign(&mut changes, &a, &b).unwrap();
         assert_eq!(unions, n * (n - 1) / 2 * n.div_ceil(64));
         for (i, c) in changes.iter().enumerate() {
             assert_eq!(
@@ -2988,3 +2990,6 @@ fn semantic_diff_undetermined_projection_and_scaling() {
         );
     }
 }
+
+#[path = "semantic_diff_impact_tests.rs"]
+mod impact_tests;

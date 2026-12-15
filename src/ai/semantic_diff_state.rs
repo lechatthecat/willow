@@ -610,7 +610,18 @@ impl Capture {
             let Some(ranges) = owners.get_mut(path) else {
                 continue;
             };
-            ranges.sort_by_key(|(start, end, _)| (*start, Reverse(*end)));
+            // Match cold capture when injected copies share the source span:
+            // the declaration owns references, not a forwarding copy.
+            ranges.sort_by_cached_key(|(start, end, id)| {
+                (
+                    *start,
+                    Reverse(*end),
+                    self.baseline.facts[&self.retained.ids[*id]]
+                        .signature
+                        .is_some(),
+                    *id,
+                )
+            });
             refs.sort_by_key(|(location, _)| location.start);
             let mut cursor = 0;
             let mut stack: Vec<(usize, usize, &str)> = Vec::new();

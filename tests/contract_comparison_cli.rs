@@ -5,6 +5,245 @@
 
 //! Exercise production initialization, which unit-test symbol contexts can mask.
 use std::{fs, path::Path, process::Command};
+
+#[test]
+fn verify_edit_impacted_callers_cli() {
+    let root = std::env::temp_dir().join(format!("willow-caller-cli-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.name", "Fixture"]);
+    git(&root, &["config", "user.email", "fixture@example.invalid"]);
+    let source = include_str!("../example/verify_edit_callers.wi");
+    fs::write(root.join("main.wi"), source).unwrap();
+    git(&root, &["add", "main.wi"]);
+    git(&root, &["commit", "-qm", "Caller fixture"]);
+    let base = git(&root, &["rev-parse", "HEAD"]);
+    for (declaration, symbol, expected, recursive) in [
+        (
+            "fn plain(n: i64) -> i64 {",
+            "function::plain#0",
+            vec!["function::main#0"],
+            false,
+        ),
+        (
+            "fn direct(n: i64) -> i64 {",
+            "function::direct#0",
+            vec!["function::direct#0", "function::main#0"],
+            true,
+        ),
+        (
+            "fn left(n: i64) -> i64 {",
+            "function::left#0",
+            vec!["function::main#0", "function::right#0"],
+            false,
+        ),
+        (
+            "fn eval(self, n: i64) -> i64 {",
+            "method::Pos::eval#0",
+            vec!["function::main#0"],
+            false,
+        ),
+    ] {
+        fs::write(
+            root.join("main.wi"),
+            source.replacen(declaration, &format!("{declaration} println(n);"), 1),
+        )
+        .unwrap();
+        for schema in ["v3", "v4"] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_willow"));
+            command
+                .args(["verify-edit", "--root"])
+                .arg(&root)
+                .args(["--base", &base, "--schema", schema, "--format", "json"]);
+            if schema == "v4" {
+                command.args(["--protected-base", &base]);
+            }
+            let output = command.output().unwrap();
+            // v4 deliberately reports recursive semantic dependencies as
+            // incomplete proof evidence, while retaining the caller report.
+            assert_eq!(
+                output.status.code(),
+                Some(if schema == "v4" { 3 } else { 0 }),
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            if schema == "v4" {
+                let uncertainty = report["summary"]["uncertainty"].as_array().unwrap();
+                assert!(!uncertainty.is_empty());
+                assert!(
+                    uncertainty
+                        .iter()
+                        .all(|reason| reason == "recursive semantic dependency"),
+                    "{uncertainty:?}"
+                );
+            }
+            let changes = if schema == "v3" {
+                &report["changes"]
+            } else {
+                &report["summary"]["effects"]["changes"]
+            };
+            let change = changes
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["symbol"] == format!("main.wi::{symbol}"))
+                .unwrap();
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|name| format!("main.wi::{name}"))
+                .collect();
+            assert_eq!(change["impacted_callers"], serde_json::json!(expected));
+            assert_eq!(change["recursive"], recursive);
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+            .args(["verify-edit", "--root"])
+            .arg(&root)
+            .args(["--base", &base, "--format", "text", "--explain"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            text.matches("(recursive)").count(),
+            usize::from(recursive),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn verify_edit_forwarding_callers_cli() {
+    for (label, source, owner, recursive) in [
+        (
+            "mutual",
+            "class Pos { pub fn eval(self,n:i64) { if n>0 { self.other(n-1); } } pub fn other(self,n:i64) { self.eval(n); } } fn main() {}",
+            "Pos",
+            false,
+        ),
+        (
+            "default",
+            "interface I { fn eval(self,n:i64) { if n>0 { self.eval(n-1); } } } class C implements I {} fn main() { let c=new C(); c.eval(2); }",
+            "I",
+            true,
+        ),
+        (
+            "interface",
+            "interface I { fn eval(self,n:i64); } class Child implements I { pub fn eval(self,n:i64) { if n>0 { let b:I=self; b.eval(n-1); } } } fn main() { let c=new Child(); c.eval(2); }",
+            "Child",
+            true,
+        ),
+    ] {
+        let root =
+            std::env::temp_dir().join(format!("willow-forward-cli-{label}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "user.name", "Fixture"]);
+        git(&root, &["config", "user.email", "fixture@example.invalid"]);
+        fs::write(root.join("main.wi"), source).unwrap();
+        git(&root, &["add", "main.wi"]);
+        git(&root, &["commit", "-qm", "Forwarding fixture"]);
+        let base = git(&root, &["rev-parse", "HEAD"]);
+        fs::write(
+            root.join("main.wi"),
+            source.replace("if n>0", "println(n); if n>0"),
+        )
+        .unwrap();
+        let run = |format| {
+            let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+                .args(["verify-edit", "--root"])
+                .arg(&root)
+                .args([
+                    "--base",
+                    &base,
+                    "--schema",
+                    "v3",
+                    "--format",
+                    format,
+                    "--explain",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let report: serde_json::Value = serde_json::from_str(&run("json")).unwrap();
+        let changes = report["changes"].as_array().unwrap();
+        let source = format!("main.wi::method::{owner}::eval#0");
+        let change = changes.iter().find(|c| c["symbol"] == source).unwrap();
+        assert_eq!(change["recursive"], recursive);
+        assert_eq!(
+            change["impacted_callers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| **c == source)
+                .count(),
+            usize::from(recursive)
+        );
+        let text = run("text");
+        assert_eq!(
+            text.matches("(recursive)").count(),
+            usize::from(recursive),
+            "{text}"
+        );
+        let mut summaries = 0;
+        for c in changes {
+            let forwarding = c["forwarding"].as_bool().unwrap();
+            summaries += usize::from(forwarding);
+            let symbol = c["symbol"].as_str().unwrap();
+            let method = if symbol.contains("::other") {
+                "other"
+            } else {
+                "eval"
+            };
+            let represented = format!("main.wi::method::{owner}::{method}#0");
+            let callers = c["impacted_callers"].as_array().unwrap();
+            if forwarding || !recursive {
+                assert!(!callers.iter().any(|caller| *caller == represented), "{c}");
+            }
+            assert!(
+                callers.iter().all(|caller| {
+                    let name = caller.as_str().unwrap();
+                    name == "main.wi::function::main#0"
+                        || name.starts_with(&format!("main.wi::method::{owner}::"))
+                }),
+                "{c}"
+            );
+        }
+        assert!(summaries > 0);
+        assert_eq!(
+            text.matches(" (forwarding summary):").count(),
+            summaries,
+            "{text}"
+        );
+    }
+}
+
 fn git(root: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .arg("-C")

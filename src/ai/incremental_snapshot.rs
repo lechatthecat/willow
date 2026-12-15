@@ -1158,6 +1158,18 @@ fn select_capture(
             .get(&body)
             .ok_or(SnapshotRetry::FullCapture)?
             .clone();
+        // A specialized default also represents its generic source declaration.
+        // The partial class capture cannot preserve that template's signatures,
+        // dispatch identities and effects. Use the same full-capture boundary
+        // as a direct edit of the generic default itself.
+        if let Some(source) = plan.current_roots.get(&bodies.index().source_body(body))
+            && source.key.0 == unit
+            && matches!(source.kind, RootKind::Default(_))
+            && matches!(program.items.get(source.item), Some(Item::Interface(interface))
+                if !interface.type_params.is_empty())
+        {
+            return Err(SnapshotRetry::FullCapture);
+        }
         let (block, span, item) = capture_root_item(program, &root)?;
         if block.id != body {
             return Err(SnapshotRetry::FullCapture);

@@ -253,6 +253,17 @@ impl DeltaSolve<'_> {
                 body = parent;
                 owner = index.owner(body)?.1;
             }
+            // Unchecked generic templates have no canonical effect equation.
+            // Editing one can change which specialized copies own facts; rebuild
+            // that inventory instead of treating its location as a checked body.
+            if let Some(EffectRootLocation::InterfaceDefault { item, .. }) =
+                locations.get(&(unit, index.source_body(body)))
+                && matches!(self.program.items.get(*item), Some(Item::Interface(interface))
+                    if !interface.type_params.is_empty()
+                        && !self.callables.contains(&source_callable(index, index.source_body(body))))
+            {
+                return None;
+            }
             let source = index.source_body(body);
             if source != body
                 && previous

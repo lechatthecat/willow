@@ -1,0 +1,25 @@
+// Add println(n) to a function, then use verify-edit --base REV --explain
+// to inspect callers. Only a direct self-call is marked recursive.
+fn plain(n: i64) -> i64 { return n + 1; }
+fn direct(n: i64) -> i64 {
+    if n <= 0 { return 0; }
+    return direct(n - 1) + 1;
+}
+fn left(n: i64) -> i64 {
+    if n <= 0 { return 0; }
+    return right(n - 1) + 1;
+}
+fn right(n: i64) -> i64 {
+    if n <= 0 { return 0; }
+    return left(n - 1) + 1;
+}
+class Pos {
+    pub fn eval(self, n: i64) -> i64 { return n + 2; }
+}
+fn main() {
+    let pos = new Pos();
+    println(plain(3));
+    println(direct(3));
+    println(left(3));
+    println(pos.eval(3));
+}

@@ -189,6 +189,18 @@ public API changes, and call-target changes. Symbol matching uses module-relativ
 declaration names and kinds, then pairs unique unmatched declarations within the
 same scope by signature and identifier-independent body structure. Such changes
 use `match: "renamed"` and `renamed_to`; exported renames use `public_api: "renamed"`.
+`impacted_callers` omits compiler forwarding nodes and the changed declaration
+(including its renamed identity), except when it directly calls itself on either
+revision. That self-caller appears once using `symbol`, with `recursive: true`
+and a `(recursive)` marker in explanatory text. Other changes have
+`recursive: false`; mutual recursion alone does not include the changed
+declaration itself. Direct self-calls can pass through class/interface dispatch
+and injected default-method forwarding, but not through another source body.
+Forwarding change records retain their effects and call-target evidence with
+`forwarding: true` and a `(forwarding summary)` text heading. Their callers
+exclude the source bodies they represent, so a method cannot reappear as its
+own caller through a forwarding representation. Source-body changes have
+`forwarding: false`. Traversal still reaches callers through dispatch and cycles.
 Ambiguous declaration candidates remain additions/removals. Lambda correspondence
 ignores byte displacement and follows the owning declaration's correspondence;
 equal byte ranges across revisions do not establish lambda identity. Equal-shaped

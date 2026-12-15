@@ -491,6 +491,8 @@ mod tests {
                     side: None,
                 }],
                 impacted_callers: vec!["main.wi::method::C::f#0".into()],
+                recursive: false,
+                forwarding: false,
                 contract: None,
                 effects: None,
                 matching: MatchKind::Exact,
