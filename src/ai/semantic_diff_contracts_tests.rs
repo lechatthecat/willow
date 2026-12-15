@@ -426,7 +426,8 @@ fn proof_no_panic_verify_edit_and_lock_evidence() {
             .contains("solver-proof"),
         "{legacy:?}"
     );
-    assert!(legacy.human(false).contains("solver-proof"));
+    assert!(!legacy.human(false).contains("solver-proof"));
+    assert!(legacy.human(true).contains("solver-proof"));
     policy.write_lock = true;
     let report = verify(&o, &policy).unwrap();
     assert_eq!(report.exit_code(), 0, "{report:?}");
@@ -800,4 +801,37 @@ fn verified_task_verify_edit_and_contract_lock() {
     .unwrap();
     let unknown = verify(&options, &policy).unwrap();
     assert_eq!(unknown.exit_code(), 3, "{unknown:?}");
+}
+
+#[test]
+fn approval_summary_spellings_match_wire_contract() {
+    for approval in [
+        ApprovalStatus::ApprovalVerified,
+        ApprovalStatus::ApprovalRequired,
+        ApprovalStatus::NotRequired,
+    ] {
+        for provenance in [
+            SpecificationProvenance::ApprovedByPolicy,
+            SpecificationProvenance::Unverified,
+        ] {
+            let mut report = incomplete("evidence unavailable".into());
+            report.summary.approval = Some(ApprovalEvidence {
+                approval_status: approval,
+                binding: None,
+                contract_status: ContractStatus::DigestUnchanged,
+                semantic_dependencies_changed: false,
+                specification_provenance: provenance,
+            });
+            let json = wire(&report);
+            let evidence = &json["summary"]["approval"];
+            assert!(report.human_summary().contains(&format!(
+                "Approval: {}; specification provenance: {}",
+                evidence["approval_status"].as_str().unwrap(),
+                evidence["specification_provenance"].as_str().unwrap(),
+            )));
+            // Rendering neither changes the wire report nor incomplete status.
+            assert_eq!(wire(&report), json);
+            assert_eq!(report.exit_code(), 3);
+        }
+    }
 }

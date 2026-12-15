@@ -85,18 +85,20 @@ disagree.
 with a witness location for each effect:
 
 ```text
-$ willow effects ok::handle --source ok.wi
-effects ok::handle: ok
-may-allocate: may
-  Witness: ok.wi:1:47
-may-block: none
-may-suspend: may
-  Witness: ok.wi:4:5
-may-panic: may
-  Witness: ok.wi:4:5
-may-io: none
-no_panic: UNPROVEN (unproven; runtime checks retained)
+$ willow effects main --source example/effect_states.wi
+effects main: ok
+Symbol: effect_states::main (function)
+effect_states.wi:10:4
+may-block: may at effect_states.wi:11:5
+may-panic: may at effect_states.wi:8:36
+may-io: may at effect_states.wi:11:5
 ```
+
+The default omits absent effects. `--explain` restores full evidence, including
+absent states, the `no_panic` proof status, bounds and witness chains.
+`--verbose` alone restores the former compact-evidence view, including absent
+states, `no_panic`, unknown-cause details and builtin paths, and includes
+non-allocating builtins. Add `--all` to either detail mode to remove evidence caps.
 
 `willow impact` lists the callers and callees an edit can reach, and
 `willow refs` finds every reference the compiler resolved — not every line
@@ -161,10 +163,15 @@ willow check main.wi --format ndjson
 `willow verify-edit --base BASE --format json` against the commit it started
 from. Effects that grew, contracts that changed and guarantees that were lost
 are reported per function. `--fail-on effect-growth` turns growth into a
-failure; `--explain` adds the witness chain for humans.
+failure. Default text is a short summary; `--explain` restores full human
+detail (the complete pretty-printed report for `--schema v4`).
 
-**Set your agent up.** `willow agent sync` writes these instructions into
-`AGENTS.md` or `CLAUDE.md`. `willow agent instructions claude` prints them.
+**Set your agent up.** `willow agent instructions claude` (or `codex`) prints
+the startup set, under 3 KB. `willow init` creates it in `AGENTS.md` and
+`CLAUDE.md`; `willow agent sync` refreshes existing managed blocks while
+preserving user text. Request details with `--topic navigation`, `effects`,
+`verification`, `parallel` or `protocol`, or use `--topic all` for everything.
+For example: `willow agent instructions claude --topic effects`.
 See the [semantic CLI guide](guide/semantic-cli.md).
 
 ## The semantic CLI

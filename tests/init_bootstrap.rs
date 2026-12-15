@@ -145,6 +145,7 @@ fn init_generates_canonical_agent_instructions_and_preserves_existing_files() {
         let instructions = f.run(&["agent", "instructions", agent]);
         assert!(instructions.status.success());
         assert_eq!(fs::read(f.0.join(file)).unwrap(), instructions.stdout);
+        assert!(instructions.stdout.len() < 3000);
     }
     for file in ["AGENTS.md", "CLAUDE.md"] {
         let text = fs::read_to_string(f.0.join(file)).unwrap();
@@ -154,9 +155,9 @@ fn init_generates_canonical_agent_instructions_and_preserves_existing_files() {
             "not UTF-8 byte offsets",
             "Start with the smallest query",
             "do not run every query as a checklist",
-            "Never bypass stale checks",
-            "Do not manually search for or extract FunctionId, SymbolId, revision IDs",
-            "do not manually run prepare/validate/apply",
+            "never bypass stale checks",
+            "no manual compiler IDs are needed",
+            "Never fall back to bulk text replacement",
         ] {
             assert!(text.contains(guidance), "{file}: missing {guidance}");
         }
@@ -199,11 +200,12 @@ fn instructions_json_and_sync_upgrade_preserve_user_bytes() {
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["schema_version"], 1);
     assert_eq!(value["agent"], "codex");
-    assert_eq!(value["instruction_schema"], 4);
+    assert_eq!(value["instruction_schema"], 5);
     let caps = value["capabilities"].as_object().unwrap();
     assert_eq!(caps.len(), 16);
     assert!(caps.values().all(|v| v == &serde_json::json!(true)));
     let current = value["markdown"].as_str().unwrap();
+    assert!(current.len() < 3000);
     let old = include_str!("fixtures/agent/v0/AGENTS.md");
     let original = format!("User prefix\r\n{old}User suffix: 日本語\r\n");
     fs::write(f.0.join("AGENTS.md"), &original).unwrap();
@@ -216,7 +218,7 @@ fn instructions_json_and_sync_upgrade_preserve_user_bytes() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("1 -> 4"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 -> 5"));
     assert_eq!(
         fs::read_to_string(f.0.join("AGENTS.md")).unwrap(),
         format!("User prefix\r\n{current}User suffix: 日本語\r\n")
@@ -653,4 +655,74 @@ fn project_query_cache_location_and_overrides() {
     run(&["check", "."], None, false);
     assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
     assert!(!root.join("src/target").exists());
+}
+
+#[test]
+fn agent_instruction_topics_preserve_details_and_validate_options() {
+    let f = Fixture::new();
+    for agent in ["codex", "claude"] {
+        let all = f.run(&["agent", "instructions", agent, "--topic", "all"]);
+        assert!(all.status.success());
+        let all = String::from_utf8(all.stdout).unwrap();
+        for (topic, detail) in [
+            ("navigation", "1-based Unicode columns"),
+            ("effects", "first witness location"),
+            ("verification", "specification_provenance stays UNVERIFIED"),
+            ("parallel", "Snapshot each value after its own evaluation"),
+            ("protocol", "Missing request.finished is failure"),
+        ] {
+            let output = f.run(&[
+                "agent",
+                "instructions",
+                agent,
+                "--format=json",
+                "--topic",
+                topic,
+            ]);
+            assert!(output.status.success(), "{output:?}");
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let text = value["markdown"].as_str().unwrap();
+            assert!(text.contains(detail), "{topic}: {text}");
+            if topic == "effects" {
+                assert!(text.contains("--verbose alone restores the former compact-evidence view"));
+                assert!(
+                    text.contains(
+                        "Both detail modes show absent states, no_panic and unknown causes"
+                    )
+                );
+            }
+            assert!(all.contains(detail), "{topic}: {all}");
+            assert!(text.len() < all.len());
+            let inline = f.run(&[
+                "agent",
+                "instructions",
+                agent,
+                &format!("--topic={topic}"),
+                "--format",
+                "json",
+            ]);
+            assert_eq!(output.stdout, inline.stdout);
+        }
+        let default = f.run(&["agent", "instructions", agent]);
+        assert_eq!(
+            default.stdout,
+            f.run(&["agent", "instructions", agent, "--topic=start"])
+                .stdout
+        );
+        assert!(default.stdout.len() < 3000);
+    }
+    for tail in [
+        vec!["--topic"],
+        vec!["--topic=missing"],
+        vec!["--topic", "effects", "--topic=all"],
+        vec!["--format=json", "--format", "human"],
+        vec!["--format=xml"],
+        vec!["--unknown=x"],
+    ] {
+        let mut args = vec!["agent", "instructions", "codex"];
+        args.extend(tail);
+        let output = f.run(&args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty());
+    }
 }

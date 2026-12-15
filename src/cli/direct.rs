@@ -767,7 +767,11 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
         }
     }
     if let Some(effects) = result.effects() {
-        effect_lines(effects, selected, options.all, options.explain, &mut lines);
+        if options.explain || options.verbose {
+            effect_lines(effects, selected, options.all, options.explain, &mut lines);
+        } else {
+            short_effect_lines(effects, &mut lines);
+        }
     }
     if let DirectQueryData::Impact { impact, symbol } = &result.data {
         use willow_compiler::ai::{ImpactKind, ImpactRelation};
@@ -970,6 +974,36 @@ fn builtin_path_lines(
         lines.push(format!(
             "  {operation} at {}: normal may-allocate: {normal}; panic may-allocate: {panic}",
             sites.join(", ")
+        ));
+    }
+}
+
+/// Use the already selected first witness; do not traverse evidence chains.
+fn short_effect_lines(
+    result: &willow_compiler::ai::query_result::EffectResult,
+    lines: &mut Vec<String>,
+) {
+    use willow_compiler::ai::query_result::State;
+    for effect in &result.effects {
+        let state = match effect.state {
+            State::None => continue,
+            State::May => "may",
+            State::Unknown => "unknown",
+        };
+        let at = effect
+            .witness
+            .as_ref()
+            .map(|witness| &witness.location)
+            .or_else(|| {
+                effect
+                    .unknown_reasons
+                    .iter()
+                    .find_map(|reason| reason.location.as_ref())
+            });
+        lines.push(format!(
+            "{}: {state} at {}",
+            effect_names(Some(effect.effect)),
+            at.map_or_else(|| "location unavailable".into(), |at| location(Some(at)))
         ));
     }
 }
@@ -2369,6 +2403,56 @@ mod tests {
                 "  may-panic: kind=unavailable"
             ]
         );
+    }
+
+    #[test]
+    fn short_effect_output_budget_ignores_evidence_volume() {
+        for count in [0, 1, 16, 64, 256, 1024] {
+            let facts: Vec<_> = (0..count).map(|i| json!({"effect":1,"witness":{"kind":"runtime-capability","cause":{"operation":"allocate","location":{"path":"main.wi","line":i+1,"column":1}}}})).collect();
+            let mut result = fixture_effects(&json!({"effect_evidence":facts}));
+            use willow_compiler::ai::query_result::{
+                EffectState, EvidenceKind, State, UnknownReason, UnknownReasonCode, WitnessEvidence,
+            };
+            result.effects = [State::May, State::None, State::Unknown, State::Unknown]
+                .into_iter()
+                .zip([1, 2, 4, 32])
+                .map(|(state, effect)| EffectState {
+                    assumption: None,
+                    effect,
+                    evidence_kind: EvidenceKind::CompilerProven,
+                    state,
+                    witness: (effect == 1).then(|| WitnessEvidence {
+                        function: "main".into(),
+                        operation: None,
+                        location: fixture_location(&json!({"path":"main.wi","line":2,"column":3}))
+                            .unwrap(),
+                    }),
+                    unknown_reasons: if effect == 4 {
+                        vec![UnknownReason {
+                            code: UnknownReasonCode::IndirectCall,
+                            callee: None,
+                            fallback: vec![],
+                            location: fixture_location(
+                                &json!({"path":"main.wi","line":4,"column":5}),
+                            ),
+                        }]
+                    } else {
+                        vec![]
+                    },
+                })
+                .collect();
+            let mut lines = Vec::new();
+            short_effect_lines(&result, &mut lines);
+            assert_eq!(lines.len(), 3);
+            assert_eq!(lines[0], "may-allocate: may at main.wi:2:3");
+            assert_eq!(lines[1], "may-suspend: unknown at main.wi:4:5");
+            assert!(lines[2].starts_with("may-panic: unknown at "));
+            assert!(lines.join("\n").len() < 120);
+            assert!(lines.join("\n").split_whitespace().count() < 20);
+        }
+        let mut lines = Vec::new();
+        short_effect_lines(&fixture_effects(&json!({"effects":[]})), &mut lines);
+        assert!(lines.is_empty());
     }
 
     #[test]

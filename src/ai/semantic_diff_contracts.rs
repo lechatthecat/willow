@@ -36,11 +36,28 @@ pub enum ApprovalStatus {
     ApprovalRequired,
     NotRequired,
 }
+impl ApprovalStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ApprovalVerified => "approval_verified",
+            Self::ApprovalRequired => "approval_required",
+            Self::NotRequired => "not_required",
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SpecificationProvenance {
     ApprovedByPolicy,
     Unverified,
+}
+impl SpecificationProvenance {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ApprovedByPolicy => "APPROVED_BY_POLICY",
+            Self::Unverified => "UNVERIFIED",
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct ApprovalEvidence {
@@ -109,6 +126,50 @@ impl SummaryCounts for ContractSummary {
     }
 }
 pub type Report = SemanticDiff<comparison::ComparisonChange, ContractSummary>;
+
+impl Report {
+    /// Human summary does not serialize proof trees or duplicate effect evidence.
+    /// --explain retains the complete pretty-printed v4 report in the CLI.
+    pub fn human_summary(&self) -> String {
+        let mut text = format!(
+            "Semantic verification: {}\nContract comparisons: {}; effect changes: {}\nContract violations: {}; policy violations: {}\n",
+            self.status,
+            self.changes.len(),
+            self.summary
+                .effects
+                .as_ref()
+                .map_or(0, |effects| effects.changes.len()),
+            self.summary.contract_violations(),
+            self.summary.policy_violations()
+        );
+        if let Some(approval) = &self.summary.approval {
+            text.push_str(&format!(
+                "Approval: {}; specification provenance: {}\n",
+                approval.approval_status.as_str(),
+                approval.specification_provenance.as_str()
+            ));
+        }
+        for change in &self.changes {
+            text.push_str(&format!(
+                "{}: contract {}; implementation verified={}\n",
+                matching::human_name(&change.symbol, &self.display_names),
+                change.contract_preserved.as_str(),
+                change.implementation_verified
+            ));
+            for reason in &change.unknown_reasons {
+                text.push_str(&format!("  Unknown: {reason}\n"));
+            }
+        }
+        for reason in &self.summary.semantic.uncertainty {
+            text.push_str(&format!(
+                "Incomplete: {}\n",
+                matching::human_name(reason, &self.display_names)
+            ));
+        }
+        text.push_str("Details: --explain; structured report: --format json.\n");
+        text
+    }
+}
 
 pub fn incomplete(reason: String) -> Report {
     let original = SemanticDiff::incomplete(reason);

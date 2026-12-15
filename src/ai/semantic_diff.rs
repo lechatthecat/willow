@@ -247,19 +247,7 @@ impl SemanticDiff {
             },
         }
     }
-    pub fn human(&self, explain: bool) -> String {
-        fn list<'a>(
-            items: impl IntoIterator<Item = &'a String>,
-            display_names: &DisplayNames,
-        ) -> String {
-            let text = items
-                .into_iter()
-                .map(|item| matching::human_name(item, display_names))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if text.is_empty() { "none".into() } else { text }
-        }
-        let mut text = format!("Semantic verification: {}\n", self.status);
+    fn human_evidence(&self, text: &mut String) {
         if let Some(base) = &self.base {
             text.push_str(&format!("Base digest: {}\n", base.digest));
         }
@@ -303,6 +291,36 @@ impl SemanticDiff {
                 }
             }
         }
+    }
+
+    pub fn human(&self, explain: bool) -> String {
+        fn list<'a>(
+            items: impl IntoIterator<Item = &'a String>,
+            display_names: &DisplayNames,
+        ) -> String {
+            let text = items
+                .into_iter()
+                .map(|item| matching::human_name(item, display_names))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if text.is_empty() { "none".into() } else { text }
+        }
+        let mut text = format!("Semantic verification: {}\n", self.status);
+        if explain {
+            self.human_evidence(&mut text);
+        } else if let Some(functions) = &self.summary.assumptions {
+            let count: usize = functions
+                .base
+                .values()
+                .chain(functions.target.values())
+                .map(BTreeMap::len)
+                .sum();
+            if count > 0 {
+                text.push_str(&format!(
+                    "Assumptions: {count} (base + target; --explain for locations)\n"
+                ));
+            }
+        }
         for change in &self.changes {
             text.push_str(&format!(
                 "{}{}: {}\n",
@@ -320,49 +338,69 @@ impl SemanticDiff {
                     matching::human_name(target, &self.display_names)
                 ));
             }
-            text.push_str(&format!(
-                "  Effects added: {}; removed: {}\n",
-                list(
-                    change.effects.iter().flat_map(|effects| &effects.added),
-                    &self.display_names
-                ),
-                list(
-                    change.effects.iter().flat_map(|effects| &effects.removed),
-                    &self.display_names
-                ),
-            ));
-            let contract_change = change
-                .contract
-                .as_ref()
-                .map_or_else(|| "unknown".into(), |contract| contract.change.to_string());
-            text.push_str(&format!(
-                "  Contract {contract_change}: {} -> {}\n",
-                list(
-                    change.contract.iter().flat_map(|contract| &contract.base),
-                    &self.display_names
-                ),
-                list(
-                    change.contract.iter().flat_map(|contract| &contract.target),
-                    &self.display_names
-                ),
-            ));
-            text.push_str(&format!(
-                "  Contract violations: base {}; target {}\n",
-                list(
-                    change
-                        .contract
-                        .iter()
-                        .flat_map(|contract| &contract.base_violations),
-                    &self.display_names,
-                ),
-                list(
-                    change
-                        .contract
-                        .iter()
-                        .flat_map(|contract| &contract.target_violations),
-                    &self.display_names,
-                ),
-            ));
+            if explain
+                || change
+                    .effects
+                    .as_ref()
+                    .is_none_or(|effects| !effects.added.is_empty() || !effects.removed.is_empty())
+            {
+                text.push_str(&format!(
+                    "  Effects added: {}; removed: {}\n",
+                    list(
+                        change.effects.iter().flat_map(|effects| &effects.added),
+                        &self.display_names
+                    ),
+                    list(
+                        change.effects.iter().flat_map(|effects| &effects.removed),
+                        &self.display_names
+                    ),
+                ));
+            }
+            if explain
+                || change
+                    .contract
+                    .as_ref()
+                    .is_none_or(|contract| contract.change != ContractChange::Unchanged)
+            {
+                let contract_change = change
+                    .contract
+                    .as_ref()
+                    .map_or_else(|| "unknown".into(), |contract| contract.change.to_string());
+                text.push_str(&format!(
+                    "  Contract {contract_change}: {} -> {}\n",
+                    list(
+                        change.contract.iter().flat_map(|contract| &contract.base),
+                        &self.display_names
+                    ),
+                    list(
+                        change.contract.iter().flat_map(|contract| &contract.target),
+                        &self.display_names
+                    ),
+                ));
+            }
+            if explain
+                || change.contract.as_ref().is_some_and(|contract| {
+                    !contract.base_violations.is_empty() || !contract.target_violations.is_empty()
+                })
+            {
+                text.push_str(&format!(
+                    "  Contract violations: base {}; target {}\n",
+                    list(
+                        change
+                            .contract
+                            .iter()
+                            .flat_map(|contract| &contract.base_violations),
+                        &self.display_names,
+                    ),
+                    list(
+                        change
+                            .contract
+                            .iter()
+                            .flat_map(|contract| &contract.target_violations),
+                        &self.display_names,
+                    ),
+                ));
+            }
             if change.public_api != PublicApiChange::Unchanged {
                 text.push_str(&format!("  Public API: {}\n", change.public_api));
             }
@@ -432,6 +470,9 @@ impl SemanticDiff {
                 "Incomplete: {}\n",
                 matching::human_name(reason, &self.display_names)
             ));
+        }
+        if !explain {
+            text.push_str("Details: --explain; structured report: --format json.\n");
         }
         text
     }

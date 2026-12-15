@@ -233,9 +233,12 @@ fn help_and_agent_overview_workflow() {
             .contains("willow overview [PATH]")
     );
     for agent in ["codex", "claude"] {
-        let v = f.json(&["agent", "instructions", agent], 0);
+        let v = f.json(
+            &["agent", "instructions", agent, "--topic", "navigation"],
+            0,
+        );
         assert_eq!(v["capabilities"]["direct_overview"], true);
-        assert_eq!(v["instruction_schema"], 4);
+        assert_eq!(v["instruction_schema"], 5);
         let text = v["markdown"].as_str().unwrap();
         assert!(text.contains("narrow the path before"));
         assert!(text.contains("target symbol is already known"));
@@ -249,7 +252,7 @@ fn help_and_agent_overview_workflow() {
         assert!(s.starts_with("user before\n"));
         assert!(s.ends_with("user after\n"));
         assert!(s.contains("willow overview ."));
-        assert!(s.contains("schema: 4"));
+        assert!(s.contains("schema: 5"));
     }
 }
 #[test]

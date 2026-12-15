@@ -2993,3 +2993,48 @@ fn semantic_diff_undetermined_projection_and_scaling() {
 
 #[path = "semantic_diff_impact_tests.rs"]
 mod impact_tests;
+
+#[test]
+fn semantic_diff_short_output_budget_and_linear_change_counts() {
+    let mut unchanged = report("fn main() {}", "fn main() {}");
+    unchanged.base = Some(RevisionDescription {
+        digest: "base-digest".into(),
+        revision: "base".into(),
+    });
+    let short = unchanged.human(false);
+    assert_eq!(
+        short,
+        "Semantic verification: complete\nContract violations: 0; policy violations: 0\nDetails: --explain; structured report: --format json.\n"
+    );
+    assert!(short.len() < 150);
+    assert!(short.split_whitespace().count() < 20);
+    assert!(unchanged.human(true).contains("Base digest:"));
+    let mut changed = report("fn main() {}", "fn main() { println(1); }");
+    let original_json = wire(&changed);
+    let one = changed.human(false);
+    assert!(one.contains("Effects added: may-io"), "{one}");
+    assert!(!one.contains("Contract unchanged"), "{one}");
+    assert!(!one.contains("cause:"), "{one}");
+    assert!(changed.human(true).contains("cause:"));
+    assert_eq!(wire(&changed), original_json);
+    let template = changed.changes[0].clone();
+    let mut previous = None;
+    for count in [1, 16, 64, 256] {
+        changed.changes = vec![template.clone(); count];
+        let text = changed.human(false);
+        assert_eq!(text.matches("Effects added:").count(), count);
+        let per_change = (text.len() - short.len()) / count;
+        if let Some(previous) = previous {
+            assert_eq!(per_change, previous);
+        }
+        previous = Some(per_change);
+        assert!(text.len() <= short.len() + count * 150);
+    }
+    let incomplete = SemanticDiff::incomplete("missing source".into());
+    assert!(
+        incomplete
+            .human(false)
+            .contains("Incomplete: missing source")
+    );
+    assert_eq!(incomplete.exit_code(), 3);
+}

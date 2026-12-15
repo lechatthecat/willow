@@ -665,25 +665,20 @@ fn effects_human_decodes_masks_and_retains_source_evidence() {
     )
     .unwrap();
     let empty = f.run(&["effects", "main::empty"]);
-    assert!(
-        String::from_utf8(empty.stdout)
-            .unwrap()
-            .contains("may-allocate: none")
-    );
-    for extra in [vec![], vec!["--all"], vec!["--explain"]] {
+    assert!(!String::from_utf8(empty.stdout).unwrap().contains("may-"));
+    for extra in [vec![], vec!["--all"], vec!["--explain"], vec!["--verbose"]] {
         let mut args = vec!["effects", "main::main"];
         args.extend(extra.clone());
         let out = f.run(&args);
         let text = String::from_utf8(out.stdout).unwrap();
-        assert!(text.contains("may-allocate"), "{text}");
-        assert!(text.contains("may-panic"), "{text}");
+        let detailed = extra.contains(&"--explain") || extra.contains(&"--verbose");
+        assert_eq!(text.contains("may-allocate"), detailed, "{text}");
+        assert_eq!(text.contains("may-panic"), detailed, "{text}");
+        assert!(text.contains("may-io: may"), "{text}");
         assert!(text.contains("src/main.wi:2:"), "{text}");
-        assert!(
-            text.contains(if extra.contains(&"--explain") {
-                "Runtime evidence for main::main"
-            } else {
-                "Evidence for main::main"
-            }),
+        assert_eq!(
+            text.contains("evidence for main::main") || text.contains("Evidence for main::main"),
+            detailed,
             "{text}"
         );
         assert_eq!(
@@ -723,7 +718,7 @@ fn power_effects_follow_lowered_guards_and_cite_the_integer_power() {
         let value = f.json(&["effects", &format!("main::{name}")], 0);
         assert_eq!(value["result"]["bounds"]["runtime"], 0, "{name}: {value}");
         let text = String::from_utf8(f.run(&["effects", &format!("main::{name}")]).stdout).unwrap();
-        assert!(text.contains("may-allocate: none"), "{name}: {text}");
+        assert!(!text.contains("may-allocate"), "{name}: {text}");
         assert!(!text.contains("panic-guard"), "{name}: {text}");
     }
     // Debug analysis: the dynamic exponent's sign guard and the literal
@@ -731,7 +726,11 @@ fn power_effects_follow_lowered_guards_and_cite_the_integer_power() {
     for (name, at) in [("ivar", "src/main.wi:4:43"), ("ilit", "src/main.wi:5:35")] {
         let value = f.json(&["effects", &format!("main::{name}")], 0);
         assert_eq!(value["result"]["bounds"]["runtime"], 32, "{name}: {value}");
-        let text = String::from_utf8(f.run(&["effects", &format!("main::{name}")]).stdout).unwrap();
+        let text = String::from_utf8(
+            f.run(&["effects", &format!("main::{name}"), "--verbose"])
+                .stdout,
+        )
+        .unwrap();
         assert!(text.contains("operation=panic-guard"), "{name}: {text}");
         assert!(text.contains(&format!("at {at}")), "{name}: {text}");
     }
@@ -1089,7 +1088,7 @@ fn default_method_effects_cover_twenty_body_and_call_perspectives() {
                     }
                 }
 
-                let output = f.run(&["effects", &selector]);
+                let output = f.run(&["effects", &selector, "--verbose"]);
                 let text = String::from_utf8(output.stdout).unwrap();
                 assert!(
                     text.contains("Incomplete effect summary: main::Shape::probe"),
@@ -1193,7 +1192,7 @@ fn default_method_effects_imported_unknowns_name_the_source_declaration() {
                 .all(|e| e["state"] == "unknown"),
             "{result}"
         );
-        let output = f.run(&["effects", selector]);
+        let output = f.run(&["effects", selector, "--verbose"]);
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(
             text.contains("Incomplete effect summary: shapes::Shape::probe"),
@@ -2483,7 +2482,7 @@ fn lock_evidence_names_locked_value_type_and_mode_end_to_end() {
             name != "relay",
             "{name}: {witnesses}"
         );
-        let human = f.run(&["effects", &format!("main::{name}")]);
+        let human = f.run(&["effects", &format!("main::{name}"), "--verbose"]);
         let text = String::from_utf8_lossy(&human.stdout);
         let suffix = match mode {
             "lock read" => " (read)",
@@ -2812,7 +2811,7 @@ fn semantic_void_types_use_source_spelling_in_every_output_format() {
                     for legacy in ["<()>", "-> ()", ", ()", "((),"] {
                         assert!(!text.contains(legacy), "{args:?}: {text}");
                     }
-                    if command == "effects" && (explain || format == "human") {
+                    if command == "effects" && explain {
                         assert!(
                             text.contains(&format!("Waiting on {expected}")),
                             "{args:?}: {text}"
@@ -2949,7 +2948,7 @@ fn await_block_bounds_explain_lowering_without_blaming_locks() {
                         && reason.contains("no OS thread blocks"),
                     "{result}"
                 );
-                let output = f.run(&["effects", &selector]);
+                let output = f.run(&["effects", &selector, "--verbose"]);
                 assert!(output.status.success());
                 let text = String::from_utf8(output.stdout).unwrap();
                 assert!(
@@ -3038,7 +3037,7 @@ fn async_task_await_parks_instead_of_blocking() {
                 "{name}: {value}"
             );
         }
-        let output = f.run(&["effects", &selector]);
+        let output = f.run(&["effects", &selector, "--verbose"]);
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
@@ -3311,7 +3310,7 @@ fn main() {}
     .unwrap();
     for name in ["main::work", "main::relay"] {
         let value = f.json(&["effects", name, "--explain"], 0);
-        let output = f.run(&["effects", name]);
+        let output = f.run(&["effects", name, "--verbose"]);
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(
             text.contains("operation=synchronous-loop") && text.contains("src/main.wi:3:1"),
@@ -3582,7 +3581,7 @@ fn main() {}
                 ),
             "{value}"
         );
-        let output = f.run(&["effects", &selector]);
+        let output = f.run(&["effects", &selector, "--verbose"]);
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains(result["reason"].as_str().unwrap()), "{text}");
         assert!(
@@ -4863,7 +4862,7 @@ fn effect_witness_precision_literals_scheduler_and_unknown_origins() {
             "{value}"
         );
         assert_eq!(panic["witness"]["cause"]["location"]["line"], 16, "{value}");
-        let output = f.run(&["effects", &format!("main::{name}")]);
+        let output = f.run(&["effects", &format!("main::{name}"), "--verbose"]);
         let text = String::from_utf8(output.stdout).unwrap();
         // Wrappers name the call chain that reaches the indirect call.
         let chain = match name {
@@ -5717,7 +5716,7 @@ fn effect_unresolved_calls_name_the_exact_site() {
     assert_eq!(sites.len(), 1, "{v}");
     assert_eq!(sites[0]["operation"], "f", "{v}");
     assert_eq!(sites[0]["location"]["column"], 45, "{v}");
-    let out = f.run(&["effects", "main::apply"]);
+    let out = f.run(&["effects", "main::apply", "--verbose"]);
     assert!(
         String::from_utf8(out.stdout)
             .unwrap()
@@ -5792,8 +5791,11 @@ fn channel_effect_sites_and_unresolved_callee_locations() {
                     .unwrap()
                     > 0
             );
-            let text =
-                String::from_utf8(f.run(&["effects", &format!("main::{name}")]).stdout).unwrap();
+            let text = String::from_utf8(
+                f.run(&["effects", &format!("main::{name}"), "--verbose"])
+                    .stdout,
+            )
+            .unwrap();
             assert!(text.contains(operation), "{text}");
             assert!(text.contains(&format!("src/main.wi:{line}:")), "{text}");
         }
@@ -5814,7 +5816,11 @@ fn channel_effect_sites_and_unresolved_callee_locations() {
     assert_eq!(cause["call_sites"][0]["operation"], "f");
     assert_eq!(cause["call_sites"][0]["location"]["line"], 1);
     assert_eq!(cause["call_sites"][0]["location"]["column"], 45);
-    let text = String::from_utf8(f.run(&["effects", "main::unresolved_relay"]).stdout).unwrap();
+    let text = String::from_utf8(
+        f.run(&["effects", "main::unresolved_relay", "--verbose"])
+            .stdout,
+    )
+    .unwrap();
     assert!(
         text.contains("Unresolved call `f` at src/main.wi:1:45"),
         "{text}"
@@ -6208,8 +6214,14 @@ fn effects_compact_worker_is_smaller_than_source_and_explain_keeps_details() {
         detailed.len()
     );
     assert!(text.len() < source.len(), "{text}");
-    assert_eq!(text.matches("operation=channel-send").count(), 5, "{text}");
-    assert_eq!(text.matches("May park the task").count(), 1, "{text}");
+    assert!(!text.contains("operation="), "{text}");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("may-suspend:"))
+            .count(),
+        1
+    );
+    assert!(!text.contains("May park the task"), "{text}");
     assert!(!text.contains("external business effects"));
     assert!(detailed.contains("Local evidence"));
     assert!(detailed.contains("external business effects"));
@@ -6712,7 +6724,7 @@ fn module_qualified_calls_and_unit_variants_resolve_in_effects_impact_and_refs()
         "module main;\nimport v::V;\npub interface Sh { fn go(self) -> V; }\npub fn both(s: Sh) -> V {\n    let t = V::Nil;\n    s.go();\n    return v::wrap(t);\n}\nfn main() { }\n",
     )
     .unwrap();
-    let effects = String::from_utf8(f.run(&["effects", "main::both"]).stdout).unwrap();
+    let effects = String::from_utf8(f.run(&["effects", "main::both", "--verbose"]).stdout).unwrap();
     assert!(effects.contains("Unresolved call `go`"), "{effects}");
     assert!(!effects.contains("V::Nil"), "{effects}");
     assert!(!effects.contains("v::wrap"), "{effects}");
@@ -6830,7 +6842,7 @@ fn every_effect_evidence_line_has_a_status() {
         "module main;\nclass Box { pub n: i64; }\nfn make(k: i64) -> Box { return new Box(10 / k); }\nfn worker(out: Channel<Box>, k: i64) {\n    out.send(make(k));\n}\nfn main() { }\n",
     )
     .unwrap();
-    let output = f.run(&["effects", "main::worker"]);
+    let output = f.run(&["effects", "main::worker", "--verbose"]);
     let text = String::from_utf8(output.stdout).unwrap();
     let evidence: Vec<_> = text
         .lines()
@@ -7631,6 +7643,7 @@ fn task_effect_evidence_keeps_local_sites_and_labels_task_boundaries() {
                     let mut human = args.clone();
                     if !explain {
                         human.pop();
+                        human.push("--verbose");
                     }
                     let out = f.run(&human);
                     assert!(out.status.success());
@@ -8713,7 +8726,7 @@ fn string_builtin_paths_preserve_conservative_bounds() {
         }
     }
     for explain in [false, true] {
-        let mut args = vec!["effects", "--source", "src/main.wi", "bounded"];
+        let mut args = vec!["effects", "--source", "src/main.wi", "bounded", "--verbose"];
         if explain {
             args.push("--explain");
         }
@@ -9288,11 +9301,7 @@ fn output_effects_call_chain_and_quiet_functions() {
     let value = f.json(&["effects", "quiet"], 0);
     assert_eq!(value["result"]["bounds"]["runtime"], 0, "{value}");
     let output = f.run(&["effects", "quiet"]);
-    assert!(
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .contains("may-io: none")
-    );
+    assert!(!String::from_utf8(output.stdout).unwrap().contains("may-io"));
     for source in [
         "fn print(n: i64) {} fn main() { print(1); }",
         "fn println(n: i64) {} fn main() { println(1); }",
@@ -10030,7 +10039,11 @@ fn builtin_allocation_paths_filter_capture_and_preserve_locations() {
                 .filter_map(|fact| fact.get("paths"))
                 .collect();
             assert_eq!(paths.len(), count, "{name}: {value}");
-            let output = f.run(&args);
+            let mut human_args = args.clone();
+            if !explain {
+                human_args.push("--explain");
+            }
+            let output = f.run(&human_args);
             assert!(output.status.success(), "{output:?}");
             let text = String::from_utf8(output.stdout).unwrap();
             assert_eq!(
@@ -10205,7 +10218,9 @@ fn builtin_allocation_paths_bound_diamond_and_recursive_callee_output() {
                 assert!(locations.insert(fact["paths"]["location"].to_string()));
                 assert_eq!(fact["call_chain"].as_array().unwrap().len(), 4, "{fact}");
             }
-            let output = f.run(&args);
+            let mut human_args = args.clone();
+            human_args.push("--verbose");
+            let output = f.run(&human_args);
             assert!(output.status.success(), "{output:?}");
             let text = String::from_utf8(output.stdout).unwrap();
             // Compact output groups the same operation's sites on one line.
@@ -10449,5 +10464,105 @@ fn inherited_field_selectors_keep_history_inside_the_checked_hierarchy() {
             .unwrap()
             .contains(&serde_json::json!("main::Root::replacement")),
         "{value}"
+    );
+}
+
+#[test]
+fn effects_default_example_byte_budgets_and_first_witnesses() {
+    for (name, golden_bytes, golden_lines) in [
+        ("parallel_benefit", 316, 5),
+        ("effect_states", 195, 3),
+        ("verify_edit_locations", 235, 3),
+    ] {
+        let run = |extra: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_willow"))
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(["effects", "main", "--source", &format!("example/{name}.wi")])
+                .args(extra)
+                .output()
+                .unwrap()
+        };
+        let output = run(&[]);
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.len(), golden_bytes, "{name}: {text}");
+        assert!(text.len() <= 350);
+        assert!(text.split_whitespace().count() <= 35);
+        let effects: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("may-"))
+            .collect();
+        assert_eq!(effects.len(), golden_lines, "{text}");
+        assert!(
+            effects
+                .iter()
+                .all(|line| line.contains(" at ") && !line.contains(": none"))
+        );
+        assert!(!text.contains("Evidence"));
+        assert!(!text.contains("operation="));
+        assert_eq!(text.as_bytes(), run(&["--all"]).stdout);
+        let json = run(&["--format", "json"]);
+        let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert_eq!(json["result"]["schema"], "willow.effects.v3");
+        let present: Vec<_> = json["result"]["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|effect| effect["state"] != "none")
+            .collect();
+        assert_eq!(present.len(), effects.len());
+        for (effect, line) in present.iter().zip(effects) {
+            let at = &effect["witness"]["location"];
+            assert!(
+                line.contains(&format!(
+                    "{}:{}:{}",
+                    at["path"].as_str().unwrap(),
+                    at["line"],
+                    at["column"]
+                )),
+                "{line}: {effect}"
+            );
+        }
+        for flag in ["--explain", "--verbose"] {
+            let detailed = run(&[flag]);
+            assert!(detailed.status.success());
+            let detailed = String::from_utf8(detailed.stdout).unwrap();
+            assert!(detailed.len() > text.len());
+            assert!(detailed.contains("operation="));
+            assert!(detailed.contains(": none"));
+        }
+    }
+}
+
+#[test]
+fn effects_short_unknown_output_keeps_uncertainty_and_status() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("src/main.wi"),
+        "fn apply(f: fn(i64) -> i64) -> i64 { return f(1); } fn main() {}\n",
+    )
+    .unwrap();
+    let output = f.run(&["effects", "main::apply"]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    let result = f.json(&["effects", "main::apply"], 1);
+    let states = result["result"]["effects"].as_array().unwrap();
+    assert!(states.iter().all(|state| state["state"] == "unknown"));
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains(": unknown at src/main.wi:1:45"))
+            .count(),
+        states.len(),
+        "{text}"
+    );
+    assert!(!text.contains(": none"));
+    assert!(!text.contains("operation="));
+    assert!(!text.contains("Evidence for"));
+    let detailed = f.run(&["effects", "main::apply", "--explain"]);
+    assert_eq!(detailed.status.code(), output.status.code());
+    assert!(
+        String::from_utf8(detailed.stdout)
+            .unwrap()
+            .contains("Unresolved call `f` at src/main.wi:1:45")
     );
 }

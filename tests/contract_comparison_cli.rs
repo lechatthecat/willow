@@ -1135,3 +1135,101 @@ fn verify_edit_source_location_ranges_cli() {
         }
     }
 }
+
+#[test]
+fn verify_edit_concise_text_budgets_preserve_status_and_full_reports() {
+    let root = std::env::temp_dir().join(format!("willow-concise-verify-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.name", "Fixture"]);
+    git(&root, &["config", "user.email", "fixture@example.invalid"]);
+    let source =
+        "@pure @verified fn f(x:i64)->i64 requires x>=0 ensures result>=0 {return x;} fn main() {}";
+    fs::write(root.join("main.wi"), source).unwrap();
+    git(&root, &["add", "main.wi"]);
+    git(&root, &["commit", "-qm", "Fixture"]);
+    let commit = git(&root, &["rev-parse", "HEAD"]);
+    for state in ["unchanged", "violation", "incomplete"] {
+        fs::write(
+            root.join("main.wi"),
+            if state == "violation" {
+                source.replace("requires x>=0", "requires x>=10")
+            } else {
+                source.into()
+            },
+        )
+        .unwrap();
+        for schema in ["v3", "v4"] {
+            let run = |flags: &[&str]| {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_willow"));
+                command.current_dir(&root).args([
+                    "verify-edit",
+                    "--base",
+                    &commit,
+                    "--schema",
+                    schema,
+                ]);
+                if schema == "v4" && state != "incomplete" {
+                    command.args(["--protected-base", &commit]);
+                }
+                command.args(flags).output().unwrap()
+            };
+            let compact = run(&[]);
+            let explicit_text = run(&["--format", "text"]);
+            assert_eq!(compact.stdout, explicit_text.stdout);
+            let json = run(&["--format", "json"]);
+            let explained = run(&["--explain"]);
+            let explained_json = run(&["--format", "json", "--explain"]);
+            assert_eq!(compact.status.code(), json.status.code());
+            assert_eq!(compact.status.code(), explained.status.code());
+            assert_eq!(json.stdout, explained_json.stdout);
+            let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+            assert_eq!(report["schema"], format!("willow.semantic-diff.{schema}"));
+            let text = String::from_utf8(compact.stdout).unwrap();
+            assert!(
+                text.len() < 900,
+                "{state}/{schema}: {} bytes: {text}",
+                text.len()
+            );
+            assert!(text.split_whitespace().count() < 110, "{text}");
+            assert!(text.contains(report["status"].as_str().unwrap()));
+            assert!(text.contains("--explain"));
+            assert!(!text.contains("digest"), "{text}");
+            assert!(text.len() < explained.stdout.len());
+            if schema == "v4" {
+                let full: serde_json::Value = serde_json::from_slice(&explained.stdout).unwrap();
+                assert_eq!(full, report);
+                if state != "incomplete" {
+                    let approval = &report["summary"]["approval"];
+                    assert!(
+                        text.contains(&format!(
+                            "Approval: {}; specification provenance: {}",
+                            approval["approval_status"].as_str().unwrap(),
+                            approval["specification_provenance"].as_str().unwrap()
+                        )),
+                        "{text}"
+                    );
+                }
+                let expected = match state {
+                    "violation" => 1,
+                    "incomplete" => 3,
+                    _ => 0,
+                };
+                assert_eq!(compact.status.code(), Some(expected), "{text}");
+                if state == "violation" {
+                    assert!(text.contains("NOT_PRESERVED"), "{text}");
+                }
+                if state == "incomplete" {
+                    assert!(text.contains("Incomplete:"), "{text}");
+                }
+            }
+        }
+    }
+}

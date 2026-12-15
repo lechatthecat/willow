@@ -1,42 +1,68 @@
 # Agent instruction interface
 
 Run `willow agent instructions codex` or `willow agent instructions claude`
-to print the instructions produced by the current binary. `--format json`
-returns one JSON object, not the NDJSON event stream:
+to print the current binary's startup instructions. The default (also selectable
+with `--topic start`) is under 3,000 UTF-8 bytes, including managed-block markers.
+It contains starting commands, selector basics, edit/check/verify safety rules
+and pointers to detailed guidance. `willow init` generates this same startup
+set, and `willow agent sync` refreshes it in existing managed blocks. User text
+outside those blocks is preserved and is not part of the generated-text budget.
+
+Use `--topic start|navigation|effects|verification|parallel|protocol|all` to
+select a section. Both agents accept it with human output or `--format json`:
+
+```sh
+willow agent instructions claude --topic effects
+willow agent instructions codex --topic verification --format json
+willow agent instructions claude --topic all
+```
+
+| Topic | Content |
+| --- | --- |
+| `start` | The compact startup set used by init and sync. |
+| `navigation` | Overview, refs, symbol, type, selectors, ambiguity, coverage, rename/structured-edit fallback and stale-query rules. |
+| `effects` | Effects/impact commands, first-witness summaries, absent/unknown states, `--explain`, `--verbose`, evidence caps and JSON detail. |
+| `verification` | The semantic edit loop, contract comparison and approval, proof limitations, build validation and persistent query-cache admission/`WILLOW_QUERY_CACHE`. |
+| `parallel` | Parallel queries and suggestions, safety/benefit distinctions, proof obligations, revision-bound edits and validation. |
+| `protocol` | Check/build NDJSON validation, package output contracts, revision-bound batch queries, compiler IDs and byte offsets. |
+| `all` | Startup plus every detailed section. No startup byte cap applies to requested detail. |
+
+`--format json` returns one object, not the NDJSON event stream:
 
 - `schema_version`: 1, the instruction-response envelope version.
 - `agent`: `codex` or `claude`.
-- `instruction_schema`: 1 for check/build instructions and 3 when direct semantic commands are available. This is independent of package,
-  manifest, and toolchain protocol versions.
+- `instruction_schema`: 5 for the current driver, identifying compact startup
+  instructions with on-demand topics. Earlier schemas include 1 (check/build),
+  3 (direct semantic commands) and 4 (overview guidance). This is independent of
+  package, manifest and toolchain protocol versions. Reduced-capability drivers
+  can still report 1 or 3.
 - `capabilities`: boolean fields `machine_check`, `machine_build`,
-  `symbol_query`, `references`, `callers`, `impact`,
-  `structured_edits`, `direct_refs`, `direct_symbol`, `direct_type`,
-  `direct_effects`, `direct_impact`, `direct_rename`.
-  Disabled capabilities omit their command examples.
-- `markdown`: the generated managed section, including its markers.
+  `symbol_query`, `references`, `callers`, `impact`, `structured_edits`,
+  `direct_overview`, `direct_refs`, `direct_symbol`, `direct_type`,
+  `direct_effects`, `direct_parallel`, `suggest_parallel`, `direct_impact`,
+  `direct_rename`. Disabled capabilities omit their command examples.
+- `markdown`: the requested section, including its managed-block markers.
 
 The driver supplies command examples from the modules owning their CLI syntax.
 Query examples serialize the compiler's public query request type. Codex and
-Claude share the same core; only the agent wrapper differs.
-`agent instructions` and managed `agent sync` use the current generator.
+Claude share the same core; their wrapper and detail-command examples use the
+selected agent's name. Sync always selects startup, regardless of which topic
+was last printed.
 
-Schema 3 makes refs, symbol, type, effects, impact and rename the ordinary
-workflow. It uses human output first and project-relative file:line:column
-positions, leaving IDs, byte offsets and request JSON to advanced integrations.
-Semantic identity comes from the compiler; text search remains useful for
-navigation, comments and strings. Ambiguity is resolved using returned selectors.
-Coverage and truncation must still be read. Rename may be previewed with
-`--dry-run`, then run directly; there is no manual prepare/validate/apply sequence.
-A disabled direct rename capability alone enables the legacy edit fallback.
-After modifications run `willow check .`, and build when executable validation
-is needed. Advanced query/edit integrations use current-source queries and reject
-stale revisions.
+The startup block gives ordinary commands and safety rules without the complete
+navigation, verification or protocol explanations. Read `--topic navigation`
+for project-relative Unicode positions, semantic identity, returned selectors,
+coverage/truncation and direct rename behavior. IDs, UTF-8 byte offsets and
+request JSON belong to the `protocol` topic. A disabled direct rename capability
+enables the legacy structured-edit fallback. Check after modifications; build
+when executable validation is needed. Never bypass stale-revision checks.
 
-Generated instructions explain default persistent-cache admission and the
+`--topic verification` explains default persistent-cache admission and the
 `WILLOW_QUERY_CACHE=0` opt-out. Initial check/build population is calibrated;
 unprofitable or changed inputs use clean analysis without recurring population.
 Semantic queries only read snapshots. Explicit `WILLOW_QUERY_CACHE=1` preserves
-incremental diagnostics and may incur more work than a clean check.
+incremental diagnostics and may incur more work than a clean check. This detail
+is available on demand rather than repeated in every generated startup block.
 
 `willow agent sync` examines AGENTS.md and CLAUDE.md in the current directory.
 It prints instruction-version transitions and asks `[Y/n]` before updating;
@@ -48,9 +74,11 @@ Malformed, duplicate or inline markers fail before updates begin.
 Each changed file is checked again before atomic replacement; this is not
 a multi-file crash transaction. Unchanged instructions report already current.
 
-Golden files in tests/fixtures/agent cover check/build and direct-command instruction schemas and both
-wrappers. The bootstrap integration test executes the direct references, type,
-effects, impact and rename workflow, then checks the modified program. Sync tests
+Golden files in tests/fixtures/agent cover the legacy check/build protocol and
+current startup text for both agents; tests enforce the startup byte budget and
+check that detailed topics remain accessible. The bootstrap integration test
+executes the direct references, type, effects, impact and rename workflow, then
+checks the modified program. Sync tests
 verify schema upgrades, preservation of user text and malformed-block rejection.
 
 ## Semantic edit loop
@@ -61,9 +89,11 @@ edit, run `willow check . --format ndjson`, then
 `willow verify-edit --base BASE --format json`. Fix problems, repeat verification,
 run focused tests, and review the source diff. Verification complements tests.
 
-`verify-edit` emits one `willow.semantic-diff.v3` JSON document, not NDJSON
-protocol events. Exit codes: 0 complete without policy violations; 1 contract or
-requested policy violation; 2 command failure; 3 incomplete evidence. Reject
+`verify-edit --format json` emits one `willow.semantic-diff.v3` JSON document
+(or `willow.semantic-diff.v4` with `--schema v4`), not NDJSON protocol events.
+Default text is a short summary; `--explain` restores full v3 human detail or the
+complete pretty-printed v4 report. Exit codes: 0 complete without policy
+violations; 1 contract or requested policy violation; 2 command failure; 3 incomplete evidence. Reject
 incomplete evidence even when the change list is empty. Add
 `--fail-on effect-growth` to reject new effects; use `--explain` for human output.
 

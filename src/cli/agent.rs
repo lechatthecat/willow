@@ -6,8 +6,8 @@ use std::{
 };
 use willow_compiler::project::{
     agent::{
-        Agent, AgentCapabilities, managed_range, managed_version, render_agent_instructions,
-        replace_managed,
+        Agent, AgentCapabilities, InstructionTopic, managed_range, managed_version,
+        render_agent_instructions, render_agent_topic, replace_managed,
     },
     init::atomic_replace,
 };
@@ -68,28 +68,49 @@ pub(super) fn ask<R: BufRead, W: Write>(
 
 #[derive(Debug)]
 pub(super) enum AgentCommand {
-    Instructions { agent: Agent, json: bool },
-    Sync { yes: bool },
+    Instructions {
+        agent: Agent,
+        json: bool,
+        topic: InstructionTopic,
+    },
+    Sync {
+        yes: bool,
+    },
 }
 impl AgentCommand {
     pub(super) fn parse(args: Args<'_, '_>) -> Result<Self> {
         match args.next().map(String::as_str) {
             Some("instructions") => {
                 let agent = Agent::parse(args.next().context("missing agent")?)?;
-                let format = match args.next().map(String::as_str) {
-                    None => "human",
-                    Some("--format") => args.next().context("expected --format human|json")?,
-                    Some(flag) => flag
-                        .strip_prefix("--format=")
-                        .context("expected --format human|json")?,
-                };
-                anyhow::ensure!(
-                    args.next().is_none() && matches!(format, "human" | "json"),
-                    "expected --format human|json"
-                );
+                let mut format = "human";
+                let mut topic = InstructionTopic::Start;
+                let mut seen = std::collections::BTreeSet::new();
+                while let Some(arg) = args.next() {
+                    let (key, value) = if let Some((key, value)) = arg.split_once('=') {
+                        (key, value)
+                    } else {
+                        (
+                            arg.as_str(),
+                            args.next().context("expected option value")?.as_str(),
+                        )
+                    };
+                    anyhow::ensure!(seen.insert(key), "duplicate option: {key}");
+                    match key {
+                        "--format" => {
+                            anyhow::ensure!(
+                                matches!(value, "human" | "json"),
+                                "expected --format human|json"
+                            );
+                            format = value;
+                        }
+                        "--topic" => topic = InstructionTopic::parse(value)?,
+                        _ => anyhow::bail!("unknown agent instructions option: {key}"),
+                    }
+                }
                 Ok(Self::Instructions {
                     agent,
                     json: format == "json",
+                    topic,
                 })
             }
             Some("sync") => {
@@ -106,8 +127,8 @@ impl AgentCommand {
     pub(super) fn execute(self) -> Result<()> {
         let caps = capabilities();
         match self {
-            Self::Instructions { agent, json } => {
-                let markdown = render_agent_instructions(agent, caps);
+            Self::Instructions { agent, json, topic } => {
+                let markdown = render_agent_topic(agent, caps, topic);
                 if json {
                     println!(
                         "{}",
@@ -253,11 +274,31 @@ mod tests {
             ..Default::default()
         };
         for (name, caps) in [("v0", v0), ("direct", current)] {
-            let codex = render_agent_instructions(Agent::Codex, caps);
-            let claude = render_agent_instructions(Agent::Claude, caps);
+            let codex = render_agent_topic(
+                Agent::Codex,
+                caps,
+                if name == "v0" {
+                    InstructionTopic::Protocol
+                } else {
+                    InstructionTopic::Start
+                },
+            );
+            let claude = render_agent_topic(
+                Agent::Claude,
+                caps,
+                if name == "v0" {
+                    InstructionTopic::Protocol
+                } else {
+                    InstructionTopic::Start
+                },
+            );
             assert_eq!(
                 codex.split_once("## Willow core").unwrap().1,
-                claude.split_once("## Willow core").unwrap().1
+                claude
+                    .split_once("## Willow core")
+                    .unwrap()
+                    .1
+                    .replace("instructions claude", "instructions codex")
             );
             for (agent, text) in [(Agent::Codex, codex), (Agent::Claude, claude)] {
                 let mut path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -282,6 +323,8 @@ mod tests {
                     assert!(text.contains("module::function::local"));
                     assert!(!text.contains("Before semantic"));
                     assert!(!text.contains("REVISION"));
+                    assert!(text.len() < 3000, "{} bytes", text.len());
+                    assert!(text.split_whitespace().count() < 450);
                     assert!(!text.contains("queries.json"));
                 }
             }

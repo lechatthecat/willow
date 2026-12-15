@@ -102,7 +102,7 @@ pub(super) fn parse(args: Args<'_, '_>) -> Result<VerifyEdit> {
         policy: v2.then_some(policy),
     })
 }
-pub(super) const HELP: &str = "Usage: willow verify-edit --base REV [--root DIR] [--entry FILE] [--project] [--format json|text] [--explain] [--fail-on effect-growth] [--schema v3|v4] [--protected-base COMMIT] [--approval-evidence FILE --approval-verifier EXTERNAL_EXECUTABLE] [--write-contracts-lock]";
+pub(super) const HELP: &str = "Usage: willow verify-edit --base REV [--root DIR] [--entry FILE] [--project] [--format json|text] [--explain] [--fail-on effect-growth] [--schema v3|v4] [--protected-base COMMIT] [--approval-evidence FILE --approval-verifier EXTERNAL_EXECUTABLE] [--write-contracts-lock]\nDefault text summarizes changes and violations. --explain restores full detail; --format json keeps the structured report.";
 
 pub(super) fn run(parsed: Result<VerifyEdit>) -> Result<i32> {
     let VerifyEdit {
@@ -124,11 +124,13 @@ pub(super) fn run(parsed: Result<VerifyEdit>) -> Result<i32> {
             let report = contracts::verify(&options, &policy)
                 .unwrap_or_else(|error| contracts::incomplete(format!("{error:#}")));
             let output = if json {
-                serde_json::to_string(&report)?
+                format!("{}\n", serde_json::to_string(&report)?)
+            } else if explain {
+                format!("{}\n", serde_json::to_string_pretty(&report)?)
             } else {
-                serde_json::to_string_pretty(&report)?
+                report.human_summary()
             };
-            (format!("{output}\n"), report.exit_code())
+            (output, report.exit_code())
         }
         None => {
             let report = verify(&options)
