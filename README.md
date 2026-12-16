@@ -390,30 +390,63 @@ with E1708. See the
 
 ## Prove contracts with Z3
 
-Mark a function `@verified` and its contract is proved at compile time.
-`@effects(no_panic)` also proves that no overflow, division or bounds check
-can fail.
+Mark a function `@verified` and its contract is proved at compile time, with
+Z3. `@effects(no_panic)` also proves that no overflow, division or bounds check
+can fail. When a proof fails, the error carries a concrete counterexample —
+exactly what an agent needs to fix the code on the next try.
 
 Install Z3 with `python -m pip install z3-solver==4.15.4.0`; put `z3` on `PATH` or set `WILLOW_Z3` to its executable path.
+
+A binary search, proved to stay in bounds, never overflow and always stop:
 
 ```willow
 @effects(no_panic)
 @verified
-fn inc(x: i64) -> i64
-    requires x >= 0 && x < 100
-    ensures result == x + 1
+fn lower_bound(a: FrozenArray<i64>, key: i64) -> i64
+    ensures result >= 0 && result <= a.len()
 {
-    return x + 1;
+    let mut lo = 0;
+    let mut hi = a.len();
+    while lo < hi
+        invariant lo >= 0 && lo <= hi && hi <= a.len()
+        variant hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if a[mid] < key { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
 }
 ```
 
-Drop the `requires` line and the proof fails with a concrete input — exactly
-what an agent needs to fix it:
+Write the midpoint the textbook way, `(lo + hi) / 2`, and the proof fails:
 
 ```text
-error[E2630]: @verified `inc`: COUNTEREXAMPLE: body safety and termination: sat;
-candidate inputs x = 9223372036854775807
+error[E2630]: @verified `lower_bound`: COUNTEREXAMPLE: body safety and termination: sat;
+candidate inputs a = [8, 8, 8, …, 8, … (length = 4611686018427402585)]; key = 0
+ --> main.wi:12:20
+   |
+12 |         let mid = (lo + hi) / 2;
+   |                    ^^^^^^^ failed overflow safety
 ```
+
+This is the overflow that sat in the JDK's `Arrays.binarySearch` for nine
+years. Write `lo = mid` instead of `lo = mid + 1`, and the loop can stop
+making progress — Z3 finds an input where it does:
+
+```text
+error[E2630]: @verified `lower_bound`: COUNTEREXAMPLE: body safety and termination: sat;
+candidate inputs a = [8, 8, 8, …, 8, … (length = 15922)]; key = 0
+ --> main.wi:10:17
+   |
+10 |         variant hi - lo
+   |                 ^^^^^^^ failed variant decrease
+```
+
+The same fragment proves loop results (`sum_to(n) * 2 == n * (n + 1)`),
+clamping and range properties, and quantified facts over frozen arrays such as
+"no element is larger than the result", with `forall(0, a.len(), |k| ...)` in
+`requires` and loop invariants. Invariant expressions are themselves checked
+for overflow, so state their bounds first.
 
 Loops take `invariant` and `variant`. Outside the supported fragment —
 recursion, mutable arrays in contracts, calls to functions that aren't `@pure`
