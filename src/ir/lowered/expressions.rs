@@ -889,6 +889,7 @@ impl<'r> Builder<'r> {
                     HirExprKind::Int(_)
                         | HirExprKind::Float(_)
                         | HirExprKind::Bool(_)
+                        | HirExprKind::StaticArray(_)
                         | HirExprKind::Str(_)
                         | HirExprKind::FnRef(_)
                 ) {
@@ -1106,7 +1107,7 @@ impl<'r> Builder<'r> {
             }
             ir_variants!(
                 HirExprKind;
-                Int, Float, Bool, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Ternary,
+                Int, Float, Bool, StaticArray, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Ternary,
                 New, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range,
                 Spawn, TryPropagate, Lambda, Match, Select
             ) => return None,
@@ -1159,7 +1160,7 @@ impl<'r> Builder<'r> {
             (
                 ir_variants!(
                     HirExprKind;
-                    Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
+                    Int, Float, Bool, StaticArray, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
                     Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
                     StaticCall, ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
                 ),

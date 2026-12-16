@@ -394,7 +394,7 @@ fn operand(
                 E::Call { callee, .. } => format!("`{callee}`"),
                 ir_variants!(
                     E;
-                    Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Invoke, Print, Array, Index,
+                    Int, Float, Bool, StaticArray, Str, Var, FnRef, Binary, Unary, Invoke, Print, Array, Index,
                     Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall,
                     ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
                 ) => "a value operand".into(),
@@ -421,7 +421,7 @@ fn operand(
             E::ReferenceArg { .. } => "reference argument".into(),
             ir_variants!(
                 E;
-                Int, Float, Bool, Str, FnRef, Binary, Unary, Invoke, Print, Array, Index, Ternary,
+                Int, Float, Bool, StaticArray, Str, FnRef, Binary, Unary, Invoke, Print, Array, Index, Ternary,
                 ObjectLiteral, Range
             ) => "expression".into(),
         };
@@ -525,14 +525,16 @@ fn assemble_function(
     for local in &mut source.locals {
         finish_local_name(&mut local.name, local.id, collisions);
     }
-    LirFunction {
+    let mut function = LirFunction {
         name: source.name,
         params: source.params.into_iter().map(Into::into).collect(),
         return_type: source.return_type,
         blocks,
         locals: source.locals,
         captures: source.captures,
-    }
+    };
+    super::static_arrays::hoist(&mut function);
+    function
 }
 
 #[allow(

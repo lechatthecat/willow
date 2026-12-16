@@ -137,7 +137,7 @@ impl LirOperand {
             HirExprKind::Bool(value) => Some(Self::Bool(*value)),
             ir_variants!(
                 HirExprKind;
-                Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Index, Ternary, New,
+                StaticArray, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Index, Ternary, New,
                 FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg,
                 Range, Spawn, TryPropagate, Lambda, Match, Select
             ) => None,
@@ -383,6 +383,7 @@ pub enum LirRvalue {
         /// implementation directly instead of dispatching on the receiver.
         super_class: Option<TypeId>,
     },
+    StaticArray(crate::parser::ast::ConstValue),
     StringLiteral(String),
     FunctionRef {
         function: FunctionId,
@@ -524,7 +525,7 @@ impl LirRvalue {
                 FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                 ConstructorCall, Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
                 ReferenceDebug, RebindResultError, IntoError, PrepareMethod, MethodCall,
-                StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
+                StaticArray, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
                 IndirectCall, StringConcat
             ) => false,
         }
@@ -582,6 +583,14 @@ impl LirRvalue {
                     && args.len() == arg_types.len() && args.iter().zip(arg_types).all(|(arg, expected)| plain_ty(arg) == Some(expected))
                     && crate::semantic::intrinsics::matches_signature(receiver_ty, method.kind(), *intrinsic, arg_types, result)
             }
+            Self::StaticArray(value) => match value {
+                crate::parser::ast::ConstValue::Array { element, .. } => {
+                    let element = Type::from(element);
+                    destination.ty == Builtin::FrozenArray.apply(vec![element.clone()])
+                        || destination.ty == Type::Array(Box::new(element))
+                }
+                _ => false,
+            },
             Self::StringLiteral(_) => destination.ty == Type::String,
             Self::FunctionRef { ty, .. } => destination.ty == *ty && matches!(ty, Type::Fn(..) | Type::Closure(..)),
             Self::Closure { captures, ty: result, .. } => destination.ty == *result
@@ -655,6 +664,7 @@ impl LirRvalue {
             | Self::StaticField { .. }
             | Self::Recover
             | Self::EnumAlloc { .. }
+            | Self::StaticArray(_)
             | Self::StringLiteral(_)
             | Self::FunctionRef { .. } => (None, None, &[]),
             Self::AwaitFuture { future: value, .. }

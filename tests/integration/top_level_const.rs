@@ -442,20 +442,17 @@ fn main() {
     );
 }
 
-// The array literal is a literal, but not one supported by module constants.
-// The help points at a frozen class static property, built once, instead of a
-// function that would allocate the array on every call.
+// Mutable Array declarations point to read-only FrozenArray constants.
 #[test]
 fn c28_array_const_diagnostic_and_frozen_static_alternative() {
     let stderr =
         compile_error_stderr("const WORDS: Array = [\"alpha\", \"beta\"];\nfn main() {}\n");
     for part in [
         "E0109",
-        "requires an integer, float, boolean, or string literal",
+        "requires a scalar literal or a FrozenArray of constant literals",
         "unsupported constant initializer",
-        "frozen class static property",
+        "const VALUES: FrozenArray<",
         "FrozenArray<",
-        ".freeze()",
     ] {
         assert!(
             stderr.contains(part),

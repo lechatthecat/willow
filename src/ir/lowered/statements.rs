@@ -948,7 +948,7 @@ impl<'r> Builder<'r> {
             HirExprKind::Range { start, end } => Some((start, end)),
             ir_variants!(
                 HirExprKind;
-                Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
+                Int, Float, Bool, StaticArray, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
                 Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
                 StaticCall, ReferenceArg, Spawn, TryPropagate, Lambda, Match, Select
             ) => None,

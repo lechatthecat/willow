@@ -448,6 +448,27 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.builder.ins().iconst(types::I8, 0)
             }
             LirRvalue::Use(operand) => self.emit_lir_operand(function, operand),
+            LirRvalue::StaticArray(value) => {
+                let data = super::super::static_data::emit(self.module, self.static_objects, value);
+                let global = self
+                    .module
+                    .declare_data_in_func(data.data, self.builder.func);
+                let pointer = self
+                    .builder
+                    .ins()
+                    .symbol_value(reference_type(self.module.target_config()), global);
+                let array = self.builder.ins().iadd_imm_s(pointer, data.offset);
+                if let crate::parser::ast::ConstValue::Array { elements, .. } = value {
+                    let len = self.builder.ins().iconst(types::I64, elements.len() as i64);
+                    if let Some(reuse) = &mut self.reuse.lir_reuse {
+                        reuse.arrays.insert(
+                            array,
+                            super::super::transient_roots::ArrayFacts { len, buffer: None },
+                        );
+                    }
+                }
+                array
+            }
             LirRvalue::StringLiteral(value) => self.emit_string_literal(value),
         };
         match value {
@@ -605,7 +626,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore,
                 StaticField, StaticStore, EnumAlloc, EnumPayloadStore, Range, EnumMethod,
                 BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug, RebindResultError,
-                IntoError, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
+                IntoError, StaticArray, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
                 IndirectCall, Unary, Binary, StringConcat
             ) => unreachable!("rvalue dispatched by responsibility"),
         }
@@ -792,7 +813,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField, StaticStore,
                 StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range, FormatScalar,
                 ReferenceDebug, RebindResultError, IntoError, PrepareMethod, MethodCall,
-                StringLiteral, FunctionRef, Closure, DirectCall, IndirectCall, Unary, Binary,
+                StaticArray, StringLiteral, FunctionRef, Closure, DirectCall, IndirectCall, Unary, Binary,
                 StringConcat
             ) => unreachable!("rvalue dispatched by responsibility"),
         }
@@ -918,7 +939,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 LirRvalue;
                 BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait, StaticCall,
                 ConstructorCall, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
-                ReferenceDebug, PrepareMethod, MethodCall, StringLiteral, FunctionRef, Closure,
+                ReferenceDebug, PrepareMethod, MethodCall, StaticArray, StringLiteral, FunctionRef, Closure,
                 Print, IntrinsicCall, DirectCall, IndirectCall, Unary, Binary, StringConcat
             ) => unreachable!("rvalue dispatched by responsibility"),
         }
@@ -1057,7 +1078,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                 ConstructorCall, Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
                 ReferenceDebug, RebindResultError, IntoError, PrepareMethod, MethodCall,
-                StringLiteral, Print, IntrinsicCall, IndirectCall, Unary, Binary, StringConcat
+                StaticArray, StringLiteral, Print, IntrinsicCall, IndirectCall, Unary, Binary, StringConcat
             ) => unreachable!("rvalue dispatched by responsibility"),
         }
     }
@@ -1282,7 +1303,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad,
                 FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                 ConstructorCall, Range, EnumMethod, BuiltinCall, Panic, Recover, ReferenceDebug,
-                RebindResultError, IntoError, PrepareMethod, MethodCall, StringLiteral,
+                RebindResultError, IntoError, PrepareMethod, MethodCall, StaticArray, StringLiteral,
                 FunctionRef, Closure, Print, IntrinsicCall, DirectCall, IndirectCall
             ) => unreachable!("rvalue dispatched by responsibility"),
         }
@@ -1392,7 +1413,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                 ConstructorCall, Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
                 ReferenceDebug, RebindResultError, IntoError, PrepareMethod, MethodCall,
-                StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall, Unary,
+                StaticArray, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall, Unary,
                 Binary, StringConcat
             ) => unreachable!("rvalue dispatched by responsibility"),
         }

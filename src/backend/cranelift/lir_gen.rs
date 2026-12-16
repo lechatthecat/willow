@@ -304,7 +304,7 @@ fn lir_defer_entry_poll(
                                 StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
                                 EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
                                 ReferenceDebug, RebindResultError, IntoError, PrepareMethod,
-                                MethodCall, StringLiteral, FunctionRef, Closure, Print,
+                                MethodCall, StaticArray, StringLiteral, FunctionRef, Closure, Print,
                                 IntrinsicCall, DirectCall, IndirectCall, StringConcat
                             ) => false,
                         }
@@ -1490,7 +1490,14 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .unwrap_or_else(|| panic!("LIR local `{name}` has no storage"));
         if function.locals[local.0 as usize].is_gc_owner() {
             match storage {
-                VarStorage::Stack { slot, .. } => self.stack_store(value, slot),
+                VarStorage::Stack { slot, .. } => {
+                    self.stack_store(value, slot);
+                    if super::transient_roots::is_array(&function.locals[local.0 as usize].ty)
+                        && let Some(reuse) = &mut self.reuse.lir_reuse
+                    {
+                        reuse.slots.insert(slot, value);
+                    }
+                }
                 VarStorage::Frame { offset, .. } => self.emit_gc_owner_frame_store(
                     self.suspension.async_frame.expect("GC owner frame"),
                     offset,
@@ -1915,7 +1922,7 @@ pub(super) fn task_stack_boundary(value: &crate::ir::lowered::LirRvalue) -> bool
             BeginReferenceCall, Use, AwaitFuture, JoinTask, StartTask, SelectIdleWait, Coerce, ArrayAlloc,
             CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
             StaticStore, EnumAlloc, EnumPayloadStore, Range, FormatScalar, Panic, Recover,
-            ReferenceDebug, RebindResultError, IntoError, PrepareMethod, StringLiteral,
+            ReferenceDebug, RebindResultError, IntoError, PrepareMethod, StaticArray, StringLiteral,
             FunctionRef, Closure, Print, DirectCall, IndirectCall, Unary, Binary, StringConcat
         ) => &[],
     };
@@ -1956,7 +1963,7 @@ pub(super) fn task_stack_boundary(value: &crate::ir::lowered::LirRvalue) -> bool
             BeginReferenceCall, Use, StartTask, Coerce, ArrayAlloc,
             CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
             StaticStore, EnumAlloc, EnumPayloadStore, Range, FormatScalar, Panic,
-            Recover, ReferenceDebug, RebindResultError, PrepareMethod, StringLiteral, FunctionRef,
+            Recover, ReferenceDebug, RebindResultError, PrepareMethod, StaticArray, StringLiteral, FunctionRef,
             Closure, Unary, Binary, StringConcat
         ) => false,
     }

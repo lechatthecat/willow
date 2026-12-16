@@ -119,6 +119,7 @@ fn shallow_expr(source: &HirExpr) -> HirExpr {
         HirExprKind::Float(value) => HirExprKind::Float(*value),
         HirExprKind::Bool(value) => HirExprKind::Bool(*value),
         HirExprKind::Str(value) => HirExprKind::Str(value.clone()),
+        HirExprKind::StaticArray(value) => HirExprKind::StaticArray(value.clone()),
         HirExprKind::Var(value) => HirExprKind::Var(value.clone()),
         HirExprKind::FnRef(value) => HirExprKind::FnRef(*value),
         HirExprKind::Binary { op, lhs: _, rhs: _ } => HirExprKind::Binary {
@@ -550,6 +551,7 @@ pub(crate) fn visit_expr_children_mut<'a>(
         HirExprKind::Int(..)
         | HirExprKind::Float(..)
         | HirExprKind::Bool(..)
+        | HirExprKind::StaticArray(_)
         | HirExprKind::Str(..)
         | HirExprKind::Var(..)
         | HirExprKind::FnRef(..)
@@ -631,6 +633,7 @@ fn expr_children(source: &HirExpr) -> Vec<NodeRef<'_>> {
         HirExprKind::Int(..)
         | HirExprKind::Float(..)
         | HirExprKind::Bool(..)
+        | HirExprKind::StaticArray(_)
         | HirExprKind::Str(..)
         | HirExprKind::Var(..)
         | HirExprKind::FnRef(..)

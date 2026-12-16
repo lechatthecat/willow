@@ -138,7 +138,7 @@ pub(crate) fn fold_expr(expr: &mut HirExpr) {
             // No algebraic identities such as effectful_call() * 0 => 0.
             ir_variants!(
                 HirExprKind;
-                Int, Float, Str, Var, FnRef, Call, Invoke, Print, Array, Index, Ternary, New,
+                Int, Float, StaticArray, Str, Var, FnRef, Call, Invoke, Print, Array, Index, Ternary, New,
                 FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg,
                 Range, Spawn, TryPropagate, Lambda, Match, Select
             ) => None,
@@ -252,7 +252,7 @@ pub(crate) fn fold_blocks(blocks: &mut [SourceBlock]) {
                             HirExprKind::Bool(value) => Some(Constant::Bool(value)),
                             ir_variants!(
                                 HirExprKind;
-                                Int, Float, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print,
+                                Int, Float, StaticArray, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print,
                                 Array, Index, Ternary, New, FieldAccess, MethodCall,
                                 ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range,
                                 Spawn, TryPropagate, Lambda, Match, Select
@@ -370,7 +370,7 @@ pub(crate) fn eliminate_dead_values(
                     CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
                     StaticStore, StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
                     EnumMethod, BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
-                    RebindResultError, IntoError, PrepareMethod, MethodCall, StringLiteral, Closure,
+                    RebindResultError, IntoError, PrepareMethod, MethodCall, StaticArray, StringLiteral, Closure,
                     Print, IntrinsicCall, DirectCall, IndirectCall, StringConcat
                 ) => false,
                 LirRvalue::Binary {
@@ -742,7 +742,7 @@ pub(crate) fn unroll_scalar_loops(function: &mut super::lowered::SourceFunction)
                 StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                 ConstructorCall, Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
                 ReferenceDebug, RebindResultError, IntoError, PrepareMethod, MethodCall,
-                StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
+                StaticArray, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
                 IndirectCall, StringConcat
             ) => false,
         },
@@ -939,7 +939,7 @@ pub(crate) fn inline_scalar_leaves(
                             EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,
                             BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
                             RebindResultError, IntoError, PrepareMethod, MethodCall,
-                            StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
+                            StaticArray, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
                             IndirectCall, Binary, StringConcat
                         ) => return None,
                     }
@@ -1045,7 +1045,7 @@ pub(crate) fn inline_scalar_leaves(
                                 StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
                                 EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
                                 ReferenceDebug, RebindResultError, IntoError, PrepareMethod,
-                                MethodCall, StringLiteral, FunctionRef, Closure, Print,
+                                MethodCall, StaticArray, StringLiteral, FunctionRef, Closure, Print,
                                 IntrinsicCall, DirectCall, IndirectCall, StringConcat
                             ) => unreachable!("leaf operations validated"),
                         };
@@ -1271,7 +1271,7 @@ pub(crate) fn scalar_replace_objects(
                     FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                     ConstructorCall, Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
                     ReferenceDebug, RebindResultError, IntoError, PrepareMethod, MethodCall,
-                    StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
+                    StaticArray, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
                     IndirectCall, Unary, Binary, StringConcat
                 ) => return,
             },

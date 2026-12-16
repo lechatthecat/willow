@@ -270,7 +270,9 @@ pub(super) fn unrooted_with_appends(
                     });
                 let aggregate = method_receivers
                     && match value {
-                        LirRvalue::FieldLoad { .. } => true,
+                        LirRvalue::FieldLoad { .. }
+                        | LirRvalue::StaticField { .. }
+                        | LirRvalue::StaticArray(_) => true,
                         LirRvalue::FieldStore { .. } | LirRvalue::EnumPayloadStore { .. } => true,
                         LirRvalue::Use(value) => {
                             value.is_plain_value()
@@ -464,7 +466,7 @@ fn called_value(value: &LirRvalue) -> Option<LirLocalId> {
             CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
             StaticStore, StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
             EnumMethod, BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
-            RebindResultError, IntoError, PrepareMethod, MethodCall, StringLiteral, FunctionRef,
+            RebindResultError, IntoError, PrepareMethod, MethodCall, StaticArray, StringLiteral, FunctionRef,
             Closure, Print, IntrinsicCall, DirectCall, IndirectCall, Unary, Binary, StringConcat
         ) => None,
     }
@@ -515,7 +517,7 @@ fn inspected_array(value: &LirRvalue) -> Option<LirLocalId> {
             CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
             StaticStore, StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
             EnumMethod, BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
-            RebindResultError, IntoError, PrepareMethod, MethodCall, StringLiteral, FunctionRef,
+            RebindResultError, IntoError, PrepareMethod, MethodCall, StaticArray, StringLiteral, FunctionRef,
             Closure, Print, IntrinsicCall, DirectCall, IndirectCall, Unary, Binary, StringConcat
         ) => None,
     }
@@ -529,7 +531,9 @@ pub(super) fn gc_free(f: &LirFunction, inst: &LirInst) -> bool {
         LirInst::Compute { value, .. } => match value {
             LirRvalue::Use(operand) => operand.is_plain_value(),
             LirRvalue::Binary { operand_ty, .. } => scalar(operand_ty),
-            LirRvalue::FieldLoad { .. } => true,
+            LirRvalue::FieldLoad { .. }
+            | LirRvalue::StaticField { .. }
+            | LirRvalue::StaticArray(_) => true,
             LirRvalue::EnumMethod { method, .. } => matches!(
                 method,
                 AdtMethod::IsSome

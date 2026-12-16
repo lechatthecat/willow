@@ -654,13 +654,25 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .module
             .declare_data_in_func(info.data_id, self.builder.func);
         let address = self.builder.ins().symbol_value(ptr_ty, global);
-        self.builder.ins().load(
+        let value = self.builder.ins().load(
             self.classes
                 .clif_type(reference_type(self.module.target_config()), &info.ty),
             MemFlagsData::new(),
             address,
             0,
-        )
+        );
+        if let Some(length) = info.array_length {
+            let len = self.builder.ins().iconst(types::I64, length as i64);
+            self.reuse
+                .lir_reuse
+                .get_or_insert_with(Default::default)
+                .arrays
+                .insert(
+                    value,
+                    super::transient_roots::ArrayFacts { len, buffer: None },
+                );
+        }
+        value
     }
 
     pub(super) fn emit_flat_static_store(

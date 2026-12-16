@@ -351,6 +351,7 @@ pub(super) fn details_of<'a>(
                 );
                 let owner_params: std::sync::Arc<[String]> = c.type_params.clone().into();
                 for f in &c.fields {
+                    let constant_value = f.static_array_value();
                     result.insert(
                         f.span,
                         DeclarationDetails {
@@ -358,6 +359,8 @@ pub(super) fn details_of<'a>(
                             is_public: f.public(),
                             is_protected: f.protected(),
                             is_static: f.is_static(),
+                            is_const: f.is_static_constant(),
+                            constant_value,
                             is_mut: f.is_mut(),
                             owner_type_params: owner_params.clone(),
                             ..Default::default()

@@ -290,6 +290,7 @@ runtime_abi_schema! {
     NONE; willow_gc_old_regions_released => ([] -> Some(I64));
     NONE; willow_gc_major_collections => ([] -> Some(I64));
     // --- multi-mutator coordination ---
+    NONE; willow_gc_register_static_data => ([Ptr, I64, Ptr] -> None);
     NONE; willow_gc_register_mutator => ([] -> None);
     NONE; willow_gc_unregister_mutator => ([] -> None);
     NONE; willow_gc_stop_flag => ([] -> Some(Ptr));

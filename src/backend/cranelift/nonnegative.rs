@@ -215,7 +215,7 @@ pub(super) fn analyze(f: &LirFunction) -> Proof {
                                 StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
                                 EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
                                 ReferenceDebug, RebindResultError, IntoError, PrepareMethod,
-                                MethodCall, StringLiteral, FunctionRef, Closure, Print,
+                                MethodCall, StaticArray, StringLiteral, FunctionRef, Closure, Print,
                                 IntrinsicCall, DirectCall, IndirectCall, Unary, Binary,
                                 StringConcat
                             ) => {}
@@ -237,7 +237,7 @@ pub(super) fn analyze(f: &LirFunction) -> Proof {
                             StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
                             EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
                             RebindResultError, IntoError, PrepareMethod, MethodCall,
-                            StringLiteral, FunctionRef, Print, IntrinsicCall, DirectCall,
+                            StaticArray, StringLiteral, FunctionRef, Print, IntrinsicCall, DirectCall,
                             IndirectCall, Unary, Binary, StringConcat
                         ) => false,
                     };

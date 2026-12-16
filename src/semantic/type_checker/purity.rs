@@ -882,6 +882,17 @@ fn immutable_type_at(
 }
 
 impl TypeChecker {
+    fn static_constant_read(&self, id: ExprId, class: &str, field: &str) -> bool {
+        let class = self
+            .static_call_classes
+            .get(&id)
+            .map(ToString::to_string)
+            .or_else(|| self.resolve_static_call_class_quiet(class))
+            .unwrap_or_else(|| class.to_owned());
+        self.lookup_static_prop_in_hierarchy(&class, field)
+            .is_some_and(|(_, info)| info.constant_data)
+    }
+
     /// Immutable proof data is narrower than Sync: atomics and locks are Sync
     /// but their reads are not mathematical values. Cache failures as well as
     /// successes; a provisional failure rejects recursive data graphs.
@@ -1020,9 +1031,10 @@ impl TypeChecker {
                             .is_some_and(|ty| self.verification_immutable_type(ty, immutable)))
                         .then_some(PuritySummary::READ_EXTERNAL),
                         Expr {
-                            kind: ExprKind::StaticField { .. },
+                            kind: ExprKind::StaticField { data: c },
                             ..
-                        } => Some(PuritySummary::READ_EXTERNAL),
+                        } => (!self.static_constant_read(expr.id(), &c.class, &c.field))
+                            .then_some(PuritySummary::READ_EXTERNAL),
                         Expr {
                             id: _c_id,
                             kind: ExprKind::StaticCall { data: c },
@@ -1037,7 +1049,8 @@ impl TypeChecker {
                             .lookup_module_func(&c.class, &c.method)
                             .is_none_or(|f| f.constant.is_none()) =>
                         {
-                            Some(PuritySummary::READ_EXTERNAL)
+                            (!self.static_constant_read(expr.id(), &c.class, &c.method))
+                                .then_some(PuritySummary::READ_EXTERNAL)
                         }
                         Expr {
                             kind: ExprKind::Var { name },

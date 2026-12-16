@@ -43,6 +43,7 @@ pub mod async_liveness;
 pub mod cleanup;
 mod lifetime;
 pub(crate) mod liveness;
+pub(crate) mod static_arrays;
 pub(crate) use liveness::normal_successors;
 mod declarations;
 mod defer_captures;
@@ -943,7 +944,7 @@ pub(crate) fn reference_place_name(place: &HirExpr) -> String {
             }
             ir_variants!(
                 HirExprKind;
-                Int, Float, Bool, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Ternary,
+                Int, Float, Bool, StaticArray, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Ternary,
                 New, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range,
                 Spawn, TryPropagate, Lambda, Match, Select
             ) => break "<expression>".into(),
@@ -960,7 +961,7 @@ pub(crate) fn reference_place_name(place: &HirExpr) -> String {
                 HirExprKind::Var(name) => out.push_str(name),
                 ir_variants!(
                     HirExprKind;
-                    Float, Bool, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Index,
+                    Float, Bool, StaticArray, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Index,
                     Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall,
                     ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
                 ) => out.push_str("<expr>"),
@@ -2063,7 +2064,7 @@ impl<'r> Builder<'r> {
             },
             ir_variants!(
                 HirExprKind;
-                Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Array, Index, Ternary, New,
+                Int, Float, Bool, StaticArray, Str, Var, FnRef, Binary, Unary, Array, Index, Ternary, New,
                 FieldAccess, ObjectLiteral, StaticField, ReferenceArg, Range, Spawn,
                 TryPropagate, Lambda, Match, Select
             ) => return (expr.clone(), None),

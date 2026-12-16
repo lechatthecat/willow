@@ -307,7 +307,7 @@ impl<'a> MinorCollector<'a> {
     /// Children of a retained object can still move; its reference slots are
     /// updated when it is scanned.
     fn pin_root(&mut self, payload: *mut u8, source: PinSource) {
-        if payload.is_null() {
+        if payload.is_null() || super::is_static_payload(payload) {
             return;
         }
         let address = payload as usize;
@@ -355,13 +355,17 @@ impl<'a> MinorCollector<'a> {
             self.worklist.push((object, true));
             return;
         }
-        if let Some(payload) = GcPayload::from_raw(payload) {
-            let object = HeapObject::from_payload(payload);
-            if object.allocated() && object.generation() == GC_GENERATION_OLD {
-                self.worklist.push((object, true));
-                #[cfg(debug_assertions)]
-                return;
-            }
+        let old_object = super::find_old_region_object(self.state, address, false).or_else(|| {
+            let index = self.chunk_index(address.checked_sub(GC_HEADER_SIZE)?)?;
+            super::object_in_retired_chunk(&self.state.tlab_chunks[index], address, false)
+        });
+        if let Some(object) = old_object
+            && object.allocated()
+            && object.generation() == GC_GENERATION_OLD
+        {
+            self.worklist.push((object, true));
+            #[cfg(debug_assertions)]
+            return;
         }
         #[cfg(debug_assertions)]
         panic!("willow gc: invalid root 0x{address:x} during minor collection");

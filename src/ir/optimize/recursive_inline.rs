@@ -153,7 +153,7 @@ pub(crate) fn inline_scalar_recursion(
                             EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,
                             BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
                             RebindResultError, IntoError, PrepareMethod, MethodCall,
-                            StringLiteral, FunctionRef, Closure, Print, IntrinsicCall,
+                            StaticArray, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall,
                             IndirectCall, StringConcat
                         ) => unreachable!("candidate operations validated"),
                     };
@@ -273,7 +273,7 @@ fn scalar_recursion_depth(
                             EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,
                             BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
                             RebindResultError, IntoError, PrepareMethod, MethodCall,
-                            StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
+                            StaticArray, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
                             IndirectCall, Binary, StringConcat
                         ) => return 0,
                     }

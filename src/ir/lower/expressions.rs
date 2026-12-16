@@ -688,6 +688,7 @@ fn const_literal_kind(value: &crate::parser::ast::ConstValue) -> HirExprKind {
         ConstValue::Float(f) => HirExprKind::Float(*f),
         ConstValue::Bool(b) => HirExprKind::Bool(*b),
         ConstValue::String(s) => HirExprKind::Str(s.clone()),
+        ConstValue::Array { .. } => HirExprKind::StaticArray(value.clone()),
     }
 }
 
@@ -1336,7 +1337,7 @@ fn lower_array_literal_expr(
     // ones. Inferring again from element 0 loses interface storage/boxing.
     // The first-element fallback supports callers lowering unchecked syntax.
     let ty = match checked_type {
-        Some(ty) if !lowered.is_empty() || matches!(ty, Type::Array(_)) => ty,
+        Some(ty) => ty,
         _ => {
             let first = lowered.first().ok_or_else(|| {
                 unsupported(span, "empty array literal with no recorded element type")

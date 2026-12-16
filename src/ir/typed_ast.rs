@@ -460,6 +460,7 @@ impl HirExpr {
             HirExprKind::Int(_)
             | HirExprKind::Float(_)
             | HirExprKind::Bool(_)
+            | HirExprKind::StaticArray(_)
             | HirExprKind::Str(_)
             | HirExprKind::Var(_)
             | HirExprKind::FnRef(_)
@@ -734,6 +735,7 @@ pub enum HirExprKind {
     Float(f64),
     Bool(bool),
     Str(String),
+    StaticArray(crate::parser::ast::ConstValue),
     /// A variable read; its [`HirExpr::ty`] is the type it was bound with.
     Var(String),
     /// A named top-level function used as a VALUE rather than called —

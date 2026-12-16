@@ -496,6 +496,50 @@ impl TypeChecker {
                 return self.finish_checked_expr(expr, ty, generation);
             }
         }
+        // Frozen literals are accepted only in the compile-time literal domain.
+        if matches!(expr.kind, ExprKind::ArrayLiteral { .. })
+            && crate::semantic::builtin_types::unary_arg(
+                expected,
+                crate::semantic::builtin_types::BuiltinTypeId::FrozenArray,
+            )
+            .is_some()
+        {
+            let generation = self.error_generation;
+            let ExprKind::ArrayLiteral { elements } = &expr.kind else {
+                unreachable!()
+            };
+            let Type::Generic(_, args) = expected else {
+                unreachable!()
+            };
+            for element in elements {
+                // Validate each literal once. Recursively validating the whole subtree
+                // at every contextual level makes a deep table quadratic in its leaves.
+                let nested = matches!(element.kind, ExprKind::ArrayLiteral { .. })
+                    && crate::semantic::builtin_types::unary_arg(
+                        &args[0],
+                        crate::semantic::builtin_types::BuiltinTypeId::FrozenArray,
+                    )
+                    .is_some();
+                if !nested
+                    && let Err(mut error) =
+                        crate::parser::decl::const_value("array", &args[0], element.span(), element)
+                {
+                    if error.code == ErrorCode::E0109 {
+                        error.code = ErrorCode::E0201;
+                        error.message =
+                            "a FrozenArray literal initializer requires constant elements".into();
+                        error.helps = vec!["for runtime elements, build an Array and call `.freeze()`, e.g. `[value].freeze()`; element types must match".into()];
+                    }
+                    error.message = error
+                        .message
+                        .replace("`const array`", "FrozenArray initializer element");
+                    self.push(error);
+                    continue;
+                }
+                self.check_expr_expecting(element, &args[0]);
+            }
+            return self.finish_checked_expr(expr, expected.clone(), generation);
+        }
         // Every array element receives the contextual element type, including
         // nested literals and class values stored through an interface.
         if let (

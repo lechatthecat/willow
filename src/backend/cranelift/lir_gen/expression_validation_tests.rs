@@ -89,6 +89,7 @@ pub(super) fn lir_rematerializable(expr: &HirExpr) -> bool {
         HirExprKind::Int(_)
             | HirExprKind::Float(_)
             | HirExprKind::Bool(_)
+            | HirExprKind::StaticArray(_)
             | HirExprKind::Str(_)
             | HirExprKind::Var(_)
     )
@@ -236,6 +237,7 @@ fn minimal_unsupported_scoped_expr<'e>(
 /// number locates it, this says what to look for on that line.
 fn describe_expr(e: &HirExpr) -> String {
     match &e.kind {
+        HirExprKind::StaticArray(_) => "a static array".to_string(),
         HirExprKind::Int(_) | HirExprKind::Float(_) | HirExprKind::Bool(_) => {
             "a literal".to_string()
         }
@@ -1176,6 +1178,7 @@ fn supported_expr_node<'n>(
         return false;
     }
     match &e.kind {
+        HirExprKind::StaticArray(value) => value.ty() == e.ty.to_source(),
         HirExprKind::Int(_) | HirExprKind::Float(_) | HirExprKind::Bool(_) => true,
         HirExprKind::Str(_) => true,
         HirExprKind::Var(name) => names

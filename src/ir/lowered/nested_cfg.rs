@@ -468,6 +468,18 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
     }
 
     fn schedule_array(&mut self, expr: &'e HirExpr, elements: &'e [HirExpr]) -> Option<bool> {
+        if builtin_types::is(&expr.ty, B::FrozenArray) {
+            let value = super::static_arrays::constant(expr)?;
+            let local = self.builder.push_compute(
+                LirRvalue::StaticArray(value),
+                expr.ty.clone(),
+                expr.span,
+                "static_array",
+            );
+            self.values.push(self.builder.local_expr(local, expr.span));
+            return Some(true);
+        }
+
         let Type::Array(element) = &expr.ty else {
             return None;
         };
@@ -789,7 +801,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             }
             ir_variants!(
                 HirExprKind;
-                Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Invoke, Print, Index,
+                Int, Float, Bool, StaticArray, Str, Var, FnRef, Binary, Unary, Invoke, Print, Index,
                 Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
                 ReferenceArg, Range, TryPropagate, Lambda, Match, Select
             ) => Some(false),
@@ -869,6 +881,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                     HirExprKind::Int(_)
                         | HirExprKind::Float(_)
                         | HirExprKind::Bool(_)
+                        | HirExprKind::StaticArray(_)
                         | HirExprKind::Str(_)
                         | HirExprKind::FnRef(_)
                         | HirExprKind::ReferenceArg { .. }
@@ -989,7 +1002,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             }
             ir_variants!(
                 HirExprKind;
-                Int, Float, Bool, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Ternary,
+                Int, Float, Bool, StaticArray, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Ternary,
                 New, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range,
                 Spawn, TryPropagate, Lambda, Match, Select
             ) => return None,

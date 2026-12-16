@@ -2986,22 +2986,48 @@ fn test_gc_foreign_thread_collect_skips_live_root_stack_owner() {
 #[test]
 fn test_gc_debug_validation_rejects_invalid_runtime_root_pointer() {
     let _guard = isolated_runtime();
-    reset_gc();
-    let tls = tlab_state_for_test();
-    // SAFETY: The fixture owns the stable TLAB through unregistration. The requested size and
-    // tracing metadata describe the object initialized here.
-    assert!(!unsafe { willow_gc_alloc_slow(tls.as_ptr(), 0, 0, 8, 0) }.is_null());
-    crate::gc::inject_invalid_runtime_root_for_test();
-
-    let result = std::panic::catch_unwind(collect_internal);
-    let err = result.expect_err("invalid runtime root must fail clearly");
-    let message = err
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| err.downcast_ref::<&str>().copied())
-        .unwrap_or("");
-    assert!(message.contains("invalid GC pointer"), "{message}");
-    assert!(message.contains("current GC heap"), "{message}");
+    let mut forged = [0u64; 8];
+    // Looks like the old static header marker, but was never registered.
+    let bytes = forged.as_mut_ptr().cast::<u8>();
+    // SAFETY: the marker byte is within the exclusively owned 64-byte fixture.
+    unsafe {
+        bytes
+            .add(willow_abi::gc_header::SHARED_OFFSET as usize)
+            .write(willow_abi::gc_header::SHARED_STATIC);
+    }
+    for address in [
+        1usize,
+        0x1000,
+        usize::MAX & !7,
+        bytes as usize + GC_HEADER_SIZE,
+    ] {
+        reset_gc();
+        let tls = tlab_state_for_test();
+        // SAFETY: this fixture owns the registered TLAB and initializes no references.
+        assert!(!unsafe { willow_gc_alloc_slow(tls.as_ptr(), 0, 0, 8, 0) }.is_null());
+        runtime().runtime_roots.add(address as *mut u8);
+        let result = std::panic::catch_unwind(collect_internal);
+        let err = result.expect_err("invalid runtime root must fail clearly");
+        let message = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(message.contains("invalid GC pointer"), "{message}");
+        assert!(message.contains("current GC heap"), "{message}");
+        reset_gc();
+        let result = std::panic::catch_unwind(|| {
+            traceable_payload_to_header(
+                crate::runtime::current(),
+                address as *mut u8,
+                "GC root graph",
+            )
+        });
+        assert!(
+            result.is_err(),
+            "unregistered pointers must fail synchronous graph validation"
+        );
+    }
     reset_gc();
 }
 
@@ -6206,4 +6232,34 @@ fn rootless_park_publishes_nothing_and_restores_relocation_state() {
         drop(scope);
     }
     reset_gc();
+}
+
+#[test]
+fn static_data_membership_requires_an_exact_registered_start() {
+    let bytes = [0u64; 16];
+    let starts = [1u8 << 6, 0];
+    let base = bytes.as_ptr() as usize;
+    let data = StaticData {
+        base,
+        length: std::mem::size_of_val(&bytes),
+        starts: starts.as_ptr() as usize,
+    };
+    assert!(data.contains(base + 48));
+    for address in [
+        0,
+        0x1000,
+        usize::MAX,
+        base - 8,
+        base,
+        base + 16,
+        base + 47,
+        base + 49,
+        base + 56,
+        base + 128,
+    ] {
+        assert!(
+            !data.contains(address),
+            "unexpected admitted address {address:#x}"
+        );
+    }
 }

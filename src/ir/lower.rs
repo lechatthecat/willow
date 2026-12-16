@@ -1912,7 +1912,7 @@ fn contract_expression(mut expression: HirExpr) -> HirExpr {
             } if operand.ty.integer_layout().is_some() => Some(6),
             ir_variants!(
                 HirExprKind;
-                Int, Float, Bool, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
+                Int, Float, Bool, StaticArray, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
                 Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
                 StaticCall, ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
             ) => None,
@@ -1933,7 +1933,7 @@ fn contract_expression(mut expression: HirExpr) -> HirExpr {
                 }
                 ir_variants!(
                     HirExprKind;
-                    Int, Float, Bool, Str, Var, FnRef, Call, Invoke, Print, Array, Index, Ternary,
+                    Int, Float, Bool, StaticArray, Str, Var, FnRef, Call, Invoke, Print, Array, Index, Ternary,
                     New, FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall,
                     ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
                 ) => unreachable!(),

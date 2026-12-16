@@ -106,6 +106,7 @@ mod root_effect;
 mod scalar_append;
 mod scalar_codegen;
 mod stack_slots;
+mod static_data;
 mod std_collection;
 mod symbols;
 mod transient_roots;
@@ -193,6 +194,7 @@ struct EmissionState {
     handle_debug_outputs: HashMap<Type, Option<DataId>>,
     enum_payload_layouts: HashMap<Type, HashMap<String, std::sync::Arc<EnumPayloadLayout>>>,
     module: ObjectModule,
+    static_objects: static_data::StaticObjects,
     string_literals: HashMap<String, StringLiteralData>,
     string_counter: usize,
     /// One static slot per capture-free function value this object refers
@@ -204,6 +206,7 @@ struct EmissionState {
     interface_leaf_methods: HashSet<FunctionId>,
     native_panic_facts: HashMap<crate::module::UnitId, HashMap<FunctionId, bool>>,
     unit_static_inits: HashMap<InitUnitId, UnitStaticInit>,
+    initialized_static_data: HashSet<crate::compiler_db::ids::StaticId>,
     gc_bitmap_descriptors: HashMap<Vec<u64>, (DataId, u64)>,
     gc_layout_descriptors: HashMap<willow_abi::GcLayoutDescriptor, DataId>,
     gc_header_templates: HashMap<DataId, DataId>,
@@ -331,6 +334,7 @@ pub struct SymbolConflict {
 #[derive(Clone)]
 struct StaticStorageInfo {
     data_id: DataId,
+    array_length: Option<usize>,
     ty: Type,
 }
 
@@ -474,6 +478,7 @@ impl Codegen {
                 handle_debug_outputs: HashMap::new(),
                 enum_payload_layouts: HashMap::new(),
                 module,
+                static_objects: Default::default(),
                 string_literals: HashMap::new(),
                 string_counter: 0,
                 function_value_slots: HashMap::new(),
@@ -482,6 +487,7 @@ impl Codegen {
                 interface_leaf_methods: HashSet::new(),
                 native_panic_facts: HashMap::new(),
                 unit_static_inits: HashMap::new(),
+                initialized_static_data: HashSet::new(),
                 gc_bitmap_descriptors: HashMap::new(),
                 gc_layout_descriptors: HashMap::new(),
                 gc_header_templates: HashMap::new(),
@@ -1503,6 +1509,7 @@ struct FuncGen<'a, 'b> {
     leaf_lambdas: &'a IdSet<ExprId>,
     cooperative_leaves: &'a HashSet<FunctionId>,
     indirect_leaves: &'a indirect_leaf::Candidates,
+    static_objects: &'a mut static_data::StaticObjects,
     string_literals: &'a HashMap<String, StringLiteralData>,
     function_value_slots: &'a mut HashMap<FuncId, DataId>,
     /// This unit's alias-resolving view of the frozen class layouts, base
@@ -1896,6 +1903,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             leaf_lambdas: &unit.leaf_lambdas,
             cooperative_leaves: &unit.cooperative_leaves,
             indirect_leaves: &unit.indirect_leaves,
+            static_objects: &mut unit.output.static_objects,
             string_literals: &unit.output.string_literals,
             function_value_slots: &mut unit.output.function_value_slots,
             classes: ClassView::new(&unit.type_scope, &unit.layout_queries),

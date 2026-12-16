@@ -235,6 +235,7 @@ fn format_stmt(stmt: &HirStmt, level: usize, out: &mut String) {
 #[willow_continuations::function(format_expr, format_stmt)]
 fn format_expr(e: &HirExpr) -> String {
     let inner = match &e.kind {
+        HirExprKind::StaticArray(value) => format!("static {value:?}"),
         HirExprKind::Int(n) => n.to_string(),
         HirExprKind::Float(f) => format!("{f:?}"),
         HirExprKind::Bool(b) => b.to_string(),

@@ -920,6 +920,35 @@ mod tests {
     }
 
     #[test]
+    fn checked_parallel_imported_static_tables_are_pure() {
+        for import in ["import flat::Tables;", "import flat::Tables as Alias;"] {
+            let name = if import.contains("Alias") {
+                "Alias"
+            } else {
+                "Tables"
+            };
+            let fixture = Fixture::new(&format!(
+                "{import} @pure fn get()->i64{{return {name}::T[0];}} fn main(){{}}"
+            ));
+            fs::write(
+                fixture.0.join("flat.wi"),
+                "module flat; pub class Tables {pub const T:FrozenArray<i64>=[3];}",
+            )
+            .unwrap();
+            assert!(fixture.facts()["get"].pure);
+        }
+    }
+
+    #[test]
+    fn checked_parallel_static_tables_are_pure() {
+        let facts = Fixture::new("const TABLE: FrozenArray<i64> = [1,2]; class Tables {pub const A:FrozenArray<i64>=[3];} fn read(i:i64)->i64{return TABLE[i];} fn len()->i64{return TABLE.len();} fn associated(i:i64)->i64{return Tables::A[i];} fn main(){}").facts();
+        assert!(facts["read"].pure);
+        assert!(facts["len"].pure);
+        assert!(facts["len"].no_panic);
+        assert!(facts["associated"].pure);
+    }
+
+    #[test]
     fn checked_parallel_shares_immutable_type_results() {
         let facts = Fixture::new("class A {pub x:i64;} class B {pub a:A;} fn first(b:B)->i64{return b.a.x;} fn second(b:B)->i64{return b.a.x;} fn frozen(a:FrozenArray<i64>)->i64{return a.len();} fn forward(a:FrozenArray<i64>)->i64{return frozen(a);} fn overflow(a:FrozenArray<i64>,x:i64)->i64{return a.len()+x;} fn contract(a:FrozenArray<i64>)->i64 requires a.len()>0 {return a.len();} fn main(){}").facts();
         assert!(Arc::ptr_eq(

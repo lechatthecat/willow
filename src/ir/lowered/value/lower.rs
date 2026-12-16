@@ -449,8 +449,9 @@ fn scalar<'e>(
                 HirExprKind::Invoke { .. } => true,
                 _ => false,
             },
-        HirExprKind::Array { .. } => matches!(node.ty, Type::Array(_)),
-        HirExprKind::Int(_) | HirExprKind::Float(_) | HirExprKind::Bool(_) | HirExprKind::Str(_) | HirExprKind::FnRef(_) | HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. } | HirExprKind::Range { .. } => true,
+        HirExprKind::Array { .. } => matches!(node.ty, Type::Array(_)) || crate::semantic::builtin_types::is(&node.ty, crate::semantic::builtin_types::BuiltinTypeId::FrozenArray),
+        HirExprKind::Int(_) | HirExprKind::Float(_) | HirExprKind::Bool(_) | HirExprKind::StaticArray(_)
+            | HirExprKind::Str(_) | HirExprKind::FnRef(_) | HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. } | HirExprKind::Range { .. } => true,
         HirExprKind::Unary { .. } => matches!(node.ty, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool),
         HirExprKind::Var(name) => names.contains_key(name),
         HirExprKind::Lambda { captures, .. } => captures.iter().all(|capture| names.contains_key(&capture.source)),

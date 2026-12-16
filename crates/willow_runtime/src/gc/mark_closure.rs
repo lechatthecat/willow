@@ -874,7 +874,9 @@ fn finish_feature_off(
             roots.extend(root::runtime_roots_snapshot_in(&owner.gc));
             stop_work.root_values += roots.len() as u64;
             for &root in &roots {
-                checked_payload_to_header(owner, root, "GC remark root");
+                if traceable_payload_to_header(owner, root, "GC remark root").is_none() {
+                    continue;
+                }
                 marking.enqueue(root);
             }
             drop(root_job);

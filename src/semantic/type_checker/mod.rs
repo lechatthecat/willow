@@ -1016,6 +1016,7 @@ impl TypeChecker {
                 static_props.insert(
                     field.name.clone(),
                     StaticPropInfo {
+                        constant_data: field.is_static_constant(),
                         ty,
                         is_mut: field.is_mut(),
                         public: field.public(),
@@ -2610,6 +2611,7 @@ fn imported_class_info_from_decl(
             static_props.insert(
                 field.name.clone(),
                 StaticPropInfo {
+                    constant_data: field.is_static_constant(),
                     ty,
                     is_mut: field.is_mut(),
                     public: field.public(),

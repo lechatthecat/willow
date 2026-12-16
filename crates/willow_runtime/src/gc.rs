@@ -2097,6 +2097,86 @@ fn sweep_with_work(stop_work: &mut crate::gc_telemetry::stops::StopWorkV2) -> us
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Exact process-lifetime data admitted by the generated startup ABI.
+/// Membership only reads this trusted bitmap, never memory behind the candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StaticData {
+    base: usize,
+    length: usize,
+    starts: usize,
+}
+impl StaticData {
+    fn contains(self, payload: usize) -> bool {
+        let Some(offset) = payload.checked_sub(self.base) else {
+            return false;
+        };
+        if offset >= self.length || !offset.is_multiple_of(8) {
+            return false;
+        }
+        // SAFETY: startup admits a process-lifetime bitmap covering every 8-byte
+        // slot in the arena. Bounds above precede the only dereference.
+        unsafe { *((self.starts as *const u8).add(offset / 64)) & (1 << ((offset / 8) % 8)) != 0 }
+    }
+}
+static STATIC_DATA: std::sync::OnceLock<StaticData> = std::sync::OnceLock::new();
+
+/// Register compiler-owned immutable storage once, without allocating.
+///
+/// # Safety
+/// `base` and `starts` must remain read-only and valid for process lifetime.
+/// `starts` has ceil(length / 64) bytes and marks exactly the aligned payload
+/// starts in `base[0..length]`; each marked object has only static descendants.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn willow_gc_register_static_data(
+    base: *const u8,
+    length: i64,
+    starts: *const u8,
+) {
+    assert!(!base.is_null() && !starts.is_null() && length > 0);
+    let data = StaticData {
+        base: base as usize,
+        length: length as usize,
+        starts: starts as usize,
+    };
+    if let Err(data) = STATIC_DATA.set(data) {
+        assert_eq!(STATIC_DATA.get(), Some(&data), "static arena cannot change");
+    }
+}
+
+fn is_static_payload(payload: *mut u8) -> bool {
+    STATIC_DATA
+        .get()
+        .is_some_and(|data| data.contains(payload as usize))
+}
+
+/// Debug builds validate heap membership before considering registered data.
+/// Release builds retain the ordinary trusted-graph contract for heap pointers.
+fn traceable_payload_to_header(
+    owner: &crate::runtime::Runtime,
+    payload: *mut u8,
+    context: &str,
+) -> Option<*mut GcHeader> {
+    #[cfg(debug_assertions)]
+    {
+        let result = {
+            let heap = willow_abi::sync::recover_lock(owner.gc.heap.lock());
+            validate_payload_or_static_locked(&heap, payload, true)
+        };
+        result.unwrap_or_else(|message| {
+            crate::gc_telemetry::failure_record::emit_in(owner, "invariant", &message);
+            panic!("willow gc: invalid GC pointer in {context}: {message}");
+        })
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        if is_static_payload(payload) {
+            None
+        } else {
+            Some(checked_payload_to_header(owner, payload, context))
+        }
+    }
+}
+
 #[cfg(any(test, not(debug_assertions)))]
 /// Given a payload pointer, return the GcHeader pointer just before it.
 fn payload_to_header(payload: *mut u8) -> *mut GcHeader {
@@ -2147,6 +2227,16 @@ fn validate_payload_pointer_locked(
     state: &GcState,
     payload: *mut u8,
 ) -> Result<*mut GcHeader, String> {
+    validate_payload_or_static_locked(state, payload, false)
+        .map(|header| header.expect("heap-only validation"))
+}
+
+#[cfg(any(debug_assertions, test))]
+fn validate_payload_or_static_locked(
+    state: &GcState,
+    payload: *mut u8,
+    allow_static: bool,
+) -> Result<Option<*mut GcHeader>, String> {
     if payload.is_null() {
         return Err("null is not a traceable GC payload pointer".to_string());
     }
@@ -2166,7 +2256,7 @@ fn validate_payload_pointer_locked(
                 "header for payload 0x{payload_addr:x} has invalid size {size}"
             ));
         }
-        return Ok(object.as_ptr());
+        return Ok(Some(object.as_ptr()));
     }
     if let Some(chunk) = find_tlab_chunk(state, payload_addr) {
         let offset = payload_addr - GC_HEADER_SIZE - chunk.base as usize;
@@ -2181,9 +2271,12 @@ fn validate_payload_pointer_locked(
                 .expect("validated TLAB start bit names a non-null header");
             let size = object.size();
             if object.allocated() && size >= GC_HEADER_SIZE && size <= chunk.capacity - offset {
-                return Ok(object.as_ptr());
+                return Ok(Some(object.as_ptr()));
             }
         }
+    }
+    if allow_static && is_static_payload(payload) {
+        return Ok(None);
     }
     Err(format!(
         "0x{payload_addr:x} is not the payload pointer of any object in the current GC heap"

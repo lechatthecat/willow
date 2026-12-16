@@ -53,6 +53,7 @@ pub(super) fn needs_lowering(expr: &HirExpr) -> bool {
             | HirExprKind::Index { .. }
             | HirExprKind::FieldAccess { .. }
             | HirExprKind::Range { .. }
+            | HirExprKind::StaticArray(_)
             | HirExprKind::Str(_)
             | HirExprKind::Print { .. }
             | HirExprKind::FnRef(_)
@@ -682,7 +683,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                     element: place.ty.clone(),
                 }
             }
-            ir_variants!(HirExprKind; Int, Float, Bool, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Ternary,
+            ir_variants!(HirExprKind; Int, Float, Bool, StaticArray, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Ternary,
                 New, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select) =>
             {
                 unreachable!("a validated reference place is a variable, field or array element")
@@ -927,6 +928,18 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
     }
 
     fn enter_array(&mut self, node: &'e HirExpr, elements: &'e [HirExpr]) {
+        if crate::semantic::builtin_types::is(
+            &node.ty,
+            crate::semantic::builtin_types::BuiltinTypeId::FrozenArray,
+        ) {
+            let constant =
+                crate::ir::lowered::static_arrays::constant(node).expect("checked frozen literal");
+            let array = self.emit(LirRvalue::StaticArray(constant), node.ty.clone(), node.span);
+            self.values
+                .insert(std::ptr::from_ref(node), LirOperand::Local(array));
+            return;
+        }
+
         let Type::Array(element) = &node.ty else {
             unreachable!("a validated array literal has array type")
         };
@@ -1125,6 +1138,15 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
                 self.work.push(Work::Enter(call));
             }
             HirExprKind::ReferenceArg { place } => self.enter_reference_arg(node, place),
+            HirExprKind::StaticArray(value) => {
+                let array = self.emit(
+                    LirRvalue::StaticArray(value.clone()),
+                    node.ty.clone(),
+                    node.span,
+                );
+                self.values
+                    .insert(std::ptr::from_ref(node), LirOperand::Local(array));
+            }
             HirExprKind::Array { elements } => self.enter_array(node, elements),
             HirExprKind::ObjectLiteral { class, fields } => {
                 self.enter_object_literal(node, *class, fields)

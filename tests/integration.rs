@@ -241,6 +241,8 @@ mod runtime_safety_matrix;
 mod bitwise_operators;
 #[path = "integration/concurrency.rs"]
 mod concurrency;
+#[path = "integration/constant_tables.rs"]
+mod constant_tables;
 #[path = "integration/exponentiation.rs"]
 mod exponentiation;
 #[path = "integration/integer_overflow.rs"]

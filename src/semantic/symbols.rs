@@ -249,6 +249,9 @@ pub struct ConstructorInfo {
 /// storage, not instance layout.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StaticPropInfo {
+    /// Immutable array literal emitted as process-lifetime read-only data.
+    #[serde(default)]
+    pub constant_data: bool,
     pub ty: Type,
     pub is_mut: bool,
     pub public: bool,

@@ -236,7 +236,7 @@ fn concat_parts(value: &LirRvalue, string_result: bool) -> Option<Vec<Part>> {
             CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore, StaticField,
             StaticStore, StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
             EnumMethod, BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
-            RebindResultError, IntoError, PrepareMethod, MethodCall, StringLiteral, FunctionRef,
+            RebindResultError, IntoError, PrepareMethod, MethodCall, StaticArray, StringLiteral, FunctionRef,
             Closure, Print, IntrinsicCall, DirectCall, IndirectCall, Unary, Binary
         ) => return None,
     };
@@ -830,7 +830,7 @@ fn storage_transfer(value: &LirRvalue) -> StorageTransfer<'_> {
         ir_variants!(
             LirRvalue;
             BeginReferenceCall, ReferenceDebug, PrepareMethod, Coerce,
-            Index, StaticField, Range, RebindResultError, StringLiteral, FunctionRef,
+            Index, StaticField, Range, RebindResultError, StaticArray, StringLiteral, FunctionRef,
             Closure, Print, FormatScalar, Unary, Binary, StringConcat
         ) => (Fresh, Unknown),
     };
@@ -1806,7 +1806,7 @@ fn atom_origin(
     use crate::ir::typed_ast::HirExprKind as E;
     match &expr.kind {
         E::Var(name) => Some(variable(name)),
-        ir_variants!(E; Int, Float, Bool, Str, FnRef) => Some(Origin::Unknown),
+        ir_variants!(E; Int, Float, Bool, StaticArray, Str, FnRef) => Some(Origin::Unknown),
         // A residual compound expression has not been lowered to flat effects.
         ir_variants!(E; Binary, Unary, Call, Invoke, Print, Array, Index, Ternary, New,
             FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg,

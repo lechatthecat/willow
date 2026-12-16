@@ -1433,6 +1433,7 @@ impl RecordInterfaces {
                 return Err(d.error(f.ty.span(), "record fields require supported value types"));
             }
             fields.push(FieldDecl {
+                static_constant: false,
                 name: n.clone(),
                 ty: ty.willow(),
                 modifiers: Modifiers::PUBLIC,

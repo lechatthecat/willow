@@ -507,6 +507,9 @@ pub mod gc_header {
     /// `willow_gc_publish_stored_value`. Generated code tests only nonzero; the
     /// runtime distinguishes values that were young when published.
     pub const SHARED_OFFSET: u32 = 6;
+    /// Read-only compiler data. Every descendant is also static, so collectors
+    /// must neither trace nor write this object. Its generation is OLD.
+    pub const SHARED_STATIC: u8 = 3;
     pub const DESCRIPTOR_OFFSET: u32 = 8;
 
     /// Values of the byte at [`GENERATION_OFFSET`].

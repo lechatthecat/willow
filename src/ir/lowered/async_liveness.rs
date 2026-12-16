@@ -270,7 +270,7 @@ fn visit_expr_uses(
             }
             ir_variants!(
                 HirExprKind;
-                Int, Float, Bool, Str, FnRef, Binary, Unary, Invoke, Print, Array,
+                Int, Float, Bool, StaticArray, Str, FnRef, Binary, Unary, Invoke, Print, Array,
                 Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
                 StaticCall, ReferenceArg, Range, Spawn, TryPropagate, Match, Select
             ) => pending.extend(expr.children()),

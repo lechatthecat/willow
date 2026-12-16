@@ -521,6 +521,21 @@ impl Parser {
         while !self.check(TokenKind::RBrace) && !self.at_eof() {
             let contracts = self.parse_effect_contracts()?;
             match self.parse_member_head(&contracts)? {
+                MemberHead::Constant(modifiers) => {
+                    if let Some(constant) = self.parse_const(modifiers)? {
+                        let Stmt::Return(value) = &constant.body.stmts[0] else {
+                            unreachable!()
+                        };
+                        fields.push(FieldDecl {
+                            name: constant.name,
+                            ty: constant.return_type,
+                            modifiers: modifiers | Modifiers::STATIC,
+                            static_constant: false,
+                            initializer: value.value.clone(),
+                            span: constant.span,
+                        });
+                    }
+                }
                 MemberHead::Method(modifiers) => {
                     let mut method = self.parse_method(modifiers)?;
                     Self::reject_sending(&contracts, &method.params, "methods")?;
@@ -817,6 +832,7 @@ impl Parser {
         }
         self.expect(TokenKind::Semicolon)?;
         Ok(FieldDecl {
+            static_constant: false,
             name,
             ty,
             modifiers,
@@ -1116,18 +1132,34 @@ impl Parser {
 
 /// Validate a `const` declaration and return its value, or the E0109/E0201
 /// diagnostic rejecting it.
-fn const_value(
+pub(crate) fn const_value(
     name: &str,
     declared: &Type,
     type_span: crate::parser::Span,
     value: &Expr,
 ) -> Result<ConstValue, Diagnostic> {
     let type_name = crate::semantic::type_checker::types::type_name::<String>;
+    if let ExprKind::ArrayLiteral { elements } = &value.kind
+        && let Some(element) = crate::semantic::builtin_types::unary_arg(
+            declared,
+            crate::semantic::builtin_types::BuiltinTypeId::FrozenArray,
+        )
+    {
+        let values = elements
+            .iter()
+            .map(|value| const_value(name, element, type_span, value))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(ConstValue::Array {
+            element: element.clone(),
+            elements: std::sync::Arc::new(values),
+        });
+    }
+
     let Some(constant) = const_literal(value) else {
         let error = Diagnostic::new(
             Severity::Error,
             ErrorCode::E0109,
-            format!("`const {name}` requires an integer, float, boolean, or string literal"),
+            format!("`const {name}` requires a scalar literal or a FrozenArray of constant literals"),
         )
         .with_label(Label::primary(value.span(), "unsupported constant initializer"))
         .with_help("use an integer, float, `true`/`false`, or string literal; numeric literals may be negative");
@@ -1215,9 +1247,7 @@ fn is_array_const(declared: &Type, value: &Expr) -> bool {
     }
 }
 
-/// The replacement for a constant array: a frozen array built once in a class
-/// static property. A function returning an array literal would rebuild the
-/// array on every call.
+/// Point rejected mutable/computed array declarations at read-only literal data.
 fn frozen_array_static_help(declared: &Type) -> String {
     let element = match declared {
         Type::Array(element) | Type::FixedArray(element, _) => {
@@ -1229,10 +1259,7 @@ fn frozen_array_static_help(declared: &Type) -> String {
         _ => "T".to_string(),
     };
     format!(
-        "build a constant array once as a frozen class static property, e.g. \
-         `class Tables {{ pub static values: FrozenArray<{element}> = [...].freeze(); }}`, \
-         and read it as `Tables::values`; a function returning an array literal \
-         allocates a new array on every call"
+        "use `const VALUES: FrozenArray<{element}> = [...];` with literal elements (nested tables use FrozenArray elements)"
     )
 }
 
@@ -1331,7 +1358,7 @@ mod const_diagnostic_tests {
             ("Array", "[1]", false),
             ("Array", "[\"alpha\", \"beta\"]", false),
             ("Array<i64>", "[1, 2]", false),
-            ("FrozenArray<i64>", "[1, 2]", false),
+            ("FrozenArray<i64>", "[1, 2]", true),
             ("Array", "[[1], [2]]", false),
             ("i64", "1 + 2", false),
             ("i64", "value()", false),
@@ -1362,7 +1389,7 @@ mod const_diagnostic_tests {
                     assert_eq!(error.code, ErrorCode::E0109, "{source}");
                     assert_eq!(
                         error.message,
-                        "`const VALUE` requires an integer, float, boolean, or string literal"
+                        "`const VALUE` requires a scalar literal or a FrozenArray of constant literals"
                     );
                     assert_eq!(error.labels[0].message, "unsupported constant initializer");
                     assert!(
@@ -1373,7 +1400,7 @@ mod const_diagnostic_tests {
                     );
                     let array = ty.contains("Array") || value.starts_with('[');
                     let expected = if array {
-                        "frozen class static property"
+                        "const VALUES: FrozenArray<"
                     } else {
                         "use a function that returns the value instead"
                     };
@@ -1516,6 +1543,11 @@ mod const_diagnostic_tests {
             ),
             (
                 "const A: i64 = 1; const B: Array<i64> = [1]; const C: i64 = 3; const D: FrozenArray<i64> = [2]; const E: i64 = 5;",
+                &[ErrorCode::E0109],
+                &["A", "C", "D", "E"],
+            ),
+            (
+                "const A: i64 = 1; const B: Array<i64> = [1]; const C: i64 = 3; const D: FrozenArray<i64> = [1 + 1]; const E: i64 = 5;",
                 &[ErrorCode::E0109; 2],
                 &["A", "C", "E"],
             ),

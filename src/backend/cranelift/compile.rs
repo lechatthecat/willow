@@ -2484,6 +2484,47 @@ impl UnitCodegenContext<'_> {
             {
                 continue;
             }
+            if let Some(value) = field.static_array_value() {
+                if let Some(id) = self
+                    .body_queries
+                    .as_ref()
+                    .and_then(|queries| queries.index().static_id(init.id()))
+                {
+                    self.output.initialized_static_data.insert(id);
+                }
+                let target = super::static_data::emit(
+                    &mut self.output.module,
+                    &mut self.output.static_objects,
+                    &value,
+                );
+                let data_id = self.output.module.declare_anonymous_data(false, false)?;
+                let mut data = DataDescription::new();
+                data.define(vec![0; 8].into_boxed_slice());
+                data.set_align(8);
+                let reference = self
+                    .output
+                    .module
+                    .declare_data_in_data(target.data, &mut data);
+                data.write_data_addr(0, reference, target.offset);
+                self.output.module.define_data(data_id, &data)?;
+                self.static_storage
+                    .entry(class_key.to_string())
+                    .or_insert(HashMap::new())
+                    .insert(
+                        field.name.clone(),
+                        StaticStorageInfo {
+                            data_id,
+                            array_length: match &value {
+                                crate::parser::ast::ConstValue::Array { elements, .. } => {
+                                    Some(elements.len())
+                                }
+                                _ => None,
+                            },
+                            ty: field.ty.clone().into(),
+                        },
+                    );
+                continue;
+            }
             let sym = static_property_symbol(class_key, &field.name);
             self.claim_symbol(
                 &sym,
@@ -2514,6 +2555,7 @@ impl UnitCodegenContext<'_> {
                     field.name.clone(),
                     StaticStorageInfo {
                         data_id,
+                        array_length: None,
                         ty: field.ty.clone().into(),
                     },
                 );
@@ -2608,6 +2650,7 @@ impl UnitCodegenContext<'_> {
                 .collect();
             items = order
                 .iter()
+                .filter(|id| !self.output.initialized_static_data.contains(id))
                 .map(|id| {
                     indexed
                         .remove(id)
@@ -2646,6 +2689,25 @@ impl UnitCodegenContext<'_> {
             .ins()
             .iconst(types::I64, willow_abi::fingerprint::ABI_HASH_64 as i64);
         builder.ins().call(check, &[expected]);
+
+        if let Some((arena, length, bitmap)) =
+            self.output.static_objects.finish(&mut self.output.module)
+        {
+            let ptr_ty = reference_type(self.output.module.target_config());
+            let arena = self.output.module.declare_data_in_func(arena, builder.func);
+            let arena = builder.ins().symbol_value(ptr_ty, arena);
+            let bitmap = self
+                .output
+                .module
+                .declare_data_in_func(bitmap, builder.func);
+            let bitmap = builder.ins().symbol_value(ptr_ty, bitmap);
+            let length = builder.ins().iconst(types::I64, length as i64);
+            let register = self.output.module.declare_func_in_func(
+                self.func_ids[rt::willow_gc_register_static_data],
+                builder.func,
+            );
+            builder.ins().call(register, &[arena, length, bitmap]);
+        }
 
         let mut fg = FuncGen::new(&mut builder, self);
 

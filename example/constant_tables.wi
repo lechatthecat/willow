@@ -1,0 +1,32 @@
+// Knight move generation using a shared, allocation-free lookup table.
+const KNIGHT: FrozenArray<i64> = [-21, -19, -12, -8, 8, 12, 19, 21];
+class Tables {
+    pub const LABELS: FrozenArray<String> = ["knight", "king"];
+    pub const PAIRS: FrozenArray<FrozenArray<i64>> = [[1, 2], [2, 1]];
+}
+fn moves(square: i64) -> i64 {
+    let mut count = 0;
+    for offset in KNIGHT {
+        let target = square + offset;
+        if target >= 0 && target < 120 { count = count + 1; }
+    }
+    return count;
+}
+fn inline_moves(square: i64) -> i64 {
+    // The compiler also hoists this literal: no mutable or escaping aliases.
+    let offsets = [-21, -19, -12, -8, 8, 12, 19, 21];
+    let mut count = 0;
+    for offset in offsets {
+        let target = square + offset;
+        if target >= 0 && target < 120 { count = count + 1; }
+    }
+    return count;
+}
+fn main() {
+    println(Tables::LABELS[0]);
+    println(moves(44));
+    println(inline_moves(44));
+    let task = spawn moves(44);
+    println(task.join());
+    println(Tables::PAIRS[1][0]);
+}

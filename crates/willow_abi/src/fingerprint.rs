@@ -125,6 +125,7 @@ const CONTRACT_CONSTANTS: &[u64] = &[
     gc_header::DESCRIPTOR_OFFSET as u64,
     gc_header::GENERATION_YOUNG as u64,
     gc_header::GENERATION_OLD as u64,
+    gc_header::SHARED_STATIC as u64,
     tlab::MAX_OBJECT_SIZE as u64,
     tlab::CHUNK_SIZE as u64,
     tlab::MARK_GRANULE_BYTES as u64,

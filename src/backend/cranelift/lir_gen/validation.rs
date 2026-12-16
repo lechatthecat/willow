@@ -51,7 +51,7 @@ pub(super) fn may_allocate(e: &HirExpr) -> bool {
             // Retain roots for operations outside the allocation-free subset.
             ir_variants!(
                 HirExprKind;
-                Str, Call, Invoke, Print, Array, New, MethodCall, ObjectLiteral, StaticField,
+                StaticArray, Str, Call, Invoke, Print, Array, New, MethodCall, ObjectLiteral, StaticField,
                 StaticCall, Range, Spawn, TryPropagate, Match, Select
             ) => return true,
         }
@@ -425,7 +425,7 @@ fn computation_rejection_reason(
             EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,
             BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
             RebindResultError, IntoError, PrepareMethod, MethodCall,
-            StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
+            StaticArray, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
             IndirectCall, Unary, Binary, StringConcat
         ) => {}
     }
@@ -486,7 +486,7 @@ fn computation_rejection_reason(
                 ArrayAlloc, CaptureArrayOwner, ArrayStore, Index, EnumAlloc,
                 EnumPayloadStore, Range, BuiltinCall, FormatScalar, Panic,
                 Recover, ReferenceDebug, RebindResultError, IntoError,
-                StringLiteral, FunctionRef, Closure, Print, IntrinsicCall,
+                StaticArray, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall,
                 DirectCall, IndirectCall, Unary, Binary, StringConcat
             ) => "a flat computation".into(),
         };
@@ -881,7 +881,7 @@ pub(super) fn flat_rvalue_supported(
         V::Binary { op, operand_ty, .. } if matches!(operand_ty, Type::Named(_) | Type::Generic(..)) => matches!(op, BinOp::Eq | BinOp::Ne) && (ctx.tag_immediate_enum(operand_ty) || (ctx.supported_type(operand_ty) && matches!(operand_ty, Type::Named(name) | Type::Generic(name, _) if ctx.is_class(name) || (ctx.is_interface)(name)))),
         ir_variants!(
             V;
-            SelectIdleWait, Recover, BeginReferenceCall, Use, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall,
+            SelectIdleWait, Recover, BeginReferenceCall, Use, StaticArray, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall,
             DirectCall, Unary, Binary, StringConcat
         ) => true,
     }

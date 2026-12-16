@@ -1333,6 +1333,7 @@ mod tests {
             c.local.current_effect_callable = Some(FunctionId::free("task"));
             for i in (0..size).rev() {
                 let info = StaticPropInfo {
+                    constant_data: false,
                     ty: named(&format!("Node{i}")),
                     is_mut: false,
                     public: true,

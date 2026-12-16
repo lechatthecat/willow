@@ -611,11 +611,11 @@ fn empty_array_binding_diagnostics_scale_per_binding() {
 #[test]
 fn static_frozen_array_freeze_hint_perspectives() {
     let cases = [
-        ("integer literal", "FrozenArray<i64>", "[1, 2]", true),
-        ("singleton", "FrozenArray<i64>", "[1]", true),
-        ("empty literal", "FrozenArray<i64>", "[]", true),
-        ("bool", "FrozenArray<bool>", "[true]", true),
-        ("string", "FrozenArray<String>", "[\"a\"]", true),
+        ("literal integer", "FrozenArray<i64>", "[1, 2]", false),
+        ("literal singleton", "FrozenArray<i64>", "[1]", false),
+        ("literal empty", "FrozenArray<i64>", "[]", false),
+        ("literal bool", "FrozenArray<bool>", "[true]", false),
+        ("literal string", "FrozenArray<String>", "[\"a\"]", false),
         ("nested array", "FrozenArray<Array<i64>>", "[[1]]", true),
         (
             "frozen element",
@@ -624,9 +624,20 @@ fn static_frozen_array_freeze_hint_perspectives() {
             true,
         ),
         ("constructor", "FrozenArray<i64>", "Array<i64>::new()", true),
-        ("parentheses", "FrozenArray<i64>", "([1, 2])", true),
-        ("conditional", "FrozenArray<i64>", "true ? [1] : [2]", true),
-        ("element mismatch", "FrozenArray<i64>", "[true]", true),
+        ("literal parentheses", "FrozenArray<i64>", "([1, 2])", false),
+        (
+            "literal conditional",
+            "FrozenArray<i64>",
+            "true ? [1] : [2]",
+            false,
+        ),
+        (
+            "runtime conditional",
+            "FrozenArray<i64>",
+            "true ? [value()] : [2]",
+            true,
+        ),
+        ("element mismatch", "FrozenArray<i64>", "[true]", false),
         ("scalar", "FrozenArray<i64>", "1", false),
         ("other target", "i64", "[1]", false),
         ("other frozen target", "FrozenMap<i64, i64>", "[1]", false),
@@ -659,8 +670,9 @@ fn static_frozen_array_freeze_hint_perspectives() {
         ),
     ];
     for (name, ty, init, hint) in cases {
-        let source =
-            format!("import std::collections::Array; class C {{ pub static xs: {ty} = {init}; }}");
+        let source = format!(
+            "import std::collections::Array; fn value()->i64{{return 1;}} class C {{ pub static xs: {ty} = {init}; }}"
+        );
         let (program, parse) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
         assert!(parse.is_empty(), "{name}: {parse:?}");
         let mut checker = TypeChecker::new();
@@ -675,7 +687,7 @@ fn static_frozen_array_freeze_hint_perspectives() {
         if hint {
             assert!(mismatch.unwrap().message.contains("initializer"));
         }
-        if name.starts_with("fixed") {
+        if name.starts_with("fixed") || name.starts_with("literal") {
             assert!(
                 checker.errors.iter().all(|d| d.severity != Severity::Error),
                 "{name}: {:?}",
@@ -696,6 +708,13 @@ fn static_frozen_array_freeze_hint_scales_per_initializer() {
             .map(|i| format!("pub static xs{i}: FrozenArray<i64> = [1, 2];"))
             .collect::<String>();
         let source = format!("class C {{ {fields} }}");
+        let (program, parse) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
+        assert!(parse.is_empty());
+        let mut checker = TypeChecker::new();
+        checker.check_program(&program);
+        assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+        let source = source.replace("[1, 2]", "[value()]");
+        let source = format!("fn value()->i64{{return 1;}} {source}");
         let (program, parse) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
         assert!(parse.is_empty());
         let mut checker = TypeChecker::new();

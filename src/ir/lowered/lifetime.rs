@@ -63,7 +63,7 @@ fn task_arguments(value: &LirRvalue) -> &[LirOperand] {
             CaptureArrayOwner, ArrayStore, Index, ObjectAlloc, FieldLoad, FieldStore,
             StaticField, StaticStore, EnumAlloc, EnumPayloadStore, ConstructorCall,
             Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
-            RebindResultError, IntoError, PrepareMethod, StringLiteral, FunctionRef,
+            RebindResultError, IntoError, PrepareMethod, StaticArray, StringLiteral, FunctionRef,
             Closure, Print, IntrinsicCall, DirectCall, Unary, Binary, StringConcat
         ) => &[],
     }

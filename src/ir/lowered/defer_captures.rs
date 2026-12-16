@@ -227,7 +227,7 @@ pub(super) fn analyze(
                         }
                     }
                 }
-                ir_variants!(HirExprKind; Int, Float, Bool, Str, FnRef, Unary, Invoke, Print, Array, Index, New, FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range, Spawn, TryPropagate) =>
+                ir_variants!(HirExprKind; Int, Float, Bool, StaticArray, Str, FnRef, Unary, Invoke, Print, Array, Index, New, FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range, Spawn, TryPropagate) =>
                     {}
             },
         }

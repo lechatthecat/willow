@@ -152,6 +152,7 @@ pub(super) fn begin_with_policy_in(
                     *willow_abi::sync::recover_lock(cycle.invalid_root.lock()) =
                         std::iter::once(first)
                             .chain(outside)
+                            .filter(|&root| !is_static_payload(root))
                             .find_map(|root| validate_payload_pointer_locked(&state, root).err());
                 }
             }

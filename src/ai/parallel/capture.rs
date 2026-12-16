@@ -955,13 +955,14 @@ impl Builder<'_, '_> {
                             .symbols
                             .get(reference.target.as_str())
                             .is_some_and(|symbol| {
-                                matches!(
-                                    symbol.kind,
-                                    SymbolKind::Const
-                                        | SymbolKind::Function
-                                        | SymbolKind::BuiltinFunction
-                                        | SymbolKind::Method
-                                )
+                                symbol.details.is_const
+                                    || matches!(
+                                        symbol.kind,
+                                        SymbolKind::Const
+                                            | SymbolKind::Function
+                                            | SymbolKind::BuiltinFunction
+                                            | SymbolKind::Method
+                                    )
                             })
                 })
     }

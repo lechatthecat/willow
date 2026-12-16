@@ -47,7 +47,7 @@ pub(super) fn preserves_stack_helper(function: &LirFunction) -> bool {
                     true
                 }
                 LirInst::Compute { value, .. } => match value {
-                    LirRvalue::Use(_) | LirRvalue::StringLiteral(_) => true,
+                    LirRvalue::Use(_) | LirRvalue::StaticArray(_) | LirRvalue::StringLiteral(_) => true,
                     LirRvalue::Unary { ty, .. } => immediate(ty),
                     LirRvalue::Binary { operand_ty, .. } => immediate(operand_ty),
                     LirRvalue::Print { types, .. } => types.iter().all(|ty| immediate(ty) || *ty == Type::String),
@@ -137,7 +137,7 @@ pub(super) fn may_push_gc_roots(function: &LirFunction) -> bool {
                             FieldLoad, FieldStore, StaticField, StaticStore, EnumAlloc,
                             EnumPayloadStore, ConstructorCall, Range, EnumMethod, BuiltinCall,
                             FormatScalar, Panic, Recover, ReferenceDebug, RebindResultError,
-                            IntoError, PrepareMethod, MethodCall, StringLiteral, FunctionRef,
+                            IntoError, PrepareMethod, MethodCall, StaticArray, StringLiteral, FunctionRef,
                             Closure, IntrinsicCall, IndirectCall, StringConcat
                         ) => false,
                     };
@@ -233,7 +233,7 @@ pub(super) fn is_safepoint_free_leaf(
                             FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc,
                             EnumPayloadStore, ConstructorCall, Range, EnumMethod, BuiltinCall,
                             FormatScalar, Panic, Recover, ReferenceDebug, RebindResultError,
-                            IntoError, PrepareMethod, MethodCall, StringLiteral, FunctionRef,
+                            IntoError, PrepareMethod, MethodCall, StaticArray, StringLiteral, FunctionRef,
                             Closure, Print, IntrinsicCall, DirectCall, IndirectCall, StringConcat
                         ) => false,
                     };

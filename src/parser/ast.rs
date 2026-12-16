@@ -525,7 +525,26 @@ declaration! {
         /// Required initializer for static properties (MVP); `None` for instance
         /// fields, which are initialized through constructors.
         pub initializer: Option<Expr>,
+        /// Retained by signature-only imported declarations after dropping the initializer.
+        #[serde(default)]
+        pub static_constant: bool,
         pub span: Span,
+    }
+}
+
+impl FieldDecl {
+    pub(crate) fn is_static_constant(&self) -> bool {
+        self.static_constant || self.static_array_value().is_some()
+    }
+
+    pub(crate) fn static_array_value(&self) -> Option<ConstValue> {
+        if !self.is_static() || self.is_mut() {
+            return None;
+        }
+        let value =
+            super::decl::const_value(&self.name, &self.ty, self.span, self.initializer.as_ref()?)
+                .ok()?;
+        matches!(value, ConstValue::Array { .. }).then_some(value)
     }
 }
 
@@ -621,6 +640,10 @@ pub enum ConstValue {
     Float(f64),
     Bool(bool),
     String(String),
+    Array {
+        element: Type,
+        elements: std::sync::Arc<Vec<ConstValue>>,
+    },
 }
 
 impl ConstValue {
@@ -631,6 +654,9 @@ impl ConstValue {
             Self::Float(_) => Type::F64,
             Self::Bool(_) => Type::Bool,
             Self::String(_) => Type::String,
+            Self::Array { element, .. } => {
+                Type::Generic("FrozenArray".into(), vec![element.clone()])
+            }
         }
     }
 }

@@ -1212,6 +1212,7 @@ pub(super) fn class_signature(class: &ClassDecl) -> ClassDecl {
             .fields
             .iter()
             .map(|f| FieldDecl {
+                static_constant: f.is_static_constant(),
                 name: f.name.clone(),
                 ty: f.ty.clone(),
                 modifiers: f.modifiers,

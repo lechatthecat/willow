@@ -354,6 +354,9 @@ impl ConcurrentCycle {
             return true;
         }
         if !self.objects.contains(address) {
+            if is_static_payload(address as *mut u8) {
+                return false;
+            }
             // A captured active TLAB may not have published its starts yet.
             // Never discard SATB/roots just because retirement has not arrived.
             self.unindexed_discoveries.fetch_add(1, Ordering::Relaxed);
@@ -1473,7 +1476,9 @@ pub(super) fn mark_worklist(
     let mut native_counts = owner.telemetry.native_trace.counts();
     let cpu_start = crate::gc_telemetry::workers::thread_cpu_ns();
     while let Some(obj_ptr) = worklist.pop() {
-        let header = checked_payload_to_header(owner, obj_ptr, "GC root graph");
+        let Some(header) = traceable_payload_to_header(owner, obj_ptr, "GC root graph") else {
+            continue;
+        };
         let object = HeapObject::from_raw(header).expect("validated payload has a header");
         let Some(metadata) = object.begin_trace() else {
             continue; // already visited — handles cycles

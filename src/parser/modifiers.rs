@@ -16,6 +16,7 @@ enum Site {
 }
 
 pub(super) enum MemberHead {
+    Constant(Modifiers),
     Constructor(Modifiers),
     Method(Modifiers),
     Field(Modifiers),
@@ -109,6 +110,12 @@ impl Parser {
         contracts: &[EffectContract],
     ) -> Result<MemberHead, Diagnostic> {
         let mut modifiers = self.visibility(Site::Member);
+        if self.check(TokenKind::Const) {
+            if !contracts.is_empty() {
+                return Err(self.err_structural("effect contracts require a method"));
+            }
+            return Ok(MemberHead::Constant(modifiers));
+        }
         if self.is_constructor_init_ahead() {
             if !contracts.is_empty() {
                 return Err(self.err_structural("effect contracts require a method"));

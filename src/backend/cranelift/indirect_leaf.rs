@@ -147,7 +147,7 @@ impl Leaf {
                             EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,
                             BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
                             RebindResultError, IntoError, PrepareMethod, MethodCall,
-                            StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
+                            StaticArray, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
                             IndirectCall, Binary, StringConcat
                         ) => return None,
                     }
@@ -425,7 +425,7 @@ impl FuncGen<'_, '_> {
                     FieldStore, StaticField, StaticStore, StaticCall, EnumAlloc, EnumPayloadStore,
                     ConstructorCall, Range, EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
                     ReferenceDebug, RebindResultError, IntoError, PrepareMethod, MethodCall,
-                    StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
+                    StaticArray, StringLiteral, FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
                     IndirectCall, StringConcat
                 ) => unreachable!("validated scalar leaf operation"),
             };

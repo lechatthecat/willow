@@ -686,6 +686,9 @@ impl UnitArtifacts {
                         )?;
                     }
                     for field in &mut class.fields {
+                        // Declaration consumers must retain this fact after the
+                        // initializer is replaced by its body-artifact placeholder.
+                        field.static_constant = field.is_static_constant();
                         if let Some(expr) = &mut field.initializer {
                             let id = self
                                 .bodies

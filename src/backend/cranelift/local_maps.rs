@@ -92,7 +92,7 @@ pub(super) fn confined_scalar_maps(f: &LirFunction) -> bool {
                                 ObjectAlloc, FieldLoad, FieldStore, StaticField, StaticStore,
                                 EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,
                                 BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
-                                RebindResultError, IntoError, MethodCall, StringLiteral,
+                                RebindResultError, IntoError, MethodCall, StaticArray, StringLiteral,
                                 FunctionRef, Closure, Print, IntrinsicCall, DirectCall,
                                 IndirectCall, Unary, Binary, StringConcat
                             ) => false,
@@ -136,7 +136,7 @@ pub(super) fn confined_scalar_maps(f: &LirFunction) -> bool {
                                 StaticCall, EnumAlloc, EnumPayloadStore, ConstructorCall, Range,
                                 EnumMethod, BuiltinCall, FormatScalar, Panic, Recover,
                                 ReferenceDebug, RebindResultError, IntoError, PrepareMethod, MethodCall,
-                                StringLiteral, FunctionRef, Closure, Print, DirectCall,
+                                StaticArray, StringLiteral, FunctionRef, Closure, Print, DirectCall,
                                 IndirectCall, Unary, Binary, StringConcat
                             ) => false,
                         };

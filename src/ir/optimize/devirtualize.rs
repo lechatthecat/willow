@@ -102,7 +102,7 @@ pub(crate) fn devirtualize_function_values(
                             EnumAlloc, EnumPayloadStore, ConstructorCall, Range, EnumMethod,
                             BuiltinCall, FormatScalar, Panic, Recover, ReferenceDebug,
                             RebindResultError, IntoError, PrepareMethod, MethodCall,
-                            StringLiteral, Closure, Print, IntrinsicCall, DirectCall,
+                            StaticArray, StringLiteral, Closure, Print, IntrinsicCall, DirectCall,
                             IndirectCall, Unary, Binary, StringConcat
                         ) => Def::Opaque,
                     };
@@ -126,7 +126,7 @@ pub(crate) fn devirtualize_function_values(
                             .map_or(Def::Opaque, |source| Def::Copy(*source)),
                         ir_variants!(
                             HirExprKind;
-                            Int, Float, Bool, Str, Binary, Unary, Call, Invoke, Print, Array,
+                            Int, Float, Bool, StaticArray, Str, Binary, Unary, Call, Invoke, Print, Array,
                             Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral,
                             StaticField, StaticCall, ReferenceArg, Range, Spawn, TryPropagate,
                             Lambda, Match, Select

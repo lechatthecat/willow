@@ -74,7 +74,7 @@ pub(super) fn confined_headers(f: &LirFunction) -> bool {
                     }
                     let uses = operands.iter().filter(|o| is_array(o)).count();
                     let source = !produces
-                        || matches!(value, V::ArrayAlloc { .. })
+                        || matches!(value, V::ArrayAlloc { .. } | V::StaticArray(_))
                         || matches!(value, V::Use(o) if is_array(o))
                         || matches!(value, V::Index { array, .. } if is_array(array));
                     let use_ok = uses == 0

@@ -1,5 +1,5 @@
 pub mod ast;
-mod decl;
+pub(crate) mod decl;
 mod expr;
 mod flat_syntax;
 #[cfg(test)]
