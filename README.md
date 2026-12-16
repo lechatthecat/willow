@@ -445,8 +445,7 @@ candidate inputs a = [8, 8, 8, …, 8, … (length = 15922)]; key = 0
 The same fragment proves loop results (`sum_to(n) * 2 == n * (n + 1)`),
 clamping and range properties, and quantified facts over frozen arrays such as
 "no element is larger than the result", with `forall(0, a.len(), |k| ...)` in
-`requires` and loop invariants. Invariant expressions are themselves checked
-for overflow, so state their bounds first.
+`requires` and loop invariants.
 
 Loops take `invariant` and `variant`. Outside the supported fragment —
 recursion, mutable arrays in contracts, calls to functions that aren't `@pure`
