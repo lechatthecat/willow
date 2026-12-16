@@ -1801,7 +1801,7 @@ impl ScalarTarget {
         })
     }
 
-    fn ty<N>(self) -> Type<N> {
+    pub(crate) fn ty<N>(self) -> Type<N> {
         match self {
             Self::I8 => Type::I8,
             Self::I16 => Type::I16,

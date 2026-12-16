@@ -1,0 +1,24 @@
+import std::chars;
+
+fn square(file: i64, rank: i64) -> Option<String> {
+    if file < 0 || file >= 8 || rank < 1 || rank > 8 { return None; }
+    let column = chars::checked_offset('a', file)?;
+    let row = chars::from_digit(rank, 10)?;
+    return Some(column.to_string() + row.to_string());
+}
+
+fn is_file(value: char) -> bool {
+    return match value {
+        column if column >= 'a' && column <= 'h' => true,
+        _ => false
+    };
+}
+
+fn main() {
+    println(square(0, 1).unwrap());
+    println(square(7, 8).unwrap());
+    println(square(8, 1).is_none());
+    println(is_file('d'));
+    println(is_file('λ'));
+    println(chars::from_scalar('λ'.to_i64()).unwrap());
+}

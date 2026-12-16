@@ -533,3 +533,175 @@ fn verified_nested_patterns_and_let_chains() {
         assert_eq!(v.reports[0].status, expected, "{source}\n{:?}", v.reports);
     }
 }
+
+#[test]
+fn verified_char_conversion_proof_perspectives() {
+    use Status::*;
+    for (label, source, expected) in [
+        (
+            "lossless code",
+            "@pure @verified fn f(c:char)->i64 ensures result>=0 && result<=0x10ffff {return c.to_i64();}",
+            Proven,
+        ),
+        (
+            "surrogate excluded",
+            "@pure @verified fn f(c:char)->bool ensures result {let n=c.to_u32();return n<0xd800 || n>0xdfff;}",
+            Proven,
+        ),
+        (
+            "all signed inputs",
+            "@pure @verified fn f(n:i64)->bool ensures result==(n>=0 && n<=0x10ffff && (n<0xd800 || n>0xdfff)) {return n.checked_to_char().is_some();}",
+            Proven,
+        ),
+        (
+            "all unsigned inputs",
+            "@pure @verified fn f(n:u64)->bool ensures result==(n<=0x10ffff && (n<0xd800 || n>0xdfff)) {return n.checked_to_char().is_some();}",
+            Proven,
+        ),
+        (
+            "signed narrowing",
+            "@pure @verified fn f(c:char)->bool ensures result==(c<='\\u{7f}') {return c.checked_to_i8().is_some();}",
+            Proven,
+        ),
+        (
+            "conversion in contract only",
+            "@pure @verified fn f(n:i64)->bool ensures result==n.checked_to_char().is_some() {return n>=0 && n<=0x10ffff && (n<0xd800 || n>0xdfff);}",
+            Proven,
+        ),
+        (
+            "safe unwrap",
+            "@pure @verified fn f(n:i64)->char requires n>=0 && n<=127 ensures result.to_i64()==n {return n.checked_to_char().unwrap();}",
+            Proven,
+        ),
+        (
+            "unsafe unwrap",
+            "@pure @verified fn f(n:i64)->char {return n.checked_to_char().unwrap();}",
+            Counterexample,
+        ),
+        (
+            "false surrogate claim",
+            "@pure @verified fn f()->bool ensures result {return 55296.checked_to_char().is_some();}",
+            Counterexample,
+        ),
+        (
+            "false wrapping claim",
+            "@pure @verified fn f()->bool ensures result {let n:u64=18446744073709551615;return n.checked_to_char().is_some();}",
+            Counterexample,
+        ),
+        (
+            "local option construction",
+            "@pure @verified fn f(c:char)->char ensures result==c {let o:Option<char>=Some(c); return match o {Some(v)=>v,None=>'x'};}",
+            Proven,
+        ),
+        (
+            "empty scalar option",
+            "@pure @verified fn f()->Option<char> ensures result.is_none() {return None;}",
+            Proven,
+        ),
+        (
+            "false presence",
+            "@pure @verified fn f(n:Option<char>)->bool ensures result {return n.is_some();}",
+            Counterexample,
+        ),
+        (
+            "wrong receiver",
+            "class C {pub x:i64;} @pure @verified fn f(c:C)->i64 {return c.to_i64();}",
+            Unknown,
+        ),
+        (
+            "unsafe lossless spelling",
+            "@pure @verified fn f(n:i64)->u8 {return n.to_u8();}",
+            Unknown,
+        ),
+    ] {
+        let result = prove(source);
+        assert_eq!(
+            result.reports.last().unwrap().status,
+            expected,
+            "{label}: {:?}",
+            result.reports
+        );
+    }
+}
+
+#[test]
+fn verified_char_conversion_summary_growth_is_linear() {
+    let mut previous = None;
+    for count in [8, 16, 32, 64] {
+        let mut source = String::from("@pure @verified fn f(n:i64)->bool {");
+        for i in 0..count {
+            source += &format!("let c{i}=n.checked_to_char(); if c{i}.is_none() {{return false;}}");
+        }
+        source += "return true;}";
+        let program = parse(&source);
+        let data = DataTypes::new(
+            &program,
+            &crate::semantic::field_writes::FieldWrites::from_program(&program),
+        );
+        let Item::Function(function) = &program.items[0] else {
+            panic!()
+        };
+        let summary = encode(0, &[function], &HashMap::from([("f", 0)]), &data).unwrap();
+        assert_eq!(data.visits, 1, "one declaration regardless of calls/exits");
+        if let Some((nodes, bytes, data_bytes)) = previous {
+            assert!(summary.nodes <= 2 * nodes + 8);
+            assert!(summary.definitions.len() <= 2 * bytes + 4096);
+            assert_eq!(data.definitions.len(), data_bytes);
+        }
+        eprintln!(
+            "char conversions/exits={count} types={} data_bytes={} nodes={} summary_bytes={}",
+            data.visits,
+            data.definitions.len(),
+            summary.nodes,
+            summary.definitions.len()
+        );
+        previous = Some((
+            summary.nodes,
+            summary.definitions.len(),
+            data.definitions.len(),
+        ));
+    }
+}
+
+#[test]
+fn verified_char_conversion_checks_resolved_intrinsic_identity() {
+    use crate::parser::iter::{AstEvent, AstWalk};
+    use crate::semantic::intrinsics::{BuiltinCalls, BuiltinMethod, Intrinsic};
+    let program = parse("@pure @verified fn f(c:char)->i64 {return c.to_i64();}");
+    let Item::Function(function) = &program.items[0] else {
+        panic!()
+    };
+    let id = AstWalk::new(AstEvent::Block(&function.body))
+        .find_map(|event| {
+            if let AstEvent::Expr(Expr {
+                kind: ExprKind::MethodCall { .. },
+                id,
+                ..
+            }) = event
+            {
+                Some(*id)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    for recorded in [
+        None,
+        Some(Intrinsic::StringLen),
+        Some(Intrinsic::IntegerConvert),
+    ] {
+        let mut calls = BuiltinCalls::default();
+        if let Some(intrinsic) = recorded {
+            calls.record(id, BuiltinMethod::Intrinsic(intrinsic), 0, 0);
+        }
+        let data = DataTypes {
+            calls: Some(&calls),
+            ..DataTypes::new(
+                &program,
+                &crate::semantic::field_writes::FieldWrites::from_program(&program),
+            )
+        };
+        let result = encode(0, &[function], &HashMap::from([("f", 0)]), &data);
+        assert_eq!(result.is_ok(), recorded == Some(Intrinsic::IntegerConvert));
+    }
+}

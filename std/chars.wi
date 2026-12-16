@@ -1,0 +1,45 @@
+// Unicode scalar conversions and ASCII radix digits. All operations are O(1).
+// Integers outside the scalar domain, including surrogates, return None.
+@pure
+@effects(no_alloc, no_wait, no_panic)
+pub fn from_scalar(value: i64) -> Option<char> {
+    return value.checked_to_char();
+}
+
+// Offsets count scalar code points, not graphemes, and do not skip surrogates.
+// Check the small valid result domain before adding, so even i64 extremes are safe.
+@pure
+@effects(no_alloc, no_wait)
+pub fn checked_offset(value: char, offset: i64) -> Option<char> {
+    let code = value.to_i64();
+    if offset < -code || offset > 0x10ffff - code { return None; }
+    return (code + offset).checked_to_char();
+}
+
+// Only ASCII 0-9, a-z and A-Z are radix digits. Radices outside 2..=36 fail.
+@pure
+@effects(no_alloc, no_wait)
+pub fn to_digit(value: char, radix: i64) -> Option<i64> {
+    if radix < 2 || radix > 36 { return None; }
+    let mut digit = -1;
+    if value >= '0' && value <= '9' { digit = value.to_i64() - '0'.to_i64(); }
+    else if value >= 'a' && value <= 'z' { digit = value.to_i64() - 'a'.to_i64() + 10; }
+    else if value >= 'A' && value <= 'Z' { digit = value.to_i64() - 'A'.to_i64() + 10; }
+    if digit < 0 || digit >= radix { return None; }
+    return Some(digit);
+}
+
+@pure
+@effects(no_alloc, no_wait)
+pub fn is_digit(value: char, radix: i64) -> bool {
+    return match to_digit(value, radix) { Some(digit) => true, None => false };
+}
+
+// Produces lowercase ASCII letters for digits 10 through 35.
+@pure
+@effects(no_alloc, no_wait)
+pub fn from_digit(digit: i64, radix: i64) -> Option<char> {
+    if radix < 2 || radix > 36 || digit < 0 || digit >= radix { return None; }
+    if digit < 10 { return ('0'.to_i64() + digit).checked_to_char(); }
+    return ('a'.to_i64() + digit - 10).checked_to_char();
+}

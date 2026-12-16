@@ -172,6 +172,9 @@ impl Renderer<'_, '_> {
         if let Type::Named(name) = ty {
             return self.record(expression, ty, name, depth);
         }
+        if data::scalar_option(ty).is_some() {
+            return self.record(expression, ty, "Option", depth);
+        }
         let raw = read_value(self.solver, expression)?;
         self.remaining_bytes = self
             .remaining_bytes

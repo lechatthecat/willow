@@ -6,6 +6,8 @@ use crate::qualified_name::QualifiedName;
 use error::FailureKind::Unsupported;
 #[path = "heap.rs"]
 mod heap;
+#[path = "scalar.rs"]
+mod scalar;
 use heap::{HeapObject, HeldLock};
 
 #[derive(Clone, Debug)]
@@ -500,6 +502,16 @@ impl<'a> Encoder<'a> {
                 if let Some(v) = state.env.get(n) {
                     return Ok(v.clone());
                 }
+                if n == "None"
+                    && !self.names.contains_key(n.as_str())
+                    && self
+                        .data
+                        .targets
+                        .is_none_or(|targets| !targets.contains_key(&expr.id()))
+                    && let Some(ty) = expected.filter(|ty| data::scalar_option(ty).is_some())
+                {
+                    return self.typed_node(constructor(ty, 1), ty);
+                }
                 let resolved = self
                     .data
                     .targets
@@ -586,6 +598,11 @@ impl<'a> Encoder<'a> {
                     .calls
                     .map(|calls| calls.get(&_c_id.to_owned()).copied());
                 let object = self.expr(&c.object, state, gate)?;
+                if let Some(value) =
+                    self.scalar_method(c.method.kind(), intrinsic, &object, gate)?
+                {
+                    return Ok(value);
+                }
                 if c.method.kind() == MethodName::Len {
                     if object.ty == Type::String
                         && intrinsic.is_none_or(|i| i == Some(Intrinsic::StringLen))
@@ -603,6 +620,39 @@ impl<'a> Encoder<'a> {
                     return Err(Unsupported.error("len requires immutable FrozenArray or String"));
                 }
                 Err(Unsupported.error("unsupported verification method"))
+            }
+            Expr {
+                kind: ExprKind::StaticCall { data: c },
+                ..
+            } if c.class == "Option"
+                && c.method == "None"
+                && c.args.is_empty()
+                && self
+                    .data
+                    .targets
+                    .is_none_or(|targets| !targets.contains_key(&expr.id())) =>
+            {
+                let ty = expected
+                    .filter(|ty| data::scalar_option(ty).is_some())
+                    .ok_or_else(|| Unsupported.error("scalar Option type required"))?;
+                self.typed_node(constructor(ty, 1), ty)
+            }
+            Expr {
+                kind: ExprKind::StaticCall { data: c },
+                ..
+            } if c.class == "Option"
+                && c.method == "Some"
+                && self
+                    .data
+                    .targets
+                    .is_none_or(|targets| !targets.contains_key(&expr.id()))
+                && c.args.len() == 1
+                && c.args[0].mode == CallArgMode::Value =>
+            {
+                let inner = expected.and_then(data::scalar_option);
+                let value = self.expr_expecting(&c.args[0].expr, state, gate, inner)?;
+                let ty = Type::Generic("Option".into(), vec![value.ty.clone()]);
+                self.typed_node(format!("({} {})", constructor(&ty, 0), value.text), &ty)
             }
             Expr {
                 kind: ExprKind::Match { data: m },
@@ -653,6 +703,25 @@ impl<'a> Encoder<'a> {
             Expr {
                 kind: ExprKind::Call { data: c },
 
+                id: _c_id,
+                ..
+            } if c.callee == "Some"
+                && c.args.len() == 1
+                && !state.env.contains_key("Some")
+                && !self.names.contains_key("Some")
+                && self
+                    .data
+                    .targets
+                    .is_none_or(|targets| !targets.contains_key(&expr.id()))
+                && c.args[0].mode == CallArgMode::Value =>
+            {
+                let inner = expected.and_then(data::scalar_option);
+                let value = self.expr_expecting(&c.args[0].expr, state, gate, inner)?;
+                let ty = Type::Generic("Option".into(), vec![value.ty.clone()]);
+                self.typed_node(format!("({} {})", constructor(&ty, 0), value.text), &ty)
+            }
+            Expr {
+                kind: ExprKind::Call { data: c },
                 id: _c_id,
                 ..
             } => self.call(
@@ -999,7 +1068,10 @@ impl<'a> Encoder<'a> {
             }
             _ => return Err(Unsupported.error("unsupported match pattern")),
         };
-        if !enum_name.is_empty() && value.ty != Type::Named(enum_name.to_owned()) {
+        if !enum_name.is_empty()
+            && value.ty != Type::Named(enum_name.to_owned())
+            && !(enum_name == "Option" && data::scalar_option(&value.ty).is_some())
+        {
             return Err(Unsupported.error("unsupported enum pattern type"));
         }
         let i = variant_index(self, variant)

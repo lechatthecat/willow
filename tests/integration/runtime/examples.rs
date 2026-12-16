@@ -28,6 +28,14 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "ping\nping\nping\nping\nping\nping\nping\nping\ntrue\nabsent\n",
         ),
         ("example/compiler_identity_tables.wi", "42\n7\n"),
+        ("example/constant_tables.wi", "knight\n8\n8\n8\n2\n"),
+        ("example/incremental_build.wi", "84\n"),
+        (
+            "example/standalone_blocks.wi",
+            "inner=42\nleaving inner\nouter=40\n42\n",
+        ),
+        ("example/verify_edit_callers.wi", "4\n3\n3\n5\n"),
+        ("example/verify_edit_locations.wi", "first\nsecond\n"),
         ("example/completed_task_results.wi", "125250\n2\n1\n"),
         ("example/debug_session.wi", "6\n"),
         (
@@ -120,6 +128,10 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "255\ntrue\n393\n[7, 128, 255]\n255\n4\n",
         ),
         ("example/proven_no_panic.wi", "42\n9\n99\n"),
+        (
+            "example/board_coordinates.wi",
+            "a1\nh8\ntrue\ntrue\nfalse\nλ\n",
+        ),
         (
             "example/scalar_widths.wi",
             "-128\n-32768\n-2147483648\n65535\n4294967295\n18446744073709551615\n-128\ntrue\n-1\n65535\n18446744073709551615\n\u{1f332}\n127794\ntrue\ntrue\ntree\n",
@@ -2269,6 +2281,42 @@ fn test_string_concat_fusion_example() {
     let (out, ok) = compile_file_and_run(path);
     assert!(ok, "{path} failed to compile or run");
     assert_eq!(out, *expected, "{path} output mismatch");
+}
+
+#[test]
+fn test_additional_example_catalog_entries() {
+    for path in [
+        "example/constant_tables.wi",
+        "example/incremental_build.wi",
+        "example/standalone_blocks.wi",
+        "example/verify_edit_callers.wi",
+        "example/verify_edit_locations.wi",
+    ] {
+        let (_, expected) = runnable_example_cases()
+            .iter()
+            .find(|(entry, _)| *entry == path)
+            .expect("example must be cataloged");
+        let (out, ok) = compile_file_and_run(path);
+        assert!(ok, "{path} failed to compile or run: {out}");
+        assert_eq!(out, *expected, "{path} output mismatch");
+    }
+}
+
+#[test]
+fn test_character_example_catalog_entries() {
+    for path in [
+        "example/board_coordinates.wi",
+        "example/std_function_values.wi",
+        "example/string_builder.wi",
+    ] {
+        let (_, expected) = runnable_example_cases()
+            .iter()
+            .find(|(entry, _)| *entry == path)
+            .expect("example must be cataloged");
+        let (out, ok) = compile_file_and_run(path);
+        assert!(ok, "{path} failed to compile or run: {out}");
+        assert_eq!(out, *expected, "{path} output mismatch");
+    }
 }
 
 #[test]

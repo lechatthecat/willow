@@ -50,6 +50,11 @@ pub struct SourceStdModule {
 /// dependency index and source queries all read this table.
 pub const SOURCE_STD_MODULES: &[SourceStdModule] = &[
     SourceStdModule {
+        path: "std::chars",
+        file: "<std>/chars.wi",
+        source: include_str!("../../std/chars.wi"),
+    },
+    SourceStdModule {
         path: "std::tasks",
         file: "<std>/tasks.wi",
         source: include_str!("../../std/tasks.wi"),

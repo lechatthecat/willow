@@ -549,6 +549,11 @@ than depend on its exact wording.
 
 ## Integer widths and Unicode scalars
 
+[board_coordinates.wi](board_coordinates.wi) uses `std::chars` to construct
+board squares with checked character offsets and radix digits. It demonstrates
+scalar conversion, invalid-coordinate handling, and inclusive character intervals
+in match guards. Run it with `willow run example/board_coordinates.wi`.
+
 [scalar_widths.wi](scalar_widths.wi) uses `i8`, `i16`, `i32`, `u16`, `u32`,
 `u64`, and `char`, alongside `u8`, `i64`, and `f64`. This extension retains
 `f64` as the floating-point type; it does not introduce `f32`.

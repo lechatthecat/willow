@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 pub(super) struct Export {
     pub function: FunctionDecl,
+    pub scalar_options: Vec<Type>,
     pub definitions: String,
     pub digest: String,
     pub dependencies: Vec<String>,
@@ -20,6 +21,7 @@ impl Export {
         summary: &Summary,
         digest: String,
         dependencies: Vec<String>,
+        data: &DataTypes,
     ) -> Self {
         let mut function = f.clone();
         function.body.stmts.clear();
@@ -43,6 +45,7 @@ impl Export {
         };
         Self {
             function,
+            scalar_options: data.scalar_options.clone(),
             definitions,
             digest,
             dependencies,
@@ -84,6 +87,7 @@ impl World {
         function.ensures.clear();
         self.insert(Export {
             function,
+            scalar_options: Vec::new(),
             definitions: String::new(),
             digest: String::new(),
             dependencies: Vec::new(),

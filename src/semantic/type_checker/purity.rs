@@ -927,6 +927,15 @@ impl TypeChecker {
         node
     }
 
+    fn scalar_option_construction(&self, expr: &Expr) -> bool {
+        self.expr_types.get(&expr.id()).is_some_and(|ty| {
+            matches!(ty, Type::Generic(name, args) if name == "Option"
+                && args.len() == 1 && args[0].scalar_layout().is_some())
+        }) && (self.enum_variant_resolutions.contains_key(&expr.id())
+            || matches!(&expr.kind, ExprKind::StaticCall { data: c }
+                    if c.class == "Option" && self.static_call_enum_key(&c.class).is_some()))
+    }
+
     fn purity_root(
         &self,
         root: AstEvent<'_>,
@@ -987,6 +996,9 @@ impl TypeChecker {
                         {
                             Some(PuritySummary::UNKNOWN)
                         }
+                        // Scalar Options are immutable register pairs; creating
+                        // their tag/payload neither allocates nor exposes identity.
+                        _ if self.scalar_option_construction(expr) => None,
                         // Contextual variants can bypass call-edge recording.
                         // Use the same resolved enum identity as lowering, not
                         // the presence of an ordinary function call edge.
@@ -1313,6 +1325,21 @@ impl TypeChecker {
                 // array elements are outside the immutable proof-data subset.
                 if *target == crate::semantic::intrinsics::Intrinsic::FrozenArrayLen.function_id()
                     || *target == crate::semantic::intrinsics::Intrinsic::StringLen.function_id()
+                    || matches!(
+                        crate::semantic::intrinsics::Intrinsic::from_function_id(target),
+                        Some(
+                            crate::semantic::intrinsics::Intrinsic::IntegerConvert
+                                | crate::semantic::intrinsics::Intrinsic::IntegerCheckedConvert
+                        )
+                    )
+                    || matches!(
+                        target.adt_method(),
+                        Some(
+                            crate::semantic::intrinsics::AdtMethod::IsSome
+                                | crate::semantic::intrinsics::AdtMethod::IsNone
+                                | crate::semantic::intrinsics::AdtMethod::Unwrap
+                        )
+                    )
                     || target.builtin() == Some(crate::semantic::intrinsics::FreeBuiltin::Panic)
                 {
                     continue;

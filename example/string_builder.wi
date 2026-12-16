@@ -18,7 +18,7 @@ fn main() {
     }
     out.append_f64(0.25);
     out.append(" ");
-    out.append_scalar(0x2713);
+    out.append_scalar('✓'.to_i64());
     out.append_line(" done");
     print(out.to_string());
     // len() counts UTF-8 bytes, like String::len().

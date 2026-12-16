@@ -7,9 +7,9 @@ pub fn lines(text: String) -> Array<String> {
     let result: Array<String> = [];
     let mut start = 0;
     for cursor in 0..text.len() {
-        if text.byte_at(cursor) == 10 {
+        if text.byte_at(cursor) == '\n'.to_i64() {
             let mut end = cursor;
-            if end > start && text.byte_at(end - 1) == 13 { end = end - 1; }
+            if end > start && text.byte_at(end - 1) == '\r'.to_i64() { end = end - 1; }
             result.push(text.slice(start, end));
             start = cursor + 1;
         }

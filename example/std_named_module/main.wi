@@ -8,5 +8,5 @@ fn main() {
     println(diff::total());
     println(diff::copied());
     println(text::edits().len());
-    println(std_text::from_scalar(65));
+    println(std_text::from_scalar('A'.to_i64()));
 }

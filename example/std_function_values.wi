@@ -7,8 +7,8 @@ fn apply(f: fn(i64) -> String, value: i64) -> String { f(value) }
 fn main() {
     println(std::env::arg(0).is_none());
     let scalar = std::text::from_scalar;
-    println(scalar(65));
-    println(apply(letters::from_scalar, 66));
+    println(scalar('A'.to_i64()));
+    println(apply(letters::from_scalar, 'B'.to_i64()));
     let absolute = path::is_absolute;
     println(absolute("relative"));
 }

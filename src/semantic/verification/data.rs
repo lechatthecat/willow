@@ -14,12 +14,13 @@ pub(super) struct Constructor {
     /// Only an implicit record constructor directly accepts these field values.
     pub memberwise: bool,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct DataTypes<'a> {
     pub symbol_namespace: &'a str,
     pub targets: Option<&'a IdMap<ExprId, String>>,
     pub calls: Option<&'a crate::semantic::intrinsics::BuiltinCalls>,
     pub constructors: HashMap<Type, Vec<Constructor>>,
+    pub scalar_options: Vec<Type>,
     pub definitions: String,
     pub digest: String,
     pub fields: HashMap<Type, HashMap<String, (usize, Type)>>,
@@ -41,6 +42,17 @@ pub(super) fn frozen_element(ty: &Type) -> Option<&Type> {
         None
     }
 }
+pub(super) fn scalar_option(ty: &Type) -> Option<&Type> {
+    if let Type::Generic(name, args) = ty
+        && name == "Option"
+        && let [inner] = args.as_slice()
+        && inner.scalar_layout().is_some()
+    {
+        Some(inner)
+    } else {
+        None
+    }
+}
 pub(super) fn sort(ty: &Type) -> VerificationResult<String> {
     match ty {
         Type::I8
@@ -55,7 +67,9 @@ pub(super) fn sort(ty: &Type) -> VerificationResult<String> {
         Type::Bool => Ok("Bool".into()),
         Type::String => Ok("String".into()),
         Type::Named(_) => Ok(format!("D{}", type_key(ty))),
-        _ if frozen_element(ty).is_some() => Ok(format!("D{}", type_key(ty))),
+        _ if frozen_element(ty).is_some() || scalar_option(ty).is_some() => {
+            Ok(format!("D{}", type_key(ty)))
+        }
         _ => Err(Unsupported.error("mutable or unsupported verification type")),
     }
 }
@@ -113,6 +127,7 @@ impl DataTypes<'_> {
             .collect();
         let mut model = Self::default();
         let mut roots = BTreeMap::new();
+        let mut scalar_roots = std::collections::HashSet::new();
         for item in &program.items {
             if let Item::Function(f) = item {
                 for ty in f
@@ -123,17 +138,48 @@ impl DataTypes<'_> {
                 {
                     roots.insert(type_key(ty), ty.clone());
                 }
-                if has(f, EffectContractKind::VerificationHeap) {
-                    use crate::parser::iter::{AstEvent, AstWalk};
-                    for event in AstWalk::new(AstEvent::Block(&f.body)) {
-                        if let AstEvent::Expr(Expr {
+                // One walk collects local/contract scalar Options and heap
+                // construction roots; each distinct type is registered once.
+                use crate::parser::iter::{AstEvent, AstWalk};
+                for event in AstWalk::new(AstEvent::Block(&f.body)).chain(
+                    f.requires
+                        .iter()
+                        .chain(&f.ensures)
+                        .flat_map(|expr| AstWalk::new(AstEvent::Expr(expr))),
+                ) {
+                    let ty = match event {
+                        AstEvent::Expr(Expr {
+                            kind: ExprKind::MethodCall { data: call },
+                            ..
+                        }) => {
+                            if let crate::semantic::intrinsics::MethodName::CheckedConvert(target) =
+                                call.method.kind()
+                            {
+                                Some(Type::Generic("Option".into(), vec![target.ty()]))
+                            } else {
+                                None
+                            }
+                        }
+                        AstEvent::Stmt(Stmt::Let(local))
+                            if local
+                                .ty
+                                .as_ref()
+                                .is_some_and(|ty| scalar_option(ty).is_some()) =>
+                        {
+                            local.ty.clone()
+                        }
+                        AstEvent::Expr(Expr {
                             kind: ExprKind::New { data: c },
                             ..
-                        }) = event
-                        {
-                            let ty = Type::Named(c.class_name.clone());
-                            roots.insert(type_key(&ty), ty);
+                        }) if has(f, EffectContractKind::VerificationHeap) => {
+                            Some(Type::Named(c.class_name.clone()))
                         }
+                        _ => None,
+                    };
+                    if let Some(ty) = ty
+                        && (scalar_option(&ty).is_none() || scalar_roots.insert(ty.clone()))
+                    {
+                        roots.insert(type_key(&ty), ty);
                     }
                 }
             }
@@ -144,6 +190,49 @@ impl DataTypes<'_> {
         model.digest = digest(&model.definitions);
         model
     }
+    pub(super) fn include_scalar_options(&mut self, types: impl Iterator<Item = Type>) {
+        let declarations = HashMap::new();
+        let writes = FieldWrites::default();
+        for ty in types {
+            if scalar_option(&ty).is_some() {
+                let _ = self.register(&ty, &declarations, &writes, 0);
+            }
+        }
+        self.digest = digest(&self.definitions);
+    }
+
+    fn register_scalar_option(&mut self, ty: &Type, elem: &Type, name: &str, key: &str) {
+        self.scalar_options.push(ty.clone());
+        let some = constructor(ty, 0);
+        let none = constructor(ty, 1);
+        let field = selector(ty, 0, 0);
+        self.definitions += &format!(
+            "(declare-datatypes () (({name} ({some} ({field} Int)) ({none}))))\n\
+                     (define-fun valid_{key} ((x {name})) Bool (=> ((_ is {some}) x) {}))\n\
+                     (define-fun tag_{key} ((x {name})) Int (ite ((_ is {some}) x) 0 1))\n",
+            domain(elem, &format!("({field} x)"))
+        );
+        self.constructors.insert(
+            ty.clone(),
+            vec![
+                Constructor {
+                    name: "Some".into(),
+                    memberwise: false,
+                    fields: vec![("0".into(), elem.clone())],
+                },
+                Constructor {
+                    name: "None".into(),
+                    memberwise: false,
+                    fields: vec![],
+                },
+            ],
+        );
+        self.variants.insert(
+            ty.clone(),
+            HashMap::from([("Some".into(), 0), ("None".into(), 1)]),
+        );
+    }
+
     fn register(
         &mut self,
         ty: &Type,
@@ -184,7 +273,9 @@ impl DataTypes<'_> {
             }
             let name = sort(ty)?;
             let key = type_key(ty);
-            if let Some(elem) = frozen_element(ty) {
+            if let Some(elem) = scalar_option(ty) {
+                self.register_scalar_option(ty, elem, &name, &key);
+            } else if let Some(elem) = frozen_element(ty) {
                 self.register(elem, declarations, writes, depth + 1)?;
                 if self.mutable_records.contains(elem) {
                     return Err(Unsupported

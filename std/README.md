@@ -42,6 +42,7 @@ for scope, shadowing and callable-signature rules.
 | `std::net` | TCP sockets | [tcp_echo](../example/tcp_echo.wi) |
 | `std::parallel` | Data-parallel `map` | [parallel_map](../example/parallel_map.wi) |
 | `std::text` | `from_scalar` | |
+| `std::chars` | `from_scalar`, `checked_offset`, `is_digit`, `to_digit`, `from_digit` | |
 | `std::time` | `now_ns` | |
 
 Concurrency types (`Channel`, `Mutex`, `RwLock`, `TaskScope`,
@@ -98,6 +99,43 @@ Strings are immutable UTF-8. Lengths and offsets count bytes.
 
 `a + b` concatenates in O(len(a) + len(b)). To build text from many pieces,
 use [`StringBuilder`](#stdstrings-stringbuilder) instead of repeated `+`.
+
+`char` is a Unicode scalar, distinct from an integer. Use `c.to_u32()` or
+`c.to_i64()` for its lossless code point, and `n.checked_to_char()` for an
+`Option<char>` from any integer type. `chars::from_scalar(n)` is the i64
+function form. Negative values, surrogates (`0xD800`–`0xDFFF`) and values above
+`0x10FFFF` return `None`, without truncation or wrapping.
+
+```willow
+import std::chars;
+let column = chars::checked_offset('a', 7).unwrap(); // 'h'
+let digit = chars::to_digit('F', 16).unwrap();       // 15
+let letter = chars::from_digit(15, 16).unwrap();    // 'f'
+```
+
+`chars::is_digit(c, radix)` and `chars::to_digit(c, radix)` recognize ASCII
+`0`–`9`, `a`–`z` and `A`–`Z`; radices must be 2–36. Invalid radices or digits
+return `false`/`None`. `chars::from_digit(digit, radix)` returns lowercase ASCII
+letters for 10–35 and `None` when the digit is negative or outside the radix.
+Non-ASCII numeric characters are not radix digits.
+
+Direct `char + integer` and `char - integer` remain compile errors.
+`chars::checked_offset(c, offset)` accepts a signed i64 offset and returns
+`None` for overflow or an invalid resulting scalar. It counts code points,
+including the surrogate gap, rather than graphemes; it never skips that gap.
+All five helpers take O(1) time and space and allocate no heap storage.
+They are pure, do not wait, and can be used in `@verified` functions. Their
+ordinary arithmetic is conservatively a possible panic in effect summaries;
+verification can discharge those bounds. Checked scalar conversions themselves
+have no panic effect. Verification also models scalar `Option` construction,
+matching, `is_some`, `is_none` and guarded `unwrap`. Give locally constructed
+Options an explicit type, such as `let c: Option<char> = Some('a');`, in verified code.
+
+Char comparisons use scalar order. Express inclusive intervals as
+`c >= 'a' && c <= 'h'`, including a match guard such as
+`c if c >= 'a' && c <= 'h' => ...`. Willow does not have range patterns or
+`..=` syntax; its `start..end` iteration syntax takes integer bounds.
+See [board_coordinates.wi](../example/board_coordinates.wi) for a runnable example.
 
 `text::from_scalar(code)` returns the one-character string for a Unicode
 scalar value and panics on a surrogate or a value above `0x10FFFF`.

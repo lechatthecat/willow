@@ -512,3 +512,6 @@ mod call_reference_markers;
 
 #[path = "integration/std_function_values.rs"]
 mod std_function_values;
+
+#[path = "integration/char_helpers.rs"]
+mod char_helpers;

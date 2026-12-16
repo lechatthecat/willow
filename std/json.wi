@@ -60,7 +60,7 @@ class Parser {
     }
     pub fn skip_space(self) {
         let mut c = self.peek();
-        while c == 32 || c == 9 || c == 10 || c == 13 {
+        while c == ' '.to_i64() || c == '\t'.to_i64() || c == '\n'.to_i64() || c == '\r'.to_i64() {
             self.cursor = self.cursor + 1;
             c = self.peek();
         }
@@ -70,9 +70,9 @@ class Parser {
         for unused in 0..4 {
             let c = self.peek();
             let mut digit = -1;
-            if c >= 48 && c <= 57 { digit = c - 48; }
-            if c >= 65 && c <= 70 { digit = c - 55; }
-            if c >= 97 && c <= 102 { digit = c - 87; }
+            if c >= '0'.to_i64() && c <= '9'.to_i64() { digit = c - '0'.to_i64(); }
+            if c >= 'A'.to_i64() && c <= 'F'.to_i64() { digit = c - ('A'.to_i64() - 10); }
+            if c >= 'a'.to_i64() && c <= 'f'.to_i64() { digit = c - ('a'.to_i64() - 10); }
             if digit < 0 { self.failure = "expected four hexadecimal digits"; return 0; }
             self.cursor = self.cursor + 1;
             value = value * 16 + digit;
@@ -85,33 +85,33 @@ class Parser {
         let mut start = self.cursor;
         while self.failure == "" {
             let c = self.peek();
-            if c < 32 { self.failure = "unterminated string or unescaped control"; return ""; }
-            if c == 34 {
+            if c < ' '.to_i64() { self.failure = "unterminated string or unescaped control"; return ""; }
+            if c == '"'.to_i64() {
                 parts.push(self.input.slice(start, self.cursor));
                 self.cursor = self.cursor + 1;
                 return parts.join("");
             }
-            if c == 92 {
+            if c == '\\'.to_i64() {
                 parts.push(self.input.slice(start, self.cursor));
                 self.cursor = self.cursor + 1;
                 let escaped = self.peek();
                 if escaped < 0 { self.failure = "unfinished escape"; return ""; }
                 self.cursor = self.cursor + 1;
-                if escaped == 34 { parts.push("\""); }
-                else if escaped == 92 { parts.push("\\"); }
-                else if escaped == 47 { parts.push("/"); }
-                else if escaped == 98 { parts.push(text::from_scalar(8)); }
-                else if escaped == 102 { parts.push(text::from_scalar(12)); }
-                else if escaped == 110 { parts.push("\n"); }
-                else if escaped == 114 { parts.push("\r"); }
-                else if escaped == 116 { parts.push("\t"); }
-                else if escaped == 117 {
+                if escaped == '"'.to_i64() { parts.push("\""); }
+                else if escaped == '\\'.to_i64() { parts.push("\\"); }
+                else if escaped == '/'.to_i64() { parts.push("/"); }
+                else if escaped == 'b'.to_i64() { parts.push('\u{8}'.to_string()); }
+                else if escaped == 'f'.to_i64() { parts.push('\u{c}'.to_string()); }
+                else if escaped == 'n'.to_i64() { parts.push("\n"); }
+                else if escaped == 'r'.to_i64() { parts.push("\r"); }
+                else if escaped == 't'.to_i64() { parts.push("\t"); }
+                else if escaped == 'u'.to_i64() {
                     let mut scalar = self.hex4();
                     if self.failure != "" { return ""; }
                     if scalar >= 55296 && scalar <= 56319 {
-                        if self.peek() != 92 { self.failure = "expected low surrogate"; return ""; }
+                        if self.peek() != '\\'.to_i64() { self.failure = "expected low surrogate"; return ""; }
                         self.cursor = self.cursor + 1;
-                        if self.peek() != 117 { self.failure = "expected low surrogate"; return ""; }
+                        if self.peek() != 'u'.to_i64() { self.failure = "expected low surrogate"; return ""; }
                         self.cursor = self.cursor + 1;
                         let low = self.hex4();
                         if self.failure != "" { return ""; }
@@ -132,28 +132,28 @@ class Parser {
     }
     pub fn digits(self) {
         let mut c = self.peek();
-        if c < 48 || c > 57 { self.failure = "expected digit"; return; }
-        while c >= 48 && c <= 57 {
+        if c < '0'.to_i64() || c > '9'.to_i64() { self.failure = "expected digit"; return; }
+        while c >= '0'.to_i64() && c <= '9'.to_i64() {
             self.cursor = self.cursor + 1;
             c = self.peek();
         }
     }
     pub fn number(self) -> String {
         let start = self.cursor;
-        if self.peek() == 45 { self.cursor = self.cursor + 1; }
-        if self.peek() == 48 { self.cursor = self.cursor + 1; }
+        if self.peek() == '-'.to_i64() { self.cursor = self.cursor + 1; }
+        if self.peek() == '0'.to_i64() { self.cursor = self.cursor + 1; }
         else { self.digits(); }
         if self.failure != "" { return ""; }
-        if self.peek() == 46 {
+        if self.peek() == '.'.to_i64() {
             self.cursor = self.cursor + 1;
             self.digits();
         }
         if self.failure != "" { return ""; }
         let e = self.peek();
-        if e == 101 || e == 69 {
+        if e == 'e'.to_i64() || e == 'E'.to_i64() {
             self.cursor = self.cursor + 1;
             let sign = self.peek();
-            if sign == 43 || sign == 45 { self.cursor = self.cursor + 1; }
+            if sign == '+'.to_i64() || sign == '-'.to_i64() { self.cursor = self.cursor + 1; }
             self.digits();
         }
         return self.input.slice(start, self.cursor);
@@ -168,13 +168,13 @@ class Parser {
     }
     pub fn value(self) -> Value {
         let c = self.peek();
-        if c == 34 { return Value::String(self.string()); }
-        if c == 91 { self.cursor = self.cursor + 1; return Value::Array([]); }
-        if c == 123 { self.cursor = self.cursor + 1; return Value::Object([]); }
-        if c == 116 { self.literal("true"); return Value::Bool(true); }
-        if c == 102 { self.literal("false"); return Value::Bool(false); }
-        if c == 110 { self.literal("null"); return Value::Null; }
-        if c == 45 || (c >= 48 && c <= 57) { return Value::Number(self.number()); }
+        if c == '"'.to_i64() { return Value::String(self.string()); }
+        if c == '['.to_i64() { self.cursor = self.cursor + 1; return Value::Array([]); }
+        if c == '{'.to_i64() { self.cursor = self.cursor + 1; return Value::Object([]); }
+        if c == 't'.to_i64() { self.literal("true"); return Value::Bool(true); }
+        if c == 'f'.to_i64() { self.literal("false"); return Value::Bool(false); }
+        if c == 'n'.to_i64() { self.literal("null"); return Value::Null; }
+        if c == '-'.to_i64() || (c >= '0'.to_i64() && c <= '9'.to_i64()) { return Value::Number(self.number()); }
         self.failure = "expected JSON value";
         return Value::Null;
     }
@@ -188,22 +188,22 @@ class Parser {
             self.skip_space();
             let c = self.peek();
             let object = is_object(frame.value);
-            let mut close = 93;
-            if object { close = 125; }
+            let mut close = ']'.to_i64();
+            if object { close = '}'.to_i64(); }
             // 0: first member; 1: after comma; 2: after value.
             if c == close && frame.state != 1 {
                 self.cursor = self.cursor + 1;
                 stack.pop();
             } else if frame.state == 2 {
-                if c != 44 { self.failure = "expected comma or closing delimiter"; }
+                if c != ','.to_i64() { self.failure = "expected comma or closing delimiter"; }
                 else { self.cursor = self.cursor + 1; frame.state = 1; }
             } else {
                 if object {
-                    if c != 34 { self.failure = "expected object key"; }
+                    if c != '"'.to_i64() { self.failure = "expected object key"; }
                     else {
                         frame.key = self.string();
                         self.skip_space();
-                        if self.peek() != 58 { self.failure = "expected colon"; }
+                        if self.peek() != ':'.to_i64() { self.failure = "expected colon"; }
                         else { self.cursor = self.cursor + 1; }
                     }
                 }
@@ -248,10 +248,10 @@ fn quote(value: String, parts: &mut Array<String>) {
     let mut start = 0;
     for i in 0..value.len() {
         let c = value.byte_at(i);
-        if c < 32 || c == 34 || c == 92 {
+        if c < ' '.to_i64() || c == '"'.to_i64() || c == '\\'.to_i64() {
             parts.push(value.slice(start, i));
-            if c == 34 { parts.push("\\\""); }
-            else if c == 92 { parts.push("\\\\"); }
+            if c == '"'.to_i64() { parts.push("\\\""); }
+            else if c == '\\'.to_i64() { parts.push("\\\\"); }
             else {
                 let digits = "0123456789abcdef";
                 parts.push("\\u00");

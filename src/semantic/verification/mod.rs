@@ -407,6 +407,24 @@ fn verify_with_data(
         .as_ref()
         .map(|w| w.imports(program, data.targets))
         .unwrap_or_default();
+    // Provider summaries can use a scalar Option internally even when their
+    // signature returns bool. Register each imported shape once, before SMT.
+    let mut augmented;
+    let data = if imported
+        .iter()
+        .flat_map(|e| &e.scalar_options)
+        .any(|ty| !data.constructors.contains_key(ty))
+    {
+        augmented = data.clone();
+        augmented.include_scalar_options(
+            imported
+                .iter()
+                .flat_map(|e| e.scalar_options.iter().cloned()),
+        );
+        &augmented
+    } else {
+        data
+    };
     let imported_len = imported.len();
     let functions: Vec<_> = imported
         .iter()
@@ -744,6 +762,7 @@ impl ProofContext<'_> {
                 .iter()
                 .map(|(name, _)| (*name).to_owned())
                 .collect(),
+            data,
         );
         semantic_digests[id] = exported_digest;
         if summary.dependencies != edges[id] {
