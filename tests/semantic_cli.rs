@@ -2372,9 +2372,8 @@ fn suspension_evidence_preserves_await_sites_alongside_locks() {
                 );
                 for explain in [false, true] {
                     let mut args = args.clone();
-                    if explain {
-                        args.push("--explain");
-                    }
+                    // `--all` lifts caps only inside a detail mode.
+                    args.push(if explain { "--explain" } else { "--verbose" });
                     let out = f.run(&args);
                     assert!(out.status.success());
                     let text = String::from_utf8(out.stdout).unwrap();
@@ -2395,7 +2394,7 @@ fn suspension_evidence_all_preserves_large_await_loop_body() {
         let waits = "    sleep(0);\n".repeat(n);
         fs::write(f.0.join("src/main.wi"), format!("fn watch(m: Mutex<i64>) {{\n  let mut i = 0;\n  while i < 1 {{\n    lock m as v {{ }}\n{waits}    i += 1;\n  }}\n}}\nfn main() {{}}\n")).unwrap();
         for all in [false, true] {
-            let mut args = vec!["effects", "main::watch"];
+            let mut args = vec!["effects", "main::watch", "--verbose"];
             if all {
                 args.push("--all");
             }
@@ -3775,7 +3774,12 @@ fn lambda_human_anchors_and_legacy_selectors_round_trip() {
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("Symbol: src/main.wi:3:13"), "{text}");
         if command == "effects" {
-            // The lambda's effects come from the body it calls.
+            // The lambda's effects come from the body it calls; the concise
+            // default omits evidence chains, so ask for them.
+            let output = f.run(&[command, legacy, "--verbose"]);
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.contains("Symbol: src/main.wi:3:13"), "{text}");
             assert!(text.contains("via=main::leaf"), "{text}");
         }
     }
@@ -8487,9 +8491,8 @@ fn inherited_method_effects_show_override_witness_chain() {
     assert_eq!(allocation["call_chain"], serde_json::json!(ids), "{value}");
     for explain in [false, true] {
         let mut args = vec!["effects", "main::Metered::charge"];
-        if explain {
-            args.push("--explain");
-        }
+        // The concise default omits evidence chains.
+        args.push(if explain { "--explain" } else { "--verbose" });
         let output = f.run(&args);
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
@@ -8902,9 +8905,8 @@ fn dispatch_effects_unresolved_names_and_positions() {
         for explain in [false, true] {
             let selector = format!("main::{name}");
             let mut args = vec!["effects", &selector];
-            if explain {
-                args.push("--explain");
-            }
+            // The concise default omits unknown-reason details.
+            args.push(if explain { "--explain" } else { "--verbose" });
             let value = f.json(&args, 1);
             for effect in value["result"]["effects"].as_array().unwrap() {
                 let reason = effect["unknown_reasons"]
@@ -9455,9 +9457,8 @@ fn effect_consistency_status_matches_unknown_reasons_in_all_formats() {
         for explain in [false, true] {
             for format in ["json", "ndjson", "human"] {
                 let mut args = vec!["effects", selector.as_str(), "--format", format];
-                if explain {
-                    args.push("--explain");
-                }
+                // The concise default omits unknown-reason details.
+                args.push(if explain { "--explain" } else { "--verbose" });
                 let output = f.run(&args);
                 assert_eq!(
                     output.status.code(),

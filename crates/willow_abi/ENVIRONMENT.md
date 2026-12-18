@@ -40,6 +40,11 @@ settings are specified in [TUNING.md](TUNING.md).
 | `WILLOW_PANIC_SNAPSHOT_REUSE` | Panic snapshot reuse |
 | `WILLOW_PANIC_EFFECTS` | Panic effect optimization |
 | `WILLOW_QUERY_CACHE` | Persistent compiler cache with automatic admission by default; `0` disables, `1` explicitly selects incremental reuse |
+| `WILLOW_CODEGEN_CACHE` | Per-function machine-code reuse for builds; `0` disables |
+| `WILLOW_CODEGEN_CACHE_DIR` | Machine-code cache storage root |
+| `WILLOW_COMPILER_OWNER` | Resident compiler daemon; `0` disables |
+| `WILLOW_DAEMON_IDLE_SECONDS` | Daemon idle timeout (default 30 minutes) |
+| `WILLOW_DAEMON_MEMORY_MB` | Shared daemon resident memory target in MiB (default 1024) |
 | `WILLOW_VERIFICATION_TIMEOUT_MS` | Solver time budget |
 | `WILLOW_VERIFICATION_RLIMIT` | Solver resource budget |
 

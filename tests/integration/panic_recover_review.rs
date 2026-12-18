@@ -86,9 +86,8 @@ fn main() {
                         Some(_) => println("lambda-stole"),
                         None => println("lambda-none")
                     }
-                    return 0;
                 };
-                let _ = probe();
+                probe();
                 println("outer:" + info.message);
             },
             None => {}

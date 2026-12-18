@@ -315,9 +315,10 @@ fn gc_region_01_runtime_old_allocations_expose_region_metadata() {
     let src = r#"
 import std::collections::Array;
 fn main() {
-    // Array literals start young; two minor collections
-    // tenure this one into an old region.
-    let xs: Array<i64> = [];
+    // A mutated array is heap-allocated (constant literals become static
+    // data) and starts young; two minor collections tenure it.
+    let mut xs: Array<i64> = [];
+    xs.push(7);
     gc_minor_collect();
     gc_minor_collect();
     println(xs.len());
@@ -328,7 +329,7 @@ fn main() {
 "#;
     let (out, ok) = compile_and_run(src);
     assert!(ok, "old-region metadata program failed");
-    assert_eq!(out, "0\ntrue\ntrue\ntrue\n");
+    assert_eq!(out, "1\ntrue\ntrue\ntrue\n");
 }
 
 #[test]

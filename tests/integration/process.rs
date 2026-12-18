@@ -306,6 +306,13 @@ pub(crate) fn wait_with_timeout(mut child: TestChild, timeout: Duration) -> (Out
 
 #[cfg(test)]
 mod tests {
+    /// Test binaries mount this module at different paths (`support::process`
+    /// or `process`), so a self-spawned fixture filter follows the actual one.
+    fn fixture_name(test: &str) -> String {
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+        format!("{module}::{test}")
+    }
     use super::*;
     use std::net::{TcpListener, TcpStream};
 
@@ -327,7 +334,7 @@ mod tests {
             // Deliberately inherit the parent's group/job and both output pipes.
             let mut descendant = Command::new(std::env::current_exe().unwrap())
                 .args([
-                    "support::process::tests::process_tree_fixture",
+                    fixture_name("process_tree_fixture").as_str(),
                     "--exact",
                     "--nocapture",
                 ])
@@ -368,7 +375,7 @@ mod tests {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
-                "support::process::tests::process_tree_fixture",
+                fixture_name("process_tree_fixture").as_str(),
                 "--exact",
                 "--nocapture",
             ])
@@ -453,7 +460,7 @@ mod tests {
                     diagnostic.contains(&format!("phase={phase}")),
                     "{diagnostic}"
                 );
-                assert!(diagnostic.contains("test=support::process::tests::"));
+                assert!(diagnostic.contains(&format!("test={}", fixture_name(""))));
                 assert!(diagnostic.contains("timed_out=true"));
             } else {
                 assert!(output.status.success());
@@ -515,7 +522,7 @@ mod tests {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "support::process::tests::stdio_fixture",
+                fixture_name("stdio_fixture").as_str(),
                 "--nocapture",
             ])
             .env("WILLOW_STDIO_FIXTURE", "1")

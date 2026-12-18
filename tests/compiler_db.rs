@@ -43,7 +43,9 @@ impl Project {
             .env("WILLOW_QUERY_STATS", "1")
             // Counts describe one cold build; the persistent query cache
             // would let a repeated build reuse the first one's results.
-            .env("WILLOW_QUERY_CACHE", "0");
+            .env("WILLOW_QUERY_CACHE", "0")
+            // Machine-code reuse would likewise change a repeated build.
+            .env("WILLOW_CODEGEN_CACHE", "0");
         command
     }
 
@@ -485,6 +487,7 @@ fn records(report: &str) -> Vec<String> {
             "[lir]",
             "[panic-effects]",
             "[query-stats]",
+            "[codegen-cache]",
             "compiled ",
             "Error:",
         ]

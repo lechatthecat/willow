@@ -2257,7 +2257,11 @@ fn loan_intervals(
                     })
             })
             .filter(|end| *end > start && task_counts[&task] == 1)
+            // A recovered panic can skip an explicit join.
+            .filter(|end| *end <= loan.recovery_exit)
             .or_else(|| {
+                // Shared-array cleanup drains the task when its scope exits,
+                // on every path, including a recovered panic.
                 loan.shared
                     .then(|| {
                         loan.region
@@ -2265,7 +2269,6 @@ fn loan_intervals(
                     })
                     .flatten()
             })
-            .filter(|end| *end <= loan.recovery_exit)
             .unwrap_or(usize::MAX);
         let reason = if state.graph.locks[value].is_some() {
             Some(OwnershipReason::LoanProtected)
