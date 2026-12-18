@@ -587,6 +587,8 @@ fn project_query_cache_location_and_overrides() {
             .current_dir(&root)
             .args(args)
             .env_remove("WILLOW_QUERY_CACHE_DIR")
+            // This covers the on-disk cache location, not the resident compiler.
+            .env("WILLOW_COMPILER_OWNER", "0")
             .env("WILLOW_QUERY_CACHE", if disabled { "0" } else { "1" })
             .env("WILLOW_QUERY_CACHE_STATS", "1");
         if let Some(dir) = override_dir {
@@ -605,16 +607,26 @@ fn project_query_cache_location_and_overrides() {
     assert!(!root.join("target").exists());
     run(&["check", "."], None, false);
     let cache = root.join("target/willow-query-cache");
-    let files: Vec<_> = fs::read_dir(&cache)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].extension().unwrap(), "cache");
+    // The location holds the analysis cache beside the completed-check records.
+    let analysis = |dir: &std::path::Path| {
+        let path = dir.join("analysis.cache");
+        assert!(path.is_file(), "{}", path.display());
+        path
+    };
+    let listing = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        let mut paths: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let file = analysis(&cache);
     assert!(!root.join("src/target").exists());
+    let before = listing(&cache);
     let warm = run(&["check", root.to_str().unwrap()], None, false);
-    assert!(String::from_utf8_lossy(&warm.stderr).contains("\"loaded\":true"));
-    assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+    assert!(String::from_utf8_lossy(&warm.stderr).contains("\"completed_check\":true"));
+    assert_eq!(listing(&cache), before);
     // The scaffold's ignore rule works in an actual repository.
     assert!(
         Command::new("git")
@@ -627,7 +639,7 @@ fn project_query_cache_location_and_overrides() {
     assert!(
         Command::new("git")
             .args(["check-ignore", "--quiet"])
-            .arg(&files[0])
+            .arg(&file)
             .current_dir(&root)
             .status()
             .unwrap()
@@ -635,15 +647,10 @@ fn project_query_cache_location_and_overrides() {
     );
     let external = f.0.join("external-cache");
     run(&["check", "."], Some(&external), false);
-    assert_eq!(fs::read_dir(&external).unwrap().count(), 1);
+    analysis(&external);
     // Standalone source mode retains its source-relative cache location.
     run(&["check", "src/main.wi"], None, false);
-    assert_eq!(
-        fs::read_dir(root.join("src/target/willow-query-cache"))
-            .unwrap()
-            .count(),
-        1
-    );
+    analysis(&root.join("src/target/willow-query-cache"));
     // Legacy manifests also carry the explicitly selected project directory.
     fs::write(
         root.join("project.toml"),
@@ -653,7 +660,7 @@ fn project_query_cache_location_and_overrides() {
     fs::remove_dir_all(root.join("src/target")).unwrap();
     fs::remove_dir_all(&cache).unwrap();
     run(&["check", "."], None, false);
-    assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+    analysis(&cache);
     assert!(!root.join("src/target").exists());
 }
 
