@@ -276,9 +276,20 @@ impl Snapshot {
             .next()
             .expect("source resolution verified exactly one candidate"))
     }
+    /// All query shapes identify the same immutable workspace. The full
+    /// snapshot checksum remains valid for consumers of serialized snapshots.
+    pub fn workspace_revision(&self) -> Result<String> {
+        super::effect_cache::resident::Revision::new(self)?.value()
+    }
+    pub(crate) fn matches_revision(&self, revision: &str) -> Result<bool> {
+        Ok(revision == self.revision || revision == self.workspace_revision()?)
+    }
     pub fn check_revision(&self, revision: Option<&str>) -> Result<()> {
         ensure!(
-            revision.is_none_or(|r| r == self.revision),
+            match revision {
+                None => true,
+                Some(r) => self.matches_revision(r)?,
+            },
             "stale workspace revision"
         );
         Ok(())
@@ -381,7 +392,7 @@ impl Snapshot {
             rust_dependencies,
             dependency_boundary,
             external_dependencies,
-            revision: self.revision.clone(),
+            revision: self.workspace_revision()?,
             nodes,
             truncated,
             unknown,

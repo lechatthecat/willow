@@ -57,7 +57,7 @@ pub(crate) struct SyntheticName {
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct NameMetadata {
-    names: HashMap<String, SyntheticName>,
+    names: im::HashMap<String, SyntheticName>,
 }
 
 #[derive(Clone, Copy)]

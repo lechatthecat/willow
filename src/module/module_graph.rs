@@ -101,6 +101,28 @@ pub struct ModuleGraph {
 }
 
 impl ModuleGraph {
+    /// After structural checking only the indexed modules and immutable body
+    /// pack are needed. A structural edit always builds a fresh graph.
+    pub(crate) fn freeze_body_inputs(&mut self) {
+        let mut graph = Self {
+            files: std::mem::take(&mut self.files),
+            artifacts: self.artifacts.take(),
+            ..Self::default()
+        };
+        if let Some(pack) = &mut graph.artifacts {
+            pack.freeze_body_inputs();
+        }
+        for file in &mut graph.files {
+            let program = &mut file.program;
+            // Reference class names live in the immutable dependency index.
+            program.items = Vec::new();
+            program.imports = Vec::new();
+            program.type_uses = Vec::new();
+            program.instantiation_types = Vec::new();
+        }
+        *self = graph;
+    }
+
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,

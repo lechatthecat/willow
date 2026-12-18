@@ -10,9 +10,12 @@
 //! before it is ordered before each of them, and each of them is ordered before
 //! anything taken under it. Nesting two such locks of one type is then a cycle,
 //! while a parent reached before its differently typed child is ordered.
+mod resident;
 use crate::id_collections::IdMap;
+use crate::module::UnitId;
 use crate::parser::ast::ExprKind;
 use crate::semantic::builtin_constructors::BuiltinConstructor;
+pub(crate) use resident::{Aliases, Candidate};
 use std::collections::{HashMap, HashSet};
 
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
@@ -23,7 +26,9 @@ use crate::semantic::ids::{FunctionId, TypeId};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Class {
-    Allocation(ExprId),
+    // Function-local constructor slots. Aliases copy this identity. A
+    // replacement re-resolves every use against its current bindings.
+    Allocation(FunctionId, usize, Option<Type>),
     Global(Span),
     Type(Type),
 }
@@ -35,9 +40,11 @@ struct Identity {
     same: Option<Span>,
 }
 
-#[derive(Default, Clone)]
-struct Graph {
-    edges: Vec<Vec<(usize, Span)>>,
+#[derive(Clone)]
+struct Graph<S = Span> {
+    // Calls and nested acquisitions from a held class, by enclosing body.
+    held: HashMap<usize, Vec<(usize, usize)>>,
+    edges: Vec<Vec<(usize, S)>>,
     locks: Vec<bool>,
     #[cfg(test)]
     operations: std::cell::Cell<usize>,
@@ -53,7 +60,66 @@ struct TypeClasses {
     known: HashMap<usize, usize>,
 }
 
+impl<S> Default for Graph<S> {
+    fn default() -> Self {
+        Self {
+            held: HashMap::new(),
+            edges: Vec::new(),
+            locks: Vec::new(),
+            #[cfg(test)]
+            operations: std::cell::Cell::new(0),
+        }
+    }
+}
+
 impl Graph {
+    fn held_edge(&mut self, owner: usize, from: usize, to: usize, span: Span) {
+        self.held
+            .entry(owner)
+            .or_default()
+            .push((from, self.edges[from].len()));
+        self.edge(from, to, span);
+    }
+
+    #[cfg(test)]
+    fn diagnostics(&self, classes: &TypeClasses) -> Vec<Diagnostic> {
+        self.diagnostics_with(classes, |span| span)
+    }
+}
+
+impl Class {
+    fn shared(&self) -> bool {
+        !matches!(self, Self::Allocation(..))
+    }
+}
+
+impl<S: Copy> Graph<S> {
+    /// Both the complete build and a closed slice use the same alias
+    /// semantics. The latter already interns equal classes on insertion.
+    fn expand_aliases(
+        &mut self,
+        shared: &HashMap<Class, usize>,
+        mut typed: HashMap<Type, Vec<usize>>,
+        root: impl Fn(usize) -> usize,
+        dummy: S,
+    ) -> TypeClasses {
+        let mut classes = TypeClasses::default();
+        // Opaque parameters remain opaque even when this slice contains
+        // no known member. The class itself carries the diagnostic cause.
+        for (alias, &class) in shared {
+            if let Class::Type(key) = alias {
+                let nodes = typed.remove(key).unwrap_or_default();
+                self.stand_for(
+                    root(class),
+                    nodes.into_iter().map(&root),
+                    &mut classes,
+                    dummy,
+                );
+            }
+        }
+        classes
+    }
+
     /// Let `class` stand for each of `locks` in O(locks), with no edge product:
     /// `class` keeps its incoming edges, a new node takes its outgoing ones, and
     /// every member sits between the two. Members stay unordered between
@@ -63,15 +129,16 @@ impl Graph {
         class: usize,
         locks: impl Iterator<Item = usize>,
         classes: &mut TypeClasses,
+        dummy: S,
     ) {
         let after = self.node(false);
         classes.sides.insert(class, class);
         classes.sides.insert(after, class);
         self.edges[after] = std::mem::take(&mut self.edges[class]);
-        self.edge(class, after, Span::dummy());
+        self.edge(class, after, dummy);
         for lock in locks.filter(|&lock| lock != class) {
-            self.edge(class, lock, Span::dummy());
-            self.edge(lock, after, Span::dummy());
+            self.edge(class, lock, dummy);
+            self.edge(lock, after, dummy);
             classes.known.insert(lock, class);
         }
     }
@@ -83,12 +150,16 @@ impl Graph {
         result
     }
 
-    fn edge(&mut self, from: usize, to: usize, span: Span) {
+    fn edge(&mut self, from: usize, to: usize, span: S) {
         self.edges[from].push((to, span));
     }
 
     /// Iterative Kosaraju, O(V + E) time and storage, without native recursion.
-    fn diagnostics(&self, classes: &TypeClasses) -> Vec<Diagnostic> {
+    fn diagnostics_with(
+        &self,
+        classes: &TypeClasses,
+        locate: impl Fn(S) -> Span,
+    ) -> Vec<Diagnostic> {
         let n = self.edges.len();
         let mut reverse = vec![Vec::new(); n];
         for (from, targets) in self.edges.iter().enumerate() {
@@ -176,7 +247,10 @@ impl Graph {
                     {
                         self.operations.set(self.operations.get() + 1);
                     }
-                    if components[to] == id && span != Span::dummy() {
+                    if components[to] == id
+                        && let span = locate(span)
+                        && span != Span::dummy()
+                    {
                         spans.push(span);
                     }
                 }
@@ -250,14 +324,28 @@ struct Analysis<'a> {
     dispatch: HashMap<FunctionId, usize>,
     value_calls: HashMap<Span, usize>,
     classes: HashMap<Class, usize>,
-    globals: HashMap<(String, String), Identity>,
+    globals: Globals,
     opaque: usize,
     diagnostics: Vec<Diagnostic>,
     external: HashMap<FunctionId, usize>,
 }
 
+/// Retained field identity is declaration evidence. A body region
+/// doesn't repeat the class fields when checking a new acquisition.
+#[derive(Clone, Default)]
+pub(crate) struct Globals(Option<std::sync::Arc<HashMap<(String, String), Span>>>);
+impl Globals {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
 impl Analysis<'_> {
-    fn identity(&self, expr: &Expr, locals: &HashMap<String, Identity>) -> Identity {
+    fn identity(
+        &self,
+        expr: &Expr,
+        locals: &HashMap<String, Identity>,
+        allocation: impl FnOnce() -> Class,
+    ) -> Identity {
         match expr {
             Expr {
                 kind: ExprKind::Var { name },
@@ -268,8 +356,13 @@ impl Analysis<'_> {
                 ..
             } => self
                 .globals
-                .get(&(field.class.clone(), field.field.clone()))
-                .cloned()
+                .0
+                .as_ref()
+                .and_then(|fields| fields.get(&(field.class.clone(), field.field.clone())))
+                .map(|&span| Identity {
+                    class: Some(Class::Global(span)),
+                    same: Some(span),
+                })
                 .unwrap_or_default(),
             Expr {
                 kind: ExprKind::StaticCall { data: call },
@@ -278,7 +371,7 @@ impl Analysis<'_> {
                 .is_some_and(BuiltinConstructor::scheduler_lock) =>
             {
                 Identity {
-                    class: Some(Class::Allocation(expr.id())),
+                    class: Some(allocation()),
                     same: Some(expr.span()),
                 }
             }
@@ -295,8 +388,9 @@ impl Analysis<'_> {
         target: &Expr,
         locals: &HashMap<String, Identity>,
         generics: &HashSet<&str>,
+        allocation: impl FnOnce() -> Class,
     ) -> (Identity, Option<Type>) {
-        let mut identity = self.identity(target, locals);
+        let mut identity = self.identity(target, locals, allocation);
         let Some(ty) = self.types.get(&target.id()) else {
             // Generic templates are not typed here, so a known lock in one
             // could not join its type's order.
@@ -311,7 +405,11 @@ impl Analysis<'_> {
             Some(key) if identity.class.is_none() => {
                 identity.class = Some(Class::Type(key.clone()));
             }
-            Some(_) => {}
+            Some(key) => {
+                if let Some(Class::Allocation(_, _, ty)) = &mut identity.class {
+                    *ty = Some(key.clone());
+                }
+            }
         }
         (identity, key)
     }
@@ -421,7 +519,13 @@ impl Analysis<'_> {
             .with_help("acquire possibly aliasing locks together; acquiring the same lock twice is never allowed"));
     }
 
-    fn body(&mut self, owner: usize, body: &Block, params: &[Param], generics: &HashSet<&str>) {
+    fn body(&mut self, id: FunctionId, body: &Block, params: &[Param], generics: &HashSet<&str>) {
+        let owner = self.functions[&id];
+        let mut slot = 0;
+        let mut allocation = || {
+            slot += 1;
+            Class::Allocation(id, slot, None)
+        };
         let mut locals = HashMap::new();
         for parameter in params {
             locals.insert(
@@ -462,7 +566,7 @@ impl Analysis<'_> {
                     let value = if binding.mutable {
                         Identity::default()
                     } else {
-                        self.identity(&binding.init, &locals)
+                        self.identity(&binding.init, &locals, &mut allocation)
                     };
                     locals.insert(binding.name.clone(), value);
                 }
@@ -480,7 +584,7 @@ impl Analysis<'_> {
                             .cloned()
                             .expect("the match guard verified a nonempty held-lock stack");
                         for node in nodes {
-                            self.graph.edge(node, callee, expr.span());
+                            self.graph.held_edge(owner, node, callee, expr.span());
                         }
                     }
                 }
@@ -508,7 +612,7 @@ impl Analysis<'_> {
                                         && let Some((nodes, ..)) = held.last().cloned()
                                     {
                                         for node in nodes {
-                                            self.graph.edge(node, callee, expr.span());
+                                            self.graph.held_edge(owner, node, callee, expr.span());
                                         }
                                     }
                                 }
@@ -518,7 +622,9 @@ impl Analysis<'_> {
                     }
                     let identities: Vec<_> = targets
                         .iter()
-                        .map(|(target, _)| self.target_identity(target, &locals, generics))
+                        .map(|(target, _)| {
+                            self.target_identity(target, &locals, generics, &mut allocation)
+                        })
                         .collect();
                     let mut duplicates = HashSet::new();
                     for ((identity, _), &(_, span)) in identities.iter().zip(&targets) {
@@ -563,7 +669,7 @@ impl Analysis<'_> {
                         // transitively. Never repeat the entire held prefix.
                         for &from in &outer {
                             for &to in &nodes {
-                                self.graph.edge(from, to, lock.header_span());
+                                self.graph.held_edge(owner, from, to, lock.header_span());
                             }
                         }
                     }
@@ -610,6 +716,7 @@ pub(crate) fn collect(
     identity: &dyn Fn(&str) -> String,
     calls: &CallGraph,
     resolved_calls: &IdMap<ExprId, Option<FunctionId>>,
+    globals: Globals,
 ) -> Inputs {
     let mut graph = Graph::default();
     let opaque = graph.node(false);
@@ -623,7 +730,7 @@ pub(crate) fn collect(
         dispatch: HashMap::new(),
         value_calls: HashMap::new(),
         classes: HashMap::new(),
-        globals: HashMap::new(),
+        globals,
         opaque,
         diagnostics: Vec::new(),
         external: HashMap::new(),
@@ -646,12 +753,20 @@ pub(crate) fn collect(
             Item::Class(class) => {
                 for field in &class.fields {
                     if field.is_static() && !field.is_mut() && field.initializer.as_ref().is_some_and(|expr| matches!(expr, Expr { kind: ExprKind::StaticCall { data: call },   .. } if BuiltinConstructor::resolve(&call.class, &call.method).is_some_and(BuiltinConstructor::scheduler_lock))) {
-                        analysis.globals.insert((class.name.clone(), field.name.clone()), Identity {
-                            class: Some(Class::Global(field.span)), same: Some(field.span),
-                        });
+                        std::sync::Arc::make_mut(analysis.globals.0.get_or_insert_with(Default::default)).insert((class.name.clone(),field.name.clone()),field.span);
                     }
                 }
                 for method in &class.methods {
+                    if method.is_default_injected {
+                        // The dispatch edge leads to the checked default. Register
+                        // the receiver but never analyze a second untyped copy.
+                        let id = FunctionId::method(TypeId::local(&class.name), &method.name);
+                        analysis
+                            .functions
+                            .entry(id)
+                            .or_insert_with(|| analysis.graph.node(false));
+                        continue;
+                    }
                     bodies.push(LockBody {
                         id: FunctionId::method(TypeId::local(&class.name), &method.name),
                         body: &method.body,
@@ -666,6 +781,18 @@ pub(crate) fn collect(
                         params: constructor.params.as_slice(),
                         generics: class.type_params.iter().map(String::as_str).collect(),
                     });
+                }
+            }
+            Item::Interface(i) if i.type_params.is_empty() => {
+                for m in &i.methods {
+                    if let Some(body) = &m.default_body {
+                        bodies.push(LockBody {
+                            id: super::interface_default_effect_id(&i.name, &m.name),
+                            body,
+                            params: &m.params,
+                            generics: HashSet::new(),
+                        });
+                    }
                 }
             }
             Item::Interface(_) | Item::Enum(_) => {}
@@ -754,10 +881,12 @@ pub(crate) fn collect(
         generics,
     } in bodies
     {
-        let owner = analysis.functions[&id];
-        analysis.body(owner, body, params, &generics);
+        analysis.body(id, body, params, &generics);
     }
     Inputs {
+        globals: analysis.globals,
+        index: AcquisitionIndex::default(),
+        anchors: HashMap::new(),
         graph: analysis.graph,
         functions: analysis.functions,
         classes: analysis.classes,
@@ -767,9 +896,43 @@ pub(crate) fn collect(
     }
 }
 
-/// Owned session-local facts; no borrowed syntax and no persistent stale proof.
-#[derive(Clone)]
+type Anchor = (FunctionId, Span);
+
+/// Candidate edges, applied only after a successful check.
+pub(crate) struct CallPatch {
+    origin: (FunctionId, Span),
+    root: usize,
+    edges: Vec<(usize, Span)>,
+    held: Vec<(usize, usize, Span)>,
+    added: Vec<usize>,
+    classes: Vec<(Class, Option<Type>)>,
+    functions: Vec<FunctionId>,
+    external: Vec<FunctionId>,
+    retire: Vec<FunctionId>,
+}
+
+#[derive(Default, Clone)]
+struct AcquisitionIndex {
+    // Edgeless units retain declaration membership without allocating an
+    // adjacency list and a reverse index entry for every dormant function.
+    dormant: HashSet<FunctionId>,
+    vacant: Vec<usize>,
+    // A false bit proves a node has no path to a lock. A true bit
+    // merely requests an exact traversal, never a diagnostic.
+    possible: Vec<bool>,
+    reverse: HashMap<usize, HashSet<usize>>,
+    external: HashMap<usize, FunctionId>,
+    // The inverse slot lets retirement move the last edge in constant time.
+    held: HashMap<(usize, usize), (usize, usize)>,
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct Inputs {
+    pub(crate) globals: Globals,
+    // Unedited edges retain cold coordinates. Edited ones are anchored at
+    // the function position when they were last recorded.
+    anchors: HashMap<usize, (FunctionId, Span)>,
+    index: AcquisitionIndex,
     graph: Graph,
     functions: HashMap<FunctionId, usize>,
     classes: HashMap<Class, usize>,
@@ -778,12 +941,404 @@ pub(crate) struct Inputs {
     diagnostics: Vec<Diagnostic>,
 }
 
+impl Inputs {
+    // A callable which cannot reach an acquisition cannot close a lock
+    // cycle. Treat external nodes conservatively, including cross-unit calls.
+    pub(crate) fn index_acquisitions(&mut self, unit: UnitId, aliases: &mut Aliases) {
+        let mut marked = self.graph.locks.clone();
+        marked[0] = true;
+        for &node in self.external.values() {
+            marked[node] = true;
+        }
+        let mut reverse = vec![Vec::new(); marked.len()];
+        for (from, edges) in self.graph.edges.iter().enumerate() {
+            for &(to, _) in edges {
+                reverse[to].push(from);
+            }
+        }
+        let mut pending: Vec<_> = (0..marked.len()).filter(|&node| marked[node]).collect();
+        while let Some(node) = pending.pop() {
+            for &caller in &reverse[node] {
+                if !std::mem::replace(&mut marked[caller], true) {
+                    pending.push(caller);
+                }
+            }
+        }
+        for (&owner, slots) in &self.graph.held {
+            for (offset, &slot) in slots.iter().enumerate() {
+                self.index.held.insert(slot, (owner, offset));
+            }
+        }
+        self.index.possible = marked;
+        self.index.external = self
+            .external
+            .iter()
+            .map(|(&id, &node)| (node, id))
+            .collect();
+        for (class, &node) in &self.classes {
+            aliases.insert((unit, node), class);
+            if !matches!(class, Class::Type(_))
+                && let Some(ty) = self.lock_types.get(&node)
+            {
+                for &caller in &reverse[node] {
+                    if !self.graph.locks[caller] {
+                        aliases.acquire((unit, caller), node, ty);
+                    }
+                }
+            }
+        }
+        for (node, callers) in reverse.into_iter().enumerate() {
+            if !self.index.possible[node] && !callers.is_empty() {
+                self.index
+                    .reverse
+                    .insert(node, callers.into_iter().collect());
+            }
+        }
+    }
+
+    pub(crate) fn apply_calls(
+        &mut self,
+        unit: UnitId,
+        aliases: &mut Aliases,
+        changes: &[CallPatch],
+    ) {
+        let mut pending = Vec::new();
+        let mut visits = 0;
+        for change in changes {
+            for (class, ty) in &change.classes {
+                let node = self.graph.node(true);
+                self.index.possible.push(true);
+                aliases.insert((unit, node), class);
+                self.classes.insert(class.clone(), node);
+                if let Some(ty) = ty {
+                    self.lock_types.insert(node, ty.clone());
+                }
+            }
+            for &id in &change.functions {
+                let node = self.index.vacant.pop().unwrap_or_else(|| {
+                    self.index.possible.push(false);
+                    self.graph.node(false)
+                });
+                self.index.dormant.remove(&id);
+                self.functions.insert(id, node);
+            }
+            for &id in &change.external {
+                let node = self.graph.node(false);
+                self.index.possible.push(true);
+                self.index.external.insert(node, id);
+                self.external.insert(id, node);
+            }
+            let from = change.root;
+            self.anchors.insert(from, change.origin);
+            for &(to, _) in &self.graph.edges[from] {
+                if let Some(ty) = self.lock_types.get(&to)
+                    && !matches!(aliases.shared.get(&(unit, to)), Some(Class::Type(_)))
+                {
+                    aliases.release((unit, from), to, ty);
+                }
+                if let Some(callers) = self.index.reverse.get_mut(&to) {
+                    callers.remove(&from);
+                    if callers.is_empty() {
+                        self.index.reverse.remove(&to);
+                    }
+                }
+            }
+            for &(to, _) in &change.edges {
+                if let Some(ty) = self.lock_types.get(&to)
+                    && !matches!(aliases.shared.get(&(unit, to)), Some(Class::Type(_)))
+                {
+                    aliases.acquire((unit, from), to, ty);
+                }
+                if !self.index.possible[to] {
+                    self.index.reverse.entry(to).or_default().insert(from);
+                } else if !self.index.possible[from] {
+                    pending.push(from);
+                }
+            }
+            visits += self.graph.edges[from].len() + change.edges.len() + change.held.len();
+            self.graph.edges[from].clone_from(&change.edges);
+            while let Some((source, slot)) = self.graph.held.get_mut(&from).and_then(Vec::pop) {
+                visits += 1;
+                self.index.held.remove(&(source, slot));
+                let adjacent = &mut self.graph.edges[source];
+                adjacent.swap_remove(slot);
+                if slot < adjacent.len() {
+                    let moved = self
+                        .index
+                        .held
+                        .remove(&(source, adjacent.len()))
+                        .expect("owned acquisition");
+                    self.graph
+                        .held
+                        .get_mut(&moved.0)
+                        .expect("acquisition owner")[moved.1] = (source, slot);
+                    self.index.held.insert((source, slot), moved);
+                }
+            }
+            self.graph.held.remove(&from);
+            for (offset, &(source, to, span)) in change.held.iter().enumerate() {
+                self.index
+                    .held
+                    .insert((source, self.graph.edges[source].len()), (from, offset));
+                self.graph.held_edge(from, source, to, span);
+            }
+        }
+        for id in changes.iter().flat_map(|c| &c.retire) {
+            if let Some(node) = self.functions.remove(id) {
+                self.anchors.remove(&node);
+                self.index.reverse.remove(&node);
+                self.index.possible[node] = false;
+                self.index.vacant.push(node);
+            }
+        }
+        // Removing an edge cannot invalidate a negative proof. Each node
+        // leaves the negative index at most once per declaration revision.
+        let mut nodes = changes.len();
+        while let Some(node) = pending.pop() {
+            if std::mem::replace(&mut self.index.possible[node], true) {
+                continue;
+            }
+            nodes += 1;
+            if let Some(callers) = self.index.reverse.remove(&node) {
+                visits += callers.len();
+                pending.extend(callers);
+            }
+        }
+        if nodes > 0 {
+            crate::query_stats::query_cache(|| {
+                serde_json::json!({"lock_proof_commit":{"nodes":nodes,"edges":visits}}).to_string()
+            });
+        }
+    }
+
+    pub(crate) fn has_held_calls(&self) -> bool {
+        !self.graph.held.is_empty() || !self.globals.is_empty()
+    }
+
+    // Replace the owned slice of each lock adjacency, preserving other owners.
+    pub(crate) fn stage_calls(
+        &self,
+        fragments: &[(&[FunctionId], Span, &Self)],
+        retired: &[FunctionId],
+    ) -> Option<Vec<CallPatch>> {
+        // Reserve the entire declaring unit before translating local graph
+        // numbers. A target external to one fragment may be another new
+        // instantiation in this same transaction.
+        let mut classes = Vec::new();
+        let mut allocated = HashMap::new();
+        let mut functions = Vec::new();
+        let mut declared = HashMap::new();
+        let mut external = Vec::new();
+        let mut imported = HashMap::new();
+        let mut next = self.graph.locks.len();
+        for &(_, _, fresh) in fragments {
+            for (key, &node) in &fresh.classes {
+                if !self.classes.contains_key(key) {
+                    allocated.entry(key).or_insert_with(|| {
+                        classes.push((key.clone(), fresh.lock_types.get(&node).cloned()));
+                        next += 1;
+                        next - 1
+                    });
+                }
+            }
+        }
+        // Becoming an open callback can introduce a signature bucket
+        // even when the concrete function inventory did not change.
+        fn with_bounds<'a>(
+            ids: &'a [FunctionId],
+            fresh: &'a Inputs,
+        ) -> impl Iterator<Item = &'a FunctionId> {
+            ids.iter().chain(fresh.functions.keys().filter(|id| {
+                matches!(
+                    id.synthetic_kind(),
+                    crate::qualified_name::SyntheticKind::Indirect { .. }
+                )
+            }))
+        }
+        let mut vacant = self.index.vacant.iter().rev().copied();
+        for &(ids, _, fresh) in fragments {
+            // A local helper outside the fragment looks external to the
+            // fragment. Its first reference needs a stable local slot too.
+            let local = fresh
+                .external
+                .keys()
+                .filter(|id| self.index.dormant.contains(*id));
+            for &id in with_bounds(ids, fresh)
+                .filter(|id| fresh.functions.contains_key(*id))
+                .chain(local)
+            {
+                if !self.functions.contains_key(&id) {
+                    declared.entry(id).or_insert_with(|| {
+                        functions.push(id);
+                        vacant.next().unwrap_or_else(|| {
+                            next += 1;
+                            next - 1
+                        })
+                    });
+                }
+            }
+        }
+        let mut patches = Vec::new();
+        for &(ids, origin, fresh) in fragments {
+            let mut mapped = HashMap::from([(0, 0)]);
+            for (key, &node) in &fresh.classes {
+                if let Some(&old) = self.classes.get(key).or_else(|| allocated.get(key)) {
+                    mapped.insert(node, old);
+                }
+            }
+            for (id, &node) in fresh.functions.iter().chain(&fresh.external) {
+                if let Some(&old) = declared
+                    .get(id)
+                    .or_else(|| self.functions.get(id))
+                    .or_else(|| self.external.get(id))
+                {
+                    mapped.insert(node, old);
+                } else if fresh.external.contains_key(id) {
+                    let slot = imported.entry(*id).or_insert_with(|| {
+                        external.push(*id);
+                        next += 1;
+                        next - 1
+                    });
+                    mapped.insert(node, *slot);
+                }
+            }
+            for &id in with_bounds(ids, fresh) {
+                if id.is_lambda() && !fresh.functions.contains_key(&id) {
+                    continue;
+                }
+                if let Some(mut patch) = self.stage_node(id, origin, fresh, &mapped)? {
+                    patch.origin.0 = ids[0];
+                    patches.push(patch);
+                }
+            }
+        }
+        for &id in retired {
+            if let Some(&root) = self.functions.get(&id).or_else(|| declared.get(&id)) {
+                patches.push(CallPatch {
+                    origin: (id, Span::dummy()),
+                    root,
+                    edges: vec![],
+                    held: vec![],
+                    classes: vec![],
+                    functions: vec![],
+                    external: vec![],
+                    added: vec![],
+                    retire: vec![id],
+                });
+            }
+        }
+        if let Some(first) = patches.first_mut() {
+            first.classes = classes;
+            first.functions = functions;
+            first.external = external;
+        }
+        Some(patches)
+    }
+
+    fn stage_node(
+        &self,
+        id: FunctionId,
+        origin: Span,
+        fresh: &Self,
+        mapped: &HashMap<usize, usize>,
+    ) -> Option<Option<CallPatch>> {
+        let new = *fresh.functions.get(&id)?;
+        let root = *mapped.get(&new)?;
+        let mut edges = Vec::new();
+        for &(node, span) in &fresh.graph.edges[new] {
+            edges.push((*mapped.get(&node)?, span));
+        }
+        let old = self
+            .graph
+            .edges
+            .get(root)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let held = self
+            .graph
+            .held
+            .get(&root)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let sites = fresh
+            .graph
+            .held
+            .get(&new)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut changes = Vec::new();
+        for &(source, index) in sites {
+            let (to, span) = fresh.graph.edges[source][index];
+            let from = *mapped.get(&source)?;
+            // Dispatch and value-call nodes are anonymous in the local
+            // graph. Expand their actual targets, never a previous site's
+            // positional target, when replacing an acquisition.
+            if !fresh.graph.locks[to] && !mapped.contains_key(&to) {
+                for &(target, _) in &fresh.graph.edges[to] {
+                    changes.push((from, *mapped.get(&target)?, span));
+                }
+                continue;
+            }
+            changes.push((from, *mapped.get(&to)?, span));
+        }
+        if self.functions.contains_key(&id) && held.is_empty() && changes.is_empty() && old == edges
+        {
+            return Some(None);
+        }
+        let old_targets: HashSet<_> = old.iter().map(|e| e.0).collect();
+        let new_targets: HashSet<_> = edges.iter().map(|e| e.0).collect();
+        let mut added: Vec<_> = new_targets.difference(&old_targets).copied().collect();
+        let prior: HashSet<_> = held
+            .iter()
+            .map(|&(from, slot)| (from, self.graph.edges[from][slot].0))
+            .collect();
+        added.extend(
+            changes
+                .iter()
+                .filter_map(|&(from, to, _)| (!prior.contains(&(from, to))).then_some(to)),
+        );
+        Some(Some(CallPatch {
+            origin: (id, origin),
+            root,
+            edges,
+            held: changes,
+            classes: Vec::new(),
+            functions: Vec::new(),
+            external: Vec::new(),
+            retire: Vec::new(),
+            added,
+        }))
+    }
+
+    pub(crate) fn empty_declarations(&self) -> Option<HashSet<FunctionId>> {
+        (self.classes.is_empty()
+            && self.globals.is_empty()
+            && self.graph.edges.iter().all(Vec::is_empty)
+            && self.diagnostics.is_empty())
+        .then(|| self.functions.keys().copied().collect())
+    }
+
+    pub(crate) fn edgeless(dormant: HashSet<FunctionId>) -> Self {
+        let mut facts = Self::default();
+        // Node zero is reserved for opaque calls in every fragment.
+        facts.graph.node(false);
+        facts.index.possible.push(true);
+        facts.index.dormant = dormant;
+        facts
+    }
+
+    pub(crate) fn local_errors(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+}
+
 /// Resolve cross-unit source callables using the compiler's canonical import
 /// map. Async callees intentionally contribute no same-stack acquisition edge.
 pub(crate) fn analyze_all(
     units: Vec<(crate::module::UnitId, Inputs)>,
     resolve: impl Fn(crate::module::UnitId, FunctionId) -> Option<(crate::module::UnitId, FunctionId)>,
 ) -> Vec<Diagnostic> {
+    let dummy = Span::dummy();
     let mut graph = Graph::default();
     let mut functions = HashMap::new();
     let mut parts = Vec::new();
@@ -797,6 +1352,11 @@ pub(crate) fn analyze_all(
             functions.insert((unit, id), offset + node);
         }
         for (class, node) in input.classes {
+            // Equally named functions in different units do not share
+            // allocations. Opaque type aliases are handled below.
+            if !class.shared() {
+                continue;
+            }
             let node = offset + node;
             if let Some(&prior) = equal_classes.get(&class) {
                 class_aliases.push(vec![prior, node]);
@@ -811,11 +1371,11 @@ pub(crate) fn analyze_all(
         graph.locks.extend(input.graph.locks);
         graph
             .edges
-            .extend(input.graph.edges.into_iter().map(|edges| {
+            .extend(input.graph.edges.into_iter().map(|mut edges| {
+                for (to, _) in &mut edges {
+                    *to += offset;
+                }
                 edges
-                    .into_iter()
-                    .map(|(to, span)| (offset + to, span))
-                    .collect()
             }));
         parts.push((unit, offset, input.external));
     }
@@ -825,28 +1385,19 @@ pub(crate) fn analyze_all(
             // Unresolved targets are builtins or foreign code, neither of which
             // can run a Willow `lock` statement on this stack.
             if let Some(target) = resolved {
-                graph.edge(offset + node, target, Span::dummy());
+                graph.edge(offset + node, target, dummy);
             }
         }
     }
     let roots = collapse_groups(&mut graph, &class_aliases);
-    let mut type_classes = TypeClasses::default();
-    for (key, nodes) in typed_nodes {
-        if let Some(&class) = equal_classes.get(&Class::Type(key)) {
-            graph.stand_for(
-                roots[class],
-                nodes.into_iter().map(|node| roots[node]),
-                &mut type_classes,
-            );
-        }
-    }
-    diagnostics.extend(graph.diagnostics(&type_classes));
+    let type_classes = graph.expand_aliases(&equal_classes, typed_nodes, |node| roots[node], dummy);
+    diagnostics.extend(graph.diagnostics_with(&type_classes, |span| span));
     diagnostics
 }
 
 // Merge source-identical classes shared by more than one unit snapshot.
 // A star per class plus component traversal is O(V + memberships).
-fn collapse_groups(graph: &mut Graph, groups: &[Vec<usize>]) -> Vec<usize> {
+fn collapse_groups<S>(graph: &mut Graph<S>, groups: &[Vec<usize>]) -> Vec<usize> {
     let mut adjacent = vec![Vec::new(); graph.edges.len()];
     for group in groups {
         if let Some((&first, rest)) = group.split_first() {
@@ -872,7 +1423,10 @@ fn collapse_groups(graph: &mut Graph, groups: &[Vec<usize>]) -> Vec<usize> {
             }
         }
     }
-    let old = std::mem::replace(&mut graph.edges, vec![Vec::new(); roots.len()]);
+    let old = std::mem::replace(
+        &mut graph.edges,
+        (0..roots.len()).map(|_| Vec::new()).collect(),
+    );
     for (node, edges) in old.into_iter().enumerate() {
         graph.edges[roots[node]].extend(edges.into_iter().map(|(to, span)| (roots[to], span)));
     }
@@ -889,7 +1443,14 @@ pub(super) fn analyze(
     analyze_all(
         vec![(
             crate::module::UnitId::ENTRY,
-            collect(program, types, identity, calls, resolved_calls),
+            collect(
+                program,
+                types,
+                identity,
+                calls,
+                resolved_calls,
+                Default::default(),
+            ),
         )],
         |_, _| None,
     )
@@ -1137,7 +1698,7 @@ mod tests {
             }
             graph.edge(class, class, Span::new(3, 4, 1, 3));
             let mut classes = TypeClasses::default();
-            graph.stand_for(class, locks.into_iter(), &mut classes);
+            graph.stand_for(class, locks.into_iter(), &mut classes, Span::dummy());
             let edges = (n - 1) + 2 + 2 * n;
             let errors = graph.diagnostics(&classes);
             assert_eq!(errors.len(), 1);

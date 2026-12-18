@@ -88,15 +88,8 @@ fn witness_paths(
     for (&id, summary) in facts.iter() {
         #[cfg(test)]
         PATH_WORK.with(|n| n.set(n.get() + 1));
-        let owner = match summary.witness(bit) {
-            Some(EffectWitness::Lock(w)) => w.owner,
-            Some(
-                EffectWitness::External(owner)
-                | EffectWitness::ExplicitPanic { owner, .. }
-                | EffectWitness::Panic { owner, .. }
-                | EffectWitness::Allocation { owner, .. },
-            ) => *owner,
-            _ => continue,
+        let Some(owner) = summary.witness(bit).and_then(EffectWitness::contract_owner) else {
+            continue;
         };
         owners.insert(id, owner);
         // Imported summaries can name a root inside another module. Their
@@ -211,8 +204,8 @@ pub(super) fn contract_body_roots(program: &Program) -> Vec<ContractBodyRoot<'_>
                         root: AstEvent::Block(&constructor.body),
                     });
                 }
-                // Injected interface defaults are checked under the interface
-                // identity; their class copy is an unproven (has_unknown) node.
+                // Injected defaults reuse the interface body and its indexed
+                // forwarding edge; the class copy owns no lexical bodies.
                 for m in c.methods.iter().filter(|m| !m.is_default_injected) {
                     pending.push(ContractBodyRoot {
                         function: FunctionId::method(TypeId::local(&c.name), &m.name),
@@ -788,22 +781,39 @@ impl TypeChecker {
                 || id.is_lambda()
                 || (id.name().as_ref() == "init"
                     && id.owner().is_some_and(|owner| {
-                        self.symbols
-                            .lookup_class(&owner)
-                            .is_some_and(|_| id.namespace().is_none())
+                        self.symbols.lookup_class(&owner).is_some_and(|info| {
+                            info.constructor.is_none() && id.namespace().is_none()
+                        })
                     }));
+            if !local
+                && let Some(input) = self
+                    .generics
+                    .contract_inputs
+                    .as_ref()
+                    .and_then(|m| m.summaries.get(&id))
+            {
+                problem = problem.seed(id, input.contract, None);
+                // A partial solve must preserve the presence of evidence
+                // through forwarding nodes. This terminal is never used
+                // as a proven cause. Rendering an affected witness fetches
+                // the actual local steps for its bit.
+                if !input.witnessed.is_empty() {
+                    problem = problem.seed(id, input.witnessed, Some(EffectWitness::External(id)));
+                }
+                continue;
+            }
+            let retained_slot = self.retained_slot(graph, id);
             let summary = if local {
                 facts.get(&id).cloned()
+            } else if retained_slot {
+                self.effect_queries
+                    .as_ref()
+                    .and_then(|(queries, unit)| queries.contract_summary(*unit, id))
             } else {
                 self.effect_queries.as_ref().and_then(|(queries, unit)| {
                     let (owner, target) =
                         queries.external_target(*unit, &id, &self.effect_index.imports)?;
-                    queries
-                        .contract_facts
-                        .borrow()
-                        .get(&owner)?
-                        .get(&target)
-                        .cloned()
+                    queries.contract_summary(owner, target)
                 })
             };
             if !local
@@ -853,6 +863,7 @@ impl TypeChecker {
             if let Some(owner) = id.owner_type().map(|owner| owner.to_string())
                 && self.symbols.lookup_interface(&owner).is_some()
                 && id.synthetic_kind() != crate::qualified_name::SyntheticKind::InterfaceDefault
+                && !retained_slot
                 && graph.get(&id).is_none_or(|sites| {
                     sites.targets.iter().all(|callee| {
                         callee.synthetic_kind()
@@ -864,6 +875,20 @@ impl TypeChecker {
             }
         }
         (problem, abi_effects)
+    }
+
+    // An isolated caller does not include the interface union body. Its
+    // implementation set belongs to the retained declaration environment.
+    fn retained_slot(&self, graph: &CallGraph, id: FunctionId) -> bool {
+        graph.get(&id).is_none()
+            && id.namespace().is_none()
+            && id
+                .owner_type()
+                .is_some_and(|owner| self.symbols.lookup_interface(&owner.to_string()).is_some())
+            && self
+                .effect_queries
+                .as_ref()
+                .is_some_and(|(queries, unit)| queries.has_retained_contract(*unit, id))
     }
 
     fn seed_contract_calls(
@@ -879,6 +904,7 @@ impl TypeChecker {
                 sites.virtual_spans.iter().filter_map(|(target, span)| {
                     let owner = target.owner_type()?.to_string();
                     (self.symbols.lookup_interface(&owner).is_some()
+                        && !self.retained_slot(normalized, *target)
                         && normalized.get(target).is_none_or(|body| body.targets.iter().all(|callee| callee.synthetic_kind() == crate::qualified_name::SyntheticKind::InterfaceDefault)))
                         .then_some(*span)
                 }).min_by_key(|span| (span.file_id.0, span.start))
@@ -982,6 +1008,13 @@ impl TypeChecker {
         program: &Program,
         templates: bool,
     ) -> Vec<(FunctionId, EffectContract)> {
+        if templates && let Some(inputs) = &mut self.generics.contract_inputs {
+            return Self::template_obligations(program, inputs);
+        }
+        if let Some(declarations) = self.indexed_contract_obligations(program) {
+            return declarations;
+        }
+        let mut visited = 0usize;
         let mut children: HashMap<String, Vec<String>> = HashMap::new();
         let mut obligations: HashMap<String, HashMap<String, [Option<EffectContract>; 8]>> =
             HashMap::new();
@@ -1025,6 +1058,7 @@ impl TypeChecker {
                         .push(name.clone());
                     pending.push(parent);
                 }
+                visited += class.methods.len();
                 for (method, info) in &class.methods {
                     if !info.is_static {
                         for contract in &info.effect_contracts {
@@ -1041,6 +1075,7 @@ impl TypeChecker {
                         .push(name.clone());
                     pending.push(parent);
                 }
+                visited += interface.methods.len();
                 for (method, info) in &interface.methods {
                     for contract in &info.effect_contracts {
                         queue.push_back((name.clone(), method.clone(), contract.clone()));
@@ -1160,9 +1195,160 @@ impl TypeChecker {
         for diagnostic in diagnostics {
             self.push(diagnostic);
         }
+        Self::order_contracts(&mut declarations);
+        if !types.is_empty() {
+            crate::query_stats::query_cache(|| {
+                serde_json::json!({"method_contracts":{"type_visits":types.len(),"member_visits":visited,"declarations":declarations.len()}}).to_string()
+            });
+        }
+        self.retain_contract_obligations(program, templates, &declarations);
+        declarations
+    }
+
+    fn template_obligations(
+        program: &Program,
+        inputs: &mut super::generics::ContractInputs,
+    ) -> Vec<(FunctionId, EffectContract)> {
+        // The source pass already resolved inherited obligations and
+        // their order. Member signatures can include unselected peers.
+        let mut declarations = Vec::new();
+        for item in &program.items {
+            if let Item::Function(f) = item
+                && !f.type_params.is_empty()
+            {
+                declarations.extend(
+                    f.effect_contracts
+                        .iter()
+                        .cloned()
+                        .map(|c| (FunctionId::free(&f.name), c)),
+                );
+            }
+        }
+        for (id, contracts) in std::mem::take(&mut inputs.obligations) {
+            declarations.extend(contracts.into_iter().map(|c| (id, c)));
+        }
+        Self::order_contracts(&mut declarations);
+        declarations
+    }
+
+    fn indexed_contract_obligations(
+        &self,
+        program: &Program,
+    ) -> Option<Vec<(FunctionId, EffectContract)>> {
+        if let Some((queries, unit)) = &self.effect_queries {
+            let methods = queries.methods.borrow();
+            if methods.indexed {
+                let mut declarations = Vec::new();
+                for item in &program.items {
+                    if let Item::Function(f) = item {
+                        declarations.extend(
+                            f.effect_contracts
+                                .iter()
+                                .cloned()
+                                .map(|c| (FunctionId::free(&f.name), c)),
+                        );
+                    }
+                }
+                for (&(owner, id), contracts) in &methods.contracts {
+                    if owner == *unit {
+                        declarations.extend(contracts.iter().cloned().map(|c| (id, c)));
+                    }
+                }
+                Self::order_contracts(&mut declarations);
+                return Some(declarations);
+            }
+        }
+        None
+    }
+
+    pub(super) fn retain_contract_obligations(
+        &mut self,
+        program: &Program,
+        templates: bool,
+        declarations: &[(FunctionId, EffectContract)],
+    ) {
+        if templates {
+            for item in &program.items {
+                if let Item::Class(c) = item
+                    && !c.type_params.is_empty()
+                {
+                    for m in &c.methods {
+                        self.generics.template_contracts.insert(
+                            FunctionId::method(TypeId::local(&c.name), &m.name),
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+            for (id, contract) in declarations {
+                if id.owner().is_some() {
+                    self.generics
+                        .template_contracts
+                        .entry(*id)
+                        .or_default()
+                        .push(contract.clone());
+                }
+            }
+        }
+        if (templates || !self.template_precheck)
+            && let Some((queries, unit)) = &self.effect_queries
+            && queries.retains_regions()
+        {
+            let mut methods = queries.methods.borrow_mut();
+            for item in &program.items {
+                match item {
+                    Item::Class(c) => {
+                        for m in &c.methods {
+                            let id = FunctionId::method(TypeId::local(&c.name), &m.name);
+                            methods.owners.insert(
+                                (*unit, id),
+                                crate::compiler_db::effects::MethodOwner {
+                                    unit: crate::module::ModuleId(m.span.file_id.0),
+                                    source: id,
+                                    body: m.body.id,
+                                },
+                            );
+                            methods.readers.entry((*unit, id)).or_default();
+                            methods.contracts.entry((*unit, id)).or_default();
+                        }
+                    }
+                    Item::Interface(i) => {
+                        for m in &i.methods {
+                            if let Some(body) = &m.default_body {
+                                let id = interface_default_effect_id(&i.name, &m.name);
+                                methods.owners.insert(
+                                    (*unit, id),
+                                    crate::compiler_db::effects::MethodOwner {
+                                        unit: crate::module::ModuleId(m.span.file_id.0),
+                                        source: id,
+                                        body: body.id,
+                                    },
+                                );
+                                methods.readers.entry((*unit, id)).or_default();
+                                methods.defaults.entry((*unit, id)).or_default();
+                                methods.contracts.entry((*unit, id)).or_default();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (id, c) in declarations {
+                if id.owner().is_some() {
+                    methods.issued.entry((*unit, *id)).or_default().contracts += 1;
+                    methods
+                        .contracts
+                        .entry((*unit, *id))
+                        .or_default()
+                        .push(c.clone());
+                }
+            }
+        }
+    }
+
+    fn order_contracts(declarations: &mut Vec<(FunctionId, EffectContract)>) {
         declarations.sort_by_key(|(id, c)| (*id, c.kind.name(), c.span.file_id, c.span.start));
         declarations.dedup_by_key(|(id, c)| (*id, c.kind.name()));
-        declarations
     }
 
     fn report_static_verification(&mut self, program: &Program) {
@@ -1189,6 +1375,7 @@ impl TypeChecker {
         }
         let diagnostics = self.proofs.check(super::verification::Inputs {
             program,
+            expr_types: &self.expr_types,
             diagnostics: &self.errors,
             builtin_calls: &self.builtin_calls,
             writes: self
@@ -1198,26 +1385,48 @@ impl TypeChecker {
                 .expect("field write analysis"),
             analysis_calls: &self.analysis_calls,
             effects: &self.effect_queries,
-            index: &self.resolution.effect_index,
+            index: &self.effect_index,
         });
         for diagnostic in diagnostics {
             self.push(diagnostic);
         }
     }
 
-    pub(super) fn report_effect_contracts(
-        &mut self,
-        program: &Program,
-        graph: &CallGraph,
-        facts: &EffectFacts<EffectWitness>,
-        templates: bool,
-    ) {
-        let mut declarations = self.contract_obligations(program, templates);
-        self.report_purity(program, graph, &declarations, templates);
-        if !templates && !self.template_precheck {
-            self.report_static_verification(program);
+    fn contract_callee_name(&self, callee: FunctionId) -> String {
+        if callee.is_lambda()
+            && let Some(slot) = self
+                .body_queries
+                .as_ref()
+                .and_then(|q| q.index().diagnostic_ordinal(callee))
+                .or_else(|| callee.lambda_ordinal())
+        {
+            return format!("<lambda {slot}>");
         }
+        callee.to_string()
+    }
 
+    pub(crate) fn check_resolved_obligations(
+        &mut self,
+        imports: std::sync::Arc<HashMap<String, String>>,
+    ) {
+        self.effect_index.imports = imports;
+        let program = Program {
+            items: Vec::new(),
+            imports: Vec::new(),
+            module: None,
+            instantiation_types: Vec::new(),
+            type_uses: Vec::new(),
+        };
+        self.report_effect_contracts(
+            &program,
+            &CallGraph::default(),
+            &EffectProblem::new().solve_reachable(&CallGraph::default()),
+            false,
+        );
+        crate::diagnostics::checking::Stage::Contract.stamp(&mut self.errors, None);
+    }
+
+    fn retain_runtime_obligations(&self, declarations: &mut Vec<(FunctionId, EffectContract)>) {
         // Template recovery can report effects before the final proof phase.
         // It must not interpret a deliberately unattempted value proof as a
         // no-panic violation. Valid builds check these obligations after full
@@ -1244,12 +1453,69 @@ impl TypeChecker {
                     | EffectContractKind::Sending
             )
         });
+    }
+
+    fn capture_source_runtime(
+        &mut self,
+        graph: &CallGraph,
+        facts: &EffectFacts<EffectWitness>,
+        templates: bool,
+    ) {
+        if let Some(summaries) = self.generics.captured_summaries(templates) {
+            for &id in graph.ids() {
+                if let Some(summary) = facts.get(&id) {
+                    summaries.insert(id, super::generics::SourceSummary::new(summary.effects()));
+                }
+            }
+        }
+    }
+
+    fn capture_source_bounds(
+        &mut self,
+        contract_facts: &EffectFacts<EffectWitness>,
+        templates: bool,
+    ) {
+        if let Some(summaries) = self.generics.captured_summaries(templates) {
+            for (id, summary) in summaries {
+                if let Some(fact) = contract_facts.get(id) {
+                    summary.contract = fact.effects();
+                    if !templates {
+                        for bit in CONTRACT_BITS {
+                            if fact.witness(bit).is_some() {
+                                summary.witnessed = summary.witnessed.union(bit);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn report_effect_contracts(
+        &mut self,
+        program: &Program,
+        graph: &CallGraph,
+        facts: &EffectFacts<EffectWitness>,
+        templates: bool,
+    ) {
+        self.capture_source_runtime(graph, facts, templates);
+        let mut declarations = self.contract_obligations(program, templates);
+        if templates && let Some(records) = &mut self.generics.template_facts {
+            records.roots.extend(declarations.iter().map(|(id, _)| *id));
+        }
+        self.report_purity(program, graph, &declarations, templates);
+        if !templates && !self.template_precheck {
+            self.report_static_verification(program);
+        }
+
+        self.retain_runtime_obligations(&mut declarations);
         let (graph, contract_facts) = self.solve_contracts(
             program,
             graph,
             facts,
             declarations.iter().map(|(id, _)| *id),
         );
+        self.capture_source_bounds(&contract_facts, templates);
         let proven = self.proofs.record_panic_evidence(&contract_facts);
         let infrastructure_failures = self.proofs.infrastructure_blocked_proofs();
         let contract_facts = std::sync::Arc::new(contract_facts);
@@ -1284,7 +1550,7 @@ impl TypeChecker {
                 self.push(Diagnostic::new(Severity::Error, ErrorCode::E2610,
                         format!("effect contract `{}` cannot be proven for `{id}`: missing verified summary", contract.kind.name()))
                         .with_label(Label::primary(contract.span, "effect contract declared here"))
-                        .with_undetermined(true));
+                        .with_contract_owner(id).with_undetermined(true));
                 continue;
             };
             // Prefer a proven violation over uncertainty in another bit.
@@ -1303,6 +1569,16 @@ impl TypeChecker {
             else {
                 continue;
             };
+            if templates && let Some(records) = &mut self.generics.template_facts {
+                // A boundary can hide a proven cause for another forbidden
+                // bit. Resolve all competing bits of this obligation only.
+                records.witnesses.push((
+                    id,
+                    super::generics::Witness::Effect(
+                        contract.kind.forbidden().intersection(summary.effects()),
+                    ),
+                ));
+            }
             let bit = bits[index];
             let cause = summary.witness(bit).and_then(contract_cause);
             let proven = cause.is_some();
@@ -1320,6 +1596,7 @@ impl TypeChecker {
                 ),
             )
             .with_undetermined(!proven)
+            .with_contract_owner(id)
             .with_label(Label::secondary(
                 contract.span,
                 "effect contract declared here",
@@ -1344,9 +1621,10 @@ impl TypeChecker {
                 if callee.synthetic_kind() == crate::qualified_name::SyntheticKind::ContractInto {
                     conversion_span = span;
                 } else {
+                    let name = self.contract_callee_name(callee);
                     if let Some(span) = conversion_span.take().or(span) {
                         let message = format!(
-                            "`{}` calls `{callee}`",
+                            "`{}` calls `{name}`",
                             chain.last().expect("effect paths begin with the caller")
                         );
                         diagnostic = diagnostic.with_label(if !proven && chain.len() == 1 {
@@ -1355,7 +1633,7 @@ impl TypeChecker {
                             Label::secondary(span, message)
                         });
                     }
-                    chain.push(callee.to_string());
+                    chain.push(name);
                 }
                 cursor = callee;
             }

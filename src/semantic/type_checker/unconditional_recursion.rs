@@ -96,16 +96,16 @@ impl TypeChecker {
         }
         let (flow, _) = analyze(self, body);
         if flow == RECURSE {
-            self.push(
-                Diagnostic::new(
-                    Severity::Warning,
-                    ErrorCode::W0206,
-                    "function cannot return without recursing",
-                )
-                .with_label(Label::primary(span, "unconditional recursion"))
-                .with_help("add a reachable base case that returns without recursing")
-                .with_note("tail-call optimization may turn this recursion into an infinite loop"),
-            );
+            let mut diagnostic = Diagnostic::new(
+                Severity::Warning,
+                ErrorCode::W0206,
+                "function cannot return without recursing",
+            )
+            .with_label(Label::primary(span, "unconditional recursion"))
+            .with_help("add a reachable base case that returns without recursing")
+            .with_note("tail-call optimization may turn this recursion into an infinite loop");
+            diagnostic.production.final_only = true;
+            self.push(diagnostic);
         }
     }
 }

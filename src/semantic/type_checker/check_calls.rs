@@ -1454,16 +1454,17 @@ impl TypeChecker {
     fn external_loan_retention(&self, target: &FunctionId) -> Option<Option<Span>> {
         let (queries, unit) = self.effect_queries.as_ref()?;
         let (provider, id) = queries.external_target(*unit, target, &self.effect_index.imports)?;
-        queries
-            .loan_retention_facts
-            .borrow()
-            .get(&provider)?
-            .get(&id)
-            .copied()
+        queries.loan_retention(provider, id)
     }
 
     pub(super) fn report_task_method_calls(&mut self) {
+        use crate::diagnostics::checking::Stage;
+        // Deferred calls are inserted among body diagnostics, and loan
+        // coalescing can even reduce the total count. Mark only new items
+        // while their positions are known, keeping the surviving producer.
+        let start = self.errors.len();
         let retained = self.resolve_loan_retention();
+        Stage::Task.stamp(&mut self.errors[start..], None);
         let sites = std::mem::take(&mut self.task_method_calls);
         let original = std::mem::take(&mut self.errors);
         let mut sites = sites.into_iter().peekable();
@@ -1480,10 +1481,12 @@ impl TypeChecker {
                 let site = sites
                     .next()
                     .expect("peek verified the next deferred task-call site");
+                let start = self.errors.len();
                 match site.loan {
                     Some(ty) => self.report_task_loan(&retained, site.callee, &ty, site.span),
                     None => self.report_task_method_call(site.callee, site.span),
                 }
+                Stage::Task.stamp(&mut self.errors[start..], None);
             }
             if let Some(diagnostic) = diagnostic {
                 self.errors.push(diagnostic);
@@ -1551,6 +1554,7 @@ impl TypeChecker {
                 ));
             }
         }
+        diagnostic.production.origin = crate::diagnostics::checking::Origin::TaskLoan(target);
         self.push(diagnostic);
     }
 
@@ -2724,8 +2728,7 @@ impl TypeChecker {
         );
         unused.sort_by_key(|stmt| stmt.span.start);
         for stmt in unused {
-            self.push(
-                Diagnostic::new(
+            let mut diagnostic = Diagnostic::new(
                     Severity::Warning,
                     ErrorCode::W0802,
                     format!("spawned task `{}` is never used", stmt.name),
@@ -2737,8 +2740,9 @@ impl TypeChecker {
                     format!("join it with `{}.join()` to await its result; unfinished array readers are cancelled and drained at block exit", stmt.name)
                 } else {
                     format!("join it with `{}.join()`, or write `spawn f(args);` without `let` to detach it on purpose", stmt.name)
-                }),
-            );
+                });
+            diagnostic.production.final_only = true;
+            self.push(diagnostic);
         }
     }
 }

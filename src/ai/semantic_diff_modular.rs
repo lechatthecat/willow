@@ -21,6 +21,9 @@ pub(super) fn capture(
     entry: &Path,
     cache: &mut ProofCache,
 ) -> Result<comparison::Snapshot> {
+    let _standalone = verification::service::Scope::current()
+        .is_none()
+        .then(verification::service::Scope::begin);
     let scratch = tree::Scratch::new()?;
     scratch.write(&tree::Tree::new(), inputs)?;
     let path = scratch.0.join(entry);
@@ -156,5 +159,6 @@ pub(super) fn capture(
         errors,
         BTreeSet::new(),
         &panic_evidence,
+        Some(&world),
     ))
 }

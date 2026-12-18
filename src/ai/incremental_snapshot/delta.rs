@@ -77,14 +77,18 @@ impl VerificationSnapshotState {
                 queue.push_back(id);
             }
         }
-        for unit in self.units.keys() {
-            for function in frontend.db.effects.affected_functions(*unit) {
-                if let Some(id) = self.keys.get(&(*unit, function))
-                    && affected.insert(id.clone())
-                {
-                    queue.push_back(id.clone());
-                }
+        for (unit, function) in frontend.db.effects.affected_function_entries() {
+            if let Some(id) = self.keys.get(&(unit, function))
+                && affected.insert(id.clone())
+            {
+                queue.push_back(id.clone());
             }
+        }
+        // Cache projections have a retained SCC solution. Its delta publishes
+        // only changed summaries, so unchanged body results do not walk callers.
+        // Verification keeps its complete dependency projection behavior.
+        if self.cache_storage {
+            queue.clear();
         }
         while let Some(id) = queue.pop_front() {
             for caller in self.reverse.get(&id).into_iter().flatten() {

@@ -31,6 +31,14 @@ pub struct PatternId(u64);
 #[serde(rename = "willow::parser::BodyId")]
 pub struct BodyId(u64);
 impl BodyId {
+    /// Display coordinate in the current syntax session, never an identity.
+    pub(crate) fn next_ordinal() -> u64 {
+        BODY_IDS.with(|slot| slot.get().next & u64::from(u32::MAX))
+    }
+
+    pub(crate) fn raw(self) -> u64 {
+        self.0
+    }
     pub fn fresh() -> Self {
         // Body identities use a separate typed namespace: registering blocks
         // must not renumber expressions or their stable textual LIR names.
@@ -182,6 +190,9 @@ impl Drop for NodeIdSession {
 }
 
 impl ExprId {
+    pub(crate) fn raw(self) -> u64 {
+        self.0
+    }
     pub(crate) fn placeholder() -> Self {
         Self(PLACEHOLDER_ID)
     }
@@ -190,6 +201,9 @@ impl ExprId {
     }
 }
 impl PatternId {
+    pub(crate) fn raw(self) -> u64 {
+        self.0
+    }
     pub fn fresh() -> Self {
         Self(fresh_node_id())
     }
@@ -358,7 +372,7 @@ pub struct InterfaceDecl {
 }
 
 /// A built-in negative effect contract on a callable declaration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum EffectContractKind {
     /// A compiler-only body constraint, checked separately from waiting effects.
     Pure,

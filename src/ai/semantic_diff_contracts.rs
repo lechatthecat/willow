@@ -306,8 +306,51 @@ fn dependencies_changed(base: &comparison::Lock, target: &comparison::Lock) -> b
 }
 
 pub fn verify(options: &Options, policy: &Policy) -> Result<Report> {
+    Ok(transaction(options, policy, None)?.0)
+}
+fn render(report: &Report, format: Option<Format>) -> Result<Option<String>> {
+    format
+        .map(|f| {
+            Ok(match f {
+                Format::Json => format!("{}\n", serde_json::to_string(report)?),
+                Format::Explain => format!("{}\n", serde_json::to_string_pretty(report)?),
+                Format::Text => report.human_summary(),
+            })
+        })
+        .transpose()
+}
+pub(super) fn rendered(
+    options: &Options,
+    policy: &Policy,
+    format: Format,
+) -> Result<(String, i32)> {
+    let (report, output) = transaction(options, policy, Some(format))?;
+    Ok((output.expect("rendered contracts"), report.exit_code()))
+}
+fn aborted(format: Option<Format>) -> Result<(Report, Option<String>)> {
+    let report = incomplete("verification evidence changed before publication".into());
+    let bytes = render(&report, format)?;
+    Ok((report, bytes))
+}
+#[derive(Debug)]
+struct Stale;
+impl std::fmt::Display for Stale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unstable verification inputs")
+    }
+}
+impl std::error::Error for Stale {}
+
+fn transaction(
+    options: &Options,
+    policy: &Policy,
+    format: Option<Format>,
+) -> Result<(Report, Option<String>)> {
+    let request = verification::service::Scope::begin();
     let root = std::fs::canonicalize(&options.root)?;
-    let before = tree::base_inputs(&root, &options.base, true)?;
+    let object = tree::resolve_base(&root, &options.base)?;
+    let before = tree::base_inputs(&root, &object, true)?;
+    let original = tree::lock_identity(&root)?;
     let target = tree::target_inputs(&root, true)?;
     let before_digest = hash_serialized(&before)?;
     let target_digest = hash_serialized(&target)?;
@@ -328,12 +371,12 @@ pub fn verify(options: &Options, policy: &Policy) -> Result<Report> {
         },
     );
     // Preserve effect policy coverage in v2 as well as the unchanged v1 entry point.
-    let report = super::verify(options)?;
     let without_lock = |tree: &tree::Tree| {
         let mut t = tree.clone();
         t.remove("contracts.lock");
         t
     };
+    let report = super::verify_effects_in(options, &without_lock(&before), &without_lock(&target))?;
     ensure!(
         report
             .base
@@ -390,6 +433,13 @@ pub fn verify(options: &Options, policy: &Policy) -> Result<Report> {
             protected_lock_present: manifest_present,
             target_lock_present,
         };
+        if !verification::service::Scope::current()
+            .expect("contract transaction")
+            .receipt()
+            .usable()
+        {
+            return aborted(format);
+        }
         match approval(policy, &root, &request) {
             Ok(v) => approved = v && protected.errors.is_empty() && b.errors.is_empty(),
             Err(e) => uncertainty.push(format!("approval evidence: {e:#}")),
@@ -406,30 +456,26 @@ pub fn verify(options: &Options, policy: &Policy) -> Result<Report> {
     }
     let violations = report.summary.contract_violations() + compared.contract_violations;
     let policy_violations = report.summary.policy_violations() + usize::from(changed && !approved);
-    if hash_serialized(&tree::target_inputs(&root, true)?)? != target_digest {
-        uncertainty.push("snapshot changed during verification".into());
-    }
     let status = if uncertainty.is_empty() {
         ReportStatus::Complete
     } else {
         ReportStatus::Incomplete
     };
-    if policy.write_lock {
+    let lock = if policy.write_lock {
         ensure!(
             b.errors.is_empty(),
             "cannot write a lock for invalid inputs"
         );
-        crate::project::init::atomic_replace(
-            &root.join("contracts.lock"),
-            format!("{}\n", serde_json::to_string_pretty(&b.lock)?).as_bytes(),
-        )?;
-    }
+        Some(format!("{}\n", serde_json::to_string_pretty(&b.lock)?))
+    } else {
+        None
+    };
     let mut summary = report.summary.clone();
     summary.contract_violations = Some(violations);
     summary.policy_violations = Some(policy_violations);
     summary.uncertainty = uncertainty;
     summary.contract_diagnostic_positions.clear();
-    Ok(SemanticDiff {
+    let report = SemanticDiff {
         display_names: report.display_names,
         human_locations: Default::default(),
         schema: "willow.semantic-diff.v4",
@@ -490,10 +536,53 @@ pub fn verify(options: &Options, policy: &Policy) -> Result<Report> {
             proof_cache: Some(CacheWork {
                 hits: cache.hits,
                 misses: cache.misses,
-                scope: "process-owned; disk artifacts are untrusted",
+                scope: "invocation-local, disk artifacts are untrusted",
             }),
         },
-    })
+    };
+    let stable = || -> Result<bool> {
+        Ok(std::fs::canonicalize(&options.root)? == root
+            && tree::lock_identity(&root)? == original
+            && tree::target_inputs(&root, true)? == target)
+    };
+    finalize(&root, report, format, lock, request.scope.receipt(), stable)
+}
+
+fn finalize(
+    root: &std::path::Path,
+    report: Report,
+    format: Option<Format>,
+    lock: Option<String>,
+    receipt: verification::service::Receipt,
+    stable: impl Fn() -> Result<bool>,
+) -> Result<(Report, Option<String>)> {
+    let output = render(&report, format)?;
+    let guard = || -> Result<_> {
+        let permit = lock
+            .as_ref()
+            .map(|_| tree::writer_guard(root))
+            .transpose()?;
+        if !stable()? || !receipt.current() || !stable()? {
+            return Err(Stale.into());
+        }
+        Ok(permit)
+    };
+    let result = match &lock {
+        Some(bytes) => crate::project::init::guarded_write(
+            &root.join("contracts.lock"),
+            bytes.as_bytes(),
+            true,
+            guard,
+        ),
+        None => guard().map(drop),
+    };
+    if let Err(e) = result {
+        if e.is::<Stale>() {
+            return aborted(format);
+        }
+        return Err(e);
+    }
+    Ok((report, output))
 }
 
 #[cfg(test)]

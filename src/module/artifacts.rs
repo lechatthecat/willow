@@ -89,6 +89,7 @@ pub(crate) struct UnitArtifacts {
     /// with its field writes.
     callable_stores: HashMap<BodyId, HashSet<RawStore>>,
     sources: HashMap<FileId, usize>,
+    pub(crate) templates: Option<HashMap<FileId, crate::compiler_db::resident::Templates>>,
     pub(crate) bodies: Rc<crate::compiler_db::ids::BodyIndex>,
     pub(crate) revision_enabled: bool,
     pub(crate) parsed: ParsedRecords,
@@ -214,6 +215,7 @@ impl ArtifactStore {
         let mut entries = self.entries.borrow_mut();
         let target = entries.len();
         entries.push((target_start, length));
+        crate::query_stats::artifact_io(length, length);
         Ok(target)
     }
 
@@ -235,6 +237,7 @@ impl ArtifactStore {
         let mut entries = self.entries.borrow_mut();
         let id = entries.len();
         entries.push((start, end - start));
+        crate::query_stats::artifact_io(0, end - start);
         #[cfg(test)]
         failure_tests::record_written();
         Ok(id)
@@ -250,6 +253,19 @@ impl ArtifactStore {
             .map_err(|error| crate::diagnostics::storage::context(&self.directory, error))
     }
 
+    /// Optional consumers may decline records requiring streaming decode.
+    /// Check the indexed size before allocating or reading any payload.
+    pub(crate) fn read_small<T: DeserializeOwned>(&self, id: usize) -> Result<T> {
+        anyhow::ensure!(
+            self.entries
+                .borrow()
+                .get(id)
+                .is_some_and(|&(_, len)| len <= READ_WINDOW_BYTES),
+            "artifact requires streaming decode"
+        );
+        self.read(id)
+    }
+
     fn read_inner<T: DeserializeOwned>(&self, id: usize) -> Result<T> {
         let _symbols = self.symbols.enter();
         let &(start, length) = self
@@ -257,6 +273,7 @@ impl ArtifactStore {
             .borrow()
             .get(id)
             .context("missing compiler unit artifact")?;
+        crate::query_stats::artifact_io(length, 0);
         let end = start + length;
         let mut borrowed = self.pack.borrow_mut();
         let pack = borrowed.as_mut().expect("open artifact pack");
@@ -387,6 +404,11 @@ impl UnitArtifacts {
                     let reader = File::open(&path).map_err(|error| {
                         crate::diagnostics::storage::context(&store.directory, error.into())
                     })?;
+                    // Both handles are open for the pack's lifetime. Unlink
+                    // now so a crashed owner cannot leave entire old projects
+                    // behind. Windows defers deletion until the last close.
+                    // Filesystems without open-file unlink keep Drop cleanup.
+                    let _ = std::fs::remove_file(&path);
                     *store.pack.get_mut() = Some(ArtifactPack {
                         writer: BufWriter::with_capacity(WRITE_BUFFER_BYTES, writer),
                         reader,
@@ -400,6 +422,7 @@ impl UnitArtifacts {
                         field_writes: HashMap::new(),
                         callable_stores: HashMap::new(),
                         sources: HashMap::new(),
+                        templates: None,
                         bodies: Default::default(),
                         revision_enabled: false,
                         parsed: HashMap::new(),
@@ -425,6 +448,26 @@ impl UnitArtifacts {
                 }
             }
         }
+    }
+
+    /// A resident revision hydrates executable syntax from the immutable
+    /// block and initializer offsets. The source, declaration, store and
+    /// field-write indexes have already been transferred to their readers.
+    /// A structural edit creates a fresh pack instead of reconciling this one.
+    pub(crate) fn freeze_body_inputs(&mut self) {
+        self.callable_stores = HashMap::new();
+        self.field_writes = HashMap::new();
+        self.sources = HashMap::new();
+        self.parsed = HashMap::new();
+        self.expanded = HashMap::new();
+        self.reconciled_bodies = HashMap::new();
+        self.reconciled_initializers = Default::default();
+        self.previous_expanded = None;
+        self.previous_parsed = None;
+        self.correspondence = Default::default();
+        self.previous_modules = Vec::new();
+        self.syntax_owners = HashMap::new();
+        self.initializer_owners = Default::default();
     }
 
     pub(crate) fn live(&self, kind: UnitKind) -> UnitLease {
@@ -740,9 +783,10 @@ impl UnitArtifacts {
         &self,
         programs: impl IntoIterator<Item = (&'a str, &'a Program)> + Clone,
         dependencies: &'a crate::compiler_db::dependencies::ModuleDependencies,
+        index: Option<&mut crate::semantic::field_writes::Resolution>,
     ) -> FieldWrites {
         let mut writes: Vec<&RawFieldWrite> = Vec::new();
-        let mut resident = HashSet::new();
+        let mut resident = Vec::new();
         for (_, program) in programs.clone() {
             crate::semantic::field_writes::for_each_body(
                 program,
@@ -762,10 +806,11 @@ impl UnitArtifacts {
                 },
             );
         }
-        FieldWrites::resolve_programs(
+        FieldWrites::resolve_with_index(
             programs,
             Some(dependencies),
             writes.into_iter().chain(&resident),
+            index,
         )
     }
 
@@ -794,17 +839,25 @@ impl UnitArtifacts {
         stores
     }
 
+    fn block_record(&self, id: BodyId) -> Result<usize> {
+        self.blocks
+            .get(&self.bodies.source_body(id))
+            .copied()
+            .context("missing body artifact")
+    }
+
+    pub(crate) fn small_block(&self, id: BodyId) -> Result<Block> {
+        let mut block: Block = self.read_small(self.block_record(id)?)?;
+        block.id = id;
+        Ok(block)
+    }
+
     pub(crate) fn hydrate(&self, summary: &Program, file: FileId) -> Result<LiveUnit<Program>> {
         crate::query_stats::hydrate(file);
         let mut program = summary.clone();
         let hydrate_block = |block: &mut Block| -> Result<()> {
             let id = block.id;
-            *block = self.read(
-                *self
-                    .blocks
-                    .get(&self.bodies.source_body(id))
-                    .context("missing body artifact")?,
-            )?;
+            *block = self.read(self.block_record(id)?)?;
             block.id = id;
             Ok(())
         };

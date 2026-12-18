@@ -4,6 +4,7 @@
 use crate::parser::ast::ExprKind;
 mod delta;
 mod hazards;
+pub(super) mod resident;
 use crate::id_collections::IdMap;
 use delta::*;
 use hazards::HazardVisitor;
@@ -65,6 +66,17 @@ pub(crate) enum EffectWitness {
     External(FunctionId),
 }
 impl EffectWitness {
+    pub(crate) fn contract_owner(&self) -> Option<FunctionId> {
+        match self {
+            Self::Lock(w) => Some(w.owner),
+            Self::External(owner)
+            | Self::ExplicitPanic { owner, .. }
+            | Self::Panic { owner, .. }
+            | Self::Allocation { owner, .. } => Some(*owner),
+            Self::Helper { .. } => None,
+        }
+    }
+
     pub(crate) fn lock(&self) -> Option<&LockEffectCause> {
         match self {
             Self::Lock(w) => Some(&w.cause),
@@ -74,13 +86,14 @@ impl EffectWitness {
 }
 
 /// Semantic capabilities extend the runtime ABI without changing ABI bit values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EffectCapabilities {
+    #[serde(with = "crate::semantic::effects::effect_bits_wire")]
     pub(crate) runtime: RuntimeEffects,
     pub(crate) may_io: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EffectEvidence {
     pub(crate) summary: Arc<EffectSummary<EffectWitness>>,
 }
@@ -99,7 +112,7 @@ impl EffectEvidence {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CapturedEffect {
     pub(crate) capabilities: EffectCapabilities,
     pub(crate) evidence: EffectEvidence,
@@ -108,8 +121,9 @@ pub(crate) struct CapturedEffect {
 }
 
 type EffectRootInventory = im::HashMap<BodyId, Arc<Vec<FunctionId>>>;
+type EmptyLockFacts = (HashSet<FunctionId>, Arc<HashMap<String, String>>);
 /// One unit's lock-order facts and the import map that resolves its external calls.
-type LockOrderFacts = (
+pub(crate) type LockOrderFacts = (
     crate::semantic::type_checker::lock_order::Inputs,
     Arc<HashMap<String, String>>,
 );
@@ -119,9 +133,9 @@ pub(crate) struct UnitEffects {
     pub(crate) facts: EffectFacts<EffectWitness>,
     pub(crate) helpers: Arc<super::HelperSummary>,
     loop_bodies: im::HashSet<BodyId>,
-    callables: im::HashSet<FunctionId>,
+    callables: crate::semantic::effects::FactSet<FunctionId>,
     may_io: im::HashSet<FunctionId>,
-    pub(crate) preemption_bodies: im::HashSet<FunctionId>,
+    pub(crate) preemption_bodies: crate::semantic::effects::FactSet<FunctionId>,
     pub(crate) preemption_loops: im::HashSet<FunctionId>,
     pub(crate) preemption_copies: im::OrdSet<(FunctionId, UnitId, FunctionId)>,
     plan: EffectPlan,
@@ -171,7 +185,9 @@ impl UnitEffects {
                 .iter()
                 .filter_map(|(&id, &old)| Some((id, span(old)?)))
                 .collect();
-            spans.extend(moved);
+            for (id, new) in moved {
+                spans.insert(id, new);
+            }
         }
         visits += self.helpers.len();
         let moved: Vec<_> = self
@@ -195,9 +211,9 @@ impl UnitEffects {
 struct EffectPlan {
     roots: EffectRootInventory,
     source_roots: im::HashMap<String, im::HashSet<BodyId>>,
-    helpers: im::HashMap<FunctionId, crate::diagnostics::Span>,
-    loops: im::HashMap<FunctionId, crate::diagnostics::Span>,
-    bodies: im::HashMap<FunctionId, BodyId>,
+    helpers: crate::semantic::effects::FactMap<FunctionId, crate::diagnostics::Span>,
+    loops: crate::semantic::effects::FactMap<FunctionId, crate::diagnostics::Span>,
+    bodies: crate::semantic::effects::FactMap<FunctionId, BodyId>,
     direct: im::HashMap<FunctionId, im::HashMap<BodyId, Arc<DirectBodyEffects>>>,
     external: im::HashMap<(UnitId, FunctionId), im::HashSet<FunctionId>>,
     providers: im::HashSet<UnitId>,
@@ -270,23 +286,107 @@ impl EffectRootLocation {
     }
 }
 
+/// Declaration facts belong to the frozen unit. A fragment borrows only
+/// obligations and forwarding edges for its own executable implementations.
+#[derive(Clone, Copy)]
+pub(crate) struct MethodOwner {
+    pub(crate) unit: UnitId,
+    pub(crate) source: FunctionId,
+    pub(crate) body: crate::parser::ast::BodyId,
+}
+// The declaration and dispatch producers issue this inventory while
+// resolving a unit. It survives removal of a single materialized edge.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct MethodReads {
+    pub(crate) contracts: usize,
+    pub(crate) receivers: usize,
+    pub(crate) targets: Option<usize>,
+    pub(crate) readers: usize,
+    pub(crate) injected: Option<FunctionId>,
+}
+
+#[derive(Default)]
+pub(crate) struct MethodDeclarations {
+    pub(crate) issued: HashMap<(UnitId, FunctionId), MethodReads>,
+    pub(crate) contracts: HashMap<(UnitId, FunctionId), Vec<crate::parser::ast::EffectContract>>,
+    pub(crate) defaults: HashMap<(UnitId, FunctionId), Vec<FunctionId>>,
+    pub(crate) injected: HashMap<(UnitId, FunctionId), FunctionId>,
+    pub(crate) owners: HashMap<(UnitId, FunctionId), MethodOwner>,
+    pub(crate) joins: HashMap<(UnitId, FunctionId), Vec<FunctionId>>,
+    pub(crate) readers: HashMap<(UnitId, FunctionId), Vec<FunctionId>>,
+    pub(crate) indexed: bool,
+}
+impl MethodDeclarations {
+    pub(crate) fn require(&self, key: (UnitId, FunctionId)) -> anyhow::Result<()> {
+        let issued = self.issued.get(&key).copied().unwrap_or_default();
+        anyhow::ensure!(
+            self.contracts.get(&key).map_or(0, Vec::len) == issued.contracts
+                && self.defaults.get(&key).map_or(0, Vec::len) == issued.receivers
+                && self.joins.get(&key).map(Vec::len) == issued.targets
+                && self.readers.get(&key).map_or(0, Vec::len) == issued.readers
+                && self.injected.get(&key).copied() == issued.injected,
+            "incomplete declaration evidence for {}",
+            key.1
+        );
+        Ok(())
+    }
+}
 pub(crate) struct EffectQueries {
+    pub(crate) methods: std::cell::RefCell<MethodDeclarations>,
+    unavailable: std::cell::RefCell<Option<String>>,
+    pub(crate) flow: std::cell::RefCell<crate::semantic::function_flow::resident::Index>,
+    values: std::cell::RefCell<resident::Values>,
+    pub(crate) fields: super::resident::fields::Query,
+    pub(crate) instance_sites: std::cell::RefCell<super::resident::InstanceSites>,
+    // An empty, completed unit is different from a producer that never
+    // issued its demands. Count each resolved site at emission.
+    instance_counts: std::cell::RefCell<HashMap<UnitId, usize>>,
+    pub(crate) import_uses: std::cell::RefCell<HashMap<UnitId, super::resident::ImportUses>>,
+    resident_helpers: std::cell::RefCell<Option<HashMap<UnitId, resident::HelperBases>>>,
+    // Independent outputs normally suppressed by a verification error.
+    // Only a provisional frontend needs them to resume after a failed launch.
+    pub(crate) deferred_checks: std::cell::RefCell<Vec<crate::diagnostics::Diagnostic>>,
+    pub(crate) retained_waits:
+        std::cell::RefCell<Option<crate::semantic::permanent_wait::RetainedWaits>>,
+    /// An isolated changed body reads already accepted external summaries.
+    /// The candidate never mutates this owner; publication happens separately.
+    fallback: Option<std::rc::Rc<EffectQueries>>,
     pub(crate) snapshot: std::cell::RefCell<crate::ai::incremental_snapshot::CaptureScope>,
     pub(crate) proofs: std::cell::RefCell<crate::semantic::verification::modular::World>,
     /// Body-derived purity for this checking session; external declarations and
     /// persistent runtime-effect summaries cannot supply these proofs.
+    pub(crate) purity_defaults: std::cell::RefCell<
+        HashMap<
+            UnitId,
+            crate::semantic::effects::FactMap<
+                FunctionId,
+                crate::semantic::type_checker::purity::DefaultSeed,
+            >,
+        >,
+    >,
     pub(crate) purity_facts: std::cell::RefCell<
-        HashMap<UnitId, HashMap<FunctionId, crate::semantic::type_checker::purity::PuritySummary>>,
+        HashMap<
+            UnitId,
+            crate::semantic::effects::FactMap<
+                FunctionId,
+                crate::semantic::type_checker::purity::PuritySummary,
+            >,
+        >,
     >,
     /// Resolved argument retention of each checked unit's callables: the
     /// originating retaining span, or `None` for a callable proven not to retain.
     /// A callable missing here is unknown and treated as retaining.
-    pub(crate) loan_retention_facts:
-        std::cell::RefCell<HashMap<UnitId, HashMap<FunctionId, Option<Span>>>>,
+    pub(crate) loan_retention_facts: std::cell::RefCell<
+        HashMap<UnitId, crate::semantic::effects::FactMap<FunctionId, Option<Span>>>,
+    >,
     /// Verified contract proofs for this checking session only. Never restored
     /// from persistent runtime summaries or copied across source revisions.
     pub(crate) contract_facts: std::cell::RefCell<HashMap<UnitId, Arc<EffectFacts<EffectWitness>>>>,
     pub(crate) static_initializers: super::static_init::StaticInitQueries,
+    lock_globals:
+        std::cell::RefCell<HashMap<UnitId, crate::semantic::type_checker::lock_order::Globals>>,
+    pub(crate) lock_aliases: std::cell::RefCell<crate::semantic::type_checker::lock_order::Aliases>,
+    empty_locks: std::cell::RefCell<HashMap<UnitId, EmptyLockFacts>>,
     pub(crate) lock_orders: std::cell::RefCell<HashMap<UnitId, LockOrderFacts>>,
     root_locations: std::cell::RefCell<HashMap<(UnitId, BodyId), EffectRootLocation>>,
     unseen_roots: std::cell::RefCell<HashMap<UnitId, EffectRootInventory>>,
@@ -317,6 +417,7 @@ pub(crate) struct EffectQueries {
     source_reads: std::cell::RefCell<HashMap<UnitId, HashSet<UnitId>>>,
     roots: std::cell::RefCell<HashMap<UnitId, Vec<BodyId>>>,
     names: HashMap<String, UnitId>,
+    declaration_namespaces: HashMap<UnitId, Arc<str>>,
     dependencies: Option<std::rc::Rc<super::dependencies::ModuleDependencies>>,
     /// Resolved arithmetic/shift policy. Sessions without options conservatively
     /// retain all overflow fault paths.
@@ -328,13 +429,29 @@ pub(crate) struct EffectQueries {
 impl Default for EffectQueries {
     fn default() -> Self {
         Self {
+            unavailable: Default::default(),
+            flow: Default::default(),
+            values: Default::default(),
+            fields: Default::default(),
+            instance_sites: Default::default(),
+            instance_counts: Default::default(),
+            import_uses: Default::default(),
+            resident_helpers: Default::default(),
+            deferred_checks: Default::default(),
+            retained_waits: Default::default(),
+            fallback: None,
             snapshot: Default::default(),
             proofs: Default::default(),
             purity_facts: Default::default(),
+            purity_defaults: Default::default(),
             loan_retention_facts: Default::default(),
             contract_facts: Default::default(),
+            methods: Default::default(),
             static_initializers: Default::default(),
+            lock_aliases: Default::default(),
+            empty_locks: Default::default(),
             lock_orders: Default::default(),
+            lock_globals: Default::default(),
             root_locations: Default::default(),
             unseen_roots: Default::default(),
             active_unit: Default::default(),
@@ -357,6 +474,7 @@ impl Default for EffectQueries {
             source_reads: Default::default(),
             roots: Default::default(),
             names: HashMap::new(),
+            declaration_namespaces: HashMap::new(),
             dependencies: None,
             overflow_checks: true.into(),
             indirect_lock: Default::default(),
@@ -570,12 +688,27 @@ impl StoredEffectUnit {
 }
 
 impl EffectQueries {
+    pub(crate) fn region(previous: &std::rc::Rc<Self>) -> Self {
+        Self {
+            proofs: std::cell::RefCell::new(previous.proofs.borrow().fork()),
+            flow: previous.flow.clone(),
+            values: previous.values.clone(),
+            fallback: Some(std::rc::Rc::clone(previous)),
+            fields: previous.fields.region(),
+            overflow_checks: previous.overflow_checks,
+            ..Self::default()
+        }
+    }
     pub(crate) fn with_query_context(mut self, context: &super::query::QueryContext) -> Self {
         self.units.set_context(context);
         self
     }
 
     pub(crate) fn register_root(&self, unit: UnitId, body: BodyId, location: EffectRootLocation) {
+        // Only the structural revision producer reconciles removed owners.
+        if self.retains_regions() || self.fallback.is_some() {
+            return;
+        }
         self.unseen_roots
             .borrow_mut()
             .entry(unit)
@@ -605,6 +738,15 @@ impl EffectQueries {
                     .unwrap_or_default()
             });
         remaining.keys().copied().collect()
+    }
+    /// Only units whose summaries were evaluated enter this revision's map.
+    /// Consumers need not probe every unchanged module to discover a delta.
+    pub(crate) fn affected_function_entries(&self) -> Vec<(UnitId, FunctionId)> {
+        self.affected
+            .borrow()
+            .iter()
+            .flat_map(|(&unit, functions)| functions.iter().map(move |&function| (unit, function)))
+            .collect()
     }
     pub(crate) fn affected_functions(&self, unit: UnitId) -> HashSet<FunctionId> {
         self.affected
@@ -810,6 +952,13 @@ impl EffectQueries {
             ..Self::default()
         };
         for module in modules {
+            result.declaration_namespaces.insert(
+                module.id,
+                module
+                    .symbol_namespace
+                    .clone()
+                    .unwrap_or_else(|| Arc::from(module.identity_path())),
+            );
             result
                 .names
                 .insert(module.identity_path().to_string(), module.id);
@@ -990,16 +1139,19 @@ impl EffectQueries {
             .insert(unit, Arc::clone(&completed));
         Ok(completed)
     }
-    pub(crate) fn completed_helpers(&self, unit: UnitId) -> Option<Arc<super::HelperSummary>> {
-        Some(Arc::clone(&self.units.ready(&unit)?.helpers))
+    pub(super) fn proof_summary(&self, unit: UnitId) -> Option<Arc<UnitEffects>> {
+        self.completed
+            .borrow()
+            .get(&unit)
+            .cloned()
+            .or_else(|| self.fallback.as_ref()?.proof_summary(unit))
     }
-    pub(crate) fn nonpreemptible_helpers(
-        &self,
-        unit: UnitId,
-        _program: &Program,
-    ) -> anyhow::Result<Arc<super::HelperSummary>> {
-        self.completed_helpers(unit)
-            .ok_or_else(|| anyhow::anyhow!("unit effects not completed"))
+    pub(crate) fn completed_helpers(&self, unit: UnitId) -> Option<Arc<super::HelperSummary>> {
+        self.completed
+            .borrow()
+            .get(&unit)
+            .map(|value| Arc::clone(&value.helpers))
+            .or_else(|| self.fallback.as_ref()?.completed_helpers(unit))
     }
     #[cfg(test)]
     pub(crate) fn panic(&self, unit: UnitId, id: FunctionId) -> bool {
@@ -1062,12 +1214,20 @@ impl EffectQueries {
         unit: UnitId,
         id: FunctionId,
     ) -> Option<Arc<EffectCapabilities>> {
-        let completed = self.completed.borrow();
-        let result = completed.get(&unit)?;
-        Some(Arc::new(EffectCapabilities {
-            runtime: result.facts.get(&id)?.effects(),
-            may_io: result.may_io.contains(&id),
-        }))
+        let value = self
+            .completed
+            .borrow()
+            .get(&unit)
+            .and_then(|result| {
+                result.facts.get(&id).map(|fact| {
+                    Arc::new(EffectCapabilities {
+                        runtime: fact.effects(),
+                        may_io: result.may_io.contains(&id),
+                    })
+                })
+            })
+            .or_else(|| self.fallback.as_ref()?.effect_capabilities(unit, id));
+        self.observed(unit, id, resident::EvidenceKind::Runtime, value)
     }
 
     /// Evidence includes locations; capability consumers never read this table.
@@ -1079,18 +1239,102 @@ impl EffectQueries {
         let frozen = self
             .completed
             .borrow()
-            .get(&unit)?
-            .facts
-            .shared(&id)?
-            .clone();
-        if let Some(tracking) = self.tracking.borrow().upgrade() {
-            let evidence = tracking
+            .get(&unit)
+            .and_then(|result| result.facts.shared(&id))
+            .cloned();
+        let value = match frozen {
+            Some(frozen) => Some(if let Some(tracking) = self.tracking.borrow().upgrade() {
+                tracking
+                    .borrow()
+                    .effect_evidence(unit, id)
+                    .expect("completed effect evidence query")
+                    .summary
+            } else {
+                frozen
+            }),
+            None => self
+                .fallback
+                .as_ref()
+                .and_then(|base| base.effect_evidence(unit, id)),
+        };
+        self.observed(unit, id, resident::EvidenceKind::Runtime, value)
+    }
+
+    pub(crate) fn default_purity(
+        &self,
+        unit: UnitId,
+        id: FunctionId,
+    ) -> Option<crate::semantic::type_checker::purity::DefaultSeed> {
+        self.purity_defaults
+            .borrow()
+            .get(&unit)
+            .and_then(|facts| facts.get(&id))
+            .cloned()
+            .or_else(|| self.fallback.as_ref()?.default_purity(unit, id))
+    }
+
+    pub(crate) fn purity(
+        &self,
+        unit: UnitId,
+        id: FunctionId,
+    ) -> Option<crate::semantic::type_checker::purity::PuritySummary> {
+        let value = self
+            .purity_facts
+            .borrow()
+            .get(&unit)
+            .and_then(|facts| facts.get(&id))
+            .copied()
+            .or_else(|| self.fallback.as_ref()?.purity(unit, id));
+        self.observed(unit, id, resident::EvidenceKind::Purity, value)
+    }
+
+    pub(crate) fn loan_retention(&self, unit: UnitId, id: FunctionId) -> Option<Option<Span>> {
+        let value = self
+            .loan_retention_facts
+            .borrow()
+            .get(&unit)
+            .and_then(|facts| facts.get(&id))
+            .copied()
+            .or_else(|| self.fallback.as_ref()?.loan_retention(unit, id));
+        self.observed(unit, id, resident::EvidenceKind::Loan, value)
+    }
+
+    pub(crate) fn has_retained_contract(&self, unit: UnitId, id: FunctionId) -> bool {
+        self.fallback.as_ref().is_some_and(|previous| {
+            previous
+                .contract_facts
                 .borrow()
-                .effect_evidence(unit, id)
-                .expect("completed effect evidence query");
-            return Some(evidence.summary);
+                .get(&unit)
+                .is_some_and(|facts| facts.get(&id).is_some())
+        })
+    }
+    pub(crate) fn contract_summary(
+        &self,
+        unit: UnitId,
+        id: FunctionId,
+    ) -> Option<EffectSummary<EffectWitness>> {
+        let value = self
+            .contract_facts
+            .borrow()
+            .get(&unit)
+            .and_then(|facts| facts.get(&id))
+            .cloned()
+            .or_else(|| self.fallback.as_ref()?.contract_summary(unit, id));
+        self.observed(unit, id, resident::EvidenceKind::Contract, value)
+    }
+
+    // A staged unit owns its whole solution, including removals. Only
+    // an absent unit delegates to the next revision.
+    pub(crate) fn current_seed(
+        &self,
+        unit: UnitId,
+        id: FunctionId,
+    ) -> Option<EffectSummary<EffectWitness>> {
+        if self.solutions.borrow().contains_key(&unit) {
+            self.effect_seed(unit, id)
+        } else {
+            self.fallback.as_ref()?.current_seed(unit, id)
         }
-        Some(frozen)
     }
 
     /// Local seeds before unit-level dispatch propagation. Workspace queries
@@ -1118,7 +1362,18 @@ impl EffectQueries {
         body: BodyId,
         id: FunctionId,
     ) -> Option<(Arc<EffectSummary<EffectWitness>>, bool, bool)> {
-        let effects = self.units.ready(&unit)?;
+        let completed = self.completed.borrow();
+        // A fragment solves only its own declarations. Use the nearest
+        // complete provider revision, including tentative loop and IO facts.
+        let Some(effects) = completed.get(&unit) else {
+            if consumer == unit {
+                return None;
+            }
+            return self
+                .fallback
+                .as_ref()?
+                .source_effects(consumer, unit, body, id);
+        };
         if consumer != unit && self.tracking.borrow().upgrade().is_some() {
             self.source_reads
                 .borrow_mut()
@@ -1132,6 +1387,14 @@ impl EffectQueries {
             self.effect_capabilities(unit, id)?.may_io,
         ))
     }
+    /// Canonical source identity is independent of the consumer interface or alias.
+    pub(crate) fn declaration_namespace(&self, unit: UnitId) -> Option<Arc<str>> {
+        self.declaration_namespaces
+            .get(&unit)
+            .cloned()
+            .or_else(|| self.fallback.as_ref()?.declaration_namespace(unit))
+    }
+
     fn resolve_module(&self, consumer: UnitId, path: &str) -> Option<UnitId> {
         // Package modules register only their unspellable canonical namespace.
         // Legacy sessions retain their historical canonical/access-name adapter.
@@ -1176,12 +1439,90 @@ impl EffectQueries {
             .unwrap_or_else(|| unknown_external_capabilities(target))
     }
 
+    pub(crate) fn is_fragment(&self) -> bool {
+        self.fallback.is_some()
+    }
+    pub(crate) fn observes_fields(&self) -> bool {
+        self.retains_regions() || self.fallback.is_some()
+    }
+    pub(crate) fn record_instance_sites(
+        &self,
+        unit: UnitId,
+        graph: &CallGraph,
+        imports: &HashMap<String, String>,
+    ) {
+        if !self.retains_regions() && self.fallback.is_none() {
+            return;
+        }
+        let mut sites = self.instance_sites.borrow_mut();
+        let mut issued = 0;
+        for (&caller, calls) in graph.iter() {
+            for (&target, span) in &calls.call_spans {
+                if crate::semantic::ids::specialization_name(&target.name()).is_empty()
+                    && !target.owner().is_some_and(|name| {
+                        !crate::semantic::ids::specialization_name(&name).is_empty()
+                    })
+                {
+                    continue;
+                }
+                let key = self
+                    .external_target(unit, &target, imports)
+                    .unwrap_or((unit, target));
+                issued += 1;
+                sites
+                    .entry((unit, caller))
+                    .or_default()
+                    .push((key, span.start));
+            }
+            // Call spans are collected from a hash map. Compare specialization
+            // demands in source order even across separately seeded maps.
+            if let Some(records) = sites.get_mut(&(unit, caller)) {
+                records.sort_unstable_by_key(|&(key, offset)| (offset, key));
+            }
+        }
+        self.instance_counts.borrow_mut().insert(unit, issued);
+    }
+
+    pub(crate) fn take_demands(
+        &self,
+        units: impl IntoIterator<Item = UnitId>,
+    ) -> anyhow::Result<super::resident::InstanceSites> {
+        let mut issued = self.instance_counts.take();
+        let sites = self.instance_sites.take();
+        for ((unit, _), records) in &sites {
+            let Some(n) = issued.get_mut(unit) else {
+                anyhow::bail!("unissued specialization sites");
+            };
+            anyhow::ensure!(*n >= records.len(), "invalid specialization contribution");
+            *n -= records.len();
+        }
+        for unit in units {
+            anyhow::ensure!(
+                issued.remove(&unit) == Some(0),
+                "incomplete specialization sites"
+            );
+        }
+        anyhow::ensure!(issued.is_empty(), "unexpected specialization producer");
+        Ok(sites)
+    }
     pub(crate) fn external_target(
         &self,
         consumer: UnitId,
         target: &FunctionId,
         imports: &HashMap<String, String>,
     ) -> Option<(UnitId, FunctionId)> {
+        if let Some(previous) = &self.fallback {
+            return previous
+                .completed
+                .borrow()
+                .get(&consumer)
+                .filter(|accepted| {
+                    accepted.preemption_bodies.contains(target)
+                        || accepted.callables.contains(target)
+                })
+                .map(|_| (consumer, *target))
+                .or_else(|| previous.external_target(consumer, target, imports));
+        }
         let namespace = target.namespace();
         let owner = target.owner();
         // Module-qualified free calls use StaticCall's owner slot. Resolve
@@ -1258,7 +1599,11 @@ impl EffectQueries {
             .get(&unit)
             .and_then(|reach| reach.get(&id))
             .copied()
-            .unwrap_or(0)
+            .unwrap_or_else(|| {
+                self.fallback.as_ref().map_or(0, |previous| {
+                    previous.indirect_reach(consumer, target, imports)
+                })
+            })
     }
 
     pub(crate) fn external_lock_callable(
@@ -1301,7 +1646,10 @@ impl EffectQueries {
             });
         }
         let (unit, id) = self.external_target(consumer, target, imports)?;
-        if !self.units.is_ready(&unit) {
+        if self.fallback.is_none()
+            && !self.units.is_ready(&unit)
+            && !self.completed.borrow().contains_key(&unit)
+        {
             return Some(EffectCapabilities {
                 runtime: PANIC.union(LOCK_EFFECT_WAIT),
                 may_io: true,
@@ -1653,9 +2001,11 @@ impl<'a> ColdUnitSolve<'a> {
             index,
             consumer,
             overflow_checks: origins.map_or(true.into(), |(_, queries)| queries.overflow_checks),
-            plan: EffectPlan {
-                ambiguous,
-                ..EffectPlan::default()
+            plan: {
+                thread_local! { static EMPTY:EffectPlan=EffectPlan::default(); }
+                let mut plan = EMPTY.with(Clone::clone);
+                plan.ambiguous = ambiguous;
+                plan
             },
             problem: EffectProblem::new()
                 .external_callee(PANIC)
@@ -1904,10 +2254,12 @@ impl<'a> ColdUnitSolve<'a> {
                 .expect("direct effect dependencies have completed"),
             _ => scan().expect("direct effect scan is infallible"),
         };
-        self.plan.roots.insert(
-            body_id,
-            Arc::new(direct_bodies.iter().map(|d| d.id).collect()),
-        );
+        if !origins.is_some_and(|(_, queries)| queries.retains_regions()) {
+            self.plan.roots.insert(
+                body_id,
+                Arc::new(direct_bodies.iter().map(|d| d.id).collect()),
+            );
+        }
         if let Some((_, queries)) = origins
             && let Some(tracking) = queries.tracking.borrow().upgrade()
             && let Some(owner) = tracking.borrow().body_source_owner(body_id)
@@ -1925,11 +2277,18 @@ impl<'a> ColdUnitSolve<'a> {
 
     fn record_direct_part(&mut self, root: BodyId, direct: DirectBodyEffects) {
         let direct = Arc::new(direct);
-        self.plan
-            .direct
-            .entry(direct.id)
-            .or_default()
-            .insert(root, Arc::clone(&direct));
+        // Live checks re-evaluate an edited body and retain its final equation.
+        // Only the structural delta evaluator needs the decomposed direct parts.
+        if !self
+            .origins
+            .is_some_and(|(_, queries)| queries.retains_regions())
+        {
+            self.plan
+                .direct
+                .entry(direct.id)
+                .or_default()
+                .insert(root, Arc::clone(&direct));
+        }
         self.plan.bodies.insert(direct.id, direct.body);
         if direct.preemption_loop {
             self.preemption_loops.insert(direct.id);
@@ -2015,7 +2374,24 @@ impl<'a> ColdUnitSolve<'a> {
                     owner: id,
                     source: (span.file_id.0, span.start, span.end),
                 };
+                if let Some((_, queries)) = self.origins
+                    && let Some(unit) = self.consumer
+                    && let Some(units) = queries.resident_helpers.borrow_mut().as_mut()
+                {
+                    units
+                        .entry(unit)
+                        .or_default()
+                        .seeds
+                        .insert(id, witness.clone());
+                }
                 self.seed(id, NO_PREEMPT, Some(witness));
+            }
+            if cycles.contains(&id)
+                && let Some((_, queries)) = self.origins
+                && let Some(unit) = self.consumer
+                && let Some(units) = queries.resident_helpers.borrow_mut().as_mut()
+            {
+                units.entry(unit).or_default().cycles.insert(id);
             }
         }
     }
@@ -2043,6 +2419,25 @@ impl<'a> ColdUnitSolve<'a> {
                 mask = mask.union(NO_PREEMPT);
             }
             self.problem = std::mem::take(&mut self.problem).transmit(*id, mask);
+        }
+        if let Some(previous) = self.origins.and_then(|(_, q)| q.fallback.as_ref())
+            && let Some(unit) = self.consumer
+            && let Some(accepted) = previous.completed.borrow().get(&unit)
+        {
+            for (_, sites) in graph.iter() {
+                for &target in &sites.targets {
+                    if accepted.plan.helpers.contains_key(&target) && !helpers.contains_key(&target)
+                    {
+                        self.problem = std::mem::take(&mut self.problem).transmit(
+                            target,
+                            ANY_PANIC
+                                .union(LOCK_EFFECT_WAIT)
+                                .union(RuntimeEffects::MAY_ALLOCATE)
+                                .union(NO_PREEMPT),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2154,6 +2549,18 @@ impl<'a> ColdUnitSolve<'a> {
                         .and_then(|summary| summary.witness(LOCK_EFFECT_WAIT))
                         .cloned();
                     self.seed(*target, waiting, witness);
+                    if declaring == unit
+                        && queries.fallback.is_some()
+                        && let Some(summary) = evidence.as_ref()
+                    {
+                        for bit in [NO_PREEMPT, RuntimeEffects::MAY_ALLOCATE] {
+                            self.seed(
+                                *target,
+                                summary.effects().intersection(bit),
+                                summary.witness(bit).cloned(),
+                            );
+                        }
+                    }
                 }
                 self.seed(
                     *target,
@@ -2185,6 +2592,20 @@ impl<'a> ColdUnitSolve<'a> {
             }
             for &id in &self.may_io {
                 io_problem = io_problem.seed(id, io_bit, None);
+            }
+            if let Some(previous) = &queries.fallback {
+                for (_, sites) in io_graph.iter() {
+                    for &target in &sites.targets {
+                        if previous
+                            .completed
+                            .borrow()
+                            .get(&unit)
+                            .is_some_and(|accepted| accepted.preemption_bodies.contains(&target))
+                        {
+                            io_problem = io_problem.seed(target, RuntimeEffects::NONE, None);
+                        }
+                    }
+                }
             }
             let mut previous = queries.io_solutions.borrow_mut();
             crate::query_stats::add(crate::query_stats::Counter::EffectIoSolve, 1);
@@ -2272,9 +2693,13 @@ impl<'a> ColdUnitSolve<'a> {
                 .or_default()
                 .insert(source);
         }
-        self.plan.helpers = helpers.iter().map(|(&id, &span)| (id, span)).collect();
-        self.plan.loops = self.loop_spans.into_iter().collect();
-        let helpers = helpers
+        if !helpers.is_empty() {
+            self.plan.helpers = helpers.iter().map(|(&id, &span)| (id, span)).collect();
+        }
+        if !self.loop_spans.is_empty() {
+            self.plan.loops = self.loop_spans.into_iter().collect();
+        }
+        let helpers: super::HelperSummary = helpers
             .into_iter()
             .filter_map(|(id, span)| match facts.get(&id)?.witness(NO_PREEMPT)? {
                 EffectWitness::Helper { reason, .. } => Some((
@@ -2287,15 +2712,42 @@ impl<'a> ColdUnitSolve<'a> {
                 _ => None,
             })
             .collect();
+        // Each empty persistent collection owns a fixed-capacity node. Share
+        // these roots across small units until the first copy-on-write update.
+        thread_local! {
+            static NO_HELPERS: Arc<super::HelperSummary> = Arc::default();
+            static NO_BODIES: im::HashSet<BodyId> = im::HashSet::new();
+            static NO_FUNCTIONS: im::HashSet<FunctionId> = im::HashSet::new();
+            static NO_COPIES: im::OrdSet<(FunctionId, UnitId, FunctionId)> = im::OrdSet::new();
+        }
+        let functions = |set: HashSet<_>| {
+            if set.is_empty() {
+                NO_FUNCTIONS.with(Clone::clone)
+            } else {
+                set.into_iter().collect()
+            }
+        };
         UnitEffects {
             facts,
-            helpers: Arc::new(helpers),
-            loop_bodies: self.loop_bodies.into_iter().collect(),
+            helpers: if helpers.is_empty() {
+                NO_HELPERS.with(Clone::clone)
+            } else {
+                Arc::new(helpers)
+            },
+            loop_bodies: if self.loop_bodies.is_empty() {
+                NO_BODIES.with(Clone::clone)
+            } else {
+                self.loop_bodies.into_iter().collect()
+            },
             callables: callables.iter().copied().collect(),
-            may_io: self.may_io.into_iter().collect(),
+            may_io: functions(self.may_io),
             preemption_bodies: self.own.into_iter().collect(),
-            preemption_loops: self.preemption_loops.into_iter().collect(),
-            preemption_copies: self.preemption_copies.into_iter().collect(),
+            preemption_loops: functions(self.preemption_loops),
+            preemption_copies: if self.preemption_copies.is_empty() {
+                NO_COPIES.with(Clone::clone)
+            } else {
+                self.preemption_copies.into_iter().collect()
+            },
             plan: self.plan,
         }
     }
@@ -2736,6 +3188,22 @@ pub(crate) struct CallableIndex {
     pub(crate) local_methods: HashMap<FunctionId, FunctionId>,
     pub(crate) hierarchy: Arc<ClassHierarchy>,
     pub(crate) imports: Arc<HashMap<String, String>>,
+}
+
+/// Body evaluators and retained declaration environments share this immutable
+/// inventory. A new checking region replaces it before registering roots.
+#[derive(Default, Clone)]
+pub(crate) struct SharedCallableIndex(std::rc::Rc<CallableIndex>);
+impl std::ops::Deref for SharedCallableIndex {
+    type Target = CallableIndex;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for SharedCallableIndex {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::rc::Rc::make_mut(&mut self.0)
+    }
 }
 
 impl CallableIndex {

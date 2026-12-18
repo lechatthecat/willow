@@ -155,6 +155,38 @@ pub(crate) struct Record {
     emitted: Vec<Item>,
     source_symbols: crate::semantic::analysis_symbols::Facts,
 }
+/// Replay records share compact immutable bytes. Only the record currently
+/// being checked needs its decoded syntax, symbol reads and body outputs.
+pub(crate) struct EncodedRecord(crate::compiler_db::incremental::bytes::Bytes);
+impl EncodedRecord {
+    fn new(record: &Record) -> Self {
+        Self(
+            serde_json::to_vec(record)
+                .expect("precheck record serialization")
+                .into(),
+        )
+    }
+    fn decode(&self) -> anyhow::Result<Record> {
+        Ok(serde_json::from_slice(&self.0.decode()?)?)
+    }
+}
+// Persist the raw record inside the cache's shared compressed stream. Encoding
+// each record independently on disk prevents compression across common fields.
+impl Serialize for EncodedRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes = self.0.decode().map_err(serde::ser::Error::custom)?;
+        let raw: &serde_json::value::RawValue =
+            serde_json::from_slice(&bytes).map_err(serde::ser::Error::custom)?;
+        raw.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for EncodedRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        Ok(Self(raw.get().as_bytes().to_vec().into()))
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct ClassBodyFacts {
@@ -208,11 +240,17 @@ impl Serialize for ActiveRecords<'_> {
 
 #[derive(Default)]
 pub(crate) struct Cache {
-    records: RefCell<HashMap<String, Rc<Record>>>,
+    // Source-only contracts are observable if another body aborts expansion.
+    // Move these contributions into the resident index, never the disk cache.
+    pub(crate) source_contracts: RefCell<Vec<Diagnostic>>,
+    pub(crate) source_summaries:
+        RefCell<HashMap<crate::module::UnitId, super::generics::SourceSummaries>>,
+    records: RefCell<HashMap<String, Rc<EncodedRecord>>>,
     active: RefCell<HashSet<String>>,
     /// Source and expanded bodies reconcile at different stages of the frontend.
     pub(crate) body_facts: [RefCell<ClassBodyFacts>; 2],
     correspondence: crate::compiler_db::syntax::Correspondence,
+    coordinates_moved: bool,
     pub replay_us: Cell<u128>,
     pub semantic_us: Cell<u128>,
     pub bodies: Cell<usize>,
@@ -229,6 +267,7 @@ impl Cache {
     ) -> Self {
         let mut result = Self::default();
         result.correspondence.spans = correspondence.spans.clone();
+        result.coordinates_moved = correspondence.spans.iter().any(|(old, new)| old != new);
         if let Some(previous) = previous {
             *result.records.borrow_mut() = previous.records.borrow().clone();
             result.reuse_body_facts(previous, correspondence, true, |id| id);
@@ -314,15 +353,19 @@ impl Cache {
     pub(crate) fn active_records(&self) -> impl Serialize + '_ {
         ActiveRecords(self)
     }
-    pub(crate) fn restore(records: Vec<(String, Record)>) -> anyhow::Result<Self> {
+    pub(crate) fn restore(records: Vec<(String, EncodedRecord)>) -> anyhow::Result<Self> {
         let result = Self::default();
         let mut scratch = TypeChecker::new();
-        for (key, record) in records {
+        for (key, encoded) in records {
+            let record = encoded.decode()?;
             // Decode into an isolated checker before a persisted record can
             // mutate the live build. Malformed cache data is a cache miss.
             let body: super::body::TypedBody =
                 crate::compiler_db::syntax::decode_artifact(record.body.clone())?;
             scratch.absorb_body(body, None)?;
+            // Validation has no consumer for prior bodies' expression tables.
+            // Keep declaration writes, but release each body's temporary facts.
+            scratch.swap_body_outputs(&mut super::body::BodyOutputs::default());
             for (key, _) in &record.reads {
                 scratch.validate_precheck_key(key)?;
             }
@@ -334,7 +377,7 @@ impl Cache {
                 result
                     .records
                     .borrow_mut()
-                    .insert(key, Rc::new(record))
+                    .insert(key, Rc::new(encoded))
                     .is_none(),
                 "duplicate precheck record"
             );
@@ -748,21 +791,25 @@ impl TypeChecker {
             &self.local.declared_type_params,
             self.generics.abstract_check,
         );
-        let prior = cache.records.borrow().get(&key).cloned();
+        let encoded = cache.records.borrow().get(&key).cloned();
+        let prior = encoded.as_ref().and_then(|record| record.decode().ok());
         if let Some(prior) = prior
             && prior.syntax == syntax
             && prior.context == context
             && prior.input_spans.len() == input_spans.len()
         {
-            let local = prior
-                .input_spans
-                .iter()
-                .copied()
-                .zip(input_spans.iter().copied())
-                .collect();
-            let remapped: anyhow::Result<Record> = cache
-                .correspondence
-                .remap_with_spans(prior.as_ref(), &local);
+            let stationary = !cache.coordinates_moved && prior.input_spans == input_spans;
+            let remapped: anyhow::Result<Record> = if stationary {
+                Ok(prior)
+            } else {
+                let local = prior
+                    .input_spans
+                    .iter()
+                    .copied()
+                    .zip(input_spans.iter().copied())
+                    .collect();
+                cache.correspondence.remap_with_spans(&prior, &local)
+            };
             if let Ok(record) = remapped
                 && self.generics.replay_budget_allows(&record.writes)
                 && self.precheck_matches(&record)
@@ -781,10 +828,12 @@ impl TypeChecker {
                         .extend(record.source_symbols.clone());
                     self.absorb_body(body, None)
                         .expect("inline precheck output");
-                    cache
-                        .records
-                        .borrow_mut()
-                        .insert(key.clone(), Rc::new(record));
+                    if !stationary {
+                        cache
+                            .records
+                            .borrow_mut()
+                            .insert(key.clone(), Rc::new(EncodedRecord::new(&record)));
+                    }
                     cache.active.borrow_mut().insert(key);
                     cache
                         .replay_us
@@ -847,7 +896,7 @@ impl TypeChecker {
         cache
             .records
             .borrow_mut()
-            .insert(key.clone(), Rc::new(record));
+            .insert(key.clone(), Rc::new(EncodedRecord::new(&record)));
         cache.active.borrow_mut().insert(key);
         result
     }

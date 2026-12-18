@@ -54,6 +54,8 @@ pub struct DiagnosticCause {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Diagnostic {
+    #[serde(skip)]
+    pub(crate) production: super::checking::Production,
     /// Cached provenance; public views deliberately omit implementation metadata.
     #[serde(default, skip_serializing_if = "DiagnosticPhase::is_unspecified")]
     pub(crate) phase: DiagnosticPhase,
@@ -117,6 +119,7 @@ impl Diagnostic {
 
     pub fn new(severity: Severity, code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
+            production: Default::default(),
             phase: DiagnosticPhase::Unspecified,
             cause: None,
             severity,
@@ -274,10 +277,11 @@ impl SourceDiagnosticSet {
         if source.primary_span().is_none_or(|span| span.line == 0) {
             return Some(source);
         }
-        if self.0.contains(&source) {
+        let mut key = source.clone();
+        key.production = Default::default();
+        if !self.0.insert(key) {
             return None;
         }
-        self.0.insert(source.clone());
         Some(source)
     }
 }

@@ -191,7 +191,7 @@ fn execute(
                 let mut result = willow_compiler::ai::direct::DirectQueryResult::from(resolution);
                 session.display_query_locations(&mut result, options.absolute)?;
                 return Ok(
-                    json!({"schema":1,"kind":"suggest.parallel","status":result.status,"revision":session.snapshot().revision,"result":result}),
+                    json!({"schema":1,"kind":"suggest.parallel","status":result.status,"revision":session.snapshot().workspace_revision()?,"result":result}),
                 );
             }
         }

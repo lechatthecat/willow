@@ -1,0 +1,11 @@
+// Forwarding call chains share immutable effect summaries. Independent callers
+// can reuse the same callee without expanding its transitive call graph.
+fn source() -> i64 { return 42; }
+fn relay() -> i64 { return source(); }
+fn left() -> i64 { return relay(); }
+fn right() -> i64 { return relay(); }
+
+fn main() {
+    println(left());
+    println(right());
+}

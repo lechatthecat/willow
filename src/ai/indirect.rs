@@ -38,6 +38,7 @@ pub(super) fn infer(
     captures: &HashMap<UnitId, CapturedUnit>,
     nodes: &HashMap<Key, Function>,
     resolve: &impl Fn(UnitId, FunctionId) -> Key,
+    supplied: &[(Option<Key>, u64, Option<String>)],
 ) -> Inferred {
     let mut typed: [HashMap<&str, Candidates>; 64] = std::array::from_fn(|_| HashMap::new());
     let mut wild: [Candidates; 64] = std::array::from_fn(|_| Candidates::default());
@@ -46,19 +47,26 @@ pub(super) fn infer(
     let mut sites = Sites::new();
     let mut untyped_calls = [false; 64];
     let mut typed_calls: [BTreeSet<&str>; 64] = std::array::from_fn(|_| BTreeSet::new());
-    for (&unit, capture) in captures {
-        for (target, bit, key) in &capture.indirect.values {
-            let slot = bit.trailing_zeros() as usize;
-            let candidates = match key {
-                Some(key) => typed[slot].entry(key).or_default(),
-                None => &mut wild[slot],
-            };
-            if let Some(node) = target.and_then(|id| nodes.get(&resolve(unit, id))) {
-                candidates.targets.insert(node.id.clone());
-            } else {
-                candidates.opaque = true;
-            }
+    let local = captures.iter().flat_map(|(&unit, capture)| {
+        capture
+            .indirect
+            .values
+            .iter()
+            .map(move |(id, bit, key)| (id.map(|id| resolve(unit, id)), bit, key))
+    });
+    for (target, bit, key) in local.chain(supplied.iter().map(|(id, bit, key)| (*id, bit, key))) {
+        let slot = bit.trailing_zeros() as usize;
+        let candidates = match key {
+            Some(key) => typed[slot].entry(key).or_default(),
+            None => &mut wild[slot],
+        };
+        if let Some(node) = target.and_then(|key| nodes.get(&key)) {
+            candidates.targets.insert(node.id.clone());
+        } else {
+            candidates.opaque = true;
         }
+    }
+    for (&unit, capture) in captures {
         for call in &capture.indirect.calls {
             if let Some(targets) = &call.targets {
                 let caller = calls.entry(resolve(unit, call.caller)).or_default();
@@ -77,10 +85,7 @@ pub(super) fn infer(
                 callees.sort_unstable();
                 callees.dedup();
                 let slot = call.bit.trailing_zeros() as usize;
-                let id = format!(
-                    "$indirect-arity:{slot}:flow:{}",
-                    hash(format!("{opaque}:{callees:?}"))
-                );
+                let id = flow_id(slot, opaque, &callees);
                 caller.insert(id.clone());
                 sites.insert(
                     (unit, call.caller, call.span),
@@ -212,6 +217,13 @@ fn bucket(
             vec![]
         },
     }
+}
+
+pub(super) fn flow_id(slot: usize, opaque: bool, callees: &[String]) -> String {
+    format!(
+        "$indirect-arity:{slot}:flow:{}",
+        hash(format!("{opaque}:{callees:?}"))
+    )
 }
 
 pub(super) fn bucket_id(slot: usize) -> String {

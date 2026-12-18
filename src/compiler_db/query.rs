@@ -53,6 +53,8 @@ pub struct QueryStats {
     pub dependency_reads: usize,
     pub dependency_edges: usize,
     pub durability_shortcuts: usize,
+    pub invalidation_nodes: usize,
+    pub invalidation_edges: usize,
 }
 
 pub struct QueryTable<K, V> {
@@ -153,6 +155,17 @@ impl<K, V> Default for QueryTable<K, V> {
 impl<K, V> QueryTable<K, V> {
     pub(crate) fn set_context(&mut self, context: &QueryContext) {
         self.context = context.clone();
+    }
+    /// Drop a structural pass's memoized values once its last consumer has
+    /// finished. The retained evaluator owns its own immutable result roots.
+    pub(super) fn release_completed(&self) {
+        let mut states = lock(&self.states);
+        debug_assert!(
+            states
+                .values()
+                .all(|cell| matches!(*lock(&cell.state), State::Ready(_)))
+        );
+        *states = HashMap::new();
     }
     pub fn named(name: &'static str) -> Self {
         Self::in_context(name, &QueryContext::default())

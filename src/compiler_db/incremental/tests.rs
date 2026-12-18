@@ -74,8 +74,8 @@ fn derived_typed_wire_ownership_schema_and_green_hits() {
             let memo = queries.table.peek(&node).unwrap();
             let old = memo.get::<DerivedValue>();
             let canonical = old.canonical.clone();
-            for wire in [old.wire[1..].to_vec(), {
-                let mut wire = old.wire.as_ref().clone();
+            for wire in [old.wire.decode().unwrap()[1..].to_vec(), {
+                let mut wire = old.wire.decode().unwrap().into_owned();
                 wire[0] = 0;
                 wire
             }] {
@@ -89,7 +89,7 @@ fn derived_typed_wire_ownership_schema_and_green_hits() {
                                 canonical: canonical.clone(),
                                 epoch: 0,
                             },
-                            ResultFingerprint::bytes(&canonical),
+                            canonical.fingerprint(),
                         ),
                     )
                     .unwrap();
@@ -520,7 +520,7 @@ fn compact_parse_storage_and_projection_work_scale_with_owners() {
             ))
             .unwrap();
         assert!(
-            std::sync::Arc::ptr_eq(
+            Bytes::ptr_eq(
                 &parsed.owners["Function:function_0"].1.bytes,
                 &projection.get::<CompactJson>().bytes,
             ),
@@ -546,18 +546,32 @@ fn retained_accounting_includes_auxiliary_payload_capacity() {
         },
     );
     assert!(queries.retained_query_bytes() >= empty + 65_536);
-    let captured = queries.retained_query_bytes();
-    queries.prepared.insert(
-        BodyId::fresh(),
-        PreparedBody {
-            result: CompactJson::new(&Value::String("x".repeat(32_768))).unwrap(),
-            keys: Vec::with_capacity(128),
-            children: Vec::new(),
-        },
-    );
-    assert!(
-        queries.retained_query_bytes() >= captured + 32_768 + 128 * std::mem::size_of::<String>()
-    );
+    // Charge the actual allocation. Cover both a highly compressible
+    // result and a payload that still occupies at least 32 KiB when packed.
+    for (text, large) in [
+        ("x".repeat(32_768), false),
+        (
+            serde_json::to_string(&(0..32_768).collect::<Vec<_>>()).unwrap(),
+            true,
+        ),
+    ] {
+        let captured = queries.retained_query_bytes();
+        let result = CompactJson::new(&Value::String(text)).unwrap();
+        let payload = result.bytes.retained();
+        assert_eq!(payload >= 32_768, large);
+        queries.prepared.insert(
+            BodyId::fresh(),
+            PreparedBody {
+                result,
+                keys: Vec::with_capacity(128),
+                children: Vec::new(),
+            },
+        );
+        assert!(
+            queries.retained_query_bytes()
+                >= captured + payload + 128 * std::mem::size_of::<String>()
+        );
+    }
 }
 #[test]
 fn immutable_package_durability_requires_git_revision_and_checksum() {
@@ -714,7 +728,8 @@ fn review_visible_scope_tracks_imports_and_resolved_declarations() {
         signature
             .read_visible_scope(UnitId::ENTRY, path)
             .unwrap()
-            .get::<CompactJson>()
+            .get::<ScopeValue>()
+            .declarations
             .decode::<Value>()
             .unwrap(),
         scope
@@ -1090,8 +1105,8 @@ fn candidate_rollback_and_unchanged_parse() {
 #[test]
 fn canonical_binary_persistence_preserves_all_bytes_and_rejects_malformed_keys() {
     #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-    struct Key(#[serde(with = "canonical_buffer")] Vec<u8>);
-    let key = Key((0..=255).collect());
+    struct Key(Bytes);
+    let key = Key((0..=255).collect::<Vec<u8>>().into());
     let wire = serde_json::to_vec(&key).unwrap();
     assert_eq!(serde_json::from_slice::<Key>(&wire).unwrap(), key);
     for malformed in ["\"a\"", "\"zz\"", "\"é\""] {

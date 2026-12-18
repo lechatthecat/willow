@@ -170,6 +170,10 @@ pub fn panic_effects() -> bool {
     panic_effects_value(Setting::PanicEffects.unicode().ok().as_deref())
 }
 
+pub fn compiler_owner() -> bool {
+    query_cache() && enabled_unless_zero(Setting::CompilerOwner.os().as_deref())
+}
+
 pub fn query_cache() -> bool {
     enabled_unless_zero(Setting::QueryCache.os().as_deref())
 }

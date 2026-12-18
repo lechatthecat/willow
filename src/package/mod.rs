@@ -30,7 +30,9 @@ mod git_tests;
 
 mod verify;
 pub use verify::{Verification, verify_package};
-pub(crate) use verify::{discover_sources, discover_sources_for_overview};
+pub(crate) use verify::{
+    discover_sources, discover_sources_checked, discover_sources_for_overview,
+};
 
 pub(crate) mod commands;
 pub use commands::{

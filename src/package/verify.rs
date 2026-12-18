@@ -258,6 +258,19 @@ fn discover_sources_with_aliases(
     src: &Path,
     deduplicate_aliases: bool,
 ) -> Result<BTreeMap<String, std::path::PathBuf>, VerificationError> {
+    discover_sources_checked(root, src, deduplicate_aliases, || Ok(()))
+}
+
+/// Poll even on ignored entries. A project can contain arbitrarily many
+/// non-source files between two modules. Ordinary walks supply a no-op.
+pub(crate) fn discover_sources_checked(
+    root: &Path,
+    src: &Path,
+    deduplicate_aliases: bool,
+    check: impl Fn() -> std::io::Result<()>,
+) -> Result<BTreeMap<String, std::path::PathBuf>, VerificationError> {
+    let checkpoint = || check().map_err(|e| failure("source_layout_invalid", e));
+    checkpoint()?;
     // Callers may spell the project root and its source root differently
     // (one resolved, one through a symlinked location such as macOS `/var`).
     // Resolve both once; the walk then compares one spelling throughout.
@@ -274,6 +287,7 @@ fn discover_sources_with_aliases(
     let mut directories = std::collections::HashSet::new();
     let mut modules = BTreeMap::new();
     while let Some(dir) = stack.pop() {
+        checkpoint()?;
         let canonical = contained_path(root, &dir).map_err(package_error)?;
         if !directories.insert(canonical.clone()) {
             if deduplicate_aliases {
@@ -287,6 +301,7 @@ fn discover_sources_with_aliases(
             &dir
         };
         for entry in std::fs::read_dir(scan_dir).map_err(|e| failure("source_layout_invalid", e))? {
+            checkpoint()?;
             let path = entry
                 .map_err(|e| failure("source_layout_invalid", e))?
                 .path();
@@ -348,6 +363,7 @@ fn discover_sources_with_aliases(
             }
         }
     }
+    checkpoint()?;
     Ok(modules)
 }
 

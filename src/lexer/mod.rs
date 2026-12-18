@@ -32,6 +32,26 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    pub(crate) fn block_end(&mut self) -> Option<usize> {
+        let mut depth = 0usize;
+        loop {
+            self.skip_whitespace_and_comments().ok()?;
+            if self.pos >= self.bytes.len() {
+                return None;
+            }
+            match self.next_token().ok()?? {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(self.pos);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn tokenize(&mut self) -> Result<Vec<Token>, LexError> {
         let mut tokens = Vec::new();
         let mut errors = Vec::new();

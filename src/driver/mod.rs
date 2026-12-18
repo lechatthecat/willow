@@ -73,6 +73,77 @@ impl<'a> CompilerSession<'a> {
         self.execute(emitter, false)
     }
 
+    /// Internal direct-command fast path. A miss uses the complete overview
+    /// request; this method never writes a cache or publishes project locks.
+    #[doc(hidden)]
+    pub fn cached_effects_with_emitter(
+        &self,
+        selector: &str,
+        options: ai::direct::DirectQueryOptions,
+        human: bool,
+        absolute: bool,
+        emitter: &mut dyn diagnostics::DiagnosticEmitter,
+    ) -> Result<Option<(String, ai::direct::DirectQueryResult)>> {
+        if !willow_abi::settings::query_cache() {
+            return Ok(None);
+        }
+        let _symbols = self.symbols.enter();
+        let _query_stats = query_stats::Session::enter();
+        let path = std::fs::canonicalize(self.src)?;
+        let source = diagnostics::source_encoding::report_read(
+            compiler_db::captured::FileInput::read(path.clone()).map(|input| input.source),
+            self.src,
+            emitter,
+        )?;
+        let root = path.parent().context("source has no parent")?;
+        // Read-only analysis diagnostics use the canonical entry path, unlike
+        // the check command's user-spelled path. Replay the same presentation.
+        let map = diagnostics::SourceMap::new(path.to_str().context("non UTF-8 path")?, source);
+        let mut inputs =
+            compiler_db::inputs::CompilerInputs::native(self.opts.clone(), root.to_owned())
+                .resolve_project_analysis(
+                    self.project_root.as_deref(),
+                    package::LockPublication::Preserve,
+                )?;
+        if let Some(project) = &self.project_root {
+            let (project, source_root) = discovery_roots(&inputs, project, root);
+            inputs.check_modules = package::discover_sources_for_overview(&project, &source_root)?;
+        }
+        let Some(request) = compiler_db::persistent::completed::Request::new(&inputs, &map) else {
+            return Ok(None);
+        };
+        let cached = compiler_db::owner::effects(
+            self.src,
+            self.project_root.as_deref(),
+            request.clone(),
+            &map,
+            selector,
+            emitter,
+        )?;
+        let mut session = match cached {
+            Some(session) => session,
+            None if !compiler_db::persistent::completed::entry_current(self.src, &path) => {
+                return Ok(None);
+            }
+            None => match request.effects(&inputs, &map, selector, self.src, emitter)? {
+                Some(session) => session,
+                None => return Ok(None),
+            },
+        };
+        session.bind_cached_entry(map);
+        let mut result = session.query_typed_with_options(
+            ai::direct::DirectCommand::Effects,
+            selector,
+            &ai::direct::SelectorFilter::default(),
+            options,
+        )?;
+        if human {
+            session.display_function_targets(&mut result, absolute)?;
+        }
+        session.display_query_locations(&mut result, absolute)?;
+        Ok(Some((session.session.revision().to_owned(), result)))
+    }
+
     /// Build a read-only analysis snapshot from the same checked frontend,
     /// without codegen or publishing project locks/edit metadata.
     pub fn analysis_with_emitter(
@@ -154,6 +225,16 @@ impl<'a> CompilerSession<'a> {
         mode: AnalysisMode,
         consume: impl FnOnce(&Frontend, ai::Snapshot) -> Result<T>,
     ) -> Result<T> {
+        self.analysis_attempt(emitter, mode, consume, true)
+    }
+
+    fn analysis_attempt<T>(
+        self,
+        emitter: &mut dyn diagnostics::DiagnosticEmitter,
+        mode: AnalysisMode,
+        consume: impl FnOnce(&Frontend, ai::Snapshot) -> Result<T>,
+        retry: bool,
+    ) -> Result<T> {
         let _symbols = self.symbols.enter();
         let _query_stats = query_stats::Session::enter();
         let _node_ids = parser::ast::NodeIdSession::enter();
@@ -186,16 +267,44 @@ impl<'a> CompilerSession<'a> {
             };
         }
         context.check_modules.clone_from(&inputs.check_modules);
+        use compiler_db::persistent::completed::{Recording, Request, Trace};
+        let guard = (mode == AnalysisMode::Overview)
+            .then(|| Request::observe(&inputs, &map).context("cannot observe overview inputs"))
+            .transpose()?
+            .map(|request| (request, inputs.guard_configuration(), Trace::enter(&map)));
         inputs.capture_analysis = true;
         inputs.verification = mode == AnalysisMode::Verification;
         let frontend = if !inputs.verification {
+            let mut buffered = Recording::buffered();
             let mut recording = ai::verify::RecordingDiagnostics {
-                downstream: emitter,
+                downstream: if guard.is_some() {
+                    &mut buffered
+                } else {
+                    emitter
+                },
                 captured: ai::verify::Diagnostics::default(),
             };
-            let frontend = run_frontend_with_inputs(&source, root, &map, inputs, &mut recording)?;
+            let result = run_frontend_with_inputs(&source, root, &map, inputs, &mut recording);
             context.diagnostics = recording.captured.facts;
-            frontend
+            if let Some((request, configuration, trace)) = guard {
+                if !trace.stable(&request, &configuration, &map, true)
+                    || !compiler_db::persistent::completed::entry_current(self.src, &path)
+                {
+                    anyhow::ensure!(retry, "inputs changed during verification retry");
+                    drop(trace);
+                    drop(result);
+                    let _fresh = compiler_db::persistent::Bypass::enter();
+                    return Self::new(
+                        self.src,
+                        self.out,
+                        &configuration.options,
+                        self.project_root,
+                    )
+                    .analysis_attempt(emitter, mode, consume, false);
+                }
+                buffered.finish().emit(&map, emitter)?;
+            }
+            result?
         } else {
             run_frontend_with_inputs(&source, root, &map, inputs, emitter)?
         };
@@ -228,6 +337,21 @@ impl<'a> CompilerSession<'a> {
         emitter: &mut dyn diagnostics::DiagnosticEmitter,
         discover: bool,
     ) -> Result<(Frontend, String, diagnostics::SourceMap)> {
+        let (source, root, map, inputs) = self.frontend_inputs(emitter, discover)?;
+        let frontend = run_frontend_with_inputs(&source, &root, &map, inputs, emitter)?;
+        Ok((frontend, source, map))
+    }
+
+    pub(crate) fn frontend_inputs(
+        &self,
+        emitter: &mut dyn diagnostics::DiagnosticEmitter,
+        discover: bool,
+    ) -> Result<(
+        String,
+        PathBuf,
+        diagnostics::SourceMap,
+        compiler_db::inputs::CompilerInputs,
+    )> {
         // Match analysis/verification identity before deriving roots and query
         // keys, so relative CLI checks populate the same persistent cache.
         let src_path =
@@ -237,6 +361,8 @@ impl<'a> CompilerSession<'a> {
             self.src,
             emitter,
         )?;
+
+        query_stats::source_inspected(source.len());
 
         // Import resolution root: the directory containing the source file.
         let root = src_path
@@ -257,15 +383,94 @@ impl<'a> CompilerSession<'a> {
             let (project, source_root) = discovery_roots(&inputs, project, &root);
             inputs.check_modules = package::discover_sources(&project, &source_root)?;
         }
-        let frontend = run_frontend_with_inputs(&source, &root, &map, inputs, emitter)?;
-        Ok((frontend, source, map))
+        Ok((source, root, map, inputs))
     }
 
     fn execute(self, emitter: &mut dyn diagnostics::DiagnosticEmitter, build: bool) -> Result<()> {
+        self.execute_attempt(emitter, build, true)
+    }
+    fn execute_attempt(
+        self,
+        emitter: &mut dyn diagnostics::DiagnosticEmitter,
+        build: bool,
+        retry: bool,
+    ) -> Result<()> {
         let _symbols = self.symbols.enter();
         let _query_stats = query_stats::Session::enter();
         let _node_ids = parser::ast::NodeIdSession::enter();
-        let (frontend, source, map) = self.checked_frontend(emitter, !build)?;
+        let (source, root, map, mut inputs) = self.frontend_inputs(emitter, !build)?;
+        let publication = (build && retry)
+            .then(|| compiler_db::owner::Publication::begin(&inputs, &map))
+            .flatten();
+        let publishing = publication.as_ref().is_some_and(|p| p.requested());
+        let memo = (!build && retry)
+            .then(|| compiler_db::persistent::completed::Request::new(&inputs, &map))
+            .flatten();
+        if let Some(memo) = &memo {
+            use compiler_db::persistent::completed::Replay;
+            match memo.replay(&inputs, &map, emitter)? {
+                Replay::Hit => return Ok(()),
+                Replay::Miss => (),
+                Replay::Changed => return self.execute_attempt(emitter, build, false),
+            }
+        }
+        inputs.cache_analysis |= memo.is_some();
+        inputs.incremental_check = memo.is_some();
+        let projection = memo.as_ref().map(|memo| memo.projection());
+        if let Some(projection) = &projection {
+            inputs.snapshot = projection.state.capture_scope();
+            inputs.snapshot_generation = projection.generation.clone();
+        }
+        let observation = (!build && memo.is_none())
+            .then(|| {
+                compiler_db::persistent::completed::Request::observe(&inputs, &map)
+                    .context("cannot observe check inputs")
+            })
+            .transpose()?;
+        let guard = memo.as_ref().or(observation.as_ref());
+        let trace = (publishing || guard.is_some())
+            .then(|| compiler_db::persistent::completed::Trace::enter(&map));
+        let local = trace
+            .is_none()
+            .then(semantic::verification::service::Scope::begin);
+        // The producer consumes its inputs even on rejection. Keep the
+        // configuration for the final guard only on a cold check.
+        let guard_inputs = guard.map(|_| inputs.guard_configuration());
+        let mut recording = compiler_db::persistent::completed::Recording::buffered();
+        let result = {
+            let _local =
+                (publication.is_some() || !retry).then(compiler_db::persistent::Bypass::enter);
+            run_frontend_with_inputs(&source, &root, &map, inputs, &mut recording)
+        };
+        let diagnostics = recording.finish();
+        // Select the attempt before releasing any frontend diagnostic or
+        // passing the verified program on to code generation.
+        let conflict = trace.as_ref().is_some_and(|t| {
+            guard.is_some_and(|request| {
+                !t.stable(
+                    request,
+                    guard_inputs.as_ref().expect("check configuration"),
+                    &map,
+                    false,
+                )
+            })
+        });
+        if conflict && retry {
+            drop(trace);
+            drop(local);
+            drop(result);
+            let clean = Self::new(self.src, self.out, &self.opts, self.project_root);
+            return clean.execute_attempt(emitter, build, false);
+        }
+        anyhow::ensure!(!conflict, "inputs changed during verification retry");
+        diagnostics.emit(&map, emitter)?;
+        let frontend = result?;
+        let mut trace = trace;
+        if let (Some(publication), true) = (publication, publishing)
+            && let Some(trace) = trace.take()
+        {
+            publication.finish(&frontend, &trace.finish());
+        }
         if let Some(plan) = frontend
             .db
             .package_graph()
@@ -329,6 +534,35 @@ impl<'a> CompilerSession<'a> {
             );
             diagnostics::storage::report(result, emitter, &map)
         } else {
+            if bound.is_empty()
+                && !has_native_sources
+                && compiler_db::persistent::can_persist(&frontend)
+                && let (Some(memo), Some(trace)) = (memo, trace)
+            {
+                // Capture is not proof admission. Only merge the old graph
+                // with the current producer after the live receipt guard.
+                let projection = projection.expect("completed check projection");
+                let snapshot = if projection
+                    .service
+                    .as_ref()
+                    .is_some_and(|prior| prior.contract() != trace.receipt().contract())
+                {
+                    query_stats::query_cache(|| {
+                        "projection discarded: verification service changed".into()
+                    });
+                    None
+                } else {
+                    memo.prepare_effects(
+                        &frontend,
+                        Path::new(&map.path),
+                        &source,
+                        self.project_root.as_deref(),
+                        projection,
+                    )
+                };
+                drop(frontend);
+                memo.save(trace.finish(), diagnostics, snapshot);
+            }
             Ok(())
         }
     }

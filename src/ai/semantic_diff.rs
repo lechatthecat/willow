@@ -1298,13 +1298,63 @@ fn compare_keys(
     })
 }
 pub fn verify(options: &Options) -> Result<SemanticDiff> {
+    Ok(verify_effects(options, None)?.0)
+}
+#[derive(Clone, Copy)]
+pub enum Format {
+    Json,
+    Text,
+    Explain,
+}
+impl Format {
+    fn render(self, report: &SemanticDiff) -> Result<String> {
+        Ok(match self {
+            Self::Json => format!("{}\n", serde_json::to_string(report)?),
+            _ => report.human(matches!(self, Self::Explain)),
+        })
+    }
+}
+pub fn verify_rendered(
+    options: &Options,
+    policy: Option<&contracts::Policy>,
+    format: Format,
+) -> Result<(String, i32)> {
+    if let Some(policy) = policy {
+        return contracts::rendered(options, policy, format);
+    }
+    let (report, output) = verify_effects(options, Some(format))?;
+    Ok((output.expect("rendered effects"), report.exit_code()))
+}
+fn verify_effects(
+    options: &Options,
+    format: Option<Format>,
+) -> Result<(SemanticDiff, Option<String>)> {
+    let request = crate::semantic::verification::service::Scope::begin();
     let root = std::fs::canonicalize(&options.root)?;
-    let before = tree::base(&root, &options.base)?;
+    let object = tree::resolve_base(&root, &options.base)?;
+    let before = tree::base(&root, &object)?;
     let target = tree::target(&root)?;
-    let before_digest = hash_serialized(&before)?;
-    let target_digest = hash_serialized(&target)?;
+    let mut report = verify_effects_in(options, &before, &target)?;
+    let mut output = format.map(|f| f.render(&report)).transpose()?;
+    if !request.scope.receipt().current()
+        || std::fs::canonicalize(&options.root)? != root
+        || tree::target(&root)? != target
+    {
+        report =
+            SemanticDiff::incomplete("verification inputs changed before report release".into());
+        output = format.map(|f| f.render(&report)).transpose()?;
+    }
+    Ok((report, output))
+}
+fn verify_effects_in(
+    options: &Options,
+    before: &tree::Tree,
+    target: &tree::Tree,
+) -> Result<SemanticDiff> {
+    let before_digest = hash_serialized(before)?;
+    let target_digest = hash_serialized(target)?;
     let scratch = tree::Scratch::new()?;
-    scratch.write(&BTreeMap::new(), &before)?;
+    scratch.write(&BTreeMap::new(), before)?;
     let mut revision = crate::compiler_db::revision::AnalysisRevision::default();
     let incomplete = |error: anyhow::Error, before: Option<&Capture>, after: Option<&Capture>| {
         let mut report = SemanticDiff::incomplete(
@@ -1324,12 +1374,12 @@ pub fn verify(options: &Options) -> Result<SemanticDiff> {
         );
         report
     };
-    let base_analysis = resolve_entry(options, &before).and_then(|entry| {
+    let base_analysis = resolve_entry(options, before).and_then(|entry| {
         analyze(options, &scratch, &mut revision, &entry).map(|capture| (entry, capture))
     });
     let mut report = match base_analysis {
         Err(error) => incomplete(error, None, None),
-        Ok((base_entry, a)) => match resolve_entry(options, &target) {
+        Ok((base_entry, a)) => match resolve_entry(options, target) {
             Err(error) => incomplete(error, Some(&a), None),
             Ok(target_entry)
                 if before.contains_key("project.toml") != target.contains_key("project.toml")
@@ -1342,7 +1392,7 @@ pub fn verify(options: &Options) -> Result<SemanticDiff> {
                 )
             }
             Ok(target_entry) => match scratch
-                .write(&before, &target)
+                .write(before, target)
                 .and_then(|()| analyze(options, &scratch, &mut revision, &target_entry))
             {
                 Err(error) => incomplete(error, Some(&a), None),
@@ -1359,10 +1409,11 @@ pub fn verify(options: &Options) -> Result<SemanticDiff> {
         revision: "working-tree".into(),
         digest: target_digest.clone(),
     });
-    report.human_locations = locations::HumanLocations::new(&report, &before, &target);
-    check_target(&mut report, &root, &target_digest)?;
+    report.human_locations = locations::HumanLocations::new(&report, before, target);
+
     Ok(report)
 }
+#[cfg(test)]
 fn check_target(report: &mut SemanticDiff, root: &Path, digest: &str) -> Result<()> {
     if hash_serialized(&tree::target(root)?)? != digest {
         report.status = ReportStatus::Incomplete;

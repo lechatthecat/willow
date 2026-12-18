@@ -26,6 +26,7 @@ pub mod prelude;
 pub mod project;
 pub(crate) mod qualified_name;
 mod query_stats;
+mod regular_file;
 pub mod rust_bridge_ir;
 pub mod rust_module;
 pub mod semantic;

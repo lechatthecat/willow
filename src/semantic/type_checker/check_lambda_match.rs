@@ -374,12 +374,17 @@ impl TypeChecker {
         // body has no BodyId, so it gets a fresh one: its waits and calls must
         // still be attributed to it, as under body queries, or a function
         // value made from it could not be classified.
-        let callable = lambda_body
-            .or(match &l.body {
+        let callable = lambda_body.map(FunctionId::lambda).or_else(|| {
+            let block = match &l.body {
                 LambdaBody::Block(body) => Some(body.id),
-                LambdaBody::Expr(_) => self.body_queries.is_none().then(BodyId::fresh),
-            })
-            .map(FunctionId::lambda);
+                LambdaBody::Expr(_) => None,
+            };
+            if self.body_queries.is_none() {
+                Some(FunctionId::unindexed_lambda(block))
+            } else {
+                block.map(FunctionId::lambda)
+            }
+        });
         let capture_bindings = self.local.capture_bindings.clone();
         let result = self.check_lambda_body(
             l,

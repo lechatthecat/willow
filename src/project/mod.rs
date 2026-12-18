@@ -63,17 +63,34 @@ pub struct ProjectSection {
 
 impl ProjectManifest {
     pub fn load(manifest_path: &Path) -> Result<Self> {
+        Self::load_with_source(manifest_path).map(|(manifest, _)| manifest)
+    }
+
+    /// CLI selection needs the exact bytes parsed under this lease.
+    #[doc(hidden)]
+    pub fn load_with_source(manifest_path: &Path) -> Result<(Self, String)> {
         let root = manifest_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let _transaction = crate::workspace_transaction::WorkspaceFileTransaction::existing(root)?;
-        Self::load_snapshot(manifest_path)
+        Self::read_manifest(manifest_path)
     }
 
     /// Read a manifest from an already leased, read-only build snapshot.
+    #[cfg(target_os = "linux")]
     pub(crate) fn load_snapshot(manifest_path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(manifest_path).map_err(|e| {
+        Self::read_manifest(manifest_path).map(|(manifest, _)| manifest)
+    }
+
+    /// Recheck the exact selection without reparsing or waiting on a replaced pipe.
+    #[doc(hidden)]
+    pub fn source_matches(path: &Path, text: &str) -> bool {
+        crate::regular_file::read_input(path).is_ok_and(|actual| actual == text.as_bytes())
+    }
+
+    fn read_manifest(manifest_path: &Path) -> Result<(Self, String)> {
+        let text = crate::regular_file::read_text(manifest_path).map_err(|e| {
             ManifestError::Invalid(format!("cannot read {}: {e}", manifest_path.display()))
         })?;
         let value: toml::Value = toml::from_str(&text)
@@ -90,7 +107,7 @@ impl ProjectManifest {
             .try_into()
             .map_err(|e| ManifestError::Invalid(format!("{}: {e}", manifest_path.display())))?;
         manifest.validate()?;
-        Ok(manifest)
+        Ok((manifest, text))
     }
 
     /// Dependencies must opt into the versioned manifest format.

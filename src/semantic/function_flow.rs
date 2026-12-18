@@ -9,6 +9,7 @@ mod construction_tests;
 mod reason;
 mod signature;
 pub use reason::FunctionFlowReason;
+pub(crate) mod resident;
 mod solver;
 use crate::diagnostics::Span;
 use crate::id_collections::IdMap;
@@ -22,6 +23,7 @@ use crate::semantic::{
     ids::{FunctionId, TypeId},
     indirect_lock::IndirectInputs,
 };
+use crate::{compiler_db::effects::EffectQueries, module::UnitId};
 pub(crate) use bounds::attach;
 pub(crate) use signature::type_key;
 use solver::*;
@@ -60,6 +62,7 @@ impl Env {
     }
 }
 struct Builder<'a> {
+    roots: Vec<FunctionId>,
     solver: Solver,
     exprs: IdMap<ExprId, usize>,
     origins: HashMap<Span, Option<FunctionId>>,
@@ -77,6 +80,151 @@ struct Builder<'a> {
     escape: usize,
 }
 impl Builder<'_> {
+    fn collect_constraints(
+        &mut self,
+        program: &Program,
+        inputs: &IndirectInputs,
+        retained: Option<(&EffectQueries, UnitId)>,
+    ) {
+        let b = self;
+        b.origins = inputs.values.iter().map(|v| (v.span, v.target)).collect();
+        b.super_calls = inputs.super_calls.iter().copied().collect();
+        for (span, names) in &inputs.memberwise {
+            let fields: std::sync::Arc<[usize]> = names.iter().map(|name| b.field(name)).collect();
+            b.memberwise.insert(*span, fields);
+        }
+        struct FlowRoot<'a> {
+            id: FunctionId,
+            params: &'a [Param],
+            event: AstEvent<'a>,
+            public: bool,
+        }
+        let mut roots = Vec::new();
+        for item in &program.items {
+            match item {
+                Item::Function(f) if f.rust_bridge.is_none() => roots.push(FlowRoot {
+                    id: FunctionId::free_from_source_name(&f.name),
+                    params: f.params.as_slice(),
+                    event: AstEvent::Block(&f.body),
+                    public: f.public(),
+                }),
+                Item::Interface(i) if i.type_params.is_empty() => {
+                    for m in &i.methods {
+                        if let Some(body) = &m.default_body {
+                            roots.push(FlowRoot {
+                                id: super::type_checker::interface_default_effect_id(
+                                    &i.name, &m.name,
+                                ),
+                                params: &m.params,
+                                event: AstEvent::Block(body),
+                                public: true,
+                            });
+                        }
+                    }
+                }
+                Item::Class(c) => {
+                    b.classes.insert(c.name.clone());
+                    b.storage_escape |= c.public();
+                    for m in &c.methods {
+                        if c.is_open() || m.is_open() {
+                            b.open_methods
+                                .insert(FunctionId::method(TypeId::local(&c.name), &m.name));
+                        }
+                        roots.push(FlowRoot {
+                            id: FunctionId::method(TypeId::local(&c.name), &m.name),
+                            params: m.params.as_slice(),
+                            event: AstEvent::Block(&m.body),
+                            public: m.public() || c.is_open() || m.is_open(),
+                        });
+                    }
+                    for m in &c.constructors {
+                        roots.push(FlowRoot {
+                            id: FunctionId::method(TypeId::local(&c.name), "init"),
+                            params: m.params.as_slice(),
+                            event: AstEvent::Block(&m.body),
+                            public: false,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (owner, &FlowRoot { id, params, .. }) in (0u32..).zip(&roots) {
+            b.solver.owner = owner;
+            let sig = b.signature(id, params.len());
+            if retained.is_some() {
+                for (p, node) in params.iter().zip(sig.params) {
+                    b.solver.nodes[node].callable |=
+                        matches!(p.ty, Type::Fn(..) | Type::Closure(..));
+                }
+            }
+            for (p, reference) in params.iter().zip(
+                &mut b
+                    .solver
+                    .signatures
+                    .get_mut(&id)
+                    .expect("the callable signature was registered immediately before updating it")
+                    .references,
+            ) {
+                *reference |= matches!(p.mode, ParamMode::Reference { .. });
+            }
+        }
+        for item in &program.items {
+            if let Item::Function(f) = item
+                && f.public()
+                && b.storage_type(&f.return_type)
+            {
+                b.storage_escape = true;
+            }
+        }
+        if let Some((queries, unit)) = retained {
+            if queries.is_fragment() {
+                queries.flow.borrow().prepare(unit, b, inputs, queries);
+            } else {
+                // Visibility and public parameter types are declaration
+                // facts, shared even by fragments containing no class.
+                let exposed = b.storage_escape
+                    || roots
+                        .iter()
+                        .any(|r| r.public && r.params.iter().any(|p| b.storage_type(&p.ty)));
+                queries.flow.borrow_mut().observe(unit, exposed);
+            }
+        }
+        let mut owner = 0;
+        for FlowRoot {
+            id,
+            params,
+            event: root,
+            public,
+        } in roots
+        {
+            b.solver.owner = owner;
+            owner += 1;
+            if retained.is_some() {
+                b.roots.push(id);
+            }
+            b.root(id, params, root, public);
+        }
+        for item in &program.items {
+            if let Item::Class(c) = item {
+                for field in &c.fields {
+                    if let Some(init) = &field.initializer {
+                        b.solver.owner = owner;
+                        owner += 1;
+                        let id =
+                            crate::compiler_db::static_init::initializer_id(&c.name, &field.name);
+                        if retained.is_some() {
+                            b.roots.push(id);
+                        }
+                        b.root(id, &[], AstEvent::Expr(init), false);
+                        let source = b.expr(init);
+                        let target = b.field(&field.name);
+                        b.solver.edge(source, target);
+                    }
+                }
+            }
+        }
+    }
     fn expr(&mut self, e: &Expr) -> usize {
         let node = *self
             .exprs
@@ -151,6 +299,8 @@ impl Builder<'_> {
         reason = "Keep the exhaustive expression dispatch and its source-order behavior together; named AST fields expand the patterns"
     )]
     fn root(&mut self, id: FunctionId, params: &[Param], root: AstEvent<'_>, public: bool) {
+        // Record each contributor even if a preceding root already exposed storage.
+        let prior_escape = std::mem::take(&mut self.storage_escape);
         let sig = self.signature(id, params.len());
         if public {
             self.solver.edge(sig.result, self.escape);
@@ -423,6 +573,10 @@ impl Builder<'_> {
                 _ => {}
             }
         }
+        if self.storage_escape {
+            self.solver.note_storage(self.solver.owner);
+        }
+        self.storage_escape |= prior_escape;
     }
     fn statement(&mut self, statement: &Stmt, env: &Env, owner: FunctionId) {
         match statement {
@@ -634,14 +788,20 @@ pub(crate) fn resolve(
     calls: &IdMap<ExprId, Option<FunctionId>>,
     builtin_calls: &BuiltinCalls,
     inputs: &mut IndirectInputs,
+    retained: Option<(&EffectQueries, UnitId)>,
 ) -> bool {
-    if inputs.calls.is_empty() {
+    if inputs.calls.is_empty()
+        && (retained.is_none()
+            || (inputs.values.is_empty()
+                && !retained.is_some_and(|(q, u)| q.is_fragment() && q.flow.borrow().active(u))))
+    {
         return false;
     }
     let mut b = Builder {
+        roots: Vec::new(),
         solver: Solver::default(),
         exprs: Default::default(),
-        origins: inputs.values.iter().map(|v| (v.span, v.target)).collect(),
+        origins: Default::default(),
         calls: HashMap::new(),
         fields: HashMap::new(),
         memberwise: HashMap::new(),
@@ -652,114 +812,37 @@ pub(crate) fn resolve(
         types,
         resolved: calls,
         builtin_calls,
-        super_calls: inputs.super_calls.iter().copied().collect(),
+        super_calls: Default::default(),
         escape: 0,
     };
+    b.solver.storage_sources = retained.map(|_| HashSet::new());
     b.solver.owner = SHARED;
     b.escape = b.solver.node();
-    for (span, names) in &inputs.memberwise {
-        let fields: std::sync::Arc<[usize]> = names.iter().map(|name| b.field(name)).collect();
-        b.memberwise.insert(*span, fields);
-    }
-    struct FlowRoot<'a> {
-        id: FunctionId,
-        params: &'a [Param],
-        event: AstEvent<'a>,
-        public: bool,
-    }
-    let mut roots = Vec::new();
-    for item in &program.items {
-        match item {
-            Item::Function(f) if f.rust_bridge.is_none() => roots.push(FlowRoot {
-                id: FunctionId::free_from_source_name(&f.name),
-                params: f.params.as_slice(),
-                event: AstEvent::Block(&f.body),
-                public: f.public(),
-            }),
-            Item::Class(c) => {
-                b.classes.insert(c.name.clone());
-                b.storage_escape |= c.public();
-                for m in &c.methods {
-                    if c.is_open() || m.is_open() {
-                        b.open_methods
-                            .insert(FunctionId::method(TypeId::local(&c.name), &m.name));
-                    }
-                    roots.push(FlowRoot {
-                        id: FunctionId::method(TypeId::local(&c.name), &m.name),
-                        params: m.params.as_slice(),
-                        event: AstEvent::Block(&m.body),
-                        public: m.public() || c.is_open() || m.is_open(),
-                    });
-                }
-                for m in &c.constructors {
-                    roots.push(FlowRoot {
-                        id: FunctionId::method(TypeId::local(&c.name), "init"),
-                        params: m.params.as_slice(),
-                        event: AstEvent::Block(&m.body),
-                        public: false,
-                    });
-                }
-            }
-            _ => {}
+    b.collect_constraints(program, inputs, retained);
+    let ports = retained.map(|(queries, unit)| {
+        let ports = b.ports();
+        if queries.is_fragment() {
+            queries.flow.borrow_mut().seed(unit, &mut b, &ports);
         }
-    }
-    for (owner, &FlowRoot { id, params, .. }) in (0u32..).zip(&roots) {
-        b.solver.owner = owner;
-        b.signature(id, params.len());
-        for (p, reference) in params.iter().zip(
-            &mut b
-                .solver
-                .signatures
-                .get_mut(&id)
-                .expect("the callable signature was registered immediately before updating it")
-                .references,
-        ) {
-            *reference |= matches!(p.mode, ParamMode::Reference { .. });
-        }
-    }
-    for item in &program.items {
-        if let Item::Function(f) = item
-            && f.public()
-            && b.storage_type(&f.return_type)
-        {
-            b.storage_escape = true;
-        }
-    }
-    let mut owner = 0u32;
-    for FlowRoot {
-        id,
-        params,
-        event: root,
-        public,
-    } in roots
-    {
-        b.solver.owner = owner;
-        owner += 1;
-        b.root(id, params, root, public);
-    }
-    for item in &program.items {
-        if let Item::Class(c) = item {
-            for field in &c.fields {
-                if let Some(init) = &field.initializer {
-                    b.solver.owner = owner;
-                    owner += 1;
-                    let id = FunctionId::method(
-                        TypeId::local(&c.name),
-                        format!("$flow-field:{}", field.name),
-                    );
-                    b.root(id, &[], AstEvent::Expr(init), false);
-                    let source = b.expr(init);
-                    let target = b.field(&field.name);
-                    b.solver.edge(source, target);
-                }
-            }
-        }
-    }
+        (queries, unit, ports)
+    });
     if b.storage_escape {
         b.solver.invalidate_storage();
     }
     b.solver.escape(b.escape);
-    b.solver.solve();
+    if let Some((queries, unit, mut ports)) = ports {
+        if queries.is_fragment() {
+            queries
+                .flow
+                .borrow()
+                .solve(unit, &mut b.solver, &mut ports, queries);
+        } else {
+            b.solver.solve();
+        }
+        queries.flow.borrow_mut().capture(unit, &b, &ports);
+    } else {
+        b.solver.solve();
+    }
     let foreign = b.solver.foreign_nodes();
     let mut cross_owner = false;
     for call in &mut inputs.calls {

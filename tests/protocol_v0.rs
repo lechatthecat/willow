@@ -125,17 +125,45 @@ fn frontend_failures_are_structured_in_check_and_build() {
         "import absent; fn main() {}",
         "pub fn library() {}",
     ] {
-        let f = Fixture::new(source);
-        for command in ["check", "build"] {
-            let output = f.run(
-                env!("CARGO_BIN_EXE_willow"),
-                &[command, "main.wi", "--format=ndjson"],
-            );
-            let values = events(&output, 1, "WT2001");
-            assert!(values.iter().any(
-                |v| v["event"] == "diagnostic" && v["code"].as_str().unwrap().starts_with('E')
-            ));
-            assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+        for cache in ["0", "1"] {
+            let f = Fixture::new(source);
+            for command in ["check", "build"] {
+                let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+                    .current_dir(&f.0)
+                    .env("WILLOW_QUERY_CACHE", cache)
+                    .env_remove("WILLOW_QUERY_CACHE_DIR")
+                    .env("WILLOW_COMPILER_OWNER", "1")
+                    .args([command, "main.wi", "--format=ndjson"])
+                    .output()
+                    .unwrap();
+                let values = events(&output, 1, "WT2001");
+                assert!(
+                    values.iter().any(|v| v["event"] == "diagnostic"
+                        && v["code"].as_str().unwrap().starts_with('E'))
+                );
+                if cache == "0" {
+                    assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+                } else {
+                    // The live owner needs its endpoint and election locks.
+                    // A failed check must never publish a compiler checkpoint.
+                    assert_only_source_and_query_cache(&f.0);
+                    let root = f.0.join("target/willow-query-cache");
+                    if root.exists() {
+                        for entry in fs::read_dir(&root).unwrap() {
+                            let path = entry.unwrap().path();
+                            assert_eq!(path, root.join("owner"));
+                            for file in fs::read_dir(path).unwrap() {
+                                let file = file.unwrap();
+                                assert!(file.file_type().unwrap().is_file());
+                                assert!(matches!(
+                                    file.file_name().to_str(),
+                                    Some("endpoint.json" | "owner.lock" | "startup.lock")
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

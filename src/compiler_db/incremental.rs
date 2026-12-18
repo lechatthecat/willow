@@ -13,6 +13,9 @@ use crate::{
 use anyhow::Result;
 #[path = "persistent_admission.rs"]
 pub(crate) mod admission;
+pub(crate) mod bytes;
+pub(crate) mod disk_buffers;
+use bytes::Bytes;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -542,21 +545,42 @@ impl SyntaxQueries {
             QueryNode::VisibleScope(unit, path.to_owned()),
         )
     }
+    #[cfg(test)]
     pub(crate) fn visible_scope(
         &mut self,
         unit: UnitId,
         path: &Path,
         declarations: Value,
     ) -> Result<Value> {
-        self.capture_input(InputNode::VisibleDeclarations(unit), value(declarations)?)?;
-        self.table
-            .read(
-                &self.provider(),
-                QueryNode::VisibleScope(unit, path.to_owned()),
-            )?
-            .get::<CompactJson>()
+        self.shared_visible_scope(unit, path, declarations, CompactJson::new(&Value::Null)?)?;
+        self.read_visible_scope(unit, path)?
+            .get::<ScopeValue>()
+            .declarations
             .decode()
     }
+    pub(crate) fn shared_visible_scope(
+        &mut self,
+        unit: UnitId,
+        path: &Path,
+        declarations: Value,
+        common: CompactJson,
+    ) -> Result<()> {
+        let declarations = CompactJson::new(&declarations)?;
+        let fingerprint = declarations.bytes.fingerprint();
+        self.capture_input(
+            InputNode::VisibleDeclarations(unit),
+            QueryValue::new(
+                ScopeValue {
+                    declarations,
+                    common,
+                },
+                fingerprint,
+            ),
+        )?;
+        self.read_visible_scope(unit, path)?;
+        Ok(())
+    }
+
     pub(crate) fn candidate(&self) -> Result<Self> {
         let mut candidate = Self {
             table: self.table.candidate()?,
@@ -851,7 +875,7 @@ impl SyntaxQueries {
         )?;
         match self.table.evaluate(&self.provider(), node)? {
             QueryOutcome::Ready(result) => {
-                let wire = &result.get::<DerivedValue>().wire;
+                let wire = result.get::<DerivedValue>().wire.decode()?;
                 match wire.split_first() {
                     Some((&DERIVED_WIRE_VERSION, payload)) => {
                         Ok(Some(serde_json::from_slice(payload)?))
@@ -894,10 +918,10 @@ impl SyntaxQueries {
         let fingerprint = ResultFingerprint::bytes(&canonical);
         let mut encoded = vec![DERIVED_WIRE_VERSION];
         serde_json::to_writer(&mut encoded, &wire)?;
-        let wire = encoded;
+        let wire: Bytes = encoded.into();
         if self.table.peek(&node).is_some_and(|old| {
             let old = old.get::<DerivedValue>();
-            old.epoch == self.coordinate_epoch && old.wire.as_ref() == wire.as_slice()
+            old.epoch == self.coordinate_epoch && old.wire == wire
         }) {
             return Ok(());
         }
@@ -905,7 +929,7 @@ impl SyntaxQueries {
             &node,
             QueryValue::new(
                 DerivedValue {
-                    wire: wire.into(),
+                    wire,
                     canonical: canonical.into(),
                     epoch: self.coordinate_epoch,
                 },
@@ -1193,7 +1217,8 @@ impl SyntaxQueries {
             )?
             .get::<CompactJson>()
             .bytes
-            .to_vec())
+            .decode()?
+            .into_owned())
     }
 
     /// Owner is a declaration path, e.g. `Function:f` or `Class:C/methods:f`.
@@ -1390,11 +1415,11 @@ impl SyntaxQueries {
         }
         if let Some(previous) = previous {
             let old: TokenInventory =
-                serde_json::from_slice(&previous.get::<ParsedValue>().tokens)?;
-            let new: TokenInventory = serde_json::from_slice(&parsed.tokens)?;
+                serde_json::from_slice(&previous.get::<ParsedValue>().tokens.decode()?)?;
+            let new: TokenInventory = serde_json::from_slice(&parsed.tokens.decode()?)?;
             self.token_pairs.replace(path.to_owned(), (old, new));
         }
-        Ok(serde_json::from_slice(&parsed.wire)?)
+        Ok(serde_json::from_slice(&parsed.wire.decode()?)?)
     }
 }
 
@@ -1409,10 +1434,8 @@ const DERIVED_WIRE_VERSION: u8 = 6;
 struct DerivedValue {
     // Preparation and the memo share immutable buffers; publication is O(1)
     // beyond the single encoding/canonicalization pass.
-    #[serde(with = "json_buffer")]
-    wire: Rc<Vec<u8>>,
-    #[serde(with = "json_buffer")]
-    canonical: Rc<Vec<u8>>,
+    wire: Bytes,
+    canonical: Bytes,
     #[serde(default)]
     epoch: u64,
 }
@@ -1433,12 +1456,9 @@ impl Eq for DerivedValue {}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ParsedValue {
-    #[serde(with = "json_buffer")]
-    wire: Vec<u8>,
-    #[serde(with = "canonical_buffer")]
-    canonical: Vec<u8>,
-    #[serde(with = "json_buffer")]
-    tokens: Vec<u8>,
+    wire: Bytes,
+    canonical: Bytes,
+    tokens: Bytes,
     declarations: CompactJson,
     imports: CompactJson,
     // Precomputed per-owner projections keep lookups independent of file size.
@@ -1484,12 +1504,39 @@ struct PreparedEffects {
     inventory: EffectInventoryValue,
     source_units: Vec<UnitId>,
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct EffectInventoryValue {
+    #[serde(with = "effect_inventory_functions")]
     functions: im::OrdMap<FunctionId, std::sync::Arc<super::effects::CapturedEffect>>,
     // Advanced only after exact per-owner comparisons find a changed value.
     stamp: u64,
+    #[serde(skip)]
     bytes: usize,
+}
+mod effect_inventory_functions {
+    use super::*;
+    type Functions = im::OrdMap<FunctionId, std::sync::Arc<super::super::effects::CapturedEffect>>;
+    pub(super) fn serialize<S: serde::Serializer>(
+        functions: &Functions,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(functions.iter())
+    }
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Functions, D::Error> {
+        let entries = <Vec<(
+            FunctionId,
+            std::sync::Arc<super::super::effects::CapturedEffect>,
+        )> as serde::Deserialize>::deserialize(deserializer)?;
+        let mut result = Functions::new();
+        for (id, value) in entries {
+            if result.insert(id, value).is_some() {
+                return Err(serde::de::Error::custom("duplicate effect owner"));
+            }
+        }
+        Ok(result)
+    }
 }
 impl PartialEq for EffectInventoryValue {
     fn eq(&self, other: &Self) -> bool {
@@ -1510,57 +1557,86 @@ struct SyntaxProvider<'a> {
 /// Encoding happens once; equality and fingerprints compare the same bytes.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CompactJson {
-    #[serde(with = "json_buffer")]
-    bytes: std::sync::Arc<[u8]>,
+    bytes: Bytes,
 }
 
-// These buffers are produced by serde_json, hence UTF-8. A JSON string keeps
-// their exact bytes (and equality/fingerprint semantics) without expanding each
-// byte into a numeric JSON value during persistence.
-mod json_buffer {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        let text = std::str::from_utf8(bytes).map_err(serde::ser::Error::custom)?;
-        serializer.serialize_str(text)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>, T: From<Vec<u8>>>(
-        deserializer: D,
-    ) -> Result<T, D::Error> {
-        Ok(String::deserialize(deserializer)?.into_bytes().into())
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ScopeValue {
+    declarations: CompactJson,
+    common: CompactJson,
+}
+impl Retained for ScopeValue {
+    fn heap_bytes(&self) -> usize {
+        self.declarations.heap_bytes() + self.common.heap_bytes()
     }
 }
-// Canonical syntax is binary, unlike the JSON artifact and token buffers.
-// Encode only at persistence, retaining exact bytes for in-memory equality.
-mod canonical_buffer {
-    use serde::{Deserialize, Deserializer, Serializer};
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&super::super::syntax::hex_key(bytes))
+
+pub(super) mod packed_buffer {
+    use std::cell::RefCell;
+    thread_local! {
+        // Retain codec workspaces, not query payloads. Creating a fresh zlib
+        // window for every immutable query buffer repeatedly zeros large tables.
+        static ENCODER: RefCell<flate2::Compress> = RefCell::new(flate2::Compress::new(flate2::Compression::fast(), true));
+        static DECODER: RefCell<flate2::Decompress> = RefCell::new(flate2::Decompress::new(true));
     }
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        if !text.len().is_multiple_of(2) {
-            return Err(serde::de::Error::custom("odd canonical key length"));
+    const LIMIT: usize = 128 * 1024 * 1024;
+    pub(crate) fn compress_bytes(bytes: &[u8], minimum: usize) -> anyhow::Result<Option<Vec<u8>>> {
+        if bytes.len() < minimum {
+            return Ok(None);
         }
-        text.as_bytes()
-            .chunks_exact(2)
-            .map(|pair| {
-                let digit = |v| match v {
-                    b'0'..=b'9' => Some(v - b'0'),
-                    b'a'..=b'f' => Some(v - b'a' + 10),
-                    _ => None,
-                };
-                match (digit(pair[0]), digit(pair[1])) {
-                    (Some(a), Some(b)) => Ok((a << 4) | b),
-                    _ => Err(serde::de::Error::custom("invalid canonical key digit")),
-                }
-            })
-            .collect()
+        anyhow::ensure!(bytes.len() <= LIMIT, "query buffer size limit");
+        let packed = ENCODER.with_borrow_mut(|encoder| -> anyhow::Result<_> {
+            encoder.reset();
+            let mut packed = Vec::with_capacity(bytes.len() + bytes.len() / 8 + 128);
+            let status = encoder.compress_vec(bytes, &mut packed, flate2::FlushCompress::Finish)?;
+            anyhow::ensure!(
+                status == flate2::Status::StreamEnd && encoder.total_in() == bytes.len() as u64,
+                "incomplete query compression"
+            );
+            Ok(packed)
+        })?;
+        Ok((packed.len() < bytes.len()).then_some(packed))
+    }
+    #[cfg(test)]
+    pub(super) fn compress(bytes: &[u8]) -> anyhow::Result<Option<String>> {
+        Ok(compress_bytes(bytes, 4096)?
+            .filter(|p| p.len().div_ceil(3) * 4 < bytes.len())
+            .map(|p| encode_bytes(&p)))
+    }
+    pub(crate) fn encode_bytes(bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+    pub(crate) fn decode_bytes(text: &str) -> anyhow::Result<Vec<u8>> {
+        use base64::Engine as _;
+        Ok(base64::engine::general_purpose::STANDARD.decode(text)?)
+    }
+    #[cfg(test)]
+    pub(super) fn expand(length: usize, text: &str) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(length <= LIMIT, "expanded query buffer size limit");
+        let packed = decode_bytes(text)?;
+        expand_bytes(length, &packed)
+    }
+    pub(crate) fn expand_bytes(length: usize, packed: &[u8]) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(length <= LIMIT, "expanded query buffer size limit");
+        let bytes = DECODER.with_borrow_mut(|decoder| -> anyhow::Result<_> {
+            decoder.reset(true);
+            let mut bytes = Vec::with_capacity(length + 1);
+            let status =
+                decoder.decompress_vec(packed, &mut bytes, flate2::FlushDecompress::Finish)?;
+            anyhow::ensure!(
+                status == flate2::Status::StreamEnd
+                    && bytes.len() == length
+                    && decoder.total_in() == packed.len() as u64,
+                "invalid expanded query buffer"
+            );
+            Ok(bytes)
+        })?;
+        Ok(bytes)
     }
 }
 impl CompactJson {
-    fn new(value: &Value) -> Result<Self> {
+    pub(crate) fn new(value: &Value) -> Result<Self> {
         Ok(Self::from_bytes(serde_json::to_vec(value)?))
     }
     fn from_bytes(bytes: Vec<u8>) -> Self {
@@ -1569,16 +1645,16 @@ impl CompactJson {
         }
     }
     fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
-        Ok(serde_json::from_slice(&self.bytes)?)
+        Ok(serde_json::from_slice(&self.bytes.decode()?)?)
     }
     fn into_query(self) -> QueryValue {
-        let fingerprint = ResultFingerprint::bytes(&self.bytes);
+        let fingerprint = self.bytes.fingerprint();
         QueryValue::new(self, fingerprint)
     }
 }
 impl Retained for CompactJson {
     fn heap_bytes(&self) -> usize {
-        2 * std::mem::size_of::<usize>() + self.bytes.len()
+        2 * std::mem::size_of::<usize>() + self.bytes.retained()
     }
 }
 pub(crate) fn value(value: Value) -> Result<QueryValue> {
@@ -1778,9 +1854,9 @@ impl QueryProvider for SyntaxProvider<'_> {
                 let fingerprint = ResultFingerprint::bytes(&canonical);
                 Ok(QueryValue::new(
                     ParsedValue {
-                        wire: serde_json::to_vec(&(&program, &diagnostics, lexer_failed))?,
-                        canonical,
-                        tokens: serde_json::to_vec(&inventory)?,
+                        wire: serde_json::to_vec(&(&program, &diagnostics, lexer_failed))?.into(),
+                        canonical: canonical.into(),
+                        tokens: serde_json::to_vec(&inventory)?.into(),
                         declarations: CompactJson::new(&super::syntax::header(&program.items))?,
                         imports: CompactJson::new(&super::syntax::semantic(&program.imports))?,
                         owners,
@@ -1837,7 +1913,7 @@ impl QueryProvider for SyntaxProvider<'_> {
                 for dependency in dependencies.get::<Vec<QueryNode>>() {
                     query_ready!(table.evaluate(self, dependency.clone()));
                 }
-                let fingerprint = ResultFingerprint::bytes(&prepared.canonical);
+                let fingerprint = prepared.canonical.fingerprint();
                 Ok(QueryValue::new(prepared.clone(), fingerprint))
             }
             QueryNode::EffectInventory(unit) => {
@@ -1961,7 +2037,7 @@ impl QueryProvider for SyntaxProvider<'_> {
                         syntax_revision,
                         result: prepared.result.clone(),
                     },
-                    ResultFingerprint::bytes(&prepared.result.bytes),
+                    prepared.result.bytes.fingerprint(),
                 ))
             }
             _ => anyhow::bail!("unsupported syntax query {node:?}"),
@@ -1992,9 +2068,10 @@ impl Retained for PreparedEffects {
 }
 impl Retained for ParsedValue {
     fn heap_bytes(&self) -> usize {
-        self.wire.capacity()
-            + self.canonical.capacity()
-            + self.tokens.capacity()
+        6 * std::mem::size_of::<usize>()
+            + self.wire.retained()
+            + self.canonical.retained()
+            + self.tokens.retained()
             + self.declarations.heap_bytes()
             + self.imports.heap_bytes()
             + self.owners.heap_bytes()
@@ -2003,7 +2080,7 @@ impl Retained for ParsedValue {
 }
 impl Retained for DerivedValue {
     fn heap_bytes(&self) -> usize {
-        self.wire.capacity() + self.canonical.capacity()
+        4 * std::mem::size_of::<usize>() + self.wire.retained() + self.canonical.retained()
     }
 }
 impl Retained for EffectInventoryValue {
@@ -2021,12 +2098,74 @@ pub(crate) struct SyntaxSnapshot {
     dispatch_classes: Vec<(UnitId, std::collections::BTreeSet<String>)>,
     #[serde(default)]
     coordinate_epoch: u64,
+    #[serde(default)]
+    effect_epochs: Vec<(UnitId, u64)>,
+    #[serde(default)]
+    interface_dispatch: Vec<(UnitId, Vec<FunctionId>)>,
+}
+impl SyntaxSnapshot {
+    pub(crate) fn record_counts(&self) -> (usize, usize, usize) {
+        self.table.record_counts()
+    }
 }
 impl SyntaxQueries {
+    /// Reference an identical parsed artifact instead of persisting its program
+    /// tree again. A transformed program must retain its own representation.
+    pub(crate) fn shared_program(
+        &self,
+        file: FileId,
+        program: &serde_json::value::RawValue,
+    ) -> Result<Option<PathBuf>> {
+        let Some(path) = self.source_paths.get(&crate::module::ModuleId(file.0)) else {
+            return Ok(None);
+        };
+        let Some(value) = self.table.peek(&QueryNode::Parse(path.clone())) else {
+            return Ok(None);
+        };
+        let wire = value.get::<ParsedValue>().wire.decode()?;
+        let (parsed, _, _): (
+            &serde_json::value::RawValue,
+            serde::de::IgnoredAny,
+            serde::de::IgnoredAny,
+        ) = serde_json::from_slice(&wire)?;
+        Ok((parsed.get() == program.get()).then(|| path.clone()))
+    }
+    pub(crate) fn shared_program_record(&self, path: &Path, expected: &str) -> Result<Program> {
+        use sha2::Digest;
+        let value = self
+            .table
+            .peek(&QueryNode::Parse(path.to_owned()))
+            .ok_or_else(|| anyhow::anyhow!("missing shared parsed program"))?;
+        let wire = value.get::<ParsedValue>().wire.decode()?;
+        let (program, _, _): (
+            &serde_json::value::RawValue,
+            serde::de::IgnoredAny,
+            serde::de::IgnoredAny,
+        ) = serde_json::from_slice(&wire)?;
+        anyhow::ensure!(
+            format!(
+                "{:x}",
+                crate::hex::Hex(&sha2::Sha256::digest(program.get().as_bytes()))
+            ) == expected,
+            "shared parsed program checksum mismatch"
+        );
+        Ok(serde_json::from_str(program.get())?)
+    }
     pub(crate) fn disk_snapshot(&self) -> Result<SyntaxSnapshot> {
         Ok(SyntaxSnapshot {
             table: self.table.disk_snapshot_filtered(|node| match node {
                 QueryNode::Parse(path) => self.captured.contains_key(path),
+                QueryNode::EffectInventory(unit) => self.effect_functions.contains_key(unit),
+                QueryNode::EffectCapabilities(unit, function)
+                | QueryNode::EffectEvidence(unit, function) => self
+                    .effect_functions
+                    .get(unit)
+                    .is_some_and(|functions| functions.contains(function)),
+                QueryNode::InterfaceDispatchTargets(unit, function) => self
+                    .interface_dispatch
+                    .get(unit)
+                    .is_some_and(|functions| functions.contains(function)),
+                QueryNode::VisibleScope(unit, _) => self.source_paths.contains_key(unit),
                 QueryNode::TypedBody(body)
                 | QueryNode::NormalizedBody(body)
                 | QueryNode::DirectEffects(body)
@@ -2041,6 +2180,16 @@ impl SyntaxQueries {
                 .map(|(unit, classes)| (*unit, classes.clone()))
                 .collect(),
             coordinate_epoch: self.coordinate_epoch,
+            effect_epochs: self
+                .effect_epochs
+                .iter()
+                .map(|(unit, epoch)| (*unit, *epoch))
+                .collect(),
+            interface_dispatch: self
+                .interface_dispatch
+                .iter()
+                .map(|(unit, functions)| (*unit, functions.clone()))
+                .collect(),
         })
     }
     pub(crate) fn from_disk(snapshot: SyntaxSnapshot) -> Result<Self> {
@@ -2051,8 +2200,31 @@ impl SyntaxQueries {
                 "duplicate dispatch inventory"
             );
         }
+        let table = TrackedQueryTable::from_disk(snapshot.table)?;
+        let mut effect_epochs = InventoryMap::default();
+        let mut effect_functions = InventoryMap::default();
+        for (unit, epoch) in snapshot.effect_epochs {
+            anyhow::ensure!(
+                effect_epochs.insert(unit, epoch).is_none(),
+                "duplicate effect epoch"
+            );
+            if let Some(value) = table.peek(&QueryNode::EffectInventory(unit)) {
+                let inventory = value.get::<EffectInventoryValue>();
+                effect_functions.insert(unit, inventory.functions.keys().copied().collect());
+            }
+        }
+        let mut interface_dispatch = InventoryMap::default();
+        for (unit, functions) in snapshot.interface_dispatch {
+            anyhow::ensure!(
+                interface_dispatch.insert(unit, functions).is_none(),
+                "duplicate interface dispatch inventory"
+            );
+        }
         Ok(Self {
-            table: TrackedQueryTable::from_disk(snapshot.table)?,
+            table,
+            effect_epochs,
+            effect_functions,
+            interface_dispatch,
             dispatch_classes,
             coordinate_epoch: snapshot.coordinate_epoch,
             ..Self::default()
@@ -2061,27 +2233,49 @@ impl SyntaxQueries {
 }
 
 /// An explicit, closed codec keeps unrecognized Any payloads out of disk state.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DiskValue {
     kind: DiskKind,
     // Decode directly into the known type; never allocate a second generic
     // JSON tree for the entire query closure.
-    payload: Box<serde_json::value::RawValue>,
+    payload: std::sync::Arc<serde_json::value::RawValue>,
 }
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum DiskKind {
     Source,
     Parsed,
     Compact,
+    Scope,
     Typed,
     Dispatch,
     Children,
     Derived,
     Dependencies,
+    EffectInventory,
+    EffectCapabilities,
+    EffectEvidence,
+    ComputedEffect,
+    Epoch,
+}
+impl PartialEq for DiskValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.payload.get() == other.payload.get()
+    }
+}
+impl Eq for DiskValue {}
+impl std::hash::Hash for DiskValue {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.kind, state);
+        std::hash::Hash::hash(self.payload.get(), state);
+    }
 }
 impl DiskValue {
     fn query_kind(node: &QueryNode) -> Result<DiskKind> {
         Ok(match node {
+            QueryNode::EffectInventory(_) => DiskKind::EffectInventory,
+            QueryNode::EffectCapabilities(..) => DiskKind::EffectCapabilities,
+            QueryNode::EffectEvidence(..) => DiskKind::EffectEvidence,
+            QueryNode::InterfaceDispatchTargets(..) => DiskKind::Compact,
             QueryNode::Parse(_) => DiskKind::Parsed,
             QueryNode::TypedBody(_) => DiskKind::Typed,
             QueryNode::NormalizedBody(_)
@@ -2096,11 +2290,16 @@ impl DiskValue {
             | QueryNode::BodySyntax(..)
             | QueryNode::SemanticSignature(..)
             | QueryNode::DispatchTargets(..) => DiskKind::Compact,
+            QueryNode::VisibleScope(..) => DiskKind::Scope,
             _ => anyhow::bail!("unsupported disk query"),
         })
     }
     fn input_kind(node: &InputNode) -> Result<DiskKind> {
         Ok(match node {
+            InputNode::EffectRoots(_) => DiskKind::Epoch,
+            InputNode::ComputedEffect(..) => DiskKind::ComputedEffect,
+            InputNode::InterfaceDispatch(..) => DiskKind::Compact,
+            InputNode::VisibleDeclarations(_) => DiskKind::Scope,
             InputNode::Source(_) => DiskKind::Source,
             InputNode::DerivedDependencies(_) => DiskKind::Dependencies,
             InputNode::SyntaxSignature(..)
@@ -2114,7 +2313,11 @@ impl DiskValue {
             _ => anyhow::bail!("unsupported disk input"),
         })
     }
-    fn encode(kind: DiskKind, value: &QueryValue) -> Result<Self> {
+    fn encode(
+        kind: DiskKind,
+        value: &QueryValue,
+        buffers: &mut disk_buffers::Buffers,
+    ) -> Result<Self> {
         fn encode_as<T: serde::Serialize + 'static>(
             value: &QueryValue,
         ) -> Result<Box<serde_json::value::RawValue>> {
@@ -2123,47 +2326,73 @@ impl DiskValue {
                 .ok_or_else(|| anyhow::anyhow!("disk payload type mismatch"))?;
             Ok(serde_json::value::to_raw_value(value)?)
         }
-        let payload = match kind {
-            DiskKind::Source => encode_as::<Source>(value)?,
-            DiskKind::Parsed => encode_as::<ParsedValue>(value)?,
-            DiskKind::Compact => encode_as::<CompactJson>(value)?,
-            DiskKind::Typed => encode_as::<TypedBodyValue>(value)?,
-            DiskKind::Dispatch => encode_as::<super::dispatch::DispatchDeclaration>(value)?,
-            DiskKind::Children => encode_as::<Vec<String>>(value)?,
-            DiskKind::Derived => encode_as::<DerivedValue>(value)?,
-            DiskKind::Dependencies => encode_as::<Vec<QueryNode>>(value)?,
+        let payload = if let Some(payload) = disk_buffers::encode(kind, value, buffers)? {
+            payload
+        } else {
+            match kind {
+                DiskKind::EffectInventory => encode_as::<EffectInventoryValue>(value)?,
+                DiskKind::EffectCapabilities => {
+                    encode_as::<super::effects::EffectCapabilities>(value)?
+                }
+                DiskKind::EffectEvidence => encode_as::<super::effects::EffectEvidence>(value)?,
+                DiskKind::ComputedEffect => {
+                    encode_as::<Option<super::effects::CapturedEffect>>(value)?
+                }
+                DiskKind::Epoch => encode_as::<u64>(value)?,
+                DiskKind::Source => encode_as::<Source>(value)?,
+                DiskKind::Parsed => encode_as::<ParsedValue>(value)?,
+                DiskKind::Compact => encode_as::<CompactJson>(value)?,
+                DiskKind::Scope => encode_as::<ScopeValue>(value)?,
+                DiskKind::Typed => encode_as::<TypedBodyValue>(value)?,
+                DiskKind::Dispatch => encode_as::<super::dispatch::DispatchDeclaration>(value)?,
+                DiskKind::Children => encode_as::<Vec<String>>(value)?,
+                DiskKind::Derived => encode_as::<DerivedValue>(value)?,
+                DiskKind::Dependencies => encode_as::<Vec<QueryNode>>(value)?,
+            }
         };
-        Ok(Self { kind, payload })
+        Ok(Self {
+            kind,
+            payload: payload.into(),
+        })
     }
-    pub(crate) fn query(node: &QueryNode, value: &QueryValue) -> Result<Self> {
-        Self::encode(Self::query_kind(node)?, value)
-    }
-    pub(crate) fn input(node: &InputNode, value: &QueryValue) -> Result<Self> {
-        Self::encode(Self::input_kind(node)?, value)
-    }
-    pub(crate) fn decode_query(
-        self,
+    pub(crate) fn query(
         node: &QueryNode,
-        fingerprint: ResultFingerprint,
-    ) -> Result<QueryValue> {
+        value: &QueryValue,
+        buffers: &mut disk_buffers::Buffers,
+    ) -> Result<Self> {
+        Self::encode(Self::query_kind(node)?, value, buffers)
+    }
+    pub(crate) fn input(
+        node: &InputNode,
+        value: &QueryValue,
+        buffers: &mut disk_buffers::Buffers,
+    ) -> Result<Self> {
+        Self::encode(Self::input_kind(node)?, value, buffers)
+    }
+    pub(crate) fn check_query(&self, node: &QueryNode) -> Result<()> {
         anyhow::ensure!(
             self.kind == Self::query_kind(node)?,
             "wrong disk query payload"
         );
-        self.decode(fingerprint)
+        Ok(())
     }
-    pub(crate) fn decode_input(
-        self,
-        node: &InputNode,
-        fingerprint: ResultFingerprint,
-    ) -> Result<QueryValue> {
+    pub(crate) fn check_input(&self, node: &InputNode) -> Result<()> {
         anyhow::ensure!(
             self.kind == Self::input_kind(node)?,
             "wrong disk input payload"
         );
-        self.decode(fingerprint)
+        Ok(())
     }
-    fn decode(self, fingerprint: ResultFingerprint) -> Result<QueryValue> {
+    pub(crate) fn decode(
+        self,
+        fingerprint: ResultFingerprint,
+        buffers: &[disk_buffers::Buffer],
+    ) -> Result<QueryValue> {
+        if let Some(value) =
+            disk_buffers::decode(self.kind, self.payload.get(), fingerprint, buffers)?
+        {
+            return Ok(value);
+        }
         fn decode_as<T: serde::de::DeserializeOwned + Eq + Retained + 'static>(
             payload: &str,
             fingerprint: ResultFingerprint,
@@ -2174,9 +2403,29 @@ impl DiskValue {
             ))
         }
         match self.kind {
+            DiskKind::EffectInventory => {
+                let mut inventory: EffectInventoryValue = serde_json::from_str(self.payload.get())?;
+                inventory.bytes = inventory
+                    .functions
+                    .values()
+                    .map(|value| value.as_ref().retained_bytes())
+                    .sum();
+                Ok(QueryValue::new(inventory, fingerprint))
+            }
+            DiskKind::EffectCapabilities => {
+                decode_as::<super::effects::EffectCapabilities>(self.payload.get(), fingerprint)
+            }
+            DiskKind::EffectEvidence => {
+                decode_as::<super::effects::EffectEvidence>(self.payload.get(), fingerprint)
+            }
+            DiskKind::ComputedEffect => {
+                decode_as::<Option<super::effects::CapturedEffect>>(self.payload.get(), fingerprint)
+            }
+            DiskKind::Epoch => decode_as::<u64>(self.payload.get(), fingerprint),
             DiskKind::Source => decode_as::<Source>(self.payload.get(), fingerprint),
             DiskKind::Parsed => decode_as::<ParsedValue>(self.payload.get(), fingerprint),
             DiskKind::Compact => decode_as::<CompactJson>(self.payload.get(), fingerprint),
+            DiskKind::Scope => decode_as::<ScopeValue>(self.payload.get(), fingerprint),
             DiskKind::Typed => decode_as::<TypedBodyValue>(self.payload.get(), fingerprint),
             DiskKind::Dispatch => {
                 decode_as::<super::dispatch::DispatchDeclaration>(self.payload.get(), fingerprint)

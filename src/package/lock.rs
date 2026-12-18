@@ -56,7 +56,7 @@ pub(crate) fn rust_input_hash(
 }
 
 pub(crate) fn read_rust_lock(root: &Path) -> Result<Option<RustLock>> {
-    match std::fs::read_to_string(root.join("project.lock")) {
+    match crate::regular_file::read_text(&root.join("project.lock")) {
         Ok(text) => Ok(toml::from_str::<Lock>(&text)?.rust),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
@@ -423,7 +423,7 @@ fn resolve_source(
         .transpose()?;
     let has_rust_dependencies = !source.manifest.rust_dependencies.is_empty();
     let path = source.root.join("project.lock");
-    let previous = match std::fs::read_to_string(&path) {
+    let previous = match crate::regular_file::read_text(&path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).context("cannot read project.lock"),
@@ -580,7 +580,7 @@ pub(super) fn command_pins(
     std::collections::HashMap<String, super::solve::GitPin>,
     std::collections::HashMap<String, String>,
 )> {
-    let text = match std::fs::read_to_string(root.join("project.lock")) {
+    let text = match crate::regular_file::read_text(&root.join("project.lock")) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e.into()),

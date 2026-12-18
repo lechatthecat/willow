@@ -251,6 +251,7 @@ fn source_diagnostics_prior_errors_and_solver_unknown() {
 
 #[test]
 fn source_diagnostics_json_and_moved_source_cache() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     let source = "@pure @verified fn f(x:i64)->i64 requires x == -1 ensures result>=0 {return x;}";
     let (_, result) = checked(source);
     let json = serde_json::to_value(&result.reports[0]).unwrap();

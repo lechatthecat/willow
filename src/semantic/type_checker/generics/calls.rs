@@ -699,6 +699,11 @@ impl TypeChecker {
                 let mut item = Item::Function(f);
                 substitute_item(&mut item, &bindings)
                     .record_bodies(&mut self.generics.registry.borrow_mut().origins);
+                if let Some(index) = &mut self.generics.registry.borrow_mut().retained_bindings
+                    && let Item::Function(instance) = &item
+                {
+                    index.insert(instance.body.id, bindings);
+                }
                 self.generics.pending.push_back(Instantiation {
                     item,
                     classes,

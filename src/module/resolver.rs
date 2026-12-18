@@ -525,10 +525,10 @@ fn resolve_one(
         } else {
             vec![module_path.with_extension("rs")]
         };
-        if let Some(other) = alternatives
-            .into_iter()
-            .find(|other| other.is_file() && crate::compiler_db::captured::source_is_visible(other))
-        {
+        if let Some(other) = alternatives.into_iter().find(|other| {
+            crate::compiler_db::persistent::completed::probe(other, true)
+                && crate::compiler_db::captured::source_is_visible(other)
+        }) {
             errors.push(
                 Diagnostic::new(
                     Severity::Error,
@@ -840,7 +840,8 @@ fn find_module_file(src_root: &Path, path: &str) -> Option<PathBuf> {
     candidate_module_paths(src_root, path)
         .into_iter()
         .find(|candidate| {
-            crate::compiler_db::captured::source_is_visible(candidate) && candidate.exists()
+            crate::compiler_db::captured::source_is_visible(candidate)
+                && crate::compiler_db::persistent::completed::probe(candidate, false)
         })
 }
 

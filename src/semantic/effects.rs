@@ -24,18 +24,17 @@
 //! Every "I cannot see this" knob defaults to [`RuntimeEffects::ALL`]. A missing
 //! fact is never read as safe; a consumer that can prove better must say so.
 //!
-//! # Why no SCC condensation
+//! # Component ordering
 //!
-//! Collapsing each strongly connected component to one summary would be wrong
-//! here: transmission masks are per-edge, so two mutually recursive bodies
-//! joined by a masked edge must not share a summary. `spawn` is exactly that
-//! case — spawning a function creates a Task without suspending the caller, so
-//! the edge drops [`RuntimeEffects::MAY_SUSPEND`] in one direction only. The
-//! worklist below keeps each edge's mask. [`cycle_members`] still exposes the
-//! SCC pass on its own, because "is in a call cycle" is a seed for E0810.
+//! Components run bottom-up, with early cutoff at unchanged summaries. Members
+//! of a recursive component still have separate facts: transmission masks are
+//! per-edge (a spawn drops suspension in one direction). The local component
+//! solver preserves those masks instead of assigning one union to every member.
 
-use im::{OrdMap, OrdSet};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+mod maps;
+pub(crate) use maps::{Map as FactMap, Set as FactSet};
+use maps::{Map as OrdMap, Set as OrdSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::semantic::call_graph::CallGraph;
@@ -65,6 +64,54 @@ pub struct EffectSummary<W> {
     /// Keyed by effect bit index, never by the bit mask, so one entry is one
     /// effect. Only bits present in `effects` appear.
     witnesses: BTreeMap<u32, W>,
+}
+
+impl<W: serde::Serialize> serde::Serialize for EffectSummary<W> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&(self.effects.bits(), &self.witnesses), serializer)
+    }
+}
+impl<'de, W: serde::Deserialize<'de>> serde::Deserialize<'de> for EffectSummary<W> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (bits, witnesses): (u8, BTreeMap<u32, W>) =
+            serde::Deserialize::deserialize(deserializer)?;
+        let effects = stored_effect_bits(bits).map_err(serde::de::Error::custom)?;
+        if !witnesses
+            .keys()
+            .all(|&bit| bit <= RuntimeEffects::BIT_COUNT && effects.intersects(effect_bit(bit)))
+        {
+            return Err(serde::de::Error::custom("invalid effect witness bit"));
+        }
+        Ok(Self { effects, witnesses })
+    }
+}
+pub(crate) fn stored_effect_bits(bits: u8) -> anyhow::Result<RuntimeEffects> {
+    let mut value = RuntimeEffects::NONE;
+    for bit in 0..RuntimeEffects::BIT_COUNT {
+        if bits & (1 << bit) != 0 {
+            value = value.union(RuntimeEffects::from_bit(bit));
+        }
+    }
+    if bits & RuntimeEffects::MAY_CHECKED_PANIC.bits() != 0 {
+        value = value.union(RuntimeEffects::MAY_CHECKED_PANIC);
+    }
+    anyhow::ensure!(value.bits() == bits, "invalid stored effects");
+    Ok(value)
+}
+pub(crate) mod effect_bits_wire {
+    use super::*;
+    pub(crate) fn serialize<S: serde::Serializer>(
+        value: &RuntimeEffects,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(value.bits())
+    }
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<RuntimeEffects, D::Error> {
+        let bits = serde::Deserialize::deserialize(deserializer)?;
+        stored_effect_bits(bits).map_err(serde::de::Error::custom)
+    }
 }
 
 impl<W> Default for EffectSummary<W> {
@@ -455,6 +502,9 @@ impl<W: Clone + Ord> EffectProblem<W> {
             affected: HashSet::new(),
             witness_facts: OrdSet::new(),
             witness_equations: OrdSet::new(),
+            components: Arc::default(),
+            ranks: OrdMap::new(),
+            topology_dirty: false,
         });
         let mut changes = Vec::new();
         for &id in solution.equations.keys() {
@@ -488,9 +538,81 @@ pub(crate) struct EffectSolution<W> {
     pub(crate) affected: HashSet<FunctionId>,
     witness_facts: OrdSet<FunctionId>,
     witness_equations: OrdSet<FunctionId>,
+    components: Arc<EffectComponents>,
+    // Sparse rank permutation over the cold SCCs. Most edits retain the
+    // original postorder and allocate no overlay entries.
+    ranks: OrdMap<usize, usize>,
+    topology_dirty: bool,
     pub(crate) recomputed: usize,
     /// Equations visited for invalidation, including unchanged equations.
     pub(crate) compared: usize,
+}
+
+/// Immutable topology, shared across seed-only revisions. Rebuilt only when
+/// vertices or transmission edges change; no transitive caller sets are kept.
+#[derive(Debug, Default, Clone)]
+struct EffectComponents {
+    cold: Arc<ColdComponents>,
+    patch: Option<Box<ComponentPatch>>,
+}
+#[derive(Debug, Default)]
+struct ColdComponents {
+    by_function: HashMap<FunctionId, usize>,
+    members: Vec<Vec<FunctionId>>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct ComponentPatch {
+    changed: OrdMap<FunctionId, Option<usize>>,
+    members: OrdMap<usize, Arc<Vec<FunctionId>>>,
+    next: usize,
+}
+impl EffectComponents {
+    fn new<W: Clone>(equations: &OrdMap<FunctionId, Arc<EffectEquation<W>>>) -> Self {
+        let nodes: Vec<_> = equations.keys().copied().collect();
+        let index: HashMap<_, _> = nodes.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        let adjacency: Vec<Vec<_>> = nodes
+            .iter()
+            .map(|id| {
+                equations[id]
+                    .edges
+                    .iter()
+                    .map(|(callee, _)| {
+                        #[cfg(test)]
+                        REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
+                        index[callee]
+                    })
+                    .collect()
+            })
+            .collect();
+        let groups = strongly_connected_components(&adjacency);
+        let mut members = vec![Vec::new(); groups.iter().max().map_or(0, |n| n + 1)];
+        let mut by_function = HashMap::with_capacity(nodes.len());
+        for (id, group) in nodes.into_iter().zip(groups) {
+            members[group].push(id);
+            by_function.insert(id, group);
+        }
+        Self {
+            cold: Arc::new(ColdComponents {
+                by_function,
+                members,
+            }),
+            patch: None,
+        }
+    }
+    fn group(&self, id: &FunctionId) -> Option<&usize> {
+        if let Some(entry) = self.patch.as_ref().and_then(|p| p.changed.get(id)) {
+            return entry.as_ref();
+        }
+        self.cold.by_function.get(id)
+    }
+    fn nodes(&self, group: usize) -> &[FunctionId] {
+        if group < self.cold.members.len() {
+            &self.cold.members[group]
+        } else {
+            &self.patch.as_ref().expect("repaired component").members[&group]
+        }
+    }
 }
 
 impl<W: Clone> Clone for EffectSolution<W> {
@@ -502,6 +624,9 @@ impl<W: Clone> Clone for EffectSolution<W> {
             affected: HashSet::new(),
             witness_facts: self.witness_facts.clone(),
             witness_equations: self.witness_equations.clone(),
+            components: Arc::clone(&self.components),
+            ranks: self.ranks.clone(),
+            topology_dirty: self.topology_dirty,
             recomputed: 0,
             compared: 0,
         }
@@ -522,6 +647,7 @@ impl<W: Clone + Ord> EffectSolution<W> {
             return false;
         }
         self.equations.remove(&id);
+        self.topology_dirty = true;
         self.facts.summaries.remove(&id);
         self.witness_equations.remove(&id);
         self.witness_facts.remove(&id);
@@ -545,34 +671,376 @@ impl<W: Clone + Ord> EffectSolution<W> {
         }
         result
     }
+
+    pub(crate) fn component_rank(&self, id: FunctionId) -> Option<usize> {
+        Some(self.rank(*self.components.group(&id)?))
+    }
+
+    pub(crate) fn recursive_members(&self, id: FunctionId) -> Option<&[FunctionId]> {
+        let members = self.components.nodes(*self.components.group(&id)?);
+        (members.len() > 1 || self.equations[&id].edges.iter().any(|(t, _)| *t == id))
+            .then_some(members)
+    }
+
+    // Only one owner's outgoing edges changed. Every peer still has a path
+    // to that owner, so one restricted forward walk suffices to detect a split.
+    fn splits_component(&self, id: FunctionId, group: usize, next: &EffectEquation<W>) -> bool {
+        let members = self.components.nodes(group);
+        if members.len() == 1 {
+            return false;
+        }
+        let local = |target: &FunctionId| self.components.group(target) == Some(&group);
+        let targets: HashSet<_> = next.edges.iter().map(|(t, _)| *t).filter(local).collect();
+        if self.equations[&id]
+            .edges
+            .iter()
+            .all(|(t, _)| !local(t) || targets.contains(t))
+        {
+            return false;
+        }
+        let mut reached = HashSet::from([id]);
+        let mut pending: Vec<_> = targets.into_iter().collect();
+        while let Some(member) = pending.pop() {
+            if reached.insert(member) {
+                pending.extend(
+                    self.equations[&member]
+                        .edges
+                        .iter()
+                        .map(|(t, _)| *t)
+                        .filter(local),
+                );
+            }
+        }
+        reached.len() != members.len()
+    }
+    fn rank(&self, group: usize) -> usize {
+        self.ranks.get(&group).copied().unwrap_or(group)
+    }
+
+    /// An imported function first referenced by an edit is a terminal
+    /// equation in this unit. Install it below every ranked component without
+    /// copying the cold SCC index. Its local readers still use normal edges.
+    pub(crate) fn admit_leaf(&mut self, id: FunctionId, from: &Self) -> bool {
+        if self.equations.contains_key(&id) {
+            return true;
+        }
+        let Some(eq) = from.equations.get(&id).filter(|eq| eq.edges.is_empty()) else {
+            return false;
+        };
+        self.equations.insert(id, Arc::clone(eq));
+        self.facts.summaries.insert(id, Arc::new(eq.seed.clone()));
+        if !eq.seed.witnesses.is_empty() {
+            self.witness_equations.insert(id);
+            self.witness_facts.insert(id);
+        }
+        true
+    }
+
+    /// Repair callee-before-caller order for a single changed owner. Search
+    /// only within the violated interval. A cycle changes the helper recursion
+    /// proof and needs a fresh SCC producer. Unrelated vertices keep their ranks.
+    pub(crate) fn order_replacement(&mut self, id: FunctionId, next: &EffectEquation<W>) -> bool {
+        let Some(&caller) = self.components.group(&id) else {
+            return false;
+        };
+        // A singleton can acquire or lose a self-edge without changing
+        // membership. Its recursion witness is part of the helper delta.
+        if self.splits_component(id, caller, next) {
+            return false;
+        }
+        // All new edges share the same caller. Visit the union of their
+        // forward cones and the caller's reverse cone once, before assigning
+        // any new ranks. A path back to the caller would merge components.
+        let low = self.rank(caller);
+        let mut high = low;
+        let mut pending = Vec::new();
+        let mut visits = next.edges.len();
+        let record = |count| {
+            crate::query_stats::add(crate::query_stats::Counter::EffectEdges, count);
+            #[cfg(test)]
+            REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + count));
+        };
+        for &(target, _) in &next.edges {
+            let Some(&callee) = self.components.group(&target) else {
+                if self
+                    .equations
+                    .get(&target)
+                    .is_some_and(|e| e.edges.is_empty())
+                {
+                    continue;
+                }
+                record(visits);
+                return false;
+            };
+            let rank = self.rank(callee);
+            if rank > low {
+                high = high.max(rank);
+                pending.push(callee);
+            }
+        }
+        if pending.is_empty() {
+            record(visits);
+            return true;
+        }
+        let mut before = HashSet::new();
+        while let Some(group) = pending.pop() {
+            if group == caller {
+                record(visits);
+                return false;
+            }
+            if self.rank(group) < low || !before.insert(group) {
+                continue;
+            }
+            for node in self.components.nodes(group) {
+                for (child, _) in &self.equations[node].edges {
+                    visits += 1;
+                    if let Some(&component) = self.components.group(child) {
+                        pending.push(component);
+                    }
+                }
+            }
+        }
+        let mut after = HashSet::new();
+        pending.push(caller);
+        while let Some(group) = pending.pop() {
+            if self.rank(group) > high || !after.insert(group) {
+                continue;
+            }
+            for node in self.components.nodes(group) {
+                for reader in self.callers.get(node).into_iter().flatten() {
+                    visits += 1;
+                    pending.push(*self.components.group(reader).expect("ranked reader"));
+                }
+            }
+        }
+        record(visits);
+        // Stable relative order within each cone preserves all internal
+        // edges. Forward nodes move only down, reverse nodes only up.
+        let mut ordered: Vec<_> = before
+            .iter()
+            .chain(&after)
+            .map(|&group| (self.rank(group), group))
+            .collect();
+        ordered.sort_unstable();
+        let nodes = ordered
+            .iter()
+            .filter(|(_, g)| before.contains(g))
+            .chain(ordered.iter().filter(|(_, g)| after.contains(g)));
+        for (&(_, group), &(rank, _)) in nodes.zip(&ordered) {
+            if group == rank {
+                self.ranks.remove(&group);
+            } else {
+                self.ranks.insert(group, rank);
+            }
+        }
+        true
+    }
+
     /// Apply final equations for changed owners only. A removed callee must also
     /// update its callers' equations (including their external-call seed), as
     /// the equation producer owns external and missing-body policy.
     pub(crate) fn apply_delta(&mut self, changes: Vec<(FunctionId, Option<EffectEquation<W>>)>) {
-        self.compared = changes.len();
-        let mut dirty = BTreeSet::new();
-        let mut pending = VecDeque::new();
-        for (id, _) in &changes {
-            if dirty.insert(*id) {
-                pending.push_back(*id);
-            }
-        }
-        // Follow old edges before removing them: deleted edges and vertices
-        // must invalidate witnesses and cycles that depended on them.
-        while let Some(id) = pending.pop_front() {
-            #[cfg(test)]
-            DELTA_QUEUE_POPS.with(|v| v.set(v.get() + 1));
-            for &caller in self.callers.get(&id).into_iter().flatten() {
-                #[cfg(test)]
-                REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
-                if dirty.insert(caller) {
-                    pending.push_back(caller);
+        let Ok(()) = self.apply_equations(changes, false, || Ok::<_, std::convert::Infallible>(()));
+    }
+
+    /// Only for a disposable overlay. Cancellation can leave a partial
+    /// solution, which the caller must discard together with the candidate.
+    pub(crate) fn apply_region<E>(
+        &mut self,
+        mut changes: Vec<(FunctionId, Option<EffectEquation<W>>)>,
+        check: impl Fn() -> Result<(), E> + Copy,
+    ) -> Result<(), E> {
+        // Bounds and their shared wildcard nodes have no source owner. Drop
+        // them only after accounting for all incoming edges in this revision.
+        let mut usage = HashMap::<FunctionId, isize>::new();
+        for (id, next) in &changes {
+            check()?;
+            for (eq, delta) in [(self.equation(*id), -1), (next.as_ref(), 1)] {
+                for &(callee, _) in eq.into_iter().flat_map(|eq| &eq.edges) {
+                    if matches!(
+                        callee.synthetic_kind(),
+                        crate::qualified_name::SyntheticKind::Indirect { .. }
+                    ) {
+                        *usage.entry(callee).or_insert_with(|| {
+                            self.callers.get(&callee).map_or(0, |c| c.len() as isize)
+                        }) += delta;
+                    }
                 }
             }
         }
+        let mut orphaned: Vec<_> = usage
+            .iter()
+            .filter_map(|(&id, &count)| (count == 0).then_some(id))
+            .collect();
+        while let Some(id) = orphaned.pop() {
+            check()?;
+            let Some(eq) = self.equation(id) else {
+                continue;
+            };
+            for &(target, _) in &eq.edges {
+                if matches!(
+                    target.synthetic_kind(),
+                    crate::qualified_name::SyntheticKind::Indirect { .. }
+                ) {
+                    let n = usage.entry(target).or_insert_with(|| {
+                        self.callers.get(&target).map_or(0, |v| v.len() as isize)
+                    });
+                    *n -= 1;
+                    if *n == 0 {
+                        orphaned.push(target);
+                    }
+                }
+            }
+            changes.push((id, None));
+        }
+        self.apply_equations(changes, true, check)
+    }
+
+    // Every path newly joining or leaving a cycle goes through a changed
+    // equation. Its old peers and the new reverse closure form a closed
+    // partition with no incoming edges. Give its SCCs fresh ranks above
+    // their unchanged boundary. Old ranks outside the partition stay valid.
+    fn repartition<E>(
+        &mut self,
+        roots: &HashSet<FunctionId>,
+        check: impl Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut nodes = Vec::new();
+        let mut positions = HashMap::new();
+        let mut pending: Vec<_> = roots.iter().copied().collect();
+        let mut edges = 0;
+        while let Some(id) = pending.pop() {
+            check()?;
+            if positions.contains_key(&id) || !self.equations.contains_key(&id) {
+                continue;
+            }
+            positions.insert(id, nodes.len());
+            nodes.push(id);
+            if let Some(callers) = self.callers.get(&id) {
+                for caller in callers.iter() {
+                    check()?;
+                    pending.push(*caller);
+                    edges += 1;
+                }
+            }
+        }
+        let graph: Vec<Vec<_>> = nodes
+            .iter()
+            .map(|id| {
+                let equation = &self.equations[id];
+                edges += equation.edges.len();
+                equation
+                    .edges
+                    .iter()
+                    .filter_map(|(to, _)| positions.get(to).copied())
+                    .collect()
+            })
+            .collect();
+        crate::query_stats::add(crate::query_stats::Counter::EffectEdges, edges);
+        crate::query_stats::query_cache(|| {
+            serde_json::json!({"component_repair":{"nodes":nodes.len(),"edges":edges}}).to_string()
+        });
+        check()?;
+        let groups = strongly_connected_components(&graph);
+        check()?;
+        let mut members = vec![Vec::new(); groups.iter().max().map_or(0, |n| n + 1)];
+        let components = Arc::make_mut(&mut self.components);
+        let start = components.cold.members.len();
+        let patch = components.patch.get_or_insert_with(|| {
+            Box::new(ComponentPatch {
+                next: start,
+                ..Default::default()
+            })
+        });
+        for id in nodes.iter().chain(roots) {
+            check()?;
+            if let Some(Some(old)) = patch.changed.remove(id) {
+                patch.members.remove(&old);
+                self.ranks.remove(&old);
+            } else if let Some(old) = components.cold.by_function.get(id) {
+                self.ranks.remove(old);
+            }
+            if !self.equations.contains_key(id) && components.cold.by_function.contains_key(id) {
+                patch.changed.insert(*id, None);
+            }
+        }
+        for (id, g) in nodes.into_iter().zip(groups) {
+            members[g].push(id);
+            patch.changed.insert(id, Some(patch.next + g));
+        }
+        for mut group in members {
+            group.sort_unstable();
+            patch.members.insert(patch.next, Arc::new(group));
+            patch.next += 1;
+        }
+        Ok(())
+    }
+
+    fn apply_equations<E>(
+        &mut self,
+        changes: Vec<(FunctionId, Option<EffectEquation<W>>)>,
+        retained: bool,
+        check: impl Fn() -> Result<(), E> + Copy,
+    ) -> Result<(), E> {
+        self.compared = changes.len();
+        self.recomputed = 0;
+        self.affected.clear();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut edge_visits = 0;
+        let mut roots = HashSet::new();
+        let mut topology_changed = self.topology_dirty;
+        let single = changes.len() == 1;
         for (id, equation) in changes {
+            check()?;
+            roots.insert(id);
+            // New imported leaves have no SCC slot. Update their fact here
+            // and start the ranked worklist at their immediate readers.
+            if !self.components.cold.members.is_empty()
+                && self.components.group(&id).is_none()
+                && let Some(next) = &equation
+                && next.edges.is_empty()
+                && self.equations.contains_key(&id)
+            {
+                self.facts.summaries.insert(id, Arc::new(next.seed.clone()));
+                if next.seed.witnesses.is_empty() {
+                    self.witness_facts.remove(&id);
+                } else {
+                    self.witness_facts.insert(id);
+                }
+                self.recomputed += 1;
+                self.affected.insert(id);
+                roots.extend(
+                    self.callers
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .inspect(|_| edge_visits += 1)
+                        .copied(),
+                );
+            }
+            // Callers of deleted nodes must be reconsidered even if the old
+            // component splits. The producer also replaces their equations.
+            if equation.is_none() {
+                roots.extend(
+                    self.callers
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .inspect(|_| edge_visits += 1)
+                        .copied(),
+                );
+            }
+            let old = self.equations.get(&id);
+            topology_changed |= match (old, &equation) {
+                (Some(old), Some(new)) => self.component_order_changes(id, old, new, single),
+                (None, None) => false,
+                _ => true,
+            };
             if let Some(old) = self.equations.remove(&id) {
                 for &(callee, _) in &old.edges {
+                    edge_visits += 1;
                     #[cfg(test)]
                     REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
                     if let Some(callers) = self.callers.get_mut(&callee) {
@@ -590,6 +1058,7 @@ impl<W: Clone + Ord> EffectSolution<W> {
                     self.witness_equations.insert(id);
                 }
                 for &(callee, _) in &equation.edges {
+                    edge_visits += 1;
                     #[cfg(test)]
                     REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
                     self.callers.entry(callee).or_default().insert(id);
@@ -599,29 +1068,151 @@ impl<W: Clone + Ord> EffectSolution<W> {
                 self.facts.summaries.remove(&id);
                 self.witness_equations.remove(&id);
                 self.witness_facts.remove(&id);
+                self.affected.insert(id);
             }
         }
-        // New reverse edges can introduce callers outside the old closure.
-        pending.extend(dirty.iter().copied());
-        while let Some(id) = pending.pop_front() {
+        if topology_changed {
+            let previous_groups: HashSet<_> = roots
+                .iter()
+                .filter_map(|id| self.components.group(id).copied())
+                .collect();
+            for group in previous_groups {
+                roots.extend(self.components.nodes(group).iter().copied());
+            }
+            if retained && !self.topology_dirty {
+                self.repartition(&roots, check)?;
+            } else {
+                self.ranks = OrdMap::new();
+                self.topology_dirty = false;
+                self.components = Arc::new(EffectComponents::new(&self.equations));
+            }
+        }
+        let components = Arc::clone(&self.components);
+        let mut pending: BTreeSet<_> = roots
+            .iter()
+            .filter_map(|id| components.group(id).copied())
+            .map(|group| (self.rank(group), group))
+            .collect();
+        // Tarjan numbers components in callee-before-caller order. A component
+        // enters this queue at most once, after all changed boundary inputs.
+        while let Some((rank, component)) = pending.pop_first() {
+            check()?;
+            let nodes = components.nodes(component);
+            self.recomputed += nodes.len();
             #[cfg(test)]
-            DELTA_QUEUE_POPS.with(|v| v.set(v.get() + 1));
-            for &caller in self.callers.get(&id).into_iter().flatten() {
-                #[cfg(test)]
-                REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
-                if dirty.insert(caller) {
-                    pending.push_back(caller);
+            DELTA_QUEUE_POPS.with(|v| v.set(v.get() + nodes.len()));
+            let summaries = self.solve_component(nodes, &mut edge_visits, check)?;
+            for (&id, summary) in nodes.iter().zip(summaries) {
+                check()?;
+                if self
+                    .facts
+                    .summaries
+                    .get(&id)
+                    .is_some_and(|old| **old == summary)
+                {
+                    continue;
+                }
+                self.affected.insert(id);
+                if summary.witnesses.is_empty() {
+                    self.witness_facts.remove(&id);
+                } else {
+                    self.witness_facts.insert(id);
+                }
+                // A forwarding body shares its callee's immutable summary.
+                // This also shares empty summaries along pure chains.
+                let shared = self.equations[&id].edges.iter().find_map(|(callee, _)| {
+                    self.facts
+                        .summaries
+                        .get(callee)
+                        .filter(|fact| ***fact == summary)
+                        .cloned()
+                });
+                self.facts
+                    .summaries
+                    .insert(id, shared.unwrap_or_else(|| Arc::new(summary)));
+                for caller in self.callers.get(&id).into_iter().flatten() {
+                    check()?;
+                    edge_visits += 1;
+                    #[cfg(test)]
+                    REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
+                    let next = *components.group(caller).expect("ranked caller");
+                    if next != component {
+                        debug_assert!(self.rank(next) > rank);
+                        pending.insert((self.rank(next), next));
+                    }
                 }
             }
         }
-        self.affected = dirty.iter().copied().collect();
-        dirty.retain(|id| self.equations.contains_key(id));
-        self.recomputed = dirty.len();
-        // Solve only the affected graph. Unchanged callees are frozen boundary
-        // seeds. For each bit, visit witness roots in increasing witness order:
-        // the first root reaching a node is its final minimum, including cycles.
-        // Thus competing witnesses cannot repeatedly requeue preceding callers.
-        let nodes: Vec<_> = dirty.into_iter().collect();
+        if retained {
+            crate::query_stats::query_cache(|| {
+                serde_json::json!({"equation_delta":{"edges":edge_visits,"recomputed":self.recomputed}}).to_string()
+            });
+        }
+        Ok(())
+    }
+
+    /// Cross-component edge deletion and downward insertion preserve both SCCs
+    /// and their order. Mask changes preserve topology as well. Avoid rebuilding
+    /// the project's index for these ordinary local call edits.
+    fn component_order_changes(
+        &self,
+        id: FunctionId,
+        old: &EffectEquation<W>,
+        new: &EffectEquation<W>,
+        single: bool,
+    ) -> bool {
+        if old.edges == new.edges {
+            return false;
+        }
+        let Some(&group) = self.components.group(&id) else {
+            return true;
+        };
+        let new_targets: HashSet<_> = new.edges.iter().map(|(id, _)| *id).collect();
+        if single && self.splits_component(id, group, new) {
+            return true;
+        }
+        if !single
+            && old.edges.iter().any(|(callee, _)| {
+                *callee != id
+                    && !new_targets.contains(callee)
+                    && self.components.group(callee) == Some(&group)
+            })
+        {
+            return true;
+        }
+        new_targets.iter().any(|callee| {
+            self.components.group(callee).map_or_else(
+                || {
+                    self.equations
+                        .get(callee)
+                        .is_none_or(|eq| !eq.edges.is_empty())
+                },
+                |&target| self.rank(target) > self.rank(group),
+            )
+        })
+    }
+
+    fn solve_component<E>(
+        &self,
+        nodes: &[FunctionId],
+        edge_visits: &mut usize,
+        check: impl Fn() -> Result<(), E>,
+    ) -> Result<Vec<EffectSummary<W>>, E> {
+        // A singleton (including a self edge) needs one join per external edge.
+        // A masked self edge cannot add anything to its own least solution.
+        if let [id] = nodes {
+            let equation = &self.equations[id];
+            let mut summary = equation.seed.clone();
+            for &(callee, mask) in &equation.edges {
+                *edge_visits += 1;
+                #[cfg(test)]
+                REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
+                if callee != *id {
+                    summary.join(&self.facts.summaries[&callee], mask);
+                }
+            }
+            return Ok(vec![summary]);
+        }
         let index: HashMap<_, _> = nodes.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         let mut summaries: Vec<_> = nodes
             .iter()
@@ -629,7 +1220,9 @@ impl<W: Clone + Ord> EffectSolution<W> {
             .collect();
         let mut callers = vec![Vec::new(); nodes.len()];
         for (caller, id) in nodes.iter().enumerate() {
+            check()?;
             for &(callee, mask) in &self.equations[id].edges {
+                *edge_visits += 1;
                 #[cfg(test)]
                 REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
                 if let Some(&callee) = index.get(&callee) {
@@ -659,9 +1252,11 @@ impl<W: Clone + Ord> EffectSolution<W> {
                 seen[root] = true;
             }
             while let Some(callee) = work.pop() {
+                check()?;
                 #[cfg(test)]
                 DELTA_QUEUE_POPS.with(|v| v.set(v.get() + 1));
                 for &(caller, mask) in &callers[callee] {
+                    *edge_visits += 1;
                     #[cfg(test)]
                     REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
                     if mask.intersects(bit) && !seen[caller] {
@@ -679,10 +1274,12 @@ impl<W: Clone + Ord> EffectSolution<W> {
                 seen[root] = true;
                 work.push(root);
                 while let Some(callee) = work.pop() {
+                    check()?;
                     #[cfg(test)]
                     DELTA_QUEUE_POPS.with(|v| v.set(v.get() + 1));
                     summaries[callee].record_witness(bit_index, &witness);
                     for &(caller, mask) in &callers[callee] {
+                        *edge_visits += 1;
                         #[cfg(test)]
                         REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
                         if mask.intersects(bit) && !seen[caller] {
@@ -693,14 +1290,7 @@ impl<W: Clone + Ord> EffectSolution<W> {
                 }
             }
         }
-        for (id, summary) in nodes.into_iter().zip(summaries) {
-            if summary.witnesses.is_empty() {
-                self.witness_facts.remove(&id);
-            } else {
-                self.witness_facts.insert(id);
-            }
-            self.facts.summaries.insert(id, Arc::new(summary));
-        }
+        Ok(summaries)
     }
 }
 
@@ -708,13 +1298,14 @@ impl<W: Clone + Ord> EffectSolution<W> {
 /// stored as entries, not JSON object keys.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct StoredEffectSolution<W> {
-    facts: Vec<(FunctionId, StoredEffectSummary<W>)>,
-    equations: Vec<StoredEffectEquation<W>>,
+    facts: Vec<(FunctionId, usize)>,
+    equations: Vec<StoredEffectEquation>,
+    summaries: Vec<StoredEffectSummary<W>>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
-struct StoredEffectEquation<W> {
+struct StoredEffectEquation {
     id: FunctionId,
-    seed: StoredEffectSummary<W>,
+    seed: usize,
     edges: Vec<(FunctionId, u8)>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -755,51 +1346,53 @@ impl<W: Clone> EffectSolution<W> {
         relocated
     }
 
-    pub(crate) fn store(&self) -> StoredEffectSolution<W> {
-        let summary = |s: &EffectSummary<W>| StoredEffectSummary {
-            effects: s.effects.bits(),
-            witnesses: s.witnesses.clone(),
+    pub(crate) fn store(&self) -> StoredEffectSolution<W>
+    where
+        W: Ord,
+    {
+        let mut summaries = Vec::new();
+        let mut slots = BTreeMap::new();
+        let mut intern = |s: &EffectSummary<W>| {
+            let key = (s.effects.bits(), s.witnesses.clone());
+            let next = summaries.len();
+            *slots.entry(key).or_insert_with_key(|(effects, witnesses)| {
+                summaries.push(StoredEffectSummary {
+                    effects: *effects,
+                    witnesses: witnesses.clone(),
+                });
+                next
+            })
         };
+        let facts = self
+            .facts
+            .summaries
+            .iter()
+            .map(|(&id, s)| (id, intern(s)))
+            .collect();
+        let equations = self
+            .equations
+            .iter()
+            .map(|(&id, e)| StoredEffectEquation {
+                id,
+                seed: intern(&e.seed),
+                edges: e
+                    .edges
+                    .iter()
+                    .map(|&(id, effects)| (id, effects.bits()))
+                    .collect(),
+            })
+            .collect();
         StoredEffectSolution {
-            facts: self
-                .facts
-                .summaries
-                .iter()
-                .map(|(&id, s)| (id, summary(s)))
-                .collect(),
-            equations: self
-                .equations
-                .iter()
-                .map(|(&id, e)| StoredEffectEquation {
-                    id,
-                    seed: summary(&e.seed),
-                    edges: e
-                        .edges
-                        .iter()
-                        .map(|&(id, effects)| (id, effects.bits()))
-                        .collect(),
-                })
-                .collect(),
+            facts,
+            equations,
+            summaries,
         }
     }
 }
-impl<W: Clone> StoredEffectSolution<W> {
+impl<W: Clone + Ord> StoredEffectSolution<W> {
     pub(crate) fn restore(self) -> anyhow::Result<EffectSolution<W>> {
-        fn effects(bits: u8) -> anyhow::Result<RuntimeEffects> {
-            let mut value = RuntimeEffects::NONE;
-            for bit in 0..RuntimeEffects::BIT_COUNT {
-                if bits & (1 << bit) != 0 {
-                    value = value.union(RuntimeEffects::from_bit(bit));
-                }
-            }
-            if bits & RuntimeEffects::MAY_CHECKED_PANIC.bits() != 0 {
-                value = value.union(RuntimeEffects::MAY_CHECKED_PANIC);
-            }
-            anyhow::ensure!(value.bits() == bits, "invalid stored effects");
-            Ok(value)
-        }
         fn summary<W>(s: StoredEffectSummary<W>) -> anyhow::Result<EffectSummary<W>> {
-            let value = effects(s.effects)?;
+            let value = stored_effect_bits(s.effects)?;
             anyhow::ensure!(
                 s.witnesses
                     .keys()
@@ -812,10 +1405,28 @@ impl<W: Clone> StoredEffectSolution<W> {
                 witnesses: s.witnesses,
             })
         }
+        let mut shared = BTreeMap::new();
+        let summaries = self
+            .summaries
+            .into_iter()
+            .map(|value| {
+                let value = summary(value)?;
+                let key = (value.effects.bits(), value.witnesses.clone());
+                Ok(Arc::clone(
+                    shared.entry(key).or_insert_with(|| Arc::new(value)),
+                ))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let get = |index: usize| {
+            summaries
+                .get(index)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("invalid effect summary reference"))
+        };
         let mut facts = OrdMap::new();
-        for (id, value) in self.facts {
+        for (id, index) in self.facts {
             anyhow::ensure!(
-                facts.insert(id, Arc::new(summary(value)?)).is_none(),
+                facts.insert(id, get(index)?).is_none(),
                 "duplicate effect fact"
             );
         }
@@ -823,14 +1434,14 @@ impl<W: Clone> StoredEffectSolution<W> {
         for StoredEffectEquation { id, seed, edges } in self.equations {
             let edges = edges
                 .into_iter()
-                .map(|(id, bits)| Ok((id, effects(bits)?)))
+                .map(|(id, bits)| Ok((id, stored_effect_bits(bits)?)))
                 .collect::<anyhow::Result<_>>()?;
             anyhow::ensure!(
                 equations
                     .insert(
                         id,
                         Arc::new(EffectEquation {
-                            seed: summary(seed)?,
+                            seed: (*get(seed)?).clone(),
                             edges
                         })
                     )
@@ -857,7 +1468,11 @@ impl<W: Clone> StoredEffectSolution<W> {
             .iter()
             .filter_map(|(&id, e)| (!e.seed.witnesses.is_empty()).then_some(id))
             .collect();
+        let components = Arc::new(EffectComponents::new(&equations));
         Ok(EffectSolution {
+            components,
+            ranks: OrdMap::new(),
+            topology_dirty: false,
             witness_facts,
             witness_equations,
             affected: HashSet::new(),
@@ -896,6 +1511,13 @@ impl<W: Clone + Ord> EffectFacts<W> {
 
     pub(crate) fn shared(&self, id: &FunctionId) -> Option<&Arc<EffectSummary<W>>> {
         self.summaries.get(id)
+    }
+
+    pub(crate) fn retire(&mut self, id: FunctionId) {
+        self.summaries.remove(&id);
+    }
+    pub(crate) fn replace(&mut self, id: FunctionId, summary: EffectSummary<W>) {
+        self.summaries.insert(id, Arc::new(summary));
     }
 
     pub fn len(&self) -> usize {
@@ -1251,6 +1873,191 @@ mod tests {
     }
 
     #[test]
+    fn component_summaries_cut_off_unchanged_seeds_and_share_forwarded_facts() {
+        for count in [2000, 4000, 8000] {
+            let ids: Vec<_> = (0..count).map(|i| id(&format!("cutoff_{i}"))).collect();
+            let mut graph = CallGraph::default();
+            for (i, function) in ids.iter().enumerate() {
+                graph.merge(
+                    *function,
+                    CallSites {
+                        targets: ids.get(i + 1).copied().into_iter().collect(),
+                        ..Default::default()
+                    },
+                );
+            }
+            let problem = permissive::<usize>()
+                .seed(ids[count - 1], BLOCK, Some(1))
+                .seed(ids[count - 2], BLOCK, Some(100));
+            REACHABLE_EDGE_VISITS.with(|v| v.set(0));
+            let mut solution = problem.clone().solve_incremental(&graph, None);
+            let cold_visits = REACHABLE_EDGE_VISITS.with(|v| v.get());
+            assert_eq!(solution.recomputed, count);
+            assert!(cold_visits <= 4 * count);
+            assert!(Arc::ptr_eq(
+                &solution.facts.summaries[&ids[0]],
+                &solution.facts.summaries[&ids[count - 1]]
+            ));
+            let restored = solution.store().restore().unwrap();
+            assert!(Arc::ptr_eq(
+                &restored.facts.summaries[&ids[0]],
+                &restored.facts.summaries[&ids[count - 1]]
+            ));
+            let mut equation = solution.equation(ids[count - 2]).unwrap().clone();
+            equation.seed = EffectSummary::new(BLOCK, Some(200));
+            REACHABLE_EDGE_VISITS.with(|v| v.set(0));
+            solution.apply_delta(vec![(ids[count - 2], Some(equation))]);
+            let edit_visits = REACHABLE_EDGE_VISITS.with(|v| v.get());
+            assert_eq!(solution.recomputed, 1);
+            assert!(solution.affected.is_empty());
+            assert!(edit_visits <= 3);
+            assert_eq!(
+                solution.facts.summaries,
+                problem.solve_reachable(&graph).summaries
+            );
+            println!(
+                "component-cutoff nodes={count} cold_edges={cold_visits} unchanged_seed_edges={edit_visits} recomputed=1"
+            );
+        }
+    }
+
+    #[test]
+    fn component_order_reuses_index_for_downward_edges_and_masks() {
+        let mut graph = CallGraph::default();
+        calls(&mut graph, "caller", &["leaf"]);
+        calls(&mut graph, "leaf", &[]);
+        for i in 0..2000 {
+            calls(&mut graph, &format!("unrelated_{i}"), &[]);
+        }
+        let mut solution = permissive::<u8>().solve_incremental(&graph, None);
+        let topology = Arc::clone(&solution.components);
+        let caller = id("caller");
+        let mut equation = solution.equation(caller).unwrap().clone();
+        equation.edges.clear();
+        solution.apply_delta(vec![(caller, Some(equation.clone()))]);
+        assert!(Arc::ptr_eq(&topology, &solution.components));
+        equation.edges.push((id("leaf"), NONE));
+        solution.apply_delta(vec![(caller, Some(equation.clone()))]);
+        assert!(Arc::ptr_eq(&topology, &solution.components));
+        equation.edges[0].1 = BLOCK;
+        solution.apply_delta(vec![(caller, Some(equation))]);
+        assert!(Arc::ptr_eq(&topology, &solution.components));
+        assert_eq!(solution.recomputed, 1);
+        assert!(solution.affected.is_empty());
+    }
+
+    #[test]
+    fn component_order_repair_preserves_the_index_and_detects_new_cycles() {
+        let mut graph = CallGraph::default();
+        for i in 0..2000 {
+            calls(&mut graph, &format!("node_{i}"), &[]);
+        }
+        let mut solution = permissive::<u8>().solve_incremental(&graph, None);
+        let topology = Arc::clone(&solution.components);
+        let caller = topology.nodes(0)[0];
+        let callee = topology.cold.members.last().unwrap()[0];
+        let mut call = solution.equation(caller).unwrap().clone();
+        call.edges.push((callee, NONE));
+        assert!(solution.order_replacement(caller, &call));
+        solution.apply_delta(vec![(caller, Some(call))]);
+        assert!(Arc::ptr_eq(&topology, &solution.components));
+        assert_eq!(solution.ranks.len(), 2);
+        assert_eq!(solution.recomputed, 1);
+        assert!(solution.affected.is_empty());
+        assert!(solution.callers[&callee].contains(&caller));
+        let mut cycle = solution.equation(callee).unwrap().clone();
+        cycle.edges.push((caller, NONE));
+        assert!(!solution.order_replacement(callee, &cycle));
+    }
+
+    #[test]
+    fn component_order_batches_overlapping_fanin_and_fanout() {
+        for size in [16, 64, 256, 1024] {
+            let mut graph = CallGraph::default();
+            for i in 0..(2 * size + 2) {
+                calls(&mut graph, &format!("node_{i}"), &[]);
+            }
+            let mut solution = permissive::<u8>().solve_incremental(&graph, None);
+            let index = Arc::clone(&solution.components);
+            let node = |i: usize| index.nodes(i)[0];
+            let caller = node(0);
+            let shared = node(size + 1);
+            for i in 1..=size {
+                for (from, to) in [(node(i), caller), (node(i + size + 1), shared)] {
+                    let mut eq = solution.equation(from).unwrap().clone();
+                    eq.edges.push((to, NONE));
+                    solution.apply_delta(vec![(from, Some(eq))]);
+                }
+            }
+            let mut next = solution.equation(caller).unwrap().clone();
+            next.edges
+                .extend((1..=size).map(|i| (node(i + size + 1), NONE)));
+            REACHABLE_EDGE_VISITS.with(|v| v.set(0));
+            assert!(solution.order_replacement(caller, &next));
+            let visits = REACHABLE_EDGE_VISITS.with(|v| v.get());
+            assert_eq!(visits, 3 * size);
+            println!("batch-order readers={size} targets={size} visits={visits}");
+            solution.apply_delta(vec![(caller, Some(next))]);
+            assert!(Arc::ptr_eq(&index, &solution.components));
+            assert!(solution.affected.is_empty());
+            for (&from, eq) in &solution.equations {
+                for (to, _) in &eq.edges {
+                    assert!(solution.component_rank(from) > solution.component_rank(*to));
+                }
+            }
+            let mut cycle = solution.equation(shared).unwrap().clone();
+            cycle.edges.push((node(1), NONE));
+            assert!(!solution.order_replacement(shared, &cycle));
+        }
+    }
+
+    #[test]
+    fn component_fanout_and_masked_cycle_deltas_match_reachability() {
+        for shape in ["fanout", "cycle", "masked-cycle"] {
+            for count in [32, 128, 2000] {
+                let ids: Vec<_> = (0..count).map(|i| id(&format!("component_{i}"))).collect();
+                let mut graph = CallGraph::default();
+                for i in 0..count {
+                    let target = if shape == "fanout" {
+                        (i != 0).then_some(ids[0])
+                    } else {
+                        Some(ids[(i + 1) % count])
+                    };
+                    graph.merge(
+                        ids[i],
+                        CallSites {
+                            targets: target.into_iter().collect(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                let make = |effect| {
+                    let problem = permissive::<usize>().seed(ids[0], effect, Some(1));
+                    if shape == "masked-cycle" {
+                        problem.transmit(ids[count / 2], PANIC)
+                    } else {
+                        problem
+                    }
+                };
+                let mut solution = make(BLOCK).solve_incremental(&graph, None);
+                for effect in [PANIC, NONE, BLOCK.union(PANIC)] {
+                    let mut equation = solution.equation(ids[0]).unwrap().clone();
+                    equation.seed = EffectSummary::new(effect, Some(1));
+                    REACHABLE_EDGE_VISITS.with(|v| v.set(0));
+                    solution.apply_delta(vec![(ids[0], Some(equation))]);
+                    let visits = REACHABLE_EDGE_VISITS.with(|v| v.get());
+                    assert!(visits <= 20 * count, "{shape} {count}: {visits}");
+                    assert_eq!(
+                        solution.facts.summaries,
+                        make(effect).solve_reachable(&graph).summaries
+                    );
+                    println!("component-delta shape={shape} nodes={count} edges={visits}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn retained_equation_delta_handles_topology_masks_and_persistence() {
         for count in [8, 32, 128] {
             for shape in ["chain", "fanout", "cycle", "multi_exit"] {
@@ -1378,7 +2185,22 @@ mod tests {
                 let make = |effect| permissive::<u8>().seed(id("node_0"), effect, Some(1));
                 let initial = make(PANIC.union(RuntimeEffects::MAY_CHECKED_PANIC))
                     .solve_incremental(&graph, None);
-                let bytes = serde_json::to_vec(&initial.store()).unwrap();
+                let stored = initial.store();
+                // Default edge masks omit checked-panic: empty, seeded and
+                // transmitted facts are at most three distinct summaries.
+                assert!(
+                    stored.summaries.len() <= 3,
+                    "equivalent facts and seeds share storage"
+                );
+                let mut invalid: serde_json::Value = serde_json::to_value(&stored).unwrap();
+                invalid["facts"][0][1] = serde_json::json!(usize::MAX);
+                assert!(
+                    serde_json::from_value::<StoredEffectSolution<u8>>(invalid)
+                        .unwrap()
+                        .restore()
+                        .is_err()
+                );
+                let bytes = serde_json::to_vec(&stored).unwrap();
                 let restored: StoredEffectSolution<u8> = serde_json::from_slice(&bytes).unwrap();
                 let restored = restored.restore().unwrap();
                 assert_eq!(restored.facts.summaries, initial.facts.summaries);

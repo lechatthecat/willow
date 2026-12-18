@@ -198,7 +198,7 @@ pub struct PartialCheckerTables<'a> {
     /// `enum` items, so without this table a `match` on any enum that came
     /// from another file decides its scrutinee is not an enum at all
     /// (imported enum matching case B).
-    pub enums: Option<&'a HashMap<crate::semantic::ids::TypeId, symbols::EnumInfo>>,
+    pub enums: Option<&'a symbols::SharedMap<crate::semantic::ids::TypeId, symbols::EnumInfo>>,
     /// What the checker made of each type ANNOTATION it normalized, keyed by
     /// the written spelling. Lowering reads annotations off the
     /// AST, where `Arr<i64>` (an aliased import), `std::result::Result<i64, E>`

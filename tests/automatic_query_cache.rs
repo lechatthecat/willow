@@ -43,6 +43,8 @@ impl Fixture {
             .current_dir(&self.0)
             .args(args)
             .env_remove("WILLOW_QUERY_CACHE")
+            // Exercise disk persistence and corruption independently of the live owner.
+            .env("WILLOW_COMPILER_OWNER", "0")
             .env("WILLOW_QUERY_CACHE_STATS", "1")
             .env("WILLOW_QUERY_CACHE_DIR", self.cache())
             .stdout(Stdio::piped())
@@ -162,11 +164,27 @@ fn assert_output_eq(automatic: &Output, clean: &Output) {
     assert_eq!(diagnostics(automatic), diagnostics(clean));
 }
 fn statistics(output: &Output) -> Vec<Value> {
-    String::from_utf8_lossy(&output.stderr)
+    let values: Vec<Value> = String::from_utf8_lossy(&output.stderr)
         .lines()
         .filter_map(|line| line.strip_prefix("willow-query-cache "))
-        .map(|line| serde_json::from_str(line).unwrap())
-        .filter(|value: &Value| value.get("loaded").is_some())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let observed: Vec<_> = values
+        .iter()
+        .filter(|value| value.get("loaded").is_some())
+        .cloned()
+        .collect();
+    if !observed.is_empty() {
+        return observed;
+    }
+    values
+        .iter()
+        .filter(|value| value["completed_check"] == true)
+        .map(|value| {
+            assert_eq!(value["cache_restoration"]["semantic_records"], 0);
+            assert_eq!(value["semantic_analysis"]["queries"], 0);
+            json!({"loaded":true, "typechecks":0})
+        })
         .collect()
 }
 fn inventory(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
@@ -196,28 +214,36 @@ fn automatic_cache_initial_population_and_opt_out_bound_storage() {
     let initial = fixture.run(&["check", "main.wi"], None);
     success(&initial);
     assert_output_eq(&initial, &clean);
-    let policy: Value =
-        serde_json::from_slice(&fs::read(fixture.cache().join("admission.json")).unwrap()).unwrap();
-    assert!(policy["admitted"].is_boolean());
-    assert!(policy["clean_us"].is_number());
-    assert!(policy["creation_us"].is_number());
+    let certificate = fs::read(fixture.cache().join("completed-check.json")).unwrap();
+    let completed: Value = serde_json::from_slice(&certificate[65..]).unwrap();
+    assert!(completed["observations"]["sources"].is_object());
     let saved = inventory(&fixture.cache());
-    assert_eq!(saved.len(), 2);
+    assert_eq!(saved.len(), 4);
     for setting in [None, Some(""), Some("true"), Some("2"), Some("0")] {
         let output = fixture.run(&["check", "main.wi"], setting);
         success(&output);
         assert_output_eq(&output, &clean);
         assert_eq!(inventory(&fixture.cache()), saved);
     }
-    // New entries and changed revisions cannot accumulate snapshots or trigger
-    // repeated population in the same project slot.
+    // New entries replace the fixed cache slots; generations never accumulate.
     for index in 0..8 {
         let name = format!("entry{index}.wi");
         fs::write(fixture.0.join(&name), SOURCE).unwrap();
         let output = fixture.run(&["check", &name], None);
         success(&output);
         assert!(!statistics(&output).iter().any(|s| s["loaded"] == true));
-        assert_eq!(inventory(&fixture.cache()), saved);
+        let current = inventory(&fixture.cache());
+        assert_eq!(
+            current.keys().collect::<Vec<_>>(),
+            saved.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            current
+                .values()
+                .map(|(bytes, _)| bytes.len())
+                .sum::<usize>()
+                <= saved.values().map(|(bytes, _)| bytes.len()).sum::<usize>() * 2
+        );
     }
 }
 
@@ -321,7 +347,10 @@ fn automatic_cache_positive_invalidation_does_not_scan_old_bodies() {
         let policy_bytes = fs::metadata(fixture.cache().join("admission.json"))
             .unwrap()
             .len();
-        success(&fixture.parity(&["check", "main.wi"], Some((true, 0))));
+        success(&fixture.parity(
+            &["refs", "main", "--source", "main.wi", "--format", "json"],
+            Some((true, 0)),
+        ));
         for changed in [
             source.replace("return helper::value();", "return helper::value() + 1;"),
             source.replace("caller0()", "caller0(x: i64)"),
@@ -329,7 +358,10 @@ fn automatic_cache_positive_invalidation_does_not_scan_old_bodies() {
         ] {
             fixture.write(&changed);
             for _ in 0..3 {
-                let output = fixture.parity(&["check", "main.wi"], None);
+                let output = fixture.parity(
+                    &["refs", "main", "--source", "main.wi", "--format", "json"],
+                    None,
+                );
                 success(&output);
                 let stats = &statistics(&output)[0];
                 assert_eq!(stats["loaded"], false);
@@ -344,7 +376,10 @@ fn automatic_cache_positive_invalidation_does_not_scan_old_bodies() {
         fixture.write(&source);
         fs::write(&helper, dependency.replace("return 1;", "return 2;")).unwrap();
         for _ in 0..3 {
-            let output = fixture.parity(&["check", "main.wi"], None);
+            let output = fixture.parity(
+                &["refs", "main", "--source", "main.wi", "--format", "json"],
+                None,
+            );
             success(&output);
             let stats = &statistics(&output)[0];
             assert_eq!(stats["loaded"], false);
@@ -357,7 +392,10 @@ fn automatic_cache_positive_invalidation_does_not_scan_old_bodies() {
         fs::write(&helper, dependency).unwrap();
         fs::write(fixture.0.join("project.lock"), "# configuration changed\n").unwrap();
         for _ in 0..3 {
-            let output = fixture.parity(&["check", "main.wi"], None);
+            let output = fixture.parity(
+                &["refs", "main", "--source", "main.wi", "--format", "json"],
+                None,
+            );
             success(&output);
             let stats = &statistics(&output)[0];
             assert_eq!(stats["loaded"], false);
@@ -368,7 +406,10 @@ fn automatic_cache_positive_invalidation_does_not_scan_old_bodies() {
         }
         fs::remove_file(fixture.0.join("project.lock")).unwrap();
         // No miss mutates the saved policy: switching back can still reuse it.
-        success(&fixture.parity(&["check", "main.wi"], Some((true, 0))));
+        success(&fixture.parity(
+            &["refs", "main", "--source", "main.wi", "--format", "json"],
+            Some((true, 0)),
+        ));
 
         // Independent adverse shape: the entry stays small and unchanged while
         // a dependency loses many bodies. The policy entry shortcut cannot
@@ -387,7 +428,10 @@ fn automatic_cache_positive_invalidation_does_not_scan_old_bodies() {
         fixture.admitted();
         fs::write(&helper, dependency).unwrap();
         for _ in 0..3 {
-            let output = fixture.parity(&["check", "main.wi"], Some((false, 4)));
+            let output = fixture.parity(
+                &["refs", "main", "--source", "main.wi", "--format", "json"],
+                Some((false, 4)),
+            );
             success(&output);
             let work = &statistics(&output)[0]["restore_work"];
             assert!(work["admission_bytes"].as_u64().unwrap() <= 4096 + 512);
@@ -395,7 +439,10 @@ fn automatic_cache_positive_invalidation_does_not_scan_old_bodies() {
             assert_eq!(work["payload_loads"], 0);
         }
         fs::write(&helper, large_dependency).unwrap();
-        success(&fixture.parity(&["check", "main.wi"], Some((true, 0))));
+        success(&fixture.parity(
+            &["refs", "main", "--source", "main.wi", "--format", "json"],
+            Some((true, 0)),
+        ));
     }
 }
 
@@ -596,7 +643,10 @@ fn automatic_cache_corruption_and_partial_files_preserve_clean_results() {
     let mut legacy_policy: Value = serde_json::from_slice(&valid_policy).unwrap();
     legacy_policy.as_object_mut().unwrap().remove("entry");
     fs::write(&policy, serde_json::to_vec(&legacy_policy).unwrap()).unwrap();
-    success(&fixture.parity(&["check", "main.wi"], Some((false, 3))));
+    success(&fixture.parity(
+        &["refs", "first", "--source", "main.wi", "--format", "json"],
+        Some((false, 3)),
+    ));
     fs::write(&policy, &valid_policy).unwrap();
     for bytes in [
         vec![],
@@ -607,7 +657,10 @@ fn automatic_cache_corruption_and_partial_files_preserve_clean_results() {
     ] {
         let negative_hint = bytes.len() == 512;
         fs::write(&policy, bytes).unwrap();
-        let output = fixture.parity(&["check", "main.wi"], Some((false, 3)));
+        let output = fixture.parity(
+            &["refs", "first", "--source", "main.wi", "--format", "json"],
+            Some((false, 3)),
+        );
         success(&output);
         if negative_hint {
             let work = &statistics(&output)[0]["restore_work"];
@@ -619,12 +672,18 @@ fn automatic_cache_corruption_and_partial_files_preserve_clean_results() {
     let mut mismatch: Value = serde_json::from_slice(&valid_policy).unwrap();
     mismatch["checksum"] = json!("different-generation");
     fs::write(&policy, serde_json::to_vec(&mismatch).unwrap()).unwrap();
-    success(&fixture.parity(&["check", "main.wi"], Some((false, 3))));
+    success(&fixture.parity(
+        &["refs", "first", "--source", "main.wi", "--format", "json"],
+        Some((false, 3)),
+    ));
     fs::write(&policy, &valid_policy).unwrap();
     let mut instrumentation: Value = serde_json::from_slice(&valid_policy).unwrap();
     instrumentation["instrumented"] = json!(true);
     fs::write(&policy, serde_json::to_vec(&instrumentation).unwrap()).unwrap();
-    success(&fixture.parity(&["check", "main.wi"], Some((false, 3))));
+    success(&fixture.parity(
+        &["refs", "first", "--source", "main.wi", "--format", "json"],
+        Some((false, 3)),
+    ));
     fs::write(&policy, &valid_policy).unwrap();
     for bytes in [
         vec![],
@@ -632,10 +691,16 @@ fn automatic_cache_corruption_and_partial_files_preserve_clean_results() {
         valid_snapshot[..valid_snapshot.len() - 1].to_vec(),
     ] {
         fs::write(&snapshot, bytes).unwrap();
-        success(&fixture.parity(&["check", "main.wi"], Some((false, 3))));
+        success(&fixture.parity(
+            &["refs", "first", "--source", "main.wi", "--format", "json"],
+            Some((false, 3)),
+        ));
     }
     fs::remove_file(&snapshot).unwrap();
-    success(&fixture.parity(&["check", "main.wi"], Some((false, 3))));
+    success(&fixture.parity(
+        &["refs", "first", "--source", "main.wi", "--format", "json"],
+        Some((false, 3)),
+    ));
     fs::write(&snapshot, &valid_snapshot).unwrap();
     // A positive policy must not turn a huge/corrupt compact inventory into an
     // unbounded speculative decode, even when its checksum was recomputed.
@@ -650,7 +715,10 @@ fn automatic_cache_corruption_and_partial_files_preserve_clean_results() {
         .collect::<String>();
     fs::write(&snapshot, [checksum.as_bytes(), b"\n", &payload].concat()).unwrap();
     fixture.admit_current_snapshot();
-    let output = fixture.parity(&["check", "main.wi"], Some((false, 3)));
+    let output = fixture.parity(
+        &["refs", "first", "--source", "main.wi", "--format", "json"],
+        Some((false, 3)),
+    );
     success(&output);
     let work = &statistics(&output)[0]["restore_work"];
     assert!(work["admission_bytes"].as_u64().unwrap() <= 16 * 1024 + 512);
@@ -660,12 +728,21 @@ fn automatic_cache_corruption_and_partial_files_preserve_clean_results() {
     for name in ["analysis.partial", "admission.partial"] {
         fs::write(fixture.cache().join(name), "interrupted writer").unwrap();
     }
-    success(&fixture.parity(&["check", "main.wi"], Some((true, 0))));
+    success(&fixture.parity(
+        &["refs", "first", "--source", "main.wi", "--format", "json"],
+        Some((true, 0)),
+    ));
     let fresh = Fixture::new(SOURCE);
     fs::create_dir(fresh.cache()).unwrap();
     fs::write(fresh.cache().join("analysis.partial"), "interrupted writer").unwrap();
-    success(&fresh.run(&["check", "main.wi"], None));
-    success(&fresh.parity(&["check", "main.wi"], Some((false, 3))));
+    success(&fresh.run(
+        &["refs", "first", "--source", "main.wi", "--format", "json"],
+        None,
+    ));
+    success(&fresh.parity(
+        &["refs", "first", "--source", "main.wi", "--format", "json"],
+        Some((false, 3)),
+    ));
 }
 
 #[test]
@@ -714,9 +791,18 @@ fn automatic_cache_read_only_and_unreadable_files_fall_back() {
     for name in ["analysis.cache", "admission.json"] {
         {
             let _guard = restrict(&fixture.cache().join(name), 0);
-            let automatic = fixture.run(&["check", "main.wi"], None);
+            let automatic = fixture.run(
+                &["refs", "first", "--source", "main.wi", "--format", "json"],
+                None,
+            );
             success(&automatic);
-            assert_output_eq(&automatic, &clean);
+            assert_output_eq(
+                &automatic,
+                &fixture.run(
+                    &["refs", "first", "--source", "main.wi", "--format", "json"],
+                    Some("0"),
+                ),
+            );
             assert_eq!(statistics(&automatic)[0]["loaded"], false);
         }
         assert_eq!(inventory(&fixture.cache()), saved);
@@ -732,7 +818,10 @@ fn automatic_cache_crlf_and_relative_paths_preserve_results() {
         success(&fixture.parity(&["check", source], Some((true, 0))));
     }
     fixture.write(SOURCE);
-    success(&fixture.parity(&["check", "main.wi"], Some((false, 3))));
+    let changed = fixture.run(&["check", "main.wi"], None);
+    success(&changed);
+    assert_output_eq(&changed, &fixture.run(&["check", "main.wi"], Some("0")));
+    success(&fixture.parity(&["check", "main.wi"], Some((true, 0))));
 }
 
 #[cfg(unix)]
@@ -770,9 +859,267 @@ fn automatic_cache_concurrent_processes_publish_one_complete_slot() {
         success(&output);
         assert_output_eq(&output, &clean);
     }
-    assert_eq!(inventory(&fixture.cache()).len(), 2);
-    let _: Value =
-        serde_json::from_slice(&fs::read(fixture.cache().join("admission.json")).unwrap()).unwrap();
-    fixture.admit_current_snapshot();
+    assert_eq!(inventory(&fixture.cache()).len(), 4);
+    let certificate = fs::read(fixture.cache().join("completed-check.json")).unwrap();
+    let _: Value = serde_json::from_slice(&certificate[65..]).unwrap();
     success(&fixture.parity(&["check", "main.wi"], Some((true, 0))));
+}
+
+#[test]
+fn completed_checks_bound_semantic_work_and_load_selected_effect_summaries() {
+    for count in [8, 64] {
+        let source = (0..count)
+            .map(|i| format!("fn item{i}() -> i64 {{ return 1; }}\n"))
+            .collect::<String>()
+            + "fn main() { println(item0()); }\n";
+        let fixture = Fixture::new(&source);
+        let clean = fixture.run(&["check", "main.wi"], Some("0"));
+        success(&clean);
+        success(&fixture.run(&["check", "main.wi"], None));
+        for setting in [None, Some("1")] {
+            let warm = fixture.run(&["check", "main.wi"], setting);
+            assert_output_eq(&warm, &clean);
+            let reports: Vec<Value> = String::from_utf8_lossy(&warm.stderr)
+                .lines()
+                .filter_map(|line| line.strip_prefix("willow-query-cache "))
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            let report = reports
+                .iter()
+                .find(|v| v["completed_check"] == true)
+                .unwrap();
+            assert_eq!(report["semantic_analysis"]["queries"], 0);
+            assert_eq!(report["cache_restoration"]["semantic_records"], 0);
+            assert_eq!(report["source_inspection"]["files"], 1);
+        }
+        let mut edited = source.clone();
+        let at = edited.rfind("return 1;").unwrap();
+        edited.replace_range(at..at + 9, "return 2;");
+        fixture.write(&edited);
+        let changed = fixture.run(&["check", "main.wi"], None);
+        success(&changed);
+        assert_output_eq(&changed, &fixture.run(&["check", "main.wi"], Some("0")));
+        let work = &statistics(&changed)[0];
+        assert_eq!(work["typechecks"], 1);
+        assert!(work["queries_recomputed"].as_u64().unwrap() < 80, "{work}");
+        assert!(work["queries_validated"].as_u64().unwrap() < 80, "{work}");
+        assert!(
+            work["invalidation_edges_visited"].as_u64().unwrap() < 80,
+            "{work}"
+        );
+        let args = [
+            "effects", "item0", "--source", "main.wi", "--format", "json",
+        ];
+        let effects = fixture.parity(&args, Some((true, 0)));
+        success(&effects);
+        let reports: Vec<Value> = String::from_utf8_lossy(&effects.stderr)
+            .lines()
+            .filter_map(|line| line.strip_prefix("willow-query-cache "))
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let report = reports
+            .iter()
+            .find(|v| v["effect_summary_query"] == true)
+            .unwrap();
+        assert_eq!(report["cache_restoration"]["function_summaries"], 1);
+        assert_eq!(report["semantic_analysis"]["body_checks"], 0);
+        // Corrupt summaries must fall back to the complete checked frontend.
+        fs::write(
+            fixture.cache().join("completed-effects.cache"),
+            b"truncated",
+        )
+        .unwrap();
+        fixture.parity(&args, None);
+    }
+}
+
+#[test]
+fn completed_check_detects_unrelated_same_size_same_timestamp_errors() {
+    let fixture = Fixture::new("import good; import hidden; fn main() { println(good::value()); }");
+    fs::write(
+        fixture.0.join("good.wi"),
+        "pub fn value() -> i64 { return 42; }",
+    )
+    .unwrap();
+    let hidden = fixture.0.join("hidden.wi");
+    fs::write(&hidden, "pub fn value() -> i64 { return 1   ; }").unwrap();
+    success(&fixture.run(&["check", "main.wi"], None));
+    let metadata = fs::metadata(&hidden).unwrap();
+    fs::write(&hidden, "pub fn value() -> i64 { return true; }").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&hidden)
+        .unwrap()
+        .set_modified(metadata.modified().unwrap())
+        .unwrap();
+    assert_eq!(fs::metadata(&hidden).unwrap().len(), metadata.len());
+    assert_eq!(
+        fs::metadata(&hidden).unwrap().modified().unwrap(),
+        metadata.modified().unwrap()
+    );
+    for args in [
+        vec!["check", "main.wi"],
+        vec!["effects", "main", "--source", "main.wi", "--format", "json"],
+    ] {
+        let warm = fixture.run(&args, None);
+        let clean = fixture.run(&args, Some("0"));
+        assert!(!warm.status.success());
+        assert_output_eq(&warm, &clean);
+        let error = diagnostics(&warm);
+        assert!(
+            error.contains("E0201") && error.contains("hidden.wi"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn completed_effects_keep_warnings_and_noncallable_selector_ambiguities() {
+    let fixture = Fixture::new(
+        "import std::collections::Array; fn chosen() -> i64 { return 1; } fn main() { let chosen = 2; println(chosen); }",
+    );
+    success(&fixture.run(&["check", "main.wi"], None));
+    for selector in ["chosen", "main::chosen", "main"] {
+        for warnings in [false, true] {
+            let mut args = vec![
+                "effects", selector, "--source", "main.wi", "--format", "json",
+            ];
+            if warnings {
+                args.push("--warnings");
+            }
+            fixture.parity(&args, None);
+        }
+    }
+}
+
+#[test]
+fn completed_projection_restoration_limits_body_capture_across_chain_edits() {
+    for count in [32, 256] {
+        let source = (0..count)
+            .map(|i| {
+                let call = if i + 1 < count {
+                    format!("item{}();", i + 1)
+                } else {
+                    String::new()
+                };
+                format!("fn item{i}() -> i64 {{ {call} return 1; }}\n")
+            })
+            .collect::<String>()
+            + "fn main() { println(item0()); }\n";
+        let fixture = Fixture::new(&source);
+        success(&fixture.run(&["check", "main.wi"], None));
+        assert!(fixture.cache().join("completed-projection.cache").is_file());
+        let at = source.rfind("return 1;").unwrap();
+        let mut edited = source.clone();
+        edited.replace_range(at..at + 9, "return 2;");
+        fixture.write(&edited);
+        let output = fixture
+            .command(&["check", "main.wi"], None)
+            .env("WILLOW_QUERY_STATS", "1")
+            .output()
+            .unwrap();
+        success(&output);
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("analysis_bodies=1 "), "{text}");
+        assert!(!text.contains("projection capture skipped"), "{text}");
+        let reports: Vec<Value> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("willow-query-cache "))
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert!(
+            reports
+                .iter()
+                .any(|r| r["cache_restoration"]["projection_owners"]
+                    .as_u64()
+                    .is_some_and(|owners| (count + 1..=count + 32).contains(&owners))),
+            "{text}"
+        );
+        let graph = reports
+            .iter()
+            .find(|r| r["snapshot_effects"] == true)
+            .unwrap();
+        assert!(
+            graph["cache_validation"]["equations"].as_u64().unwrap() <= 2,
+            "{text}"
+        );
+        assert_eq!(graph["semantic_analysis"]["effect_summaries"], 0, "{text}");
+        assert_eq!(graph["semantic_analysis"]["inventory_visits"], 0, "{text}");
+        fixture.parity(
+            &[
+                "effects", "item0", "--source", "main.wi", "--format", "json",
+            ],
+            Some((true, 0)),
+        );
+        // A real effect change must still propagate through every changed
+        // summary and reproduce the complete compiler's output.
+        fixture.write(&edited.replacen("return 2;", "println(2); return 2;", 1));
+        success(&fixture.run(&["check", "main.wi"], None));
+        fixture.parity(
+            &[
+                "effects", "item0", "--source", "main.wi", "--format", "json",
+            ],
+            Some((true, 0)),
+        );
+    }
+}
+
+#[test]
+fn completed_projection_corruption_and_generation_misses_preserve_diagnostics() {
+    for damaged in ["analysis.cache", "completed-projection.cache"] {
+        let fixture = Fixture::new(SOURCE);
+        success(&fixture.run(&["check", "main.wi"], None));
+        let path = fixture.cache().join(damaged);
+        let mut bytes = fs::read(&path).unwrap();
+        // Preserve the advertised generation while damaging the actual data.
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        for literal in [2, 3] {
+            fixture.write(&SOURCE.replacen("return 1;", &format!("return {literal};"), 1));
+            let actual = fixture.run(&["check", "main.wi"], None);
+            success(&actual);
+            assert_output_eq(&actual, &fixture.run(&["check", "main.wi"], Some("0")));
+            fixture.parity(
+                &[
+                    "effects", "first", "--source", "main.wi", "--format", "json",
+                ],
+                Some((true, 0)),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn completed_projection_last_proof_withdrawal_uses_no_solver() {
+    let verified =
+        format!("@pure @verified fn id(x:i64)->i64 ensures result==x{{return x;}} {SOURCE}");
+    let fixture = Fixture::new(&verified);
+    let check = &["check", "main.wi"];
+    success(&fixture.run(check, None));
+    for path in [
+        "analysis.cache",
+        "completed-projection.cache",
+        "completed-effects.cache",
+        "completed-check.json",
+    ] {
+        assert!(!fixture.cache().join(path).exists(), "{path}");
+    }
+    fixture.write(SOURCE);
+    for _ in 0..2 {
+        let out = fixture.run(check, None);
+        success(&out);
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !log.contains("solver_launch")
+                && !log.contains("solver_image")
+                && !log.contains("solver_discovery"),
+            "{log}"
+        );
+    }
+    fixture.write(&verified);
+    let out = fixture.run(check, None);
+    success(&out);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("solver_launch"));
 }

@@ -34,6 +34,9 @@ struct DeferredClass {
 pub(crate) struct TemplateRegistry {
     pub(crate) journal: JournalContext,
     pub capture_source_references: bool,
+    pub(crate) retained_classes: HashMap<(crate::diagnostics::FileId, String), Rc<ClassDecl>>,
+    pub(crate) retained_signatures: HashMap<BodyId, Rc<FunctionDecl>>,
+    pub(crate) retained_bindings: Option<HashMap<BodyId, HashMap<String, Type>>>,
     pub module_paths: Rc<Map<crate::diagnostics::FileId, String>>,
     requested: Map<InstantiationKey, ()>,
     nominal_types: Map<String, Rc<InstantiationType>>,
@@ -81,6 +84,9 @@ impl TemplateRegistry {
         Self {
             journal: context.clone(),
             capture_source_references: Default::default(),
+            retained_signatures: HashMap::new(),
+            retained_classes: HashMap::new(),
+            retained_bindings: None,
             module_paths: Rc::new(Map::new("registry.module_paths", context)),
             requested: Map::new("registry.requested", context),
             nominal_types: Map::new("registry.nominal_types", context),
@@ -196,7 +202,119 @@ impl TemplateRegistry {
     }
 }
 
+/// The bundled receiver may be inferred from a literal without a type
+/// spelling. Retained bodies keep its declaration available on demand.
+#[derive(Debug)]
+pub(crate) struct StorageTemplate {
+    pub name: String,
+    pub class: Rc<ClassDecl>,
+    pub path: Option<String>,
+}
+
+// Source-phase facts are distinct from concrete instance facts. In
+// particular, an imported target may be opaque here even when the final
+// checker has a proof for its implementation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SourceSummary {
+    // Keep the local seed separate from the solved bound. A newly local
+    // cause can displace an inherited cause without changing the bound.
+    pub local_purity: super::purity::PuritySummary,
+    pub witnessed: crate::semantic::effects::RuntimeEffects,
+    pub purity: super::purity::PuritySummary,
+    pub runtime: crate::semantic::effects::RuntimeEffects,
+    pub contract: crate::semantic::effects::RuntimeEffects,
+}
+
+impl SourceSummary {
+    pub(super) fn new(runtime: crate::semantic::effects::RuntimeEffects) -> Self {
+        use crate::semantic::effects::RuntimeEffects;
+        // Synthetic vertices can lack either proof. Only a solver
+        // result can clear these conservative bounds.
+        Self {
+            runtime,
+            local_purity: Default::default(),
+            witnessed: RuntimeEffects::NONE,
+            purity: super::purity::PuritySummary::UNKNOWN,
+            contract: RuntimeEffects::ALL.union(RuntimeEffects::MAY_CHECKED_PANIC),
+        }
+    }
+}
+
+pub(crate) type SourceSummaries = HashMap<FunctionId, SourceSummary>;
+
+#[derive(Debug, Default)]
+pub(crate) struct TemplateFacts {
+    // Only the isolated region needs to request missing witness steps.
+    pub witnesses: Vec<(FunctionId, Witness)>,
+    pub summaries: HashMap<FunctionId, SourceSummary>,
+    pub calls: HashMap<FunctionId, Vec<FunctionId>>,
+    pub roots: HashSet<FunctionId>,
+}
+
+// Preserve the producer's selection. Purity and runtime obligations
+// have independent evidence, even when both report the same diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Witness {
+    Purity(super::purity::PuritySummary),
+    Effect(crate::semantic::effects::RuntimeEffects),
+}
+
+impl Witness {
+    pub(crate) fn needs(self, summary: SourceSummary) -> bool {
+        match self {
+            Self::Purity(bit) => summary.purity.contains(bit),
+            Self::Effect(bits) => summary.contract.intersects(bits),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TemplatePass<'a> {
+    Unit,
+    Declaration,
+    Region(&'a dyn Fn(FunctionId) -> Option<SourceSummary>),
+}
+
+// Only isolated source solves use these boundary facts. They never
+// substitute for a provider proof in the final concrete pass.
+#[derive(Default)]
+pub(super) struct ContractInputs {
+    pub summaries: SourceSummaries,
+    pub refreshed: SourceSummaries,
+    pub obligations: HashMap<FunctionId, Vec<EffectContract>>,
+}
+
+impl Generics {
+    pub(crate) fn source_boundary(&mut self, summaries: SourceSummaries) {
+        self.contract_inputs = Some(Box::new(ContractInputs {
+            summaries,
+            ..Default::default()
+        }));
+    }
+
+    pub(crate) fn take_source_summaries(&mut self) -> SourceSummaries {
+        self.contract_inputs.take().expect("source solve").refreshed
+    }
+
+    pub(super) fn captured_summaries(&mut self, templates: bool) -> Option<&mut SourceSummaries> {
+        if templates {
+            self.template_facts
+                .as_mut()
+                .map(|facts| &mut facts.summaries)
+        } else {
+            self.contract_inputs
+                .as_mut()
+                .map(|inputs| &mut inputs.refreshed)
+        }
+    }
+}
+
 pub(crate) struct Generics {
+    pub(crate) inferred_storage: Option<Rc<StorageTemplate>>,
+    pub(crate) source_uses: Option<Box<crate::compiler_db::resident::ImportUses>>,
+    pub(crate) template_facts: Option<Box<TemplateFacts>>,
+    pub(super) contract_inputs: Option<Box<ContractInputs>>,
+    pub(crate) template_contracts: HashMap<FunctionId, Vec<EffectContract>>,
     pub registry: Rc<RefCell<TemplateRegistry>>,
     pub abstract_check: bool,
     /// Opaque parameters of the template currently being validated.
@@ -232,8 +350,35 @@ impl Default for Generics {
     }
 }
 impl Generics {
+    pub(crate) fn bind_class(&mut self, name: &str, class: &Rc<ClassDecl>, path: Option<&String>) {
+        self.registry.borrow_mut().intern_class(class);
+        self.classes.insert(name.to_owned(), class.clone());
+        if let Some(origin) = path {
+            self.class_paths.insert(name.to_owned(), origin.clone());
+        }
+    }
+
+    pub(super) fn bind_inferred_storage(&mut self) {
+        if let Some(storage) = self.inferred_storage.take()
+            && !self.classes.contains_key(&storage.name)
+        {
+            self.bind_class(&storage.name, &storage.class, storage.path.as_ref());
+            crate::query_stats::query_cache(|| {
+                serde_json::json!({"template_bindings":{
+                    "functions":0, "classes":1, "visits":1, "inferred_storage":1
+                }})
+                .to_string()
+            });
+        }
+    }
+
     pub(crate) fn new(context: &JournalContext) -> Self {
         Self {
+            inferred_storage: None,
+            source_uses: None,
+            template_facts: None,
+            contract_inputs: None,
+            template_contracts: HashMap::new(),
             registry: Rc::new(RefCell::new(TemplateRegistry::new(context))),
             abstract_check: Default::default(),
             parameter_names: Default::default(),
@@ -1193,7 +1338,7 @@ impl FreshIds {
 }
 
 /// Abstract class use needs field/method signatures, never executable bodies.
-pub(super) fn class_signature(class: &ClassDecl) -> ClassDecl {
+pub(crate) fn class_signature(class: &ClassDecl) -> ClassDecl {
     let empty = |body: &Block| Block {
         id: body.id,
         stmts: Vec::new(),
@@ -1707,28 +1852,131 @@ impl TypeChecker {
         checker
     }
 
+    pub(crate) fn register_receiver_signature(&mut self, class: &ClassDecl) {
+        self.register_class(class, None);
+    }
+
+    /// Reinstall the same deferred member bindings as a fresh class request.
+    /// The queued bodies are hydrated lazily by the source owner.
+    pub(crate) fn restore_receiver(
+        &mut self,
+        fragment: &ClassDecl,
+        template: &ClassDecl,
+        bindings: &HashMap<String, Type>,
+    ) {
+        let mut signature = class_signature(template);
+        signature.name = fragment.name.clone();
+        signature.type_params.clear();
+        signature.methods.retain(|m| {
+            m.constraint.as_ref().is_none_or(|bound| {
+                bindings
+                    .get(&bound.parameter)
+                    .is_some_and(|arg| bound.alternatives.contains(arg))
+            })
+        });
+        for m in &mut signature.methods {
+            m.constraint = None;
+        }
+        let mut item = Item::Class(signature);
+        substitute_item(&mut item, bindings);
+        let Item::Class(mut shell) = item else {
+            unreachable!()
+        };
+        self.register_receiver_signature(&shell);
+        shell.fields.clear();
+        shell.methods.clear();
+        shell.constructors.clear();
+        let mut registry = self.generics.registry.borrow_mut();
+        registry.intern_class(template);
+        registry.deferred_classes.insert(
+            (fragment.span.file_id, fragment.name.clone()),
+            Rc::new(DeferredClass {
+                template: template.name.clone(),
+                shell,
+                bindings: bindings.clone(),
+            }),
+        );
+    }
+
+    pub(crate) fn receiver_template(
+        &self,
+        class: &ClassDecl,
+    ) -> Option<(String, HashMap<String, Type>)> {
+        let registry = self.generics.registry.borrow();
+        let entry = registry
+            .deferred_classes
+            .get(&(class.span.file_id, class.name.clone()))?;
+        Some((entry.template.clone(), entry.bindings.clone()))
+    }
+
+    #[cfg(test)]
     pub(crate) fn validate_generic_templates(
         &mut self,
         file: crate::diagnostics::FileId,
         program: &Program,
     ) {
+        self.validate_template_owners(file, program, None, None, TemplatePass::Unit)
+    }
+
+    // Expansion owns type diagnostics and import uses. Contracts are
+    // checked jointly, before expansion, against the same source revision.
+    pub(crate) fn validate_template_region(
+        &mut self,
+        file: crate::diagnostics::FileId,
+        program: &Program,
+        selected: Option<Span>,
+    ) {
+        self.validate_template_owners(file, program, selected, None, TemplatePass::Declaration);
+    }
+
+    pub(crate) fn check_template_contract_region(
+        &mut self,
+        file: crate::diagnostics::FileId,
+        program: &Program,
+        lookup: &dyn Fn(FunctionId) -> Option<SourceSummary>,
+    ) -> Box<TemplateFacts> {
+        self.effect_queries = None;
+        self.template_precheck = true;
+        let hierarchy = self.effect_index.hierarchy.clone();
+        self.prepare_effect_region(program, Some(hierarchy));
+        for item in &program.items {
+            match item {
+                Item::Function(f) if f.type_params.is_empty() => self.check_function(f),
+                Item::Class(c) if c.type_params.is_empty() => self.check_class(c),
+                Item::Interface(i) if i.type_params.is_empty() => self.check_interface(i, None),
+                _ => {}
+            }
+        }
+        self.errors.clear();
+        self.validate_template_owners(file, program, None, None, TemplatePass::Region(lookup));
+        self.generics
+            .template_facts
+            .take()
+            .expect("region evidence")
+    }
+
+    fn template_checker(&self, program: &Program, pass: TemplatePass<'_>) -> (TypeChecker, bool) {
         let mut checker = self.abstract_checker();
-        let contracts = program.items.iter().any(|item| match item {
-            Item::Function(f) => !f.type_params.is_empty() && !f.effect_contracts.is_empty(),
-            Item::Class(c) => {
-                !c.type_params.is_empty()
-                    && (c.base_class.is_some()
-                        || !c.implements.is_empty()
-                        || c.methods.iter().any(|m| !m.effect_contracts.is_empty()))
-            }
-            Item::Interface(i) => {
-                !i.type_params.is_empty()
-                    && !i.template_checked
-                    && (!i.extends.is_empty()
-                        || i.methods.iter().any(|m| !m.effect_contracts.is_empty()))
-            }
-            _ => false,
-        });
+        let contracts = matches!(pass, TemplatePass::Region(_))
+            || !matches!(pass, TemplatePass::Declaration)
+                && program.items.iter().any(|item| match item {
+                    Item::Function(f) => {
+                        !f.type_params.is_empty() && !f.effect_contracts.is_empty()
+                    }
+                    Item::Class(c) => {
+                        !c.type_params.is_empty()
+                            && (c.base_class.is_some()
+                                || !c.implements.is_empty()
+                                || c.methods.iter().any(|m| !m.effect_contracts.is_empty()))
+                    }
+                    Item::Interface(i) => {
+                        !i.type_params.is_empty()
+                            && !i.template_checked
+                            && (!i.extends.is_empty()
+                                || i.methods.iter().any(|m| !m.effect_contracts.is_empty()))
+                    }
+                    _ => false,
+                });
         if contracts {
             // Abstract effect evidence must be collected, not replayed from the
             // diagnostic-only template cache. It stays in this isolated checker.
@@ -1741,14 +1989,123 @@ impl TypeChecker {
             checker.effect_inputs.direct = self.effect_inputs.direct.clone();
             checker.effect_inputs.edges = self.effect_inputs.edges.clone();
         }
-        let functions: Vec<_> = self.generics.functions.values().cloned().collect();
-        let classes: Vec<_> = self.generics.classes.values().cloned().collect();
-        for f in functions {
-            if f.span.file_id != file {
+        (checker, contracts)
+    }
+
+    fn validate_template_contracts(
+        &mut self,
+        checker: &mut TypeChecker,
+        program: &Program,
+        pass: TemplatePass<'_>,
+    ) {
+        use crate::semantic::call_graph::{CallGraph, CallSites};
+        let mut graph = CallGraph::default();
+        for &id in &checker.effect_index.callables {
+            graph.merge(id, CallSites::default());
+        }
+        for (&id, sites) in &checker.resolved_calls {
+            graph.merge(id, sites.clone());
+        }
+        for (&id, targets) in &checker.effect_inputs.edges {
+            graph.merge(
+                id,
+                CallSites {
+                    targets: targets.iter().copied().collect(),
+                    ..Default::default()
+                },
+            );
+        }
+        let capture = matches!(pass, TemplatePass::Region(_))
+            || self.generics.registry.borrow().retained_bindings.is_some();
+        if let TemplatePass::Region(lookup) = pass {
+            let mut inputs = HashMap::new();
+            for (_, sites) in graph.iter() {
+                for &target in &sites.targets {
+                    if graph.get(&target).is_none()
+                        && let Some(summary) = lookup(target)
+                    {
+                        inputs.insert(target, summary);
+                    }
+                }
+            }
+            checker.generics.contract_inputs = Some(Box::new(ContractInputs {
+                summaries: inputs,
+                refreshed: HashMap::new(),
+                obligations: std::mem::take(&mut self.generics.template_contracts),
+            }));
+        }
+        let effects = crate::compiler_db::effects::solve_unit(
+            program,
+            &graph,
+            &checker.expr_types,
+            None,
+            &checker.effect_index.callables,
+            &checker.effect_inputs.direct,
+            |target| {
+                if let Some(input) = checker
+                    .generics
+                    .contract_inputs
+                    .as_ref()
+                    .and_then(|m| m.summaries.get(target))
+                {
+                    return input.runtime;
+                }
+                self.effect_queries.as_ref().map_or_else(
+                    || {
+                        crate::compiler_db::effects::intrinsic_effects(target)
+                            .unwrap_or(crate::semantic::effects::RuntimeEffects::MAY_PANIC)
+                    },
+                    |(queries, unit)| queries.external(*unit, target, &self.effect_index.imports),
+                )
+            },
+        );
+        if capture {
+            let mut result = TemplateFacts::default();
+            for (&id, sites) in graph.iter() {
+                if !sites.targets.is_empty() {
+                    result
+                        .calls
+                        .insert(id, sites.targets.iter().copied().collect());
+                }
+            }
+            checker.generics.template_facts = Some(Box::new(result));
+        }
+        checker.report_effect_contracts(program, &graph, &effects.facts, true);
+        self.generics.template_facts = checker.generics.template_facts.take();
+    }
+
+    pub(super) fn validate_template_owners(
+        &mut self,
+        file: crate::diagnostics::FileId,
+        program: &Program,
+        selected: Option<Span>,
+        mut contributions: Option<&mut crate::compiler_db::resident::ImportUses>,
+        pass: TemplatePass<'_>,
+    ) {
+        let (mut checker, contracts) = self.template_checker(program, pass);
+        // The owning program supplies declaration order (including ties).
+        // Lookup by the declared name excludes import aliases. A retained
+        // edit supplies only its fragment and the full signature in the map.
+        let mut checked_functions = HashSet::new();
+        for item in &program.items {
+            let Item::Function(decl) = item else { continue };
+            if decl.type_params.is_empty() || decl.span.file_id != file {
+                continue;
+            }
+            let Some(f) = self.generics.functions.get(&decl.name).cloned() else {
+                continue;
+            };
+            if f.span != decl.span
+                || selected.is_some_and(|span| span != f.span)
+                || !checked_functions.insert((f.span, &decl.name))
+            {
                 continue;
             }
             checker.generics.parameter_names = f.type_params.iter().cloned().collect();
             checker.local.declared_type_params = f.type_params.iter().cloned().collect();
+            let fixed = contributions
+                .as_ref()
+                .map(|_| checker.take_region_imports());
             checker.precheck_operation(
                 format!("abstract_function:{}:{}", file.0, f.name),
                 f.body.id,
@@ -1774,10 +2131,23 @@ impl TypeChecker {
                     state.generics.pending.clear();
                 },
             );
+            if let (Some(uses), Some(fixed)) = (&mut contributions, fixed) {
+                uses.record(
+                    FunctionId::free(&f.name),
+                    std::mem::replace(&mut checker.analysis_symbols.used_imports, fixed),
+                );
+            }
         }
         let mut checked_classes = HashSet::new();
-        for c in classes {
-            if c.span.file_id != file || !checked_classes.insert(c.span) {
+        for item in &program.items {
+            let Item::Class(decl) = item else { continue };
+            if decl.type_params.is_empty() || decl.span.file_id != file {
+                continue;
+            }
+            let Some(c) = self.generics.classes.get(&decl.name).cloned() else {
+                continue;
+            };
+            if !checked_classes.insert((c.span, &decl.name)) {
                 continue;
             }
             checker.generics.parameter_names = c.type_params.iter().cloned().collect();
@@ -1804,7 +2174,26 @@ impl TypeChecker {
                         }
                     }
                     state.register_class(&c, None);
-                    state.check_class(&c);
+                    if contracts {
+                        for m in &decl.methods {
+                            if selected.is_none_or(|span| m.span == span) {
+                                state
+                                    .effect_index
+                                    .callables
+                                    .insert(FunctionId::method(TypeId::local(&c.name), &m.name));
+                            }
+                        }
+                    }
+                    if matches!(pass, TemplatePass::Region(_)) {
+                        state.check_class(decl);
+                    } else if let Some(span) = selected {
+                        let mut region = c.as_ref().clone();
+                        region.methods.retain(|m| m.span == span);
+                        region.constructors.retain(|ctor| ctor.span == span);
+                        state.check_class(&region);
+                    } else {
+                        state.check_class_with_imports(&c, contributions.as_deref_mut());
+                    }
                     state.generics.pending.clear();
                 },
             );
@@ -1816,7 +2205,8 @@ impl TypeChecker {
                 if !i.type_params.is_empty()
                     && !i.template_checked
                     && i.span.file_id == file
-                    && (!i.extends.is_empty()
+                    && (matches!(pass, TemplatePass::Region(_))
+                        || !i.extends.is_empty()
                         || i.methods.iter().any(|m| {
                             m.default_body.is_some() && !m.effect_contracts.is_empty()
                         })) =>
@@ -1850,43 +2240,17 @@ impl TypeChecker {
             }
         }
         if contracts {
-            use crate::semantic::call_graph::{CallGraph, CallSites};
-            let mut graph = CallGraph::default();
-            for &id in &checker.effect_index.callables {
-                graph.merge(id, CallSites::default());
+            if matches!(pass, TemplatePass::Region(_)) {
+                checker.errors.clear();
             }
-            for (&id, sites) in &checker.resolved_calls {
-                graph.merge(id, sites.clone());
-            }
-            for (&id, targets) in &checker.effect_inputs.edges {
-                graph.merge(
-                    id,
-                    CallSites {
-                        targets: targets.iter().copied().collect(),
-                        ..Default::default()
-                    },
-                );
-            }
-            let effects = crate::compiler_db::effects::solve_unit(
-                program,
-                &graph,
-                &checker.expr_types,
-                None,
-                &checker.effect_index.callables,
-                &checker.effect_inputs.direct,
-                |target| {
-                    self.effect_queries.as_ref().map_or_else(
-                        || {
-                            crate::compiler_db::effects::intrinsic_effects(target)
-                                .unwrap_or(crate::semantic::effects::RuntimeEffects::MAY_PANIC)
-                        },
-                        |(queries, unit)| {
-                            queries.external(*unit, target, &self.effect_index.imports)
-                        },
-                    )
-                },
-            );
-            checker.report_effect_contracts(program, &graph, &effects.facts, true);
+            self.validate_template_contracts(&mut checker, program, pass);
+            self.generics
+                .template_contracts
+                .extend(std::mem::take(&mut checker.generics.template_contracts));
+        } else {
+            // The declaration producer has established an empty obligation
+            // set. Retain that fact even when no abstract effect solve is needed.
+            self.retain_contract_obligations(program, true, &[]);
         }
         self.analysis_symbols
             .used_imports
@@ -1902,6 +2266,33 @@ impl TypeChecker {
         self.errors.extend(checker.errors);
     }
 
+    pub(crate) fn register_instance_signature(&mut self, f: &FunctionDecl) {
+        let params = self.normalize_param_types(&f.params);
+        let param_infos = self.normalize_param_infos(&f.params);
+        let return_type = self.normalize_type(
+            &f.return_type,
+            f.return_type_span.as_deref().copied().unwrap_or(f.span),
+        );
+        self.symbols.define_func(
+            f.name.clone(),
+            FuncInfo {
+                pure: f
+                    .effect_contracts
+                    .iter()
+                    .any(|a| a.kind == EffectContractKind::Pure),
+                native: None,
+                foreign: false,
+                sending: false,
+                params,
+                param_infos,
+                return_type,
+                public: f.public(),
+                declaration_span: f.span,
+                module_path: None,
+                constant: None,
+            },
+        );
+    }
     pub(crate) fn check_generic_instance(&mut self, instance: Instantiation) {
         if let Some(cache) = self.prechecks.clone()
             && !self.symbols.journal.is_active()
@@ -1937,31 +2328,7 @@ impl TypeChecker {
         let item = instance.item;
         match &item {
             Item::Function(f) => {
-                let params = self.normalize_param_types(&f.params);
-                let param_infos = self.normalize_param_infos(&f.params);
-                let return_type = self.normalize_type(
-                    &f.return_type,
-                    f.return_type_span.as_deref().copied().unwrap_or(f.span),
-                );
-                self.symbols.define_func(
-                    f.name.clone(),
-                    FuncInfo {
-                        pure: f
-                            .effect_contracts
-                            .iter()
-                            .any(|a| a.kind == EffectContractKind::Pure),
-                        native: None,
-                        foreign: false,
-                        sending: false,
-                        params,
-                        param_infos,
-                        return_type,
-                        public: f.public(),
-                        declaration_span: f.span,
-                        module_path: None,
-                        constant: None,
-                    },
-                );
+                self.register_instance_signature(f);
                 self.check_function(f);
             }
             Item::Class(c) if instance.method_only => {
@@ -1992,7 +2359,7 @@ impl TypeChecker {
             }
             Item::Interface(i) => {
                 self.register_interface(i, None);
-                self.check_interface(i);
+                self.check_interface(i, None);
             }
             Item::Enum(_) => unreachable!(),
         }
@@ -2196,7 +2563,7 @@ impl TypeChecker {
     }
 }
 
-fn substitute_item(item: &mut Item, bindings: &HashMap<String, Type>) -> FreshIds {
+pub(crate) fn substitute_item(item: &mut Item, bindings: &HashMap<String, Type>) -> FreshIds {
     let mut ids = FreshIds::default();
     visit_item(
         item,

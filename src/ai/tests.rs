@@ -33,6 +33,7 @@ fn attach_call_sites(
         declarations: Default::default(),
         identities: Default::default(),
         lambda_names: Default::default(),
+        lambda_owners: Default::default(),
         rename_calls: Default::default(),
         direct: Default::default(),
         own_effects: Default::default(),

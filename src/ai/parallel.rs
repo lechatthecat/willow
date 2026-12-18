@@ -91,7 +91,7 @@ impl Inputs {
         all: bool,
     ) -> anyhow::Result<Vec<Option<Report>>> {
         anyhow::ensure!(
-            revision == snapshot.revision && self.revision == snapshot.revision,
+            snapshot.matches_revision(revision)? && self.revision == snapshot.revision,
             "stale parallel batch revision"
         );
         anyhow::ensure!(

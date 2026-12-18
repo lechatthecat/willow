@@ -113,7 +113,7 @@ fn persistent_cache_storage_and_restore_counts_follow_live_bodies() {
         let (cold, syntax) = fixture.compile(&source, None, SyntaxQueries::default());
         save(&path, fixture.key(), &cold, &syntax.borrow()).unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        let snapshot: serde_json::Value = serde_json::from_slice(&bytes[65..]).unwrap();
+        let snapshot: serde_json::Value = decoded_snapshot(&bytes);
         let table = &snapshot["syntax"]["table"];
         let memos = table["memos"].as_array().unwrap();
         let inputs = table["inputs"].as_array().unwrap().len();
@@ -159,7 +159,7 @@ fn persistent_cache_storage_and_restore_counts_follow_live_bodies() {
         let (small, syntax) = fixture.compile(SOURCE, Some(&previous), syntax);
         save(&path, fixture.key(), &small, &syntax.borrow()).unwrap();
         let small_bytes = std::fs::read(&path).unwrap();
-        let snapshot: serde_json::Value = serde_json::from_slice(&small_bytes[65..]).unwrap();
+        let snapshot: serde_json::Value = decoded_snapshot(&small_bytes);
         assert_eq!(snapshot["bodies"]["typed"].as_array().unwrap().len(), 3);
         assert!(small_bytes.len() < bytes.len());
         let table = &snapshot["syntax"]["table"];
@@ -259,7 +259,41 @@ fn persistent_cache_admission_weights_large_changed_bodies() {
     assert_eq!(work.payload_bytes, 0);
 }
 
+fn decoded_snapshot(bytes: &[u8]) -> serde_json::Value {
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes[65..]).unwrap();
+    for field in [
+        "prechecks",
+        "parsed",
+        "expanded",
+        "bodies",
+        "syntax",
+        "effects",
+    ] {
+        value[field] =
+            packed_fields::decode(serde_json::from_value(value[field].take()).unwrap()).unwrap();
+    }
+    value
+}
 fn envelope(payload: &[u8]) -> Vec<u8> {
+    let reencoded = serde_json::from_slice::<serde_json::Value>(payload)
+        .ok()
+        .map(|mut value| {
+            for field in [
+                "prechecks",
+                "parsed",
+                "expanded",
+                "bodies",
+                "syntax",
+                "effects",
+            ] {
+                if let Some(entry) = value.get_mut(field) {
+                    *entry = serde_json::to_value(packed_fields::encode(entry).unwrap()).unwrap();
+                }
+            }
+            serde_json::to_vec(&value).unwrap()
+        });
+    let payload = reencoded.as_deref().unwrap_or(payload);
+
     let mut bytes = digest(payload).into_bytes();
     bytes.push(b'\n');
     bytes.extend_from_slice(payload);
@@ -351,7 +385,7 @@ fn persistent_cache_corrupt_records_are_misses_and_can_be_replaced() {
         std::fs::write(&path, bytes).unwrap();
         assert!(load(&path, &fixture.key()).is_err(), "accepted {name}");
     }
-    let original: serde_json::Value = serde_json::from_slice(&valid[65..]).unwrap();
+    let original: serde_json::Value = decoded_snapshot(&valid);
     for id in [0, u32::MAX] {
         let mut malformed = original.clone();
         malformed["modules"][0][0] = serde_json::json!(id);
@@ -512,7 +546,7 @@ fn persistent_cache_concurrent_publication_is_complete() {
     let fixture = Fixture::new();
     let path = fixture.saved();
     let valid = std::fs::read(&path).unwrap();
-    let mut payload: serde_json::Value = serde_json::from_slice(&valid[65..]).unwrap();
+    let mut payload: serde_json::Value = decoded_snapshot(&valid);
     payload["key"]["compiler"] = serde_json::json!("other-valid-writer");
     let other = envelope(&serde_json::to_vec(&payload).unwrap());
     std::thread::scope(|scope| {
@@ -668,7 +702,7 @@ fn persistent_precheck_malformed_keys_and_outputs_are_cache_misses() {
     let path = fixture.0.join("analysis.cache");
     save(&path, fixture.key(), &frontend, &syntax.borrow()).unwrap();
     let valid = std::fs::read(&path).unwrap();
-    let original: serde_json::Value = serde_json::from_slice(&valid[65..]).unwrap();
+    let original: serde_json::Value = decoded_snapshot(&valid);
     assert!(!original["prechecks"].as_array().unwrap().is_empty());
     for dependency in [
         serde_json::json!({"field":"symbols","key":null}),
@@ -782,4 +816,42 @@ fn persistent_build_captures_reference_facts_without_query_source_views() {
     assert_eq!(queried.db.typed_bodies.typechecks(), 0);
     let snapshot = crate::ai::snapshot(&queried, &entry, source, None).unwrap();
     assert!(snapshot.functions.iter().any(|f| f.name == "id"));
+}
+
+#[test]
+fn persistent_program_references_reuse_the_parse_tree_and_validate_identity() {
+    let fixture = Fixture::new();
+    let path = fixture.saved();
+    let bytes = std::fs::read(&path).unwrap();
+    let snapshot = decoded_snapshot(&bytes);
+    assert!(
+        snapshot["parsed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry[2].get("Query").is_some())
+    );
+    let (previous, syntax) = load(&path, &fixture.key()).unwrap();
+    let (warm, _) = fixture.compile(SOURCE, Some(&previous), syntax);
+    assert_eq!(warm.db.typed_bodies.typechecks(), 0);
+    let mut wrong_digest = snapshot.clone();
+    let referenced = wrong_digest["parsed"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry[2].get("Query").is_some())
+        .unwrap();
+    referenced[2]["Query"]["checksum"] = serde_json::json!("0".repeat(64));
+    std::fs::write(&path, envelope(&serde_json::to_vec(&wrong_digest).unwrap())).unwrap();
+    assert!(load(&path, &fixture.key()).is_err());
+    let mut invalid = snapshot;
+    let referenced = invalid["parsed"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry[2].get("Query").is_some())
+        .unwrap();
+    referenced[2]["Query"]["query"] = serde_json::json!("missing-program.wi");
+    std::fs::write(&path, envelope(&serde_json::to_vec(&invalid).unwrap())).unwrap();
+    assert!(load(&path, &fixture.key()).is_err());
 }

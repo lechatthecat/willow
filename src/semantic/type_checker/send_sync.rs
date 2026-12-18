@@ -67,6 +67,20 @@ thread_local! {
 
 #[willow_continuations::checker]
 impl TypeChecker {
+    pub(super) fn observed_field_write(
+        &self,
+        name: &str,
+        f: &crate::semantic::symbols::FieldInfo,
+    ) -> bool {
+        if let Some((queries, unit)) = &self.effect_queries
+            && queries.observes_fields()
+        {
+            return queries
+                .fields
+                .read(*unit, self.local.current_effect_callable, name, f);
+        }
+        f.reassigned
+    }
     pub(super) fn capture_is_shareable(&self, ty: &Type, cache: &mut MarkerCache) -> bool {
         self.marker_cached(ty, Marker::Send, cache) && self.marker_cached(ty, Marker::Sync, cache)
     }
@@ -356,14 +370,27 @@ impl TypeChecker {
     /// Check the strongest inherited interface contract once per class. Traverse
     /// interface diamonds once rather than classifying fields per interface.
     pub(super) fn check_class_marker_contract(&mut self, c: &ClassDecl) {
-        let required = self.inherited_marker_contract(&c.name, &mut HashSet::new());
+        if let Some((q, _)) = &self.effect_queries
+            && q.observes_fields()
+        {
+            q.fields
+                .contract
+                .set(Some(crate::semantic::ids::TypeId::local(&c.name)));
+        }
+        self.check_marker_declaration(&c.name, c.span);
+        if let Some((q, _)) = &self.effect_queries {
+            q.fields.contract.set(None);
+        }
+    }
+    pub(crate) fn check_marker_declaration(&mut self, class: &str, span: Span) {
+        let required = self.inherited_marker_contract(class, &mut HashSet::new());
         let Some(marker) = required else {
             return;
         };
         let mut reasons = Some(MarkerFailure::default());
         let mut walk = MarkerWalk::default();
         if self.marker_holds_with_reason(
-            &Type::Named(c.name.clone()),
+            &Type::Named(class.to_owned()),
             marker,
             &mut walk,
             &mut reasons,
@@ -385,10 +412,10 @@ impl TypeChecker {
             "Sync"
         };
         self.push(Diagnostic::new(Severity::Error, ErrorCode::E2402,
-            format!("class `{}` does not satisfy its implemented interface's `{name}` contract", c.name))
-            .with_label(Label::primary(failure.field_span.unwrap_or(c.span),
-                format!("this field prevents `{}` from being `{name}`", c.name)))
-            .with_label(Label::secondary(c.span, format!("`{name}` is required by an implemented interface")))
+            format!("class `{}` does not satisfy its implemented interface's `{name}` contract", class))
+            .with_label(Label::primary(failure.field_span.unwrap_or(span),
+                format!("this field prevents `{}` from being `{name}`", class)))
+            .with_label(Label::secondary(span, format!("`{name}` is required by an implemented interface")))
             .with_note(failure.notes.join(" -> "))
             .with_help(failure.help.unwrap_or("all instance fields, including inherited fields, must satisfy the interface's marker contract")));
     }
@@ -447,7 +474,42 @@ impl TypeChecker {
     }
 
     fn marker_holds(&self, ty: &Type, marker: Marker, visiting: &mut MarkerWalk) -> bool {
-        self.marker_holds_with_reason(ty, marker, visiting, &mut None)
+        let Some(roots) = self.marker_roots.as_ref().filter(|_| {
+            matches!(ty, Type::Named(_) | Type::Generic(..)) && visiting.active.is_empty()
+        }) else {
+            return self.marker_holds_with_reason(ty, marker, visiting, &mut None);
+        };
+        let journal = &self.symbols.journal;
+        let key = (ty.clone(), marker, journal.is_active());
+        if let Some(entry) = roots.0.borrow().get(&key) {
+            for symbol in &entry.symbols {
+                self.symbols.reads.record(|| symbol.clone());
+            }
+            for (key, value) in &entry.journal.reads {
+                journal.read(key.clone(), value.clone());
+            }
+            return entry.holds;
+        }
+        // Do not inherit provisional proofs or short circuits from another
+        // root. Every memoized result has its own complete input receipt.
+        let capture = journal.is_active().then(|| journal.begin());
+        let symbols = self.symbols.reads.begin();
+        let holds =
+            self.marker_holds_with_reason(ty, marker, &mut MarkerWalk::default(), &mut None);
+        let symbols = symbols.finish();
+        for symbol in &symbols {
+            self.symbols.reads.record(|| symbol.clone());
+        }
+        let journal = capture.map(|c| c.finish()).unwrap_or_default();
+        roots.0.borrow_mut().insert(
+            key,
+            MarkerEntry {
+                holds,
+                symbols,
+                journal,
+            },
+        );
+        holds
     }
 
     #[cfg(test)]
@@ -504,6 +566,24 @@ impl TypeChecker {
         if matches!(ty, Type::Fn(_, _)) {
             return true;
         }
+        let send = matches!(marker, Marker::Send);
+        let observed = self
+            .effect_queries
+            .as_ref()
+            .filter(|(q, _)| q.observes_fields());
+        let _model = observed.and_then(|(q, u)| {
+            q.fields
+                .marker(*u, self.local.current_effect_callable, ty, send)
+        });
+        // Subscribe before looking up a shared verdict. Only independent
+        // roots are eligible: an active generic name can short-circuit a
+        // nested walk even when its concrete argument list has changed.
+        let root = observed.filter(|_| visiting.active.is_empty() && reasons.is_none());
+        if let Some((q, unit)) = root
+            && let Some(value) = q.fields.marker_value(*unit, ty, send)
+        {
+            return value;
+        }
         let key = (ty.clone(), marker);
         if visiting.cache_failures && visiting.failed.contains(&key) {
             return false;
@@ -511,7 +591,6 @@ impl TypeChecker {
         if visiting.proven.contains(&key) || self.marker_contract_proven.contains(&key) {
             return true;
         }
-        let send = matches!(marker, Marker::Send);
         let result = match ty {
             // Primitives + immutable String are Send + Sync; void/never carry
             // no shared mutable state.
@@ -643,6 +722,9 @@ impl TypeChecker {
                 if send { "Send" } else { "Sync" }
             ));
         }
+        if let Some((q, unit)) = root {
+            q.fields.issue_marker(*unit, ty, send, result);
+        }
         if result {
             if visiting.proven.insert(key.clone()) && visiting.cache_failures {
                 visiting.newly_proven.push(key);
@@ -663,6 +745,8 @@ impl TypeChecker {
         visiting: &mut MarkerWalk,
         reasons: &mut Option<MarkerFailure>,
     ) -> bool {
+        #[cfg(test)]
+        tests::MODEL_VISITS.with(|n| n.set(n.get() + 1));
         // Break recursive-type cycles optimistically: a self-reference adds no
         // new constraint beyond the other fields/payloads.
         if !visiting.active.insert((name.to_string(), marker)) {
@@ -694,7 +778,7 @@ impl TypeChecker {
                     // A field written after construction races when the
                     // object is shared, whatever the field's type. Moving the object (Send) is fine.
                     //
-                    if f.reassigned && matches!(marker, Marker::Sync) {
+                    if matches!(marker, Marker::Sync) && self.observed_field_write(name,f) {
                         if let Some(reasons) = reasons {
                             reasons.field_span.get_or_insert(f.declaration_span);
                             reasons.reassigned_field.get_or_insert(f.declaration_span);
@@ -775,6 +859,17 @@ struct MarkerWalk {
     proven: HashSet<(Type, Marker)>,
 }
 
+struct MarkerEntry {
+    holds: bool,
+    symbols: Vec<crate::semantic::symbols::SymbolRead>,
+    journal: precheck_journal::Journal,
+}
+
+type RootMap = std::collections::HashMap<(Type, Marker, bool), MarkerEntry>;
+
+#[derive(Default, Clone)]
+pub(super) struct MarkerRoots(std::rc::Rc<std::cell::RefCell<RootMap>>);
+
 #[derive(Default)]
 pub(super) struct MarkerCache(MarkerWalk);
 
@@ -799,6 +894,34 @@ mod tests {
     use super::*;
     use crate::lexer::Lexer;
     use crate::parser::Parser;
+
+    thread_local! { pub(super) static MODEL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+    #[test]
+    fn marker_cache_replays_root_inputs_across_bodies() {
+        for width in [8, 64, 256] {
+            let fields = (0..width)
+                .map(|i| format!("pub n{i}:i64;"))
+                .collect::<String>();
+            let mut c = checker(&format!("class Wide{{{fields}}}"));
+            c.marker_roots = Some(Default::default());
+            MODEL_VISITS.with(|v| v.set(0));
+            let mut first = None;
+            for _ in 0..width {
+                let b = c.fork_body();
+                let journal = b.symbols.journal.begin();
+                let symbols = b.symbols.reads.begin();
+                assert!(b.capture_is_shareable(&named("Wide"), &mut MarkerCache::default()));
+                let receipt = (
+                    journal.finish().reads,
+                    symbols.finish().into_iter().collect::<HashSet<_>>(),
+                );
+                assert!(!receipt.0.is_empty() && !receipt.1.is_empty());
+                assert_eq!(&receipt, first.get_or_insert_with(|| receipt.clone()));
+            }
+            assert_eq!(MODEL_VISITS.with(|v| v.get()), 2);
+        }
+    }
 
     thread_local! { pub(super) static REASON_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 

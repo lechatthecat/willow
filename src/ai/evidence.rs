@@ -315,6 +315,135 @@ pub struct EffectFact {
     pub paths: Option<BuiltinPaths>,
 }
 
+/// Shared parent links keep witness paths linear in the reachable call graph.
+/// Paths are expanded only while emitting one evidence record.
+#[derive(Debug, Clone)]
+pub struct CallChain {
+    pub(crate) nodes: std::sync::Arc<Vec<CallChainNode>>,
+    pub(crate) leaf: usize,
+}
+#[derive(Debug, Clone)]
+pub(crate) struct CallChainNode {
+    pub name: Option<String>,
+    pub parent: Option<usize>,
+    pub depth: usize,
+}
+impl CallChain {
+    pub fn len(&self) -> usize {
+        self.nodes[self.leaf].depth
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn iter(&self) -> std::vec::IntoIter<&String> {
+        let mut path = Vec::with_capacity(self.len());
+        let mut cursor = Some(self.leaf);
+        while let Some(index) = cursor {
+            let node = &self.nodes[index];
+            if let Some(name) = &node.name {
+                path.push(name);
+            }
+            cursor = node.parent;
+        }
+        path.reverse();
+        path.into_iter()
+    }
+    pub fn join(&self, separator: &str) -> String {
+        self.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(separator)
+    }
+}
+impl<'a> IntoIterator for &'a CallChain {
+    type Item = &'a String;
+    type IntoIter = std::vec::IntoIter<&'a String>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl From<Vec<String>> for CallChain {
+    fn from(path: Vec<String>) -> Self {
+        // An empty path has one nameless root so it remains a valid handle.
+        let mut nodes: Vec<_> = path
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| CallChainNode {
+                name: Some(name),
+                parent: index.checked_sub(1),
+                depth: index + 1,
+            })
+            .collect();
+        if nodes.is_empty() {
+            nodes.push(CallChainNode {
+                name: None,
+                parent: None,
+                depth: 0,
+            });
+        }
+        Self {
+            leaf: nodes.len() - 1,
+            nodes: std::sync::Arc::new(nodes),
+        }
+    }
+}
+impl PartialEq for CallChain {
+    fn eq(&self, other: &Self) -> bool {
+        (std::sync::Arc::ptr_eq(&self.nodes, &other.nodes) && self.leaf == other.leaf)
+            || self.iter().eq(other.iter())
+    }
+}
+impl Eq for CallChain {}
+impl std::hash::Hash for CallChain {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for name in self.iter() {
+            std::hash::Hash::hash(name, state);
+        }
+    }
+}
+impl Serialize for CallChain {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+/// Relabel every shared tree once, preserving path order and adjacent deduplication.
+pub(crate) fn map_call_chains<'a>(
+    facts: impl Iterator<Item = &'a mut ExplainedEffect>,
+    name: impl Fn(&str) -> Option<String>,
+) {
+    use std::sync::Arc;
+    let mut mapped = std::collections::HashMap::new();
+    for fact in facts {
+        let Some(chain) = &mut fact.call_chain else {
+            continue;
+        };
+        let nodes = mapped.entry(Arc::as_ptr(&chain.nodes)).or_insert_with(|| {
+            let mut nodes: Vec<CallChainNode> = Vec::with_capacity(chain.nodes.len());
+            for node in chain.nodes.iter() {
+                let mut parent = node.parent;
+                while let Some(index) = parent {
+                    if nodes[index].name.is_some() {
+                        break;
+                    }
+                    parent = nodes[index].parent;
+                }
+                let mut label = node.name.as_deref().and_then(&name);
+                if parent.is_some_and(|p| nodes[p].name == label) {
+                    label = None;
+                }
+                let depth = parent.map_or(0, |p| nodes[p].depth) + usize::from(label.is_some());
+                nodes.push(CallChainNode {
+                    name: label,
+                    parent,
+                    depth,
+                });
+            }
+            (Arc::clone(&chain.nodes), Arc::new(nodes))
+        });
+        chain.nodes = Arc::clone(&nodes.1);
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ExplainedEffect {
     pub effect: u8,
@@ -331,7 +460,7 @@ pub struct ExplainedEffect {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_relationship: Option<TaskRelationship>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub call_chain: Option<Vec<String>>,
+    pub call_chain: Option<CallChain>,
 }
 impl ExplainedEffect {
     pub fn new(effect: u8, witness: Witness, via_function: String) -> Self {

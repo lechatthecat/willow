@@ -418,6 +418,7 @@ pub struct DirectSession {
     pub session: QuerySession,
     pub parallel: Option<super::parallel::Inputs>,
     sources: HashMap<String, SourceIndex>,
+    cached_entry: Option<(String, String)>,
     function_names: HashMap<String, String>,
     source_methods: HashMap<String, usize>,
     function_origins: HashMap<String, HashMap<(usize, usize), String>>,
@@ -503,6 +504,7 @@ impl DirectSession {
             session: QuerySession::new(snapshot)?,
             parallel: None,
             sources: HashMap::new(),
+            cached_entry: None,
             function_names,
             source_methods: HashMap::new(),
             function_origins: HashMap::new(),
@@ -771,6 +773,12 @@ impl DirectSession {
                 .saturating_sub(preview.work.declarations),
         }))
     }
+    /// Cached effects already validated the entry. Move its bytes into the
+    /// lazy location index instead of reopening it after the source guard.
+    pub(crate) fn bind_cached_entry(&mut self, entry: crate::diagnostics::SourceMap) {
+        self.cached_entry = Some((entry.path, entry.source));
+    }
+
     /// Index revision-matched filesystem or compiler-bundled source once per session.
     pub fn source(&mut self, path: &str) -> Result<&SourceIndex> {
         if !self.sources.contains_key(path) {
@@ -780,9 +788,19 @@ impl DirectSession {
                 .sources
                 .get(path)
                 .context("invalid-location: file is outside the analyzed workspace")?;
-            let text = bundled_source(path)
-                .map(str::to_owned)
-                .map_or_else(|| std::fs::read_to_string(path), Ok)?;
+            let text = if let Some(text) = bundled_source(path) {
+                text.to_owned()
+            } else if let Some((entry, bytes)) = &mut self.cached_entry {
+                if path == entry.as_str() {
+                    std::mem::take(bytes)
+                } else {
+                    // Locations in an imported file may outlive that file.
+                    // Never wait for a replacement pipe during presentation.
+                    crate::compiler_db::captured::FileInput::read_optional(path.into())?.source
+                }
+            } else {
+                std::fs::read_to_string(path)?
+            };
             ensure!(
                 hash(text.as_bytes()) == *expected,
                 "stale: source changed after analysis"
@@ -1815,6 +1833,7 @@ impl DirectSession {
             ids.extend(impact.nodes.iter().map(|node| node.id.as_str()));
         }
         if let Some(effects) = result.effects() {
+            let mut trees = std::collections::HashSet::new();
             for fact in effects
                 .effect_evidence
                 .iter()
@@ -1823,7 +1842,15 @@ impl DirectSession {
             {
                 ids.extend(fact.via_function.as_deref());
                 ids.extend(fact.witness.as_ref().and_then(|w| w.owner.as_deref()));
-                ids.extend(fact.call_chain.iter().flatten().map(String::as_str));
+                if let Some(chain) = &fact.call_chain
+                    && trees.insert(std::sync::Arc::as_ptr(&chain.nodes))
+                {
+                    // Labels are looked up once per graph node below; scanning
+                    // every expanded path would repeat transitive work.
+                    for node in chain.nodes.iter() {
+                        ids.extend(node.name.as_deref());
+                    }
+                }
             }
         }
         let lambdas: Vec<_> = ids
@@ -1865,19 +1892,20 @@ impl DirectSession {
         }
         let name = |id: &str| labels.get(id).or_else(|| self.function_names.get(id));
         if let Some(effects) = result.effects_mut() {
+            super::evidence::map_call_chains(
+                effects
+                    .effect_evidence
+                    .iter_mut()
+                    .flatten()
+                    .chain(effects.compiler_witnesses.iter_mut().flatten().flatten()),
+                |id| name(id).cloned(),
+            );
             for fact in effects
                 .effect_evidence
                 .iter_mut()
                 .flatten()
                 .chain(effects.compiler_witnesses.iter_mut().flatten().flatten())
             {
-                if let Some(chain) = &mut fact.call_chain {
-                    *chain = chain
-                        .iter()
-                        .filter_map(|step| name(step).cloned())
-                        .collect();
-                    chain.dedup();
-                }
                 fact.via_function = fact.via_function.as_deref().and_then(&name).cloned();
                 if let Some(witness) = &mut fact.witness {
                     witness.owner = witness.owner.as_deref().and_then(&name).cloned();
@@ -2302,7 +2330,7 @@ fn constructor_local_matches(local: &str, selector: &str) -> bool {
 
 /// A local's scoped name without its optional internal `@byte` identity anchor.
 /// Standalone source names have no anchor but still need global ambiguity checks.
-fn local_plain<'a>(kind: &SymbolKind, selector: &'a str) -> Option<&'a str> {
+pub(super) fn local_plain<'a>(kind: &SymbolKind, selector: &'a str) -> Option<&'a str> {
     matches!(kind, SymbolKind::Binding | SymbolKind::Parameter)
         .then(|| without_local_offset(selector))
 }

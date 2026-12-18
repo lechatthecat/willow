@@ -25,6 +25,7 @@ use crate::qualified_name::QualifiedName;
 use crate::semantic::async_borrows::ReferenceArgMode;
 pub(crate) mod analysis;
 pub(crate) mod body;
+pub(crate) use body::BodyEnvironment;
 pub(crate) mod recovery_loans;
 use crate::semantic::intrinsics::{
     AdtMethod, Intrinsic, MethodLookup, MethodName, OutputBuiltin, ResolvedMethod,
@@ -168,13 +169,6 @@ pub struct ResolutionContext {
     /// supplies one summary for every unit; a direct `check_program` derives
     /// it from its own program.
     field_writes: Option<std::rc::Rc<crate::semantic::field_writes::FieldWrites>>,
-    /// Synchronous helpers that contain or transitively reach a loop, or that
-    /// belong to or reach a recursive call cycle, keyed by `Class::method` (and
-    /// bare fn names), with the helper's definition span and the reason. Used
-    /// to flag such a method called through a typed NON-`self` receiver from a
-    /// task context (E0810) — the AST-only `ConcurrencyAnalyzer` cannot resolve
-    /// such a receiver's class.
-    nonpreemptible_methods: std::sync::Arc<crate::compiler_db::HelperSummary>,
     /// Non-preemptible methods of IMPORTED classes, keyed by the receiver class
     /// name as the type checker sees it (`module::Class::method` for a
     /// whole-module import, `Local::method` for a direct class import), mapped
@@ -183,7 +177,6 @@ pub struct ResolutionContext {
     /// another file the entry diagnostic map cannot render, so the E0810 uses a
     /// note instead of a secondary label.
     nonpreemptible_module_methods: HashMap<FunctionId, (String, NonpreemptibleReason)>,
-    effect_index: crate::compiler_db::effects::CallableIndex,
 }
 
 pub(crate) struct ModuleAlias<'a> {
@@ -194,9 +187,14 @@ pub(crate) struct ModuleAlias<'a> {
 }
 
 pub struct TypeChecker {
+    // Analysis outputs belong to a checking region, not its immutable name
+    // environment. Replacing them must not copy every imported declaration.
+    effect_index: crate::compiler_db::effects::SharedCallableIndex,
+    nonpreemptible_methods: std::sync::Arc<crate::compiler_db::HelperSummary>,
     pub(crate) proofs: verification::VerificationSession,
     pub(crate) generics: generics::Generics,
     // Declaration-epoch caches: cleared before registering each program.
+    marker_roots: Option<send_sync::MarkerRoots>,
     marker_contracts: ObservedMap<String, Option<send_sync::Marker>>,
     marker_contract_proven: ObservedSet<(Type, send_sync::Marker)>,
 
@@ -307,6 +305,9 @@ pub struct TypeChecker {
     /// Template pre-check before generic expansion: effects are solved and
     /// reported once by the final checking phase.
     pub(crate) template_precheck: bool,
+    /// Refresh the diagnostic contribution that would be exposed if
+    /// expansion stopped, even when the current fragment is valid.
+    pub(crate) source_contract_region: bool,
     task_method_calls: Vec<crate::compiler_db::effects::TaskMethodCall>,
     /// Per-callable argument retention, for loans to spawned calls.
     loan_retention: HashMap<FunctionId, crate::compiler_db::effects::LoanRetention>,
@@ -447,22 +448,28 @@ impl TypeChecker {
             ),
             enforce_send_sync: false,
             field_writes: None,
-            nonpreemptible_methods: Default::default(),
             nonpreemptible_module_methods: HashMap::new(),
-            effect_index: Default::default(),
         });
-        let mut checker = Self::empty(resolution, symbols);
+        let mut checker = Self::empty(resolution, symbols, Default::default(), Default::default());
         checker.register_builtin_functions();
         checker.register_builtin_modules();
         checker.register_builtin_panic_surface();
         checker
     }
 
-    fn empty(resolution: std::rc::Rc<ResolutionContext>, symbols: SymbolTable) -> Self {
+    fn empty(
+        resolution: std::rc::Rc<ResolutionContext>,
+        symbols: SymbolTable,
+        effect_index: crate::compiler_db::effects::SharedCallableIndex,
+        nonpreemptible_methods: std::sync::Arc<crate::compiler_db::HelperSummary>,
+    ) -> Self {
         let journal = symbols.journal.clone();
         Self {
+            effect_index,
+            nonpreemptible_methods,
             proofs: Default::default(),
             generics: generics::Generics::new(&journal),
+            marker_roots: None,
             marker_contracts: ObservedMap::new("resolution.marker_contracts", &journal),
             marker_contract_proven: ObservedSet::new("resolution.marker_contract_proven", &journal),
             resolution,
@@ -523,6 +530,7 @@ impl TypeChecker {
             capture_call_sites: false,
             source_imports_checked: false,
             template_precheck: false,
+            source_contract_region: false,
             task_method_calls: Vec::new(),
             loan_retention: HashMap::new(),
             effect_inputs: Default::default(),
@@ -989,13 +997,15 @@ impl TypeChecker {
         )
     }
 
-    fn class_info_from_decl(
+    /// A concrete signature can already be present through the instance
+    /// table. Storage normalization and ABI access still come from the
+    /// declaring class, never from the spelling of a receiver.
+    pub(crate) fn register_receiver_storage(
         &mut self,
         class: &ClassDecl,
         registered_name: &str,
         module_prefix: Option<&str>,
-        isolation: Option<&precheck::ClassIsolation>,
-    ) -> ClassInfo {
+    ) {
         if let Some(storage) = &class.abi_storage {
             let storage = self.normalize_decl_type(storage, class.span, module_prefix);
             let key = self.declaration_type_key(&storage);
@@ -1004,6 +1014,16 @@ impl TypeChecker {
             self.normalized_types
                 .insert(Type::Named(registered_name.to_owned()), storage);
         }
+    }
+
+    fn class_info_from_decl(
+        &mut self,
+        class: &ClassDecl,
+        registered_name: &str,
+        module_prefix: Option<&str>,
+        isolation: Option<&precheck::ClassIsolation>,
+    ) -> ClassInfo {
+        self.register_receiver_storage(class, registered_name, module_prefix);
         let mut fields = HashMap::new();
         let mut methods = HashMap::new();
         let mut static_props = HashMap::new();
@@ -2398,8 +2418,9 @@ impl TypeChecker {
     }
 
     fn push(&mut self, d: Diagnostic) {
-        let d = self.with_capture_cause(d);
+        let mut d = self.with_capture_cause(d);
         if d.severity == Severity::Error {
+            d.production.checker_error = true;
             self.error_generation += 1;
         }
         self.errors.push(d);

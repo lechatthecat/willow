@@ -298,7 +298,7 @@ fn reject_symlink(path: &Path) -> Result<()> {
 pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     #[cfg(test)]
     tests::READS.with(|n| n.set(n.get() + 1));
-    match fs::read(path) {
+    match crate::regular_file::read_input(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),

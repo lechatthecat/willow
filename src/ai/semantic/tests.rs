@@ -992,6 +992,14 @@ fn builtin_allocation_paths_direct_queries_build_only_retained_chains() {
                                 .iter()
                                 .all(|fact| fact.call_chain.as_ref().unwrap().len() == depth + 3)
                         );
+                        if let Some(first) = paths.first() {
+                            let tree = &first.call_chain.as_ref().unwrap().nodes;
+                            assert!(tree.len() <= depth + 4);
+                            assert!(paths.iter().all(|fact| std::sync::Arc::ptr_eq(
+                                tree,
+                                &fact.call_chain.as_ref().unwrap().nodes
+                            )));
+                        }
                         assert!(
                             effects
                                 .compiler_witnesses

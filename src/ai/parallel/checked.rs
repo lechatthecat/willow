@@ -258,7 +258,7 @@ fn result_types(snapshot: &Snapshot) -> HashMap<&str, &Type> {
 type RegionTypes = (Arc<HashSet<Type>>, Arc<HashMap<Type, bool>>);
 fn region_types(
     symbols: &crate::semantic::symbols::SymbolTable,
-    immutable: &mut HashMap<Type, bool>,
+    immutable: &mut purity::Immutable,
     nonretaining_constructor: impl Fn(&str) -> bool,
 ) -> RegionTypes {
     let loan_types = Arc::new(crate::semantic::type_checker::suggestion_loan_types(
@@ -291,7 +291,10 @@ fn region_types(
 
 fn constructor_nonretaining(
     frontend: &Frontend,
-    retention: &HashMap<UnitId, HashMap<FunctionId, Option<crate::diagnostics::Span>>>,
+    retention: &HashMap<
+        UnitId,
+        crate::semantic::effects::FactMap<FunctionId, Option<crate::diagnostics::Span>>,
+    >,
     unit: UnitId,
     name: &str,
 ) -> bool {
@@ -305,7 +308,10 @@ fn constructor_nonretaining(
 
 fn target_nonretaining(
     frontend: &Frontend,
-    retention: &HashMap<UnitId, HashMap<FunctionId, Option<crate::diagnostics::Span>>>,
+    retention: &HashMap<
+        UnitId,
+        crate::semantic::effects::FactMap<FunctionId, Option<crate::diagnostics::Span>>,
+    >,
     unit: UnitId,
     id: FunctionId,
 ) -> bool {
@@ -324,7 +330,10 @@ fn target_nonretaining(
 /// This uses the checker's whole-body alias/escape graph, not query source order.
 fn array_loan_facts(
     frontend: &Frontend,
-    retention: &HashMap<UnitId, HashMap<FunctionId, Option<crate::diagnostics::Span>>>,
+    retention: &HashMap<
+        UnitId,
+        crate::semantic::effects::FactMap<FunctionId, Option<crate::diagnostics::Span>>,
+    >,
     unit: UnitId,
     declarations: &crate::compiler_db::CheckedUnit,
 ) -> crate::id_collections::IdMap<ExprId, Option<crate::diagnostics::Span>> {
@@ -359,7 +368,7 @@ fn array_loan_facts(
 fn capture_expression_facts(
     declarations: &crate::compiler_db::CheckedUnit,
     path: &str,
-    immutable: &mut HashMap<Type, bool>,
+    immutable: &mut purity::Immutable,
     leaves: &mut HashMap<String, super::builtins::Summary>,
 ) -> Arc<crate::id_collections::IdMap<ExprId, crate::semantic::intrinsics::Intrinsic>> {
     let mut calls = crate::id_collections::IdMap::default();
@@ -469,7 +478,7 @@ pub(super) fn capture(
         let array_loans = Arc::new(array_loan_facts(frontend, &retention, unit, &declarations));
         let reference_arg_modes = Arc::new(declarations.reference_arg_modes.clone());
         let checked_types = Arc::new(declarations.expr_types.clone());
-        let mut immutable = HashMap::new();
+        let mut immutable = purity::Immutable::default();
         let path = crate::ai::source_path(path)?;
         if let Some(types) = types_by_path.get(path.to_string_lossy().as_ref()) {
             for ty in types {
@@ -490,7 +499,7 @@ pub(super) fn capture(
             region_types(&declarations.symbols, &mut immutable, |name| {
                 constructor_nonretaining(frontend, &retention, unit, name)
             });
-        let immutable = Arc::new(immutable);
+        let immutable = Arc::new(immutable.values);
         let mut add = |id: FunctionId,
                        body_id: BodyId,
                        body: AstEvent<'_>,

@@ -276,6 +276,7 @@ fn proof_recovery_cause_survives_cache_coordinate_remapping() {
 }
 #[test]
 fn proof_recovery_proof_cache_never_admits_invalid_bodies() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     let valid = "@pure @verified @effects(no_panic) fn safe(x:i64)->i64 requires x>=0 && x<100 {return x+1;}";
     let bad = "@pure @verified @effects(no_panic) fn broken(x:i64)->i64 requires x>=0 && x<100 {let bad:i64=true; return x+1;}";
     let mut cache = ProofCache::default();

@@ -5,20 +5,20 @@ use crate::parser::iter::{AstEvent, AstWalk};
 use crate::semantic::call_graph::CallGraph;
 use std::collections::VecDeque;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct PuritySummary(u8);
 impl PuritySummary {
     const READ_EXTERNAL: Self = Self(1);
     const WRITE_EXTERNAL: Self = Self(2);
     const NONDETERMINISTIC: Self = Self(4);
-    const UNKNOWN: Self = Self(8);
+    pub(super) const UNKNOWN: Self = Self(8);
     const BITS: [Self; 4] = [
         Self::READ_EXTERNAL,
         Self::WRITE_EXTERNAL,
         Self::NONDETERMINISTIC,
         Self::UNKNOWN,
     ];
-    fn contains(self, bit: Self) -> bool {
+    pub(super) fn contains(self, bit: Self) -> bool {
         self.0 & bit.0 != 0
     }
     fn insert(&mut self, bits: Self) {
@@ -441,6 +441,28 @@ mod tests {
     }
 
     #[test]
+    fn purity_immutable_depth_is_relative_to_the_requested_root() {
+        let mut source = String::from("class N0{pub value:i64;}");
+        for n in 1..=130 {
+            source += &format!("class N{n}{{pub value:N{};}}", n - 1);
+        }
+        let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
+        let (program, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty());
+        let mut checker = TypeChecker::new();
+        checker.check_program(&program);
+        for sequence in [[130, 127, 128, 0], [0, 127, 128, 130]] {
+            let mut cache = Immutable::default();
+            for n in sequence {
+                assert_eq!(
+                    checker.verification_immutable_type(&Type::Named(format!("N{n}")), &mut cache),
+                    n <= 127
+                );
+            }
+        }
+    }
+
+    #[test]
     fn purity_immutable_type_cache_and_rejection() {
         for size in [8, 16, 32] {
             let mut source = String::from("class Leaf {pub value:i64;}");
@@ -460,7 +482,7 @@ mod tests {
             assert!(errors.is_empty());
             let mut checker = TypeChecker::new();
             checker.check_program(&program);
-            let mut cache = HashMap::new();
+            let mut cache = Immutable::default();
             for i in (0..size).rev() {
                 assert!(
                     checker.verification_immutable_type(&Type::Named(format!("N{i}")), &mut cache)
@@ -764,6 +786,52 @@ mod tests {
     }
 }
 
+/// Direct evidence of a default body, before propagation through call edges.
+/// Injected receivers reuse it in the declaring environment rather than scan
+/// a foreign body without its expression/type identities.
+#[derive(Clone, Debug)]
+pub(crate) struct DefaultSeed {
+    origin: Span,
+    summary: PuritySummary,
+    roots: [Option<Span>; 4],
+}
+impl PartialEq for DefaultSeed {
+    fn eq(&self, other: &Self) -> bool {
+        let relative = |seed: &Self| {
+            seed.roots.map(|span| {
+                span.map(|s| {
+                    (
+                        s.file_id,
+                        s.start as isize - seed.origin.start as isize,
+                        s.end as isize - seed.origin.start as isize,
+                        s.line as isize - seed.origin.line as isize,
+                        if s.line == seed.origin.line {
+                            s.col as isize - seed.origin.col as isize
+                        } else {
+                            s.col as isize
+                        },
+                    )
+                })
+            })
+        };
+        self.summary == other.summary && relative(self) == relative(other)
+    }
+}
+impl Eq for DefaultSeed {}
+impl DefaultSeed {
+    fn node(&self, origin: Span) -> Node {
+        let mut roots = self.roots;
+        for span in roots.iter_mut().flatten() {
+            crate::compiler_db::resident::rebase_owner_span(self.origin, origin, span);
+        }
+        Node {
+            summary: self.summary,
+            roots,
+            next: Default::default(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Node {
     summary: PuritySummary,
@@ -812,28 +880,69 @@ fn propagate(
     work
 }
 
+/// Values are the ordered short-circuit observations used by the parallel
+/// suggestion adapter. Only context-independent results enter the memo.
+#[derive(Default)]
+pub(crate) struct Immutable {
+    pub(crate) values: HashMap<Type, bool>,
+    heights: HashMap<Type, usize>,
+    stack: Vec<usize>,
+}
+impl std::ops::Deref for Immutable {
+    type Target = HashMap<Type, bool>;
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+impl Immutable {
+    fn observe(&mut self, height: usize) {
+        if let Some(parent) = self.stack.last_mut() {
+            *parent = (*parent).max(height + 1);
+        }
+    }
+}
+
 /// Shared immutable-type proof over the compiler's checked symbol table.
 /// Query clients keep their own cache; no extra work is added to checking.
 pub(crate) fn immutable_type(
     symbols: &crate::semantic::symbols::SymbolTable,
     ty: &Type,
-    cache: &mut HashMap<Type, bool>,
+    cache: &mut Immutable,
 ) -> bool {
-    immutable_type_at(symbols, ty, cache, 0)
+    immutable_type_at(symbols, ty, cache, 0, None)
 }
 fn immutable_type_at(
     symbols: &crate::semantic::symbols::SymbolTable,
     ty: &Type,
-    cache: &mut HashMap<Type, bool>,
+    cache: &mut Immutable,
     depth: usize,
+    checker: Option<&TypeChecker>,
 ) -> bool {
     if depth > 128 {
+        cache.observe(129);
         return false;
     }
-    if let Some(&known) = cache.get(ty) {
-        return known;
+    let retained = checker
+        .and_then(|c| c.effect_queries.as_ref())
+        .and_then(|(q, u)| q.fields.immutable_value(*u, ty));
+    let _walk = checker.and_then(|c| {
+        let (q, unit) = c.effect_queries.as_ref()?;
+        q.fields.immutable(
+            *unit,
+            c.local.current_effect_callable,
+            ty,
+            cache.heights.contains_key(ty) || retained.is_some(),
+        )
+    });
+    if let Some((known, height)) =
+        retained.or_else(|| cache.heights.get(ty).map(|&h| (cache.values[ty], h)))
+    {
+        cache.observe(height);
+        return known && height + depth <= 128;
     }
-    cache.insert(ty.clone(), false);
+    cache.heights.insert(ty.clone(), 0);
+    cache.values.insert(ty.clone(), false);
+    cache.stack.push(0);
     use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
     let result = match ty {
         Type::I8
@@ -848,7 +957,7 @@ fn immutable_type_at(
         | Type::Bool
         | Type::String => true,
         Type::Generic(name, args) if Builtin::from_name(name) == Some(Builtin::FrozenArray) => {
-            args.len() == 1 && immutable_type_at(symbols, &args[0], cache, depth + 1)
+            args.len() == 1 && immutable_type_at(symbols, &args[0], cache, depth + 1, checker)
         }
         Type::Named(name) | Type::Generic(name, _) if Builtin::from_name(name).is_none() => {
             if let Some(en) = symbols.lookup_enum(name) {
@@ -858,18 +967,19 @@ fn immutable_type_at(
                 };
                 en.type_params.len() == args.len()
                     && en.instantiate(args).variants.iter().all(|variant| {
-                        variant
-                            .payload_types
-                            .iter()
-                            .all(|payload| immutable_type_at(symbols, payload, cache, depth + 1))
+                        variant.payload_types.iter().all(|payload| {
+                            immutable_type_at(symbols, payload, cache, depth + 1, checker)
+                        })
                     })
             } else if let Some(class) = symbols.lookup_class(name) {
                 matches!(ty, Type::Named(_))
                     && !class.is_open
                     && class.base_class.is_none()
                     && class.instance_field_order.iter().all(|(field, _)| {
-                        let field = &class.fields[field];
-                        !field.reassigned && immutable_type_at(symbols, &field.ty, cache, depth + 1)
+                        let name = field;
+                        let field = &class.fields[name];
+                        !checker.map_or(field.reassigned, |c| c.observed_field_write(name, field))
+                            && immutable_type_at(symbols, &field.ty, cache, depth + 1, checker)
                     })
             } else {
                 false
@@ -877,7 +987,17 @@ fn immutable_type_at(
         }
         _ => false,
     };
-    cache.insert(ty.clone(), result);
+    let height = cache.stack.pop().expect("active immutable query");
+    cache.observe(height);
+    if height + depth > 128 {
+        cache.heights.remove(ty);
+        return false;
+    }
+    cache.values.insert(ty.clone(), result);
+    cache.heights.insert(ty.clone(), height);
+    if let Some((q, u)) = checker.and_then(|c| c.effect_queries.as_ref()) {
+        q.fields.issue_immutable(*u, ty, (result, height));
+    }
     result
 }
 
@@ -896,12 +1016,16 @@ impl TypeChecker {
     /// Immutable proof data is narrower than Sync: atomics and locks are Sync
     /// but their reads are not mathematical values. Cache failures as well as
     /// successes; a provisional failure rejects recursive data graphs.
-    pub(super) fn verification_immutable_type(
-        &self,
-        ty: &Type,
-        cache: &mut HashMap<Type, bool>,
-    ) -> bool {
-        immutable_type(&self.symbols, ty, cache)
+    pub(super) fn verification_immutable_type(&self, ty: &Type, cache: &mut Immutable) -> bool {
+        if self
+            .effect_queries
+            .as_ref()
+            .is_some_and(|(q, _)| q.observes_fields())
+        {
+            immutable_type_at(&self.symbols, ty, cache, 0, Some(self))
+        } else {
+            immutable_type(&self.symbols, ty, cache)
+        }
     }
 
     fn purity_body(
@@ -909,7 +1033,7 @@ impl TypeChecker {
         body: &Block,
         params: &[Param],
         external: bool,
-        immutable: &mut HashMap<Type, bool>,
+        immutable: &mut Immutable,
     ) -> Node {
         let mut node = self.purity_root(
             AstEvent::Block(body),
@@ -940,7 +1064,7 @@ impl TypeChecker {
         &self,
         root: AstEvent<'_>,
         params: impl Iterator<Item = (String, bool)>,
-        immutable: &mut HashMap<Type, bool>,
+        immutable: &mut Immutable,
     ) -> Node {
         let mut node = Node::default();
         let mut references = crate::semantic::scopes::Scopes::with_frame(params);
@@ -1164,9 +1288,9 @@ impl TypeChecker {
     /// Lambda bodies have independent call graph identities. Scan each subtree
     /// once, retaining the parent body identity for contextual lambda lookup.
     fn purity_lambdas(
-        &self,
+        &mut self,
         program: &Program,
-        immutable: &mut HashMap<Type, bool>,
+        immutable: &mut Immutable,
     ) -> Vec<(FunctionId, Span, Node)> {
         let mut pending: Vec<_> = super::effect_contracts::contract_body_roots(program)
             .into_iter()
@@ -1195,6 +1319,7 @@ impl TypeChecker {
                     LambdaBody::Block(body) => AstEvent::Block(body),
                     LambdaBody::Expr(expr) => AstEvent::Expr(expr),
                 };
+                self.local.current_effect_callable = Some(FunctionId::lambda(id));
                 let mut node = self.purity_root(
                     root,
                     lambda.params.iter().map(|p| (p.name.clone(), false)),
@@ -1220,21 +1345,57 @@ impl TypeChecker {
         found
     }
 
-    pub(super) fn report_purity(
+    fn purity_nodes(
         &mut self,
         program: &Program,
-        graph: &CallGraph,
-        declarations: &[(FunctionId, EffectContract)],
         templates: bool,
+    ) -> (
+        HashMap<FunctionId, Node>,
+        HashMap<FunctionId, Span>,
+        Vec<FunctionId>,
     ) {
         let mut nodes = HashMap::new();
         let mut spans = HashMap::new();
         let mut order = Vec::new();
-        let mut immutable = HashMap::new();
+        let prior_owner = self.local.current_effect_callable;
+        let mut immutable = Immutable::default();
+        let mut defaults = HashMap::new();
+        for item in &program.items {
+            if let Item::Interface(interface) = item {
+                for method in &interface.methods {
+                    if let Some(body) = &method.default_body {
+                        let id = interface_default_effect_id(&interface.name, &method.name);
+                        self.local.current_effect_callable = Some(id);
+                        let node = self.purity_body(body, &method.params, false, &mut immutable);
+                        defaults.insert(
+                            id,
+                            DefaultSeed {
+                                origin: method.span,
+                                summary: node.summary,
+                                roots: node.roots,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if !templates
+            && !defaults.is_empty()
+            && let Some((queries, unit)) = &self.effect_queries
+        {
+            queries.purity_defaults.borrow_mut().insert(
+                *unit,
+                defaults
+                    .iter()
+                    .map(|(&id, seed)| (id, seed.clone()))
+                    .collect(),
+            );
+        }
         for item in &program.items {
             match item {
                 Item::Function(f) => {
                     let id = FunctionId::free(&f.name);
+                    self.local.current_effect_callable = Some(id);
                     nodes.insert(
                         id,
                         self.purity_body(
@@ -1250,9 +1411,48 @@ impl TypeChecker {
                 Item::Class(c) => {
                     for m in &c.methods {
                         let id = FunctionId::method(TypeId::local(&c.name), &m.name);
+                        self.local.current_effect_callable = Some(id);
                         nodes.insert(
                             id,
-                            self.purity_body(&m.body, &m.params, false, &mut immutable),
+                            if m.is_default_injected {
+                                let seed =
+                                    self.effect_queries.as_ref().and_then(|(queries, unit)| {
+                                        let targets = self.effect_inputs.edges.get(&id)?;
+                                        if targets.len() != 1 {
+                                            return None;
+                                        }
+                                        let source = *targets.iter().next()?;
+                                        defaults.get(&source).cloned().or_else(|| {
+                                            let (provider, source) = queries
+                                                .external_target(
+                                                    *unit,
+                                                    &source,
+                                                    &self.effect_index.imports,
+                                                )
+                                                .unwrap_or((
+                                                    *unit,
+                                                    self.effect_index.local_target(source),
+                                                ));
+                                            queries.default_purity(provider, source)
+                                        })
+                                    });
+                                match seed {
+                                    Some(seed) => seed.node(m.span),
+                                    None if templates || self.effect_queries.is_none() => {
+                                        self.purity_body(&m.body, &m.params, false, &mut immutable)
+                                    }
+                                    None => {
+                                        self.body_query_error = Some(anyhow::anyhow!(
+                                            "missing default purity evidence for {id}"
+                                        ));
+                                        let mut node = Node::default();
+                                        node.seed(PuritySummary::UNKNOWN, m.span);
+                                        node
+                                    }
+                                }
+                            } else {
+                                self.purity_body(&m.body, &m.params, false, &mut immutable)
+                            },
                         );
                         spans.insert(id, m.span);
                         order.push(id);
@@ -1260,12 +1460,9 @@ impl TypeChecker {
                 }
                 Item::Interface(i) => {
                     for m in &i.methods {
-                        if let Some(body) = &m.default_body {
+                        if m.default_body.is_some() {
                             let id = interface_default_effect_id(&i.name, &m.name);
-                            nodes.insert(
-                                id,
-                                self.purity_body(body, &m.params, false, &mut immutable),
-                            );
+                            nodes.insert(id, defaults[&id].node(m.span));
                             spans.insert(id, m.span);
                             order.push(id);
                         }
@@ -1278,6 +1475,37 @@ impl TypeChecker {
             nodes.insert(id, node);
             spans.insert(id, span);
             order.push(id);
+        }
+        self.local.current_effect_callable = prior_owner;
+        (nodes, spans, order)
+    }
+    pub(super) fn report_purity(
+        &mut self,
+        program: &Program,
+        graph: &CallGraph,
+        declarations: &[(FunctionId, EffectContract)],
+        templates: bool,
+    ) {
+        let (mut nodes, mut spans, mut order) = self.purity_nodes(program, templates);
+        if !templates && let Some(inputs) = &mut self.generics.contract_inputs {
+            for (id, summary) in &mut inputs.refreshed {
+                if let Some(node) = nodes.get(id) {
+                    summary.local_purity = node.summary;
+                }
+            }
+        }
+        if let Some((queries, unit)) = &self.effect_queries {
+            for (&(owner, source), receivers) in &queries.methods.borrow().defaults {
+                if owner == *unit
+                    && let Some(&span) = spans.get(&source)
+                {
+                    for &id in receivers {
+                        nodes.entry(id).or_default();
+                        spans.insert(id, span);
+                        order.push(id);
+                    }
+                }
+            }
         }
         let mut reverse: HashMap<_, Vec<_>> = HashMap::new();
         let mut external_summaries = HashMap::new();
@@ -1353,12 +1581,20 @@ impl TypeChecker {
                         .push((caller, site));
                 } else {
                     let summary = *external_summaries.entry(*target).or_insert_with(|| {
+                        if let Some(summary) = self
+                            .generics
+                            .contract_inputs
+                            .as_ref()
+                            .and_then(|m| m.summaries.get(target))
+                        {
+                            return summary.purity;
+                        }
                         self.effect_queries
                             .as_ref()
                             .and_then(|(q, unit)| {
                                 let (provider, id) =
                                     q.external_target(*unit, target, &self.effect_index.imports)?;
-                                q.purity_facts.borrow().get(&provider)?.get(&id).copied()
+                                q.purity(provider, id)
                             })
                             .unwrap_or(PuritySummary::UNKNOWN)
                     });
@@ -1370,6 +1606,13 @@ impl TypeChecker {
             }
         }
         propagate(&mut nodes, &reverse, &order);
+        if let Some(summaries) = self.generics.captured_summaries(templates) {
+            for (id, summary) in summaries {
+                if let Some(node) = nodes.get(id) {
+                    summary.purity = node.summary;
+                }
+            }
+        }
         if !templates && let Some((queries, unit)) = &self.effect_queries {
             queries.purity_facts.borrow_mut().insert(
                 *unit,
@@ -1389,6 +1632,7 @@ impl TypeChecker {
                     )
                     .with_undetermined(true)
                     .with_purity_obligation()
+                    .with_contract_owner(*id)
                     .with_label(Label::primary(contract.span, "purity declared here")),
                 );
                 continue;
@@ -1399,6 +1643,12 @@ impl TypeChecker {
             else {
                 continue;
             };
+            if templates && let Some(records) = &mut self.generics.template_facts {
+                records.witnesses.push((
+                    *id,
+                    super::generics::Witness::Purity(PuritySummary::BITS[i]),
+                ));
+            }
             let mut diagnostic = Diagnostic::new(
                 Severity::Error,
                 ErrorCode::E2610,
@@ -1409,6 +1659,7 @@ impl TypeChecker {
             )
             .with_undetermined(PuritySummary::BITS[i] == PuritySummary::UNKNOWN)
             .with_purity_obligation()
+            .with_contract_owner(*id)
             .with_label(Label::primary(contract.span, "purity declared here"));
             let mut current = *id;
             let mut path = vec![id.to_string()];

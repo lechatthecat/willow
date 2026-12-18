@@ -41,11 +41,14 @@ anyhow = "1.0.104"
 thiserror = "2.0.21"
 semver = "1.0.28"
 sha2 = "0.11.0"
+getrandom = "0.2.17"
 object = "0.40.0"
 gimli = { version = "0.33", features = ["write"] }
 toml = "1.1.8"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.152", features = ["raw_value"] }
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
+base64 = "0.23.1"
 willow_abi = { path = "crates/willow_abi" }
 willow_continuations = { path = "crates/willow_continuations" }
 toml_edit = "0.25.17"
@@ -56,6 +59,7 @@ indexmap = { version = "2.14.2", features = ["serde"] }
 im = { version = "15.1.0", features = ["serde"] }
 shared_child = { version = "1.1.2", default-features = false }
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+ciborium = "0.2.2"
 
 # The runtime's hot FFI entry points (willow_sync_poll_counter, safepoint and
 # barrier fast paths) are called from every generated function. With the
@@ -86,5 +90,8 @@ command-group = "5.0.1"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_SystemInformation"] }

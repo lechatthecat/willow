@@ -308,8 +308,8 @@ impl<B: GitBackend> GitSource<B> {
         self.cache
             .as_ref()
             .map(|cache| {
-                std::fs::read_to_string(
-                    cache
+                crate::regular_file::read_text(
+                    &cache
                         .tree(revision)
                         .parent()
                         .expect("cached checkout trees are stored beneath a revision directory")

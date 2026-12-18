@@ -130,6 +130,12 @@ impl Parser {
         }
     }
 
+    pub(crate) fn checked_callable_block(&mut self) -> Option<(Block, Vec<TypeUse>)> {
+        let block = self.parse_callable_block().ok()?;
+        (self.at_eof() && self.recovered_errors.is_empty())
+            .then(|| (block, std::mem::take(&mut self.type_uses)))
+    }
+
     /// Parse the token stream. Returns the (possibly partial) program and any diagnostics.
     /// Callers check `diagnostics.is_empty()` to know if parsing succeeded.
     /// Items that failed to parse are omitted from the returned program; successfully

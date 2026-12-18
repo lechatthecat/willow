@@ -414,6 +414,7 @@ fn verification_artifact_write_failure_is_explicit() {
         &program,
         &[],
         &Default::default(),
+        &Default::default(),
         &crate::semantic::field_writes::FieldWrites::from_program(&program),
         &options,
         &mut ProofCache::default(),
@@ -610,5 +611,67 @@ fn verification_repair_report_size_is_linear_for_independent_functions() {
             assert!(bytes < previous * 3);
         }
         previous = bytes;
+    }
+}
+
+#[test]
+fn verification_determinism_uses_only_public_proof_inputs() {
+    let helper = "@pure fn pass(x:i64)->i64{return x;}";
+    let caller = "@pure @verified fn caller(x:i64,y:i64)->i64 ensures result==x{return pass(y);}";
+    let base = verify_source(&format!("{helper}{caller}"));
+    let mut padded = String::from(
+        "class Cell{pub x:i64;} @pure @verified fn noise(x:Cell)->i64 ensures result==1{return 1;}",
+    );
+    for i in 0..5 {
+        padded += &format!("@pure @verified fn id{i}(x:i64)->i64 ensures result==x{{return x;}}");
+    }
+    let extra = verify_source(&format!("{padded}{helper}{caller}"));
+    let model = |v: &Verification| {
+        let r = v.reports.iter().find(|r| r.function == "caller").unwrap();
+        assert_eq!(r.status, Status::Counterexample);
+        r.obligations
+            .last()
+            .unwrap()
+            .counterexample_candidate
+            .clone()
+            .unwrap()
+    };
+    assert_eq!(model(&base), model(&extra));
+    let scope = extra.smt.rsplit_once("(reset)\n").unwrap().1;
+    assert!(!scope.contains("declare-datatypes"));
+    assert!(scope.contains(&format!("f{}_value", symbol_name("pass"))));
+    assert!(!scope.contains(&format!("f{}_value", symbol_name("id4"))));
+    let mut solver = solver::Solver::new(&options().solver, 5000).unwrap();
+    assert!(!solver.exchange(&extra.smt).unwrap().contains("unknown"));
+}
+
+#[test]
+fn verification_solver_charges_cached_obligations_and_single_setup() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
+    let mut cache = ProofCache::default();
+    let mut sum = 0;
+    let mut source = String::new();
+    for i in 0..5 {
+        let function =
+            format!("@pure @verified fn id{i}(x:i64)->i64 ensures result==x {{return x;}}");
+        let one = verify_source(&function);
+        assert_eq!(one.reports[0].status, Status::Proven);
+        let charge = one.reports[0].proof_bytes;
+        assert_eq!(solver::session_bytes(charge), one.smt.len());
+        sum += charge;
+        source += &function;
+    }
+    let program = parse(&source);
+    let full = verify_cached(&program, &options(), false, &mut cache);
+    let reused = verify_cached(&program, &options(), false, &mut cache);
+    assert_eq!(cache.hits, 5);
+    assert!(reused.smt.len() < full.smt.len());
+    assert_eq!(solver::session_bytes(sum), full.smt.len());
+    for result in [full, reused] {
+        assert!(result.reports.iter().all(|r| r.status == Status::Proven));
+        assert_eq!(
+            result.reports.iter().map(|r| r.proof_bytes).sum::<usize>(),
+            sum
+        );
     }
 }

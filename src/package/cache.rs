@@ -81,7 +81,7 @@ impl SourceCache {
         let _guard = (!self.read_only).then(|| self.lock()).transpose()?;
         let entry = self.entry(revision);
         let tree = self.tree(revision);
-        let stored = fs::read_to_string(entry.join("sha256")).ok();
+        let stored = crate::regular_file::read_text(&entry.join("sha256")).ok();
         if let Some(stored) = &stored
             && self
                 .expected
@@ -313,7 +313,7 @@ fn checksum(root: &Path, readonly: bool) -> Result<(String, ChecksumStats), Pack
                 hash.update(target.as_bytes());
             } else if metadata.is_file() {
                 hash.update(b"willow-file-v1\0");
-                let mut file = fs::File::open(&path)?;
+                let (mut file, _) = crate::regular_file::open(&path)?;
                 loop {
                     let n = file.read(&mut buffer)?;
                     if n == 0 {

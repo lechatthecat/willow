@@ -252,7 +252,7 @@ impl InteropGraph {
         let lock = crate::package::lock::read_rust_lock(root)?
             .filter(|lock| lock.bridge_input_hash == input_hash);
         let lock = if let Some(lock) = lock {
-            match std::fs::read(root.join(".willow/rust/Cargo.lock")) {
+            match crate::regular_file::read_input(&root.join(".willow/rust/Cargo.lock")) {
                 Ok(bytes)
                     // A Windows checkout reads the committed lock with CRLF.
                     if crate::toolchain::rust_bridge_build::hash_source_bytes(&bytes)

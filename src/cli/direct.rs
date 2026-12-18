@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
+use std::io::Write as _;
 use willow_compiler::ai::direct::{DirectCommand, DirectSession, RenameMode, SelectorFilter};
 use willow_compiler::ai::{
     SymbolKind,
@@ -302,41 +303,58 @@ impl Options {
     /// `warnings` counts checker warnings even when analysis or the query
     /// later fails, so every result can report the suppressed total.
     fn execute(&self, warnings: &mut usize) -> Result<CommandOutput> {
-        let (entry, root) = if let Some(source) = &self.source {
-            (source.clone(), None)
-        } else {
-            let directory = self.project.clone().unwrap_or_else(|| PathBuf::from("."));
-            let (manifest, root) = project::find_project_manifest(&directory)
-                .context("no project.toml found; use --source for a standalone file")?;
-            let manifest = project::ProjectManifest::load(&manifest)?;
-            (
-                manifest
-                    .entry_point(&root)
-                    .to_str()
-                    .context("non UTF-8 entry")?
-                    .to_owned(),
-                Some(root),
-            )
-        };
+        let mut human = willow_compiler::diagnostics::HumanEmitter;
+        if let Some(source) = &self.source {
+            return self.execute_selected(source, None, warnings, &mut human);
+        }
+        let directory = self
+            .project
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let (result, count) = selection::execute(
+            directory,
+            selection::Command::Query {
+                effects: self.command == DirectCommand::Effects,
+            },
+            &mut human,
+            |entry, root, _, emitter| {
+                let mut count = 0;
+                let result = self.execute_selected(
+                    entry.to_str().context("non UTF-8 entry")?,
+                    Some(root),
+                    &mut count,
+                    emitter,
+                );
+                Ok((result, count))
+            },
+        )?;
+        *warnings = count;
+        result
+    }
+
+    fn execute_selected(
+        &self,
+        entry: &str,
+        root: Option<PathBuf>,
+        warnings: &mut usize,
+        human: &mut dyn willow_compiler::diagnostics::DiagnosticEmitter,
+    ) -> Result<CommandOutput> {
         let project = root.is_some();
         let compiler = willow_compiler::CompilerSession::new(
-            &entry,
+            entry,
             "",
             &CompilerOptions::debug(),
             root.clone(),
         );
-        let mut human_emitter = willow_compiler::diagnostics::HumanEmitter;
         let mut project_emitter;
-        let inner: &mut dyn willow_compiler::diagnostics::DiagnosticEmitter =
-            if let Some(root) = root.as_deref() {
-                project_emitter = willow_compiler::diagnostics::ProjectEmitter {
-                    root,
-                    inner: &mut human_emitter,
-                };
-                &mut project_emitter
-            } else {
-                &mut human_emitter
-            };
+        let inner: &mut dyn willow_compiler::diagnostics::DiagnosticEmitter = if let Some(root) =
+            root.as_deref()
+        {
+            project_emitter = willow_compiler::diagnostics::ProjectEmitter { root, inner: human };
+            &mut project_emitter
+        } else {
+            human
+        };
         // Queries answer about symbols, not project hygiene: checker warnings
         // are counted and shown only on request; errors always pass through.
         let emitter = &mut WarningFilter {
@@ -345,6 +363,29 @@ impl Options {
             count: warnings,
         };
         let mut parallel = None;
+        if self.command == DirectCommand::Effects
+            && self.filter.kind.is_none()
+            && self.filter.module.is_none()
+            && self.filter.package.is_none()
+            && let Some((revision, mut result)) = compiler.cached_effects_with_emitter(
+                &self.selector,
+                willow_compiler::ai::direct::DirectQueryOptions {
+                    all: self.all,
+                    verbose: self.verbose,
+                },
+                self.format == OutputFormat::Human,
+                self.absolute,
+                emitter,
+            )?
+        {
+            if !(self.explain || self.format == OutputFormat::Human) {
+                concise(&mut result);
+            }
+            let mut output = CommandOutput::new(self.command, result.status);
+            output.revision = Some(revision);
+            output.result = Some(CommandResult::Query(Box::new(result)));
+            return Ok(output);
+        }
         let snapshot = if self.command == DirectCommand::Parallel {
             let (snapshot, inputs) = if self.extended {
                 compiler.parallel_extended_with_emitter(emitter)?
@@ -362,7 +403,7 @@ impl Options {
         session.parallel = parallel;
         if self.command == DirectCommand::Rename {
             let mut result = session.rename_typed_with_emitter(
-                std::path::Path::new(&entry),
+                std::path::Path::new(entry),
                 project,
                 &self.selector,
                 &self.filter,
@@ -530,15 +571,24 @@ fn selected_location(value: Option<&willow_compiler::ai::direct::SelectedLocatio
 fn counted(n: u64, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
+#[cfg(test)]
 fn human(value: &CommandOutput, options: &Options) -> String {
     human_items(value, options).join("\n")
 }
 
+#[cfg(test)]
+fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
+    human_items_with_effects(value, options, true)
+}
 #[allow(
     clippy::too_many_lines,
     reason = "One ordered presentation for each typed direct response"
 )]
-fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
+fn human_items_with_effects(
+    value: &CommandOutput,
+    options: &Options,
+    include_effects: bool,
+) -> Vec<String> {
     if let Some(CommandResult::Summary(summary) | CommandResult::Diff { summary, .. }) =
         &value.result
     {
@@ -766,7 +816,7 @@ fn human_items(value: &CommandOutput, options: &Options) -> Vec<String> {
             _ => {}
         }
     }
-    if let Some(effects) = result.effects() {
+    if include_effects && let Some(effects) = result.effects() {
         if options.explain || options.verbose {
             effect_lines(effects, selected, options.all, options.explain, &mut lines);
         } else {
@@ -893,9 +943,73 @@ fn effect_names(bits: Option<u8>) -> String {
     }
 }
 
+trait LineSink {
+    fn push(&mut self, line: String);
+    fn push_parts(&mut self, parts: impl IntoIterator<Item = String>) {
+        self.push(parts.into_iter().collect());
+    }
+}
+impl LineSink for Vec<String> {
+    fn push(&mut self, line: String) {
+        Vec::push(self, line);
+    }
+}
+struct WrittenLines<'a, 'b, W> {
+    writer: &'a mut StreamOutput<'b, W>,
+    error: std::io::Result<()>,
+}
+impl<W: std::io::Write> LineSink for WrittenLines<'_, '_, W> {
+    fn push(&mut self, line: String) {
+        if self.error.is_ok() {
+            self.error = writeln!(self.writer, "{line}");
+            self.writer.boundary(0);
+        }
+    }
+    fn push_parts(&mut self, parts: impl IntoIterator<Item = String>) {
+        for part in parts {
+            if self.error.is_ok() {
+                self.error = self.writer.write_all(part.as_bytes());
+            }
+        }
+        if self.error.is_ok() {
+            self.error = self.writer.write_all(b"\n");
+        }
+        self.writer.boundary(0);
+    }
+}
+fn stream_human(
+    value: &CommandOutput,
+    options: &Options,
+    writer: &mut impl std::io::Write,
+) -> Result<()> {
+    let mut writer = StreamOutput::new(writer, options.max_chars);
+    let mut lines = WrittenLines {
+        writer: &mut writer,
+        error: Ok(()),
+    };
+    let effects = match &value.result {
+        Some(CommandResult::Query(result)) if options.command == DirectCommand::Effects => result
+            .effects()
+            .map(|effects| (effects, result.selected.as_ref())),
+        _ => None,
+    };
+    for line in human_items_with_effects(value, options, effects.is_none()) {
+        lines.push(line);
+    }
+    if let Some((effects, selected)) = effects {
+        if options.explain || options.verbose {
+            effect_lines(effects, selected, options.all, options.explain, &mut lines);
+        } else {
+            short_effect_lines(effects, &mut lines);
+        }
+    }
+    lines.error?;
+    writer.finish(false)
+}
+
 fn effect_state_lines(
     effects: &[willow_compiler::ai::query_result::EffectState],
-    lines: &mut Vec<String>,
+    lines: &mut impl LineSink,
 ) {
     use willow_compiler::ai::query_result::{State, UnknownReasonCode};
     for effect in effects {
@@ -942,7 +1056,7 @@ fn effect_state_lines(
 fn builtin_path_lines(
     paths: &[&willow_compiler::ai::evidence::BuiltinPaths],
     explain: bool,
-    lines: &mut Vec<String>,
+    lines: &mut impl LineSink,
 ) {
     use willow_compiler::ai::evidence::AllocationPath;
     let allocation = |value: &AllocationPath| match value {
@@ -981,7 +1095,7 @@ fn builtin_path_lines(
 /// Use the already selected first witness; do not traverse evidence chains.
 fn short_effect_lines(
     result: &willow_compiler::ai::query_result::EffectResult,
-    lines: &mut Vec<String>,
+    lines: &mut impl LineSink,
 ) {
     use willow_compiler::ai::query_result::State;
     for effect in &result.effects {
@@ -1013,7 +1127,7 @@ fn effect_lines(
     selected: Option<&willow_compiler::ai::direct::SelectedSymbol>,
     all: bool,
     explain: bool,
-    lines: &mut Vec<String>,
+    lines: &mut impl LineSink,
 ) {
     effect_state_lines(&result.effects, lines);
     if let Some(causes) = &result.unknown_causes {
@@ -1235,7 +1349,7 @@ fn compact_effect_evidence(
     result: &willow_compiler::ai::query_result::EffectResult,
     target: &str,
     all: bool,
-    lines: &mut Vec<String>,
+    lines: &mut impl LineSink,
 ) {
     use std::collections::{HashMap, HashSet};
     use willow_compiler::ai::evidence::WitnessKind;
@@ -1258,6 +1372,8 @@ fn compact_effect_evidence(
         reasons: Vec<usize>,
         seen: HashSet<(usize, String)>,
         seen_reasons: HashSet<usize>,
+        chains: Vec<willow_compiler::ai::evidence::CallChain>,
+        seen_chains: HashSet<willow_compiler::ai::evidence::CallChain>,
     }
     let mut identities = HashMap::new();
     let mut entries: Vec<Entry> = Vec::new();
@@ -1301,7 +1417,12 @@ fn compact_effect_evidence(
         let entry = &mut entries[index];
         entry.bits |= fact.effect;
         let locked = locked_label(cause);
-        let chain = effect_call_chain(fact);
+        if let Some(chain) = &fact.call_chain
+            && chain.len() > 1
+            && entry.seen_chains.insert(chain.clone())
+        {
+            entry.chains.push(chain.clone());
+        }
         let task = task_relationship_label(fact);
         for (key, value) in [
             fact.status.as_ref().map(|status| status.as_str()),
@@ -1313,7 +1434,7 @@ fn compact_effect_evidence(
             locked.as_deref(),
             task.as_deref()
                 .map(|label| label.trim_start_matches("task=")),
-            chain.as_deref(),
+            None,
         ]
         .into_iter()
         .enumerate()
@@ -1352,19 +1473,50 @@ fn compact_effect_evidence(
         entries.len().min(50)
     };
     for entry in &entries[..shown] {
-        let mut details: Vec<String> = KEYS
+        let details: Vec<String> = KEYS
             .iter()
             .zip(&entry.fields)
             .filter(|(_, values)| !values.is_empty())
             .map(|(key, values)| format!("{key}={}", values.join(", ")))
             .collect();
-        details.extend(entry.location.iter().map(|at| format!("at {at}")));
-        details.extend(entry.reasons.iter().map(|id| format!("reason=[{id}]")));
-        lines.push(format!(
+        let prefix = format!(
             "  {}: {}",
             effect_names(Some(entry.bits)),
             details.join("; ")
-        ));
+        );
+        let chain_prefix = (!entry.chains.is_empty())
+            .then(|| format!("{}chain=", if details.is_empty() { "" } else { "; " }));
+        let chains = entry
+            .chains
+            .iter()
+            .enumerate()
+            .flat_map(|(chain_index, chain)| {
+                let separator = (chain_index > 0).then(|| ", ".to_owned());
+                separator
+                    .into_iter()
+                    .chain(chain.iter().enumerate().flat_map(|(index, name)| {
+                        (index > 0)
+                            .then(|| " -> ".to_owned())
+                            .into_iter()
+                            .chain(std::iter::once(name.clone()))
+                    }))
+            });
+        let has_details = !details.is_empty() || !entry.chains.is_empty();
+        let tail: Vec<_> = entry
+            .location
+            .iter()
+            .map(|at| format!("at {at}"))
+            .chain(entry.reasons.iter().map(|id| format!("reason=[{id}]")))
+            .collect();
+        let tail = tail.into_iter().enumerate().map(|(index, part)| {
+            format!("{}{part}", if has_details || index > 0 { "; " } else { "" })
+        });
+        lines.push_parts(
+            std::iter::once(prefix)
+                .chain(chain_prefix)
+                .chain(chains)
+                .chain(tail),
+        );
     }
     if shown < entries.len() {
         lines.push(format!(
@@ -1459,6 +1611,7 @@ fn capped_prefix(text: &str, boundaries: &[Boundary], limit: usize, json: bool) 
     Ok(output)
 }
 
+#[cfg(test)]
 fn json_items(
     value: &Value,
     text: &mut String,
@@ -1524,6 +1677,205 @@ fn json_items(
     }
 }
 
+struct StreamOutput<'a, W> {
+    writer: &'a mut W,
+    limit: Option<usize>,
+    prefix: Vec<u8>,
+    boundaries: Vec<Boundary>,
+    bytes: usize,
+    chars: usize,
+}
+impl<'a, W: std::io::Write> StreamOutput<'a, W> {
+    fn new(writer: &'a mut W, limit: Option<usize>) -> Self {
+        Self {
+            writer,
+            limit,
+            prefix: Vec::new(),
+            boundaries: Vec::new(),
+            bytes: 0,
+            chars: 0,
+        }
+    }
+    fn boundary(&mut self, closing: usize) {
+        if self.limit.is_some() {
+            self.boundaries.push(Boundary {
+                end: self.bytes,
+                chars: self.chars,
+                closing,
+            });
+        }
+    }
+    fn finish(self, json: bool) -> Result<()> {
+        if let Some(limit) = self.limit {
+            let text = std::str::from_utf8(&self.prefix)?;
+            let output = capped_prefix(text, &self.boundaries, limit, json)?;
+            self.writer.write_all(output.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+impl<W: std::io::Write> std::io::Write for StreamOutput<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let Some(limit) = self.limit {
+            for &byte in bytes {
+                if byte & 0xc0 != 0x80 {
+                    self.chars += 1;
+                }
+                if self.chars <= limit.saturating_add(1) {
+                    self.prefix.push(byte);
+                }
+            }
+            self.bytes += bytes.len();
+            Ok(bytes.len())
+        } else {
+            self.writer.write(bytes)
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+// The metadata tree excludes evidence arrays. Emit one evidence record and one
+// lazy path at a time, preserving the canonical JSON field order of Value.
+fn stream_json(
+    value: &mut CommandOutput,
+    writer: &mut impl std::io::Write,
+    limit: Option<usize>,
+) -> Result<()> {
+    let mut writer = StreamOutput::new(writer, limit);
+    use willow_compiler::ai::evidence::ExplainedEffect;
+    let mut evidence = None;
+    let mut compiler = None;
+    if let Some(CommandResult::Query(result)) = &mut value.result
+        && let Some(effects) = result.effects_mut()
+    {
+        if let Some(facts) = &mut effects.effect_evidence {
+            evidence = Some(std::mem::take(facts));
+        }
+        if let Some(Some(facts)) = &mut effects.compiler_witnesses {
+            compiler = Some(std::mem::take(facts));
+        }
+    }
+    fn facts(
+        writer: &mut StreamOutput<impl std::io::Write>,
+        facts: &[ExplainedEffect],
+        depth: usize,
+    ) -> Result<()> {
+        writer.write_all(b"[")?;
+        for (index, fact) in facts.iter().enumerate() {
+            if index != 0 {
+                writer.write_all(b",")?;
+            }
+            let mut record = fact.clone();
+            let chain = record.call_chain.take();
+            let Value::Object(mut fields) = serde_json::to_value(record)? else {
+                unreachable!()
+            };
+            if chain.is_some() {
+                fields.insert("call_chain".into(), Value::Null);
+            }
+            writer.write_all(b"{")?;
+            for (index, (key, value)) in fields.iter().enumerate() {
+                if index != 0 {
+                    writer.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *writer, key)?;
+                writer.write_all(b":")?;
+                if key == "call_chain" {
+                    serde_json::to_writer(&mut *writer, &chain)?;
+                } else {
+                    serde_json::to_writer(&mut *writer, value)?;
+                }
+            }
+            writer.write_all(b"}")?;
+            writer.boundary(depth + 1);
+        }
+        writer.write_all(b"]")?;
+        if facts.is_empty() {
+            writer.boundary(depth);
+        };
+        Ok(())
+    }
+    fn output(
+        writer: &mut StreamOutput<impl std::io::Write>,
+        value: &Value,
+        path: &mut Vec<String>,
+        evidence: &Option<Vec<ExplainedEffect>>,
+        compiler: &Option<Vec<ExplainedEffect>>,
+    ) -> Result<()> {
+        let records = match path.as_slice() {
+            [result, field] if result == "result" && field == "effect_evidence" => {
+                evidence.as_deref()
+            }
+            [result, field] if result == "result" && field == "compiler_witnesses" => {
+                compiler.as_deref()
+            }
+            _ => None,
+        };
+        if let Some(records) = records {
+            return facts(writer, records, path.len());
+        }
+        match value {
+            Value::Object(fields) if !fields.is_empty() => {
+                writer.write_all(b"{")?;
+                for (index, (key, value)) in fields.iter().enumerate() {
+                    if index != 0 {
+                        writer.write_all(b",")?;
+                    }
+                    serde_json::to_writer(&mut *writer, key)?;
+                    writer.write_all(b":")?;
+                    path.push(key.clone());
+                    output(writer, value, path, evidence, compiler)?;
+                    path.pop();
+                }
+                writer.write_all(b"}")?;
+            }
+            Value::Array(items) if !items.is_empty() => {
+                writer.write_all(b"[")?;
+                for (index, item) in items.iter().enumerate() {
+                    if index != 0 {
+                        writer.write_all(b",")?;
+                    }
+                    serde_json::to_writer(&mut *writer, item)?;
+                    writer.boundary(path.len() + 1);
+                }
+                writer.write_all(b"]")?;
+            }
+            _ => {
+                serde_json::to_writer(&mut *writer, value)?;
+                writer.boundary(path.len());
+            }
+        }
+        Ok(())
+    }
+    let metadata = serde_json::to_value(&*value)?;
+    let result = output(
+        &mut writer,
+        &metadata,
+        &mut Vec::new(),
+        &evidence,
+        &compiler,
+    )
+    .and_then(|()| {
+        writer.write_all(b"\n")?;
+        Ok(())
+    });
+    if let Some(CommandResult::Query(query)) = &mut value.result
+        && let Some(effects) = query.effects_mut()
+    {
+        if evidence.is_some() {
+            effects.effect_evidence = evidence;
+        }
+        if compiler.is_some() {
+            effects.compiler_witnesses = Some(compiler);
+        }
+    }
+    result?;
+    writer.finish(true)
+}
+
+#[cfg(test)]
 fn render_json(value: &Value, limit: Option<usize>) -> Result<String> {
     let Some(limit) = limit else {
         return Ok(format!("{}\n", serde_json::to_string(value)?));
@@ -1535,6 +1887,7 @@ fn render_json(value: &Value, limit: Option<usize>) -> Result<String> {
     text.push('\n');
     capped_prefix(&text, &boundaries, limit, true)
 }
+#[cfg(test)]
 fn render(value: &CommandOutput, options: &Options) -> Result<String> {
     if options.format != OutputFormat::Human {
         return render_json(&serde_json::to_value(value)?, options.max_chars);
@@ -1597,8 +1950,21 @@ pub(super) fn run(command: &str, parsed: Result<Options>, human_errors: bool) ->
         if warnings > 0 {
             value.diagnostics = Some(WarningCounts { warnings });
         }
-        match render(&value, options) {
-            Ok(output) => print!("{output}"),
+        let rendered = {
+            use std::io::Write;
+            let mut output = std::io::BufWriter::new(std::io::stdout().lock());
+            let result = if options.format == OutputFormat::Human {
+                stream_human(&value, options, &mut output)
+            } else {
+                stream_json(&mut value, &mut output, options.max_chars)
+            };
+            result.and_then(|()| {
+                output.flush()?;
+                Ok(())
+            })
+        };
+        match rendered {
+            Ok(()) => {}
             Err(error) => {
                 eprintln!("{error:#}");
                 return Ok(2);
@@ -1682,7 +2048,11 @@ mod tests {
             reason: value["reason"].as_str().map(str::to_owned),
             paths: None,
             task_relationship: None,
-            call_chain: None,
+            call_chain: value.get("call_chain").map(|chain| {
+                serde_json::from_value::<Vec<String>>(chain.clone())
+                    .unwrap()
+                    .into()
+            }),
         }
     }
     fn fixture_effects(value: &Value) -> EffectResult {
@@ -1886,6 +2256,67 @@ mod tests {
         output.result = Some(CommandResult::Query(Box::new(result)));
         output
     }
+    #[test]
+    fn streamed_output_matches_canonical_bytes_and_caps() {
+        for command in [
+            DirectCommand::Effects,
+            DirectCommand::Symbol,
+            DirectCommand::Impact,
+        ] {
+            let mut value = fixture_command(command);
+            if command == DirectCommand::Effects {
+                let Some(CommandResult::Query(query)) = &mut value.result else {
+                    unreachable!()
+                };
+                query.data =
+                    DirectQueryData::Semantic(QueryData::Effects(fixture_effects(&json!({
+                        "effect_evidence": [
+                            {"effect":1,"reason":"α猫\"\\[]{}","call_chain":["α猫","β犬"]},
+                            {"effect":2,"reason":"line\nsecond","call_chain":[]}
+                        ],
+                        "compiler_witnesses":[{"effect":1,"reason":"local","call_chain":["α猫"]}]
+                    }))));
+            }
+            let mut options = Options::parse(&[
+                command.to_string(),
+                "α猫".into(),
+                "--all".into(),
+                "--explain".into(),
+            ])
+            .unwrap();
+            for format in [OutputFormat::Json, OutputFormat::Human] {
+                options.format = format;
+                for limit in [
+                    None,
+                    Some(0),
+                    Some(24),
+                    Some(50),
+                    Some(100),
+                    Some(250),
+                    Some(500),
+                    Some(5000),
+                ] {
+                    options.max_chars = limit;
+                    let expected = render(&value, &options);
+                    let mut bytes = Vec::new();
+                    let actual = if format == OutputFormat::Human {
+                        stream_human(&value, &options, &mut bytes)
+                    } else {
+                        stream_json(&mut value, &mut bytes, limit)
+                    };
+                    assert_eq!(actual.is_ok(), expected.is_ok(), "{command} {limit:?}");
+                    if let Ok(expected) = expected {
+                        assert_eq!(
+                            String::from_utf8(bytes).unwrap(),
+                            expected,
+                            "{command} {limit:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn max_chars_all_commands_unicode_boundaries_and_compatibility() {
         for command in ["refs", "symbol", "type", "effects", "impact", "rename"] {

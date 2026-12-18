@@ -835,7 +835,7 @@ fn configuration_inputs(root: &Path, inputs: &mut im::OrdMap<String, String>) ->
         "rust-review.toml",
         ".willow/rust/Cargo.lock",
     ] {
-        match std::fs::read(root.join(name)) {
+        match crate::regular_file::read_input(&root.join(name)) {
             Ok(bytes) => {
                 inputs.insert(name.into(), hash(bytes));
             }

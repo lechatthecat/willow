@@ -2,10 +2,127 @@
 //! unresolved and cross-unit calls retain full-signature address-taken bounds.
 //! Arity masks remain a constant-size conservative transitive waiting summary.
 
-use std::collections::HashMap;
+use crate::module::UnitId;
+use std::collections::{HashMap, HashSet};
 
 use crate::diagnostics::Span;
 use crate::semantic::ids::FunctionId;
+
+type Bucket = (u64, Option<String>);
+type Target = (UnitId, Option<FunctionId>);
+pub(crate) type Candidates = HashSet<(Target, u64, Option<String>)>;
+/// Distinct address-taken targets for open calls. The checker's local
+/// constraints stay unit scoped, while a workspace query sees values from
+/// importing units too. Patches and retained projections use the same keys.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CandidateIndex {
+    values: im::HashMap<Bucket, im::HashMap<Target, usize>>,
+    arity_keys: im::HashMap<u64, im::HashSet<Option<String>>>,
+}
+impl CandidateIndex {
+    pub(crate) fn value(
+        &mut self,
+        unit: UnitId,
+        target: Option<FunctionId>,
+        bit: u64,
+        key: Option<String>,
+        add: bool,
+    ) {
+        let bucket = (bit, key);
+        let targets = self.values.entry(bucket.clone()).or_default();
+        let identity = (unit, target);
+        if add {
+            *targets.entry(identity).or_default() += 1;
+        } else if let Some(count) = targets.get_mut(&identity) {
+            if *count <= 1 {
+                targets.remove(&identity);
+            } else {
+                *count -= 1;
+            }
+        }
+        if self
+            .values
+            .get(&bucket)
+            .is_some_and(|counts| counts.is_empty())
+        {
+            self.values.remove(&bucket);
+        }
+        if self.values.contains_key(&bucket) {
+            self.arity_keys
+                .entry(bit)
+                .or_default()
+                .insert(bucket.1.clone());
+        } else if let Some(keys) = self.arity_keys.get_mut(&bit) {
+            keys.remove(&bucket.1);
+            if keys.is_empty() {
+                self.arity_keys.remove(&bit);
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, bucket: &Bucket, target: Target) -> bool {
+        self.values
+            .get(bucket)
+            .is_some_and(|targets| targets.contains_key(&target))
+    }
+    pub(crate) fn active(&self, bucket: &Bucket) -> bool {
+        self.values.contains_key(bucket)
+    }
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.arity_keys.is_empty()
+    }
+    fn buckets(&self, requested: impl IntoIterator<Item = Bucket>) -> HashSet<Bucket> {
+        let mut buckets = HashSet::new();
+        for (bit, key) in requested {
+            if key.is_none() {
+                for key in self
+                    .arity_keys
+                    .get(&bit)
+                    .into_iter()
+                    .flat_map(|keys| keys.iter())
+                {
+                    buckets.insert((bit, key.clone()));
+                }
+            } else {
+                buckets.insert((bit, key));
+                buckets.insert((bit, None));
+            }
+        }
+        buckets
+    }
+
+    // Compare distinct targets, independent of supplier multiplicity. Expand
+    // wildcards on both sides so a newly introduced signature is visible.
+    pub(crate) fn same_members(&self, other: &Self, requested: &HashSet<Bucket>) -> bool {
+        let mut buckets = self.buckets(requested.iter().cloned());
+        buckets.extend(other.buckets(requested.iter().cloned()));
+        buckets.into_iter().all(
+            |key| match (self.values.get(&key), other.values.get(&key)) {
+                (Some(a), Some(b)) => {
+                    a.ptr_eq(b) || (a.len() == b.len() && a.keys().all(|id| b.contains_key(id)))
+                }
+                (None, None) => true,
+                _ => false,
+            },
+        )
+    }
+
+    pub(crate) fn matching(&self, requested: HashSet<Bucket>) -> Candidates {
+        let mut values = HashSet::new();
+        for (bit, key) in self.buckets(requested) {
+            for target in self
+                .values
+                .get(&(bit, key.clone()))
+                .into_iter()
+                .flat_map(|targets| targets.keys())
+            {
+                values.insert((*target, bit, key.clone()));
+            }
+        }
+        values
+    }
+}
 
 /// The key bit of a call or value with `arity` parameters.
 pub(crate) fn arity_bit(arity: usize) -> u64 {
@@ -15,6 +132,8 @@ pub(crate) fn arity_bit(arity: usize) -> u64 {
 /// One function value created in a body.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FunctionValue {
+    #[serde(default)]
+    pub(crate) creator: Option<FunctionId>,
     /// `None` for a lambda without a callable identity, which is assumed to
     /// wait.
     pub(crate) target: Option<FunctionId>,
@@ -388,6 +507,29 @@ mod tests {
         assert_eq!(arity_bit(0), 1);
         assert_eq!(arity_bit(2), 4);
         assert_eq!(arity_bit(63), arity_bit(200));
+    }
+
+    #[test]
+    fn callback_membership_tracks_distinct_targets_and_wildcards() {
+        let unit = crate::module::ModuleId(0);
+        let bit = arity_bit(1);
+        let key = Some("i64".to_owned());
+        let typed = HashSet::from([(bit, key.clone())]);
+        let any = HashSet::from([(bit, None)]);
+        let mut old = CandidateIndex::default();
+        old.value(unit, Some(id("one")), bit, key.clone(), true);
+        let mut new = old.clone();
+        new.value(unit, Some(id("one")), bit, key.clone(), true);
+        assert!(old.same_members(&new, &typed));
+        new.value(unit, Some(id("two")), bit, Some("bool".into()), true);
+        assert!(old.same_members(&new, &typed));
+        assert!(!old.same_members(&new, &any));
+        assert!(!new.same_members(&old, &any));
+        new.value(unit, None, bit, None, true);
+        assert!(!old.same_members(&new, &typed));
+        let mut replaced = CandidateIndex::default();
+        replaced.value(unit, Some(id("two")), bit, key, true);
+        assert!(!old.same_members(&replaced, &typed));
     }
 
     #[test]

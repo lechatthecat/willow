@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 type Query = (String, String);
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Forest {
     classes: Vec<dispatch::Class>,
     by_key: HashMap<String, usize>,
@@ -167,11 +167,11 @@ impl Forest {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Point {
     children: im::OrdSet<usize>,
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Method {
     // Euler positions permit skipping whole descendant subtrees; heavy-path
     // positions find the nearest relevant ancestor without walking deep chains.
@@ -247,7 +247,7 @@ impl Method {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct State {
     forest: Arc<Forest>,
     owners: im::OrdMap<String, im::OrdSet<Query>>,

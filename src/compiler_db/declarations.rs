@@ -60,11 +60,15 @@ struct ScopeTracking {
     paths: HashMap<UnitId, std::path::PathBuf>,
 }
 pub(crate) struct DeclarationQueries {
+    last_environment: std::cell::Cell<Option<UnitId>>,
+    environments:
+        std::cell::RefCell<HashMap<UnitId, crate::semantic::type_checker::BodyEnvironment>>,
     tracking: std::cell::RefCell<Option<ScopeTracking>>,
     store: Rc<ArtifactStore>,
     /// Declarations every unit starts from (built-in modules and the prelude).
     /// Its size is fixed by the compiler, not by the program being built.
     prelude: OnceCell<DeclarationSymbols>,
+    prelude_key: OnceCell<super::incremental::CompactJson>,
     scopes: QueryTable<UnitId, usize>,
     modules: QueryTable<UnitId, usize>,
     functions: QueryTable<(UnitId, FunctionId), Stored>,
@@ -74,9 +78,9 @@ pub(crate) struct DeclarationQueries {
 }
 
 /// Split one declaration map into spooled IDs and IDs equal to the prelude's.
-fn partition<K: Copy + Eq + Hash, V: PartialEq>(
-    entries: &HashMap<K, V>,
-    prelude: Option<&HashMap<K, V>>,
+fn partition<K: Copy + Eq + Hash, V: Clone + PartialEq>(
+    entries: &crate::semantic::symbols::SharedMap<K, V>,
+    prelude: Option<&crate::semantic::symbols::SharedMap<K, V>>,
 ) -> (Vec<K>, Vec<K>) {
     let (mut own, mut shared) = (Vec::new(), Vec::new());
     for (&id, value) in entries {
@@ -102,9 +106,12 @@ impl DeclarationQueries {
         {
             let context = super::query::QueryContext::default();
             Self {
+                last_environment: Default::default(),
+                environments: Default::default(),
                 tracking: Default::default(),
                 store,
                 prelude: OnceCell::new(),
+                prelude_key: OnceCell::new(),
                 scopes: QueryTable::in_context("visible_scope", &context),
                 modules: QueryTable::in_context("module_declarations", &context),
                 functions: QueryTable::in_context("function_signature", &context),
@@ -121,6 +128,35 @@ impl DeclarationQueries {
         *self.tracking.borrow_mut() = Some(ScopeTracking { syntax, paths });
     }
 
+    pub(crate) fn retain_environment(&self, unit: UnitId, checker: &crate::semantic::TypeChecker) {
+        let mut environment = checker.frozen_body_environment();
+        let mut environments = self.environments.borrow_mut();
+        if let Some(common) = self.prelude.get() {
+            // Reuse exact import tables across adjacent checked modules.
+            // Compare with one neighbor only, so even distinct environments
+            // cost at most two visits per visible declaration.
+            let previous = self
+                .last_environment
+                .get()
+                .and_then(|id| environments.get(&id));
+            if let Some(previous) = previous {
+                environment.share_hierarchy(previous);
+            }
+            environment
+                .symbols
+                .share_common_declarations(common, previous.map(|p| &*p.symbols));
+        }
+        environments.insert(unit, environment);
+        self.last_environment.set(Some(unit));
+    }
+
+    pub(crate) fn take_environments(
+        &self,
+    ) -> HashMap<UnitId, crate::semantic::type_checker::BodyEnvironment> {
+        self.last_environment.set(None);
+        std::mem::take(&mut *self.environments.borrow_mut())
+    }
+
     fn track_scope(&self, unit: UnitId, symbols: &SymbolTable) -> Result<()> {
         let tracking = self.tracking.borrow();
         let Some(tracking) = tracking.as_ref() else {
@@ -129,11 +165,26 @@ impl DeclarationQueries {
         let Some(path) = tracking.paths.get(&unit) else {
             return Ok(());
         };
-        let canonical = super::syntax::semantic(symbols);
+        let (canonical, common) = if let Some(prelude) = self.prelude.get() {
+            let delta = symbols.declaration_delta(prelude);
+            let common = self.prelude_key.get_or_init(|| {
+                super::incremental::CompactJson::new(&super::syntax::semantic(&prelude.scope_key()))
+                    .expect("declaration key serialization")
+            });
+            // Use the same canonical identity for the delta as for the
+            // unshared scope. Fresh parser handles of equivalent declarations
+            // must not invalidate every module on each compilation.
+            (super::syntax::semantic(&delta), common.clone())
+        } else {
+            (
+                super::syntax::semantic(&symbols.visible_scope_key()),
+                super::incremental::CompactJson::new(&serde_json::Value::Null)?,
+            )
+        };
         tracking
             .syntax
             .borrow_mut()
-            .visible_scope(unit, path, canonical)?;
+            .shared_visible_scope(unit, path, canonical, common)?;
         Ok(())
     }
 
@@ -146,7 +197,7 @@ impl DeclarationQueries {
             // Detach module spelling registries: the checker keeps declaring
             // into its own, and the shared copy must not drift after a freeze.
             let mut copy = (**prelude).clone();
-            for info in copy.modules.values_mut() {
+            for (_, info) in copy.modules.iter_mut() {
                 *info = info.detached_clone();
             }
             let _ = self.prelude.set(copy);
@@ -173,37 +224,45 @@ impl DeclarationQueries {
                         partition(&symbols.interfaces, prelude.map(|p| &p.interfaces));
                     let (_, prelude_modules) =
                         partition(&symbols.modules, prelude.map(|p| &p.modules));
+                    // These are already checked declarations. Publish their
+                    // storage handles directly; no signature/type query needs
+                    // to execute merely to spool an immutable result.
                     for &id in &functions {
-                        self.functions.query((unit, id), || {
-                            Ok(Stored::Artifact(self.store.write(&symbols.functions[&id])?))
-                        })?;
+                        self.functions.seed(
+                            (unit, id),
+                            Stored::Artifact(self.store.write(&symbols.functions[&id])?),
+                        );
                     }
                     for &id in &prelude_functions {
-                        self.functions.query((unit, id), || Ok(Stored::Prelude))?;
+                        self.functions.seed((unit, id), Stored::Prelude);
                     }
                     for &id in &classes {
-                        self.types.query((unit, id, TypeNamespace::Class), || {
-                            let info = &symbols.classes[&id];
-                            Ok(Stored::Artifact(
-                                self.store.write(&TypeDeclarationRef::Class(info))?,
-                            ))
-                        })?;
+                        self.types.seed(
+                            (unit, id, TypeNamespace::Class),
+                            Stored::Artifact(
+                                self.store
+                                    .write(&TypeDeclarationRef::Class(&symbols.classes[&id]))?,
+                            ),
+                        );
                     }
                     for &id in &enums {
-                        self.types.query((unit, id, TypeNamespace::Enum), || {
-                            let info = &symbols.enums[&id];
-                            Ok(Stored::Artifact(
-                                self.store.write(&TypeDeclarationRef::Enum(info))?,
-                            ))
-                        })?;
+                        self.types.seed(
+                            (unit, id, TypeNamespace::Enum),
+                            Stored::Artifact(
+                                self.store
+                                    .write(&TypeDeclarationRef::Enum(&symbols.enums[&id]))?,
+                            ),
+                        );
                     }
                     for &id in &interfaces {
-                        self.types.query((unit, id, TypeNamespace::Interface), || {
-                            let info = &symbols.interfaces[&id];
-                            Ok(Stored::Artifact(
-                                self.store.write(&TypeDeclarationRef::Interface(info))?,
-                            ))
-                        })?;
+                        self.types.seed(
+                            (unit, id, TypeNamespace::Interface),
+                            Stored::Artifact(
+                                self.store.write(&TypeDeclarationRef::Interface(
+                                    &symbols.interfaces[&id],
+                                ))?,
+                            ),
+                        );
                     }
                     for (ids, namespace) in [
                         (&prelude_classes, TypeNamespace::Class),
@@ -211,10 +270,19 @@ impl DeclarationQueries {
                         (&prelude_interfaces, TypeNamespace::Interface),
                     ] {
                         for &id in ids {
-                            self.types
-                                .query((unit, id, namespace), || Ok(Stored::Prelude))?;
+                            self.types.seed((unit, id, namespace), Stored::Prelude);
                         }
                     }
+                    crate::query_stats::declarations_materialized(
+                        functions.len()
+                            + prelude_functions.len()
+                            + classes.len()
+                            + enums.len()
+                            + interfaces.len()
+                            + prelude_classes.len()
+                            + prelude_enums.len()
+                            + prelude_interfaces.len(),
+                    );
                     let record = ModuleDeclarations {
                         scope: symbols.declaration_shell(&prelude_modules),
                         functions,
@@ -381,6 +449,7 @@ mod tests {
             let module_calls = queries.modules.stats().calls;
             let functions = queries.functions.stats().computations;
             let types = queries.types.stats().computations;
+            assert_eq!((functions, types), (0, 0));
             for i in (0..count).rev() {
                 for _ in 0..4 {
                     let signature = queries

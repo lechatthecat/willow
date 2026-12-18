@@ -116,8 +116,20 @@ impl TypeChecker {
         }
     }
 
-    pub(super) fn check_interface(&mut self, decl: &InterfaceDecl) {
+    pub(super) fn check_interface(
+        &mut self,
+        decl: &InterfaceDecl,
+        contributions: Option<&mut crate::compiler_db::resident::ImportUses>,
+    ) {
         self.cached_interface_validation(decl);
+        self.check_default_bodies(decl, contributions);
+    }
+
+    pub(super) fn check_default_bodies(
+        &mut self,
+        decl: &InterfaceDecl,
+        mut contributions: Option<&mut crate::compiler_db::resident::ImportUses>,
+    ) {
         // Type-check default method bodies even when no class implements the
         // interface. `self` is the opaque `Self`; the body is the
         // canonical default (the injected class copies of non-generic defaults are
@@ -127,7 +139,16 @@ impl TypeChecker {
         if decl.type_params.is_empty() {
             for m in &decl.methods {
                 if m.default_body.is_some() {
+                    let fixed = contributions
+                        .as_ref()
+                        .map(|_| std::mem::take(&mut self.analysis_symbols.used_imports));
                     self.check_interface_default_body(m, decl);
+                    if let (Some(uses), Some(fixed)) = (&mut contributions, fixed) {
+                        uses.record(
+                            super::interface_default_effect_id(&decl.name, &m.name),
+                            std::mem::replace(&mut self.analysis_symbols.used_imports, fixed),
+                        );
+                    }
                 }
             }
         }
@@ -141,7 +162,14 @@ impl TypeChecker {
         decl: &InterfaceDecl,
     ) {
         if let Some(body) = &m.default_body {
+            let start = self.errors.len();
             self.query_body(body.id, m, |checker| checker.check_default_body(m, decl));
+            crate::diagnostics::checking::Stage::body(
+                &mut self.errors[start..],
+                m.span,
+                &decl.name,
+                || interface_default_effect_id(&decl.name, &m.name),
+            );
         }
     }
 
@@ -282,9 +310,29 @@ impl TypeChecker {
     }
 
     pub(super) fn check_class(&mut self, c: &ClassDecl) {
+        self.check_class_with_imports(c, None);
+    }
+
+    pub(super) fn check_class_with_imports(
+        &mut self,
+        c: &ClassDecl,
+        contributions: Option<&mut crate::compiler_db::resident::ImportUses>,
+    ) {
         let receiver_ty = self.cached_class_validation(c);
         self.check_static_property_initializers(c);
         let instantiated = self.cached_class_defaults(c);
+        self.check_member_bodies(c, receiver_ty, contributions, |name| {
+            instantiated.contains(name)
+        });
+    }
+
+    pub(super) fn check_member_bodies(
+        &mut self,
+        c: &ClassDecl,
+        receiver_ty: Type,
+        mut contributions: Option<&mut crate::compiler_db::resident::ImportUses>,
+        instantiated: impl Fn(&str) -> bool,
+    ) {
         for m in &c.methods {
             if self.generics.abstract_check && m.constraint.is_some() {
                 self.check_constrained_method(m, c);
@@ -295,7 +343,7 @@ impl TypeChecker {
                 continue;
             }
             // Checked with its interface instance in the declaring unit.
-            if instantiated.contains(m.name.as_str()) {
+            if instantiated(m.name.as_str()) {
                 continue;
             }
             // A non-generic interface default body is checked once at the
@@ -305,10 +353,26 @@ impl TypeChecker {
                 self.reused_bodies.push(m.body.id);
                 continue;
             }
-            self.check_method(m, c, &receiver_ty);
+            if let Some(uses) = &mut contributions {
+                let fixed = std::mem::take(&mut self.analysis_symbols.used_imports);
+                self.check_method(m, c, &receiver_ty);
+                uses.record(
+                    FunctionId::method(TypeId::local(&c.name), &m.name),
+                    std::mem::replace(&mut self.analysis_symbols.used_imports, fixed),
+                );
+            } else {
+                self.check_method(m, c, &receiver_ty);
+            }
         }
         for ctor in &c.constructors {
+            let fixed = contributions.as_ref().map(|_| self.take_region_imports());
             self.check_constructor(ctor, c, &receiver_ty);
+            if let (Some(uses), Some(fixed)) = (&mut contributions, fixed) {
+                uses.record(
+                    FunctionId::method(TypeId::local(&c.name), "init"),
+                    std::mem::replace(&mut self.analysis_symbols.used_imports, fixed),
+                );
+            }
         }
     }
 
@@ -321,9 +385,21 @@ impl TypeChecker {
         c: &ClassDecl,
         receiver_ty: &Type,
     ) {
+        let start = self.errors.len();
         self.query_body(ctor.body.id, ctor, |checker| {
             checker.check_constructor_body(ctor, c, receiver_ty)
         });
+        crate::diagnostics::checking::Stage::body(
+            &mut self.errors[start..],
+            ctor.span,
+            &c.name,
+            || {
+                crate::semantic::ids::FunctionId::method(
+                    crate::semantic::ids::TypeId::local(&c.name),
+                    "init",
+                )
+            },
+        );
     }
 
     fn check_constructor_body(
@@ -477,11 +553,21 @@ impl TypeChecker {
     /// assign its own fields first. Without a build-wide write summary every
     /// base is assumed to escape.
     fn base_init_escapes(&self, c: &ClassDecl) -> bool {
-        c.base_class.is_some()
-            && self
-                .field_writes
-                .as_ref()
-                .is_none_or(|writes| writes.base_init_escapes(c.span))
+        if c.base_class.is_none() {
+            return false;
+        }
+        let initial = self
+            .field_writes
+            .as_ref()
+            .is_none_or(|writes| writes.base_init_escapes(c.span));
+        if let Some((q, u)) = &self.effect_queries
+            && q.observes_fields()
+        {
+            return q
+                .fields
+                .base_escapes(*u, self.local.current_effect_callable, c.span, initial);
+        }
+        initial
     }
 
     /// E0848/E0842 from one refined constructor analysis.
@@ -1853,9 +1939,21 @@ impl TypeChecker {
     }
 
     pub(super) fn check_method(&mut self, m: &MethodDecl, class: &ClassDecl, receiver_ty: &Type) {
+        let start = self.errors.len();
         self.query_body(m.body.id, m, |checker| {
             checker.check_method_body(m, class, receiver_ty)
         });
+        crate::diagnostics::checking::Stage::body(
+            &mut self.errors[start..],
+            m.span,
+            &class.name,
+            || {
+                crate::semantic::ids::FunctionId::method(
+                    crate::semantic::ids::TypeId::local(&class.name),
+                    &m.name,
+                )
+            },
+        );
     }
 
     fn check_method_body(&mut self, m: &MethodDecl, class: &ClassDecl, receiver_ty: &Type) {
@@ -1934,7 +2032,14 @@ impl TypeChecker {
     }
 
     pub(super) fn check_function(&mut self, f: &FunctionDecl) {
+        let start = self.errors.len();
         self.query_body(f.body.id, f, |checker| checker.check_function_body(f));
+        crate::diagnostics::checking::Stage::body(
+            &mut self.errors[start..],
+            f.span,
+            &f.name,
+            || crate::semantic::ids::FunctionId::free(&f.name),
+        );
     }
 
     fn check_function_body(&mut self, f: &FunctionDecl) {

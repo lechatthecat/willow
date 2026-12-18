@@ -66,6 +66,18 @@ pub(crate) fn synthetic_name_kind(name: &str) -> SyntheticKind {
             .kind(QualifiedName::new(name).last_segment())
     })
 }
+/// Common declaration identity for specialization demand, lexical
+/// ownership and source-level projection. Default bodies have their own ID.
+pub(crate) fn source_callable(id: FunctionId) -> FunctionId {
+    if id.synthetic_kind() == crate::qualified_name::SyntheticKind::InterfaceDefault {
+        return id;
+    }
+    if let Some(owner) = id.owner() {
+        FunctionId::method(TypeId::local(source_name(&owner)), id.name())
+    } else {
+        FunctionId::free(source_name(&id.name()))
+    }
+}
 pub(crate) fn source_name(name: &str) -> String {
     SymbolInterner::try_current().map_or_else(
         || name.to_owned(),
@@ -251,6 +263,9 @@ struct SymbolTable {
     module_ids: HashMap<Arc<SymbolModuleName>, SymbolModule>,
     module_names: HashMap<Arc<str>, SymbolModule>,
     strings: HashSet<Arc<str>>,
+    inserted: Option<Vec<Arc<str>>>,
+    scratch_lambdas: Vec<crate::parser::ast::BodyId>,
+    scratch_used: usize,
     types: Vec<TypeName>,
     type_ids: HashMap<TypeName, TypeId>,
     /// Reserved receiver identities, seeded once per session.
@@ -373,7 +388,72 @@ impl Default for SymbolInterner {
         Self::new()
     }
 }
+/// A speculative body may intern names before reporting errors. The handles
+/// stay local until acceptance, so rollback touches only appended entries.
+pub(crate) struct Candidate<'a> {
+    owner: &'a SymbolInterner,
+    modules: usize,
+    types: usize,
+    functions: usize,
+    names: Option<NameMetadata>,
+}
+impl Candidate<'_> {
+    pub(crate) fn accept(mut self) {
+        self.names = None;
+    }
+}
+impl Drop for Candidate<'_> {
+    fn drop(&mut self) {
+        self.owner.with_table_mut(|table| {
+            let strings = table.inserted.take().expect("active candidate");
+            let Some(names) = self.names.take() else {
+                return;
+            };
+            table.names = names;
+            for name in table.functions.drain(self.functions..) {
+                let id = table.function_ids.remove(&name).expect("interned function");
+                table.adt_targets.remove(&id);
+                table.builtin_targets.remove(&id);
+                table.output_targets.remove(&id);
+            }
+            for name in table.types.drain(self.types..) {
+                table.type_ids.remove(&name);
+            }
+            for module in table.modules.drain(self.modules..) {
+                table.module_ids.remove(&module);
+                table.module_names.remove(&module.namespace);
+            }
+            for value in strings {
+                table.strings.remove(&value);
+            }
+        });
+    }
+}
 impl SymbolInterner {
+    pub(crate) fn candidate(&self) -> Candidate<'_> {
+        self.with_table_mut(|table| {
+            table.scratch_used = 0;
+            assert!(table.inserted.replace(Vec::new()).is_none());
+            Candidate {
+                owner: self,
+                modules: table.modules.len(),
+                types: table.types.len(),
+                functions: table.functions.len(),
+                names: Some(table.names.clone()),
+            }
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn retained_counts(&self) -> [usize; 4] {
+        let table = self.inner.table.borrow();
+        [
+            table.strings.len(),
+            table.types.len(),
+            table.functions.len(),
+            table.modules.len(),
+        ]
+    }
+
     pub fn new() -> Self {
         let id = NEXT_OWNER
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -619,6 +699,9 @@ impl SymbolTable {
         }
         let value: Arc<str> = Arc::from(name);
         self.strings.insert(Arc::clone(&value));
+        if let Some(inserted) = &mut self.inserted {
+            inserted.push(Arc::clone(&value));
+        }
         value
     }
     fn type_id(
@@ -951,6 +1034,38 @@ impl FunctionId {
     /// cannot collide with a source function.
     pub fn lambda(body: crate::parser::ast::BodyId) -> Self {
         Self::synthetic_free(format!("<lambda {body}>"), SyntheticKind::Lambda)
+    }
+    // Only diagnostic rendering needs the syntax-session coordinate.
+    // Keep the disjoint process range in the actual callable identity.
+    pub(crate) fn lambda_ordinal(&self) -> Option<u64> {
+        if !self.is_lambda() {
+            return None;
+        }
+        let raw = self.name();
+        let id = raw
+            .strip_prefix("<lambda ")?
+            .strip_suffix('>')?
+            .parse::<u64>()
+            .ok()?;
+        Some(id & u64::from(u32::MAX))
+    }
+    // Template prechecks have no body index and publish no callable
+    // records. Their identities must be distinct within a candidate, but
+    // can be reused after it finishes. Indexed bodies use their own slots.
+    pub(crate) fn unindexed_lambda(block: Option<crate::parser::ast::BodyId>) -> Self {
+        use crate::parser::ast::BodyId;
+        let body = SymbolInterner::current().with_table_mut(|table| {
+            if table.inserted.is_none() {
+                return block.unwrap_or_else(BodyId::fresh);
+            }
+            let i = table.scratch_used;
+            table.scratch_used += 1;
+            if i == table.scratch_lambdas.len() {
+                table.scratch_lambdas.push(BodyId::fresh());
+            }
+            table.scratch_lambdas[i]
+        });
+        Self::lambda(body)
     }
     /// Whether this is the identity of a lambda body ([`Self::lambda`]).
     pub fn is_lambda(&self) -> bool {

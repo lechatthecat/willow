@@ -37,6 +37,8 @@ impl Fixture {
             .current_dir(&self.0)
             .args(args)
             .env("WILLOW_QUERY_CACHE", if disabled { "0" } else { "1" })
+            // Exercise disk persistence and corruption independently of the live owner.
+            .env("WILLOW_COMPILER_OWNER", "0")
             .env("WILLOW_QUERY_CACHE_STATS", "1")
             .env("WILLOW_QUERY_CACHE_DIR", self.0.join("cache"))
             .output()
@@ -47,12 +49,7 @@ impl Fixture {
         assert!(output.status.success(), "{}", stderr(&output));
     }
     fn cache(&self) -> PathBuf {
-        fs::read_dir(self.0.join("cache"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path()
+        self.0.join("cache/analysis.cache")
     }
     fn parity(&self, args: &[&str], expected: Option<(bool, u64)>) -> Value {
         let before = tree(&self.0);
@@ -88,10 +85,25 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 fn stats(output: &Output) -> Value {
-    stderr(output)
+    let values: Vec<Value> = stderr(output)
         .lines()
         .filter_map(|line| line.strip_prefix("willow-query-cache "))
-        .find_map(|line| serde_json::from_str(line).ok())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    values
+        .iter()
+        .find(|value| value.get("loaded").is_some())
+        .cloned()
+        .or_else(|| {
+            values
+                .iter()
+                .find(|value| value["completed_check"] == true)
+                .map(|value| {
+                    assert_eq!(value["cache_restoration"]["semantic_records"], 0);
+                    assert_eq!(value["semantic_analysis"]["queries"], 0);
+                    json!({"loaded": true, "typechecks": 0})
+                })
+        })
         .expect("cache statistics")
 }
 fn output_value(output: &Output) -> Value {
@@ -206,6 +218,8 @@ fn persistent_cache_opt_out_preserves_diagnostics_and_cache_files() {
             .args(["check", "main.wi"])
             .env("WILLOW_QUERY_CACHE", "0")
             .env("WILLOW_QUERY_CACHE_DIR", fixture.0.join("cache"))
+            // Exercise disk persistence and corruption independently of the live owner.
+            .env("WILLOW_COMPILER_OWNER", "0")
             .env("WILLOW_QUERY_CACHE_STATS", "1")
             .output()
             .unwrap();

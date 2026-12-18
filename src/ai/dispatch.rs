@@ -4,7 +4,7 @@
 use super::*;
 use crate::qualified_name::QualifiedName;
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Class {
     pub key: String,
     pub base: Option<String>,

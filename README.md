@@ -511,6 +511,37 @@ flowchart TD
     fe --> cli[Semantic CLI] --> agent[Coding agent]
 ```
 
+### Managing the compiler daemon
+
+`willow check` starts one local daemon per canonical query cache. Subsequent
+checks and `willow effects` reuse checked functions after verifying source
+contents and import resolution. With a compatible daemon already running,
+`build` and the compilation phase of `run` can send a changed function and its
+checked facts. Compilation continues locally if the daemon is busy or unavailable.
+Changes to declarations, specializations or project structure can require a fresh
+check. Set `WILLOW_COMPILER_OWNER=0` to disable the daemon.
+
+Each command that needs a solver proof runs verification with the invoking
+client's configured solver. Keep the solver installation, wrappers and search
+path stable during that invocation. A later command reruns the obligations,
+including after a successful check. A missing solver or an unknown result
+prevents proof success. The daemon can reuse independent frontend work, but
+projects requiring solver proofs skip the optional build and run transfer.
+
+Run `willow daemon stop` from a project to release its daemon, or
+`willow daemon stop --all` to release all of your Willow daemons.
+Requests already running finish first. The next check can restart the daemon.
+
+The idle timeout defaults to 30 minutes. Set `WILLOW_DAEMON_IDLE_SECONDS` to
+change it. `WILLOW_DAEMON_MEMORY_MB` sets a shared resident memory target in
+MiB (default 1024). When clients specify different targets, the lowest active
+target applies. The daemon samples memory after requests and periodically
+releases the least recently used idle projects first. Active work can temporarily
+exceed the target. Linux and Windows reclaim idle memory when available memory
+falls below 5% of physical memory or 512 MiB, whichever is smaller. Linux also
+checks the cgroup v2 limit. macOS uses the system memory pressure warning.
+Private leases in `~/.willow-owners-v1` identify live daemons across projects.
+
 ## Rust interop
 
 Put Rust code in `src/native.rs`, write `import native;`, and call

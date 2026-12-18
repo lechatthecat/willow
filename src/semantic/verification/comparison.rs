@@ -115,6 +115,8 @@ fn relevant(f: &FunctionDecl) -> bool {
         || has(f, EffectContractKind::Verified)
 }
 pub struct Snapshot {
+    service: service::Receipt,
+    models: DataTypes<'static>,
     pub(crate) targets: IdMap<ExprId, String>,
     pub program: Program,
     pub lock: Lock,
@@ -137,6 +139,9 @@ fn is_input_error(diagnostic: &Diagnostic) -> bool {
 }
 
 pub fn capture(program: Program, options: &Options, cache: &mut ProofCache) -> Snapshot {
+    let _standalone = service::Scope::current()
+        .is_none()
+        .then(service::Scope::begin);
     let symbols = crate::semantic::ids::SymbolInterner::new();
     let _symbols = symbols.enter();
     let mut checker = crate::semantic::TypeChecker::new();
@@ -202,10 +207,11 @@ pub fn capture(program: Program, options: &Options, cache: &mut ProofCache) -> S
         errors,
         purity_losses,
         checker.proofs.panic_evidence(),
+        None,
     )
 }
 pub(crate) fn from_checked(
-    program: Program,
+    mut program: Program,
     targets: IdMap<ExprId, String>,
     verification: Verification,
     mut errors: Vec<String>,
@@ -214,6 +220,7 @@ pub(crate) fn from_checked(
         crate::semantic::ids::FunctionId,
         crate::semantic::type_checker::PanicEvidence,
     >,
+    world: Option<&super::modular::World>,
 ) -> Snapshot {
     let fs: Vec<_> = program
         .items
@@ -333,7 +340,20 @@ pub(crate) fn from_checked(
         .enumerate()
         .map(|(i, f)| (f.name.clone(), semantic[i].clone()))
         .collect();
+    let models = if let Some(world) = world {
+        for item in &mut program.items {
+            if let Item::Function(f) = item {
+                world.catalog.1.signature(f);
+            }
+        }
+        DataTypes::for_proofs(&program, &world.catalog, None, None, Vec::new())
+    } else {
+        DataTypes::new(&program, &FieldWrites::from_program(&program))
+    };
     Snapshot {
+        models,
+        service: service::Scope::current()
+            .map_or_else(service::Receipt::unavailable, |s| s.receipt()),
         targets,
         semantic_identities,
         program,
@@ -469,6 +489,12 @@ pub fn compare(a: &Snapshot, b: &Snapshot, options: &Options) -> Json {
     reason = "one comparison session shares solver declarations and revision-specific name environments; keeping obligation queries beside status aggregation makes uncertainty and violation handling auditable"
 )]
 pub fn compare_typed(a: &Snapshot, b: &Snapshot, options: &Options) -> Comparison {
+    let standalone = service::Scope::current()
+        .is_none()
+        .then(service::Scope::begin);
+    let request = service::Scope::current().expect("comparison scope");
+    request.inherit(&a.service);
+    request.inherit(&b.service);
     let old: BTreeMap<_, _> = a
         .program
         .items
@@ -526,30 +552,38 @@ pub fn compare_typed(a: &Snapshot, b: &Snapshot, options: &Options) -> Compariso
     let data_a = DataTypes {
         symbol_namespace: "old",
         targets: Some(&a.targets),
-        ..DataTypes::new(&a.program, &FieldWrites::from_program(&a.program))
+        models: a.models.models.clone(),
+        bindings: a.models.bindings.clone(),
+        ..Default::default()
     };
     let data_b = DataTypes {
         symbol_namespace: "new",
         targets: Some(&b.targets),
-        ..DataTypes::new(&b.program, &FieldWrites::from_program(&b.program))
+        models: b.models.models.clone(),
+        bindings: b.models.bindings.clone(),
+        ..Default::default()
     };
     // An identical spelling with a different representation cannot share solver sorts.
     // Conservatively require unchanged data declarations and immutable type domains.
-    let data_changed = a.data_digest != b.data_digest || data_a.definitions != data_b.definitions;
-    let mut engine = if !valid_budget(options) {
-        Err(FailureKind::Infrastructure.error("invalid verification timeout/resource budget"))
-    } else {
-        solver::Solver::new(&options.solver, options.timeout_ms)
-    }
-    .and_then(|mut s| {
-        s.exchange(&format!(
-            "{PRELUDE}(set-option :rlimit {})\n",
-            options.resource_limit
-        ))?;
-        // Both revisions use the same sort names. Declare the shared model only once.
-        s.exchange(&data_a.definitions)?;
-        Ok(s)
-    });
+    let data_changed =
+        a.data_digest != b.data_digest || a.models.definitions != b.models.definitions;
+    let create = || {
+        if !valid_budget(options) {
+            Err(FailureKind::Infrastructure.error("invalid verification timeout/resource budget"))
+        } else {
+            solver::Solver::start(options)
+        }
+        .and_then(|mut s| {
+            s.exchange(&format!(
+                "{PRELUDE}(set-option :rlimit {})\n",
+                options.resource_limit
+            ))?;
+            // Both revisions use the same sort names. Declare the shared model only once.
+            s.exchange(&a.models.definitions)?;
+            Ok(s)
+        })
+    };
+    let mut engine = None;
     let keys: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
     let reports_a: BTreeMap<_, _> = a
         .verification
@@ -598,7 +632,10 @@ pub fn compare_typed(a: &Snapshot, b: &Snapshot, options: &Options) -> Compariso
                 let result = (|| -> VerificationResult<bool> {
                     let i = names_a[key];
                     let j = names_b[key];
-                    let s = engine.as_mut().map_err(|e| e.clone())?;
+                    let s = engine
+                        .get_or_insert_with(create)
+                        .as_mut()
+                        .map_err(|e| e.clone())?;
                     calls::declare(
                         fa,
                         &functions,
@@ -765,6 +802,19 @@ pub fn compare_typed(a: &Snapshot, b: &Snapshot, options: &Options) -> Compariso
             input_symbols,
             unknown_reasons: reasons,
         });
+    }
+    if let Some(Ok(s)) = &mut engine
+        && !s.healthy()
+    {
+        unknown.push("solver session failed".into());
+    }
+    if !request.receipt().usable() || (standalone.is_some() && !request.receipt().matches(options))
+    {
+        unknown.push("incomplete verification or unavailable output".into());
+        for change in &mut changes {
+            change.contract_preserved = Preservation::Unknown;
+            change.implementation_verified = false;
+        }
     }
     functions.clear();
     Comparison {

@@ -4,14 +4,12 @@ use crate::qualified_name::SyntheticKind;
 use crate::semantic::indirect_lock::IndirectInputs;
 use std::{collections::HashSet, sync::Arc};
 type Bucket = (u64, Option<String>);
-type Target = (UnitId, Option<FunctionId>);
 type Caller = (UnitId, FunctionId);
 type Counts<K> = im::HashMap<K, usize>;
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct State {
     owners: im::HashMap<BodyId, (UnitId, Arc<IndirectInputs>)>,
-    values: im::HashMap<Bucket, Counts<Target>>,
-    arity_keys: im::HashMap<u64, im::HashSet<Option<String>>>,
+    candidates: crate::semantic::indirect_lock::CandidateIndex,
     calls: im::HashMap<Bucket, Counts<Caller>>,
     arity_calls: im::HashMap<u64, Counts<Caller>>,
     caller_keys: im::HashMap<Caller, Counts<Bucket>>,
@@ -34,7 +32,8 @@ impl State {
     pub(super) fn seed(&mut self, captures: &HashMap<UnitId, CapturedUnit>) {
         for (&unit, capture) in captures {
             for (target, bit, key) in &capture.indirect.values {
-                self.value(unit, *target, *bit, key.clone(), true);
+                self.candidates
+                    .value(unit, *target, *bit, key.clone(), true);
             }
             for call in &capture.indirect.calls {
                 self.call(unit, call, true);
@@ -43,39 +42,6 @@ impl State {
     }
     pub(super) fn remember(&mut self, unit: UnitId, body: BodyId, inputs: IndirectInputs) {
         self.owners.insert(body, (unit, Arc::new(inputs)));
-    }
-    fn value(
-        &mut self,
-        unit: UnitId,
-        target: Option<FunctionId>,
-        bit: u64,
-        key: Option<String>,
-        add: bool,
-    ) {
-        let bucket = (bit, key);
-        adjust(
-            self.values.entry(bucket.clone()).or_default(),
-            (unit, target),
-            add,
-        );
-        if self
-            .values
-            .get(&bucket)
-            .is_some_and(|counts| counts.is_empty())
-        {
-            self.values.remove(&bucket);
-        }
-        if self.values.contains_key(&bucket) {
-            self.arity_keys
-                .entry(bit)
-                .or_default()
-                .insert(bucket.1.clone());
-        } else if let Some(keys) = self.arity_keys.get_mut(&bit) {
-            keys.remove(&bucket.1);
-            if keys.is_empty() {
-                self.arity_keys.remove(&bit);
-            }
-        }
     }
     fn call(
         &mut self,
@@ -180,27 +146,24 @@ impl State {
             for value in &old.values {
                 let bucket = (value.bit, value.key.clone());
                 let target = (*old_unit, value.target);
-                presence.entry((bucket.clone(), target)).or_insert_with(|| {
-                    self.values
-                        .get(&bucket)
-                        .is_some_and(|targets| targets.contains_key(&target))
-                });
+                presence
+                    .entry((bucket.clone(), target))
+                    .or_insert_with(|| self.candidates.contains(&bucket, target));
             }
         }
         if let Some(inputs) = &inputs {
             for value in &inputs.values {
                 let bucket = (value.bit, value.key.clone());
                 let target = (unit, value.target);
-                presence.entry((bucket.clone(), target)).or_insert_with(|| {
-                    self.values
-                        .get(&bucket)
-                        .is_some_and(|targets| targets.contains_key(&target))
-                });
+                presence
+                    .entry((bucket.clone(), target))
+                    .or_insert_with(|| self.candidates.contains(&bucket, target));
             }
         }
         if let Some((old_unit, old)) = self.owners.remove(&body) {
             for value in &old.values {
-                self.value(old_unit, value.target, value.bit, value.key.clone(), false);
+                self.candidates
+                    .value(old_unit, value.target, value.bit, value.key.clone(), false);
             }
             for call in &old.calls {
                 self.call(old_unit, call, false);
@@ -208,7 +171,8 @@ impl State {
         }
         if let Some(inputs) = inputs {
             for value in &inputs.values {
-                self.value(unit, value.target, value.bit, value.key.clone(), true);
+                self.candidates
+                    .value(unit, value.target, value.bit, value.key.clone(), true);
             }
             for call in &inputs.calls {
                 self.call(unit, call, true);
@@ -218,12 +182,7 @@ impl State {
         let buckets: HashSet<_> = presence
             .into_iter()
             .filter_map(|((bucket, target), before)| {
-                (before
-                    != self
-                        .values
-                        .get(&bucket)
-                        .is_some_and(|targets| targets.contains_key(&target)))
-                .then_some(bucket)
+                (before != self.candidates.contains(&bucket, target)).then_some(bucket)
             })
             .collect();
         let mut callers: HashSet<_> = call_modes
@@ -279,10 +238,7 @@ impl State {
         let Some(bit) = 1u64.checked_shl(u32::from(slot)) else {
             return false;
         };
-        self.values
-            .get(&(bit, None))
-            .is_some_and(|values| !values.is_empty())
-            && self.typed_calls.contains_key(&bit)
+        self.candidates.active(&(bit, None)) && self.typed_calls.contains_key(&bit)
     }
     pub(super) fn inputs(&self, callers: &HashSet<Caller>) -> HashMap<UnitId, indirect::Inputs> {
         let mut result = HashMap::<UnitId, indirect::Inputs>::new();
@@ -310,33 +266,7 @@ impl State {
                 requested.insert((*bit, key.clone()));
             }
         }
-        let mut buckets = HashSet::new();
-        for (bit, key) in requested {
-            if key.is_none() {
-                for key in self
-                    .arity_keys
-                    .get(&bit)
-                    .into_iter()
-                    .flat_map(|keys| keys.iter())
-                {
-                    buckets.insert((bit, key.clone()));
-                }
-            } else {
-                buckets.insert((bit, key));
-                buckets.insert((bit, None));
-            }
-        }
-        let mut values = HashSet::new();
-        for (bit, key) in buckets {
-            for target in self
-                .values
-                .get(&(bit, key.clone()))
-                .into_iter()
-                .flat_map(|targets| targets.keys())
-            {
-                values.insert((*target, bit, key.clone()));
-            }
-        }
+        let values = self.candidates.matching(requested);
         for ((unit, target), bit, key) in values {
             result
                 .entry(unit)
@@ -431,6 +361,7 @@ mod tests {
         let caller = FunctionId::free("caller");
         let values = IndirectInputs {
             values: vec![crate::semantic::indirect_lock::FunctionValue {
+                creator: None,
                 target: None,
                 bit: 1,
                 span: Span::new(0, 1, 1, 1),
@@ -484,8 +415,7 @@ mod tests {
         state.replace(unit, caller_body, None);
         assert!(
             state.owners.is_empty()
-                && state.values.is_empty()
-                && state.arity_keys.is_empty()
+                && state.candidates.is_empty()
                 && state.calls.is_empty()
                 && state.arity_calls.is_empty()
                 && state.caller_keys.is_empty()
@@ -521,6 +451,7 @@ mod tests {
             }
             let values = IndirectInputs {
                 values: vec![crate::semantic::indirect_lock::FunctionValue {
+                    creator: None,
                     target: None,
                     bit: 1,
                     span: Span::new(0, 1, 1, 1),

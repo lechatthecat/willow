@@ -36,13 +36,19 @@ pub(in crate::ai) fn canonicalize(result: &mut query_result::QueryResult) {
                 canonical(id);
             }
         }
-        if let Some(chain) = &mut fact.call_chain {
-            for id in chain.iter_mut() {
-                canonical(id);
-            }
-            chain.dedup();
-        }
     }
+    evidence::map_call_chains(
+        result
+            .effect_evidence
+            .iter_mut()
+            .flatten()
+            .chain(result.compiler_witnesses.iter_mut().flatten().flatten()),
+        |id| {
+            let mut id = id.to_owned();
+            canonical(&mut id);
+            Some(id)
+        },
+    );
     for cause in result.unknown_causes.iter_mut().flatten() {
         canonical(&mut cause.function);
     }

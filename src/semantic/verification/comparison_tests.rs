@@ -242,6 +242,7 @@ fn contract_comparison_merkle_work_scales() {
 }
 #[test]
 fn contract_proof_cache_reuse_and_invalidation() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     let source = "@pure fn g(x:i64)->i64 {return x;} @pure @verified fn f(x:i64)->i64 ensures result==x {return g(x);}";
     let mut cache = ProofCache::default();
     let p = parse(source);
@@ -293,6 +294,7 @@ fn contract_proof_cache_reuse_and_invalidation() {
 
 #[test]
 fn contract_proof_cache_shared_graph_work_scales() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     for n in [8, 16, 32] {
         let mut source = String::from("@pure fn helper(x:i64)->i64 {return x;}");
         for i in 0..n {
@@ -487,5 +489,18 @@ fn contract_comparison_undetermined_snapshot_regression() {
                 .uncertainty
                 .is_empty()
         );
+    }
+}
+
+#[test]
+fn contract_proof_cache_cannot_cross_invocations() {
+    let program = parse("@pure @verified fn id(x:i64)->i64 ensures result==x{return x;}");
+    let mut cache = ProofCache::default();
+    for expected in 1..=2 {
+        let result = verify_cached(&program, &options(), false, &mut cache);
+        assert_eq!(result.reports[0].status, Status::Proven);
+        assert_eq!(cache.hits, 0);
+        assert_eq!(cache.misses, expected);
+        assert!(result.smt.contains("(check-sat)"));
     }
 }

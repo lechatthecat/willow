@@ -1,6 +1,8 @@
 use super::*;
 use willow_compiler::ai::verify::semantic_diff::contracts::{self, Policy};
-use willow_compiler::ai::verify::semantic_diff::{Options, SemanticDiff, resolve_base, verify};
+use willow_compiler::ai::verify::semantic_diff::{
+    Format, Options, SemanticDiff, resolve_base, verify_rendered,
+};
 pub(super) struct VerifyEdit {
     options: Options,
     json: bool,
@@ -119,29 +121,37 @@ pub(super) fn run(parsed: Result<VerifyEdit>) -> Result<i32> {
     };
     // The parsed policy selects a concrete report type. Rendering never needs
     // to inspect its schema string, and neither report needs boxing or copying.
-    let (output, exit_code) = match policy {
-        Some(policy) => {
-            let report = contracts::verify(&options, &policy)
-                .unwrap_or_else(|error| contracts::incomplete(format!("{error:#}")));
-            let output = if json {
-                format!("{}\n", serde_json::to_string(&report)?)
-            } else if explain {
-                format!("{}\n", serde_json::to_string_pretty(&report)?)
-            } else {
-                report.human_summary()
-            };
-            (output, report.exit_code())
-        }
-        None => {
-            let report = verify(&options)
-                .unwrap_or_else(|error| SemanticDiff::incomplete(format!("{error:#}")));
-            let output = if json {
-                format!("{}\n", serde_json::to_string(&report)?)
-            } else {
-                report.human(explain)
-            };
-            (output, report.exit_code())
-        }
+    let format = if json {
+        Format::Json
+    } else if explain {
+        Format::Explain
+    } else {
+        Format::Text
+    };
+    let (output, exit_code) = match verify_rendered(&options, policy.as_ref(), format) {
+        Ok(result) => result,
+        Err(error) => match policy {
+            Some(_) => {
+                let report = contracts::incomplete(format!("{error:#}"));
+                let output = if json {
+                    format!("{}\n", serde_json::to_string(&report)?)
+                } else if explain {
+                    format!("{}\n", serde_json::to_string_pretty(&report)?)
+                } else {
+                    report.human_summary()
+                };
+                (output, report.exit_code())
+            }
+            None => {
+                let report = SemanticDiff::incomplete(format!("{error:#}"));
+                let output = if json {
+                    format!("{}\n", serde_json::to_string(&report)?)
+                } else {
+                    report.human(explain)
+                };
+                (output, report.exit_code())
+            }
+        },
     };
     use std::io::Write;
     if std::io::stdout()

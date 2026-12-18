@@ -93,6 +93,7 @@ fn inferred_loop_proof_perspectives() {
 
 #[test]
 fn inferred_loop_reports_cache_and_replay() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     let source = "@pure @verified fn f(a:FrozenArray<i64>)->i64 {for i in 0..3 {for v in a {} } for j in 0..2 variant 2-j {} return 0;}";
     let program = parse(source);
     let mut cache = ProofCache::default();

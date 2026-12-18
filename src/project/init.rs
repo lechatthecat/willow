@@ -168,6 +168,15 @@ pub fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
+    guarded_write(path, bytes, replace, || Ok(()))
+}
+/// Prepare and sync first. Keep the permit alive through the one rename.
+pub(crate) fn guarded_write<G>(
+    path: &Path,
+    bytes: &[u8],
+    replace: bool,
+    guard: impl FnOnce() -> Result<G>,
+) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().context("file has no parent")?;
@@ -194,6 +203,7 @@ fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
         }
         file.sync_all()?;
         drop(file);
+        let _permit = guard()?;
         if replace {
             fs::rename(&temp, path)?;
         } else {

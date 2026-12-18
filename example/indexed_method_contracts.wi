@@ -1,0 +1,24 @@
+// Contracts follow the resolved implementation, including inherited methods.
+interface Quiet {
+    @effects(no_io)
+    fn value(self) -> i64;
+}
+open class Base {
+    pub fn value(self) -> i64 { return 42; }
+}
+class Child extends Base implements Quiet {}
+
+// A default implementation keeps its interface source identity.
+interface Shape {
+    @effects(no_io)
+    fn flat(self) -> bool { return true; }
+}
+class Square implements Shape {}
+
+@effects(no_io)
+fn value() -> i64 { return new Child().value(); }
+
+fn main() {
+    println(value());
+    println(new Square().flat());
+}

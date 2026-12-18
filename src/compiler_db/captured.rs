@@ -4,7 +4,11 @@ use super::{
     tracked::{InputNode, QueryValue, ResultFingerprint},
 };
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
+use std::{
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 // This is a scoped candidate-filesystem transaction, shared by source reads,
 // module discovery and package resolution invoked through public compiler entry
@@ -72,6 +76,125 @@ impl Drop for SourceOverlay {
     }
 }
 
+// Optional handoff is synchronous on the serving thread. Scope its work
+// and file policy just like the overlay, so nested revalidation cannot silently
+// restart the deadline or wait for a writer to an obsolete source.
+thread_local! {
+    static PUBLICATION_END: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+// Tests expire the actual scoped deadline at a deterministic work item.
+// Count subsequent visits too, so checking only at install cannot pass.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static READER_VISITS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(crate) static DISCOVERY_VISITS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn expire_on_visit(
+    visits: &'static std::thread::LocalKey<std::cell::Cell<Option<usize>>>,
+) {
+    if let Some(count) = visits.get() {
+        visits.set(Some(count + 1));
+        if count + 1 == 8 {
+            PUBLICATION_END.set(Some(Instant::now()));
+        }
+    }
+}
+pub(crate) struct PublicationReads(Option<Instant>, std::marker::PhantomData<*mut ()>);
+impl PublicationReads {
+    // Optional exchange may decline a large input. Foreground compiler
+    // requests still capture and validate the complete configuration.
+    pub(crate) const CONFIG_LIMIT: usize = 64 * 1024;
+    pub(crate) const SOURCE_LIMIT: u64 = 4 * 1024 * 1024;
+    pub(crate) fn active() -> bool {
+        PUBLICATION_END.get().is_some()
+    }
+
+    /// Bound work before allocating or hashing the next serialized fragment.
+    /// The sink is an incremental digest, a record buffer or a byte counter.
+    pub(crate) fn serialize(
+        value: &impl serde::Serialize,
+        remaining: &mut usize,
+        sink: impl FnMut(&[u8]),
+    ) -> Result<()> {
+        struct Limited<'a, F>(&'a mut usize, F);
+        impl<F: FnMut(&[u8])> io::Write for Limited<'_, F> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                *self.0 = self
+                    .0
+                    .checked_sub(bytes.len())
+                    .ok_or_else(|| io::Error::other("oversized publication input"))?;
+                for chunk in bytes.chunks(16 * 1024) {
+                    PublicationReads::check()?;
+                    (self.1)(chunk);
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        Self::check()?;
+        serde_json::to_writer(Limited(remaining, sink), value)?;
+        Self::check()?;
+        Ok(())
+    }
+
+    pub(crate) fn enter(end: Instant) -> Self {
+        let previous = PUBLICATION_END.get();
+        PUBLICATION_END.set(Some(previous.map_or(end, |old| old.min(end))));
+        Self(previous, std::marker::PhantomData)
+    }
+    pub(crate) fn check() -> io::Result<()> {
+        if PUBLICATION_END
+            .get()
+            .is_some_and(|end| Instant::now() >= end)
+        {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+}
+impl Drop for PublicationReads {
+    fn drop(&mut self) {
+        PUBLICATION_END.set(self.0);
+    }
+}
+
+fn read_publication(path: &Path) -> io::Result<Vec<u8>> {
+    PublicationReads::check()?;
+    let (file, meta) = crate::regular_file::open(path)?;
+    if meta.len() > PublicationReads::SOURCE_LIMIT {
+        return Err(io::Error::other("oversized publication source"));
+    }
+    read_exact_input(file, meta.len())
+}
+
+fn read_exact_input(file: std::fs::File, length: u64) -> io::Result<Vec<u8>> {
+    let mut file = file.take(length.saturating_add(1));
+    let mut bytes = Vec::with_capacity(length.min(64 * 1024) as usize);
+    let mut buf = [0; 16 * 1024];
+    loop {
+        PublicationReads::check()?;
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            if bytes.len() as u64 != length {
+                return Err(io::Error::other("file changed during input capture"));
+            }
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(&buf[..n]);
+    }
+}
+
+pub(crate) fn read_source(path: &Path) -> io::Result<String> {
+    if PUBLICATION_END.get().is_some() {
+        return String::from_utf8(read_publication(path)?)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+    }
+    crate::diagnostics::source_encoding::read(path)
+}
+
 pub(crate) struct FileInput {
     pub path: PathBuf,
     pub source: String,
@@ -80,10 +203,30 @@ pub(crate) struct FileInput {
 thread_local! {
     static LIMITED_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+fn configuration_input(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    PublicationReads::check()?;
+    let (file, meta) = crate::regular_file::open_input(path)?;
+    if meta.len() > limit as u64 {
+        return Err(io::Error::other(
+            "configuration exceeds cache admission budget",
+        ));
+    }
+    let bytes = read_exact_input(file, meta.len())?;
+    #[cfg(test)]
+    LIMITED_READ_BYTES.set(bytes.len());
+    Ok(bytes)
+}
+
 fn read_limited_bytes(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
+    // Avoid opening a known device or signalling a pipe peer during
+    // speculative inspection. The nonblocking handle check is still
+    // mandatory because the path may be substituted after this test.
+    if !path.symlink_metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular source"));
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    crate::regular_file::open(path)?
+        .0
         .take((limit as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
     #[cfg(test)]
@@ -105,6 +248,14 @@ impl FileInput {
     /// the resolver spools this exact value for later semantic reads.
     pub(crate) fn read(path: PathBuf) -> std::io::Result<Self> {
         Self::read_with_limit(path, None)
+    }
+    /// The old inventory may name files no longer used by this program.
+    pub(crate) fn read_optional(path: PathBuf) -> io::Result<Self> {
+        if PUBLICATION_END.get().is_some() {
+            Self::read(path)
+        } else {
+            Self::read_limited(path, usize::MAX)
+        }
     }
     pub(crate) fn read_limited(path: PathBuf, limit: usize) -> std::io::Result<Self> {
         Self::read_with_limit(path, Some(limit))
@@ -132,7 +283,7 @@ impl FileInput {
         let source = match overlaid {
             Some(source) => source,
             None => match limit {
-                None => crate::diagnostics::source_encoding::read(&path)?,
+                None => read_source(&path)?,
                 Some(limit) => {
                     let bytes = read_limited_bytes(&path, limit)?;
                     String::from_utf8(bytes).map_err(|error| {
@@ -141,6 +292,8 @@ impl FileInput {
                 }
             },
         };
+        crate::query_stats::source_inspected(source.len());
+        super::persistent::completed::record_source(&path, &source);
         Ok(Self { path, source })
     }
 }
@@ -168,6 +321,12 @@ pub(crate) fn configuration_with_limit(
 ) -> Result<Vec<(InputNode, QueryValue)>> {
     super::tracked::assert_frozen_read();
     use serde_json::json;
+    PublicationReads::check()?;
+    let publication = PublicationReads::active();
+    let mut remaining = limit.unwrap_or(usize::MAX);
+    if publication {
+        remaining = remaining.min(PublicationReads::CONFIG_LIMIT);
+    }
     let options = &inputs.options;
     let mut values = vec![
         (InputNode::Entry, json!([entry, inputs.project_root])),
@@ -209,6 +368,26 @@ pub(crate) fn configuration_with_limit(
     ];
     let mut graph_entries = Vec::new();
     if let Some(graph) = &inputs.package_graph {
+        // Bound the graph before making JSON copies or sorting dependency
+        // keys. Charge repeated references, including their target identities.
+        if publication {
+            let mut budget = remaining;
+            for package in &graph.packages {
+                PublicationReads::serialize(
+                    &(&package.identity, &package.root, &package.checksum),
+                    &mut budget,
+                    |_| {},
+                )?;
+                for dep in &package.dependencies {
+                    let target = graph.get(dep.package).context("missing dependency")?;
+                    PublicationReads::serialize(
+                        &(&dep.alias, &dep.selector, &target.identity),
+                        &mut budget,
+                        |_| {},
+                    )?;
+                }
+            }
+        }
         for package in &graph.packages {
             let mut dependencies = package
                 .dependencies
@@ -241,7 +420,7 @@ pub(crate) fn configuration_with_limit(
         .into_iter()
         .map(|(node, v)| Ok((node, bytes(serde_json::to_vec(&v)?))))
         .collect::<Result<Vec<_>>>()?;
-    let mut remaining = limit.unwrap_or(usize::MAX);
+    PublicationReads::check()?;
     for (_, value) in &result {
         remaining = remaining
             .checked_sub(value.get::<Vec<u8>>().len())
@@ -261,8 +440,12 @@ pub(crate) fn configuration_with_limit(
         )
         .collect();
     for root in roots {
-        if let Some(digest) =
-            crate::toolchain::rust_bridge_build::review::source_input_fingerprint(&root)?
+        PublicationReads::check()?;
+        // A bridge review entails a separate source walk. Optional handoff
+        // declines that configuration when reading its record below.
+        if PUBLICATION_END.get().is_none()
+            && let Some(digest) =
+                crate::toolchain::rust_bridge_build::review::source_input_fingerprint(&root)?
         {
             remaining = remaining
                 .checked_sub(digest.len())
@@ -279,12 +462,15 @@ pub(crate) fn configuration_with_limit(
             (".willow/rust/Cargo.lock", false),
         ] {
             let path = root.join(name);
-            let read = match limit {
-                Some(_) => read_limited_bytes(&path, remaining.saturating_sub(1)),
-                None => std::fs::read(&path),
-            };
+            let read = configuration_input(&path, remaining.saturating_sub(1));
             let captured = match read {
-                Ok(bytes) => Some(bytes),
+                Ok(bytes) => {
+                    anyhow::ensure!(
+                        PUBLICATION_END.get().is_none() || name != "rust-review.toml",
+                        "review inputs require local compilation"
+                    );
+                    Some(bytes)
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.into()),
             };
@@ -304,6 +490,7 @@ pub(crate) fn configuration_with_limit(
             result.push((node, bytes(encoded)));
         }
     }
+    PublicationReads::check()?;
     Ok(result)
 }
 
@@ -311,6 +498,66 @@ pub(crate) fn configuration_with_limit(
 mod tests {
     use super::*;
     use crate::compiler_db::tracked::TrackedQueryTable;
+
+    #[test]
+    fn publication_reads_preserve_the_earliest_deadline_and_restore_foreground_reads() {
+        let path =
+            std::env::temp_dir().join(format!("willow-publication-reads-{}", std::process::id()));
+        let source = "x".repeat(64 * 1024 + 1);
+        std::fs::write(&path, &source).unwrap();
+        let end = Instant::now() + std::time::Duration::from_secs(60);
+        {
+            let _live = PublicationReads::enter(end);
+            assert_eq!(read_source(&path).unwrap(), source);
+            let _expired = PublicationReads::enter(Instant::now());
+            let _nested = PublicationReads::enter(end);
+            assert_eq!(
+                read_source(&path).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            assert_eq!(
+                FileInput::read_optional(path.clone()).err().unwrap().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        assert_eq!(read_source(&path).unwrap(), source);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn publication_configuration_declines_oversize_before_reading_and_stops_hashing() {
+        let root =
+            std::env::temp_dir().join(format!("willow-config-transfer-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let lock = root.join("project.lock");
+        let inputs = CompilerInputs::native(crate::CompilerOptions::debug(), root.clone());
+        let capture = || configuration(&inputs, &root.join("main.wi"), Some(&root));
+        let live = PublicationReads::enter(Instant::now() + std::time::Duration::from_secs(60));
+        for size in [1, 8, 64] {
+            std::fs::File::create(&lock)
+                .unwrap()
+                .set_len(size * 1024 * 1024)
+                .unwrap();
+            LIMITED_READ_BYTES.set(0);
+            assert!(capture().is_err());
+            assert_eq!(LIMITED_READ_BYTES.get(), 0);
+        }
+        std::fs::write(&lock, "small").unwrap();
+        capture().unwrap();
+        assert_eq!(LIMITED_READ_BYTES.get(), 5);
+        let mut written = 0;
+        let mut expired = None;
+        let mut budget = PublicationReads::CONFIG_LIMIT;
+        let result = PublicationReads::serialize(&vec![1u8; 4096], &mut budget, |bytes| {
+            written += bytes.len();
+            expired = Some(PublicationReads::enter(Instant::now()));
+        });
+        assert!(result.is_err());
+        assert!(written > 0 && written < 4096);
+        drop(expired);
+        drop(live);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn cache_configuration_limits_reads_and_preserves_identity() {

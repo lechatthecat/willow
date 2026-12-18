@@ -24,6 +24,12 @@ pub(crate) enum Counter {
 #[derive(Default)]
 struct Stats {
     counts: [usize; 8],
+    source_reads: usize,
+    source_bytes: usize,
+    artifact_read: u64,
+    artifact_written: u64,
+    declaration_records: usize,
+    analysis_bodies: usize,
     hydrates: usize,
     // File IDs are dense and session-local, including entry file zero. Keeping
     // an indexed vector gives O(1) updates and O(units) ordered reporting.
@@ -46,8 +52,14 @@ impl Stats {
         ] = self.counts;
         let [ast, checker, declared, lir] = self.peaks;
         let mut line = format!(
-            "[query-stats] hydrates={} type_checkers={checkers} nonpreemptible_helpers={helpers} class_layouts={layouts} class_vslots={vslots} effect_solves={solves} effect_io_solves={io_solves} effect_inventory={effect_inventory} effect_edges={effect_edges} peak_ast={ast} peak_checker={checker} peak_declared={declared} peak_lir={lir} hydrates_by_file=",
+            "[query-stats] source_reads={} source_bytes={} declaration_records={} analysis_bodies={} hydrates={} type_checkers={checkers} nonpreemptible_helpers={helpers} class_layouts={layouts} class_vslots={vslots} effect_solves={solves} effect_io_solves={io_solves} effect_inventory={effect_inventory} effect_edges={effect_edges} peak_ast={ast} peak_checker={checker} peak_declared={declared} peak_lir={lir} artifact_read={} artifact_written={} hydrates_by_file=",
+            self.source_reads,
+            self.source_bytes,
+            self.declaration_records,
+            self.analysis_bodies,
             self.hydrates,
+            self.artifact_read,
+            self.artifact_written,
         );
         let mut separator = "";
         for (file, count) in self.hydrates_by_file.iter().enumerate() {
@@ -73,9 +85,9 @@ impl Stats {
             )
             .expect("formatting into a String cannot fail");
             if *name == "incremental" {
-                write!(line, " validations={} green_validations={} recomputations={} green_after_recompute={} changed_results={} dependency_reads={} dependency_edges={} durability_shortcuts={}",
+                write!(line, " validations={} green_validations={} recomputations={} green_after_recompute={} changed_results={} dependency_reads={} dependency_edges={} durability_shortcuts={} invalidation_nodes={} invalidation_edges={}",
                     query.validations, query.green_validations, query.recomputations, query.green_after_recompute,
-                    query.changed_results, query.dependency_reads, query.dependency_edges, query.durability_shortcuts).expect("formatting into a String cannot fail");
+                    query.changed_results, query.dependency_reads, query.dependency_edges, query.durability_shortcuts, query.invalidation_nodes, query.invalidation_edges).expect("formatting into a String cannot fail");
             }
         }
         line
@@ -86,6 +98,31 @@ thread_local! {
     static TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ACTIVE: RefCell<Option<Stats>> = const { RefCell::new(None) };
+    static OUTPUT: RefCell<Option<Box<dyn std::io::Write>>> = const { RefCell::new(None) };
+}
+
+/// An owner forwards instrumentation to the requesting client, not to whichever
+/// process happened to start it. This does not enable otherwise disabled logs.
+pub(crate) struct Output(Option<Box<dyn std::io::Write>>);
+impl Output {
+    pub(crate) fn enter(writer: impl std::io::Write + 'static) -> Self {
+        Self(OUTPUT.replace(Some(Box::new(writer))))
+    }
+}
+impl Drop for Output {
+    fn drop(&mut self) {
+        OUTPUT.replace(self.0.take());
+    }
+}
+fn output(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    OUTPUT.with_borrow_mut(|sink| {
+        if let Some(sink) = sink {
+            let _ = writeln!(sink, "{line}");
+        } else {
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
+        }
+    });
 }
 
 pub(crate) struct Session {
@@ -149,6 +186,12 @@ pub(crate) fn merge_worker(worker: WorkerStats) {
         return;
     };
     record(|stats| {
+        stats.source_reads += worker.source_reads;
+        stats.source_bytes += worker.source_bytes;
+        stats.artifact_read += worker.artifact_read;
+        stats.artifact_written += worker.artifact_written;
+        stats.declaration_records += worker.declaration_records;
+        stats.analysis_bodies += worker.analysis_bodies;
         for (left, right) in stats.counts.iter_mut().zip(worker.counts) {
             *left += right;
         }
@@ -172,7 +215,7 @@ impl Drop for Session {
         if self.emit
             && let Some(stats) = finished
         {
-            eprintln!("{}", stats.report());
+            output(format_args!("{}", stats.report()));
         }
     }
 }
@@ -199,6 +242,19 @@ pub(crate) fn add(counter: Counter, count: usize) {
     record(|stats| stats.counts[counter as usize] += count);
 }
 
+#[cfg(test)]
+pub(crate) fn frontend_work() -> (usize, usize, usize) {
+    ACTIVE.with_borrow(|active| {
+        active.as_ref().map_or((0, 0, 0), |stats| {
+            (
+                stats.declaration_records,
+                stats.analysis_bodies,
+                stats.hydrates,
+            )
+        })
+    })
+}
+
 pub(crate) fn hydrate(file: FileId) {
     record(|stats| {
         stats.hydrates += 1;
@@ -222,7 +278,7 @@ pub(crate) fn peaks(peaks: [usize; 4]) {
 /// printing lives here so compiler queries stay free of output.
 pub(crate) fn query_cache(message: impl FnOnce() -> String) {
     if *crate::diagnostic_settings::QUERY_CACHE_STATS {
-        eprintln!("willow-query-cache {}", message());
+        output(format_args!("willow-query-cache {}", message()));
     }
 }
 
@@ -273,6 +329,25 @@ pub(crate) fn query_exit(
     }
 }
 
+/// Logical record bytes, including reads satisfied by a pack's bounded windows.
+pub(crate) fn artifact_io(read: u64, written: u64) {
+    record(|stats| {
+        stats.artifact_read += read;
+        stats.artifact_written += written;
+    });
+}
+
+pub(crate) fn declarations_materialized(count: usize) {
+    record(|stats| stats.declaration_records += count);
+}
+
+pub(crate) fn source_inspected(bytes: usize) {
+    record(|stats| {
+        stats.source_reads += 1;
+        stats.source_bytes += bytes;
+    });
+}
+
 pub(crate) fn tracked_counts(
     before: crate::compiler_db::tracked::TrackedStats,
     after: crate::compiler_db::tracked::TrackedStats,
@@ -280,6 +355,10 @@ pub(crate) fn tracked_counts(
     record(|stats| {
         let q = stats.queries.entry("incremental").or_default();
         q.validations += after.validated - before.validated;
+        q.invalidation_nodes +=
+            after.invalidation_nodes_visited - before.invalidation_nodes_visited;
+        q.invalidation_edges +=
+            after.invalidation_edges_visited - before.invalidation_edges_visited;
         q.green_validations += after.green_validations - before.green_validations;
         q.recomputations += after.recomputed - before.recomputed;
         q.green_after_recompute += after.green_after_recompute - before.green_after_recompute;
@@ -295,31 +374,33 @@ pub(crate) fn tracked_event(
     event: &str,
     revision: u64,
 ) {
-    use std::io::Write as _;
     if LOG.with(|log| log.get()) {
         trace(format_args!("{event} revision={revision} {node:?}"));
     }
     if TRACE.with(|trace| trace.get()) {
         let record =
             serde_json::json!({"event": event, "revision": revision, "query": format!("{node:?}")});
-        let _ = writeln!(std::io::stderr().lock(), "{record}");
+        output(format_args!("{record}"));
     }
 }
 
 fn trace(message: std::fmt::Arguments<'_>) {
     // A closed stderr must not panic while an evaluator is unwinding.
-    use std::io::Write as _;
-    let _ = writeln!(std::io::stderr().lock(), "[query-log] {message}");
+    output(format_args!("[query-log] {message}"));
 }
 
 /// Separate verification reporting work from compiler cache/front-end work.
 pub(crate) fn verification_phase(phase: &str, start: std::time::Instant) {
     if *crate::diagnostic_settings::QUERY_CACHE_STATS {
-        eprintln!(
+        output(format_args!(
             "willow-verification-phase {}",
             serde_json::json!({"phase": phase, "elapsed_us": start.elapsed().as_micros()})
-        );
+        ));
     }
+}
+
+pub(crate) fn analysis_body() {
+    record(|stats| stats.analysis_bodies += 1);
 }
 
 #[cfg(test)]

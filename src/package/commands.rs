@@ -131,7 +131,7 @@ pub fn mutate_packages_report(
     };
     let mut source = PathSource::open(root, false)?;
     let manifest_path = source.root.join("project.toml");
-    let before = std::fs::read_to_string(&manifest_path)?;
+    let before = crate::regular_file::read_text(&manifest_path)?;
     let lock_path = source.root.join("project.lock");
     let lock_before = read_optional(&lock_path)?;
     let mut doc: DocumentMut = before.parse()?;
@@ -468,7 +468,7 @@ pub(crate) fn render_manifest(doc: &DocumentMut, original: &str) -> String {
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>> {
-    match std::fs::read_to_string(path) {
+    match crate::regular_file::read_text(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),

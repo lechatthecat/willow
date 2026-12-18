@@ -402,6 +402,37 @@ fn type_parameter_position_miss_never_mislabels_identifiers() {
 }
 
 #[test]
+fn cached_effects_locations_use_guarded_entry_and_verify_revision() {
+    let path = "/virtual/entry.wi";
+    let text = "fn main() {}";
+    let mut snapshot = Snapshot {
+        edit_context: None,
+        version: 1,
+        compiler: storage::compiler_stamp(),
+        compatibility: String::new(),
+        workspace: "/virtual".into(),
+        revision: String::new(),
+        sources: BTreeMap::from([(path.into(), hash(text))]),
+        semantic: Default::default(),
+        functions: vec![],
+    };
+    snapshot.revision = snapshot.digest().unwrap();
+    let mut session = DirectSession::new(snapshot).unwrap();
+    session.bind_cached_entry(crate::diagnostics::SourceMap::new(path, "changed"));
+    assert!(
+        session
+            .source(path)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("stale")
+    );
+    session.bind_cached_entry(crate::diagnostics::SourceMap::new(path, text));
+    assert_eq!(session.source(path).unwrap().position(3).unwrap(), (1, 4));
+    assert_eq!(session.source(path).unwrap().position(4).unwrap(), (1, 5));
+}
+
+#[test]
 fn bundled_source_locations_use_embedded_bytes_and_verify_hash() {
     let path = "<std>/collections.wi";
     let mut snapshot = Snapshot {

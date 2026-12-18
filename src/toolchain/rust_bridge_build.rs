@@ -271,7 +271,7 @@ fn resolution_changes(
     project: ProjectManifest,
 ) -> Result<Vec<crate::workspace_transaction::FileChange>> {
     use crate::workspace_transaction::{FileChange, read_optional};
-    let bytes = fs::read(directory.join("Cargo.lock"))?;
+    let bytes = crate::regular_file::read_input(&directory.join("Cargo.lock"))?;
     let _: toml::Table = toml::from_str(std::str::from_utf8(&bytes)?)?;
     anyhow::ensure!(
         hash_source_bytes(&bytes) == resolution.cargo_lock_hash,
@@ -384,7 +384,7 @@ fn prepare_bridge_lock(
             fs::remove_file(&cached_lock)?;
         }
     } else {
-        match fs::read(&persisted) {
+        match crate::regular_file::read_input(&persisted) {
             Ok(bytes) => write_changed(&cached_lock, &bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if cached_lock.exists() {
@@ -1077,9 +1077,13 @@ fn run(command: &mut Command) -> Result<Output> {
 }
 
 fn write_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    if fs::read(path).ok().as_deref() != Some(bytes) {
-        fs::write(path, bytes)?;
+    match crate::regular_file::read_input(path) {
+        Ok(current) if current == bytes => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
+    fs::write(path, bytes)?;
     Ok(())
 }
 
@@ -1157,7 +1161,7 @@ pub(crate) fn hash_source_bytes(bytes: &[u8]) -> String {
 /// Hash of a text file with each CRLF read as LF, so a Windows checkout of a
 /// committed `Cargo.lock` keeps the fingerprint recorded in `project.lock`.
 fn hash_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
+    let (mut file, _) = crate::regular_file::open_input(path)?;
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 8192];
     // A `\r` at the end of one read may pair with a `\n` in the next.

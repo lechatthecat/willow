@@ -246,6 +246,7 @@ fn assert_string_case(name: &str, source: &str, expected: Status) {
 
 #[test]
 fn verified_string_comparison_cache_and_replay() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     let source = r#"@pure @verified fn f(s:String)->String ensures result==s {return s;}"#;
     let program = parse(source);
     let mut cache = ProofCache::default();

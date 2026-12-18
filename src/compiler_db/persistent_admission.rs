@@ -14,6 +14,9 @@ pub(crate) struct SourceFingerprint {
 }
 
 impl SourceFingerprint {
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        self.source
+    }
     pub(crate) fn matches_fingerprint(&self, fingerprint: [u8; 32]) -> bool {
         self.source == fingerprint
     }
@@ -73,8 +76,8 @@ impl SyntaxQueries {
                     path: path.clone(),
                     file: source.file,
                     source: hash(source.text.as_bytes()),
-                    declarations: hash(&parsed.declarations.bytes),
-                    imports: hash(&parsed.imports.bytes),
+                    declarations: hash(&parsed.declarations.bytes.decode()?),
+                    imports: hash(&parsed.imports.bytes.decode()?),
                     template_owners: parsed
                         .owners
                         .iter()
@@ -89,15 +92,15 @@ impl SyntaxQueries {
                         .iter()
                         .map(|(owner, (signature, body))| {
                             let mut digest = Sha256::new();
-                            digest.update(&signature.bytes);
-                            digest.update(&body.bytes);
-                            (
+                            digest.update(&signature.bytes.decode()?);
+                            digest.update(&body.bytes.decode()?);
+                            Ok((
                                 owner.wire_key().to_owned(),
                                 digest.finalize().into(),
                                 signature.bytes.len() + body.bytes.len(),
-                            )
+                            ))
                         })
-                        .collect(),
+                        .collect::<Result<_>>()?,
                 })
             })
             .collect()

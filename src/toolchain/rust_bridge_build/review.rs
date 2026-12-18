@@ -15,7 +15,7 @@ struct Review {
 
 pub fn recorded(root: &Path) -> Result<Option<String>> {
     let path = root.join(RECORD);
-    match fs::read_to_string(&path) {
+    match crate::regular_file::read_text(&path) {
         Ok(source) => {
             let review: Review = toml::from_str(&source).context("invalid rust-review.toml")?;
             anyhow::ensure!(

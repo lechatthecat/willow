@@ -606,8 +606,8 @@ fn worker() -> Result<()> {
             metadata: build.metadata,
             direct_dependencies: build.direct_dependencies,
             resolution: build.resolution,
-            lock: fs::read(build.directory.join("Cargo.lock"))?,
-            manifest: fs::read(build.directory.join("Cargo.toml"))?,
+            lock: crate::regular_file::read_input(&build.directory.join("Cargo.lock"))?,
+            manifest: crate::regular_file::read_input(&build.directory.join("Cargo.toml"))?,
             archive_len: archive
                 .as_ref()
                 .map(|f| f.metadata().map(|m| m.len()))

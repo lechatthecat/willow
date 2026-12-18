@@ -4,10 +4,16 @@
 use crate::diagnostics::{FileId, Span};
 use serde::{Serialize, ser::*};
 
+#[derive(Clone, Copy)]
+pub(super) enum Ids<'a> {
+    Keep,
+    Erase,
+    Rebind(&'a dyn Fn(&'static str, u64) -> u64),
+}
 pub(super) struct Mapped<'a, T: ?Sized> {
     pub value: &'a T,
     pub map: &'a dyn Fn(Span) -> Option<Span>,
-    pub erase_ids: bool,
+    pub ids: Ids<'a>,
     pub tag_spans: bool,
 }
 impl<T: ?Sized + Serialize> Serialize for Mapped<'_, T> {
@@ -15,7 +21,7 @@ impl<T: ?Sized + Serialize> Serialize for Mapped<'_, T> {
         self.value.serialize(Transform {
             inner,
             map: self.map,
-            erase_ids: self.erase_ids,
+            ids: self.ids,
             tag_spans: self.tag_spans,
         })
     }
@@ -23,13 +29,13 @@ impl<T: ?Sized + Serialize> Serialize for Mapped<'_, T> {
 struct Transform<'a, S> {
     inner: S,
     map: &'a dyn Fn(Span) -> Option<Span>,
-    erase_ids: bool,
+    ids: Ids<'a>,
     tag_spans: bool,
 }
 struct Compound<'a, S> {
     inner: S,
     map: &'a dyn Fn(Span) -> Option<Span>,
-    erase_ids: bool,
+    ids: Ids<'a>,
     tag_spans: bool,
 }
 enum Struct<'a, S: Serializer> {
@@ -120,7 +126,7 @@ impl<'a, S: Serializer> Serializer for Transform<'a, S> {
         self.inner.serialize_some(&Mapped {
             value: v,
             map: self.map,
-            erase_ids: self.erase_ids,
+            ids: self.ids,
             tag_spans: self.tag_spans,
         })
     }
@@ -129,12 +135,21 @@ impl<'a, S: Serializer> Serializer for Transform<'a, S> {
         name: &'static str,
         v: &T,
     ) -> Result<Self::Ok, Self::Error> {
-        if self.erase_ids
+        if !matches!(self.ids, Ids::Keep)
             && matches!(
                 name,
                 "willow::parser::ExprId" | "willow::parser::BodyId" | "willow::parser::PatternId"
             )
         {
+            if let Ids::Rebind(rebind) = self.ids {
+                let raw = serde_json::to_value(v)
+                    .map_err(S::Error::custom)?
+                    .as_u64()
+                    .ok_or_else(|| S::Error::custom("invalid syntax identity"))?;
+                return self
+                    .inner
+                    .serialize_newtype_struct(name, &rebind(name, raw));
+            }
             return self.inner.serialize_unit();
         }
         self.inner.serialize_newtype_struct(
@@ -142,7 +157,7 @@ impl<'a, S: Serializer> Serializer for Transform<'a, S> {
             &Mapped {
                 value: v,
                 map: self.map,
-                erase_ids: self.erase_ids,
+                ids: self.ids,
                 tag_spans: self.tag_spans,
             },
         )
@@ -161,7 +176,7 @@ impl<'a, S: Serializer> Serializer for Transform<'a, S> {
             &Mapped {
                 value: v,
                 map: self.map,
-                erase_ids: self.erase_ids,
+                ids: self.ids,
                 tag_spans: self.tag_spans,
             },
         )
@@ -170,7 +185,7 @@ impl<'a, S: Serializer> Serializer for Transform<'a, S> {
         Ok(Compound {
             inner: self.inner.serialize_seq(len)?,
             map: self.map,
-            erase_ids: self.erase_ids,
+            ids: self.ids,
             tag_spans: self.tag_spans,
         })
     }
@@ -178,7 +193,7 @@ impl<'a, S: Serializer> Serializer for Transform<'a, S> {
         Ok(Compound {
             inner: self.inner.serialize_tuple(len)?,
             map: self.map,
-            erase_ids: self.erase_ids,
+            ids: self.ids,
             tag_spans: self.tag_spans,
         })
     }
@@ -190,7 +205,7 @@ impl<'a, S: Serializer> Serializer for Transform<'a, S> {
         Ok(Compound {
             inner: self.inner.serialize_tuple_struct(name, len)?,
             map: self.map,
-            erase_ids: self.erase_ids,
+            ids: self.ids,
             tag_spans: self.tag_spans,
         })
     }
@@ -206,7 +221,7 @@ impl<'a, S: Serializer> Serializer for Transform<'a, S> {
                 .inner
                 .serialize_tuple_variant(name, index, variant, len)?,
             map: self.map,
-            erase_ids: self.erase_ids,
+            ids: self.ids,
             tag_spans: self.tag_spans,
         })
     }
@@ -214,7 +229,7 @@ impl<'a, S: Serializer> Serializer for Transform<'a, S> {
         Ok(Compound {
             inner: self.inner.serialize_map(len)?,
             map: self.map,
-            erase_ids: self.erase_ids,
+            ids: self.ids,
             tag_spans: self.tag_spans,
         })
     }
@@ -230,7 +245,7 @@ impl<'a, S: Serializer> Serializer for Transform<'a, S> {
                 .inner
                 .serialize_struct_variant(name, index, variant, len)?,
             map: self.map,
-            erase_ids: self.erase_ids,
+            ids: self.ids,
             tag_spans: self.tag_spans,
         })
     }
@@ -250,7 +265,7 @@ impl<'a, S: Serializer> Serializer for Transform<'a, S> {
             Ok(Struct::Normal(Compound {
                 inner: self.inner.serialize_struct(name, len)?,
                 map: self.map,
-                erase_ids: self.erase_ids,
+                ids: self.ids,
                 tag_spans: self.tag_spans,
             }))
         }
@@ -263,7 +278,7 @@ impl<S: SerializeSeq> SerializeSeq for Compound<'_, S> {
         self.inner.serialize_element(&Mapped {
             value: v,
             map: self.map,
-            erase_ids: self.erase_ids,
+            ids: self.ids,
             tag_spans: self.tag_spans,
         })
     }
@@ -278,7 +293,7 @@ impl<S: SerializeTuple> SerializeTuple for Compound<'_, S> {
         self.inner.serialize_element(&Mapped {
             value: v,
             map: self.map,
-            erase_ids: self.erase_ids,
+            ids: self.ids,
             tag_spans: self.tag_spans,
         })
     }
@@ -293,7 +308,7 @@ impl<S: SerializeTupleStruct> SerializeTupleStruct for Compound<'_, S> {
         self.inner.serialize_field(&Mapped {
             value: v,
             map: self.map,
-            erase_ids: self.erase_ids,
+            ids: self.ids,
             tag_spans: self.tag_spans,
         })
     }
@@ -308,7 +323,7 @@ impl<S: SerializeTupleVariant> SerializeTupleVariant for Compound<'_, S> {
         self.inner.serialize_field(&Mapped {
             value: v,
             map: self.map,
-            erase_ids: self.erase_ids,
+            ids: self.ids,
             tag_spans: self.tag_spans,
         })
     }
@@ -323,7 +338,10 @@ impl<S: SerializeMap> SerializeMap for Compound<'_, S> {
         self.inner.serialize_key(&Mapped {
             value: v,
             map: self.map,
-            erase_ids: false,
+            ids: match self.ids {
+                Ids::Erase => Ids::Keep,
+                other => other,
+            },
             tag_spans: self.tag_spans,
         })
     }
@@ -331,7 +349,7 @@ impl<S: SerializeMap> SerializeMap for Compound<'_, S> {
         self.inner.serialize_value(&Mapped {
             value: v,
             map: self.map,
-            erase_ids: self.erase_ids,
+            ids: self.ids,
             tag_spans: self.tag_spans,
         })
     }
@@ -352,7 +370,7 @@ impl<S: SerializeStructVariant> SerializeStructVariant for Compound<'_, S> {
             &Mapped {
                 value: v,
                 map: self.map,
-                erase_ids: self.erase_ids,
+                ids: self.ids,
                 tag_spans: self.tag_spans,
             },
         )
@@ -375,7 +393,7 @@ impl<S: Serializer> SerializeStruct for Struct<'_, S> {
                 &Mapped {
                     value: v,
                     map: c.map,
-                    erase_ids: c.erase_ids,
+                    ids: c.ids,
                     tag_spans: c.tag_spans,
                 },
             ),

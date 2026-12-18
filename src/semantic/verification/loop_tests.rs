@@ -302,6 +302,7 @@ fn verified_loop_call_boundaries() {
 
 #[test]
 fn verified_loop_determinism_cache_and_replay() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     let source = countdown("x=x-1;", "invariant x>=0 variant x", "result==0");
     let a = prove(&source);
     let b = prove(&source);

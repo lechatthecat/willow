@@ -1,33 +1,52 @@
 use super::*;
 use std::io::Read;
 
+static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 pub(super) fn compiler_stamp() -> String {
-    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    STAMP.get_or_init(compute_compiler_stamp).clone()
+    STAMP
+        .get_or_init(|| {
+            compute_compiler_stamp()
+                .unwrap_or_else(|_| format!("unavailable:{}", std::process::id()))
+        })
+        .clone()
 }
 
-fn compute_compiler_stamp() -> String {
-    // Artifact identity, rather than the unchanged package version, is the
-    // compatibility authority. Read in bounded chunks; never retain a binary.
-    let digest = (|| -> Result<String> {
-        let mut file = std::fs::File::open(std::env::current_exe()?)?;
-        let mut hasher = Sha256::new();
-        let mut buffer = [0; 65536];
-        loop {
-            let n = file.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buffer[..n]);
+// A timed-out handoff must not poison the compiler identity used later by
+// ordinary analysis. Only a complete digest may initialize the shared stamp.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn live_compiler_stamp() -> Result<String> {
+    if STAMP.get().is_none() {
+        let stamp = compute_compiler_stamp()?;
+        let _ = STAMP.set(stamp);
+    }
+    let stamp = compiler_stamp();
+    ensure!(
+        !stamp.starts_with("unavailable:"),
+        "missing compiler identity"
+    );
+    Ok(stamp)
+}
+
+fn compute_compiler_stamp() -> Result<String> {
+    // Persistent data always uses the complete executable digest.
+    let mut file = std::fs::File::open(std::env::current_exe()?)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        #[cfg(not(target_os = "linux"))]
+        crate::compiler_db::captured::PublicationReads::check()?;
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
         }
-        Ok(format!(
-            "{}:{:x}",
-            env!("CARGO_PKG_VERSION"),
-            crate::hex::Hex(&hasher.finalize())
-        ))
-    })();
-    // Failure cannot yield a portable compatibility promise.
-    digest.unwrap_or_else(|_| format!("unavailable:{}", std::process::id()))
+        hasher.update(&buffer[..n]);
+    }
+    Ok(format!(
+        "{}:{:x}",
+        env!("CARGO_PKG_VERSION"),
+        crate::hex::Hex(&hasher.finalize())
+    ))
 }
 
 impl Snapshot {

@@ -1069,7 +1069,11 @@ impl<'a> Encoder<'a> {
             _ => return Err(Unsupported.error("unsupported match pattern")),
         };
         if !enum_name.is_empty()
-            && value.ty != Type::Named(enum_name.to_owned())
+            && value.ty
+                != self
+                    .data
+                    .bindings
+                    .named(self.functions[self.function_index].span, enum_name)
             && !(enum_name == "Option" && data::scalar_option(&value.ty).is_some())
         {
             return Err(Unsupported.error("unsupported enum pattern type"));
@@ -2009,7 +2013,7 @@ pub(super) fn encode(
                 .chain(&c.nodes)
                 .map(|(_, text)| text.len())
                 .sum::<usize>(),
-        data_digest: data.digest.clone(),
+        data_digest: data.identities.get(&f.name).cloned().unwrap_or_default(),
         contract_definitions,
         definitions,
         nodes: e.nodes.len() + c.nodes.len() + e.scoped_nodes + c.scoped_nodes,
@@ -2153,6 +2157,17 @@ pub(super) fn resolved_edges(
     names: &HashMap<&str, usize>,
     targets: Option<&IdMap<ExprId, String>>,
 ) -> BTreeSet<usize> {
+    call_names(f, targets)
+        .filter_map(|name| names.get(name).copied())
+        .collect()
+}
+
+// Missing lookups matter to the verifier too. In a body fragment a local
+// ordinary helper is absent from the export table even when declared.
+pub(super) fn call_names<'a>(
+    f: &'a FunctionDecl,
+    targets: Option<&'a IdMap<ExprId, String>>,
+) -> impl Iterator<Item = &'a str> {
     AstWalk::new(AstEvent::Block(&f.body))
         .chain(
             f.requires
@@ -2160,7 +2175,7 @@ pub(super) fn resolved_edges(
                 .chain(&f.ensures)
                 .flat_map(|e| AstWalk::new(AstEvent::Expr(e))),
         )
-        .filter_map(|event| match event {
+        .filter_map(move |event| match event {
             AstEvent::Expr(
                 e @ (Expr {
                     kind: ExprKind::Call { .. },
@@ -2170,17 +2185,15 @@ pub(super) fn resolved_edges(
                     kind: ExprKind::StaticCall { .. },
                     ..
                 }),
-            ) if targets.is_some_and(|t| t.contains_key(&e.id())) => targets
-                .and_then(|t| t.get(&e.id()))
-                .and_then(|n| names.get(n.as_str()))
-                .copied(),
+            ) if targets.is_some_and(|t| t.contains_key(&e.id())) => {
+                targets.and_then(|t| t.get(&e.id())).map(String::as_str)
+            }
             AstEvent::Expr(Expr {
                 kind: ExprKind::Call { data: c },
                 ..
-            }) => names.get(c.callee.as_str()).copied(),
+            }) => Some(c.callee.as_str()),
             _ => None,
         })
-        .collect()
 }
 
 /// Contract-only predicates use arbitrary inputs and return, never the edited body.

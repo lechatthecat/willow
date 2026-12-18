@@ -68,21 +68,21 @@ pub(crate) enum VerificationSnapshotUpdate {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 enum RootKind {
     Function,
     Method(usize),
     Constructor(usize),
     Default(usize),
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Root {
     item: usize,
     kind: RootKind,
     span: Span,
     key: Key,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Unit {
     items: usize,
     imports: String,
@@ -90,7 +90,7 @@ struct Unit {
     path: String,
     unique_roots: bool,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Projection {
     anchor: Option<(String, Location)>,
     key: Option<Key>,
@@ -100,7 +100,7 @@ struct Projection {
     function: Function,
     semantic: SemanticFacts,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Header {
     version: u32,
     compiler: String,
@@ -129,8 +129,9 @@ impl Header {
         snapshot.sources = self.sources.clone();
     }
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct VerificationSnapshotState {
+    cache_storage: bool,
     metadata: Option<Arc<Snapshot>>,
     header: Option<Header>,
     records: im::OrdMap<String, Arc<Projection>>,
@@ -162,7 +163,7 @@ pub(crate) struct VerificationSnapshotState {
     instance_bytes: usize,
     dirty_instance_owners: HashSet<String>,
 }
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct AnchorIndex(HashMap<String, Vec<(Location, String)>>);
 impl AnchorIndex {
     fn new(anchors: &im::HashMap<String, Location>) -> Self {
@@ -317,6 +318,11 @@ impl Plan {
 pub(crate) struct CaptureScope {
     plan: Option<Rc<RefCell<Plan>>>,
 }
+impl CaptureScope {
+    pub(crate) fn is_active(&self) -> bool {
+        self.plan.is_some()
+    }
+}
 impl std::fmt::Debug for CaptureScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CaptureScope")
@@ -325,6 +331,62 @@ impl std::fmt::Debug for CaptureScope {
     }
 }
 impl VerificationSnapshotState {
+    pub(crate) fn for_cache() -> Self {
+        Self {
+            cache_storage: true,
+            ..Default::default()
+        }
+    }
+    pub(crate) fn stored_owners(&self) -> usize {
+        self.records.len()
+    }
+    pub(crate) fn validate_cache(&self) -> Result<()> {
+        ensure!(
+            self.cache_storage && self.header.is_some() && self.metadata.is_some(),
+            "missing cached projection metadata"
+        );
+        ensure!(
+            self.records
+                .iter()
+                .all(|(id, record)| id == &record.function.id),
+            "invalid projection identity"
+        );
+        ensure!(
+            self.keys.values().all(|id| self.records.contains_key(id)),
+            "invalid projection key"
+        );
+        ensure!(
+            self.roots.values().all(|root| self
+                .units
+                .get(&root.key.0)
+                .is_some_and(|unit| root.item < unit.items)),
+            "invalid projection root"
+        );
+        ensure!(
+            self.reverse
+                .iter()
+                .all(|(id, callers)| self.records.contains_key(id)
+                    && callers.iter().all(|id| self.records.contains_key(id))),
+            "invalid projection callers"
+        );
+        Ok(())
+    }
+    pub(crate) fn finish_cache(&mut self, graph: &effect_cache::GraphReuse) -> Result<Snapshot> {
+        for (id, bits, unknown) in graph.changed() {
+            if let Some(record) = self.records.get_mut(&id)
+                && (record.function.runtime_effects != bits || record.function.unknown != unknown)
+            {
+                let record = Arc::make_mut(record);
+                record.function.runtime_effects = bits;
+                record.function.unknown = unknown;
+            }
+        }
+        let result = self.materialize()?;
+        if let Some(header) = &mut self.header {
+            header.revision = result.revision.clone();
+        }
+        Ok(result)
+    }
     fn record_indirect_kind(&mut self, id: &str, kind: crate::qualified_name::SyntheticKind) {
         if matches!(kind, crate::qualified_name::SyntheticKind::Indirect { .. }) {
             self.indirect_kinds.insert(id.to_owned(), kind);
@@ -366,9 +428,15 @@ impl VerificationSnapshotState {
             self.instance_bounds.insert(owner, bound);
             self.instance_bytes = self.instance_bytes.saturating_add(bound);
         }
-        if self.bytes.saturating_add(self.instance_bytes) > 64 * 1024 * 1024 {
-            super::json_size::size(&self.materialize()?, 64 * 1024 * 1024)
-                .context("verification snapshot exceeds 64 MiB")?;
+        let limit = if self.cache_storage { 512 } else { 64 } * 1024 * 1024;
+        if self.bytes.saturating_add(self.instance_bytes) > limit {
+            super::json_size::size(&self.materialize()?, limit as u64).context(
+                if self.cache_storage {
+                    "cached analysis snapshot exceeds 512 MiB"
+                } else {
+                    "verification snapshot exceeds 64 MiB"
+                },
+            )?;
         }
         Ok(())
     }
@@ -867,6 +935,7 @@ pub(crate) fn capture_incremental(
                 &selected,
                 &selected_graph,
                 CaptureInputs {
+                    defaults: None,
                     indirect: &selected_indirect,
                     types: &selected_types,
                     calls: &selected_calls,
@@ -1771,6 +1840,7 @@ fn relocate_projection(record: &mut Projection, maps: &RelocationBatch) {
 /// The frontend revision and source a snapshot is projected from.
 #[derive(Clone, Copy)]
 struct SnapshotInputs<'a> {
+    effect_reuse: Option<&'a effect_cache::GraphReuse>,
     frontend: &'a crate::Frontend,
     entry: &'a Path,
     source: &'a str,
@@ -1834,7 +1904,30 @@ pub(crate) fn incremental_snapshot(
     state: &mut VerificationSnapshotState,
     scope: &CaptureScope,
 ) -> Result<SnapshotOutcome<VerificationSnapshotUpdate>> {
+    snapshot_impl(frontend, entry, source, project, state, scope, None)
+}
+pub(crate) fn cached_snapshot(
+    frontend: &crate::Frontend,
+    entry: &Path,
+    source: &str,
+    project: Option<&Path>,
+    state: &mut VerificationSnapshotState,
+    scope: &CaptureScope,
+    graph: &effect_cache::GraphReuse,
+) -> Result<SnapshotOutcome<VerificationSnapshotUpdate>> {
+    snapshot_impl(frontend, entry, source, project, state, scope, Some(graph))
+}
+fn snapshot_impl(
+    frontend: &crate::Frontend,
+    entry: &Path,
+    source: &str,
+    project: Option<&Path>,
+    state: &mut VerificationSnapshotState,
+    scope: &CaptureScope,
+    effect_reuse: Option<&effect_cache::GraphReuse>,
+) -> Result<SnapshotOutcome<VerificationSnapshotUpdate>> {
     let inputs = SnapshotInputs {
+        effect_reuse,
         frontend,
         entry,
         source,
@@ -1906,13 +1999,7 @@ fn bodyless_effects(
     function: FunctionId,
 ) -> Option<RuntimeEffects> {
     let is_enum = *state.bodyless.get(&(unit, function.owner()?.to_string()))?;
-    if is_enum {
-        Some(RuntimeEffects::MAY_ALLOCATE)
-    } else if function.name().as_ref() == "init" {
-        Some(RuntimeEffects::NONE)
-    } else {
-        None
-    }
+    super::constructor_effects(is_enum, function)
 }
 
 fn full_snapshot(
@@ -1937,12 +2024,17 @@ fn full_snapshot(
     let dispatch = RefCell::new(None);
     let instances = RefCell::new(Vec::new());
     let (full, own) = inputs.snapshot(SnapshotBoundary {
+        effect_reuse: inputs.effect_reuse,
         instances: Some(&instances),
         dispatch: Some(&dispatch),
         ..SnapshotBoundary::default()
     })?;
     let (metadata, records) = split(&full);
-    *state = VerificationSnapshotState::default();
+    let cache_storage = state.cache_storage;
+    *state = VerificationSnapshotState {
+        cache_storage,
+        ..Default::default()
+    };
     state.dispatch = dispatch.into_inner();
     state.indirect = indirect;
     state.replace_instances(instances.into_inner(), &HashSet::new());
@@ -2012,6 +2104,9 @@ fn delta_snapshot(
         .flat_map(|unit| frontend.db.effects.removed_roots(*unit))
         .collect();
     let mut closure = snapshot_done!(state.affected_closure(frontend, plan, &retired_bodies));
+    if let Some(graph) = inputs.effect_reuse {
+        graph.remove(closure.removed_ids.iter().cloned());
+    }
     let relocations = state.relocate_owners(plan);
     let mut changed_ids = state.changed_ids(plan);
     state.retire_declarations(plan);
@@ -2215,6 +2310,12 @@ fn project_patch(
     };
     let instances = RefCell::new(Vec::new());
     let (patch, own) = inputs.snapshot(SnapshotBoundary {
+        // This producer owns a newly assembled frontend and its verification
+        // capture plan. Only the live database producer supplies RegionSources;
+        // its changed-record path must not call this whole-revision adapter.
+        scoped: None,
+        flow_origins: None,
+        effect_reuse: inputs.effect_reuse,
         instances: Some(&instances),
         functions: boundary,
         synthetic,

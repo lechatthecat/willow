@@ -286,6 +286,66 @@ pub(super) fn protected_commit(root: &Path, commit: &str) -> Result<String> {
     Ok(commit.to_owned())
 }
 
+pub(super) fn writer_guard(root: &Path) -> Result<fs::File> {
+    use sha2::Digest;
+    let raw = git(root, &["rev-parse", "--absolute-git-dir"])?;
+    let metadata = PathBuf::from(String::from_utf8(raw)?.trim_end_matches('\n'));
+    ensure!(
+        metadata.is_absolute() && metadata.canonicalize()? == metadata,
+        "redirected Git metadata"
+    );
+    let name = format!(
+        "willow-contracts-{:x}.guard",
+        crate::hex::Hex(&sha2::Sha256::digest(root.as_os_str().as_encoded_bytes()))
+    );
+    let path = metadata.join(name);
+    let mut open = fs::OpenOptions::new();
+    open.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+    }
+    let file = open.open(&path)?;
+    ensure!(
+        file.metadata()?.is_file()
+            && path.symlink_metadata()?.is_file()
+            && path.canonicalize()? == path,
+        "unsafe contract writer guard"
+    );
+    file.try_lock().context("contract writer unavailable")?;
+    ensure!(
+        identity(&file.metadata()?) == identity(&path.symlink_metadata()?),
+        "contract guard changed"
+    );
+    Ok(file)
+}
+
+fn identity(m: &fs::Metadata) -> (u64, u64, Option<std::time::SystemTime>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino(), m.modified().ok())
+    }
+    #[cfg(not(unix))]
+    {
+        (m.len(), 0, m.created().ok())
+    }
+}
+pub(super) fn lock_identity(
+    root: &Path,
+) -> Result<Option<(u64, u64, Option<std::time::SystemTime>)>> {
+    match root.join("contracts.lock").symlink_metadata() {
+        Ok(m) => {
+            ensure!(m.is_file(), "non-regular contracts.lock");
+            Ok(Some(identity(&m)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 #[cfg(test)]
 mod foreign_input_tests {
     use super::*;

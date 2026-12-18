@@ -227,7 +227,7 @@ pub enum IntrinsicReturn<N = String> {
 
 /// A checked member can still have an arity error. Retain its identity for
 /// recovery diagnostics, while executable consumers see only complete calls.
-#[derive(Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BuiltinCalls(
     IdMap<crate::parser::ast::ExprId, (BuiltinMethod, bool)>,
     IdMap<crate::parser::ast::ExprId, FreeBuiltin>,

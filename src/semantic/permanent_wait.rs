@@ -28,6 +28,7 @@ pub(crate) struct Counts {
 pub(crate) struct Analysis {
     pub diagnostics: Vec<Diagnostic>,
     pub counts: Counts,
+    pub retained: Option<RetainedWaits>,
 }
 
 type Slot = usize;
@@ -39,6 +40,7 @@ enum Value {
     Received(usize),
 }
 
+#[derive(serde::Serialize)]
 enum Op {
     Channel {
         out: Slot,
@@ -73,7 +75,12 @@ enum Op {
     Escape(Slot),
 }
 
+#[derive(serde::Serialize)]
 struct Summary {
+    // Retained witnesses use the current start of this declaration. Offsets
+    // and identities do not participate in semantic change detection.
+    #[serde(skip)]
+    owner: Option<FunctionId>,
     params: usize,
     slots: usize,
     ops: Vec<Op>,
@@ -96,7 +103,7 @@ fn tracked(e: &Expr, types: &IdMap<ExprId, Type>) -> bool {
 )]
 fn summarize(
     f: &FunctionDecl,
-    functions: &HashMap<&str, usize>,
+    functions: &impl Fn(&str) -> Option<usize>,
     types: &IdMap<ExprId, Type>,
     owners: &IdMap<ExprId, TypeId>,
     builtin_calls: &BuiltinCalls,
@@ -111,6 +118,7 @@ fn summarize(
         return None;
     }
     let mut summary = Summary {
+        owner: None,
         params: f.params.len(),
         slots: f.params.len() + 1,
         ops: vec![],
@@ -304,7 +312,7 @@ fn summarize(
                         span: _c_span,
                         ..
                     } if !names.contains_key(c.callee.as_str()) => {
-                        let function = *functions.get(c.callee.as_str())?;
+                        let function = functions(c.callee.as_str())?;
                         let args = c
                             .args
                             .iter()
@@ -394,12 +402,31 @@ struct Region {
 }
 
 impl Region {
-    fn instantiate(
+    // A helper may be detached, cancelled or bounded by a select. Only
+    // the entry's reachable chain establishes a permanent program wait.
+    fn check_entry<'a>(
+        summary: &Summary,
+        summaries: impl Fn(usize) -> Option<&'a Summary>,
+        locate: impl Fn(&Summary, Span) -> Span,
+        counts: &mut Counts,
+    ) -> Option<Diagnostic> {
+        let mut region = Self::default();
+        region.tasks.push(Task {
+            span: locate(summary, summary.span),
+            waits: Vec::new(),
+        });
+        counts.tasks += 1;
+        region.instantiate(summary, &[], 0, &summaries, &locate, counts)?;
+        region.diagnose(counts)
+    }
+
+    fn instantiate<'a>(
         &mut self,
         summary: &Summary,
         args: &[Value],
         task: usize,
-        summaries: &[Option<Summary>],
+        summaries: &impl Fn(usize) -> Option<&'a Summary>,
+        locate: &impl Fn(&Summary, Span) -> Span,
         counts: &mut Counts,
     ) -> Option<()> {
         let mut slots = vec![Value::Unknown; summary.slots];
@@ -422,7 +449,7 @@ impl Region {
                     }
                     slots[*out] = Value::Channel(self.channels.len());
                     self.channels.push(Channel {
-                        span: *span,
+                        span: locate(summary, *span),
                         bounded: *bounded,
                         closed: false,
                         sends: 0,
@@ -435,7 +462,9 @@ impl Region {
                     if let Value::Channel(c) = slots[*channel] {
                         self.channels[c].receives += 1;
                         slots[*out] = Value::Received(c);
-                        self.tasks[task].waits.push(Wait::Receive(c, *span));
+                        self.tasks[task]
+                            .waits
+                            .push(Wait::Receive(c, locate(summary, *span)));
                     } else {
                         self.tasks[task].waits.push(Wait::Barrier);
                     }
@@ -462,7 +491,7 @@ impl Region {
                 Op::Await { value, span } => {
                     self.tasks[task]
                         .waits
-                        .push(Wait::Await(slots[*value], *span));
+                        .push(Wait::Await(slots[*value], locate(summary, *span)));
                     counts.waits += 1;
                 }
                 Op::Spawn {
@@ -471,7 +500,7 @@ impl Region {
                     args,
                     span,
                 } => {
-                    let callee = summaries[*function].as_ref()?;
+                    let callee = summaries(*function)?;
                     // No recursive expansion: nested/recursive task factories are unknown.
                     if !callee.leaf {
                         return None;
@@ -479,20 +508,20 @@ impl Region {
                     let args: Vec<_> = args.iter().map(|s| slots[*s]).collect();
                     let child = self.tasks.len();
                     self.tasks.push(Task {
-                        span: *span,
+                        span: locate(summary, *span),
                         waits: vec![],
                     });
                     counts.tasks += 1;
-                    self.instantiate(callee, &args, child, summaries, counts)?;
+                    self.instantiate(callee, &args, child, summaries, locate, counts)?;
                     slots[*out] = Value::Task(child);
                 }
                 Op::Call { function, args } => {
-                    let callee = summaries[*function].as_ref()?;
+                    let callee = summaries(*function)?;
                     if !callee.leaf {
                         return None;
                     }
                     let args: Vec<_> = args.iter().map(|s| slots[*s]).collect();
-                    self.instantiate(callee, &args, task, summaries, counts)?;
+                    self.instantiate(callee, &args, task, summaries, locate, counts)?;
                 }
                 Op::Escape(value) if !matches!(slots[*value], Value::Unknown) => return None,
                 Op::Escape(_) => {}
@@ -606,6 +635,27 @@ pub(crate) fn check(
     builtin_calls: &BuiltinCalls,
     resolved_calls: &IdMap<ExprId, Option<FunctionId>>,
 ) -> Analysis {
+    check_impl(program, types, owners, builtin_calls, resolved_calls, false)
+}
+
+pub(crate) fn check_retained(
+    program: &Program,
+    types: &IdMap<ExprId, Type>,
+    owners: &IdMap<ExprId, TypeId>,
+    builtin_calls: &BuiltinCalls,
+    resolved_calls: &IdMap<ExprId, Option<FunctionId>>,
+) -> Analysis {
+    check_impl(program, types, owners, builtin_calls, resolved_calls, true)
+}
+
+fn check_impl(
+    program: &Program,
+    types: &IdMap<ExprId, Type>,
+    owners: &IdMap<ExprId, TypeId>,
+    builtin_calls: &BuiltinCalls,
+    resolved_calls: &IdMap<ExprId, Option<FunctionId>>,
+    retain: bool,
+) -> Analysis {
     let mut result = Analysis::default();
     let functions: Vec<_> = program
         .items
@@ -618,7 +668,7 @@ pub(crate) fn check(
             }
         })
         .collect();
-    let index = functions
+    let index: HashMap<_, _> = functions
         .iter()
         .enumerate()
         .map(|(i, f)| (f.name.as_str(), i))
@@ -628,37 +678,174 @@ pub(crate) fn check(
         .map(|f| {
             summarize(
                 f,
-                &index,
+                &|name| index.get(name).copied(),
                 types,
                 owners,
                 builtin_calls,
                 resolved_calls,
                 &mut result.counts,
             )
+            .map(|mut s| {
+                if retain && !s.ops.is_empty() {
+                    s.owner = Some(FunctionId::free(&f.name));
+                }
+                s
+            })
         })
         .collect();
-    // A helper may be detached, cancelled or bounded by its caller's select.
-    // Only the actual entry's reachable wait chain establishes a program wait.
-    if let Some(summary) = functions
-        .iter()
-        .position(|f| f.name == "main")
-        .and_then(|i| summaries[i].as_ref())
+    let entry = index.get("main").copied();
+    if let Some(summary) = entry.and_then(|i| summaries[i].as_ref())
+        && let Some(diagnostic) = Region::check_entry(
+            summary,
+            |i| summaries.get(i).and_then(Option::as_ref),
+            |_, span| span,
+            &mut result.counts,
+        )
     {
-        let mut region = Region::default();
-        region.tasks.push(Task {
-            span: summary.span,
-            waits: vec![],
+        result.diagnostics.push(diagnostic);
+    }
+    if retain {
+        let reads = entry
+            .and_then(|index| summaries[index].as_ref())
+            .map(wait_dependencies)
+            .unwrap_or_default();
+        result.retained = Some(RetainedWaits {
+            added: Default::default(),
+            vacant: Default::default(),
+            index: std::rc::Rc::new(
+                index
+                    .into_iter()
+                    .map(|(name, index)| (name.to_owned(), index))
+                    .collect(),
+            ),
+            summaries: summaries
+                .into_iter()
+                .map(|summary| summary.map(std::sync::Arc::new))
+                .collect(),
+            entry,
+            reads: std::sync::Arc::new(reads),
         });
-        result.counts.tasks += 1;
-        if region
-            .instantiate(summary, &[], 0, &summaries, &mut result.counts)
-            .is_some()
-            && let Some(diagnostic) = region.diagnose(&mut result.counts)
-        {
-            result.diagnostics.push(diagnostic);
-        }
     }
     result
+}
+
+fn wait_dependencies(summary: &Summary) -> std::collections::HashSet<usize> {
+    summary
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Call { function, .. } | Op::Spawn { function, .. } => Some(*function),
+            _ => None,
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+pub(crate) struct RetainedWaits {
+    // Immutable slots for cold declarations. New instantiations share an
+    // overlay with the candidate and recycle only retired overlay slots.
+    added: im::HashMap<String, usize>,
+    vacant: im::Vector<usize>,
+    index: std::rc::Rc<HashMap<String, usize>>,
+    summaries: im::Vector<Option<std::sync::Arc<Summary>>>,
+    entry: Option<usize>,
+    reads: std::sync::Arc<std::collections::HashSet<usize>>,
+}
+impl RetainedWaits {
+    fn slot(&self, name: &str) -> Option<usize> {
+        self.index
+            .get(name)
+            .or_else(|| self.added.get(name))
+            .copied()
+    }
+
+    pub(crate) fn reserve(&mut self, name: &str) {
+        if self.slot(name).is_none() {
+            let id = self.vacant.pop_back().unwrap_or_else(|| {
+                self.summaries.push_back(None);
+                self.summaries.len() - 1
+            });
+            self.added.insert(name.to_owned(), id);
+        }
+    }
+
+    pub(crate) fn retire(&mut self, name: &str) {
+        if let Some(id) = self.added.remove(name) {
+            self.summaries.set(id, None);
+            self.vacant.push_back(id);
+        } else if let Some(&id) = self.index.get(name) {
+            self.summaries.set(id, None);
+        }
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        function: &FunctionDecl,
+        types: &IdMap<ExprId, Type>,
+        owners: &IdMap<ExprId, TypeId>,
+        builtin_calls: &BuiltinCalls,
+        resolved_calls: &IdMap<ExprId, Option<FunctionId>>,
+    ) -> bool {
+        let id = self.slot(&function.name).expect("reserved wait summary");
+        let mut counts = Counts::default();
+        let mut summary = summarize(
+            function,
+            &|name| self.slot(name),
+            types,
+            owners,
+            builtin_calls,
+            resolved_calls,
+            &mut counts,
+        );
+        if let Some(summary) = &mut summary {
+            summary.owner = Some(FunctionId::free(&function.name));
+        }
+        let changed = crate::compiler_db::syntax::semantic(&summary)
+            != crate::compiler_db::syntax::semantic(&self.summaries[id]);
+        if self.entry == Some(id) {
+            self.reads =
+                std::sync::Arc::new(summary.as_ref().map(wait_dependencies).unwrap_or_default());
+        }
+        self.summaries.set(id, summary.map(std::sync::Arc::new));
+        crate::query_stats::query_cache(|| {
+            serde_json::json!({"retained_waits":{"syntax":counts.syntax,"operations":counts.operations,"graph_steps":counts.graph_steps}}).to_string()
+        });
+        changed && (self.entry == Some(id) || self.reads.contains(&id))
+    }
+
+    pub(crate) fn diagnostic(
+        &self,
+        position: impl Fn(FunctionId) -> Option<Span>,
+    ) -> anyhow::Result<Option<Diagnostic>> {
+        let mut counts = Counts::default();
+        let missing = std::cell::Cell::new(false);
+        let locate = |summary: &Summary, mut span| {
+            if let Some(owner) = summary.owner {
+                if let Some(current) = position(owner) {
+                    crate::compiler_db::resident::rebase(summary.span, current, &mut span);
+                } else {
+                    missing.set(true);
+                }
+            }
+            span
+        };
+        let diagnostic = self
+            .entry
+            .and_then(|entry| self.summaries[entry].as_deref())
+            .and_then(|summary| {
+                Region::check_entry(
+                    summary,
+                    |index| self.summaries.get(index).and_then(Option::as_deref),
+                    locate,
+                    &mut counts,
+                )
+            });
+        anyhow::ensure!(!missing.get(), "missing wait source owner");
+        crate::query_stats::query_cache(|| {
+            serde_json::json!({"retained_waits":{"syntax":counts.syntax,"operations":counts.operations,"graph_steps":counts.graph_steps}}).to_string()
+        });
+        Ok(diagnostic)
+    }
 }
 
 #[cfg(test)]

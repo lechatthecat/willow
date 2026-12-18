@@ -44,7 +44,9 @@ impl TypeChecker {
                 &queries,
                 self.task_sync_preemption,
             ) {
-                if diagnostic.code == ErrorCode::E2402 {
+                if diagnostic.production.origin
+                    == crate::diagnostics::checking::Origin::SharedStatic
+                {
                     self.push(diagnostic);
                 }
             }

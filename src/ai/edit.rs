@@ -295,7 +295,7 @@ impl AnalysisInputs {
         ] {
             files.insert(
                 name.into(),
-                match fs::read(root.join(name)) {
+                match crate::regular_file::read_input(&root.join(name)) {
                     Ok(bytes) => {
                         if name == "project.toml" && project.is_some() {
                             let manifest: crate::project::ProjectManifest =
@@ -322,7 +322,7 @@ impl AnalysisInputs {
     }
     pub(crate) fn verify_files(&self) -> Result<()> {
         for (name, expected) in &self.files {
-            let actual = match fs::read(self.root.join(name)) {
+            let actual = match crate::regular_file::read_input(&self.root.join(name)) {
                 Ok(bytes) => Some(hash(bytes)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),
@@ -578,7 +578,7 @@ impl Workspace {
             .to_owned();
         self.file(&relative)?;
         ensure!(
-            snapshot.revision == request.revision,
+            snapshot.matches_revision(&request.revision)?,
             "base revision mismatch: source, configuration, or analysis mode differs; \
              use --project for a query of a project directory, omit --project \
              for a query of a source file; if inputs changed, query the current source again \
@@ -610,7 +610,7 @@ impl Workspace {
             ".willow/rust/Cargo.lock",
         ] {
             if self.root.join(name).exists() {
-                let bytes = fs::read(self.file(name)?)?;
+                let bytes = crate::regular_file::read_input(&self.file(name)?)?;
                 inputs.insert(name.into(), hash(&bytes));
                 sources.insert(name.into(), String::from_utf8(bytes)?);
             } else {
@@ -1385,7 +1385,10 @@ pub(super) fn preview_analyzed(
     request: Request,
     diff: bool,
 ) -> Result<RenamePreview> {
-    ensure!(request.revision == snapshot.revision, "stale revision");
+    ensure!(
+        snapshot.matches_revision(&request.revision)?,
+        "stale revision"
+    );
     let root = Path::new(&snapshot.workspace);
     let context = snapshot
         .edit_context

@@ -705,3 +705,56 @@ fn verified_char_conversion_checks_resolved_intrinsic_identity() {
         assert_eq!(result.is_ok(), recorded == Some(Intrinsic::IntegerConvert));
     }
 }
+
+#[test]
+fn verified_data_owner_identity_tracks_only_reachable_shapes() {
+    let identity = |other: &str, inner: &str| {
+        let source = format!(
+            "class Inner{{pub n:{inner};}} class Outer{{pub child:Inner;}} @pure @verified fn f(x:Outer)->i64 ensures result==1 {{return 1;}} {other}"
+        );
+        let p = parse(&source);
+        let model = DataTypes::new(
+            &p,
+            &crate::semantic::field_writes::FieldWrites::from_program(&p),
+        );
+        (model.identities["f"].clone(), model.visits)
+    };
+    let baseline = identity("", "i64");
+    assert_eq!(baseline.1, 2);
+    assert_eq!(
+        baseline,
+        identity("class Z{pub v:bool;} fn unrelated(z:Z){}", "i64")
+    );
+    let extra = identity(
+        "class Z{pub v:bool;} @pure @verified fn unrelated(z:Z)->bool{return z.v;}",
+        "i64",
+    );
+    assert_eq!(extra.1, 3);
+    assert_eq!(baseline.0, extra.0);
+    assert_ne!(baseline.0, identity("", "bool").0);
+}
+
+#[test]
+fn verified_data_height_is_intrinsic_even_when_children_are_cached() {
+    for prefix in ["A", "Record", "Leaf"] {
+        let mut source: String = (0..129)
+            .map(|i| format!("class {prefix}{i}{{pub x:{prefix}{};}}", i + 1))
+            .collect();
+        source += &format!(
+            "class {prefix}129{{pub x:i64;}} @pure fn deep(x:{prefix}0)->i64{{return 0;}} @pure fn boundary(x:{prefix}1)->i64{{return 0;}} @pure fn leaf(x:{prefix}129)->i64{{return 0;}}"
+        );
+        let p = parse(&source);
+        let data = DataTypes::new(
+            &p,
+            &crate::semantic::field_writes::FieldWrites::from_program(&p),
+        );
+        let ty = |i| Type::Named(format!("{prefix}{i}"));
+        assert_eq!(data.visits, 130);
+        assert_eq!(
+            data.check(&ty(0)).unwrap_err().message,
+            "data type depth budget exceeded"
+        );
+        assert!(data.check(&ty(1)).is_ok());
+        assert!(data.check(&ty(129)).is_ok());
+    }
+}

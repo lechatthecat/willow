@@ -246,14 +246,47 @@ pub(super) struct BodyOutputs {
     lambdas: LambdaChildren,
 }
 
+// Diagnostic's public representation deliberately skips production metadata.
+// The caller stamps the callable, stage and ordinal after replay, but only
+// the original body producer knows which passes emitted each diagnostic.
+mod body_diagnostics {
+    use super::Diagnostic;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        items: &[Diagnostic],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            items
+                .iter()
+                .map(|d| (d, d.production.early_only, d.production.final_only)),
+        )
+    }
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Diagnostic>, D::Error> {
+        let items = Vec::<(Diagnostic, bool, bool)>::deserialize(deserializer)?;
+        Ok(items
+            .into_iter()
+            .map(|(mut diagnostic, early, late)| {
+                diagnostic.production.early_only = early;
+                diagnostic.production.final_only = late;
+                diagnostic
+            })
+            .collect())
+    }
+}
+
 /// Body-local query output. Declaration metadata is shared by the evaluator,
 /// never copied into each body artifact. A lambda's outputs are its own
 /// artifact; the parent keeps only the splice points.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct TypedBody {
     id: BodyId,
+    #[serde(with = "body_diagnostics")]
     diagnostics: Vec<Diagnostic>,
-    expr_types: IdMap<ExprId, Type>,
+    pub(in crate::semantic) expr_types: IdMap<ExprId, Type>,
     reference_arg_modes: IdMap<ExprId, ReferenceArgMode>,
     shared_array_spawns: crate::id_collections::IdSet<ExprId>,
     array_loan_provenance: Vec<super::ArrayLoanProvenance>,
@@ -263,7 +296,7 @@ pub(crate) struct TypedBody {
     #[serde(with = "crate::compiler_db::map_entries")]
     normalized_types: HashMap<Type, Type>,
     static_call_classes: IdMap<ExprId, crate::semantic::ids::TypeId>,
-    builtin_calls: crate::semantic::intrinsics::BuiltinCalls,
+    pub(in crate::semantic) builtin_calls: crate::semantic::intrinsics::BuiltinCalls,
     lambda_captures: IdMap<ExprId, Vec<LambdaCapture>>,
     #[serde(with = "crate::compiler_db::map_entries")]
     lock_edges: HashMap<FunctionId, HashSet<FunctionId>>,
@@ -272,7 +305,7 @@ pub(crate) struct TypedBody {
     #[serde(with = "crate::compiler_db::map_entries")]
     static_reads: HashMap<FunctionId, HashSet<FunctionId>>,
     unsafe_static_accesses: Vec<(FunctionId, Diagnostic)>,
-    analysis_calls: IdMap<ExprId, Option<FunctionId>>,
+    pub(in crate::semantic) analysis_calls: IdMap<ExprId, Option<FunctionId>>,
     output_conversions: IdMap<ExprId, ExprId>,
     analysis_symbols: crate::semantic::analysis_symbols::Facts,
     task_method_calls: Vec<crate::compiler_db::effects::TaskMethodCall>,
@@ -282,7 +315,7 @@ pub(crate) struct TypedBody {
     lock_direct: HashMap<FunctionId, DirectLockEffects>,
     lock_direct_sites: Vec<LockEffectCause>,
     lock_sites: Vec<LockEffectCallsite>,
-    indirect_lock: crate::semantic::indirect_lock::IndirectInputs,
+    pub(in crate::semantic) indirect_lock: crate::semantic::indirect_lock::IndirectInputs,
     /// Constructors whose lexical flow left a field possibly uninitialized;
     /// unit finish refines them with checker-owned panic facts.
     pending_constructor_flow: Vec<BodyId>,
@@ -295,6 +328,67 @@ pub(crate) struct TypedBody {
 }
 
 impl TypedBody {
+    pub(crate) fn identity(&self) -> BodyId {
+        self.id
+    }
+
+    pub(crate) fn same_contract_sites(&self, other: &Self) -> bool {
+        self.resolved_calls == other.resolved_calls
+    }
+
+    // Callers consume these temporary records only after the producer has
+    // checked the edited body. Preserve only unambiguous labels on
+    // surviving targets. The source checker validates changed direct
+    // bindings separately before reusing their siblings' evidence.
+    pub(crate) fn moved_contract_calls(
+        mut self,
+        mut current: Self,
+        id: FunctionId,
+    ) -> Option<(HashMap<Span, Span>, Vec<FunctionId>)> {
+        let old = self.resolved_calls.get_mut(&id)?;
+        let new = current.resolved_calls.get_mut(&id)?;
+        let previous = std::mem::take(&mut old.call_spans);
+        let next = std::mem::take(&mut new.call_spans);
+        let changed = old
+            .targets
+            .symmetric_difference(&new.targets)
+            .copied()
+            .collect();
+        let before = std::mem::take(&mut old.targets);
+        let after = std::mem::take(&mut new.targets);
+        if self.resolved_calls != current.resolved_calls {
+            return None;
+        }
+        let mut positions = HashMap::new();
+        let mut removed = HashSet::new();
+        for (target, from) in previous {
+            if before.contains(&target) && !after.contains(&target) {
+                removed.insert(from);
+                continue;
+            }
+            let to = *next.get(&target)?;
+            if positions.insert(from, to).is_some_and(|other| other != to) {
+                return None;
+            }
+        }
+        positions.retain(|from, _| !removed.contains(from));
+        Some((positions, changed))
+    }
+
+    pub(crate) fn update_waits(
+        &self,
+        function: &FunctionDecl,
+        waits: &mut crate::semantic::permanent_wait::RetainedWaits,
+    ) -> bool {
+        waits.update(
+            function,
+            &self.expr_types,
+            &self.static_call_classes,
+            &self.builtin_calls,
+            &self.analysis_calls,
+        )
+    }
+
     pub(super) fn new(
         id: BodyId,
         outputs: BodyOutputs,
@@ -335,6 +429,13 @@ impl TypedBody {
             nested_errors: outputs.lambdas.nested_errors,
             resident: outputs.lambdas.resident,
         }
+    }
+
+    pub(crate) fn sharing_sites(&self) -> Vec<Span> {
+        self.unsafe_static_accesses
+            .iter()
+            .filter_map(|(_, d)| d.primary_span())
+            .collect()
     }
 
     pub(crate) fn indirect_inputs(&self) -> crate::semantic::indirect_lock::IndirectInputs {
@@ -382,7 +483,6 @@ impl TypedBody {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn lambda_bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
         self.lambdas.iter().map(|splice| splice.body)
     }
@@ -391,6 +491,88 @@ impl TypedBody {
 struct BodyChecker {
     id: BodyId,
     state: TypeChecker,
+}
+
+/// A resident declaration environment contains no empty checker output tables,
+/// inference queues or proof engines. Those belong to the active body evaluator.
+pub(crate) struct BodyEnvironment {
+    resolution: std::rc::Rc<ResolutionContext>,
+    pub(crate) symbols: SymbolTable,
+    hierarchy: std::sync::Arc<crate::semantic::call_graph::ClassHierarchy>,
+    helpers: std::sync::Arc<crate::compiler_db::HelperSummary>,
+    aliases: std::rc::Rc<ObservedMap<String, String>>,
+    arrays: Vec<(String, std::rc::Rc<ClassDecl>, Option<String>)>,
+    capture: bool,
+    invalid: std::rc::Rc<std::cell::RefCell<ObservedSet<String>>>,
+    hints: std::rc::Rc<std::cell::OnceCell<HashMap<String, Vec<String>>>>,
+    qualified: ObservedSet<String>,
+    missing: ObservedSet<String>,
+}
+
+impl BodyEnvironment {
+    /// Generic lowering may replace an item import with its module.
+    /// Preserve its source spelling for the next precheck without copying
+    /// the resolution environment on every body evaluation.
+    pub(crate) fn source_imports(&mut self, imports: &[crate::parser::ast::ImportDecl]) {
+        for import in imports {
+            let name = import
+                .alias
+                .as_deref()
+                .unwrap_or_else(|| import.path.rsplit("::").next().expect("import name"));
+            if !self.resolution.imported_names.contains_key(name) {
+                std::rc::Rc::make_mut(&mut self.resolution)
+                    .imported_names
+                    .insert(name.to_owned(), Some(import.span));
+            }
+        }
+    }
+
+    /// Equal dispatch declarations have the same memoized answers.
+    pub(crate) fn share_hierarchy(&mut self, previous: &Self) {
+        if !std::sync::Arc::ptr_eq(&self.hierarchy, &previous.hierarchy)
+            && self.hierarchy.same_declarations(&previous.hierarchy)
+        {
+            self.hierarchy = previous.hierarchy.clone();
+        }
+    }
+
+    pub(crate) fn body_region(
+        &self,
+        queries: std::rc::Rc<crate::compiler_db::effects::EffectQueries>,
+        unit: crate::module::UnitId,
+    ) -> TypeChecker {
+        let mut body = TypeChecker::empty(
+            std::rc::Rc::clone(&self.resolution),
+            self.symbols.fork_body_scope(),
+            Default::default(),
+            std::sync::Arc::clone(&self.helpers),
+        );
+        body.effect_index.hierarchy = self.hierarchy.clone();
+        body.generics.nominal_aliases = std::rc::Rc::clone(&self.aliases);
+        for (name, template, path) in &self.arrays {
+            body.generics
+                .classes
+                .insert(name.clone(), std::rc::Rc::clone(template));
+            if let Some(path) = path {
+                body.generics.class_paths.insert(name.clone(), path.clone());
+            }
+        }
+        body.capture_call_sites = self.capture;
+        body.effect_queries = Some((queries, unit));
+        // A rejected body's unknown types must not poison later diagnostics.
+        body.invalid_type_names =
+            std::rc::Rc::new(std::cell::RefCell::new(self.invalid.borrow().clone()));
+        body.import_type_hints = std::rc::Rc::clone(&self.hints);
+        body.fully_qualified_collection_types = self.qualified.clone();
+        body.missing_collection_imports_reported = self.missing.clone();
+        body
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_body_environment(&self, body: &TypeChecker) -> bool {
+        std::rc::Rc::ptr_eq(&self.resolution, &body.resolution)
+            && self.symbols.shares_declarations(&body.symbols)
+    }
 }
 
 impl BodyChecker {
@@ -416,6 +598,38 @@ impl BodyChecker {
 
 #[willow_continuations::checker]
 impl TypeChecker {
+    /// Retain declarations and resolution identities, without retaining the
+    /// last body's expression tables or replaying its declaration producer.
+    pub(crate) fn frozen_body_environment(&self) -> BodyEnvironment {
+        let arrays = ["$std::collections::Array", Builtin::Array.source_name()]
+            .into_iter()
+            .filter_map(|name| {
+                let template = self.generics.classes.get(name)?;
+                template.abi_storage.as_ref()?;
+                Some((
+                    name.to_owned(),
+                    std::rc::Rc::clone(template),
+                    self.generics.class_paths.get(name).cloned(),
+                ))
+            })
+            .collect();
+        BodyEnvironment {
+            resolution: std::rc::Rc::clone(&self.resolution),
+            symbols: self.symbols.fork_body_scope(),
+            // prepare_effect_region reconstructs the owned inventory from
+            // the selected syntax. Only receiver dispatch crosses edits.
+            hierarchy: self.effect_index.hierarchy.clone(),
+            helpers: std::sync::Arc::clone(&self.nonpreemptible_methods),
+            aliases: std::rc::Rc::clone(&self.generics.nominal_aliases),
+            arrays,
+            capture: self.capture_call_sites,
+            invalid: std::rc::Rc::clone(&self.invalid_type_names),
+            hints: std::rc::Rc::clone(&self.import_type_hints),
+            qualified: self.fully_qualified_collection_types.clone(),
+            missing: self.missing_collection_imports_reported.clone(),
+        }
+    }
+
     /// Start a body evaluator over this checker's frozen declarations. Sharing
     /// the resolution context and declaration symbols is O(1); only the
     /// per-unit diagnostic deduplication sets are copied, and those are
@@ -424,12 +638,16 @@ impl TypeChecker {
         let mut body = TypeChecker::empty(
             std::rc::Rc::clone(&self.resolution),
             self.symbols.fork_body_scope(),
+            self.effect_index.clone(),
+            std::sync::Arc::clone(&self.nonpreemptible_methods),
         );
         // Carried nominal aliases are declaration metadata too. Share their
         // normalization identities without copying them for every body.
         body.generics.nominal_aliases = std::rc::Rc::clone(&self.generics.nominal_aliases);
+        body.generics.inferred_storage = self.generics.inferred_storage.clone();
         body.capture_call_sites = self.capture_call_sites;
         body.effect_queries = self.effect_queries.clone();
+        body.marker_roots = self.marker_roots.clone();
         body.invalid_type_names = self.invalid_type_names.clone();
         body.import_type_hints = self.import_type_hints.clone();
         body.fully_qualified_collection_types = self.fully_qualified_collection_types.clone();
@@ -464,7 +682,10 @@ impl TypeChecker {
     pub(crate) fn finish_body_queries(&mut self) -> anyhow::Result<()> {
         match self.body_query_error.take() {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => self
+                .effect_queries
+                .as_ref()
+                .map_or(Ok(()), |(queries, _)| queries.require_available()),
         }
     }
 

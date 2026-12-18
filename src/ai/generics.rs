@@ -21,7 +21,7 @@ pub(crate) struct Source {
     pub(super) declarations: Vec<Declaration>,
     owners: Vec<(Span, String)>,
     details: HashMap<Span, symbols::DeclarationDetails>,
-    callables: HashMap<Span, (String, Span, crate::qualified_name::SyntheticKind)>,
+    pub(super) callables: HashMap<Span, (String, Span, crate::qualified_name::SyntheticKind)>,
     callable_names: HashMap<String, Span>,
     pub(super) items: HashMap<String, Declaration>,
 }
@@ -1123,7 +1123,14 @@ mod tests {
                 .templates
                 .contains(&FunctionId::method(TypeId::local("Read"), "$default$get"))
         );
-        let nodes = function_nodes(&captures, &paths, &|unit, id| (unit, id), HashMap::new());
+        let nodes = function_nodes(
+            &captures,
+            &paths,
+            &|unit, id| (unit, id),
+            HashMap::new(),
+            None,
+        )
+        .unwrap();
         let function = &nodes[&(unit, expected)];
         assert_eq!(function.synthetic_kind, SyntheticKind::InterfaceDefault);
         let restored: Function =

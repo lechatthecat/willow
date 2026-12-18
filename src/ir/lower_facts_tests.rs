@@ -365,7 +365,7 @@ fn enum_bound_parameter_index_scales_with_parameters_and_payloads() {
 
             let info = checker.symbols.lookup_enum("Family").unwrap();
             let name = TypeId::local("Family");
-            let enums = HashMap::from([(name, info.clone())]);
+            let enums = [(name, info.clone())].into_iter().collect();
             let declared = HashSet::from([info.name.clone()]);
             HASHED_KEY_STEPS.set(0);
             let canonical = tables.codegen_enum_info(info, &declared);

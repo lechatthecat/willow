@@ -22,7 +22,7 @@ pub(super) struct Node {
     pub unknown: u8,
     /// Root body whose syntax created this node, or [`SHARED`].
     pub owner: u32,
-    edges: Vec<usize>,
+    pub(super) edges: Vec<usize>,
     edge_set: HashSet<usize>,
     calls: Vec<usize>,
 }
@@ -59,6 +59,7 @@ pub(super) struct Solver {
     opaque_escape: bool,
     storage_slots: Vec<usize>,
     storage_escaped: bool,
+    pub storage_sources: Option<HashSet<u32>>,
     #[cfg(test)]
     pub storage_visits: usize,
     #[cfg(test)]
@@ -81,7 +82,7 @@ impl Solver {
             // An opaque object/array can expose callback storage independently
             // of targets on this value node (for example a callback parameter).
             if new & (EXTERNAL | STORAGE) != 0 && self.nodes[node].storage {
-                self.invalidate_storage();
+                self.storage_from(node);
             }
         }
     }
@@ -181,6 +182,17 @@ impl Solver {
         self.unknown(node, STORAGE);
         self.escape(node);
     }
+    fn storage_from(&mut self, node: usize) {
+        self.note_storage(self.nodes[node].owner);
+        self.invalidate_storage();
+    }
+    pub fn note_storage(&mut self, owner: u32) {
+        if owner != SHARED
+            && let Some(sources) = &mut self.storage_sources
+        {
+            sources.insert(owner);
+        }
+    }
     pub fn invalidate_storage(&mut self) {
         if self.storage_escaped {
             return;
@@ -196,7 +208,7 @@ impl Solver {
     pub fn external_call(&mut self, args: &[usize], result: usize) {
         self.unknown(result, EXTERNAL);
         if self.nodes[result].storage {
-            self.invalidate_storage();
+            self.storage_from(result);
         }
         for &arg in args {
             #[cfg(test)]
@@ -204,7 +216,7 @@ impl Solver {
                 self.external_arg_visits += 1;
             }
             if self.nodes[arg].storage {
-                self.invalidate_storage();
+                self.storage_from(arg);
             }
             if self.nodes[arg].reference {
                 self.unknown(arg, EXTERNAL);
@@ -214,7 +226,7 @@ impl Solver {
             }
         }
     }
-    fn escape_target(&mut self, target: FunctionId) {
+    pub(super) fn escape_target(&mut self, target: FunctionId) {
         if self.escaped.insert(target)
             && let Some(sig) = self.signatures.get(&target).cloned()
         {
@@ -223,7 +235,7 @@ impl Solver {
             }
         }
     }
-    fn escape_unknown(&mut self) {
+    pub(super) fn escape_unknown(&mut self) {
         if self.opaque_escape {
             return;
         }
@@ -254,7 +266,24 @@ impl Solver {
             self.external_call(&self.calls[id].args.clone(), result);
         }
     }
+    pub(super) fn escapes(&self, node: usize) -> bool {
+        self.escapes.contains(&node)
+    }
+    pub(super) fn forwards_arguments(&self, node: usize) -> bool {
+        self.nodes[node].calls.iter().any(|&call| {
+            self.calls[call]
+                .args
+                .iter()
+                .any(|&arg| self.nodes[arg].callable)
+        })
+    }
     pub fn solve(&mut self) {
+        self.solve_with(|_, _| {});
+    }
+
+    // A fragment may learn a target only when an incoming value reaches
+    // a call node. Install the signature before creating the dynamic edges.
+    pub(super) fn solve_with(&mut self, mut demand: impl FnMut(&mut Self, FunctionId)) {
         while let Some((node, event)) = self.queue.pop_front() {
             if self.escapes.contains(&node) {
                 match event {
@@ -271,7 +300,10 @@ impl Solver {
                 self.operations += 1;
                 let call = self.calls[id].clone();
                 match event {
-                    Event::Target(target, _) => self.invoke(target, &call.args, call.result),
+                    Event::Target(target, _) => {
+                        demand(self, target);
+                        self.invoke(target, &call.args, call.result);
+                    }
                     Event::Unknown(_) => {
                         self.external_call(&call.args, call.result);
                     }

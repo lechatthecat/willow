@@ -10,7 +10,7 @@ pub enum BuildMode {
     Release,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TargetOptions {
     pub build_mode: BuildMode,
     /// Integer overflow checks; None means checked in every build mode.
@@ -60,7 +60,7 @@ impl TargetOptions {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CompilerOptions {
     pub sandbox_rust: Option<crate::toolchain::rust_bridge_build::sandbox::Policy>,
     /// Require an existing, current project.lock; never update it.

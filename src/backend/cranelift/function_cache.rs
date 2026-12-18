@@ -59,7 +59,8 @@ impl FunctionCache {
             fs::create_dir_all(root).ok()?;
             let mut options = private_file_options();
             options.read(true).create(true).truncate(false);
-            let file = options.open(root.join(".lock")).ok()?;
+            let (file, _) =
+                crate::regular_file::with_options(&root.join(".lock"), &mut options).ok()?;
             file.try_lock().ok()?;
             Some(Rc::new(file))
         });
@@ -170,8 +171,8 @@ fn compiler_key() -> &'static [u8; 32] {
 impl CacheKvStore for Slot {
     fn get(&self, key: &[u8]) -> Option<Cow<'_, [u8]>> {
         self.key.set(Some(key.try_into().ok()?));
-        let file = fs::File::open(self.path(key)).ok()?;
-        if file.metadata().ok()?.len() > MAX_ENTRY {
+        let (file, metadata) = crate::regular_file::open(&self.path(key)).ok()?;
+        if metadata.len() > MAX_ENTRY {
             return None;
         }
         let mut bytes = Vec::new();
@@ -249,6 +250,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn function_cache_rejects_substituted_slot_and_restores_local_data() {
+        let fixture = Fixture::new();
+        let cache = fixture.cache();
+        let mut slot = cache.slot().unwrap();
+        let key = [11; KEY_LEN];
+        slot.insert(&key, b"original".to_vec());
+        let saved = fixture.0.join("saved");
+        fs::rename(slot.path(&key), &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, slot.path(&key)).unwrap();
+        assert!(slot.get(&key).is_none());
+        slot.insert(&key, b"local".to_vec());
+        assert_eq!(slot.get(&key).unwrap().as_ref(), b"local");
+        assert!(fs::read(saved).unwrap().ends_with(b"original"));
     }
 
     #[test]

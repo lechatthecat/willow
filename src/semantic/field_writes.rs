@@ -74,9 +74,9 @@ pub(crate) enum WriteContext<'a> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FieldWrites {
     /// Field names written through an unresolved receiver.
-    by_name: HashSet<String>,
+    pub(crate) by_name: HashMap<String, usize>,
     /// Resolved field declarations, including writes through other receivers.
-    declarations: HashSet<Span>,
+    pub(crate) declarations: HashMap<Span, usize>,
     /// Declarations of classes whose base constructor chain may let `self`
     /// escape (an unresolved base counts as escaping).
     escaping_base_init: HashSet<Span>,
@@ -86,7 +86,7 @@ impl FieldWrites {
     /// Whether the instance field declared at `span` as `name` may be
     /// reassigned after construction.
     pub fn is_reassigned(&self, name: &str, span: Span) -> bool {
-        self.by_name.contains(name) || self.declarations.contains(&span)
+        self.by_name.contains_key(name) || self.declarations.contains_key(&span)
     }
 
     /// Whether `super.init(…)` of the class declared at `class_span` may let
@@ -104,6 +104,15 @@ impl FieldWrites {
         dependencies: Option<&'a crate::compiler_db::dependencies::ModuleDependencies>,
         writes: impl IntoIterator<Item = &'w RawFieldWrite>,
     ) -> Self {
+        Self::resolve_with_index(programs, dependencies, writes, None)
+    }
+
+    pub(crate) fn resolve_with_index<'a, 'w>(
+        programs: impl IntoIterator<Item = (&'a str, &'a Program)>,
+        dependencies: Option<&'a crate::compiler_db::dependencies::ModuleDependencies>,
+        writes: impl IntoIterator<Item = &'w RawFieldWrite>,
+        index: Option<&mut Resolution>,
+    ) -> Self {
         let programs: Vec<_> = programs.into_iter().collect();
         let mut resolver = Resolver::new(programs.iter().flat_map(|(_, p)| classes(p)));
         resolver.names.dependencies = dependencies;
@@ -117,7 +126,7 @@ impl FieldWrites {
             }
             resolver.names.add_imports(program);
         }
-        resolver.resolve(writes).0
+        resolver.resolve(writes, index).0
     }
 
     #[cfg(test)]
@@ -125,7 +134,7 @@ impl FieldWrites {
         classes: impl IntoIterator<Item = &'c ClassDecl>,
         writes: impl IntoIterator<Item = &'w RawFieldWrite>,
     ) -> (Self, usize) {
-        Resolver::new(classes).resolve(writes)
+        Resolver::new(classes).resolve(writes, None)
     }
 
     pub(crate) fn from_program(program: &Program) -> Self {
@@ -142,9 +151,10 @@ impl FieldWrites {
 /// caller's inventory, never a bare name. A name resolves in its own file,
 /// then through the file's import aliases, then as a qualified path (including
 /// package dependencies).
+#[derive(Default)]
 pub(crate) struct DeclNames<'a> {
     pub(crate) dependencies: Option<&'a crate::compiler_db::dependencies::ModuleDependencies>,
-    local: HashMap<FileId, HashMap<&'a str, usize>>,
+    local: HashMap<FileId, HashMap<std::borrow::Cow<'a, str>, usize>>,
     qualified: HashMap<String, usize>,
     imports: HashMap<FileId, HashMap<String, String>>,
 }
@@ -152,9 +162,9 @@ pub(crate) struct DeclNames<'a> {
 impl<'a> DeclNames<'a> {
     /// Index `decls` (declaring file, name) by their position.
     pub(crate) fn new(decls: impl IntoIterator<Item = (FileId, &'a str)>) -> Self {
-        let mut local: HashMap<FileId, HashMap<&str, usize>> = HashMap::new();
+        let mut local: HashMap<FileId, HashMap<std::borrow::Cow<'_, str>, usize>> = HashMap::new();
         for (id, (file, name)) in decls.into_iter().enumerate() {
-            local.entry(file).or_default().insert(name, id);
+            local.entry(file).or_default().insert(name.into(), id);
         }
         Self {
             dependencies: None,
@@ -194,6 +204,15 @@ impl<'a> DeclNames<'a> {
     }
 
     pub(crate) fn lookup(&self, file: FileId, name: &str) -> Option<usize> {
+        self.resolve_name(file, name, self.dependencies)
+    }
+
+    fn resolve_name(
+        &self,
+        file: FileId,
+        name: &str,
+        dependencies: Option<&crate::compiler_db::dependencies::ModuleDependencies>,
+    ) -> Option<usize> {
         if let Some(id) = self.local(file, name) {
             return Some(id);
         }
@@ -207,20 +226,47 @@ impl<'a> DeclNames<'a> {
         {
             let qualified =
                 tail.map_or_else(|| path.clone(), |tail| QualifiedName::join(path, tail));
-            return self.qualified(file, &qualified);
+            return self.qualified(file, &qualified, dependencies);
         }
-        self.qualified(file, name)
+        self.qualified(file, name, dependencies)
     }
 
-    fn qualified(&self, file: FileId, name: &str) -> Option<usize> {
+    fn qualified(
+        &self,
+        file: FileId,
+        name: &str,
+        dependencies: Option<&crate::compiler_db::dependencies::ModuleDependencies>,
+    ) -> Option<usize> {
         if let Some(id) = self.qualified.get(name) {
             return Some(*id);
         }
         let (module, decl) = QualifiedName::new(&name).split_last()?;
-        let unit = self
-            .dependencies?
-            .unit_for_path(crate::module::ModuleId(file.0), module)?;
+        let unit = dependencies?.unit_for_path(crate::module::ModuleId(file.0), module)?;
         self.local(FileId(unit.0), decl)
+    }
+}
+
+/// Immutable resolution environment shared with later body revisions.
+/// Each class extends the persistent field map of its base.
+#[derive(Default)]
+pub(crate) struct Resolution {
+    names: DeclNames<'static>,
+    classes: Vec<(Span, im::HashMap<String, Span>)>,
+    pub(crate) children: HashMap<Span, Vec<Span>>,
+    pub(crate) escapes: HashMap<Span, usize>,
+    pub(crate) conditional: HashMap<Span, im::HashMap<(String, Option<Span>), usize>>,
+}
+impl Resolution {
+    pub(crate) fn resolve(
+        &self,
+        write: &RawFieldWrite,
+        deps: &crate::compiler_db::dependencies::ModuleDependencies,
+    ) -> Option<(Span, Option<Span>)> {
+        let id = self
+            .names
+            .resolve_name(write.file, write.self_class.as_deref()?, Some(deps))?;
+        let (class, fields) = self.classes.get(id)?;
+        Some((*class, fields.get(&write.field).copied()))
     }
 }
 
@@ -266,6 +312,7 @@ impl<'a> Resolver<'a> {
     fn resolve<'w>(
         mut self,
         writes: impl IntoIterator<Item = &'w RawFieldWrite>,
+        mut index: Option<&mut Resolution>,
     ) -> (FieldWrites, usize) {
         self.bases = self
             .classes
@@ -285,6 +332,9 @@ impl<'a> Resolver<'a> {
                     .and_then(|name| self.class(write.file, name))
             {
                 self.escaping.insert(id);
+                if let Some(r) = index.as_deref_mut() {
+                    *r.escapes.entry(self.classes[id].span).or_default() += 1;
+                }
             }
         }
         let mut summary = FieldWrites::default();
@@ -299,6 +349,13 @@ impl<'a> Resolver<'a> {
                 summary.escaping_base_init.insert(self.classes[id].span);
             }
         }
+        if let Some(r) = index.as_deref_mut() {
+            r.classes = self
+                .classes
+                .iter()
+                .map(|c| (c.span, im::HashMap::new()))
+                .collect();
+        }
         let mut by_owner = vec![Vec::new(); self.classes.len()];
         for write in writes {
             if write.kind == WriteKind::InitEscapes {
@@ -309,10 +366,11 @@ impl<'a> Resolver<'a> {
                 .as_deref()
                 .and_then(|name| self.class(write.file, name));
             let Some(id) = owner else {
-                summary.by_name.insert(write.field.clone());
+                *summary.by_name.entry(write.field.clone()).or_default() += 1;
                 continue;
             };
-            if write.kind == WriteKind::AfterBaseInit
+            if index.is_none()
+                && write.kind == WriteKind::AfterBaseInit
                 && !summary.escaping_base_init.contains(&self.classes[id].span)
             {
                 continue;
@@ -344,14 +402,44 @@ impl<'a> Resolver<'a> {
             for (name, span) in &self.fields[id] {
                 fields.insert((*name).to_owned(), *span);
             }
+            if let Some(r) = index.as_deref_mut() {
+                let mut all = if let Some(Ok(base)) = self.bases[id] {
+                    r.children
+                        .entry(self.classes[base].span)
+                        .or_default()
+                        .push(self.classes[id].span);
+                    r.classes[base].1.clone()
+                } else {
+                    im::HashMap::new()
+                };
+                all.extend(
+                    self.fields[id]
+                        .iter()
+                        .map(|(name, span)| ((*name).to_owned(), *span)),
+                );
+                r.classes[id].1 = all;
+            }
             for write in &by_owner[id] {
+                if write.kind == WriteKind::AfterBaseInit
+                    && let Some(r) = index.as_deref_mut()
+                {
+                    let class = self.classes[id].span;
+                    *r.conditional
+                        .entry(class)
+                        .or_default()
+                        .entry((write.field.clone(), fields.get(&write.field).copied()))
+                        .or_default() += 1;
+                    if !summary.escaping_base_init.contains(&class) {
+                        continue;
+                    }
+                }
                 resolutions += 1;
                 match fields.get(&write.field) {
                     Some(span) => {
-                        summary.declarations.insert(*span);
+                        *summary.declarations.entry(*span).or_default() += 1;
                     }
                     None => {
-                        summary.by_name.insert(write.field.clone());
+                        *summary.by_name.entry(write.field.clone()).or_default() += 1;
                     }
                 }
             }
@@ -363,9 +451,29 @@ impl<'a> Resolver<'a> {
         for (id, writes) in by_owner.iter().enumerate() {
             if !visited[id] {
                 for write in writes {
-                    summary.by_name.insert(write.field.clone());
+                    *summary.by_name.entry(write.field.clone()).or_default() += 1;
                 }
             }
+        }
+        if let Some(r) = index
+            && !r.classes.is_empty()
+        {
+            r.names.local = self
+                .names
+                .local
+                .into_iter()
+                .map(|(file, names)| {
+                    (
+                        file,
+                        names
+                            .into_iter()
+                            .map(|(n, id)| (std::borrow::Cow::Owned(n.into_owned()), id))
+                            .collect(),
+                    )
+                })
+                .collect();
+            r.names.imports = self.names.imports;
+            r.names.qualified = self.names.qualified;
         }
         (summary, resolutions)
     }
@@ -930,7 +1038,7 @@ mod tests {
         });
         let (summary, _) = FieldWrites::resolve_counted(classes(&program), &writes);
         // `x` is declared outside the index: the conservative name set.
-        assert!(summary.by_name.contains("x"));
+        assert!(summary.by_name.contains_key("x"));
     }
 
     #[test]
@@ -996,7 +1104,7 @@ mod tests {
         }]);
         let (summary, _) = FieldWrites::resolve_counted(classes(&program), &writes);
         // Undeclared on the chain: falls back to the conservative name set.
-        assert!(summary.by_name.contains("x"));
+        assert!(summary.by_name.contains_key("x"));
     }
     #[test]
     fn unresolved_and_shadowed_receivers_stay_conservative() {
@@ -1008,7 +1116,7 @@ mod tests {
         ] {
             let program = parse(source);
             let summary = FieldWrites::from_program(&program);
-            assert!(summary.by_name.contains("n"), "{source}");
+            assert!(summary.by_name.contains_key("n"), "{source}");
         }
     }
 
@@ -1066,7 +1174,7 @@ mod tests {
             let resolver = Resolver::new(classes(&program));
             let indexed_fields: usize = resolver.fields.iter().map(HashMap::len).sum();
             assert_eq!(indexed_fields, fields);
-            let (summary, resolutions) = resolver.resolve(&writes);
+            let (summary, resolutions) = resolver.resolve(&writes, None);
             assert_eq!(resolutions, (depth - 1) * fields);
             assert_eq!(summary.declarations.len(), fields);
             assert!(summary.by_name.is_empty());

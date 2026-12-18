@@ -159,7 +159,7 @@ impl<'a> Request<'a> {
             {
                 Self::direct(name, &mut args, true)
             }
-            "init" | "agent" => Self::Human(CliCommand::parse(
+            "daemon" | "init" | "agent" => Self::Human(CliCommand::parse(
                 &mut std::iter::once(name).chain(&mut args),
             )),
             "add" | "remove" | "update" | "deps" | "metadata" | "tidy" | "outdated" | "fetch"

@@ -78,7 +78,7 @@ fn read_policy(path: &Path, work: &mut RestoreWork) -> Result<Policy> {
         return Ok(Policy::default());
     }
     anyhow::ensure!(length < POLICY_BYTES, "invalid cache policy size");
-    let mut file = std::fs::File::open(path)?;
+    let mut file = crate::regular_file::open(path)?.0;
     let mut prefix = [0; b"{\"admitted\":false".len()];
     let mut count = 0;
     while count < prefix.len() {
@@ -234,7 +234,7 @@ pub(super) fn run(
             report_clean(&frontend, work);
             // Test writability and reserve the one slot before constructing any
             // extra semantic facts. A read-only/full target just returns clean.
-            if claim(&policy_path).is_ok() {
+            if can_persist(&frontend) && claim(&policy_path).is_ok() {
                 let attempt = populate(&path, source, root, map, inputs, clean_us);
                 if let Ok(policy) = attempt {
                     crate::query_stats::query_cache(|| {
@@ -282,7 +282,7 @@ fn populate(
     let discovery = digest(&serde_json::to_vec(&inputs.check_modules)?);
     let creation_us = measure_probe(source, root, map, inputs.clone())?;
     let mut prefix = [0; 65];
-    let mut file = std::fs::File::open(path)?;
+    let mut file = crate::regular_file::open(path)?.0;
     file.read_exact(&mut prefix)?;
     // The automatic prefix has its own small bound. An explicit-mode snapshot
     // with a larger inventory must not receive an unusable positive policy.

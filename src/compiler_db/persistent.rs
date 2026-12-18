@@ -26,12 +26,33 @@ use std::{
 };
 use willow_abi::environment::Setting;
 
-// Version 5 separates exact source fingerprints from per-body reuse density.
-const FORMAT: u32 = 5;
+// Version 11 retains shared query payloads in their compact encoded form.
+const FORMAT: u32 = 14;
+
+pub(crate) mod completed;
+mod packed_fields;
+mod projection;
+pub(crate) mod summary_store;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const ADMISSION_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const AUTOMATIC_ADMISSION_BYTES: u64 = 16 * 1024;
 type ModuleIdentity = (UnitId, PathBuf, Option<SymbolModule>);
+
+thread_local! { static BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+pub(crate) struct Bypass(bool);
+impl Bypass {
+    pub(crate) fn enter() -> Self {
+        Self(BYPASS.with(|value| value.replace(true)))
+    }
+}
+impl Drop for Bypass {
+    fn drop(&mut self) {
+        BYPASS.with(|value| value.set(self.0));
+    }
+}
+pub(crate) fn bypassed() -> bool {
+    BYPASS.with(std::cell::Cell::get)
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct CacheKey {
@@ -80,9 +101,41 @@ struct Admission {
     sources: Vec<super::incremental::admission::SourceFingerprint>,
 }
 
+/// Only transformed trees need their own payload. Ordinary parsed/expanded
+/// artifacts refer to the immutable parse query in this same cache generation.
+#[derive(Serialize, Deserialize)]
+enum StoredProgram<P> {
+    Query { query: PathBuf, checksum: String },
+    Inline(P),
+}
+impl StoredProgram<Program> {
+    fn restore(self, syntax: &SyntaxQueries) -> Result<Program> {
+        match self {
+            Self::Query { query, checksum } => syntax.shared_program_record(&query, &checksum),
+            Self::Inline(program) => Ok(program),
+        }
+    }
+}
+fn store_program(
+    syntax: &SyntaxQueries,
+    file: FileId,
+    program: Box<serde_json::value::RawValue>,
+) -> Result<StoredProgram<Box<serde_json::value::RawValue>>> {
+    Ok(match syntax.shared_program(file, &program)? {
+        Some(query) => StoredProgram::Query {
+            query,
+            checksum: digest(program.get().as_bytes()),
+        },
+        None => StoredProgram::Inline(program),
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 struct Snapshot<
-    Records = Vec<(String, crate::semantic::type_checker::precheck::Record)>,
+    Records = Vec<(
+        String,
+        crate::semantic::type_checker::precheck::EncodedRecord,
+    )>,
     Facts = [crate::semantic::type_checker::precheck::ClassBodyFacts; 2],
     ProgramRecord = Program,
     Bodies = BodySnapshot,
@@ -91,16 +144,50 @@ struct Snapshot<
     admission: Admission,
     // Must follow admission for the explicit incremental-mode prefix reader.
     density: Vec<super::incremental::admission::SourceAdmission>,
+    #[serde(
+        serialize_with = "packed_fields::serialize",
+        deserialize_with = "packed_fields::deserialize",
+        bound(
+            serialize = "Records: Serialize",
+            deserialize = "Records: serde::de::DeserializeOwned"
+        )
+    )]
     prechecks: Records,
     class_body_facts: Facts,
     key: CacheKey,
     id_ends: [u64; 2],
     modules: Vec<ModuleIdentity>,
-    parsed: Vec<(FileId, String, ProgramRecord)>,
-    expanded: Vec<(FileId, ProgramRecord)>,
+    #[serde(
+        serialize_with = "packed_fields::serialize",
+        deserialize_with = "packed_fields::deserialize",
+        bound(
+            serialize = "ProgramRecord: Serialize",
+            deserialize = "ProgramRecord: serde::de::DeserializeOwned"
+        )
+    )]
+    parsed: Vec<(FileId, String, StoredProgram<ProgramRecord>)>,
+    #[serde(
+        serialize_with = "packed_fields::serialize",
+        deserialize_with = "packed_fields::deserialize",
+        bound(
+            serialize = "ProgramRecord: Serialize",
+            deserialize = "ProgramRecord: serde::de::DeserializeOwned"
+        )
+    )]
+    expanded: Vec<(FileId, StoredProgram<ProgramRecord>)>,
     index: Rc<BodyIndex>,
+    #[serde(
+        serialize_with = "packed_fields::serialize",
+        deserialize_with = "packed_fields::deserialize",
+        bound(
+            serialize = "Bodies: Serialize",
+            deserialize = "Bodies: serde::de::DeserializeOwned"
+        )
+    )]
     bodies: Bodies,
+    #[serde(with = "packed_fields")]
     syntax: SyntaxSnapshot,
+    #[serde(with = "packed_fields")]
     effects: super::effects::EffectSnapshot,
     definitions: Vec<(
         super::stable_path::StableDefPath,
@@ -183,6 +270,7 @@ struct RestoreWork {
     changed_sources: usize,
 }
 
+#[cfg(test)]
 fn load_admitted(
     path: &Path,
     key: &CacheKey,
@@ -216,8 +304,8 @@ fn load_admitted_revision(
             Ok(count)
         }
     }
-    let file = std::fs::File::open(path)?;
-    let length = file.metadata()?.len();
+    let (file, metadata) = crate::regular_file::open(path)?;
+    let length = metadata.len();
     anyhow::ensure!(length <= MAX_BYTES, "invalid cache size");
     let budget = if unchanged_only {
         AUTOMATIC_ADMISSION_BYTES
@@ -290,7 +378,7 @@ fn load_admitted_revision(
             let current = if input.file == FileId::ENTRY {
                 std::borrow::Cow::Borrowed(source)
             } else {
-                match super::captured::FileInput::read(input.path.clone()) {
+                match super::captured::FileInput::read_optional(input.path.clone()) {
                     Ok(file) => std::borrow::Cow::Owned(file.source),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         std::borrow::Cow::Borrowed("")
@@ -326,7 +414,7 @@ fn load_admitted_revision(
 
 #[cfg(test)]
 fn load(path: &Path, key: &CacheKey) -> Result<(DiskRevision, SyntaxQueries)> {
-    load_file(std::fs::File::open(path)?, key)
+    load_file(crate::regular_file::open(path)?.0, key)
 }
 
 fn load_file(file: std::fs::File, key: &CacheKey) -> Result<(DiskRevision, SyntaxQueries)> {
@@ -334,15 +422,18 @@ fn load_file(file: std::fs::File, key: &CacheKey) -> Result<(DiskRevision, Synta
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     anyhow::ensure!(
-        bytes.len() as u64 <= MAX_BYTES && bytes.len() >= 65,
+        bytes.len() as u64 <= MAX_BYTES && bytes.len() > 65,
         "invalid cache size"
     );
-    let (checksum, payload) = bytes.split_at(65);
+    anyhow::ensure!(bytes[64] == b'\n', "invalid cache checksum header");
     anyhow::ensure!(
-        checksum[64] == b'\n' && &checksum[..64] == digest(payload).as_bytes(),
+        digest(&bytes[65..]).as_bytes() == &bytes[..64],
         "cache checksum mismatch"
     );
-    let snapshot: Snapshot = serde_json::from_slice(payload)?;
+    // The fallback restores a full revision. Parsing a bounded slice avoids
+    // serde's byte-at-a-time reader overhead; release it before constructing
+    // query tables and artifact stores. Completed checks use no such payload.
+    let snapshot: Snapshot = serde_json::from_slice(&bytes[65..])?;
     drop(bytes);
     anyhow::ensure!(snapshot.key == *key, "incompatible compiler cache");
     let mut units = std::collections::HashSet::new();
@@ -355,11 +446,19 @@ fn load_file(file: std::fs::File, key: &CacheKey) -> Result<(DiskRevision, Synta
     }
     // Reserving ranges also covers IDs belonging only to synthesized bodies.
     crate::parser::ast::reserve_cached_ids(snapshot.id_ends)?;
+    crate::query_stats::query_cache(|| {
+        let (inputs, queries, values) = snapshot.syntax.record_counts();
+        serde_json::json!({"cache_restoration": {"inputs": inputs, "query_memos": queries,
+            "shared_payloads": values, "precheck_records": snapshot.prechecks.len(),
+            "parsed_modules": snapshot.parsed.len(), "expanded_modules": snapshot.expanded.len()}})
+        .to_string()
+    });
     let syntax = SyntaxQueries::from_disk(snapshot.syntax)?;
     let artifacts = UnitArtifacts::new()?;
     let store = Rc::clone(&artifacts.store);
     let mut parsed = ParsedRecords::new();
     for (file, hash, program) in snapshot.parsed {
+        let program = program.restore(&syntax)?;
         anyhow::ensure!(
             parsed
                 .insert(file, (hash, store.write(&program)?))
@@ -370,7 +469,7 @@ fn load_file(file: std::fs::File, key: &CacheKey) -> Result<(DiskRevision, Synta
     let expanded = snapshot
         .expanded
         .into_iter()
-        .map(|(file, program)| Ok((file, store.write(&program)?)))
+        .map(|(file, program)| Ok((file, store.write(&program.restore(&syntax)?)?)))
         .collect::<Result<_>>()?;
     let bodies = BodyQueries::from_disk(
         snapshot.bodies,
@@ -411,9 +510,7 @@ fn save(path: &Path, key: CacheKey, frontend: &Frontend, syntax: &SyntaxQueries)
             Ok((
                 file,
                 hash.clone(),
-                artifacts
-                    .store
-                    .read::<Box<serde_json::value::RawValue>>(*record)?,
+                store_program(syntax, file, artifacts.store.read(*record)?)?,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -456,9 +553,7 @@ fn save(path: &Path, key: CacheKey, frontend: &Frontend, syntax: &SyntaxQueries)
             .map(|(&file, &record)| {
                 Ok((
                     file,
-                    artifacts
-                        .store
-                        .read::<Box<serde_json::value::RawValue>>(record)?,
+                    store_program(syntax, file, artifacts.store.read(record)?)?,
                 ))
             })
             .collect::<Result<_>>()?,
@@ -468,29 +563,50 @@ fn save(path: &Path, key: CacheKey, frontend: &Frontend, syntax: &SyntaxQueries)
         effects: frontend.db.effects.disk_snapshot(),
         definitions,
     };
-    struct BoundedBytes(Vec<u8>);
-    impl std::io::Write for BoundedBytes {
-        fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
-            if input.len() as u64 > MAX_BYTES.saturating_sub(self.0.len() as u64) {
-                return Err(std::io::Error::other("compiler cache size limit"));
-            }
-            self.0.extend_from_slice(input);
-            Ok(input.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = BoundedBytes(vec![b' '; 65]);
-    serde_json::to_writer(&mut writer, &snapshot)?;
-    let mut bytes = writer.0;
-    drop(snapshot);
-    anyhow::ensure!(bytes.len() as u64 <= MAX_BYTES, "compiler cache size limit");
-    let checksum = digest(&bytes[65..]);
-    bytes[..64].copy_from_slice(checksum.as_bytes());
-    bytes[64] = b'\n';
     std::fs::create_dir_all(path.parent().context("cache parent")?)?;
-    replace_cache(path, &bytes)
+    replace_cache_with(path, |file| {
+        use std::io::{BufWriter, Seek, SeekFrom, Write};
+        struct HashedWriter<W> {
+            writer: W,
+            hash: Sha256,
+            bytes: u64,
+        }
+        impl<W: Write> Write for HashedWriter<W> {
+            fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+                if input.len() as u64 > MAX_BYTES.saturating_sub(65 + self.bytes) {
+                    return Err(std::io::Error::other("compiler cache size limit"));
+                }
+                let count = self.writer.write(input)?;
+                self.hash.update(&input[..count]);
+                self.bytes += count as u64;
+                Ok(count)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.writer.flush()
+            }
+        }
+        file.write_all(&[b' '; 65])?;
+        // Buffer above hashing so serde's small writes do not each call SHA.
+        let mut writer = BufWriter::with_capacity(
+            64 * 1024,
+            HashedWriter {
+                writer: &mut *file,
+                hash: Sha256::new(),
+                bytes: 0,
+            },
+        );
+        serde_json::to_writer(&mut writer, &snapshot)?;
+        writer.flush()?;
+        let checksum = format!(
+            "{:x}",
+            crate::hex::Hex(&writer.get_ref().hash.clone().finalize())
+        );
+        drop(writer);
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(checksum.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()
+    })
 }
 
 pub(crate) fn run(
@@ -509,15 +625,31 @@ pub(crate) fn run(
     {
         return crate::run_frontend_revision(source, root, map, inputs, emitter, None, None);
     }
-    if !willow_abi::settings::query_cache() {
+    if bypassed() || !willow_abi::settings::query_cache() {
         return crate::run_frontend_revision(source, root, map, inputs, emitter, None, None);
     }
-    if Setting::QueryCache.os().as_deref() == Some(std::ffi::OsStr::new("1")) {
+    if inputs.incremental_check
+        || Setting::QueryCache.os().as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
         // Preserve explicit opt-in for cache diagnostics and incremental probes.
         run_enabled(source, root, map, inputs, emitter)
     } else {
         automatic::run(source, root, map, inputs, emitter)
     }
+}
+
+// The frontend owns the scope that issued its results, even when a
+// standalone driver's thread-local guard has already been dropped. Disk
+// snapshots include safety and effect facts, so exclude any solver demand.
+pub(crate) fn can_persist(frontend: &Frontend) -> bool {
+    frontend
+        .db
+        .effects
+        .proofs
+        .borrow()
+        .request
+        .as_ref()
+        .is_some_and(|request| request.receipt().reusable())
 }
 
 fn run_enabled(
@@ -540,8 +672,19 @@ fn run_enabled(
     let path = cache_path(inputs.query_cache_root.as_deref().unwrap_or(root), entry);
     let restore_start = std::time::Instant::now();
     let mut restore_work = RestoreWork::default();
-    let loaded = load_admitted(&path, &key, source, &mut restore_work).ok();
+    let loaded = load_admitted_revision(
+        &path,
+        &key,
+        source,
+        &mut restore_work,
+        None,
+        inputs.snapshot_generation.as_deref(),
+    )
+    .ok();
     let hit = loaded.is_some();
+    if !hit {
+        inputs.snapshot = Default::default();
+    }
     let (previous, syntax) = match loaded {
         Some((previous, syntax)) => (Some(previous), syntax),
         None => (None, SyntaxQueries::default()),
@@ -565,10 +708,11 @@ fn run_enabled(
     let frontend_us = frontend_start.elapsed().as_micros();
     let stats = syntax.borrow().stats();
     crate::query_stats::query_cache(|| {
-        serde_json::json!({"loaded": hit, "restore_work": restore_work, "cache_restore_us": restore_us, "frontend_us": frontend_us, "effects_scanned": frontend.db.effects.work().0, "effects_recomputed": frontend.db.effects.work().1, "precheck_replay_us": frontend.db.prechecks.replay_us.get(), "precheck_semantic_us": frontend.db.prechecks.semantic_us.get(), "declaration_validations": frontend.db.prechecks.validations.get(), "precheck_declarations": frontend.db.prechecks.declarations.get(), "precheck_bodies": frontend.db.prechecks.bodies.get(), "precheck_signatures": frontend.db.prechecks.signatures.get(), "precheck_instances": frontend.db.prechecks.instances.get(), "precheck_templates": frontend.db.prechecks.templates.get(), "signature_checks": frontend.db.typed_bodies.signature_checks.get(), "concurrency_checks": frontend.db.typed_bodies.concurrency_checks.get(), "async_borrow_checks": frontend.db.typed_bodies.async_borrow_checks.get(), "typechecks": frontend.db.typed_bodies.typechecks(), "reused_bodies": frontend.db.typed_bodies.reused(), "queries_recomputed": stats.recomputed, "queries_validated": stats.validated, "dependency_edges_visited": stats.dependency_edges_visited}).to_string()
+        serde_json::json!({"loaded": hit, "restore_work": restore_work, "cache_restore_us": restore_us, "frontend_us": frontend_us, "effects_scanned": frontend.db.effects.work().0, "effects_recomputed": frontend.db.effects.work().1, "precheck_replay_us": frontend.db.prechecks.replay_us.get(), "precheck_semantic_us": frontend.db.prechecks.semantic_us.get(), "declaration_validations": frontend.db.prechecks.validations.get(), "precheck_declarations": frontend.db.prechecks.declarations.get(), "precheck_bodies": frontend.db.prechecks.bodies.get(), "precheck_signatures": frontend.db.prechecks.signatures.get(), "precheck_instances": frontend.db.prechecks.instances.get(), "precheck_templates": frontend.db.prechecks.templates.get(), "signature_checks": frontend.db.typed_bodies.signature_checks.get(), "concurrency_checks": frontend.db.typed_bodies.concurrency_checks.get(), "async_borrow_checks": frontend.db.typed_bodies.async_borrow_checks.get(), "typechecks": frontend.db.typed_bodies.typechecks(), "reused_bodies": frontend.db.typed_bodies.reused(), "queries_recomputed": stats.recomputed, "queries_validated": stats.validated, "dependency_edges_visited": stats.dependency_edges_visited, "invalidation_nodes_visited": stats.invalidation_nodes_visited, "invalidation_edges_visited": stats.invalidation_edges_visited}).to_string()
     });
     // Cache failures never change successful compilation into a failure.
     if !read_only
+        && can_persist(&frontend)
         && (!hit || restore_work.changed_sources != 0 || frontend.db.typed_bodies.typechecks() != 0)
         && let Err(error) = save(&path, key, &frontend, &syntax.borrow())
     {

@@ -1,3 +1,4 @@
+pub(crate) mod checking;
 pub mod diagnostic;
 pub mod error_code;
 pub mod label;

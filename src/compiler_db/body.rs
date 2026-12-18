@@ -153,6 +153,9 @@ pub(crate) struct BodyQueries {
     expanded: std::cell::RefCell<HashMap<BodyId, Rc<serde_json::Value>>>,
     checks: std::cell::RefCell<HashMap<(BodyId, CheckKind), Rc<CheckRecord>>>,
     active_checks: std::cell::RefCell<HashSet<(BodyId, CheckKind)>>,
+    /// A reduced body scope could not resolve a template supplied by the
+    /// declaration pass. Its provisional diagnostics cannot be published.
+    pub(crate) missing_template: std::cell::Cell<bool>,
     pub(crate) signature_checks: std::cell::Cell<usize>,
     pub(crate) concurrency_checks: std::cell::Cell<usize>,
     pub(crate) async_borrow_checks: std::cell::Cell<usize>,
@@ -165,6 +168,9 @@ pub(crate) struct BodyQueries {
     >,
     correspondence: std::cell::RefCell<super::syntax::Correspondence>,
     candidates: std::cell::RefCell<HashMap<BodyId, ReuseCandidate>>,
+    // Region stores never become disk or cross-revision replay candidates.
+    // Their declaration environment and read graph remain live.
+    region_only: bool,
     signatures: std::cell::RefCell<HashMap<SignatureKey, Rc<serde_json::Value>>>,
     dependencies: std::cell::RefCell<
         std::collections::HashMap<BodyId, Vec<crate::semantic::symbols::SymbolRead>>,
@@ -178,6 +184,21 @@ pub(crate) struct BodyQueries {
 }
 
 impl BodyQueries {
+    /// The live declaration environments own invalidation. Retain immutable
+    /// typed records, without the structural replay keys used by disk sessions.
+    pub(crate) fn retain_typed_records(&self) {
+        *self.expanded.borrow_mut() = HashMap::new();
+        *self.checks.borrow_mut() = HashMap::new();
+        *self.active_checks.borrow_mut() = HashSet::new();
+        *self.candidates.borrow_mut() = HashMap::new();
+        *self.signatures.borrow_mut() = HashMap::new();
+        *self.dependencies.borrow_mut() = HashMap::new();
+        self.tracking.borrow_mut().take();
+        self.normalized.release_completed();
+        self.assignment.release_completed();
+        self.borrows.release_completed();
+        *self.dispatch.borrow_mut() = HashMap::new();
+    }
     pub(crate) fn with_query_context(mut self, context: &super::query::QueryContext) -> Self {
         self.typed.set_context(context);
         self.normalized.set_context(context);
@@ -790,8 +811,12 @@ impl BodyQueries {
         {
             reads.push(owner);
         }
-        for read in reads {
-            self.signature(unit, read, symbols);
+        // Preserve the complete read inventory. Only materialize replay
+        // signatures when a later query can actually consume the snapshot.
+        if !self.region_only {
+            for read in reads {
+                self.signature(unit, read, symbols);
+            }
         }
         true
     }
@@ -912,6 +937,13 @@ impl BodyQueries {
         self.typed.stats()
     }
 
+    pub(crate) fn region(store: Rc<ArtifactStore>, index: Rc<BodyIndex>) -> Self {
+        Self {
+            region_only: true,
+            ..Self::new(store, index)
+        }
+    }
+
     pub(crate) fn new(store: Rc<ArtifactStore>, index: Rc<BodyIndex>) -> Self {
         {
             let context = super::query::QueryContext::default();
@@ -920,6 +952,7 @@ impl BodyQueries {
                 expanded: Default::default(),
                 checks: Default::default(),
                 active_checks: Default::default(),
+                missing_template: Default::default(),
                 signature_checks: Default::default(),
                 concurrency_checks: Default::default(),
                 async_borrow_checks: Default::default(),
@@ -930,6 +963,7 @@ impl BodyQueries {
                 dispatch: Default::default(),
                 correspondence: Default::default(),
                 candidates: Default::default(),
+                region_only: false,
                 signatures: Default::default(),
                 dependencies: Default::default(),
                 typechecks: Default::default(),
@@ -984,12 +1018,15 @@ impl BodyQueries {
             };
             let mut deps = vec![QueryNode::TypedBody(typed)];
             // Direct effects and borrow reports inspect checked body syntax,
-            // expression types and reference modes, not import lists. Resolution
+            // expression types and reference modes, not import lists. Resolved
+            // references are a projection of those same checked facts. Resolution
             // changes invalidate those facts through the typed body's reads;
             // its syntax revision also covers nested bodies and syntax-only edits.
             if !matches!(
                 node,
-                QueryNode::DirectEffects(_) | QueryNode::AsyncBorrowReport(_)
+                QueryNode::DirectEffects(_)
+                    | QueryNode::AsyncBorrowReport(_)
+                    | QueryNode::ResolvedReferences(_)
             ) {
                 deps.push(QueryNode::SyntaxImports(path));
             }
@@ -1228,6 +1265,19 @@ impl BodyQueries {
     pub(crate) fn read(&self, id: BodyId) -> Result<TypedBody> {
         let record = self.typed_record(id)?;
         self.store.read(*record)
+    }
+
+    pub(crate) fn read_small(&self, id: BodyId) -> Result<TypedBody> {
+        self.store.read_small(*self.typed_record(id)?)
+    }
+
+    /// The declaration environment and this body's syntax are unchanged. Only
+    /// a dependency summary is being evaluated in a candidate checking region.
+    pub(crate) fn inherit_typed_body(&self, previous: &TypedBody, id: BodyId) -> Result<()> {
+        let record = self.store.write(previous)?;
+        self.typed.seed(id, record);
+        self.seeded.borrow_mut().insert(id);
+        Ok(())
     }
 
     fn typed_record(&self, id: BodyId) -> Result<std::sync::Arc<usize>> {

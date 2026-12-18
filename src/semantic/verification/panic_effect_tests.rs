@@ -282,6 +282,7 @@ fn proof_no_panic_solver_work_counts() {
 
 #[test]
 fn proof_no_panic_contract_and_data_changes_invalidate() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     fn parse(source: &str) -> Program {
         let (program, errors) =
             crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap())

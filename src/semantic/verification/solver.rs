@@ -1,8 +1,33 @@
 use super::error::{FailureKind::Infrastructure, VerificationResult};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use super::service::{Scope, Transport};
 use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::{process::Command, sync::mpsc::sync_channel};
+
+pub(super) const VERSION_REQUEST: &str = "(get-info :version)\n";
+pub(super) fn validate_version(version: &str) -> VerificationResult<()> {
+    if version.trim() != format!("(:version \"{VERSION}\")") {
+        return Err(Infrastructure.error(format!(
+            "requires Z3 {VERSION}; received {}",
+            version.trim()
+        )));
+    }
+    Ok(())
+}
+
+pub(super) const RESET: &str = "(reset)\n";
+pub(super) const FRAME: &str = "(echo \"willow-end\")\n";
+pub(super) const LIMIT: usize = 64 * 1024 * 1024;
+
+// Each receipt includes reset + settings. In a complete session the first
+// reset is replaced by exactly one version request. Framing is transport only.
+pub(super) fn session_bytes(charges: usize) -> usize {
+    charges.saturating_add(VERSION_REQUEST.len() - RESET.len())
+}
+
+pub(super) fn exceeds_limit(charges: usize) -> bool {
+    session_bytes(charges) > LIMIT
+}
 
 pub(super) const VERSION: &str = "4.15.4";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,104 +57,170 @@ impl Answer {
 }
 
 pub(super) struct Solver {
-    child: Child,
-    input: SyncSender<String>,
-    written: Receiver<VerificationResult<()>>,
-    output: Receiver<VerificationResult<String>>,
-    pub transcript: String,
+    io: Transport,
+    generated: usize,
+    frames: usize,
+    exchange_time: Duration,
+    rejected: usize,
+    logical: usize,
+    reserved: usize,
+    transcript: String,
+    exported: usize,
     deadline: Instant,
     timeout: Duration,
     poisoned: bool,
+    has_proof: bool,
 }
 impl Drop for Solver {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        crate::query_stats::query_cache(|| {
+            serde_json::json!({"solver_input":{
+                "generated_bytes": self.generated,
+                "transmitted_bytes": self.io.sent,
+                "framing_bytes": self.frames,
+                "exchange_us":self.exchange_time.as_micros(),
+                "rejected_bytes": self.rejected,
+                "transcript_bytes": self.transcript.len() + self.exported,
+                "reserved_bytes": self.reserved,
+                "charged_bytes": self.logical,
+            }})
+            .to_string()
+        });
     }
 }
 impl Solver {
-    pub fn new(path: &std::path::Path, timeout_ms: u64) -> VerificationResult<Self> {
-        let mut command = Command::new(path);
-        command.args(["-in", "-smt2"]);
-        Self::from_command(command, timeout_ms)
+    pub fn start(o: &super::Options) -> VerificationResult<Self> {
+        if let Some(scope) = Scope::current() {
+            scope.invoked();
+        }
+        if !super::valid_budget(o) {
+            return Err(Infrastructure.error("invalid verification timeout/resource budget"));
+        }
+        let io = Transport::open(o);
+        crate::query_stats::query_cache(|| {
+            serde_json::json!({"solver_launch":{"opened":io.is_ok()}}).to_string()
+        });
+        Self::connect(io?, o.timeout_ms)
     }
-    fn from_command(mut command: Command, timeout_ms: u64) -> VerificationResult<Self> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| Infrastructure.error(format!("cannot start pinned Z3 {VERSION}: {e}")))?;
-        let mut input = child
-            .stdin
-            .take()
-            .ok_or_else(|| Infrastructure.error("solver stdin unavailable"))?;
-        let output = child
-            .stdout
-            .take()
-            .ok_or_else(|| Infrastructure.error("solver stdout unavailable"))?;
-        let (commands, requests) = sync_channel::<String>(1);
-        let (sent, written) = sync_channel(1);
-        std::thread::spawn(move || {
-            while let Ok(command) = requests.recv() {
-                let result = input
-                    .write_all(command.as_bytes())
-                    .and_then(|_| input.flush())
-                    .map_err(|e| Infrastructure.error(format!("solver input error: {e}")));
-                let failed = result.is_err();
-                if sent.send(result).is_err() || failed {
-                    break;
-                }
-            }
-        });
-        let (tx, rx) = sync_channel(64);
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(output);
-            loop {
-                let mut line = String::new();
-                // Bound a malformed solver's individual response as well as the
-                // aggregate collected by exchange.
-                let read = std::io::Read::take(&mut reader, 1_048_576).read_line(&mut line);
-                match read {
-                    Ok(0) => break,
-                    Ok(_) if line.len() < 1_048_576 => {
-                        if tx.send(Ok(line)).is_err() {
-                            break;
-                        }
-                    }
-                    _ => {
-                        let _ = tx.send(Err(
-                            Infrastructure.error("invalid or oversized solver output")
-                        ));
-                        break;
-                    }
-                }
-            }
-        });
-        let mut s = Self {
-            child,
-            input: commands,
-            written,
-            output: rx,
+    pub fn healthy(&self) -> bool {
+        !self.poisoned
+    }
+    #[cfg(test)]
+    pub fn new(path: &std::path::Path, timeout_ms: u64) -> VerificationResult<Self> {
+        Self::start(&super::Options {
+            solver: path.into(),
+            timeout_ms,
+            ..Default::default()
+        })
+    }
+    #[cfg(test)]
+    fn from_command(command: Command, timeout_ms: u64) -> VerificationResult<Self> {
+        Self::connect(Transport::test(command)?, timeout_ms)
+    }
+    fn connect(io: Transport, timeout_ms: u64) -> VerificationResult<Self> {
+        let mut s = Self::session(io, timeout_ms);
+        let version = s.exchange(VERSION_REQUEST)?;
+        validate_version(&version)?;
+        s.exchange(&Self::settings(timeout_ms))?;
+        Ok(s)
+    }
+
+    fn session(io: Transport, timeout_ms: u64) -> Self {
+        Self {
+            io,
+            generated: 0,
+            frames: 0,
+            exchange_time: Duration::ZERO,
+            rejected: 0,
+            logical: 0,
+            reserved: 0,
             transcript: String::new(),
+            exported: 0,
             deadline: Instant::now() + Duration::from_secs(60),
             timeout: Duration::from_millis(timeout_ms.max(1)),
             poisoned: false,
-        };
-        let version = s.exchange("(get-info :version)\n")?;
-        if version.trim() != format!("(:version \"{VERSION}\")") {
-            return Err(Infrastructure.error(format!(
-                "requires Z3 {VERSION}; received {}",
-                version.trim()
-            )));
+            has_proof: false,
         }
-        s.exchange(&format!("(set-option :print-success false)\n(set-option :produce-models true)\n(set-option :memory_max_size 512)\n(set-option :smt.random_seed 0)\n(set-option :sat.random_seed 0)\n(set-option :timeout {timeout_ms})\n"))?;
-        Ok(s)
     }
-    pub fn exchange(&mut self, command: &str) -> VerificationResult<String> {
+
+    fn settings(timeout_ms: u64) -> String {
+        format!(
+            "(set-option :print-success false)\n(set-option :produce-models true)\n(set-option :memory_max_size 512)\n(set-option :smt.random_seed 0)\n(set-option :sat.random_seed 0)\n(set-option :timeout {timeout_ms})\n"
+        )
+    }
+
+    pub(super) fn transcript_len(&self) -> usize {
+        self.transcript.len()
+    }
+
+    pub fn take_transcript(&mut self) -> String {
+        self.exported += self.transcript.len();
+        std::mem::take(&mut self.transcript)
+    }
+
+    pub fn reserve(&mut self, bytes: usize) {
+        debug_assert!(!self.has_proof);
+        self.reserved = bytes;
+        self.poisoned |= exceeds_limit(bytes);
+        self.logical = self.logical.saturating_add(bytes);
+    }
+
+    pub fn position(&self) -> usize {
+        if self.has_proof {
+            self.logical
+        } else {
+            self.reserved + VERSION_REQUEST.len() - RESET.len()
+        }
+    }
+
+    pub(super) fn charge(&mut self, bytes: usize) -> VerificationResult<()> {
+        self.logical = self.logical.saturating_add(bytes);
+        if self.logical > LIMIT {
+            self.rejected = self.rejected.saturating_add(bytes);
+            self.poisoned = true;
+            return Err(Infrastructure.error("SMT byte budget exceeded"));
+        }
+        Ok(())
+    }
+
+    pub fn cached_obligations(&mut self, start: usize, cost: usize) -> VerificationResult<()> {
+        // An invocation-local hit still consumes the original proof budget.
+        self.charge(cost.saturating_sub(self.logical - start))
+    }
+
+    pub fn available(&self) -> VerificationResult<()> {
         if self.poisoned {
             return Err(Infrastructure.error("solver session is invalid after an earlier error"));
         }
+        Ok(())
+    }
+
+    /// Keep the checked process, transcript limit and deadline. Z3's learned
+    /// state and declaration order can change which satisfying model is shown.
+    /// Each fresh proof starts with just its own inputs.
+    pub fn begin_proof(
+        &mut self,
+        options: &super::Options,
+        context: &str,
+    ) -> VerificationResult<()> {
+        let mut commands = String::new();
+        if self.has_proof {
+            commands.push_str(RESET);
+            commands.push_str(&Self::settings(options.timeout_ms));
+        }
+        self.has_proof = true;
+        commands += &format!(
+            "(set-option :rlimit {})\n{}",
+            options.resource_limit,
+            super::PRELUDE
+        );
+        commands += context;
+        self.exchange(&commands)?;
+        Ok(())
+    }
+    pub fn exchange(&mut self, command: &str) -> VerificationResult<String> {
+        self.generated += command.len();
+        self.available()?;
         let result = self.exchange_inner(command);
         if result.is_err() {
             self.poisoned = true;
@@ -140,38 +231,22 @@ impl Solver {
         if Instant::now() >= self.deadline {
             return Err(Infrastructure.error("verification budget timeout"));
         }
-        if self.transcript.len().saturating_add(command.len()) > 64 * 1024 * 1024 {
-            return Err(Infrastructure.error("SMT byte budget exceeded"));
-        }
+        self.charge(command.len())?;
         self.transcript.push_str(command);
         let deadline = self
             .deadline
             .min(Instant::now() + self.timeout + Duration::from_secs(1));
-        self.input
-            .try_send(format!("{command}(echo \"willow-end\")\n"))
-            .map_err(|_| Infrastructure.error("solver input unavailable"))?;
-        self.written
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| Infrastructure.error("solver input timeout"))??;
-        let mut text = String::new();
-        loop {
-            let duration = deadline.saturating_duration_since(Instant::now());
-            let line = self
-                .output
-                .recv_timeout(duration)
-                .map_err(|_| Infrastructure.error("solver timeout or unexpected EOF"))??;
-            if line.trim() == "willow-end" {
-                break;
-            }
-            text.push_str(&line);
-            if text.len() > 1_048_576 {
-                return Err(Infrastructure.error("oversized solver response"));
-            }
+        let io = &mut self.io;
+        self.frames += FRAME.len();
+        let start = (*crate::diagnostic_settings::QUERY_CACHE_STATS).then(Instant::now);
+        let result = io.exchange(command, FRAME, deadline);
+        if let Some(start) = start {
+            self.exchange_time += start.elapsed();
         }
-        if text.contains("(error") {
-            return Err(Infrastructure.error(format!("solver rejected VC: {}", text.trim())));
-        }
-        Ok(text)
+        result
+    }
+    fn assertion(formula: &str) -> String {
+        format!("(push 1)\n(assert {formula})\n(check-sat)\n")
     }
     pub fn query(
         &mut self,
@@ -187,7 +262,7 @@ impl Solver {
         inputs: &[String],
         details: impl FnOnce(&mut Self) -> VerificationResult<T>,
     ) -> VerificationResult<(Answer, Option<String>, T)> {
-        let answer = self.exchange(&format!("(push 1)\n(assert {formula})\n(check-sat)\n"))?;
+        let answer = self.exchange(&Self::assertion(formula))?;
         let answer = Answer::parse(&answer).inspect_err(|_| self.poisoned = true)?;
         let model = if answer == Answer::Sat && !inputs.is_empty() {
             Some(
@@ -218,14 +293,44 @@ mod tests {
     }
     #[test]
     fn verification_solver_rejects_wrong_version_eof_and_malformed_output() {
-        assert!(fake("print('(:version \"0.0\")'); print('willow-end')", 10).is_err());
-        assert!(fake("pass", 10).is_err());
+        let wrong = fake("print('(:version \"0.0\")'); print('willow-end')", 10)
+            .err()
+            .expect("wrong version");
+        assert_eq!(
+            wrong.message,
+            format!("requires Z3 {VERSION}; received (:version \"0.0\")")
+        );
+        let eof = fake("pass", 10).err().expect("closed stream");
+        assert_eq!(eof.message, "solver timeout or unexpected EOF");
         let script = "import sys\nfor line in sys.stdin:\n if 'get-info' in line: print('(:version \"4.15.4\")')\n elif 'check-sat' in line: print('banana')\n elif 'echo' in line: print('willow-end')\n";
         let mut s = fake(script, 100).unwrap();
         let err = s.query("true", &[]).unwrap_err();
         assert_eq!(err.kind.code(), crate::diagnostics::ErrorCode::E2632);
         assert_eq!(err.message, "malformed solver status: banana");
         assert!(s.poisoned);
+    }
+    #[test]
+    fn verification_solver_byte_limit_includes_failed_attempts() {
+        let mut solver = Solver::new(&super::super::tests::options().solver, 5000).unwrap();
+        let first = solver.transcript.len();
+        let command = "(check-sat)\n";
+        solver.reserve(LIMIT - first - command.len());
+        solver.exchange(command).unwrap();
+        assert_eq!(solver.logical, LIMIT);
+        assert_eq!(solver.transcript.len(), first + command.len());
+        let before = solver.io.sent;
+        assert_eq!(before, solver.generated + solver.frames);
+        assert_eq!(
+            solver.exchange("\n").unwrap_err().message,
+            "SMT byte budget exceeded"
+        );
+        assert_eq!(solver.generated, solver.transcript.len() + 1);
+        assert_eq!(solver.io.sent, before);
+        assert!(solver.poisoned);
+        assert!(!exceeds_limit(LIMIT - VERSION_REQUEST.len() + RESET.len()));
+        assert!(exceeds_limit(
+            LIMIT - VERSION_REQUEST.len() + RESET.len() + 1
+        ));
     }
     #[test]
     fn verification_solver_timeout_is_bounded_and_poisoned() {
@@ -251,7 +356,7 @@ mod tests {
                     .message
                     .contains("timeout")
             );
-            assert!(s.child.try_wait().unwrap().is_none());
+            assert!(s.io.running());
             assert!(s.poisoned);
             assert!(
                 s.exchange("(check-sat)\n")

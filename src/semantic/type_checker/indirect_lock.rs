@@ -28,7 +28,14 @@ impl TypeChecker {
             &self.analysis_calls,
             &self.builtin_calls,
             &mut self.indirect_lock,
+            self.effect_queries
+                .as_ref()
+                .filter(|(q, _)| q.observes_fields())
+                .map(|(q, u)| (q.as_ref(), *u)),
         );
+        if let Some((queries, unit)) = &self.effect_queries {
+            queries.bind_values(*unit, graph, &mut self.indirect_lock);
+        }
         let mut complete: HashMap<FunctionId, bool> = HashMap::new();
         for call in &self.indirect_lock.calls {
             *complete.entry(call.caller).or_insert(true) &= call.targets.is_some();
@@ -88,6 +95,7 @@ impl TypeChecker {
     ) {
         let key = self.symbols.function_type_key(ty);
         self.indirect_lock.values.push(FunctionValue {
+            creator: self.local.current_effect_callable,
             target,
             bit: arity_bit(arity),
             span,
@@ -263,14 +271,16 @@ impl TypeChecker {
                 continue;
             }
             for target in targets {
-                let Some(cause) = self.lock_wait_cause(target, call.span, facts) else {
+                let Some((cause, owner)) = self.lock_wait_cause(target, call.span, facts) else {
                     continue;
                 };
-                let witness = witnesses.get(target).copied().unwrap_or(cause.span);
+                let (witness, owner) = witnesses
+                    .get(target)
+                    .map_or((cause.span, owner), |&span| (span, None));
                 self.push(Diagnostic::new(Severity::Error,ErrorCode::E2604,
                     "cannot call a waiting function value while holding a Willow lock")
                     .with_label(Label::primary(call.span,"this function value can suspend the task or block the scheduler worker before returning"))
-                    .with_label(Label::secondary(witness,"this function value may wait and has a matching parameter count"))
+                    .with_wait_cause(Label::secondary(witness,"this function value may wait and has a matching parameter count"), owner)
                     .with_help("call the function value outside the critical section"));
                 break;
             }

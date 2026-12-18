@@ -3,6 +3,9 @@
 //! separate safety obligation. Summaries share helper bodies across call sites.
 use crate::parser::ast::ExprKind;
 mod cache;
+mod context;
+use context::ProofInputs;
+use std::sync::Arc;
 pub(crate) mod modular;
 #[cfg(test)]
 mod panic_effect_tests;
@@ -18,6 +21,7 @@ thread_local! {
 }
 pub mod comparison;
 mod data;
+pub(crate) use data::Models;
 mod encode;
 mod error;
 #[cfg(test)]
@@ -26,6 +30,7 @@ pub use cache::ProofCache;
 use data::*;
 use willow_abi::environment::Setting;
 mod presentation;
+pub(crate) mod service;
 mod solver;
 pub use presentation::{DisplayInput, Presentation};
 #[cfg(test)]
@@ -35,12 +40,13 @@ use crate::diagnostics::{
 };
 use crate::parser::ast::*;
 use encode::*;
-use error::{FailureKind, FunctionFailure, VerificationError, VerificationResult};
+pub(crate) use error::FailureKind;
+use error::{FunctionFailure, VerificationError, VerificationResult};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use solver::Answer;
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const PRELUDE: &str = "(define-fun wabs ((x Int)) Int (ite (< x 0) (- x) x))\n(define-fun wdiv ((x Int) (y Int)) Int (ite (= (< x 0) (< y 0)) (div (wabs x) (wabs y)) (- (div (wabs x) (wabs y)))))\n(define-fun wrem ((x Int) (y Int)) Int (- x (* y (wdiv x y))))\n";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -88,6 +94,10 @@ pub struct InferredLoopAnnotations {
 pub struct Report {
     #[serde(skip)]
     failure_kind: Option<FailureKind>,
+    #[serde(skip)]
+    proof_bytes: usize,
+    #[serde(skip)]
+    commands: std::ops::Range<usize>,
     /// Proof-admission provenance, not evidence that each reported effect is
     /// caused by this error. Effect diagnostics must establish their own cause.
     #[serde(skip)]
@@ -129,6 +139,9 @@ pub struct Options {
 }
 impl Default for Options {
     fn default() -> Self {
+        if let Some(o) = service::options() {
+            return o;
+        }
         Self {
             solver: Setting::Z3
                 .os()
@@ -159,27 +172,15 @@ impl Verification {
     fn with_artifacts(
         mut self,
         options: &Options,
+        origin: service::Origin,
         on_error: impl FnOnce(&VerificationError),
     ) -> Self {
-        if let Some(dir) = &options.artifacts
-            && let Err(cause) = self.write_artifacts(dir)
-        {
+        if let Err(cause) = service::write(&self, options, origin) {
             let error = FailureKind::Infrastructure.error(cause.to_string());
             on_error(&error);
             self.artifact_error = Some(error.message.into_owned());
         }
         self
-    }
-
-    fn write_artifacts(&self, dir: &Path) -> std::io::Result<()> {
-        let json = serde_json::to_string_pretty(&self.reports)?;
-        let mut hash = Sha256::new();
-        hash.update(self.smt.as_bytes());
-        hash.update(json.as_bytes());
-        let dir = dir.join(format!("{:x}", crate::hex::Hex(&hash.finalize())));
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join("verification.smt2"), &self.smt)?;
-        std::fs::write(dir.join("verification.json"), json)
     }
 }
 
@@ -195,6 +196,8 @@ fn digest(text: &str) -> String {
 fn report(f: &FunctionDecl, options: &Options) -> Report {
     Report {
         failure_kind: None,
+        proof_bytes: 0,
+        commands: 0..0,
         blocked_by: None,
         purity: serde_json::Value::Null,
         contract: serde_json::Value::Null,
@@ -233,6 +236,7 @@ pub(crate) fn check(
     program: &Program,
     previous: &[Diagnostic],
     calls: &crate::semantic::intrinsics::BuiltinCalls,
+    expr_types: &crate::id_collections::IdMap<ExprId, Type>,
     writes: &crate::semantic::field_writes::FieldWrites,
     options: &Options,
     cache: &mut ProofCache,
@@ -244,7 +248,21 @@ pub(crate) fn check(
         cache,
         &DataTypes {
             calls: Some(calls),
-            ..DataTypes::new(program, writes)
+            ..if program
+                .items
+                .iter()
+                .any(|i| matches!(i,Item::Function(f) if has(f,EffectContractKind::Verified)))
+            {
+                DataTypes::for_proofs(
+                    program,
+                    &data::Catalog::capture(program, writes),
+                    Some(expr_types),
+                    None,
+                    Vec::new(),
+                )
+            } else {
+                DataTypes::default()
+            }
         },
         None,
     )
@@ -271,7 +289,7 @@ fn check_with_data(
             .filter(|a| !prior.any() && a.kind == EffectContractKind::Verified)
         {
             diagnostics.push(diagnostic(
-                FailureKind::Unsupported.code(),
+                FailureKind::Unsupported,
                 a.span,
                 "UNKNOWN: @verified V1 requires a top-level scalar function",
             ));
@@ -285,6 +303,21 @@ fn check_with_data(
     {
         return (diagnostics, Verification::default());
     }
+    let anchor = program
+        .items
+        .iter()
+        .find_map(|i| match i {
+            Item::Function(f) => Some(f.span),
+            _ => None,
+        })
+        .unwrap_or_else(Span::dummy);
+    let origin = world
+        .as_ref()
+        .map_or_else(Default::default, |world| service::Origin {
+            unit: world.unit.unwrap_or(crate::module::UnitId::ENTRY).0,
+            fragment: world.retained(),
+            anchor: Some(anchor),
+        });
     let verification = verify_with_data(program, options, &prior, cache, data, world);
     for r in &verification.reports {
         if let Some(failure) = r.failure_kind
@@ -310,7 +343,7 @@ fn check_with_data(
                     .unwrap_or_default()
             });
             let mut error = diagnostic(
-                failure.code(),
+                failure,
                 failure_cause(r, failure).span,
                 &format!(
                     "@verified `{}`: {}: {detail}",
@@ -326,30 +359,22 @@ fn check_with_data(
             {
                 error.labels[0].message = format!("failed {kind}");
             }
-            diagnostics.push(error);
+            let local = r.function.rsplit("::").next().expect("verification owner");
+            diagnostics
+                .push(error.with_contract_owner(crate::semantic::ids::FunctionId::free(local)));
         }
     }
-    let verification = verification.with_artifacts(options, |error| {
-        diagnostics.push(diagnostic(
-            error.kind.code(),
-            program
-                .items
-                .iter()
-                .find_map(|i| {
-                    if let Item::Function(f) = i {
-                        Some(f.span)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(Span::dummy),
-            &format!(
-                "UNKNOWN: cannot save verification artifacts: {}",
-                error.message
-            ),
-        ));
+    let verification = verification.with_artifacts(options, origin, |error| {
+        diagnostics.push(artifact_diagnostic(anchor, &error.message));
     });
     (diagnostics, verification)
+}
+fn artifact_diagnostic(span: Span, message: &str) -> Diagnostic {
+    diagnostic(
+        FailureKind::Infrastructure,
+        span,
+        &format!("UNKNOWN: cannot save verification artifacts: {message}"),
+    )
 }
 /// Use the same location for provenance and the diagnostic it identifies.
 fn failure_cause(report: &Report, failure: FailureKind) -> DiagnosticCause {
@@ -364,8 +389,13 @@ fn failure_cause(report: &Report, failure: FailureKind) -> DiagnosticCause {
     }
 }
 
-fn diagnostic(code: ErrorCode, span: Span, message: &str) -> Diagnostic {
-    Diagnostic::new(Severity::Error, code, message).with_label(Label::primary(span,"static verification failed")).with_help("check the failed obligation and candidate inputs; UNKNOWN is not a proof; replay saved SMT with the pinned Z3 version")
+fn diagnostic(kind: FailureKind, span: Span, message: &str) -> Diagnostic {
+    let mut diagnostic = Diagnostic::new(Severity::Error, kind.code(), message).with_label(Label::primary(span,"static verification failed")).with_help("check the failed obligation and candidate inputs; UNKNOWN is not a proof; replay saved SMT with the pinned Z3 version");
+    diagnostic.production.verification = Some(kind);
+    // Template recovery can report effect diagnostics, but never runs
+    // static verification. Preserve this distinction on staged results.
+    diagnostic.production.final_only = true;
+    diagnostic
 }
 
 /// Caller must complete type, purity and transfer/loan checking first.
@@ -380,6 +410,9 @@ pub fn verify_cached(
     prior_error: bool,
     cache: &mut ProofCache,
 ) -> Verification {
+    let _standalone = service::Scope::current()
+        .is_none()
+        .then(service::Scope::begin);
     let writes = crate::semantic::field_writes::FieldWrites::from_program(program);
     verify_with_data(
         program,
@@ -389,7 +422,7 @@ pub fn verify_cached(
         &DataTypes::new(program, &writes),
         None,
     )
-    .with_artifacts(options, |_| {})
+    .with_artifacts(options, Default::default(), |_| {})
 }
 #[expect(
     clippy::too_many_lines,
@@ -403,28 +436,7 @@ fn verify_with_data(
     data: &DataTypes,
     mut world: Option<&mut modular::World>,
 ) -> Verification {
-    let imported = world
-        .as_ref()
-        .map(|w| w.imports(program, data.targets))
-        .unwrap_or_default();
-    // Provider summaries can use a scalar Option internally even when their
-    // signature returns bool. Register each imported shape once, before SMT.
-    let mut augmented;
-    let data = if imported
-        .iter()
-        .flat_map(|e| &e.scalar_options)
-        .any(|ty| !data.constructors.contains_key(ty))
-    {
-        augmented = data.clone();
-        augmented.include_scalar_options(
-            imported
-                .iter()
-                .flat_map(|e| e.scalar_options.iter().cloned()),
-        );
-        &augmented
-    } else {
-        data
-    };
+    let imported = &data.imports;
     let imported_len = imported.len();
     let functions: Vec<_> = imported
         .iter()
@@ -472,6 +484,7 @@ fn verify_with_data(
             .then_some(i)
         })
         .collect();
+    let mut schedule = service::Scope::current().map(|s| s.schedule(functions.len(), &roots));
     // Iterative DFS gives one shared topological ordering and rejects cycles.
     let mut colors = vec![0; functions.len()];
     colors[..imported_len].fill(2);
@@ -508,7 +521,7 @@ fn verify_with_data(
         }
     }
     let mut reports = Vec::new();
-    let mut semantic_digests = vec![String::new(); functions.len()];
+    let mut inputs = ProofInputs::default();
     #[derive(Clone, Copy)]
     enum FunctionState {
         Pending,
@@ -518,46 +531,23 @@ fn verify_with_data(
     let mut states = vec![FunctionState::Pending; functions.len()];
     let mut blocked: Vec<_> = functions.iter().map(|f| prior.cause(&f.name)).collect();
     let mut failures = Vec::new();
-    let mut engine = if !valid_budget(options) {
-        Err(FailureKind::Infrastructure.error("invalid verification timeout/resource budget"))
-    } else if !roots
-        .iter()
-        .any(|i| has(functions[*i], EffectContractKind::Verified))
-        || roots.iter().all(|i| prior.blocks(&functions[*i].name))
-    {
-        Err(FailureKind::Unsupported.error("type or purity checking failed"))
-    } else {
-        #[cfg(test)]
-        SOLVER_STARTS.with(|n| n.set(n.get() + 1));
-        solver::Solver::new(&options.solver, options.timeout_ms)
+    let mut issued_failures = 0;
+    let mut retained_bytes = 0;
+    let mut rendered_bytes = 0;
+    let mut engine = Engine {
+        session: None,
+        reserved: world.as_deref().map_or(0, |w| w.reserved_bytes(program)),
+        pending: ProofCache::default(),
     };
-    if let Ok(s) = &mut engine
-        && let Err(e) = s.exchange(&format!(
-            "(set-option :rlimit {})\n{PRELUDE}",
-            options.resource_limit
-        ))
-    {
-        engine = Err(e);
-    }
-    if let Ok(s) = &mut engine
-        && let Err(error) = s.exchange(&data.definitions)
-    {
-        engine = Err(error);
-    }
     for (id, export) in imported.iter().enumerate() {
-        semantic_digests[id] = export.digest.clone();
         blocked[id] = export.blocked_by;
         match &export.error {
             Some(error) => {
                 states[id] = FunctionState::Failed(failures.len());
-                failures.push(FunctionFailure::Direct(error.clone()));
+                failures.push(Arc::clone(error));
             }
             None => {
-                if let Ok(s) = &mut engine
-                    && let Err(e) = s.exchange(&export.definitions)
-                {
-                    engine = Err(e);
-                }
+                inputs.add(Arc::clone(export));
                 states[id] = FunctionState::Valid;
             }
         }
@@ -569,12 +559,18 @@ fn verify_with_data(
         options,
         edges: &edges,
     };
+    let mut recursive_receipts = Vec::new();
     for id in order {
         let f = functions[id];
         let verified = has(f, EffectContractKind::Verified);
+        // The DFS visits ordinary helpers for diagnostic causes. They have
+        // no proof export and must not become reusable assumptions.
+        let mut publisher = world
+            .as_deref_mut()
+            .filter(|_| verified || has(f, EffectContractKind::Pure));
         let mut r = report(f, options);
-        if !data.definitions.is_empty() {
-            r.contract_digest = digest(&(r.contract_digest + &data.digest));
+        if let Some(version) = data.identities.get(&f.name) {
+            r.contract_digest = digest(&(r.contract_digest + version));
         }
         r.dependencies = edges[id]
             .iter()
@@ -591,6 +587,8 @@ fn verify_with_data(
             })
         });
         r.blocked_by = blocked[id];
+        let before = engine.position();
+        let start = engine.transcript_len();
         let result = if prior.blocks(&f.name) || blocked[id].is_some() {
             let reason = if blocked[id].is_some_and(|cause| cause.code == ErrorCode::E2632) {
                 "verification infrastructure failed in a dependency"
@@ -613,7 +611,9 @@ fn verify_with_data(
             let name = functions[dep].name.as_str();
             match states[dep] {
                 FunctionState::Valid => None,
-                FunctionState::Failed(cause) => Some(FunctionFailure::Dependency { name, cause }),
+                FunctionState::Failed(cause) => {
+                    Some(FunctionFailure::dependency(name, &failures[cause]))
+                }
                 FunctionState::Pending => Some(
                     FailureKind::Unsupported
                         .error(format!(
@@ -631,11 +631,15 @@ fn verify_with_data(
                     &mut r,
                     &mut engine,
                     cache,
-                    &mut semantic_digests,
-                    world.as_deref_mut(),
+                    &mut inputs,
+                    publisher.as_deref_mut(),
                 )
-                .map_err(FunctionFailure::Direct)
+                .map_err(FunctionFailure::from)
         };
+        r.commands = start..engine.transcript_len();
+        if r.proof_bytes == 0 {
+            r.proof_bytes = engine.position() - before;
+        }
         match result {
             Ok(()) => states[id] = FunctionState::Valid,
             Err(error) => {
@@ -647,23 +651,46 @@ fn verify_with_data(
                     blocked[id] = Some(failure_cause(&r, error.kind()));
                     r.blocked_by = blocked[id];
                 }
-                if let Some(world) = world.as_deref_mut() {
-                    world.fail(f, error.message(&failures), blocked[id]);
+                let error = Arc::new(error);
+                if let Some(world) = publisher.as_deref_mut() {
+                    issued_failures += 1;
+                    retained_bytes += error.retained_bytes();
+                    world.fail(f, Arc::clone(&error), blocked[id]);
                 }
                 if verified || infrastructure {
                     let kind = error.kind();
                     r.failure_kind = Some(kind);
                     r.status = kind.status();
                     if r.status == Status::Unknown {
-                        r.unknown_reasons.push(error.message(&failures));
+                        let message = error.message();
+                        rendered_bytes += message.len();
+                        r.unknown_reasons.push(message);
                     }
                 }
                 states[id] = FunctionState::Failed(failures.len());
                 failures.push(error);
             }
         }
+        if let Some(world) = publisher {
+            // A back edge must read the output of this solve, even for
+            // unsupported recursion. Other inputs are already final in
+            // postorder and need no staging or additional report storage.
+            if cyclic.contains(&id) {
+                recursive_receipts.push((id, r.clone()));
+            } else {
+                world.discharge(f, &r, data);
+            }
+        }
+        if let Some(phase) = &mut schedule {
+            phase.discharge(id);
+        }
         if verified || matches!(r.failure_kind, Some(FailureKind::Infrastructure)) {
             reports.push(r);
+        }
+    }
+    if let Some(world) = world {
+        for (id, r) in recursive_receipts {
+            world.discharge(functions[id], &r, data);
         }
     }
     for f in &functions[imported_len..] {
@@ -683,15 +710,69 @@ fn verify_with_data(
         r.contract = serde_json::json!({"status":r.status,"requires":requires,"ensures":ensures,"verified_scope":r.verified_scope,"model":r.model,"unknown_reasons":r.unknown_reasons,"assumptions":r.dependencies});
         r.specification_provenance = serde_json::json!({"declared_origin":"developer","approval_status":"UNVERIFIED","approval_evidence":null,"contract_digest":r.contract_digest});
     }
+    crate::query_stats::query_cache(|| {
+        serde_json::json!({"verification_data":{
+            "types":data.visits,"root_subscriptions":data.roots.values().map(Vec::len).sum::<usize>(), "type_edges":data.type_edges, "field_edges":data.field_edges,
+            "definition_bytes":data.definitions.len()+inputs.definition_bytes, "datatype_bytes":inputs.datatype_bytes,
+            "context_bytes":inputs.context_bytes,
+            "contexts":inputs.contexts, "context_edges":inputs.edges,
+            "failure_nodes":issued_failures, "failure_bytes":retained_bytes, "rendered_bytes":rendered_bytes
+        }})
+        .to_string()
+    });
     reports.sort_by_key(|r| (r.location.file_id.0, r.location.start));
-    let smt = engine
-        .as_ref()
-        .map(|s| s.transcript.clone())
-        .unwrap_or_default();
+    if let Some(phase) = schedule {
+        phase.finish();
+    }
+    let mut smt = String::new();
+    if let Some(Ok(s)) = &mut engine.session {
+        smt = s.take_transcript();
+        // Only fully proven owners were staged. An unrelated blocked
+        // declaration does not invalidate independent successful proofs.
+        if s.healthy() && service::Scope::current().is_none_or(|s| s.receipt().usable()) {
+            cache.commit(engine.pending);
+        }
+    }
     Verification {
         reports,
         smt,
         artifact_error: None,
+    }
+}
+
+struct Engine {
+    session: Option<VerificationResult<solver::Solver>>,
+    reserved: usize,
+    pending: ProofCache,
+}
+impl Engine {
+    fn open(&mut self, options: &Options) -> VerificationResult<&mut solver::Solver> {
+        self.session
+            .get_or_insert_with(|| {
+                #[cfg(test)]
+                SOLVER_STARTS.with(|n| n.set(n.get() + 1));
+                let mut solver = solver::Solver::start(options)?;
+                solver.reserve(self.reserved);
+                Ok(solver)
+            })
+            .as_mut()
+            .map_err(|e| e.clone())
+    }
+
+    fn transcript_len(&self) -> usize {
+        self.session
+            .as_ref()
+            .and_then(|v| v.as_ref().ok())
+            .map_or(0, solver::Solver::transcript_len)
+    }
+    fn position(&self) -> usize {
+        self.session
+            .as_ref()
+            .and_then(|v| v.as_ref().ok())
+            .map_or_else(
+                || solver::session_bytes(self.reserved),
+                solver::Solver::position,
+            )
     }
 }
 
@@ -704,18 +785,102 @@ struct ProofContext<'a> {
     edges: &'a [BTreeSet<usize>],
 }
 
+fn verification_conditions(
+    domain: &str,
+    call: impl Fn(&str) -> String,
+) -> [(&'static str, String, Answer); 5] {
+    [
+        (
+            "requires safety",
+            format!(
+                "(and {domain} {} (not {}))",
+                call("pre_assume"),
+                call("pre_safe")
+            ),
+            Answer::Unsat,
+        ),
+        (
+            "requires satisfiability",
+            format!("(and {domain} {} {})", call("pre_assume"), call("pre")),
+            Answer::Sat,
+        ),
+        (
+            "body safety and termination",
+            format!(
+                "(and {domain} {} {} (not {}))",
+                call("pre"),
+                call("assume"),
+                call("safe")
+            ),
+            Answer::Unsat,
+        ),
+        (
+            "ensures safety",
+            format!(
+                "(and {domain} {} {} (not {}))",
+                call("pre"),
+                call("assume"),
+                call("post_safe")
+            ),
+            Answer::Unsat,
+        ),
+        (
+            "ensures truth",
+            format!(
+                "(and {domain} {} {} (not {}))",
+                call("pre"),
+                call("assume"),
+                call("post")
+            ),
+            Answer::Unsat,
+        ),
+    ]
+}
+
 impl ProofContext<'_> {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "proof phases, cache admission and dependency exports form one ordered solver transaction"
-    )]
+    fn export(
+        &self,
+        f: &FunctionDecl,
+        summary: &Summary,
+        r: &Report,
+        verified: bool,
+    ) -> Arc<modular::Export> {
+        let exported_edges = if verified {
+            &summary.contract_dependencies
+        } else {
+            &summary.dependencies
+        };
+        let exported_dependencies: Vec<_> = r
+            .dependencies
+            .iter()
+            .zip(&r.dependency_digests)
+            .filter(|(name, _)| exported_edges.contains(&self.names[name.as_str()]))
+            .map(|(name, version)| (name.as_str(), version.as_str()))
+            .collect();
+        let exported_digest = digest(&serde_json::json!({
+            "models": if verified {self.data.public.get(&f.name)} else {self.data.identities.get(&f.name)},
+            "definitions": if verified { &summary.contract_definitions } else { &summary.definitions },
+            "dependencies": exported_dependencies,
+        }).to_string());
+        Arc::new(modular::Export::new(
+            f,
+            summary,
+            exported_digest,
+            exported_dependencies
+                .iter()
+                .map(|(name, _)| (*name).to_owned())
+                .collect(),
+            self.data,
+        ))
+    }
+
     fn verify_function(
         &self,
         id: usize,
         r: &mut Report,
-        engine: &mut VerificationResult<solver::Solver>,
+        engine: &mut Engine,
         cache: &mut ProofCache,
-        semantic_digests: &mut [String],
+        inputs: &mut ProofInputs,
         world: Option<&mut modular::World>,
     ) -> VerificationResult<()> {
         let Self {
@@ -732,66 +897,54 @@ impl ProofContext<'_> {
         r.dependency_digests = r
             .dependencies
             .iter()
-            .map(|name| semantic_digests[names[name.as_str()]].clone())
-            .collect();
-        let exported_edges = if verified {
-            &summary.contract_dependencies
-        } else {
-            &summary.dependencies
-        };
-        let exported_dependencies: Vec<_> = r
-            .dependencies
-            .iter()
-            .filter(|name| exported_edges.contains(&names[name.as_str()]))
-            .map(|name| {
-                (
-                    name.as_str(),
-                    semantic_digests[names[name.as_str()]].as_str(),
-                )
-            })
-            .collect();
-        let exported_digest = digest(&serde_json::json!({
-            "definitions": if verified { &summary.contract_definitions } else { &summary.definitions },
-            "dependencies": exported_dependencies,
-        }).to_string());
-        let export = modular::Export::new(
-            f,
-            &summary,
-            exported_digest.clone(),
-            exported_dependencies
-                .iter()
-                .map(|(name, _)| (*name).to_owned())
-                .collect(),
-            data,
-        );
-        semantic_digests[id] = exported_digest;
+            .map(|name| Ok(inputs.get(name)?.digest.clone()))
+            .collect::<VerificationResult<_>>()?;
+        let export = self.export(f, &summary, r, verified);
         if summary.dependencies != edges[id] {
             return Err(FailureKind::Infrastructure.error("unresolved call dependency"));
         }
         if !verified {
-            if let Ok(s) = engine {
-                s.exchange(&summary.definitions)?;
-            }
+            inputs.add(Arc::clone(&export));
             if let Some(world) = world {
                 world.insert(export);
             }
             return Ok(());
         }
-        let s = engine.as_mut().map_err(|e| e.clone())?;
-        s.exchange(&summary.definitions)?;
+        let scope = service::Scope::current();
+        if scope.as_ref().is_some_and(service::Scope::deferred) {
+            return Err(FailureKind::Infrastructure
+                .error("verification deferred until source checking completes"));
+        }
+        let s = engine.open(options)?;
         let symbol = symbol(f);
-        let cache_key =
-            cache::identity(&summary, &r.dependencies, &r.dependency_digests, f, options);
+        // A comparison can share exact obligations within one invocation.
+        // A later compiler request must execute its own obligations.
+        let cache_key = scope.as_ref().map(|request| {
+            cache::identity(
+                &summary,
+                &r.dependencies,
+                &r.dependency_digests,
+                f,
+                options,
+                request.invocation(),
+            )
+        });
         r.inferred_loop_annotations = summary.inferred_loop_annotations;
         r.inferred_frames = summary.inferred_frames;
-        let cached = cache.get(&f.name, &cache_key);
+        let cached = cache_key.as_ref().and_then(|key| cache.get(&f.name, key));
         let cache_hit = cached.is_some();
+        let fresh = inputs.begin(s, options, data, r, &summary.definitions, cache_hit)?;
         let mut args = Vec::new();
         let mut domain = vec!["true".to_string()];
         for (i, p) in f.params.iter().enumerate() {
             let name = format!("a{symbol}_{i}");
             let ty = sort(&p.ty)?;
-            s.exchange(&format!("(declare-const {name} {ty})\n"))?;
+            let declaration = format!("(declare-const {name} {ty})\n");
+            if fresh {
+                s.exchange(&declaration)?;
+            } else {
+                s.charge(declaration.len())?;
+            }
             domain.push(data::domain(&p.ty, &name));
             r.input_symbols.insert(name.clone(), p.name.clone());
             args.push(name);
@@ -801,65 +954,14 @@ impl ProofContext<'_> {
         r.input_symbols.extend(summary.loop_symbols.clone());
         let domain = format!("(and {})", domain.join(" "));
         let call = |suffix: &str| application(&format!("f{symbol}_{suffix}"), &args);
-        if let Some(obligations) = cached {
-            // Probe the live solver before reuse: missing, poisoned or exhausted
-            // sessions cannot be turned into a successful old result.
-            if s.query("false", &[])?.0 != Answer::Unsat {
-                cache.remove(&f.name);
-                return Err(
-                    FailureKind::Infrastructure.error("solver unavailable for cached proof")
-                );
-            }
+        let start = s.position();
+        if let Some((obligations, cost)) = cached {
+            s.cached_obligations(start, cost)?;
             r.obligations = obligations;
         } else {
             #[cfg(test)]
             PROOF_RUNS.with(|n| n.set(n.get() + 1));
-            for (kind, formula, want) in [
-                (
-                    "requires safety",
-                    format!(
-                        "(and {domain} {} (not {}))",
-                        call("pre_assume"),
-                        call("pre_safe")
-                    ),
-                    Answer::Unsat,
-                ),
-                (
-                    "requires satisfiability",
-                    format!("(and {domain} {} {})", call("pre_assume"), call("pre")),
-                    Answer::Sat,
-                ),
-                (
-                    "body safety and termination",
-                    format!(
-                        "(and {domain} {} {} (not {}))",
-                        call("pre"),
-                        call("assume"),
-                        call("safe")
-                    ),
-                    Answer::Unsat,
-                ),
-                (
-                    "ensures safety",
-                    format!(
-                        "(and {domain} {} {} (not {}))",
-                        call("pre"),
-                        call("assume"),
-                        call("post_safe")
-                    ),
-                    Answer::Unsat,
-                ),
-                (
-                    "ensures truth",
-                    format!(
-                        "(and {domain} {} {} (not {}))",
-                        call("pre"),
-                        call("assume"),
-                        call("post")
-                    ),
-                    Answer::Unsat,
-                ),
-            ] {
+            for (kind, formula, want) in verification_conditions(&domain, call) {
                 let phase = match kind {
                     "requires safety" => "pre_safe",
                     "body safety and termination" => "safe",
@@ -910,24 +1012,17 @@ impl ProofContext<'_> {
                 }
             }
         }
-        // Only proved dependencies get an abstract return function. The
-        // encoder instantiates their contracts at individual call sites.
-        let sorts = f
-            .params
-            .iter()
-            .map(|p| sort(&p.ty))
-            .collect::<Result<Vec<_>, _>>()?
-            .join(" ");
-        s.exchange(&format!(
-            "(declare-fun f{symbol}_contract ({sorts}) {})\n",
-            sort(&f.return_type)?
-        ))?;
+        // Publish the abstract contract only after all obligations pass.
+        inputs.add(Arc::clone(&export));
         if let Some(world) = world {
             world.insert(export);
         }
         r.status = Status::Proven;
-        if !cache_hit {
-            cache.insert(f.name.clone(), cache_key, r.obligations.clone());
+        if !cache_hit && let Some(cache_key) = cache_key {
+            let cost = s.position() - start;
+            engine
+                .pending
+                .insert(f.name.clone(), cache_key, r.obligations.clone(), cost);
         }
         Ok(())
     }

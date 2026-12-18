@@ -6,6 +6,7 @@ pub mod direct;
 mod dispatch;
 mod display;
 pub mod edit;
+pub(crate) mod effect_cache;
 mod effect_states;
 pub mod evidence;
 pub(crate) mod generics;
@@ -34,6 +35,8 @@ pub(crate) use incremental_snapshot::{
     SnapshotOutcome, SnapshotRetry, VerificationRelocation, VerificationSnapshotState,
     VerificationSnapshotUpdate, capture_incremental, incremental_snapshot,
 };
+#[cfg(not(target_os = "linux"))]
+pub(crate) use storage::live_compiler_stamp;
 pub(crate) mod symbols;
 pub use graph::{Direction, Impact, ImpactKind, ImpactNode, ImpactRelation, Limits};
 pub use semantic::{QueryRequest, QuerySession, SemanticFacts};
@@ -185,6 +188,21 @@ pub(crate) fn hash_serialized(value: &impl Serialize) -> Result<String> {
     Ok(format!("{:x}", crate::hex::Hex(&writer.0.finalize())))
 }
 
+impl CapturedUnit {
+    pub(crate) fn take_panic_evidence(
+        &mut self,
+    ) -> HashMap<FunctionId, crate::semantic::type_checker::PanicEvidence> {
+        std::mem::take(&mut self.semantic.panic_evidence)
+    }
+    pub(crate) fn replace_panic_evidence(
+        &mut self,
+        id: FunctionId,
+        proof: crate::semantic::type_checker::PanicEvidence,
+    ) {
+        self.semantic.panic_evidence.insert(id, proof);
+    }
+}
+
 pub(crate) fn capture_panic_evidence(
     unit: &mut CapturedUnit,
     evidence: HashMap<FunctionId, crate::semantic::type_checker::PanicEvidence>,
@@ -202,6 +220,7 @@ pub(crate) struct CapturedUnit {
     declarations: HashMap<FunctionId, Vec<(Span, Span)>>,
     identities: HashMap<FunctionId, BodyId>,
     lambda_names: HashMap<FunctionId, String>,
+    lambda_owners: HashMap<FunctionId, FunctionId>,
     rename_calls: Vec<(Span, FunctionId)>,
     direct: HashMap<FunctionId, u8>,
     own_effects: HashMap<FunctionId, u8>,
@@ -213,6 +232,10 @@ pub(crate) struct CapturedUnit {
 }
 
 pub(crate) struct CaptureInputs<'a> {
+    pub defaults: Option<(
+        crate::module::UnitId,
+        &'a crate::compiler_db::effects::MethodDeclarations,
+    )>,
     pub indirect: &'a crate::semantic::indirect_lock::IndirectInputs,
     pub types: &'a IdMap<ExprId, Type>,
     pub calls: &'a IdMap<ExprId, Option<FunctionId>>,
@@ -234,6 +257,7 @@ pub(crate) fn capture(
     >,
 ) -> CapturedUnit {
     let CaptureInputs {
+        defaults,
         indirect,
         types,
         calls,
@@ -243,10 +267,21 @@ pub(crate) fn capture(
     let mut result = capture_unit_declarations(program, graph, indirect, symbol_facts, symbols);
     result.semantic.higher_order = higher_order::capture::capture(program, calls, indirect, types);
     let mut pending = capture_body_roots(program, index);
+    // The complete program contains injected method copies. A body fragment
+    // has only their source, so project those same receiver identities from
+    // its typed syntax without manufacturing class declarations.
+    if let Some((unit, methods)) = defaults {
+        for n in 0..pending.len() {
+            let root = pending[n];
+            if let Some(receivers) = methods.defaults.get(&(unit, root.id)) {
+                pending.extend(receivers.iter().map(|&id| CapturedBodyRoot { id, ..root }));
+            }
+        }
+    }
     let builtin_aliases = crate::compiler_db::normalize::builtin_module_aliases(program);
     let super_calls: std::collections::HashSet<_> =
         symbol_facts.super_calls.iter().copied().collect();
-    let mut lambda_roots = HashMap::new();
+
     while let Some(CapturedBodyRoot {
         id,
         span,
@@ -254,6 +289,7 @@ pub(crate) fn capture(
         body,
     }) = pending.pop()
     {
+        crate::query_stats::analysis_body();
         result.identities.insert(id, body_id);
         let body_span = match body {
             AstEvent::Block(b) => b.span,
@@ -278,7 +314,7 @@ pub(crate) fn capture(
             },
         );
         let local = local_effects(id);
-        capture_compiler_effects(&mut result, facts, id, local.as_ref());
+        capture_compiler_effects(&mut result, facts.get(&id), id, local.as_ref());
         let compiler_bits = local.as_ref().or_else(|| facts.get(&id)).map_or_else(
             || {
                 if matches!(body, AstEvent::Expr(_)) {
@@ -348,12 +384,11 @@ pub(crate) fn capture(
                             LambdaBody::Expr(e) => AstEvent::Expr(e),
                         };
                         let child_id = FunctionId::lambda(child);
-                        let root = lambda_roots.get(&id).copied().unwrap_or(id);
-                        lambda_roots.insert(child_id, root);
-                        result.lambda_names.insert(
-                            child_id,
-                            format!("<lambda {root}@{}:{}>", l.span.start, l.span.end),
-                        );
+                        let root = result.lambda_owners.get(&id).copied().unwrap_or(id);
+                        result.lambda_owners.insert(child_id, root);
+                        result
+                            .lambda_names
+                            .insert(child_id, lambda_name(root, l.span.start, l.span.end));
                         pending.push(CapturedBodyRoot {
                             id: child_id,
                             span: l.span,
@@ -465,6 +500,7 @@ fn capture_unit_declarations(
         declarations: HashMap::new(),
         identities: HashMap::new(),
         lambda_names: HashMap::new(),
+        lambda_owners: HashMap::new(),
         rename_calls: Vec::new(),
         direct: HashMap::new(),
         own_effects: HashMap::new(),
@@ -481,13 +517,15 @@ fn capture_unit_declarations(
 
 fn capture_compiler_effects(
     result: &mut CapturedUnit,
-    facts: &crate::semantic::effects::EffectFacts<crate::compiler_db::effects::EffectWitness>,
+    fact: Option<
+        &crate::semantic::effects::EffectSummary<crate::compiler_db::effects::EffectWitness>,
+    >,
     id: FunctionId,
     local: Option<
         &crate::semantic::effects::EffectSummary<crate::compiler_db::effects::EffectWitness>,
     >,
 ) {
-    if let Some(summary) = facts.get(&id) {
+    if let Some(summary) = fact {
         result.semantic.compiler_effects.insert(
             id,
             summary.effects().intersection(RuntimeEffects::ALL).bits(),
@@ -550,6 +588,7 @@ fn capture_compiler_effects(
     }
 }
 
+#[derive(Clone, Copy)]
 struct CapturedBodyRoot<'a> {
     id: FunctionId,
     span: Span,
@@ -1093,11 +1132,42 @@ pub(crate) fn snapshot(
 }
 
 type DispatchDependents<'a> = &'a dyn Fn(&[Function], &[String], usize) -> Vec<Function>;
+// The public graph merges template instances. Precise flow unions are
+// addressed before that merge, so retain just their concrete lexical inputs.
+#[derive(Default)]
+pub(crate) struct FlowOrigins {
+    lexical: HashMap<String, Vec<(String, Option<FunctionId>, String)>>,
+    // A value is resolved under the imports of its creator. Preserve even
+    // negative resolutions, which are opaque candidates in the full graph.
+    values: HashMap<CallKey, Option<CallKey>>,
+}
+pub(crate) fn resident_snapshot(
+    frontend: &crate::Frontend,
+    entry: &Path,
+    source: &str,
+    project: Option<&Path>,
+) -> Result<(Snapshot, FlowOrigins)> {
+    let origins = std::cell::RefCell::default();
+    let snapshot = snapshot_with_boundary(
+        frontend,
+        entry,
+        source,
+        project,
+        SnapshotBoundary {
+            flow_origins: Some(&origins),
+            ..Default::default()
+        },
+    )?;
+    Ok((snapshot, origins.into_inner()))
+}
 type InstanceCapture = Vec<(String, String, Vec<String>)>;
 type RetainedFunction<'a> = &'a dyn Fn(&str) -> Option<Function>;
 #[derive(Default)]
 struct SnapshotBoundary<'a> {
+    scoped: Option<&'a effect_cache::resident::RegionSources<'a>>,
+    effect_reuse: Option<&'a effect_cache::GraphReuse>,
     instances: Option<&'a std::cell::RefCell<InstanceCapture>>,
+    flow_origins: Option<&'a std::cell::RefCell<FlowOrigins>>,
     functions: HashMap<(UnitId, FunctionId), Function>,
     synthetic: Vec<Function>,
     dispatch: Option<&'a std::cell::RefCell<Option<incremental_dispatch::State>>>,
@@ -1122,7 +1192,10 @@ fn snapshot_with_boundary(
     context: SnapshotBoundary<'_>,
 ) -> Result<Snapshot> {
     let SnapshotBoundary {
+        scoped,
+        effect_reuse,
         instances: retained_instances,
+        flow_origins,
         functions: boundary,
         synthetic: retained_synthetic,
         dispatch: retained_dispatch,
@@ -1139,12 +1212,13 @@ fn snapshot_with_boundary(
     // rebuilds generic restoration, aggregation, source edges and spellings.
     let regenerates_generics = retained.is_none() || selected_generic_sources.is_some();
     let generic_sources = selected_generic_sources.unwrap_or(&frontend.db.generic_sources);
-    let workspace =
-        std::fs::canonicalize(project.unwrap_or(entry.parent().context("entry parent")?))?;
-    let workspace = workspace
-        .to_str()
-        .context("non UTF-8 workspace")?
-        .to_string();
+    let workspace = match scoped {
+        Some(scope) => scope.domain.workspace.clone(),
+        None => std::fs::canonicalize(project.unwrap_or(entry.parent().context("entry parent")?))?
+            .to_str()
+            .context("non UTF-8 workspace")?
+            .to_string(),
+    };
     let mut captured = frontend
         .db
         .effects
@@ -1163,7 +1237,10 @@ fn snapshot_with_boundary(
         fingerprints,
         symbol_names,
         bridge_declarations,
-    } = SourceIndex::new(frontend, entry, source, &captured, retained.is_none())?;
+    } = match scoped {
+        Some(scope) => SourceIndex::region(scope, &captured)?,
+        None => SourceIndex::new(frontend, entry, source, &captured, retained.is_none())?,
+    };
     let (aliases, item_imports) =
         import_aliases(frontend, &programs, &mut captured, retained.is_none());
     if let Some(inputs) = retained_indirect {
@@ -1172,6 +1249,7 @@ fn snapshot_with_boundary(
         }
     }
     let resolver = CallResolver {
+        source_boundary: scoped.is_some(),
         frontend,
         captured: &captured,
         namespaces: &namespaces,
@@ -1179,7 +1257,7 @@ fn snapshot_with_boundary(
         resolutions: Default::default(),
     };
     let resolve = |unit: UnitId, id: FunctionId| resolver.resolve(unit, id);
-    let mut nodes = function_nodes(&captured, &paths, &resolve, boundary);
+    let mut nodes = function_nodes(&captured, &paths, &resolve, boundary, retained)?;
     if let Some(retained) = retained {
         retain_direct_targets(&captured, &resolve, &mut nodes, retained);
     }
@@ -1194,11 +1272,7 @@ fn snapshot_with_boundary(
             return retained(*unit, *target);
         }
         let is_enum = *bodyless.get(&(*unit, target.owner()?.as_ref()))?;
-        match (is_enum, target.name().as_ref()) {
-            (false, "init") => Some(RuntimeEffects::NONE),
-            (true, _) => Some(RuntimeEffects::MAY_ALLOCATE),
-            _ => None,
-        }
+        constructor_effects(is_enum, *target)
     };
     // Effects of call targets with no Willow body: intrinsics, implicit
     // initializers, variant constructors and builtin statics.
@@ -1212,11 +1286,68 @@ fn snapshot_with_boundary(
     if let Some(retained) = retained {
         retain_indirect_targets(&captured, &resolve, &mut nodes, retained);
     }
+    if let Some(origins) = flow_origins {
+        let mut out = origins.borrow_mut();
+        for (&unit, capture) in &captured {
+            for target in capture.indirect.values.iter().filter_map(|v| v.0) {
+                let key = resolve(unit, target);
+                out.values
+                    .insert((unit, target), nodes.contains_key(&key).then_some(key));
+            }
+        }
+    }
+    // The compiler solves each unit in its own scope. A snapshot closes
+    // unresolved calls across all units, including importing consumers.
+    let mut supplied = Vec::new();
+    if let Some(scope) = scoped {
+        for (&unit, capture) in &captured {
+            if !capture
+                .indirect
+                .calls
+                .iter()
+                .any(|call| call.targets.is_none())
+            {
+                continue;
+            }
+            for ((creator, target), bit, key) in frontend
+                .db
+                .effects
+                .workspace_candidates(&capture.indirect.calls)
+            {
+                if creator == unit {
+                    continue;
+                }
+                let resolved = match target {
+                    Some(id) => *scope
+                        .domain
+                        .flows
+                        .values
+                        .get(&(creator, id))
+                        .context("missing workspace value origin")?,
+                    None => None,
+                };
+                if let Some(k) = resolved
+                    && !nodes.contains_key(&k)
+                {
+                    let function = retained
+                        .and_then(|lookup| lookup(k.0, k.1))
+                        .context("missing workspace candidate projection")?;
+                    nodes.insert(k, function);
+                }
+                supplied.push((resolved, bit, key));
+            }
+        }
+        if !supplied.is_empty() {
+            crate::query_stats::query_cache(|| {
+                serde_json::json!({"workspace_values":{"targets":supplied.len()}}).to_string()
+            });
+        }
+    }
     let indirect::Inferred {
         functions: indirect_functions,
         calls: indirect_calls,
         sites: indirect_sites,
-    } = indirect::infer(&captured, &nodes, &resolve);
+    } = indirect::infer(&captured, &nodes, &resolve, &supplied);
     let incomplete_indirect: std::collections::HashSet<_> = indirect_functions
         .iter()
         .filter(|f| f.unknown)
@@ -1252,7 +1383,7 @@ fn snapshot_with_boundary(
     // A dependency checker cannot see subclasses declared by its consumers.
     // Complete virtual dispatch from all checked declarations. Group identical
     // receiver/method queries and share each union, avoiding Q * D new edges.
-    let classes = if retained.is_some() {
+    let classes = if retained.is_some() && scoped.is_none() {
         Vec::new()
     } else {
         dispatch_classes(&programs, &nodes, &resolve, &paths)
@@ -1274,6 +1405,73 @@ fn snapshot_with_boundary(
             &mut dispatch_changed_ids,
             &mut retained_synthetic,
         )
+    } else if let (Some(_), Some(lookup)) = (scoped, retained_id) {
+        // Declarations and the class forest are invariant in a body region.
+        // Link the changed caller to the existing shared dispatch node. Its
+        // outgoing edges stay in the original record, even for wide unions.
+        let mut result = dispatch::Dispatch {
+            functions: Vec::new(),
+            queries: HashMap::new(),
+            #[cfg(test)]
+            visits: 0,
+        };
+        let mut local: HashMap<_, _> =
+            dispatch::complete(&classes, &dispatches.keys().cloned().collect())
+                .functions
+                .into_iter()
+                .map(|f| (f.id.clone(), f))
+                .collect();
+        for (&unit, capture) in &captured {
+            for target in capture.dispatches.values().flatten() {
+                let (owner, method) = resolve(unit, *target);
+                let receiver = method.owner().context("missing dispatch receiver")?;
+                let key = (class_key(owner, &receiver), method.name().to_string());
+                if result.queries.contains_key(&key) {
+                    continue;
+                }
+                let name = QualifiedName::join(format_args!("$dispatch${receiver}"), &key.1);
+                let id = node_id(&paths[&owner], &name);
+                let source_id = node_id(
+                    &paths[&owner],
+                    &QualifiedName::join(
+                        format_args!("$dispatch${}", generics::source_spelling(&receiver)),
+                        &key.1,
+                    ),
+                );
+                let mut union = if let Some(union) = lookup(&id).or_else(|| lookup(&source_id)) {
+                    union
+                } else {
+                    // The first use of an imported concrete receiver creates
+                    // its method in the provider before publishing the caller.
+                    // Reuse that method as the implementation of the new
+                    // dispatch slot, without hydrating the provider program.
+                    let union = local
+                        .remove(&id)
+                        .or_else(|| {
+                            let scope = scoped?;
+                            let class = scope.domain.instance_dispatch(owner, method, &key.0)?;
+                            dispatch::complete(
+                                &[class],
+                                &std::collections::HashSet::from([key.clone()]),
+                            )
+                            .functions
+                            .into_iter()
+                            .next()
+                        })
+                        .context("missing retained dispatch union")?;
+                    dispatch_changed_ids.insert(union.id.clone());
+                    union
+                };
+                let id = union.id.clone();
+                // The selected closure supplies the current implementation
+                // bounds. Do not seed this patch with old transitive bits.
+                union.runtime_effects = 0;
+                union.unknown = false;
+                result.queries.insert(key, id);
+                result.functions.push(union);
+            }
+        }
+        result
     } else {
         dispatch::complete(&classes, &dispatches.keys().cloned().collect())
     };
@@ -1337,6 +1535,19 @@ fn snapshot_with_boundary(
     }
     // Instance graph node numbers follow this order; the node map has none.
     functions.sort_by(|a, b| a.id.cmp(&b.id));
+    if scoped.is_some() {
+        // Several concrete call keys can resolve to one retained source
+        // shard. Keep those keys through call resolution, then emit the
+        // boundary once, with all use sites and any recursive peer bounds.
+        functions.dedup_by(|next, first| {
+            if next.id != first.id || produced.contains(&first.id) {
+                return false;
+            }
+            first.rename_calls.append(&mut next.rename_calls);
+            first.runtime_effects |= next.runtime_effects;
+            true
+        });
+    }
     let instance_ids: Vec<String> = functions.iter().map(|f| f.id.clone()).collect();
     let instance_callees: Vec<Vec<String>> = functions.iter().map(|f| f.callees.clone()).collect();
     let merged = if regenerates_generics {
@@ -1344,6 +1555,42 @@ fn snapshot_with_boundary(
     } else {
         HashMap::new()
     };
+    if let Some(origins) = flow_origins
+        && !merged.is_empty()
+    {
+        let mut roots = HashMap::new();
+        for (unit, capture) in &captured {
+            for (&id, name) in &capture.lambda_names {
+                let raw = node_id(&paths[unit], name);
+                if merged.get(&raw).is_some_and(|key| key != &raw) {
+                    roots.insert(raw, capture.lambda_owners[&id]);
+                }
+            }
+        }
+        if !roots.is_empty() {
+            let mut out = origins.borrow_mut();
+            for (id, targets) in instance_ids.iter().zip(&instance_callees) {
+                if id.starts_with("$indirect-arity:")
+                    && id.contains(":flow:")
+                    && targets.iter().any(|t| roots.contains_key(t))
+                {
+                    out.lexical.insert(
+                        id.clone(),
+                        targets
+                            .iter()
+                            .map(|t| {
+                                (
+                                    merged.get(t).unwrap_or(t).clone(),
+                                    roots.get(t).copied(),
+                                    t.clone(),
+                                )
+                            })
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
     if let Some(output) = retained_instances {
         output.borrow_mut().extend(
             instance_ids
@@ -1363,14 +1610,24 @@ fn snapshot_with_boundary(
     normalize_functions(&mut functions);
     // Compiler format revision plus build source stamp: snapshots never silently
     // cross a compiler change, even when Cargo's package version stays fixed.
-    let compiler = storage::compiler_stamp();
-    let config = compatibility_config(frontend, entry, project);
+    let compiler = scoped.map_or_else(storage::compiler_stamp, |scope| {
+        scope.domain.compiler.clone()
+    });
+    let compatibility = if let Some(scope) = scoped {
+        scope.domain.compatibility.clone()
+    } else {
+        hash(compatibility_config(frontend, entry, project)?)
+    };
     // The bundled standard library is not workspace source. Its bodies give
     // workspace calls their effects above, but it has no editable symbols or
     // references.
-    for file in &frontend.module_graph.files {
-        if file.is_bundled() {
-            captured.remove(&file.id);
+    if let Some(scope) = scoped {
+        captured.retain(|unit, _| !scope.domain.bundled.contains(unit));
+    } else {
+        for file in &frontend.module_graph.files {
+            if file.is_bundled() {
+                captured.remove(&file.id);
+            }
         }
     }
     let symbol_sources = SymbolSources {
@@ -1390,7 +1647,11 @@ fn snapshot_with_boundary(
     }
     semantic.instances =
         graph::Instances::new(&instance_ids, &instance_callees, &merged, &functions);
-    packages::attach(frontend, &paths, &captured, &mut functions, &mut semantic)?;
+    if let Some(scope) = scoped {
+        scope.attach_packages(&captured, &mut functions, &mut semantic);
+    } else {
+        packages::attach(frontend, &paths, &captured, &mut functions, &mut semantic)?;
+    }
     if retained.is_none() {
         attach_rust_bridges(
             frontend,
@@ -1406,7 +1667,7 @@ fn snapshot_with_boundary(
         edit_context: None,
         version: 1,
         compiler,
-        compatibility: hash(config),
+        compatibility,
         workspace,
         revision: String::new(),
         sources,
@@ -1415,7 +1676,15 @@ fn snapshot_with_boundary(
     };
     higher_order::save_bases(&mut snapshot);
     let spawn_only_edges = semantic::spawn_only_edges(&snapshot);
-    graph::propagate(&mut snapshot.functions, &spawn_only_edges);
+    if let Some(reuse) = effect_reuse {
+        reuse.propagate_boundary(
+            &mut snapshot.functions,
+            &spawn_only_edges,
+            fixed_ids.map(|ids| ids.borrow()).as_deref(),
+        );
+    } else {
+        graph::propagate(&mut snapshot.functions, &spawn_only_edges);
+    }
     let present_generics =
         regenerates_generics && has_workspace_generics(frontend, generic_sources);
     let present_awaits = snapshot
@@ -1452,8 +1721,8 @@ type ItemImports<'a> = Vec<ItemImport<'a>>;
 
 /// Source paths, hashes and token fingerprints of every checked unit.
 struct SourceIndex<'a> {
-    paths: HashMap<UnitId, String>,
-    namespaces: HashMap<String, UnitId>,
+    paths: std::sync::Arc<HashMap<UnitId, String>>,
+    namespaces: std::sync::Arc<HashMap<String, UnitId>>,
     programs: HashMap<UnitId, &'a Program>,
     sources: BTreeMap<String, String>,
     fingerprints: HashMap<Span, String>,
@@ -1461,6 +1730,45 @@ struct SourceIndex<'a> {
     bridge_declarations: HashMap<(u32, String), String>,
 }
 impl<'a> SourceIndex<'a> {
+    fn region(
+        scope: &'a effect_cache::resident::RegionSources<'a>,
+        captured: &HashMap<UnitId, CapturedUnit>,
+    ) -> Result<Self> {
+        let mut ranges = requested_ranges(captured);
+        let mut index = Self {
+            paths: std::sync::Arc::clone(&scope.domain.paths),
+            namespaces: std::sync::Arc::clone(&scope.domain.namespaces),
+            programs: scope.programs.clone(),
+            sources: BTreeMap::new(),
+            fingerprints: HashMap::new(),
+            symbol_names: HashMap::new(),
+            bridge_declarations: HashMap::new(),
+        };
+        // An injected implementation belongs to the consumer but its
+        // source ranges belong to the declaring unit. Use the same range
+        // producer as a full snapshot and load only the requested slices.
+        for &unit in scope.programs.keys() {
+            ranges.entry(unit).or_default();
+        }
+        for (unit, spans) in ranges {
+            let path = index.paths.get(&unit).context("missing projected unit")?;
+            let source = scope
+                .source
+                .slice(unit, Path::new(path))
+                .context("missing source for a projected body")?;
+            // A region may introduce concrete instances at other source
+            // intervals. Tokenize only their requested spans in the shared file.
+            let tokens = TokenHashes::selected(source.text, source.text_origin, &spans)?;
+            for span in spans {
+                index.fingerprints.insert(span, tokens.range(span));
+            }
+            index
+                .sources
+                .insert(index.paths[&unit].clone(), source.fingerprint.to_owned());
+            index.symbol_names.insert(unit, tokens.names);
+        }
+        Ok(index)
+    }
     /// Indexes requested ranges first, then reads/tokenizes one unit at a time.
     /// No workspace-wide token/AST cache is retained by the snapshot adapter.
     fn new(
@@ -1499,8 +1807,11 @@ impl<'a> SourceIndex<'a> {
             }
         }
         let mut index = Self {
-            paths: HashMap::from([(UnitId::ENTRY, entry.to_string_lossy().into_owned())]),
-            namespaces: HashMap::new(),
+            paths: std::sync::Arc::new(HashMap::from([(
+                UnitId::ENTRY,
+                entry.to_string_lossy().into_owned(),
+            )])),
+            namespaces: std::sync::Arc::default(),
             programs: HashMap::from([(UnitId::ENTRY, &frontend.program)]),
             sources: BTreeMap::new(),
             fingerprints: HashMap::new(),
@@ -1517,8 +1828,9 @@ impl<'a> SourceIndex<'a> {
         )?;
         for m in &frontend.module_graph.files {
             let path = source_path(&m.path)?.to_string_lossy().into_owned();
-            index.paths.insert(m.id, path.clone());
-            index.namespaces.insert(m.identity_path().to_string(), m.id);
+            std::sync::Arc::make_mut(&mut index.paths).insert(m.id, path.clone());
+            std::sync::Arc::make_mut(&mut index.namespaces)
+                .insert(m.identity_path().to_string(), m.id);
             index.programs.insert(m.id, &m.program);
             let source = artifacts.source(m.id.file_id())?;
             index.index_unit(m.id, path, &source, &mut ranges, &mut bridge_spans)?;
@@ -1692,6 +2004,7 @@ fn local_id(id: FunctionId) -> FunctionId {
 /// Resolves a call target spelled in one unit to its declaring unit and local
 /// identity. Each distinct (unit, target) pair is resolved once.
 struct CallResolver<'a> {
+    source_boundary: bool,
     frontend: &'a crate::Frontend,
     captured: &'a HashMap<UnitId, CapturedUnit>,
     namespaces: &'a HashMap<String, UnitId>,
@@ -1704,7 +2017,17 @@ impl CallResolver<'_> {
         if let Some(target) = self.resolutions.borrow().get(&key).copied() {
             return target;
         }
-        let target = self.resolve_uncached(unit, id);
+        let mut target = self.resolve_uncached(unit, id);
+        // The resident boundary already stores the merged source declaration.
+        // Collapse specialized edges before loading the boundary node so two
+        // instantiations share one record while retaining both call sites.
+        if self.source_boundary && target.1.owner().is_none() {
+            let name = target.1.name();
+            let source = crate::semantic::ids::source_name(&name);
+            if source != name.as_ref() {
+                target.1 = FunctionId::free(source);
+            }
+        }
         self.resolutions.borrow_mut().insert(key, target);
         target
     }
@@ -1779,53 +2102,68 @@ fn function_nodes(
     paths: &HashMap<UnitId, String>,
     resolve: &impl Fn(UnitId, FunctionId) -> CallKey,
     boundary: HashMap<CallKey, Function>,
-) -> HashMap<CallKey, Function> {
+    retained: Option<&dyn Fn(UnitId, FunctionId) -> Option<Function>>,
+) -> Result<HashMap<CallKey, Function>> {
     let mut nodes = boundary;
     for (&unit, capture) in captured {
         for id in capture.graph.ids().chain(capture.declarations.keys()) {
             let (owner, local) = resolve(unit, *id);
             let key = (owner, local);
-            nodes.entry(key).or_insert_with(|| {
-                let (module, name) = node_name(captured, paths, owner, local);
-                Function {
-                    synthetic_kind: local.synthetic_kind(),
-                    identity: None,
-                    source_name: None,
-                    body_id: None,
-                    body_location: None,
-                    rename_calls: vec![],
-                    rename_imports: vec![],
-                    id: node_id(&module, &name),
-                    module,
-                    name,
-                    locations: vec![],
-                    synthetic: true,
-                    fingerprint: String::new(),
-                    body_fingerprint: String::new(),
-                    callees: vec![],
-                    runtime_effects: 0,
-                    unknown: false,
-                    unresolved: vec![],
-                }
+            let std::collections::hash_map::Entry::Vacant(entry) = nodes.entry(key) else {
+                continue;
+            };
+            // A forwarder can contribute a graph node owned by a different
+            // unit even when that unit is outside this capture. It must use
+            // the same checked boundary as any other external call target.
+            let Some(source) = captured.get(&owner) else {
+                entry.insert(
+                    retained
+                        .and_then(|lookup| lookup(owner, local))
+                        .with_context(|| format!("missing projected provider for {local}"))?,
+                );
+                continue;
+            };
+            let module = paths
+                .get(&owner)
+                .context("missing function owner path")?
+                .clone();
+            let name = node_name(source, local);
+            entry.insert(Function {
+                synthetic_kind: local.synthetic_kind(),
+                identity: None,
+                source_name: None,
+                body_id: None,
+                body_location: None,
+                rename_calls: vec![],
+                rename_imports: vec![],
+                id: node_id(&module, &name),
+                module,
+                name,
+                locations: vec![],
+                synthetic: true,
+                fingerprint: String::new(),
+                body_fingerprint: String::new(),
+                callees: vec![],
+                runtime_effects: 0,
+                unknown: false,
+                unresolved: vec![],
             });
         }
     }
-    nodes
+    Ok(nodes)
 }
 
 /// Module and display name of a node built from a capture, not a body.
-fn node_name(
-    captured: &HashMap<UnitId, CapturedUnit>,
-    paths: &HashMap<UnitId, String>,
-    owner: UnitId,
-    local: FunctionId,
-) -> (String, String) {
-    let name = captured[&owner]
+fn lambda_name(root: impl std::fmt::Display, start: usize, end: usize) -> String {
+    format!("<lambda {root}@{start}:{end}>")
+}
+
+fn node_name(capture: &CapturedUnit, local: FunctionId) -> String {
+    capture
         .lambda_names
         .get(&local)
         .cloned()
-        .unwrap_or_else(|| local.to_string());
-    (paths[&owner].clone(), name)
+        .unwrap_or_else(|| local.to_string())
 }
 
 fn node_id(module: &str, name: &str) -> String {
@@ -1855,8 +2193,7 @@ fn attach_retained_panic_evidence(
             if owner != unit || !paths.contains_key(&owner) {
                 continue;
             }
-            let (module, name) = node_name(captured, paths, owner, local);
-            let key = node_id(&module, &name);
+            let key = node_id(&paths[&owner], &node_name(capture, local));
             if ids.contains(key.as_str()) {
                 semantic
                     .panic_evidence
@@ -1896,14 +2233,22 @@ fn retain_indirect_targets(
     retained: &dyn Fn(UnitId, FunctionId) -> Option<Function>,
 ) {
     for (&unit, capture) in captured {
-        for (target, _, _) in &capture.indirect.values {
-            if let Some(target) = target {
-                let key = resolve(unit, *target);
-                if !nodes.contains_key(&key)
-                    && let Some(function) = retained(key.0, key.1)
-                {
-                    nodes.insert(key, function);
-                }
+        // Parameter flow can bring a precise target from a different
+        // body even when this fragment creates no function values itself.
+        let values = capture.indirect.values.iter().filter_map(|v| v.0);
+        let precise = capture
+            .indirect
+            .calls
+            .iter()
+            .filter_map(|call| call.targets.as_deref())
+            .flatten()
+            .copied();
+        for target in values.chain(precise) {
+            let key = resolve(unit, target);
+            if !nodes.contains_key(&key)
+                && let Some(function) = retained(key.0, key.1)
+            {
+                nodes.insert(key, function);
             }
         }
     }
@@ -1933,6 +2278,14 @@ fn attach_rename_calls(
 
 /// Declared types without a constructor body, by unit and name: `true` for
 /// enums.
+fn constructor_effects(is_enum: bool, target: FunctionId) -> Option<RuntimeEffects> {
+    match (is_enum, target.name().as_ref()) {
+        (false, "init") => Some(RuntimeEffects::NONE),
+        (true, _) => Some(RuntimeEffects::MAY_ALLOCATE),
+        _ => None,
+    }
+}
+
 type BodylessTypes<'a> = HashMap<(UnitId, &'a str), bool>;
 /// Builtin module aliases of every unit and, for a full snapshot, its declared
 /// types without a constructor body (`true` for enums).
@@ -2456,7 +2809,7 @@ fn compatibility_config(
     frontend: &crate::Frontend,
     entry: &Path,
     project: Option<&Path>,
-) -> String {
+) -> Result<String> {
     let inputs = frontend.db.inputs();
     let mut config = format!(
         "{}|{:?}|{:?}|{}",
@@ -2467,12 +2820,14 @@ fn compatibility_config(
     );
     if let Some(root) = project {
         for name in ["project.toml", "project.lock"] {
-            if let Ok(bytes) = std::fs::read(root.join(name)) {
-                config.push_str(&hash(bytes));
+            match crate::regular_file::read_input(&root.join(name)) {
+                Ok(bytes) => config.push_str(&hash(bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
     }
-    config
+    Ok(config)
 }
 
 /// Every dispatch owner of a retained dispatch update: retired functions,
@@ -2652,7 +3007,10 @@ impl SymbolSources<'_> {
             &mut semantic.selector_owners,
         );
         semantic.rename_links = rename::links(captured, paths, names, functions, &semantic.symbols);
-        semantic.references = if patch {
+        // Completed checks publish an immutable effects cache, not an editable
+        // reference database. Sorting the already checked facts preserves the
+        // exact snapshot while avoiding a second project-wide query inventory.
+        semantic.references = if patch || self.frontend.db.inputs().incremental_check {
             crate::compiler_db::references::ReferenceQueries::patch(symbol_references)
         } else {
             let ranges: Vec<_> = captured
@@ -2736,6 +3094,63 @@ impl TokenHashes {
         let tokens = crate::lexer::Lexer::new(source)
             .tokenize()
             .map_err(|_| anyhow::anyhow!("snapshot source lexing failed"))?;
+        Self::from_tokens(source, 0, tokens, normalize)
+    }
+    /// Fingerprint the selected lexical regions, merging overlaps before
+    /// lexing. Unchanged declarations elsewhere in a large file are not read
+    /// by the semantic projection (source freshness is a separate operation).
+    fn selected(
+        source: &str,
+        origin: usize,
+        spans: &std::collections::HashSet<Span>,
+    ) -> Result<Self> {
+        let mut ranges: Vec<_> = spans.iter().map(|span| (span.start, span.end)).collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in ranges {
+            if let Some(previous) = merged.last_mut()
+                && start <= previous.1
+            {
+                previous.1 = previous.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        let mut tokens = Vec::new();
+        let mut bytes = 0;
+        for (start, end) in merged {
+            let text = source
+                .get(
+                    start
+                        .checked_sub(origin)
+                        .context("selected span precedes owner")?
+                        ..end
+                            .checked_sub(origin)
+                            .context("selected span precedes owner")?,
+                )
+                .context("invalid selected source range")?;
+            bytes += text.len();
+            let mut part = crate::lexer::Lexer::new(text)
+                .tokenize()
+                .map_err(|_| anyhow::anyhow!("selected source lexing failed"))?;
+            for token in &mut part {
+                token.span.start += start;
+                token.span.end += start;
+            }
+            tokens.extend(part);
+        }
+        crate::query_stats::query_cache(|| {
+            serde_json::json!({"projection_source":{"semantic_bytes":bytes,"tokens":tokens.len()}})
+                .to_string()
+        });
+        Self::from_tokens(source, origin, tokens, false)
+    }
+    fn from_tokens(
+        source: &str,
+        origin: usize,
+        tokens: Vec<crate::lexer::token::Token>,
+        normalize: bool,
+    ) -> Result<Self> {
         let mut result = Self {
             names: HashMap::new(),
             spans: vec![],
@@ -2749,7 +3164,7 @@ impl TokenHashes {
             if !normalize {
                 result
                     .names
-                    .entry(source[token.span.start..token.span.end].to_owned())
+                    .entry(source[token.span.start - origin..token.span.end - origin].to_owned())
                     .or_default()
                     .push((token.span.start, token.span.end));
             }

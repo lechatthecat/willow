@@ -73,7 +73,7 @@ pub fn mutate(root: &Path, options: &BridgeOptions, mutation: Mutation) -> Resul
         transaction.ensure_no_ai_edit()?;
     }
     let path = root.join("project.toml");
-    let before = fs::read_to_string(&path)?;
+    let before = crate::regular_file::read_text(&path)?;
     let mut doc: DocumentMut = before.parse()?;
     let original = ProjectManifest::load(&path)?;
     let from = if options.read_only {
@@ -170,7 +170,10 @@ pub fn mutate(root: &Path, options: &BridgeOptions, mutation: Mutation) -> Resul
             .and_then(|dependency| dependency["id"].as_str())
             .context("Cargo direct dependency package ID missing")?
             .to_owned();
-        Some((id, fs::read(build.directory.join("Cargo.lock"))?))
+        Some((
+            id,
+            crate::regular_file::read_input(&build.directory.join("Cargo.lock"))?,
+        ))
     } else {
         None
     };
@@ -246,7 +249,7 @@ pub fn mutate(root: &Path, options: &BridgeOptions, mutation: Mutation) -> Resul
         }
         // Snapshot under the lease, then explicitly seed the final pass. The
         // persisted lock still contains the old pins until the edit commits.
-        let candidate_lock = fs::read(build.directory.join("Cargo.lock"))?;
+        let candidate_lock = crate::regular_file::read_input(&build.directory.join("Cargo.lock"))?;
         drop(build);
         let (project, _) = parsed(&doc, &before)?;
         build = prepare_bridge(
@@ -262,7 +265,7 @@ pub fn mutate(root: &Path, options: &BridgeOptions, mutation: Mutation) -> Resul
     }
     let (_, after) = parsed(&doc, &before)?;
     ensure!(
-        fs::read_to_string(&path)? == before,
+        crate::regular_file::read_text(&path)? == before,
         "project changed while resolving; retry the command"
     );
     if options.read_only {

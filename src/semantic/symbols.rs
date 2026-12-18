@@ -1,4 +1,6 @@
 mod method_owners;
+mod shared;
+pub use shared::SharedMap;
 
 use crate::diagnostics::Span;
 use crate::module::ModuleId;
@@ -420,37 +422,61 @@ impl ModuleInfo {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DeclarationSymbols {
-    #[serde(with = "crate::compiler_db::map_entries")]
-    pub functions: HashMap<FunctionId, FuncInfo>,
-    #[serde(with = "crate::compiler_db::map_entries")]
-    pub classes: HashMap<TypeId, ClassInfo>,
-    pub modules: HashMap<ModuleId, ModuleInfo>,
+    #[serde(with = "shared::entries")]
+    pub functions: SharedMap<FunctionId, FuncInfo>,
+    #[serde(with = "shared::entries")]
+    pub classes: SharedMap<TypeId, ClassInfo>,
+    pub modules: SharedMap<ModuleId, ModuleInfo>,
     module_names: HashMap<String, ModuleId>,
     next_synthetic_module_id: u32,
-    #[serde(with = "crate::compiler_db::map_entries")]
-    pub enums: HashMap<TypeId, EnumInfo>,
-    #[serde(with = "crate::compiler_db::map_entries")]
-    pub interfaces: HashMap<TypeId, InterfaceInfo>,
+    #[serde(with = "shared::entries")]
+    pub enums: SharedMap<TypeId, EnumInfo>,
+    #[serde(with = "shared::entries")]
+    pub interfaces: SharedMap<TypeId, InterfaceInfo>,
+}
+
+impl DeclarationSymbols {
+    // The wire format uses entry sequences for non-string keys. Query
+    // identity instead needs actual maps so the canonical serializer
+    // orders entries by encoded key even across independent hash seeds.
+    pub(crate) fn scope_key(&self) -> impl serde::Serialize + '_ {
+        (
+            &self.functions,
+            &self.classes,
+            &self.modules,
+            &self.module_names,
+            self.next_synthetic_module_id,
+            &self.enums,
+            &self.interfaces,
+        )
+    }
 }
 
 impl Default for DeclarationSymbols {
     fn default() -> Self {
         Self {
-            functions: HashMap::new(),
-            classes: HashMap::new(),
-            modules: HashMap::new(),
+            functions: Default::default(),
+            classes: Default::default(),
+            modules: Default::default(),
             module_names: HashMap::new(),
             next_synthetic_module_id: u32::MAX,
-            enums: HashMap::new(),
-            interfaces: HashMap::new(),
+            enums: Default::default(),
+            interfaces: Default::default(),
         }
     }
 }
+
+pub(crate) type InstanceSignatures =
+    Option<im::HashMap<ModuleId, im::HashMap<String, Rc<FuncInfo>>>>;
 
 /// Body-local bindings share immutable declaration metadata. Legacy declaration
 /// registration uses copy-on-write only when a declaration actually mutates.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SymbolTable {
+    // Sparse specializations of previously dormant imported templates.
+    // Immutable module tables stay shared between checking revisions.
+    #[serde(skip)]
+    pub(crate) instances: InstanceSignatures,
     #[serde(skip)]
     pub(crate) reads: SymbolReadContext,
     #[serde(skip)]
@@ -645,6 +671,7 @@ impl SymbolTable {
     /// declarations is O(1), regardless of the number of registered symbols.
     pub(crate) fn fork_body_scope(&self) -> Self {
         Self {
+            instances: self.instances.clone(),
             reads: self.reads.clone(),
             journal: self.journal.clone(),
             scopes: Default::default(),
@@ -655,10 +682,37 @@ impl SymbolTable {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn shares_declarations(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.declarations, &other.declarations)
+    }
+
+    pub(crate) fn share_common_declarations(
+        &mut self,
+        common: &DeclarationSymbols,
+        previous: Option<&DeclarationSymbols>,
+    ) {
+        // Retained environments do not replay declaration prechecks. Avoid
+        // pinning their fingerprint payloads and temporary read observations.
+        self.precheck_values = Default::default();
+        self.reads = Default::default();
+        let own = Rc::make_mut(&mut self.declarations);
+        own.functions.share_with(&common.functions);
+        own.classes
+            .share_visible(&common.classes, previous.map(|p| &p.classes));
+        own.modules
+            .share_visible(&common.modules, previous.map(|p| &p.modules));
+        own.enums
+            .share_visible(&common.enums, previous.map(|p| &p.enums));
+        own.interfaces
+            .share_visible(&common.interfaces, previous.map(|p| &p.interfaces));
+    }
+
     /// Unit visibility without separately stored function/type payloads or
     /// the `shared` modules, which the caller restores from its own copy.
     pub(crate) fn declaration_shell(&self, shared: &[ModuleId]) -> Self {
         Self {
+            instances: None,
             reads: Default::default(),
             journal: Default::default(),
             scopes: Default::default(),
@@ -677,6 +731,56 @@ impl SymbolTable {
                 ..DeclarationSymbols::default()
             }),
         }
+    }
+
+    pub(crate) fn visible_scope_key(&self) -> impl serde::Serialize + '_ {
+        (&self.scopes, self.declarations.scope_key())
+    }
+
+    /// Exact residual plus shared member identities; equal prelude payloads are
+    /// owned once by the compiler query context rather than once per module.
+    pub(crate) fn declaration_delta(
+        &self,
+        prelude: &DeclarationSymbols,
+    ) -> impl serde::Serialize + '_ {
+        fn split<K: Copy + Eq + std::hash::Hash + Ord, V: Clone + PartialEq>(
+            values: &SharedMap<K, V>,
+            common: &SharedMap<K, V>,
+        ) -> (SharedMap<K, V>, Vec<K>) {
+            let mut own = SharedMap::default();
+            let mut shared = Vec::new();
+            for (id, value) in values {
+                if common.get(id) == Some(value) {
+                    shared.push(*id);
+                } else {
+                    own.insert(*id, value.clone());
+                }
+            }
+            shared.sort_unstable();
+            (own, shared)
+        }
+        let (functions, shared_functions) = split(&self.functions, &prelude.functions);
+        let (classes, shared_classes) = split(&self.classes, &prelude.classes);
+        let (enums, shared_enums) = split(&self.enums, &prelude.enums);
+        let (interfaces, shared_interfaces) = split(&self.interfaces, &prelude.interfaces);
+        let (modules, shared_modules) = split(&self.modules, &prelude.modules);
+        (
+            &self.scopes,
+            (
+                functions,
+                classes,
+                modules,
+                &self.module_names,
+                self.next_synthetic_module_id,
+                enums,
+                interfaces,
+            ),
+            shared_functions,
+            shared_classes,
+            shared_enums,
+            shared_interfaces,
+            shared_modules,
+        )
     }
 
     pub fn push_scope(&mut self) {
@@ -815,10 +919,12 @@ impl SymbolTable {
     fn lookup_module_func_raw(&self, module: &str, name: &str) -> Option<&FuncInfo> {
         self.reads
             .record(|| SymbolRead::ModuleFunction(module.to_owned(), name.to_owned()));
+        let id = self.module_names.get(module)?;
         self.modules
-            .get(self.module_names.get(module)?)?
+            .get(id)?
             .functions
             .get(name)
+            .or_else(|| Some(self.instances.as_ref()?.get(id)?.get(name)?.as_ref()))
     }
 
     pub fn define_enum(&mut self, name: String, info: EnumInfo) {
@@ -1142,8 +1248,8 @@ mod tests {
     #[test]
     fn function_and_type_tables_store_typed_keys() {
         let symbols = SymbolTable::default();
-        let _: &HashMap<FunctionId, FuncInfo> = &symbols.functions;
-        let _: &HashMap<TypeId, ClassInfo> = &symbols.classes;
+        let _: &SharedMap<FunctionId, FuncInfo> = &symbols.functions;
+        let _: &SharedMap<TypeId, ClassInfo> = &symbols.classes;
     }
     fn function_info(ty: Type) -> FuncInfo {
         FuncInfo {

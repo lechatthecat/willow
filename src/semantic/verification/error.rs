@@ -1,6 +1,8 @@
 use super::{ErrorCode, Status};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fmt::Write;
+use std::sync::Arc;
 
 pub(super) type VerificationResult<T> = Result<T, VerificationError>;
 
@@ -10,8 +12,8 @@ pub(super) struct VerificationError {
     pub message: Cow<'static, str>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) enum FailureKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum FailureKind {
     Unsupported,
     Infrastructure,
     Counterexample,
@@ -19,7 +21,7 @@ pub(super) enum FailureKind {
 }
 
 impl FailureKind {
-    pub fn error(self, message: impl Into<Cow<'static, str>>) -> VerificationError {
+    pub(super) fn error(self, message: impl Into<Cow<'static, str>>) -> VerificationError {
         VerificationError {
             kind: self,
             message: message.into(),
@@ -43,42 +45,86 @@ impl FailureKind {
     }
 }
 
-/// Keep one link per failed caller. Only an emitted report needs the full chain.
+/// Failures cross unit and revision boundaries. Keep one immutable link per
+/// failed producer, shared by the local schedule and retained readers. Hash
+/// only the new link and the immediate cause's version.
 #[derive(Debug)]
-pub(super) enum FunctionFailure<'a> {
-    Direct(VerificationError),
-    Dependency { name: &'a str, cause: usize },
+pub(super) struct FunctionFailure {
+    kind: FailureKind,
+    text: Cow<'static, str>,
+    cause: Option<Arc<Self>>,
+    pub version: [u8; 32],
 }
 
-impl From<VerificationError> for FunctionFailure<'_> {
+impl From<VerificationError> for FunctionFailure {
     fn from(error: VerificationError) -> Self {
-        Self::Direct(error)
+        Self::new(error.kind, error.message, None)
     }
 }
 
-impl FunctionFailure<'_> {
-    pub fn kind(&self) -> FailureKind {
-        match self {
-            Self::Direct(error) => error.kind,
-            Self::Dependency { .. } => FailureKind::Unsupported,
+impl FunctionFailure {
+    fn new(kind: FailureKind, text: Cow<'static, str>, cause: Option<Arc<Self>>) -> Self {
+        let mut hash = Sha256::new();
+        hash.update([kind as u8, u8::from(cause.is_some())]);
+        if let Some(child) = &cause {
+            hash.update(child.version);
+        }
+        hash.update(text.as_bytes());
+        Self {
+            kind,
+            text,
+            cause,
+            version: hash.finalize().into(),
         }
     }
 
-    pub fn message(&self, failures: &[Self]) -> String {
+    pub fn dependency(name: &str, cause: &Arc<Self>) -> Self {
+        Self::new(
+            FailureKind::Unsupported,
+            Cow::Owned(name.to_owned()),
+            Some(Arc::clone(cause)),
+        )
+    }
+
+    pub fn kind(&self) -> FailureKind {
+        self.kind
+    }
+
+    // Count each newly allocated cause exactly once, excluding allocator
+    // overhead and the separate producer records that point at it.
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + 2 * size_of::<usize>()
+            + match &self.text {
+                Cow::Borrowed(_) => 0,
+                Cow::Owned(text) => text.capacity(),
+            }
+    }
+
+    #[cfg(test)]
+    pub fn cause(&self) -> Option<&Arc<Self>> {
+        self.cause.as_ref()
+    }
+
+    pub fn message(&self) -> String {
         let mut text = String::new();
         let mut current = self;
-        loop {
-            match current {
-                Self::Direct(error) => {
-                    text.push_str(&error.message);
-                    return text;
-                }
-                Self::Dependency { name, cause } => {
-                    write!(text, "dependency `{name}` is unverified: ")
-                        .expect("formatting into a String cannot fail");
-                    current = &failures[*cause];
-                }
-            }
+        while let Some(cause) = &current.cause {
+            write!(text, "dependency `{}` is unverified: ", current.text)
+                .expect("formatting into a String cannot fail");
+            current = cause;
+        }
+        text.push_str(&current.text);
+        text
+    }
+}
+
+// The last surviving export may own an arbitrarily deep suffix.
+impl Drop for FunctionFailure {
+    fn drop(&mut self) {
+        let mut tail = self.cause.take();
+        while let Some(mut node) = tail.and_then(Arc::into_inner) {
+            tail = node.cause.take();
         }
     }
 }

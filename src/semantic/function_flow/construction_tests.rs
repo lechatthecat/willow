@@ -78,6 +78,7 @@ fn function_flow_storage_constraint_construction_is_linear() {
             builtin_calls: &BuiltinCalls::default(),
             super_calls,
             escape: 0,
+            roots: Vec::new(),
         };
         builder.escape = builder.solver.node();
         builder.signature(safe, 1);
@@ -159,6 +160,7 @@ fn function_flow_field_binding_construction_is_linear() {
             builtin_calls: &BuiltinCalls::default(),
             super_calls: HashMap::new(),
             escape: 0,
+            roots: Vec::new(),
         };
         builder.escape = builder.solver.node();
         let target = FunctionId::free("pure");

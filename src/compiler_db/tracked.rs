@@ -25,7 +25,7 @@ use std::{
 )]
 pub(crate) struct Revision(pub u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ResultFingerprint(u128);
 impl serde::Serialize for ResultFingerprint {
     fn serialize<S: serde::Serializer>(
@@ -273,6 +273,8 @@ pub(crate) struct TrackedStats {
     pub durability_shortcuts: usize,
     pub dependency_reads: usize,
     pub validated: usize,
+    pub invalidation_nodes_visited: usize,
+    pub invalidation_edges_visited: usize,
     pub recomputed: usize,
     pub green_after_recompute: usize,
     pub changed: usize,
@@ -335,9 +337,13 @@ struct QueryCycle(Arc<str>);
 pub(crate) struct TrackedQueryTable {
     revision: Revision,
     last_changed: [Revision; 3],
-    inputs: im::HashMap<InputNode, Input>,
-    states: RefCell<im::HashMap<QueryNode, Memo>>,
+    inputs: super::compact::Map<InputNode, Input>,
+    states: RefCell<super::compact::Map<QueryNode, Memo>>,
     source_inputs: im::HashSet<PathBuf>,
+    dependents: RefCell<super::compact::Map<DependencyNode, super::compact::Set<QueryNode>>>,
+    dirty: RefCell<im::HashSet<QueryNode>>,
+    pending_invalidations: RefCell<im::HashSet<DependencyNode>>,
+    reverse_bytes: Cell<usize>,
     input_bytes: usize,
     memo_bytes: Cell<usize>,
     dependency_edges: Cell<usize>,
@@ -374,6 +380,10 @@ impl TrackedQueryTable {
             inputs: self.inputs.clone(),
             states: RefCell::new(self.states.borrow().clone()),
             source_inputs: self.source_inputs.clone(),
+            dependents: RefCell::new(self.dependents.borrow().clone()),
+            dirty: RefCell::new(self.dirty.borrow().clone()),
+            pending_invalidations: RefCell::new(self.pending_invalidations.borrow().clone()),
+            reverse_bytes: Cell::new(self.reverse_bytes.get()),
             input_bytes: self.input_bytes,
             memo_bytes: Cell::new(self.memo_bytes.get()),
             dependency_edges: Cell::new(self.dependency_edges.get()),
@@ -431,6 +441,62 @@ impl TrackedQueryTable {
         }
     }
 
+    // Only descendants of a changed captured input need revision validation.
+    // The index is shared by candidates and rebuilt alongside disk validation;
+    // unrelated low-durability inputs no longer age every memo in the project.
+    fn invalidate(&self, changed: DependencyNode) {
+        let mut pending = vec![changed];
+        while let Some(node) = pending.pop() {
+            self.bump(|s| s.invalidation_nodes_visited += 1);
+            let dependents = self
+                .dependents
+                .borrow()
+                .get(&node)
+                .cloned()
+                .unwrap_or_default();
+            for dependent in dependents {
+                self.bump(|s| s.invalidation_edges_visited += 1);
+                if self.dirty.borrow_mut().insert(dependent.clone()).is_none() {
+                    self.green.borrow_mut().remove(&dependent);
+                    pending.push(DependencyNode::Query(dependent));
+                }
+            }
+        }
+    }
+    fn flush_invalidations(&self) {
+        let pending = std::mem::take(&mut *self.pending_invalidations.borrow_mut());
+        for node in pending {
+            self.invalidate(node);
+        }
+    }
+    fn index_dependencies(
+        &self,
+        node: &QueryNode,
+        previous: &[Dependency],
+        current: &[Dependency],
+    ) {
+        let size = |edges: &[Dependency]| {
+            Self::dependency_bytes(edges)
+                + edges.len() * (node.heap_bytes() + std::mem::size_of::<QueryNode>() + 256)
+        };
+        self.reverse_bytes
+            .set(self.reverse_bytes.get() - size(previous) + size(current));
+        let mut index = self.dependents.borrow_mut();
+        for dependency in previous {
+            if let Some(dependents) = index.get_mut(&dependency.node) {
+                dependents.remove(node);
+                if dependents.is_empty() {
+                    index.remove(&dependency.node);
+                }
+            }
+        }
+        for dependency in current {
+            index
+                .entry(dependency.node.clone())
+                .or_default()
+                .insert(node.clone());
+        }
+    }
     fn credit(&self, work: usize) {
         self.reclamation_credit
             .set(self.reclamation_credit.get().saturating_add(work));
@@ -440,6 +506,9 @@ impl TrackedQueryTable {
         node.heap_bytes() + input.value.retained_bytes
     }
     fn insert_input(&mut self, node: InputNode, input: Input) {
+        self.pending_invalidations
+            .borrow_mut()
+            .insert(DependencyNode::Input(node.clone()));
         self.bump(|stats| stats.accounting_entries_visited += 1);
         self.credit(2);
         if let InputNode::Source(path) = &node {
@@ -453,6 +522,9 @@ impl TrackedQueryTable {
     }
     fn remove_input(&mut self, node: &InputNode) {
         if let Some(old) = self.inputs.remove(node) {
+            self.pending_invalidations
+                .borrow_mut()
+                .insert(DependencyNode::Input(node.clone()));
             self.input_bytes -= Self::input_size(node, &old);
             if let InputNode::Source(path) = node {
                 self.source_inputs.remove(path);
@@ -512,7 +584,7 @@ impl TrackedQueryTable {
         assert!(self.stack.get_mut().is_empty());
         let mut live = std::mem::take(self.demanded.get_mut());
         self.demanded_bytes.set(0);
-        let states = self.states.get_mut();
+        let mut states = self.states.borrow_mut();
         let mut node_visits = states.len();
         live.extend(states.keys().filter(|node| inventory(node)).cloned());
         node_visits += live.len();
@@ -546,6 +618,8 @@ impl TrackedQueryTable {
         node_visits += dead.len();
         for node in dead {
             if let Some(memo) = states.remove(&node) {
+                self.index_dependencies(&node, &memo.dependencies, &[]);
+                self.dirty.borrow_mut().remove(&node);
                 edges += memo.dependencies.len();
                 self.memo_bytes
                     .set(self.memo_bytes.get() - Self::memo_size(&node, &memo));
@@ -553,6 +627,7 @@ impl TrackedQueryTable {
                     .set(self.dependency_edges.get() - memo.dependencies.len());
             }
         }
+        drop(states);
         let dead: Vec<_> = self
             .inputs
             .keys()
@@ -652,13 +727,15 @@ impl TrackedQueryTable {
             + self.journal_bytes.get()
             + self.validation_bytes.get()
             + self.demanded_bytes.get()
+            + self.reverse_bytes.get()
+            + (self.dirty.borrow().len() + self.pending_invalidations.borrow().len()) * 256
             + self.inputs.len() * (std::mem::size_of::<(InputNode, Input)>() + 128) * 2
             + self.states.borrow().len() * (std::mem::size_of::<(QueryNode, Memo)>() + 128) * 2
     }
     #[cfg(test)]
     pub(crate) fn retention_profile(&self) -> std::collections::BTreeMap<String, usize> {
         let mut profile = std::collections::BTreeMap::new();
-        for (node, input) in &self.inputs {
+        for (node, input) in self.inputs.iter() {
             let name = format!("input:{node:?}")
                 .split('(')
                 .next()
@@ -858,6 +935,7 @@ impl TrackedQueryTable {
                     + (std::mem::size_of::<QueryNode>() + 32) * 2,
             );
         }
+        self.flush_invalidations();
         let memo = query_ready!(self.validate(provider, &node));
         self.record(DependencyNode::Query(node), memo.changed_at);
         memo.result
@@ -998,7 +1076,7 @@ impl TrackedQueryTable {
                     memo.changed_at <= memo.verified_at,
                     "invalid revision in {node:?}"
                 );
-                if memo.verified_at == self.revision {
+                if !self.dirty.borrow().contains(node) {
                     return Ok(QueryOutcome::Ready(Begin::Done(memo.clone())));
                 }
                 Some(memo.clone())
@@ -1076,6 +1154,7 @@ impl TrackedQueryTable {
         // Semantic backdating does not backdate durability. A child
         // can return the same value while gaining a less stable input.
         memo.durability = durability;
+        self.dirty.borrow_mut().remove(node);
         self.green.borrow_mut().insert(node.clone(), durability);
         self.validation_bytes.set(
             self.validation_bytes.get()
@@ -1162,6 +1241,11 @@ impl TrackedQueryTable {
         let previous_accounting = previous
             .as_ref()
             .map(|memo| (Self::memo_size(node, memo), memo.dependencies.len()));
+        self.index_dependencies(
+            node,
+            previous.as_ref().map_or(&[], |old| &old.dependencies),
+            &dependencies,
+        );
         let mut memo = Memo {
             retained_bytes: dependency_bytes,
             durability,
@@ -1203,6 +1287,10 @@ impl TrackedQueryTable {
         });
         self.credit(6 + 2 * previous_accounting.map_or(0, |v| v.1) + 2 * memo.dependencies.len());
         self.states.borrow_mut().insert(node.clone(), memo.clone());
+        self.dirty.borrow_mut().remove(node);
+        if !equal {
+            self.invalidate(DependencyNode::Query(node.clone()));
+        }
         if !equal && self.changed_queries.borrow_mut().insert(node.clone()) {
             self.journal_bytes.set(
                 self.journal_bytes.get()
@@ -1383,7 +1471,8 @@ mod tests {
                 next.read(&InputReader(input(0)), query(id)).unwrap();
             }
             assert_eq!(next.stats().memo_entries_written, 0);
-            assert_eq!(next.stats().validation_metadata_entries, size);
+            assert_eq!(next.stats().validation_metadata_entries, 0);
+            assert_eq!(next.stats().invalidation_edges_visited, 0);
             for id in 0..size {
                 let states = next.states.borrow();
                 let Some(memo) = states.get(&query(id)) else {
@@ -1603,7 +1692,7 @@ mod tests {
             );
             assert_eq!(
                 table.stats().durability_shortcuts,
-                before.durability_shortcuts + 1
+                before.durability_shortcuts
             );
             table.accept(vec![(high, value(2))]).unwrap();
             table.accept(vec![(input(0), value(9))]).unwrap();
@@ -1706,6 +1795,10 @@ mod tests {
             before.dependency_edges_visited
         );
         assert_eq!(table.stats().recomputed, before.recomputed);
+        assert_eq!(
+            table.stats().invalidation_edges_visited,
+            before.invalidation_edges_visited
+        );
         table.read(&reader, query(42)).unwrap();
         assert_eq!(table.stats().recomputed, before.recomputed + 1);
         assert_eq!(
@@ -1985,16 +2078,16 @@ mod tests {
             table.read(&graph, query(0)).unwrap();
             let after = table.stats();
             assert_eq!(after.recomputed, before.recomputed);
-            assert_eq!(after.validated - before.validated, n + 1);
+            assert_eq!(after.validated - before.validated, 0);
             assert_eq!(
                 after.dependency_edges_visited - before.dependency_edges_visited,
-                2 * n
+                0
             );
             eprintln!(
                 "tracked fanout={n} unrelated={} validated={} edges={}",
                 3 * n,
-                n + 1,
-                2 * n
+                after.validated - before.validated,
+                after.dependency_edges_visited - before.dependency_edges_visited
             );
         }
     }
@@ -2194,20 +2287,32 @@ mod tests {
 pub(crate) struct DiskTable {
     revision: Revision,
     last_changed: [Revision; 3],
-    inputs: Vec<(
-        InputNode,
-        super::incremental::DiskValue,
-        ResultFingerprint,
-        Revision,
-        Durability,
-    )>,
+    values: Vec<(super::incremental::DiskValue, ResultFingerprint)>,
+    buffers: Vec<super::incremental::disk_buffers::Buffer>,
+    inputs: Vec<(InputNode, usize, Revision, Durability)>,
     memos: Vec<DiskMemo>,
+}
+impl DiskTable {
+    fn validate_header(&self) -> Result<()> {
+        anyhow::ensure!(self.revision.0 < u64::MAX, "exhausted cached revision");
+        anyhow::ensure!(
+            self.last_changed.iter().all(|r| *r <= self.revision),
+            "invalid change watermark"
+        );
+        anyhow::ensure!(
+            self.last_changed.windows(2).all(|pair| pair[0] >= pair[1]),
+            "unordered change watermarks"
+        );
+        Ok(())
+    }
+    pub(crate) fn record_counts(&self) -> (usize, usize, usize) {
+        (self.inputs.len(), self.memos.len(), self.values.len())
+    }
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DiskMemo {
     node: QueryNode,
-    value: super::incremental::DiskValue,
-    fingerprint: ResultFingerprint,
+    value: usize,
     verified_at: Revision,
     changed_at: Revision,
     dependencies: Vec<Dependency>,
@@ -2223,14 +2328,34 @@ impl TrackedQueryTable {
         mut root: impl FnMut(&QueryNode) -> bool,
     ) -> Result<DiskTable> {
         anyhow::ensure!(self.stack.borrow().is_empty(), "snapshot during evaluation");
+        self.flush_invalidations();
         let states = self.states.borrow();
+        // Inputs and their projected query results often share the exact same
+        // payload. Persist it once and restore its immutable allocation once.
+        let mut values = Vec::new();
+        let mut buffers = super::incremental::disk_buffers::Buffers::default();
+        let mut slots = HashMap::new();
+        let mut intern = |value, fingerprint| {
+            let index = slots.len();
+            *slots
+                .entry((value, fingerprint))
+                .or_insert_with_key(|entry| {
+                    values.push(entry.clone());
+                    index
+                })
+        };
         let mut pending: Vec<_> = states
             .iter()
             .filter_map(|(node, state)| {
                 (root(node)
                     && matches!(
                         node,
-                        QueryNode::TypedBody(_)
+                        QueryNode::EffectInventory(_)
+                            | QueryNode::EffectCapabilities(..)
+                            | QueryNode::EffectEvidence(..)
+                            | QueryNode::InterfaceDispatchTargets(..)
+                            | QueryNode::VisibleScope(..)
+                            | QueryNode::TypedBody(_)
                             | QueryNode::Parse(_)
                             | QueryNode::NormalizedBody(_)
                             | QueryNode::DirectEffects(_)
@@ -2265,8 +2390,10 @@ impl TrackedQueryTable {
                 }
             }
             memos.push(DiskMemo {
-                value: super::incremental::DiskValue::query(&node, value)?,
-                fingerprint: value.fingerprint,
+                value: intern(
+                    super::incremental::DiskValue::query(&node, value, &mut buffers)?,
+                    value.fingerprint,
+                ),
                 verified_at: if self.green.borrow().contains_key(&node) {
                     self.revision
                 } else {
@@ -2288,8 +2415,10 @@ impl TrackedQueryTable {
             let input = self.inputs.get(&node).context("missing snapshot input")?;
             inputs.push((
                 node.clone(),
-                super::incremental::DiskValue::input(&node, &input.value)?,
-                input.value.fingerprint,
+                intern(
+                    super::incremental::DiskValue::input(&node, &input.value, &mut buffers)?,
+                    input.value.fingerprint,
+                ),
                 input.changed_at,
                 input.durability,
             ));
@@ -2297,35 +2426,49 @@ impl TrackedQueryTable {
         Ok(DiskTable {
             revision: self.revision,
             last_changed: self.last_changed,
+            values,
+            buffers: buffers.finish(),
             inputs,
             memos,
         })
     }
     pub(crate) fn from_disk(snapshot: DiskTable) -> Result<Self> {
+        snapshot.validate_header()?;
         let mut result = Self {
             revision: snapshot.revision,
             last_changed: snapshot.last_changed,
             ..Self::default()
         };
-        anyhow::ensure!(result.revision.0 < u64::MAX, "exhausted cached revision");
-        anyhow::ensure!(
-            result.last_changed.iter().all(|r| *r <= result.revision),
-            "invalid change watermark"
-        );
-        anyhow::ensure!(
-            result
-                .last_changed
-                .windows(2)
-                .all(|pair| pair[0] >= pair[1]),
-            "unordered change watermarks"
-        );
-        for (node, value, fingerprint, changed_at, durability) in snapshot.inputs {
+        crate::query_stats::query_cache(|| {
+            serde_json::json!({"cache_restoration": {
+            "immutable_buffers": snapshot.buffers.len(), "shared_buffer_bytes": snapshot.buffers.iter().map(super::incremental::disk_buffers::Buffer::len).sum::<usize>()
+        }}).to_string()
+        });
+        let mut decoded = vec![None; snapshot.values.len()];
+        let mut read = |index: usize| -> Result<QueryValue> {
+            let (value, fingerprint) = snapshot
+                .values
+                .get(index)
+                .context("invalid snapshot payload index")?;
+            let slot = &mut decoded[index];
+            if slot.is_none() {
+                *slot = Some(value.clone().decode(*fingerprint, &snapshot.buffers)?);
+            }
+            Ok(slot.as_ref().expect("decoded payload").clone())
+        };
+        for (node, index, changed_at, durability) in snapshot.inputs {
             anyhow::ensure!(
                 changed_at <= result.revision
                     && changed_at <= result.last_changed[durability as usize],
                 "invalid input timestamp"
             );
-            let value = value.decode_input(&node, fingerprint)?;
+            snapshot
+                .values
+                .get(index)
+                .context("invalid snapshot input payload")?
+                .0
+                .check_input(&node)?;
+            let value = read(index)?;
             anyhow::ensure!(
                 result
                     .inputs
@@ -2347,7 +2490,13 @@ impl TrackedQueryTable {
                 memo.changed_at <= memo.verified_at && memo.verified_at <= result.revision,
                 "invalid memo timestamp"
             );
-            let value = memo.value.decode_query(&memo.node, memo.fingerprint)?;
+            snapshot
+                .values
+                .get(memo.value)
+                .context("invalid snapshot memo payload")?
+                .0
+                .check_query(&memo.node)?;
+            let value = read(memo.value)?;
             let previous = states.insert(
                 memo.node,
                 Memo {
@@ -2362,6 +2511,16 @@ impl TrackedQueryTable {
             );
             anyhow::ensure!(previous.is_none(), "duplicate snapshot memo");
         }
+        result.reverse_bytes.set(
+            states
+                .iter()
+                .map(|(node, memo)| {
+                    Self::dependency_bytes(&memo.dependencies)
+                        + memo.dependencies.len()
+                            * (node.heap_bytes() + std::mem::size_of::<QueryNode>() + 256)
+                })
+                .sum(),
+        );
         // Kahn traversal validates every reference and rejects cycles in O(V+E).
         let mut incoming: HashMap<QueryNode, usize> =
             states.keys().cloned().map(|node| (node, 0)).collect();
@@ -2373,6 +2532,12 @@ impl TrackedQueryTable {
                     unique.insert(dependency.node.clone()),
                     "duplicate snapshot dependency"
                 );
+                result
+                    .dependents
+                    .get_mut()
+                    .entry(dependency.node.clone())
+                    .or_default()
+                    .insert(node.clone());
                 let (changed_at, durability) = match &dependency.node {
                     DependencyNode::Input(input) => {
                         let input = result
@@ -2410,6 +2575,22 @@ impl TrackedQueryTable {
         let mut visited = 0;
         while let Some(node) = pending.pop() {
             visited += 1;
+            let stale =
+                states[&node]
+                    .dependencies
+                    .iter()
+                    .any(|dependency| match &dependency.node {
+                        DependencyNode::Input(input) => {
+                            result.inputs[input].changed_at != dependency.observed_changed_at
+                        }
+                        DependencyNode::Query(query) => {
+                            result.dirty.get_mut().contains(query)
+                                || states[query].changed_at != dependency.observed_changed_at
+                        }
+                    });
+            if stale {
+                result.dirty.get_mut().insert(node.clone());
+            }
             for dependent in dependents.remove(&node).unwrap_or_default() {
                 let count = incoming.get_mut(&dependent).expect("indexed dependent");
                 *count -= 1;

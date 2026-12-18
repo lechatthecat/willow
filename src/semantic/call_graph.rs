@@ -79,6 +79,10 @@ impl Clone for ClassHierarchy {
 }
 
 impl ClassHierarchy {
+    pub(crate) fn same_declarations(&self, other: &Self) -> bool {
+        self.bases == other.bases && self.declared == other.declared
+    }
+
     /// Collect the hierarchy from a parsed program. Constructors are recorded
     /// under the name `init`, matching [`FunctionId`] usage elsewhere.
     pub fn from_program(program: &Program) -> Self {
@@ -435,6 +439,17 @@ impl CallGraph {
     /// hazard from being erased by a later declaration.
     pub fn merge(&mut self, id: FunctionId, sites: CallSites) {
         self.nodes.entry(id).or_default().merge(sites);
+    }
+
+    pub(crate) fn replace_sites(
+        &mut self,
+        id: FunctionId,
+        sites: Option<CallSites>,
+    ) -> Option<CallSites> {
+        match sites {
+            Some(sites) => self.nodes.insert(id, sites),
+            None => self.nodes.remove(&id),
+        }
     }
 
     pub fn get(&self, id: &FunctionId) -> Option<&CallSites> {

@@ -251,6 +251,7 @@ impl TypeChecker {
             return Self::error_type();
         }
         if !m.method.kind().is_abi_storage() {
+            self.generics.bind_inferred_storage();
             let bundled = "$std::collections::Array";
             let template = self
                 .generics
@@ -374,6 +375,9 @@ impl TypeChecker {
                     "bundled Array declaration could not be instantiated",
                 );
             } else {
+                if let Some(queries) = &self.body_queries {
+                    queries.missing_template.set(true);
+                }
                 self.generic_error(m.span, "bundled Array declaration is unavailable");
             }
             return Self::error_type();

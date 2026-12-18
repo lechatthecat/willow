@@ -30,11 +30,18 @@ impl TargetCapabilities {
 
 #[derive(Debug, Clone)]
 pub struct CompilerInputs {
+    pub(crate) verification_request: Option<crate::semantic::verification::service::Scope>,
     pub(crate) snapshot: crate::ai::incremental_snapshot::CaptureScope,
+    pub(crate) snapshot_generation: Option<String>,
     pub(crate) proof_cache: Option<crate::semantic::verification::ProofCache>,
     pub(crate) capture_analysis: bool,
     /// Retain reusable body/reference facts without query-only source views.
     pub(crate) cache_analysis: bool,
+    /// Completed-check requests require incremental semantic reuse independent
+    /// of the legacy whole-snapshot timing admission policy.
+    pub(crate) incremental_check: bool,
+    /// Keep frozen body evaluators for an in-process checking revision.
+    pub(crate) resident_check: bool,
     pub(crate) verification: bool,
     pub(crate) check_modules: std::collections::BTreeMap<String, PathBuf>,
     pub options: crate::CompilerOptions,
@@ -93,12 +100,29 @@ impl CompilerInputs {
         self
     }
 
+    /// The completed request already owns the discovery inventory. Keep
+    /// only configuration for revalidation if checking consumes the database.
+    pub(crate) fn guard_configuration(&self) -> Self {
+        Self {
+            query_cache_root: self.query_cache_root.clone(),
+            project_mode: self.project_mode,
+            target: self.target,
+            package_graph: self.package_graph.clone(),
+            root_package: self.root_package,
+            ..Self::native(self.options.clone(), self.project_root.clone())
+        }
+    }
+
     pub fn native(options: crate::CompilerOptions, project_root: PathBuf) -> Self {
         Self {
             snapshot: Default::default(),
+            snapshot_generation: None,
             proof_cache: None,
+            verification_request: None,
             capture_analysis: false,
             cache_analysis: false,
+            incremental_check: false,
+            resident_check: false,
             verification: false,
             check_modules: Default::default(),
             options,

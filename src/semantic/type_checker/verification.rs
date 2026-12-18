@@ -25,6 +25,7 @@ pub(crate) struct VerificationSession {
 pub(super) struct Inputs<'a> {
     pub program: &'a Program,
     pub diagnostics: &'a [Diagnostic],
+    pub expr_types: &'a IdMap<ExprId, crate::parser::ast::Type>,
     pub builtin_calls: &'a BuiltinCalls,
     pub writes: &'a FieldWrites,
     pub analysis_calls: &'a IdMap<ExprId, Option<FunctionId>>,
@@ -130,6 +131,7 @@ impl VerificationSession {
         let Inputs {
             program,
             diagnostics: prior,
+            expr_types,
             builtin_calls,
             writes,
             analysis_calls,
@@ -148,13 +150,16 @@ impl VerificationSession {
                     (target.owner().is_none()).then(|| (expr, world.name(owner, &target.name())))
                 })
                 .collect();
+            let fields = (queries.retains_regions() || world.retained()).then_some(&queries.fields);
             world.check(
                 *unit,
                 program,
                 prior,
                 builtin_calls,
+                expr_types,
                 &targets,
                 writes,
+                fields,
                 &options,
             )
         } else {
@@ -162,6 +167,7 @@ impl VerificationSession {
                 program,
                 prior,
                 builtin_calls,
+                expr_types,
                 writes,
                 &options,
                 &mut self.cache,

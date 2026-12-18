@@ -542,7 +542,7 @@ impl DeltaSolve<'_> {
     /// whether `id` has a graph vertex.
     pub(super) fn seed_call_sites(
         &self,
-        preemption_bodies: &im::HashSet<FunctionId>,
+        preemption_bodies: &crate::semantic::effects::FactSet<FunctionId>,
         id: FunctionId,
         seed: &mut EffectSummary<EffectWitness>,
         seeds: &mut DeltaSeeds,
@@ -880,7 +880,7 @@ impl DeltaSolve<'_> {
 
     pub(super) fn body_span(
         &self,
-        bodies: &im::HashMap<FunctionId, BodyId>,
+        bodies: &crate::semantic::effects::FactMap<FunctionId, BodyId>,
         id: FunctionId,
     ) -> Option<crate::diagnostics::Span> {
         bodies

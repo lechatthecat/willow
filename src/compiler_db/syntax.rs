@@ -28,13 +28,60 @@ pub(crate) struct Correspondence {
 mod key;
 mod transport;
 
+pub(crate) fn move_program(
+    program: &Program,
+    map: &dyn Fn(Span) -> Option<Span>,
+) -> Result<Program> {
+    let bytes = serde_json::to_vec(&transport::Mapped {
+        value: program,
+        map,
+        ids: transport::Ids::Keep,
+        tag_spans: false,
+    })?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Imported ASTs and their typed tables travel together. Rebind *keys* as
+/// well as values and preserve the accepted declaration's root body identity.
+/// The normal parser and artifact decoder pay no per-ID lookup cost.
+pub(crate) fn rebind_body<T: serde::Serialize + serde::de::DeserializeOwned>(
+    value: &T,
+    foreign: BodyId,
+    local: BodyId,
+) -> Result<T> {
+    use crate::parser::ast::PatternId;
+    use std::cell::RefCell;
+    let mut ids = HashMap::new();
+    ids.insert(("willow::parser::BodyId", foreign.raw()), local.raw());
+    let ids = RefCell::new(ids);
+    let map = |name: &'static str, raw: u64| {
+        if raw == 0 {
+            return 0;
+        }
+        *ids.borrow_mut()
+            .entry((name, raw))
+            .or_insert_with(|| match name {
+                "willow::parser::BodyId" => BodyId::fresh().raw(),
+                "willow::parser::PatternId" => PatternId::fresh().raw(),
+                _ => ExprId::fresh().raw(),
+            })
+    };
+    let bytes = serde_json::to_vec(&transport::Mapped {
+        value,
+        map: &Some,
+        ids: transport::Ids::Rebind(&map),
+        tag_spans: false,
+    })?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 /// Structural artifacts still use their existing JSON wire; metadata is erased
 /// while its Rust type is available, never by inspecting the resulting JSON.
 pub(crate) fn semantic_artifact(value: &impl serde::Serialize) -> Result<Value> {
     Ok(serde_json::to_value(transport::Mapped {
         value,
         map: &|_| None,
-        erase_ids: true,
+        ids: transport::Ids::Erase,
         tag_spans: false,
     })?)
 }
@@ -47,7 +94,7 @@ pub(crate) fn artifact(value: impl serde::Serialize) -> serde_json::Result<Value
     serde_json::to_value(transport::Mapped {
         value: &value,
         map: &Some,
-        erase_ids: false,
+        ids: transport::Ids::Keep,
         tag_spans: true,
     })
 }
@@ -426,7 +473,7 @@ impl Correspondence {
         let mut value = serde_json::to_value(transport::Mapped {
             value,
             map: &map,
-            erase_ids: false,
+            ids: transport::Ids::Keep,
             tag_spans: false,
         })?;
         tagged_spans(&mut value, &map, false)?;

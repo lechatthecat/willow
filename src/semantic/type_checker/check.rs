@@ -158,6 +158,96 @@ impl TypeChecker {
         self.check_program_items(program);
     }
 
+    /// Evaluate source bodies whose declaration environment is already frozen.
+    /// The caller validates the unchanged declaration boundary before entering.
+    pub(crate) fn check_function_region(&mut self, program: &Program) -> anyhow::Result<()> {
+        self.check_region(program, false)
+    }
+
+    /// Reconstruct the two source labels of a solved task loan. Only the
+    /// body outputs and the retention graph participate in this witness.
+    pub(crate) fn check_loan_witnesses(&mut self, program: &Program) -> anyhow::Result<()> {
+        self.check_region(program, true)
+    }
+
+    fn check_region(&mut self, program: &Program, loan_witnesses: bool) -> anyhow::Result<()> {
+        let hierarchy = std::sync::Arc::clone(&self.effect_index.hierarchy);
+        self.prepare_effect_region(program, Some(hierarchy));
+        let mut uses = (program.items.len() > 1 && !program.imports.is_empty()
+            && !program.items.iter().any(|i| matches!(i, Item::Class(c) if c.methods.is_empty() && c.constructors.is_empty())))
+            .then(crate::compiler_db::resident::ImportUses::default);
+        for item in &program.items {
+            match item {
+                // The source pass exposes a template's syntax to contract
+                // analysis but does not typecheck a concrete specialization
+                // into that graph. Its declaration has an isolated checker.
+                Item::Function(f) if self.source_contract_region && !f.type_params.is_empty() => {}
+                Item::Function(f) => self.check_function_with_imports(f, uses.as_mut()),
+                Item::Interface(i) => self.check_default_bodies(i, uses.as_mut()),
+                Item::Class(c) => {
+                    if c.methods.is_empty() && c.constructors.is_empty() {
+                        self.check_static_property_initializers(c);
+                    }
+                    // The declaration pass already selected the concrete
+                    // members in this frozen shell.
+                    self.check_member_bodies(c, c.receiver_type(), uses.as_mut(), |_| false);
+                }
+                _ => anyhow::bail!("unresolved body owner"),
+            }
+        }
+        if loan_witnesses {
+            self.task_method_calls.retain(|site| site.loan.is_some());
+            self.report_task_method_calls();
+            return self.finish_body_queries();
+        }
+        let issued = self.finish_effect_analysis(program, uses.as_mut());
+        if let Some(mut uses) = uses {
+            uses.finish(&mut self.analysis_symbols.used_imports);
+            self.generics.source_uses = Some(Box::new(uses));
+        }
+        self.finish_body_queries()?;
+        match issued {
+            effects::Analysis::DeferredTemplate if self.template_precheck => Ok(()),
+            effects::Analysis::Solved(facts) => {
+                let Some((queries, unit)) = &self.effect_queries else {
+                    anyhow::bail!("missing analysis owner");
+                };
+                queries.require_phase(*unit, &facts)?;
+                if !self.template_precheck {
+                    queries.proofs.borrow().require_program(*unit, program)?;
+                }
+                Ok(())
+            }
+            _ => anyhow::bail!("incomplete fragment analysis"),
+        }
+    }
+
+    fn check_function_with_imports(
+        &mut self,
+        f: &FunctionDecl,
+        uses: Option<&mut crate::compiler_db::resident::ImportUses>,
+    ) {
+        let fixed = uses.as_ref().map(|_| self.take_region_imports());
+        self.check_function(f);
+        if let (Some(uses), Some(fixed)) = (uses, fixed) {
+            uses.record(
+                FunctionId::free(&f.name),
+                std::mem::replace(&mut self.analysis_symbols.used_imports, fixed),
+            );
+        }
+    }
+
+    /// Expansion can discover instances. Only a concrete result with all
+    /// requests served is reusable by any consumer of a closed fragment.
+    pub(crate) fn require_closed_instances(
+        &self,
+        bodies: &crate::compiler_db::body::BodyQueries,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.generics.pending.is_empty(), "new generic instance");
+        anyhow::ensure!(!bodies.missing_template.get(), "missing generic template");
+        Ok(())
+    }
+
     fn check_program_items(&mut self, program: &Program) {
         if self.field_writes.is_none() {
             self.field_writes = Some(std::rc::Rc::new(
@@ -359,23 +449,48 @@ impl TypeChecker {
             }
         }
 
+        // Isolate editable functions' contributions without copying the
+        // accumulated set for every body. All other uses stay in the unit.
+        // Import diagnostics belong to the source pass. Lowering can
+        // replace a receiver spelling and erase the only recorded use.
+        let source_pass =
+            self.template_precheck && self.generics.registry.borrow().retained_bindings.is_some();
+        let mut contributions = (!program.imports.is_empty()
+            && (source_pass
+                || self
+                    .effect_queries
+                    .as_ref()
+                    .is_some_and(|(q, _)| q.retains_regions())))
+        .then(crate::compiler_db::resident::ImportUses::default);
+        // All declarations and post-construction writes are fixed for this
+        // pass. Resident checking has its own versioned model graph.
+        self.marker_roots = (!self
+            .effect_queries
+            .as_ref()
+            .is_some_and(|(q, _)| q.observes_fields()))
+        .then(Default::default);
         // Pass 3: check bodies
         for item in &program.items {
             match item {
-                Item::Function(f) if f.type_params.is_empty() => self.check_function(f),
+                Item::Function(f) if f.type_params.is_empty() => {
+                    self.check_function_with_imports(f, contributions.as_mut());
+                }
                 Item::Function(_) => {}
-                Item::Class(c) if c.type_params.is_empty() => self.check_class(c),
+                Item::Class(c) if c.type_params.is_empty() => {
+                    self.check_class_with_imports(c, contributions.as_mut())
+                }
                 Item::Class(_) => {}
                 Item::Enum(e) => self.check_enum(e), // validate payload types
                 Item::Interface(i) => {
                     self.analysis_symbols
                         .used_imports
                         .extend(i.default_import_uses.iter().cloned());
-                    self.check_interface(i);
+                    self.check_interface(i, contributions.as_mut());
                 }
             }
         }
 
+        self.marker_roots = None;
         if let Some(file) = program.items.iter().find_map(|item| match item {
             Item::Function(f) if !f.type_params.is_empty() => Some(f.span.file_id),
             Item::Class(c) if !c.type_params.is_empty() => Some(c.span.file_id),
@@ -389,31 +504,84 @@ impl TypeChecker {
             }
             _ => None,
         }) {
-            self.validate_generic_templates(file, program);
+            let start = self.errors.len();
+            self.validate_template_owners(
+                file,
+                program,
+                None,
+                contributions.as_mut(),
+                super::generics::TemplatePass::Unit,
+            );
+            crate::diagnostics::checking::Stage::Template.stamp(&mut self.errors[start..], None);
         }
-        self.finish_effect_analysis(program);
+        self.finish_effect_analysis(program, contributions.as_mut());
+        // Save independent late checks for provisional recovery without
+        // making them visible during a rejected attempt.
+        let suspended = self.error_generation != 0
+            && self
+                .effect_queries
+                .as_ref()
+                .is_some_and(|(q, _)| q.retains_regions())
+            && self
+                .errors
+                .iter()
+                .all(|d| d.severity != Severity::Error || d.recheckable());
+        let boundary = (self.errors.len(), self.error_generation);
         // Ownership-transfer failures retain resolved types and identities.
         // Keep those errors and also explain a statically visible wait cycle.
         // Other type/flow errors make the wait proof unavailable.
         if self.effect_graph_only.is_none()
             && self.entry_program
-            && self
-                .errors
-                .iter()
-                .all(|d| d.severity != Severity::Error || d.code == ErrorCode::E2408)
+            && (suspended || crate::diagnostics::checking::Stage::permits_wait(&self.errors))
         {
-            let result = crate::semantic::permanent_wait::check(
+            let check = if self
+                .effect_queries
+                .as_ref()
+                .is_some_and(|(queries, _)| queries.retains_regions())
+            {
+                crate::semantic::permanent_wait::check_retained
+            } else {
+                crate::semantic::permanent_wait::check
+            };
+            let mut result = check(
                 program,
                 &self.expr_types,
                 &self.static_call_classes,
                 &self.builtin_calls,
                 &self.analysis_calls,
             );
+            if let Some(retained) = result.retained.take()
+                && let Some((queries, _)) = &self.effect_queries
+            {
+                *queries.retained_waits.borrow_mut() = Some(retained);
+            }
+            crate::diagnostics::checking::Stage::PermanentWait.stamp(&mut result.diagnostics, None);
             for diagnostic in result.diagnostics {
                 self.push(diagnostic);
             }
         }
+        if let Some(mut uses) = contributions {
+            uses.finish(&mut self.analysis_symbols.used_imports);
+            if source_pass {
+                self.generics.source_uses = Some(Box::new(uses));
+            } else if !uses.empty()
+                && let Some((queries, unit)) = &self.effect_queries
+            {
+                queries.import_uses.borrow_mut().insert(*unit, uses);
+            }
+        }
+        if suspended {
+            self.error_generation = 0;
+        }
         self.warn_unused_imports(program);
+        if suspended {
+            self.error_generation = boundary.1;
+            let (queries, _) = self.effect_queries.as_ref().expect("retained unit");
+            queries
+                .deferred_checks
+                .borrow_mut()
+                .extend(self.errors.drain(boundary.0..));
+        }
     }
 
     /// A static call (not a static field read). `expected` is the contextual

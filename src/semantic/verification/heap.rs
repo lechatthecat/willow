@@ -92,7 +92,7 @@ impl Encoder<'_> {
         if !c.type_args.is_empty() {
             return Err(Unsupported.error("generic heap allocation is unsupported"));
         }
-        let ty = Type::Named(c.class_name.clone());
+        let ty = self.data.bindings.named(_c_span, &c.class_name);
         self.data.check(&ty)?;
         let ctor = self
             .data
@@ -207,7 +207,7 @@ impl Encoder<'_> {
             && self
                 .data
                 .mutable_records
-                .contains(&Type::Named(c.class_name.clone()))
+                .contains(&self.data.bindings.named(*_c_span, &c.class_name))
         {
             let value = self.record_new(
                 _c_span.to_owned(),

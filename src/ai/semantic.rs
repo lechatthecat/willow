@@ -938,6 +938,7 @@ impl BuiltinPathOptions {
 
 /// Own one immutable revision and its indexes. Query calls do no frontend work.
 pub struct QuerySession {
+    pub(crate) source_revision: String,
     contextual_effects: Option<Box<QuerySession>>,
     effect_states: Option<effect_states::Analysis>,
     packages: packages::PackageIndex,
@@ -959,7 +960,7 @@ pub struct QuerySession {
     pub queries: usize,
     pub position_comparisons: usize,
     pub effect_edge_visits: usize,
-    /// Number of builtin call-chain entries actually constructed by queries.
+    /// Number of builtin call-chain entries represented by selected output paths.
     pub builtin_chain_entries: usize,
 }
 /// A maximal source range with one constant typing answer for `TypeAt`.
@@ -1197,8 +1198,9 @@ impl QuerySession {
             calls.sort_unstable();
         }
         let names = display::TypeNames::new(&snapshot);
-        let spawn_only_edges = spawn_only_edges(&snapshot);
         Ok(Self {
+            source_revision: snapshot.workspace_revision()?,
+            spawn_only_edges: spawn_only_edges(&snapshot),
             effect_states: None,
             contextual_effects: None,
             packages,
@@ -1212,7 +1214,6 @@ impl QuerySession {
             positions,
             typed_calls,
             callees,
-            spawn_only_edges,
             dispatch_callers,
             indirect_references,
             queries: 0,
@@ -1412,7 +1413,7 @@ impl QuerySession {
         })
     }
     pub fn revision(&self) -> &str {
-        &self.snapshot.revision
+        &self.source_revision
     }
     pub fn query(&mut self, request: QueryRequest) -> Value {
         self.queries += 1;
@@ -1426,7 +1427,7 @@ impl QuerySession {
             | QueryRequest::TypeAt { revision, .. }
             | QueryRequest::Effects { revision, .. } => revision,
         };
-        if revision != self.revision() {
+        if revision != self.revision() && revision != &self.snapshot.revision {
             return json!({"status":"stale", "revision":self.revision()});
         }
         let data = match request {
@@ -1794,7 +1795,13 @@ impl QuerySession {
         };
         let states = self
             .effect_states
-            .get_or_insert_with(|| effect_states::Analysis::new(&self.snapshot))
+            .get_or_insert_with(|| {
+                let analysis = effect_states::Analysis::new(&self.snapshot);
+                crate::query_stats::query_cache(|| serde_json::json!({"semantic_analysis": {
+                    "effect_query_nodes": self.snapshot.functions.len(), "effect_query_edges": analysis.edge_visits
+                }}).to_string());
+                analysis
+            })
             .typed_output(i);
         let assumptions = self
             .effect_states
@@ -1867,7 +1874,8 @@ impl QuerySession {
     /// links, compress synthetic dispatch hops once, and materialize only the
     /// paths actually emitted as evidence.
     fn attach_call_chains(&self, witness: &[Traversal], evidence: &mut [ExplainedEffect]) -> usize {
-        let mut parents = HashMap::new();
+        use super::evidence::{CallChain, CallChainNode};
+        let mut nodes: Vec<CallChainNode> = Vec::with_capacity(witness.len());
         let mut executable = HashMap::new();
         for node in witness {
             let id = node.function.as_str();
@@ -1881,12 +1889,18 @@ impl QuerySession {
                 .get(id)
                 .is_some_and(|&k| !self.snapshot.functions[k].synthetic)
             {
-                parents.insert(id, parent);
-                executable.insert(id, Some(id));
+                let depth = parent.map_or(0, |p: usize| nodes[p].depth) + 1;
+                executable.insert(id, Some(nodes.len()));
+                nodes.push(CallChainNode {
+                    name: Some(id.to_owned()),
+                    parent,
+                    depth,
+                });
             } else {
                 executable.insert(id, parent);
             }
         }
+        let nodes = std::sync::Arc::new(nodes);
         let mut builtin_chain_entries = 0;
         for fact in evidence {
             let owner = fact
@@ -1895,19 +1909,14 @@ impl QuerySession {
                 .and_then(|w| w.owner.as_deref())
                 .or(fact.via_function.as_deref())
                 .and_then(|id| executable.get(id).copied().flatten());
-            let mut chain = Vec::new();
-            let mut cursor = owner;
-            while let Some(id) = cursor {
-                let Some(parent) = parents.get(id) else { break };
-                chain.push(id.to_owned());
-                cursor = *parent;
-            }
-            if fact.paths.is_some() {
-                builtin_chain_entries += chain.len();
-            }
-            chain.reverse();
-            if !chain.is_empty() {
-                fact.call_chain = Some(chain);
+            if let Some(leaf) = owner {
+                if fact.paths.is_some() {
+                    builtin_chain_entries += nodes[leaf].depth;
+                }
+                fact.call_chain = Some(CallChain {
+                    nodes: std::sync::Arc::clone(&nodes),
+                    leaf,
+                });
             }
         }
         builtin_chain_entries

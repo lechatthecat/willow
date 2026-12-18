@@ -16,7 +16,11 @@ impl TypeChecker {
         // Lowering drops invariants and variants; they are verifier-only, so
         // their operations must not become runtime effect edges of the body.
         let caller = self.local.current_effect_callable.take();
-        let mut immutable = HashMap::new();
+        let previous = self
+            .effect_queries
+            .as_ref()
+            .map(|(q, _)| q.fields.semantic_owner.replace(caller));
+        let mut immutable = super::purity::Immutable::default();
         for (expr, expected) in invariants
             .iter()
             .map(|e| (e, Type::Bool))
@@ -35,6 +39,9 @@ impl TypeChecker {
                 );
             }
         }
+        if let Some((q, _)) = &self.effect_queries {
+            q.fields.semantic_owner.set(previous.flatten());
+        }
         self.local.current_effect_callable = caller;
     }
 
@@ -43,7 +50,7 @@ impl TypeChecker {
         expression: &Expr,
         params: Option<&HashMap<&str, &Param>>,
         post: bool,
-        immutable: &mut HashMap<Type, bool>,
+        immutable: &mut super::purity::Immutable,
     ) {
         let mut bindings =
             crate::semantic::scopes::Scopes::with_frame(std::iter::empty::<(String, bool)>());
@@ -245,7 +252,7 @@ impl TypeChecker {
         }
         // Keep the cache within this callable's dependency-observation epoch;
         // sharing it across checked bodies would hide their symbol reads.
-        let mut immutable = HashMap::new();
+        let mut immutable = super::purity::Immutable::default();
         for (post, clauses) in [(false, &f.requires), (true, &f.ensures)] {
             self.symbols.push_scope();
             if post {

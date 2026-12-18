@@ -8,6 +8,7 @@ pub(crate) mod declarations;
 pub(crate) mod dependencies;
 pub(crate) mod dispatch;
 pub(crate) mod effects;
+pub(crate) mod evidence;
 pub mod ids;
 pub(crate) mod incremental;
 pub mod inputs;
@@ -19,7 +20,11 @@ pub(crate) mod parallel;
 pub(crate) mod persistent;
 pub mod query;
 pub(crate) mod references;
+pub(crate) mod resident;
 pub mod revision;
+pub use resident::check::CheckingRevision;
+#[doc(hidden)]
+pub mod owner;
 pub mod scope;
 pub(crate) mod stable_path;
 pub(crate) mod static_init;
@@ -31,6 +36,7 @@ pub type HelperSummary = im::HashMap<
     crate::semantic::concurrency::NonpreemptibleHelper,
 >;
 
+mod compact;
 use crate::module::UnitId;
 use crate::module::artifacts::{LiveUnit, UnitArtifacts, UnitKind};
 use anyhow::Result;
@@ -51,6 +57,8 @@ struct CheckedUnitRecord {
 
 pub struct CompilerDb {
     pub(crate) source_imports_checked: bool,
+    /// Final checking follows template diagnostics in the emitted stream.
+    pub(crate) checked_diagnostics: usize,
     pub(crate) prechecks: std::rc::Rc<crate::semantic::type_checker::precheck::Cache>,
     /// Whole-program field writes, shared by every unit's checker.
     pub(crate) field_writes: std::rc::Rc<crate::semantic::field_writes::FieldWrites>,
@@ -74,6 +82,20 @@ pub struct CompilerDb {
 }
 
 impl CompilerDb {
+    pub(crate) fn retain_body_evaluators(
+        &mut self,
+        store: std::rc::Rc<crate::module::artifacts::ArtifactStore>,
+    ) {
+        self.prechecks = Default::default();
+        self.references = Default::default();
+        self.declarations = std::rc::Rc::new(declarations::DeclarationQueries::new(
+            std::rc::Rc::clone(&store),
+        ));
+        self.scopes = scope::ScopeQueries::new(store);
+        self.checked = QueryTable::named("checked_unit");
+        self.typed_bodies.retain_typed_records();
+        self.effects.freeze_regions();
+    }
     pub(crate) fn enter_symbols(&self) -> crate::semantic::ids::SymbolInternerGuard {
         self._symbols.enter()
     }
@@ -94,12 +116,14 @@ impl CompilerDb {
         );
         let mut effects = effects.with_query_context(&query_context);
         effects.snapshot = std::cell::RefCell::new(std::mem::take(&mut inputs.snapshot));
+        effects.proofs.borrow_mut().request = inputs.verification_request.take();
         effects.proofs.borrow_mut().namespaces = modules
             .iter()
             .map(|m| (m.id, m.identity_path().to_owned()))
             .collect();
         Self {
             source_imports_checked: false,
+            checked_diagnostics: 0,
             prechecks: Default::default(),
             field_writes: Default::default(),
             generic_sources: Default::default(),
@@ -169,14 +193,6 @@ impl CompilerDb {
 
     pub fn inputs(&self) -> &inputs::CompilerInputs {
         &self.inputs
-    }
-
-    pub(crate) fn nonpreemptible_helpers(
-        &self,
-        unit: UnitId,
-        program: &crate::parser::ast::Program,
-    ) -> Result<std::sync::Arc<HelperSummary>> {
-        self.effects.nonpreemptible_helpers(unit, program)
     }
 
     pub(crate) fn check_unit(

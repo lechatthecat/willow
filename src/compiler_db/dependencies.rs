@@ -40,7 +40,14 @@ impl ModulePaths<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CLASS_INDEX_WORK: std::cell::Cell<(usize,usize)> = const { std::cell::Cell::new((0,0)) };
+}
+pub(crate) type ReferenceClasses = std::sync::Arc<std::collections::HashSet<String>>;
+
 pub(crate) struct ModuleDependencies {
+    classes: std::collections::HashMap<usize, ReferenceClasses>,
     pub(crate) bundled_collections: Option<usize>,
     by_package: std::collections::HashMap<
         crate::package::PackageId,
@@ -60,6 +67,15 @@ pub(crate) struct ModuleDependencies {
 }
 
 impl ModuleDependencies {
+    pub(crate) fn reference_classes(&self, provider: usize) -> Option<&ReferenceClasses> {
+        #[cfg(test)]
+        {
+            let (classes, reads) = CLASS_INDEX_WORK.get();
+            CLASS_INDEX_WORK.set((classes, reads + 1));
+        }
+        self.classes.get(&provider)
+    }
+
     pub(crate) fn with_query_context(mut self, context: &super::query::QueryContext) -> Self {
         self.closure_queries.set_context(context);
         self
@@ -140,13 +156,35 @@ impl ModuleDependencies {
     ) -> Self {
         let mut by_package: std::collections::HashMap<_, std::collections::HashMap<_, _>> =
             Default::default();
+        let mut classes = std::collections::HashMap::new();
         for (index, module) in modules.iter().enumerate() {
+            let names: std::collections::HashSet<_> = module
+                .program
+                .items
+                .iter()
+                .filter_map(|item| {
+                    if let crate::parser::ast::Item::Class(class) = item {
+                        Some(class.name.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !names.is_empty() {
+                #[cfg(test)]
+                {
+                    let (classes, reads) = CLASS_INDEX_WORK.get();
+                    CLASS_INDEX_WORK.set((classes + names.len(), reads));
+                }
+                classes.insert(index, std::sync::Arc::new(names));
+            }
             by_package
                 .entry(module.package)
                 .or_default()
                 .insert(module.canonical_path.clone(), index);
         }
         let mut result = Self {
+            classes,
             bundled_collections: modules
                 .iter()
                 .position(|module| module.canonical_path == "std::collections"),
@@ -525,6 +563,7 @@ mod tests {
         for size in [16, 64, 256, 1024] {
             for chain in [false, true] {
                 let index = ModuleDependencies {
+                    classes: Default::default(),
                     bundled_collections: None,
                     by_package: Default::default(),
                     aliases: Default::default(),

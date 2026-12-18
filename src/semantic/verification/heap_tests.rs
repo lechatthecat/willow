@@ -508,6 +508,7 @@ fn verified_heap_spawn_is_not_a_sequential_call() {
 
 #[test]
 fn verified_lock_counterexample_uses_source_observations_and_cache_is_invalidated() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     let source = "@verified(heap) fn f()->i64 {let m=Mutex::new(0);lock m as mut v invariant v>=0 {v=v-1;return 0;}}";
     let proof = prove(source);
     assert_eq!(proof.reports[0].status, Status::Counterexample);

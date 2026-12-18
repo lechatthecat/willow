@@ -163,6 +163,16 @@ pub(super) fn attach(
             }
         }
     }
+    attach_identities(paths, captured, functions, semantic);
+    Ok(())
+}
+
+pub(super) fn attach_identities(
+    paths: &HashMap<UnitId, String>,
+    captured: &HashMap<UnitId, CapturedUnit>,
+    functions: &mut [Function],
+    semantic: &mut SemanticFacts,
+) {
     let by_path: HashMap<_, _> = semantic
         .modules
         .iter()
@@ -229,7 +239,6 @@ pub(super) fn attach(
             .get(reference.target.as_str())
             .and_then(|i| (*i).clone());
     }
-    Ok(())
 }
 
 /// Disjoint source segments make innermost-owner lookup logarithmic even when

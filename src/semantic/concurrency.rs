@@ -1,3 +1,4 @@
+use crate::compiler_db::HelperSummary;
 use crate::compiler_db::checks::{CheckInput, CheckKind, CheckRecord, CheckValue};
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::id_collections::IdMap;
@@ -110,7 +111,10 @@ pub struct ConcurrencyAnalyzer {
     sync_stack_preemption: bool,
     current_class: Option<TypeId>,
     reference_classes: HashSet<String>,
-    nonpreemptible_sync_helpers: HashMap<FunctionId, SyncHelperRef>,
+    module_classes: HashMap<String, crate::compiler_db::dependencies::ReferenceClasses>,
+    local_helpers: HelperSummary,
+    module_helpers: HashMap<String, HelperSummary>,
+    item_helpers: HashMap<String, (String, String, HelperSummary)>,
 }
 
 // The preemption default is true on supported native-stack targets, so deriving
@@ -130,12 +134,25 @@ impl Default for ConcurrencyAnalyzer {
                 .sync_stack_preemption,
             current_class: None,
             reference_classes: HashSet::new(),
-            nonpreemptible_sync_helpers: HashMap::new(),
+            module_classes: HashMap::new(),
+            local_helpers: HelperSummary::new(),
+            module_helpers: HashMap::new(),
+            item_helpers: HashMap::new(),
         }
     }
 }
 
 impl ConcurrencyAnalyzer {
+    pub(crate) fn with_module_reference_classes(
+        mut self,
+        alias: &str,
+        names: &crate::compiler_db::dependencies::ReferenceClasses,
+    ) -> Self {
+        self.module_classes
+            .insert(alias.to_owned(), std::sync::Arc::clone(names));
+        self
+    }
+
     pub(crate) fn with_reference_class(mut self, name: String) -> Self {
         self.reference_classes.insert(name);
         self
@@ -166,15 +183,11 @@ impl ConcurrencyAnalyzer {
         module_name: &str,
         index: &crate::compiler_db::HelperSummary,
     ) -> Self {
-        for (name, helper) in index {
-            self.nonpreemptible_sync_helpers.insert(
-                (*name).in_namespace(module_name),
-                SyncHelperRef {
-                    span: helper.span,
-                    reason: helper.reason,
-                    module: Some(module_name.to_string()),
-                },
-            );
+        // HelperSummary is persistent. Bind its root once per alias instead
+        // of interning every provider helper in every consumer.
+        if !index.is_empty() {
+            self.module_helpers
+                .insert(module_name.to_owned(), index.clone());
         }
         self
     }
@@ -182,9 +195,8 @@ impl ConcurrencyAnalyzer {
     /// Seed the index for a single-item import (`import worker::heavy;`), which
     /// binds a module item under a bare local name. `item` is the item's name in
     /// `program`; `local` is the name it is called by in the importing file;
-    /// `module_display` names the source module for the diagnostic note. Re-keys
-    /// the module's non-preemptible helpers from the item's name to the local
-    /// name so a free-fn import (`heavy` → `heavy()`) and a class import
+    /// `module_display` names the source module for the diagnostic note. Map
+    /// the requested local name back to the provider so a free-fn import (`heavy` → `heavy()`) and a class import
     /// (`Work` → `Work::method()`) both resolve.
     pub fn with_item_helper(
         self,
@@ -208,18 +220,11 @@ impl ConcurrencyAnalyzer {
         module_display: &str,
         index: &crate::compiler_db::HelperSummary,
     ) -> Self {
-        for (name, helper) in index {
-            let rekeyed = name.remap_imported_item(item, local);
-            if let Some(key) = rekeyed {
-                self.nonpreemptible_sync_helpers.insert(
-                    key,
-                    SyncHelperRef {
-                        span: helper.span,
-                        reason: helper.reason,
-                        module: Some(module_display.to_string()),
-                    },
-                );
-            }
+        if !index.is_empty() {
+            self.item_helpers.insert(
+                local.to_owned(),
+                (item.to_owned(), module_display.to_owned(), index.clone()),
+            );
         }
         self
     }
@@ -248,7 +253,7 @@ impl ConcurrencyAnalyzer {
         queries: Option<&crate::compiler_db::body::BodyQueries>,
     ) -> Self {
         self.cache_checks = queries.is_some();
-        self.index_nonpreemptible_sync_helpers(helpers);
+        self.local_helpers = helpers.clone();
         for item in &program.items {
             if let Item::Class(class) = item {
                 self.reference_classes.insert(class.name.clone());
@@ -290,7 +295,7 @@ impl ConcurrencyAnalyzer {
                 .borrow_mut()
                 .insert(CheckInput::Helper(*id));
         }
-        self.nonpreemptible_sync_helpers.contains_key(id)
+        self.helper(id).is_some()
     }
     fn check_input(&self, input: &CheckInput, calls: &BuiltinCalls) -> serde_json::Value {
         match input {
@@ -299,13 +304,18 @@ impl ConcurrencyAnalyzer {
             }
             CheckInput::Method(id) => serde_json::json!(calls.get(id)),
             CheckInput::Target => serde_json::json!(self.sync_stack_preemption),
-            CheckInput::Class(name) => serde_json::json!(self.reference_classes.contains(name)),
-            CheckInput::Helper(id) => self
-                .nonpreemptible_sync_helpers
-                .get(id)
-                .map_or(serde_json::Value::Null, |h| {
-                    serde_json::json!([h.span, h.reason, h.module])
-                }),
+            CheckInput::Class(name) => serde_json::json!(
+                self.reference_classes.contains(name)
+                    || crate::qualified_name::QualifiedName::new(name)
+                        .split_first()
+                        .is_some_and(|(alias, item)| self
+                            .module_classes
+                            .get(alias)
+                            .is_some_and(|classes| classes.contains(item)))
+            ),
+            CheckInput::Helper(id) => self.helper(id).map_or(serde_json::Value::Null, |h| {
+                serde_json::json!([h.span, h.reason, h.module])
+            }),
         }
     }
     fn check_cached(
@@ -360,19 +370,36 @@ impl ConcurrencyAnalyzer {
         self.report.channel_operations += prior.channel_operations;
     }
 
-    fn index_nonpreemptible_sync_helpers(&mut self, helpers: &crate::compiler_db::HelperSummary) {
-        // Own (same-program) helpers carry `module: None` so the diagnostic can
-        // point a secondary label at their definition. Keys are bare names or
-        // `Class::method`; they never collide with seeded `module::*` keys.
-        for (&name, helper) in helpers {
-            self.nonpreemptible_sync_helpers
-                .entry(name)
-                .or_insert(SyncHelperRef {
-                    span: helper.span,
-                    reason: helper.reason,
-                    module: None,
-                });
-        }
+    fn helper(&self, id: &FunctionId) -> Option<SyncHelperRef> {
+        let (helper, module) = if let Some(alias) = id.namespace() {
+            let index = self.module_helpers.get(alias.as_ref())?;
+            let local = match id.owner() {
+                Some(owner) => FunctionId::synthetic_method(
+                    TypeId::local(owner),
+                    id.name(),
+                    id.synthetic_kind(),
+                ),
+                None => FunctionId::synthetic_free(id.name(), id.synthetic_kind()),
+            };
+            (
+                index.get(&local).or_else(|| index.get(id))?,
+                Some(alias.to_string()),
+            )
+        } else if !self.item_helpers.is_empty()
+            && let local = id.owner().unwrap_or_else(|| id.name())
+            && let Some((item, module, index)) = self.item_helpers.get(local.as_ref())
+            && let Some(imported) = id.remap_imported_item(&local, item)
+            && let Some(helper) = index.get(&imported)
+        {
+            (helper, Some(module.clone()))
+        } else {
+            (self.local_helpers.get(id)?, None)
+        };
+        Some(SyncHelperRef {
+            span: helper.span,
+            reason: helper.reason,
+            module,
+        })
     }
 
     fn check_function(&mut self, function: &FunctionDecl, calls: &BuiltinCalls) {
@@ -529,7 +556,7 @@ impl ConcurrencyAnalyzer {
                 .get_mut()
                 .insert(CheckInput::Helper(*callee));
         }
-        let Some(helper) = self.nonpreemptible_sync_helpers.get(callee) else {
+        let Some(helper) = self.helper(callee) else {
             return;
         };
         let reason = helper.reason;
@@ -574,7 +601,7 @@ fn helpers_from_graph(
         &HashMap::new(),
         |_| crate::semantic::effects::RuntimeEffects::MAY_PANIC,
     );
-    std::sync::Arc::try_unwrap(effects.helpers).expect("fresh helper projection")
+    std::sync::Arc::unwrap_or_clone(effects.helpers)
 }
 
 #[cfg(test)]
@@ -672,6 +699,29 @@ mod tests {
         let (program, errors) = Parser::new(tokens).parse();
         assert!(errors.is_empty(), "{errors:?}");
         program
+    }
+
+    #[test]
+    fn imported_reference_classes_resolve_module_and_item_aliases() {
+        let names = std::sync::Arc::new(HashSet::from(["Box".to_owned()]));
+        let analyzer = ConcurrencyAnalyzer::new()
+            .with_module_reference_classes("prov", &names)
+            .with_reference_class("Renamed".into());
+        for (name, expected) in [
+            ("prov::Box", true),
+            ("other::Box", false),
+            ("prov::Unknown", false),
+            ("Renamed", true),
+            ("Box", false),
+        ] {
+            assert_eq!(
+                analyzer.check_input(
+                    &CheckInput::Class(name.to_owned()),
+                    &BuiltinCalls::default()
+                ),
+                expected
+            );
+        }
     }
 
     #[test]

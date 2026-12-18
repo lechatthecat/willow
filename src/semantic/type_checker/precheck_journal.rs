@@ -413,6 +413,7 @@ impl<K: Eq + Hash + Serialize, V: Serialize> Map<K, V> {
         self.observe_whole();
         self.inner.iter()
     }
+    #[cfg(test)]
     pub fn values(&self) -> hash_map::Values<'_, K, V> {
         self.observe_whole();
         self.inner.values()

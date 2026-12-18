@@ -1,6 +1,16 @@
 use super::*;
+use crate::diagnostics::checking::Stage;
 use crate::parser::ast::ExprKind;
 use crate::semantic::ids::is_self_type_name;
+
+/// Only the authoritative producer can attest that the unit reached
+/// the final diagnostic phase with this exact set of solved facts.
+pub(super) enum Analysis {
+    Solved(std::sync::Arc<crate::compiler_db::effects::UnitEffects>),
+    DeferredTemplate,
+    GraphOnly,
+    Unavailable,
+}
 
 #[willow_continuations::checker]
 impl TypeChecker {
@@ -35,14 +45,19 @@ impl TypeChecker {
     /// Reset and index the named callables consumed by the semantic
     /// `MAY_BLOCK | MAY_SUSPEND` analysis for E2604.
     pub(super) fn prepare_lock_effect_analysis(&mut self, program: &Program) {
+        self.prepare_effect_region(program, None);
+    }
+
+    pub(in crate::semantic::type_checker) fn prepare_effect_region(
+        &mut self,
+        program: &Program,
+        hierarchy: Option<std::sync::Arc<ClassHierarchy>>,
+    ) {
+        let retained_declarations = hierarchy.is_some();
         // Value-flow argument/return edges consume checked call identities.
         self.capture_call_sites = true;
-        if program.items.iter().any(|item| matches!(item, Item::Function(f) if f.effect_contracts.iter().any(|a| matches!(a.kind, EffectContractKind::Pure | EffectContractKind::Verified)))) {
-            self.capture_call_sites = true;
-        }
         self.local.current_effect_callable = None;
-        self.effect_index.callables.clear();
-        self.effect_index.local_methods.clear();
+        self.effect_index = Default::default();
         self.effect_index.imports = program
             .imports
             .iter()
@@ -56,7 +71,8 @@ impl TypeChecker {
             })
             .collect::<HashMap<_, _>>()
             .into();
-        self.effect_index.hierarchy = std::sync::Arc::new(self.build_lock_effect_hierarchy());
+        self.effect_index.hierarchy =
+            hierarchy.unwrap_or_else(|| std::sync::Arc::new(self.build_lock_effect_hierarchy()));
         self.effect_inputs.edges.clear();
         self.resolved_calls.clear();
         self.static_reads.clear();
@@ -151,6 +167,24 @@ impl TypeChecker {
                 Item::Interface(interface) => {
                     for (member, method) in interface.methods.iter().enumerate() {
                         if let Some(body) = &method.default_body {
+                            if interface.type_params.is_empty() {
+                                let id = interface_default_effect_id(&interface.name, &method.name);
+                                self.effect_index.callables.insert(id);
+                                if retained_declarations
+                                    && let Some((queries, unit)) = &root_queries
+                                    && let Some(receivers) =
+                                        queries.methods.borrow().defaults.get(&(*unit, id))
+                                {
+                                    for &receiver in receivers {
+                                        self.effect_index.callables.insert(receiver);
+                                        self.effect_inputs
+                                            .edges
+                                            .entry(receiver)
+                                            .or_default()
+                                            .insert(id);
+                                    }
+                                }
+                            }
                             if let Some((_, unit)) = &root_queries {
                                 capture
                                     .record_default(*unit, item_index, member, interface, method);
@@ -169,6 +203,27 @@ impl TypeChecker {
             }
         }
 
+        // An unchanged declaration environment already owns interface union
+        // summaries. A body region reads those through its accepted database;
+        // enumerating every interface here would replay unrelated declarations.
+        if retained_declarations {
+            if let Some((queries, unit)) = &root_queries {
+                for (&(owner, id), targets) in &queries.methods.borrow().joins {
+                    if owner == *unit {
+                        self.effect_index.callables.insert(id);
+                        self.effect_inputs
+                            .edges
+                            .insert(id, targets.iter().copied().collect());
+                    }
+                }
+            }
+            return;
+        }
+
+        self.prepare_interface_unions(program);
+    }
+
+    fn prepare_interface_unions(&mut self, program: &Program) {
         // Include imported interfaces too. Interface methods are synchronous
         // in the current language; each ID is a synthetic union node for every
         // implementation reachable at dispatch.
@@ -187,19 +242,6 @@ impl TypeChecker {
         for callable in interface_callables {
             self.effect_index.callables.insert(callable);
         }
-        for interface in program.items.iter().filter_map(|item| match item {
-            Item::Interface(interface) => Some(interface),
-            _ => None,
-        }) {
-            for method in &interface.methods {
-                if method.default_body.is_some() && interface.type_params.is_empty() {
-                    self.effect_index
-                        .callables
-                        .insert(interface_default_effect_id(&interface.name, &method.name));
-                }
-            }
-        }
-
         self.connect_interface_lock_effects(program);
         // Freeze the declaration-derived interface unions before checking any
         // body; the same query result feeds the real effect graph.
@@ -233,12 +275,56 @@ impl TypeChecker {
             match queries.interface_dispatch_targets(*unit, inputs) {
                 Ok(results) => {
                     for (id, targets) in results {
+                        if let Some((effects, _)) = &self.effect_queries
+                            && effects.retains_regions()
+                            && !self.template_precheck
+                        {
+                            let mut methods = effects.methods.borrow_mut();
+                            methods.issued.entry((*unit, id)).or_default().targets =
+                                Some(targets.len());
+                            methods.joins.insert((*unit, id), targets.clone());
+                            methods.readers.entry((*unit, id)).or_default();
+                            for &target in &targets {
+                                methods.issued.entry((*unit, target)).or_default().readers += 1;
+                                methods.readers.entry((*unit, target)).or_default().push(id);
+                            }
+                        }
                         self.effect_inputs
                             .edges
                             .insert(id, targets.into_iter().collect());
                     }
                 }
                 Err(error) => self.body_query_error = Some(error),
+            }
+        }
+    }
+
+    fn retain_default_implementation(&self, implementation_id: FunctionId, default: FunctionId) {
+        if !self.template_precheck
+            && let Some((queries, unit)) = &self.effect_queries
+            && queries.retains_regions()
+        {
+            let mut methods = queries.methods.borrow_mut();
+            if methods
+                .injected
+                .insert((*unit, implementation_id), default)
+                .is_none()
+            {
+                methods
+                    .issued
+                    .entry((*unit, implementation_id))
+                    .or_default()
+                    .injected = Some(default);
+                methods
+                    .issued
+                    .entry((*unit, default))
+                    .or_default()
+                    .receivers += 1;
+                methods
+                    .defaults
+                    .entry((*unit, default))
+                    .or_default()
+                    .push(implementation_id);
             }
         }
     }
@@ -390,21 +476,23 @@ impl TypeChecker {
                                 .copied()
                                 .or_else(|| {
                                     let (
-                                        _,
+                                        source_unit,
                                         crate::compiler_db::ids::BodyOwner::InterfaceDefault(id),
                                     ) = self.body_queries.as_ref()?.index().owner(source)?
                                     else {
                                         return None;
                                     };
                                     let mut owner = id.owner_type()?;
-                                    // Template prechecks precede module attachment in
-                                    // BodyIndex. Preserve the provider namespace while
-                                    // selecting its concrete interface instance.
+                                    // A second implemented interface may impose an
+                                    // obligation on this same body. Its namespace
+                                    // cannot identify the selected default provider.
                                     if owner.namespace().is_none()
-                                        && let Some(namespace) =
-                                            TypeId::from_source_name(&interface.name).namespace()
+                                        && let Some((queries, consumer)) = &self.effect_queries
+                                        && source_unit != *consumer
                                     {
-                                        owner = owner.in_namespace(namespace);
+                                        owner = owner.in_namespace(
+                                            queries.declaration_namespace(source_unit)?,
+                                        );
                                     }
                                     Some(FunctionId::synthetic_method(
                                         owner,
@@ -415,6 +503,7 @@ impl TypeChecker {
                                 .unwrap_or_else(|| {
                                     interface_default_effect_id(&interface.name, method_name)
                                 });
+                            self.retain_default_implementation(implementation_id, default);
                             // Concrete receivers select this same default too.
                             // Its waiting effects must reach C::method as well
                             // as the interface dispatch union (E2604).
@@ -723,12 +812,16 @@ impl TypeChecker {
             class
         };
         if self.symbols.lookup_module_func(class, method).is_some() {
+            let module = self.symbols.lookup_module(class)?;
+            let id = module.functions.scope().lookup_id(method);
+            // Newly instantiated imports live in the revision's sparse
+            // signature table, outside the immutable module's name scope.
             return Some(
-                self.symbols
-                    .lookup_module(class)?
-                    .functions
-                    .scope()
-                    .lookup_id(method),
+                if id.namespace().is_none() && !module.functions.contains_key(method) {
+                    id.in_namespace(class)
+                } else {
+                    id
+                },
             );
         }
         self.symbols.lookup_class(class)?;
@@ -743,9 +836,7 @@ impl TypeChecker {
         ))
     }
 
-    /// Close the same-program call graph and report lock-held helper calls
-    /// whose synchronous execution can block or suspend before returning.
-    pub(super) fn finish_effect_analysis(&mut self, program: &Program) {
+    fn declared_call_graph(&self, program: &Program) -> crate::semantic::call_graph::CallGraph {
         use crate::semantic::call_graph::{CallGraph, CallSites};
         let mut graph = CallGraph::default();
         for &id in &self.effect_index.callables {
@@ -797,15 +888,27 @@ impl TypeChecker {
                 },
             );
         }
+        graph
+    }
+
+    /// Close the same-program call graph and report lock-held helper calls
+    /// whose synchronous execution can block or suspend before returning.
+    pub(super) fn finish_effect_analysis(
+        &mut self,
+        program: &Program,
+        contributions: Option<&mut crate::compiler_db::resident::ImportUses>,
+    ) -> Analysis {
+        let mut graph = self.declared_call_graph(program);
         let mut capture_graph = graph.clone();
         self.refine_function_flow(program, &mut graph);
         capture_graph.flow_sensitive = graph.flow_sensitive;
         if self.effect_graph_only.is_some() {
             self.effect_graph_only = Some(graph);
-            return;
+            return Analysis::GraphOnly;
         }
         let imports = std::sync::Arc::clone(&self.effect_index.imports);
         if let Some((queries, unit)) = &self.effect_queries {
+            let globals = queries.lock_globals(*unit);
             queries.lock_orders.borrow_mut().insert(
                 *unit,
                 (
@@ -815,24 +918,27 @@ impl TypeChecker {
                         &|name| self.declaration_name_key(name),
                         &graph,
                         &self.analysis_calls,
+                        globals,
                     ),
                     std::sync::Arc::clone(&imports),
                 ),
             );
         } else {
-            let diagnostics = super::lock_order::analyze(
+            let mut diagnostics = super::lock_order::analyze(
                 program,
                 &self.expr_types,
                 &|name| self.declaration_name_key(name),
                 &graph,
                 &self.analysis_calls,
             );
+            Stage::LockOrder.stamp(&mut diagnostics, None);
             for diagnostic in diagnostics {
                 self.push(diagnostic);
             }
         }
 
         if let Some((queries, unit)) = &self.effect_queries {
+            queries.record_instance_sites(*unit, &graph, &imports);
             queries.static_initializers.record(
                 *unit,
                 program,
@@ -857,6 +963,10 @@ impl TypeChecker {
                 self.push(diagnostic);
             }
         }
+        let capture_source = self.template_precheck && self.capture_source_contracts(program);
+        if capture_source {
+            self.generics.source_boundary(HashMap::new());
+        }
         let compute = || {
             crate::compiler_db::effects::solve_unit(
                 program,
@@ -868,38 +978,63 @@ impl TypeChecker {
                     .map(|(b, (q, _))| (b.index(), q.as_ref())),
                 &self.effect_index.callables,
                 &self.effect_inputs.direct,
-                |target| match &self.effect_queries {
-                    Some((queries, unit)) => queries.external(*unit, target, &imports),
-                    None => crate::compiler_db::effects::intrinsic_effects(target)
-                        .unwrap_or(crate::semantic::effects::RuntimeEffects::MAY_PANIC),
+                |target| {
+                    if let Some(input) = self
+                        .generics
+                        .contract_inputs
+                        .as_ref()
+                        .and_then(|inputs| inputs.summaries.get(target))
+                    {
+                        return input.runtime;
+                    }
+                    match &self.effect_queries {
+                        Some((queries, unit)) => queries.external(*unit, target, &imports),
+                        None => crate::compiler_db::effects::intrinsic_effects(target)
+                            .unwrap_or(crate::semantic::effects::RuntimeEffects::MAY_PANIC),
+                    }
                 },
             )
         };
-        if self.template_precheck
-            && !self
-                .errors
-                .iter()
-                .any(|diagnostic| diagnostic.severity == Severity::Error)
-        {
+        if Stage::defer_effects(
+            self.template_precheck,
+            self.errors.iter().any(Stage::aborts_template),
+        ) {
             // The final checking phase solves and reports this unit's effects.
             // A unit with errors aborts the build first, so it reports them here.
-            self.record_annotation_uses(program);
-            return;
+            // The source checker has the precise pre-expansion graph and
+            // intentionally lacks imported effect summaries. Keep only the
+            // diagnostics it would expose on a source abort.
+            if self.source_contract_region || capture_source {
+                let effects = compute();
+                let start = self.errors.len();
+                let generation = self.error_generation;
+                self.report_effect_contracts(program, &graph, &effects.facts, false);
+                self.error_generation = generation;
+                if self.source_contract_region {
+                    Stage::Contract.stamp(&mut self.errors[start..], None);
+                } else {
+                    self.retain_source_contracts(program, start);
+                    self.errors.truncate(start);
+                }
+            }
+            self.record_annotation_uses(program, contributions);
+            return Analysis::DeferredTemplate;
         }
         let effects = match &self.effect_queries {
             Some((queries, unit)) => match queries.complete(*unit, compute) {
                 Ok(effects) => effects,
                 Err(error) => {
                     self.body_query_error = Some(error);
-                    return;
+                    return Analysis::Unavailable;
                 }
             },
             None => std::sync::Arc::new(compute()),
         };
-        self.record_annotation_uses(program);
+        self.record_annotation_uses(program, contributions);
         if let Some((queries, unit)) = &self.effect_queries
             && let Some(captured) = queries.analysis.borrow_mut().as_mut()
         {
+            let methods = queries.methods.borrow();
             captured.insert(
                 *unit,
                 crate::ai::capture_incremental(
@@ -911,6 +1046,8 @@ impl TypeChecker {
                     program,
                     &capture_graph,
                     crate::ai::CaptureInputs {
+                        defaults: (methods.indexed && !methods.defaults.is_empty())
+                            .then_some((*unit, &methods)),
                         indirect: &self.indirect_lock,
                         types: &self.expr_types,
                         calls: &self.analysis_calls,
@@ -941,7 +1078,10 @@ impl TypeChecker {
             }
         }
         self.report_task_method_calls();
+        let task = self.errors.len();
         self.record_task_context(program, &graph, &effects, &imports);
+        Stage::Task.stamp(&mut self.errors[task..], None);
+        let contracts = self.errors.len();
         self.report_effect_contracts(program, &graph, &effects.facts, false);
         if let Some((queries, unit)) = &self.effect_queries
             && let Some(captured) = queries.analysis.borrow_mut().as_mut()
@@ -949,8 +1089,46 @@ impl TypeChecker {
         {
             crate::ai::capture_panic_evidence(capture, self.proofs.panic_evidence().clone());
         }
+        Stage::Contract.stamp(&mut self.errors[contracts..], None);
+        if capture_source {
+            self.retain_source_contracts(program, contracts);
+        }
+        let waits = self.errors.len();
         self.report_transitive_lock_effects(&effects.facts);
         self.report_indirect_lock_effects(&graph, &effects.facts);
+        Stage::Wait.stamp(&mut self.errors[waits..], None);
+        Analysis::Solved(effects)
+    }
+
+    fn capture_source_contracts(&self, program: &Program) -> bool {
+        self.effect_queries.is_none()
+            && self.prechecks.is_some()
+            && !program.imports.is_empty()
+            && self.generics.registry.borrow().retained_bindings.is_some()
+            && program.items.iter().any(|item| match item {
+                Item::Function(f) => !f.effect_contracts.is_empty(),
+                Item::Class(c) => c.methods.iter().any(|m| !m.effect_contracts.is_empty()),
+                Item::Interface(i) => i.methods.iter().any(|m| !m.effect_contracts.is_empty()),
+                Item::Enum(_) => false,
+            })
+    }
+
+    fn retain_source_contracts(&mut self, program: &Program, start: usize) {
+        let unit = crate::module::ModuleId(program.imports[0].span.file_id.0);
+        self.prechecks
+            .as_ref()
+            .expect("source pass")
+            .source_summaries
+            .borrow_mut()
+            .insert(unit, self.generics.take_source_summaries());
+        let items = &mut self.errors[start..];
+        Stage::Contract.stamp(items, None);
+        self.prechecks
+            .as_ref()
+            .expect("source pass")
+            .source_contracts
+            .borrow_mut()
+            .extend_from_slice(items);
     }
 
     /// Whether one constructor call site may panic, from the unit's solved
@@ -1049,14 +1227,14 @@ impl TypeChecker {
         callee: &FunctionId,
         span: Span,
         facts: &crate::semantic::effects::EffectFacts<crate::compiler_db::effects::EffectWitness>,
-    ) -> Option<LockEffectCause> {
+    ) -> Option<(LockEffectCause, Option<FunctionId>)> {
         if let Some(cause) = self
             .effect_inputs
             .direct
             .get(callee)
             .and_then(DirectLockEffects::first)
         {
-            return Some(cause.clone());
+            return Some((cause.clone(), None));
         }
         // Lambdas are never imported; any other callable outside this unit's
         // index is imported, even when the unit's graph has a node for it.
@@ -1086,24 +1264,35 @@ impl TypeChecker {
             .or_else(|| facts.get(callee))
             .filter(|summary| summary.intersects(LOCK_EFFECT_WAIT))
             .map(|summary| {
-                summary
-                    .witness(LOCK_EFFECT_WAIT)
-                    .and_then(|witness| witness.lock().cloned())
-                    .unwrap_or_else(|| LockEffectCause {
-                        is_conservative: true,
-                        span,
-                        operation: "unavailable waiting evidence".into(),
-                        kind: LockEffectKind::SuspendOrBlock,
-                        lock: None,
-                    })
+                if let Some(crate::compiler_db::effects::EffectWitness::Lock(witness)) =
+                    summary.witness(LOCK_EFFECT_WAIT)
+                {
+                    (witness.cause.clone(), Some(witness.owner))
+                } else {
+                    (
+                        LockEffectCause {
+                            is_conservative: true,
+                            span,
+                            operation: "unavailable waiting evidence".into(),
+                            kind: LockEffectKind::SuspendOrBlock,
+                            lock: None,
+                        },
+                        None,
+                    )
+                }
             })
             .or_else(|| {
-                (!local && evidence.is_none()).then(|| LockEffectCause {
-                    is_conservative: true,
-                    span,
-                    operation: "unavailable imported effect evidence".into(),
-                    kind: LockEffectKind::SuspendOrBlock,
-                    lock: None,
+                (!local && evidence.is_none()).then(|| {
+                    (
+                        LockEffectCause {
+                            is_conservative: true,
+                            span,
+                            operation: "unavailable imported effect evidence".into(),
+                            kind: LockEffectKind::SuspendOrBlock,
+                            lock: None,
+                        },
+                        None,
+                    )
                 })
             })
     }
@@ -1171,7 +1360,7 @@ impl TypeChecker {
             // A callable that waits on its own is explained by its own
             // operation; only a purely transitive effect needs the propagated
             // witness.
-            let Some(cause) = self.lock_wait_cause(&site.callee, site.span, facts) else {
+            let Some((cause, owner)) = self.lock_wait_cause(&site.callee, site.span, facts) else {
                 continue;
             };
             if !reported_spans.insert(site.span) {
@@ -1193,10 +1382,10 @@ impl TypeChecker {
                     site.span,
                     format!("`{}` may {effect} before returning", site.callee),
                 ))
-                .with_label(Label::secondary(
+                .with_wait_cause(Label::secondary(
                     cause.span,
                     format!("`{}` causes this transitive effect", cause.operation),
-                ))
+                ), owner)
                 .with_help("move the helper call outside the critical section; Rust calls here require a current reviewed nonblocking declaration"),
             );
         }

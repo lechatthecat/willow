@@ -133,7 +133,17 @@ fn plain() -> Array<i64> { return [1]; }
 
 #[test]
 fn task_loan_diagnostics_preserve_independent_errors() {
+    // Literal true without an else is a straight-line scope. Only a
+    // conditional join leaves a second loan outstanding.
     for (body, count) in [
+        (
+            "let a = [1]; let t = spawn take(a); if true { t.join(); } println(a[0]);",
+            0,
+        ),
+        (
+            "let a = plain(); let b = [1]; spawn take(a); let t = spawn take(b); if true { t.join(); } println(b[0]);",
+            1,
+        ),
         (
             "let a = plain(); let b = plain(); spawn take(a); spawn take(b);",
             2,
@@ -146,11 +156,11 @@ fn task_loan_diagnostics_preserve_independent_errors() {
             2,
         ),
         (
-            "let a = plain(); let b = [1]; spawn take(a); let t = spawn take(b); if true { t.join(); } println(b[0]);",
+            "let a = plain(); let b = [1]; spawn take(a); let t = spawn take(b); let flag = true; if flag { t.join(); } println(b[0]);",
             2,
         ),
         (
-            "let a = [1]; let t = spawn take(a); if true { t.join(); } println(a[0]);",
+            "let a = [1]; let t = spawn take(a); let flag = true; if flag { t.join(); } println(a[0]);",
             1,
         ),
         (
@@ -163,7 +173,7 @@ fn task_loan_diagnostics_preserve_independent_errors() {
         ),
         ("let a = [1]; spawn retain(a); let b = a; println(b[0]);", 1),
         (
-            "let mut a = plain(); spawn take(a); a = [1]; let t = spawn take(a); if true { t.join(); } println(a[0]);",
+            "let mut a = plain(); spawn take(a); a = [1]; let t = spawn take(a); let flag = true; if flag { t.join(); } println(a[0]);",
             2,
         ),
         (

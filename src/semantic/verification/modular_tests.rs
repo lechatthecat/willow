@@ -264,6 +264,7 @@ fn modular_proof_import_and_contract_perspectives() {
 
 #[test]
 fn modular_proof_cache_rechecks_only_affected_functions() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     for size in [4, 8, 16] {
         let f = Fixture::new();
         let leaf =
@@ -308,6 +309,7 @@ fn modular_proof_cache_rechecks_only_affected_functions() {
 
 #[test]
 fn modular_proof_body_changes_stop_at_proven_contract_boundary() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     let f = Fixture::new();
     f.write(
         "leaf.wi",
@@ -327,6 +329,7 @@ fn modular_proof_body_changes_stop_at_proven_contract_boundary() {
 
 #[test]
 fn modular_proof_failed_dependency_does_not_evict_unrelated_proofs() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     let f = Fixture::new();
     f.write(
         "leaf.wi",
@@ -366,6 +369,7 @@ fn modular_proof_local_contract_helpers_and_same_named_modules() {
 
 #[test]
 fn modular_proof_chain_operation_counts_stop_at_contracts() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     for n in [8, 16, 32] {
         let f = Fixture::new();
         let leaf =
@@ -405,6 +409,7 @@ fn modular_proof_chain_operation_counts_stop_at_contracts() {
 
 #[test]
 fn modular_proof_cache_survives_declaration_reordering_and_large_inventory() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     use super::super::tests::{options, parse};
     let source = (0..270)
         .map(|i| {
@@ -424,6 +429,7 @@ fn modular_proof_cache_survives_declaration_reordering_and_large_inventory() {
 
 #[test]
 fn modular_proof_dependency_reordering_preserves_cache_and_exports() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     for n in [4, 8, 16] {
         let f = Fixture::new();
         let declarations: Vec<_> = (0..n)
@@ -609,5 +615,44 @@ fn proof_recovery_imported_arithmetic_does_not_inherit_unrelated_error() {
         assert!(effect.cause.is_none(), "{effect:?}");
         assert!(effect.message.contains("`caller`"));
         previous = Some(frontend);
+    }
+}
+
+#[test]
+fn modular_proof_failures_share_each_cause_and_render_only_on_demand() {
+    for n in [8, 64, 256] {
+        let fixture = Fixture::new();
+        let mut source =
+            String::from("@pure fn rec(n:i64)->i64{if n==0{return 1;}return rec(n-1);}");
+        let mut names = vec!["rec".to_owned()];
+        for i in 0..n {
+            source += &format!(
+                "@pure fn f{i:04}(n:i64)->i64{{return {}(n);}}",
+                names.last().unwrap()
+            );
+            names.push(format!("f{i:04}"));
+        }
+        fixture.write("main.wi", &format!("{source} fn main(){{}}"));
+        let frontend = fixture.check(None);
+        let world = frontend.db.effects.proofs.borrow();
+        let failure = |name: &str| world.exports[name].error.as_ref().unwrap();
+        let mut bytes = 0;
+        for pair in names.windows(2) {
+            let node = failure(&pair[1]);
+            assert!(std::sync::Arc::ptr_eq(
+                node.cause().unwrap(),
+                failure(&pair[0])
+            ));
+            bytes += node.retained_bytes();
+        }
+        let fixed = failure(&names[1]).retained_bytes() - names[0].len();
+        assert_eq!(
+            bytes,
+            n * fixed + names[..n].iter().map(String::len).sum::<usize>()
+        );
+        assert!(world.reports.is_empty());
+        let chain = failure(names.last().unwrap()).message();
+        assert_eq!(chain.matches(" is unverified: ").count(), n);
+        assert!(chain.ends_with("recursive call graph outside V1"));
     }
 }

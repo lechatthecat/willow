@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 pub struct AnalysisRevision {
     symbols: crate::semantic::ids::SymbolInterner,
     frontend: Option<Frontend>,
+    proof_service: Option<crate::semantic::verification::service::Receipt>,
     pub(crate) snapshot_state: ai::VerificationSnapshotState,
     pub(crate) verification_capture: Option<ai::verify::semantic_diff::Capture>,
     tracked: tracked::TrackedQueryTable,
@@ -87,7 +88,10 @@ impl AnalysisRevision {
         verification: bool,
         delta: bool,
     ) -> Result<ai::SnapshotOutcome<ai::VerificationSnapshotUpdate>> {
+        use crate::semantic::verification::service::Scope;
         use anyhow::Context;
+        let parent = Scope::current();
+        let attempt = Scope::begin();
         let prepare_start = std::time::Instant::now();
         let _symbols = self.symbols.enter();
         let verify = *crate::diagnostic_settings::INCREMENTAL_VERIFY;
@@ -135,6 +139,11 @@ impl AnalysisRevision {
             .tracked
             .matches_inputs(&accepted)
             .then_some(self.frontend.as_ref())
+            .filter(|_| {
+                self.proof_service
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.reusable() && receipt.current())
+            })
             .flatten()
             // External review depends on resolved Rust dependency inputs outside
             // the Willow body query graph. Recheck this boundary as a whole.
@@ -217,6 +226,7 @@ impl AnalysisRevision {
         ai::check_size(snapshot)?;
         let snapshot_us = snapshot_start.elapsed().as_micros();
         if let Some(cold_session) = cold_session {
+            let _isolated = Scope::begin();
             let mut cold_diagnostics = Vec::new();
             let mut cold_emitter = VerificationEmitter {
                 downstream: None,
@@ -333,7 +343,12 @@ impl AnalysisRevision {
             incremental_stats[key] = serde_json::json!(value);
         }
         incremental_stats["snapshot_us"] = serde_json::json!(snapshot_us);
+        let receipt = attempt.scope.receipt();
+        if let Some(scope) = parent {
+            scope.inherit(&receipt);
+        }
         self.tracked.replace_inputs(accepted)?;
+        self.proof_service = Some(receipt);
         if delta {
             self.snapshot_state = snapshot_state;
         } else {
@@ -2322,19 +2337,26 @@ mod tests {
         let entry = f.0.join("main.wi");
         let mut options = crate::CompilerOptions::debug();
         options.enforce_send_sync = true;
-        for (sending, prefix) in [
-            ("", ""),
-            ("", "// shifted\n"),
-            ("@sending", "// shifted\n"),
-            ("", "\n// shifted again\n"),
+        for (sending, prefix, condition) in [
+            ("", "", "flag"),
+            ("", "// shifted\n", "flag"),
+            ("@sending", "// shifted\n", "flag"),
+            ("@sending", "// shifted\n", "true"),
+            ("@sending", "// shifted\n", "flag"),
+            ("", "\n// shifted again\n", "flag"),
         ] {
-            f.write("main.wi", &format!("{prefix}import std::collections::Array; {sending} fn make() -> Array<i64> {{ return [1]; }} fn take(a: Array<i64>) {{}} fn main() {{ let a = make(); let alias = a; let t = spawn take(a); if true {{ t.join(); }} println(alias[0]); }}"));
+            f.write("main.wi", &format!("{prefix}import std::collections::Array; {sending} fn make() -> Array<i64> {{ return [1]; }} fn take(a: Array<i64>) {{}} fn main() {{ let a = make(); let alias = a; let t = spawn take(a); let flag = true; if {condition} {{ t.join(); }} println(alias[0]); }}"));
             for _ in 0..2 {
                 let session = || CompilerSession::new(entry.to_str().unwrap(), "", &options, None);
                 let mut incremental_diagnostics = Diagnostics::default();
                 let mut cold_diagnostics = Diagnostics::default();
                 let incremental = warm.analyze(session(), &mut incremental_diagnostics);
                 let cold = session().analysis_with_emitter(&mut cold_diagnostics);
+                if condition == "true" {
+                    assert!(incremental.is_ok() && cold.is_ok());
+                    assert_eq!(incremental_diagnostics.0, cold_diagnostics.0);
+                    continue;
+                }
                 assert!(incremental.is_err() && cold.is_err());
                 assert_eq!(incremental_diagnostics.0, cold_diagnostics.0);
                 let loans: Vec<_> = incremental_diagnostics

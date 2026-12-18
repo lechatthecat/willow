@@ -5,7 +5,11 @@ use crate::semantic::analysis_symbols::Declaration;
 use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
 
 impl TypeChecker {
-    pub(super) fn record_annotation_uses(&mut self, program: &Program) {
+    pub(super) fn record_annotation_uses(
+        &mut self,
+        program: &Program,
+        mut contributions: Option<&mut crate::compiler_db::resident::ImportUses>,
+    ) {
         if let Some((queries, unit)) = &self.effect_queries {
             queries
                 .snapshot
@@ -50,6 +54,7 @@ impl TypeChecker {
                 );
             }
         }
+        let mut editable = None;
         for usage in &program.type_uses {
             if let Some(owner) = owners.owner(usage) {
                 if !self.capture_call_sites {
@@ -64,13 +69,25 @@ impl TypeChecker {
                 );
                 continue;
             }
-            self.mark_import_used(&usage.name, usage.span);
+            if let Some(name) = self.used_import_name(&usage.name, usage.span) {
+                if let Some(uses) = &mut contributions {
+                    uses.annotation(
+                        program,
+                        &mut editable,
+                        usage.span,
+                        name,
+                        &mut self.analysis_symbols.used_imports,
+                    );
+                } else if !self.analysis_symbols.used_imports.contains(name) {
+                    self.analysis_symbols.used_imports.insert(name.to_owned());
+                }
+            }
             if !self.capture_call_sites {
                 continue;
             }
             let canonical = self.canonical_type_name(&usage.name);
             let before = self.analysis_symbols.references.len();
-            self.record_type_use(&usage.name, &Type::Named(canonical.clone()), usage.span);
+            self.record_type_reference(&usage.name, &Type::Named(canonical.clone()), usage.span);
             if !self.analysis_symbols.references[before..]
                 .iter()
                 .any(|r| r.role == "type")
@@ -123,24 +140,40 @@ impl TypeChecker {
         }
     }
     pub(super) fn mark_import_used(&mut self, written: &str, span: Span) {
+        if let Some(name) = self.used_import_name(written, span)
+            && !self.analysis_symbols.used_imports.contains(name)
+        {
+            self.analysis_symbols.used_imports.insert(name.to_owned());
+        }
+    }
+
+    fn used_import_name<'a>(&self, written: &'a str, span: Span) -> Option<&'a str> {
         #[cfg(test)]
         super::import_diagnostic_tests::IMPORT_PROBES.with(|count| count.set(count.get() + 1));
-        let first = QualifiedName::new(&written).first_segment();
+        let first = QualifiedName::new(written).first_segment();
         if let Some(declaration) = self.imported_names.get(first) {
-            if *declaration != Some(span) && !self.analysis_symbols.used_imports.contains(first) {
-                self.analysis_symbols.used_imports.insert(first.to_string());
-            }
-        } else if matches!(
-            Builtin::from_name(first),
-            Some(Builtin::Array | Builtin::Map)
-        ) && self.imported_std_modules.contains_key("collections")
-            && !self.analysis_symbols.used_imports.contains("collections")
-        {
+            (*declaration != Some(span)).then_some(first)
+        } else {
             // The unaliased collections module also exposes its bare type names.
-            self.analysis_symbols
-                .used_imports
-                .insert("collections".into());
+            (matches!(
+                Builtin::from_name(first),
+                Some(Builtin::Array | Builtin::Map)
+            ) && self.imported_std_modules.contains_key("collections"))
+            .then_some("collections")
         }
+    }
+
+    // During source rejection these warnings are hidden. The resident
+    // candidate needs their ordinary votes if the next edit fixes the body.
+    pub(crate) fn deferred_import_warnings(&mut self, program: &Program) -> Vec<Diagnostic> {
+        if self.error_generation == 0 {
+            return Vec::new();
+        }
+        let before = self.errors.len();
+        let generation = std::mem::take(&mut self.error_generation);
+        self.warn_unused_imports(program);
+        self.error_generation = generation;
+        self.errors.split_off(before)
     }
 
     pub(super) fn warn_unused_imports(&mut self, program: &Program) {
@@ -172,20 +205,32 @@ impl TypeChecker {
                 continue;
             }
             if !self.analysis_symbols.used_imports.contains(local) && reported.insert(local) {
-                self.push(
-                    Diagnostic::new(
-                        Severity::Warning,
-                        ErrorCode::W2003,
-                        format!("unused import `{local}`"),
-                    )
-                    .with_label(Label::primary(import.span, "not used in this module"))
-                    .with_help(format!(
-                        "remove the import of `{}` if it is unnecessary",
-                        import.path
-                    )),
-                );
+                self.push(Self::unused_import_warning(import, local));
             }
         }
+    }
+
+    pub(crate) fn take_region_imports(&mut self) -> HashSet<String> {
+        std::mem::take(&mut self.analysis_symbols.used_imports)
+    }
+
+    pub(crate) fn unused_import_warning(
+        import: &crate::parser::ast::ImportDecl,
+        local: &str,
+    ) -> Diagnostic {
+        let mut warning = Diagnostic::new(
+            Severity::Warning,
+            ErrorCode::W2003,
+            format!("unused import `{local}`"),
+        )
+        .with_label(Label::primary(import.span, "not used in this module"))
+        .with_help(format!(
+            "remove the import of `{}` if it is unnecessary",
+            import.path
+        ));
+        crate::diagnostics::checking::Stage::Imports
+            .stamp(std::slice::from_mut(&mut warning), Some(import.span));
+        warning
     }
 
     fn record_import_use(&mut self, written: &str, span: Span) {

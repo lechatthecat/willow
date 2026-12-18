@@ -154,7 +154,7 @@ pub(crate) fn run_frontend_revision_cached(
     source: &str,
     root: &std::path::Path,
     map: &diagnostics::SourceMap,
-    mut inputs: compiler_db::inputs::CompilerInputs,
+    inputs: compiler_db::inputs::CompilerInputs,
     emitter: &mut dyn diagnostics::DiagnosticEmitter,
     (previous, disk): (
         Option<&Frontend>,
@@ -164,6 +164,50 @@ pub(crate) fn run_frontend_revision_cached(
         std::rc::Rc<std::cell::RefCell<compiler_db::incremental::SyntaxQueries>>,
     >,
 ) -> Result<Frontend> {
+    let attempt = run_frontend_attempt(
+        source,
+        root,
+        map,
+        inputs,
+        emitter,
+        (previous, disk),
+        syntax_queries,
+    )?;
+    if attempt.pending_errors != 0 {
+        anyhow::bail!("aborting due to {} error(s)", attempt.pending_errors);
+    }
+    Ok(attempt.frontend)
+}
+
+/// Only the live checker can keep a provisional result. Every other caller
+/// receives the ordinary error before accessing the frontend.
+pub(crate) struct FrontendAttempt {
+    pub(crate) frontend: Frontend,
+    pub(crate) pending_errors: usize,
+    pub(crate) deferred: compiler_db::persistent::completed::Recorded,
+    pub(crate) source_failure: bool,
+    pub(crate) pending_sites: Vec<diagnostics::Span>,
+    pub(crate) pending_bodies: Vec<(module::UnitId, semantic::ids::FunctionId)>,
+}
+
+pub(crate) fn run_frontend_attempt(
+    source: &str,
+    root: &std::path::Path,
+    map: &diagnostics::SourceMap,
+    mut inputs: compiler_db::inputs::CompilerInputs,
+    emitter: &mut dyn diagnostics::DiagnosticEmitter,
+    (previous, disk): (
+        Option<&Frontend>,
+        Option<&compiler_db::persistent::DiskRevision>,
+    ),
+    syntax_queries: Option<
+        std::rc::Rc<std::cell::RefCell<compiler_db::incremental::SyntaxQueries>>,
+    >,
+) -> Result<FrontendAttempt> {
+    let _standalone = semantic::verification::service::Scope::current()
+        .is_none()
+        .then(semantic::verification::service::Scope::begin);
+    inputs.verification_request = semantic::verification::service::Scope::current();
     let reuse = RevisionReuse { previous, disk };
     let mut artifacts = revision_artifacts(syntax_queries, reuse)?;
     let ParsePhase {
@@ -245,7 +289,7 @@ pub(crate) fn run_frontend_revision_cached(
         emitter,
     )?;
     apply_callable_slots(&mut program, &mut graph, &desugar_dependencies);
-    let expanded = expand_templates(
+    let mut expanded = expand_templates(
         program,
         &mut graph,
         &inputs,
@@ -254,6 +298,8 @@ pub(crate) fn run_frontend_revision_cached(
         &diagnostic_modules,
         emitter,
     )?;
+    let source_errors = expanded.source_errors;
+    let source_warnings = std::mem::take(&mut expanded.source_warnings);
     let (frontend, artifacts) = prepare_database(
         expanded,
         graph,
@@ -263,18 +309,38 @@ pub(crate) fn run_frontend_revision_cached(
         root,
         map,
     )?;
-    let frontend = check_frontend(
+    // The early diagnostic stream is authoritative. Keep later messages
+    // private until we know that the provisional graph is usable.
+    let mut latent = compiler_db::persistent::completed::Recording::buffered();
+    let attempt = check_frontend(
         frontend,
         artifacts,
+        source_errors,
         parse.error_count
             + imports.error_count
             + desugar.error_count
             + diagnostic_error_count(&review_diagnostics),
         map,
         &diagnostic_modules,
-        emitter,
-    )?;
+        if source_errors != 0 {
+            &mut latent
+        } else {
+            emitter
+        },
+    );
+    let attempt = if source_errors == 0 {
+        attempt?
+    } else {
+        let Ok(mut attempt) = attempt else {
+            anyhow::bail!("aborting due to {source_errors} error(s)");
+        };
+        attempt.deferred = latent.finish();
+        attempt.deferred.diagnostics.splice(0..0, source_warnings);
+        attempt
+    };
+    let frontend = &attempt.frontend;
     if emit_assumptions
+        && attempt.pending_errors == 0
         && frontend
             .db
             .rust_bridge_symbols
@@ -282,12 +348,12 @@ pub(crate) fn run_frontend_revision_cached(
             .any(|(_, s)| s.review_current && s.has_assumptions())
     {
         let snapshot = ai::snapshot(
-            &frontend,
+            frontend,
             std::path::Path::new(&map.path),
             source,
             frontend.db.inputs().query_cache_root.as_deref(),
         )?;
-        let diagnostics = super::foreign_review::diagnostics(&frontend, &snapshot, map);
+        let diagnostics = super::foreign_review::diagnostics(frontend, &snapshot, map);
         emit_frontend_diagnostics(
             &diagnostics,
             map,
@@ -296,7 +362,7 @@ pub(crate) fn run_frontend_revision_cached(
             emitter,
         )?;
     }
-    Ok(frontend)
+    Ok(attempt)
 }
 
 #[derive(Clone, Copy)]
@@ -319,6 +385,8 @@ struct ExpandedTemplates {
     runtime_names: std::collections::HashMap<String, String>,
     prechecks: std::rc::Rc<semantic::type_checker::precheck::Cache>,
     source_imports_checked: bool,
+    source_errors: usize,
+    source_warnings: Vec<diagnostics::Diagnostic>,
 }
 fn revision_artifacts(
     syntax_queries: Option<
@@ -471,6 +539,9 @@ fn expand_templates(
     diagnostic_modules: &DiagnosticModuleIndex,
     emitter: &mut dyn diagnostics::DiagnosticEmitter,
 ) -> Result<ExpandedTemplates> {
+    if inputs.resident_check {
+        graph.artifacts.as_mut().expect("spooled imports").templates = Some(Default::default());
+    }
     let mut generic_sources = std::collections::HashMap::new();
     let mut runtime_names = std::collections::HashMap::new();
     let has_generics = |p: &parser::ast::Program| {
@@ -512,6 +583,14 @@ fn expand_templates(
                 _ => false,
             })
     };
+    // The resident effects index needs the declaration binders and spans
+    // before monomorphization erases the source templates. Avoid collecting
+    // source metadata from ordinary units for a summary-only check.
+    let capture_templates = |program: &parser::ast::Program| {
+        inputs.capture_analysis
+            || inputs.incremental_check
+            || (inputs.resident_check && has_templates(program))
+    };
     let source_imports_checked = std::iter::once(&program)
         .chain(graph.files.iter().map(|m| &m.program))
         .any(|p| has_generics(p) || has_foreign_generic_default(p));
@@ -523,11 +602,16 @@ fn expand_templates(
             .expect("source artifacts")
             .correspondence,
     ));
+    let mut source_errors = 0;
+    let mut source_warnings = Vec::new();
     if source_imports_checked {
         let mut storage = graph.artifacts.take().expect("spooled imports");
         let registry = std::rc::Rc::new(std::cell::RefCell::new(
             semantic::type_checker::generics::TemplateRegistry::default(),
         ));
+        if inputs.resident_check {
+            registry.borrow_mut().retained_bindings = Some(Default::default());
+        }
         registry.borrow_mut().capture_source_references =
             inputs.capture_analysis || inputs.cache_analysis;
         for module in &graph.files {
@@ -578,6 +662,7 @@ fn expand_templates(
                     .map(|module| (module.identity_path(), &module.program))
                     .chain(std::iter::once(("", &program))),
                 &dependencies,
+                None,
             ),
         );
         // Only units declaring templates receive instance checks after their
@@ -638,7 +723,7 @@ fn expand_templates(
                     module.id,
                     &mut storage,
                     &mut fresh_ids,
-                    inputs.capture_analysis.then_some(&mut generic_sources),
+                    capture_templates(&module.program).then_some(&mut generic_sources),
                 )?;
                 reports[index] = Err(std::mem::take(&mut checker.errors));
                 released_programs.push((index, expanded));
@@ -679,7 +764,7 @@ fn expand_templates(
                 module::UnitId::ENTRY,
                 &mut storage,
                 &mut fresh_ids,
-                inputs.capture_analysis.then_some(&mut generic_sources),
+                capture_templates(&program).then_some(&mut generic_sources),
             )?;
             reports[entry] = Err(std::mem::take(&mut checker.errors));
             released_entry = Some(expanded);
@@ -710,12 +795,16 @@ fn expand_templates(
                 "generic instantiation limit exceeded (possible polymorphic recursion)"
             );
             let checker = &mut checkers[owners[&file]];
+            let start = checker.errors.len();
             checker.check_generic_instance(item);
+            crate::diagnostics::checking::Stage::Instance.stamp(&mut checker.errors[start..], None);
             pending.append(&mut checker.generics.pending);
         }
         graph.artifacts = Some(storage);
         let mut errors = 0;
         let mut seen_diagnostics = diagnostics::diagnostic::SourceDiagnosticSet::default();
+        let mut retryable = inputs.resident_check;
+        let mut body_failed = false;
         for report in &reports {
             let unit = match report {
                 Ok(index) => &checkers[*index].errors,
@@ -727,11 +816,25 @@ fn expand_templates(
                     seen_diagnostics.insert(diagnostic, &diagnostic_modules.package_names)
                 })
                 .collect();
+            for item in &diagnostics {
+                if item.severity == diagnostics::Severity::Error {
+                    body_failed |= item.recheckable()
+                        && item.production.stage != diagnostics::checking::Stage::Contract;
+                    retryable &= item.recheckable()
+                        || item.production.stage == diagnostics::checking::Stage::Contract;
+                }
+            }
             emit_frontend_diagnostics(&diagnostics, map, graph, diagnostic_modules, emitter)?;
             errors += diagnostic_error_count(&diagnostics);
         }
         if errors > 0 && !inputs.verification {
-            return Err(frontend_abort(graph, errors));
+            if !retryable || !body_failed {
+                return Err(frontend_abort(graph, errors));
+            }
+            source_errors = errors;
+            semantic::verification::service::Scope::current()
+                .context("source recovery scope")?
+                .defer_verification();
         }
         let mut storage = graph.artifacts.take().expect("generic source artifacts");
         for (index, released) in released_programs {
@@ -743,13 +846,16 @@ fn expand_templates(
             };
             let owner = *owner;
             let source = storage.hydrate(&module.program, module.id.file_id())?;
+            if source_errors != 0 {
+                source_warnings.extend(checkers[owner].deferred_import_warnings(&source));
+            }
             module.program = expand_prechecked_unit(
                 &mut checkers[owner],
                 source,
                 module.id,
                 &mut storage,
                 &mut fresh_ids,
-                inputs.capture_analysis.then_some(&mut generic_sources),
+                capture_templates(&module.program).then_some(&mut generic_sources),
             )?;
         }
         if let Some(released) = released_entry {
@@ -760,13 +866,16 @@ fn expand_templates(
             };
             let entry = *entry;
             let body = storage.hydrate(&program, diagnostics::FileId::ENTRY)?;
+            if source_errors != 0 {
+                source_warnings.extend(checkers[entry].deferred_import_warnings(&body));
+            }
             program = expand_prechecked_unit(
                 &mut checkers[entry],
                 body,
                 module::UnitId::ENTRY,
                 &mut storage,
                 &mut fresh_ids,
-                inputs.capture_analysis.then_some(&mut generic_sources),
+                capture_templates(&program).then_some(&mut generic_sources),
             )?;
         }
         storage.inherit_generated_owners(&fresh_ids, &registry.borrow().origins);
@@ -779,6 +888,8 @@ fn expand_templates(
         runtime_names,
         prechecks,
         source_imports_checked,
+        source_errors,
+        source_warnings,
     })
 }
 #[expect(
@@ -801,6 +912,7 @@ fn prepare_database(
         runtime_names,
         prechecks,
         source_imports_checked,
+        ..
     } = expanded;
     let mut artifacts = graph.artifacts.take().expect("spooled import graph");
     if let Some(packages) = &inputs.package_graph {
@@ -863,6 +975,9 @@ fn prepare_database(
     db.runtime_names = runtime_names;
     db.prechecks = prechecks;
     db.source_imports_checked = source_imports_checked;
+    if db.inputs().resident_check {
+        db.effects.retain_regions();
+    }
     db.field_writes = std::rc::Rc::new(
         artifacts.field_writes(
             graph
@@ -871,6 +986,10 @@ fn prepare_database(
                 .map(|module| (module.identity_path(), &module.program))
                 .chain(std::iter::once(("", &program))),
             db.dependencies(),
+            db.inputs()
+                .resident_check
+                .then(|| db.effects.fields.resolution.borrow_mut())
+                .as_deref_mut(),
         ),
     );
     let mut bridge_identity = None;
@@ -1000,40 +1119,74 @@ fn prepare_database(
         artifacts,
     ))
 }
+use crate::diagnostics::checking::Stage;
+impl compiler_db::CompilerDb {
+    /// Both complete units and closed body regions finish with the same
+    /// ordered safety checks against their own typed records and effects.
+    pub(crate) fn unit_safety(
+        &self,
+        unit: module::UnitId,
+        program: &parser::ast::Program,
+        checker: &semantic::TypeChecker,
+        files: &[module::ResolvedModule],
+        effects: &compiler_db::effects::EffectQueries,
+        bodies: &compiler_db::body::BodyQueries,
+    ) -> Result<Vec<diagnostics::Diagnostic>> {
+        let helpers = effects
+            .completed_helpers(unit)
+            .ok_or_else(|| anyhow::anyhow!("unit effects not completed"))?;
+        let mut result = check_unit_concurrency(
+            program,
+            &checker.builtin_calls,
+            files,
+            self.dependencies(),
+            effects,
+            Some((&helpers, self.inputs().target)),
+            Some(bodies),
+        );
+        Stage::Concurrency.stamp(&mut result, None);
+        Stage::Borrow.append(
+            &mut result,
+            bodies.check_async_borrows(
+                program,
+                &checker.expr_types,
+                &checker.reference_arg_modes,
+                &checker.builtin_calls,
+            )?,
+        );
+        Ok(result)
+    }
+}
 fn check_frontend(
     frontend: Frontend,
     artifacts: UnitArtifacts,
+    source_errors: usize,
     mut error_count: usize,
     map: &diagnostics::SourceMap,
     diagnostic_modules: &DiagnosticModuleIndex,
     emitter: &mut dyn diagnostics::DiagnosticEmitter,
-) -> Result<Frontend> {
+) -> Result<FrontendAttempt> {
     let Frontend {
         program,
         module_graph: mut graph,
-        db,
+        mut db,
     } = frontend;
     let options = &db.inputs().options;
     for module in &graph.files {
         db.check_unit(module.id, &artifacts, |artifacts| {
             let body = artifacts.hydrate(&module.program, module.id.file_id())?;
             let checker = check_module(&body, module, &graph.files, artifacts, &db)?;
-            let local_helpers = db.nonpreemptible_helpers(module.id, &body)?;
-            let mut concurrency = check_unit_concurrency(
+            if db.inputs().resident_check {
+                db.declarations.retain_environment(module.id, &checker);
+            }
+            let concurrency = db.unit_safety(
+                module.id,
                 &body,
-                &checker.builtin_calls,
+                &checker,
                 &graph.files,
-                db.dependencies(),
                 &db.effects,
-                Some((&local_helpers, db.inputs().target)),
-                Some(&db.typed_bodies),
-            );
-            concurrency.extend(db.typed_bodies.check_async_borrows(
-                &body,
-                &checker.expr_types,
-                &checker.reference_arg_modes,
-                &checker.builtin_calls,
-            )?);
+                &db.typed_bodies,
+            )?;
             let mut checked = compiler_db::CheckedUnit::from(checker.into_inner());
             checked.diagnostics.extend(concurrency);
             Ok(checked)
@@ -1042,27 +1195,31 @@ fn check_frontend(
     db.check_unit(module::UnitId::ENTRY, &artifacts, |artifacts| {
         let body = artifacts.hydrate(&program, diagnostics::FileId::ENTRY)?;
         let checked = typecheck_phase(&body, &graph.files, artifacts, options, Some(&db))?;
-        let local_helpers = db.nonpreemptible_helpers(module::UnitId::ENTRY, &body)?;
-        let mut concurrency = check_unit_concurrency(
+        if db.inputs().resident_check {
+            db.declarations
+                .retain_environment(module::UnitId::ENTRY, &checked.checker);
+        }
+        let concurrency = db.unit_safety(
+            module::UnitId::ENTRY,
             &body,
-            &checked.checker.builtin_calls,
+            &checked.checker,
             &graph.files,
-            db.dependencies(),
             &db.effects,
-            Some((&local_helpers, db.inputs().target)),
-            Some(&db.typed_bodies),
-        );
-        concurrency.extend(db.typed_bodies.check_async_borrows(
-            &body,
-            &checked.checker.expr_types,
-            &checked.checker.reference_arg_modes,
-            &checked.checker.builtin_calls,
-        )?);
+            &db.typed_bodies,
+        )?;
         let mut checked = compiler_db::CheckedUnit::from(checked.checker.into_inner());
         checked.diagnostics.extend(concurrency);
         Ok(checked)
     })?;
     graph.artifacts = Some(artifacts);
+    let mut pending_bodies = Vec::new();
+    let mut pending_sites = Vec::new();
+    let mut suspended = db.inputs().resident_check
+        && error_count == 0
+        && db.effects.deferred_checks.borrow().iter().all(|item| {
+            item.severity != diagnostics::Severity::Error
+                || (item.production.stage == Stage::PermanentWait && item.recheckable())
+        });
     for file in graph
         .files
         .iter()
@@ -1070,24 +1227,40 @@ fn check_frontend(
         .chain(std::iter::once(module::UnitId::ENTRY))
     {
         let diagnostics = db.unit_diagnostics(file)?;
+        db.checked_diagnostics += diagnostics.len();
         error_count += diagnostic_error_count(&diagnostics);
+        if suspended {
+            for d in diagnostics.iter() {
+                if d.severity == diagnostics::Severity::Error {
+                    suspended &= d.recheckable();
+                    d.extend_retry_sites(&mut pending_sites);
+                    if d.production.verification.is_none()
+                        && let Some(id) = d.production.callable
+                    {
+                        pending_bodies.push((file, id));
+                    }
+                }
+            }
+        }
         emit_frontend_diagnostics(&diagnostics, map, &graph, diagnostic_modules, emitter)?;
     }
-    if error_count == 0 {
+    let provisional = suspended;
+    suspended &= error_count != 0 || source_errors != 0;
+    if Stage::check_build(error_count) || suspended {
         let order: Vec<_> = graph
             .files
             .iter()
             .map(|m| m.id)
             .chain(std::iter::once(module::UnitId::ENTRY))
             .collect();
-        let mut diagnostics = db.effects.static_initializers.check_preemption(
+        let mut diagnostics = db.effects.static_initializers.check_build(
             &order,
             &db.effects,
             db.inputs().target.sync_stack_preemption,
         );
-        diagnostics.extend(db.effects.static_initializers.solve(&order, &db.effects));
         let lock_facts = db.effects.lock_orders.borrow();
-        diagnostics.extend(semantic::type_checker::lock_order::analyze_all(
+        let independent = diagnostics.is_empty();
+        let locks = semantic::type_checker::lock_order::analyze_all(
             order
                 .iter()
                 .filter_map(|unit| {
@@ -1101,22 +1274,56 @@ fn check_frontend(
                     .get(&unit)
                     .and_then(|(_, imports)| db.effects.external_target(unit, &target, imports))
             },
-        ));
-        error_count += diagnostic_error_count(&diagnostics);
-        emit_frontend_diagnostics(&diagnostics, map, &graph, diagnostic_modules, emitter)?;
+        );
+        // A lock-order witness names the acquisitions and calls that must
+        // be staged together even if the source is unchanged on a retry.
+        let retry_build =
+            independent && provisional && locks.iter().all(|d| d.primary_span().is_some());
+        if retry_build {
+            pending_sites.extend(locks.iter().flat_map(|d| d.labels.iter().map(|l| l.span)));
+        }
+        diagnostics.extend(locks);
+        Stage::Build.stamp(&mut diagnostics, None);
+        if suspended {
+            // Suppressed build errors must still be retried on recovery.
+            suspended = retry_build;
+        } else {
+            db.checked_diagnostics += diagnostics.len();
+            error_count += diagnostic_error_count(&diagnostics);
+            emit_frontend_diagnostics(&diagnostics, map, &graph, diagnostic_modules, emitter)?;
+            suspended = retry_build && !pending_sites.is_empty();
+        }
     }
     let entry = validate_entry_point(&program);
+    suspended &= diagnostic_error_count(&entry) == 0;
+    db.checked_diagnostics += entry.len();
     error_count += diagnostic_error_count(&entry);
     emit_frontend_diagnostics(&entry, map, &graph, diagnostic_modules, emitter)?;
-    if error_count > 0 && !db.inputs().verification {
+    if (error_count > 0 || source_errors > 0) && !db.inputs().verification && !suspended {
         return Err(frontend_abort(&mut graph, error_count));
+    }
+    if suspended {
+        db.checked_diagnostics -= error_count;
     }
     db.typed_bodies.finish_checks();
     db.prechecks.finish();
-    Ok(Frontend {
-        program,
-        module_graph: graph,
-        db,
+    Ok(FrontendAttempt {
+        frontend: Frontend {
+            program,
+            module_graph: graph,
+            db,
+        },
+        pending_bodies,
+        pending_sites,
+        source_failure: source_errors != 0,
+        deferred: Default::default(),
+        pending_errors: if source_errors != 0 {
+            source_errors
+        } else if suspended {
+            error_count
+        } else {
+            0
+        },
     })
 }
 
@@ -1189,6 +1396,18 @@ pub(super) fn expand_prechecked_unit(
         metadata.index_symbols();
         sources.insert(unit, metadata);
     }
+    // A body evaluator sees concrete declarations after expansion. Preserve
+    // the source spellings (including aliases) that require that earlier phase.
+    if let Some(units) = &mut storage.templates
+        && (checker.generics.template_facts.is_some()
+            || !checker.generics.functions.raw().is_empty()
+            || !checker.generics.classes.raw().is_empty())
+    {
+        units.insert(
+            unit.file_id(),
+            compiler_db::resident::Templates::capture(checker, unit.file_id(), &source.imports),
+        );
+    }
     checker.expand_generics(&mut source, fresh_ids);
     storage.retain_expanded(unit.file_id(), &mut source)?;
     // Offloading accounts the tree itself; the hydration lease ends first.
@@ -1252,9 +1471,7 @@ pub(super) fn typecheck_phase_with_generics(
         checker = checker.with_sync_stack_preemption(db.inputs().target.sync_stack_preemption);
         checker.set_effect_queries(std::rc::Rc::clone(&db.effects), module::UnitId::ENTRY);
         checker.set_body_queries(std::rc::Rc::clone(&db.typed_bodies));
-        checker.declaration_cache = Some(std::rc::Rc::clone(&db.prechecks));
-        checker
-            .set_declaration_queries(std::rc::Rc::clone(&db.declarations), module::UnitId::ENTRY);
+        prepare_declaration_storage(&mut checker, db, module::UnitId::ENTRY);
     }
     if options.enforce_send_sync {
         checker.set_enforce_send_sync(true);
@@ -1337,6 +1554,20 @@ pub(super) fn typecheck_phase_with_generics(
     })
 }
 
+/// A live check retains the checked symbol table itself. Only a structural
+/// disk session or a backend reader needs replay journals, spooled signatures
+/// and a second set of visible-scope and module-declaration query cells.
+fn prepare_declaration_storage(
+    checker: &mut semantic::TypeChecker,
+    db: &compiler_db::CompilerDb,
+    unit: module::UnitId,
+) {
+    if !db.inputs().resident_check {
+        checker.declaration_cache = Some(std::rc::Rc::clone(&db.prechecks));
+        checker.set_declaration_queries(std::rc::Rc::clone(&db.declarations), unit);
+    }
+}
+
 pub(super) fn check_module(
     body: &parser::ast::Program,
     module: &module::ResolvedModule,
@@ -1352,8 +1583,7 @@ pub(super) fn check_module(
     checker.set_field_writes(std::rc::Rc::clone(&db.field_writes));
     checker.set_effect_queries(std::rc::Rc::clone(&db.effects), module.id);
     checker.set_body_queries(std::rc::Rc::clone(&db.typed_bodies));
-    checker.declaration_cache = Some(std::rc::Rc::clone(&db.prechecks));
-    checker.set_declaration_queries(std::rc::Rc::clone(&db.declarations), module.id);
+    prepare_declaration_storage(&mut checker, db, module.id);
     checker.set_enforce_send_sync(options.enforce_send_sync);
     register_prelude(&mut checker)?;
     db.declarations.set_prelude(&checker.symbols);
@@ -1651,7 +1881,7 @@ pub(super) fn imported_nonpreemptible_method_owners(
 
 /// Seed concurrency analysis from immutable body-free helper summaries of
 /// the already-checked units this program imports.
-pub(super) fn check_unit_concurrency(
+pub(crate) fn check_unit_concurrency(
     program: &parser::ast::Program,
     calls: &semantic::intrinsics::BuiltinCalls,
     modules: &[module::ResolvedModule],
@@ -1671,16 +1901,17 @@ pub(super) fn check_unit_concurrency(
     }
     // Class references borrow the variable slot; interfaces/enums remain gated.
     for (id, spellings) in &bindings.imported {
-        for item in &modules[*id].program.items {
-            if let parser::ast::Item::Class(class) = item {
-                for access in spellings {
-                    analyzer =
-                        analyzer.with_reference_class(QualifiedName::join(access, &class.name));
-                }
+        let classes = dependencies.reference_classes(*id);
+        let helpers = effects.completed_helpers(modules[*id].id);
+        for access in spellings {
+            if let Some(classes) = classes {
+                analyzer = analyzer.with_module_reference_classes(access, classes);
+            }
+            if let Some(index) = &helpers {
+                analyzer = analyzer.with_module_helper_index(access, index);
             }
         }
     }
-    let mut reference_classes = std::collections::HashMap::new();
     for &ModuleItemImport {
         local,
         module: path,
@@ -1689,49 +1920,16 @@ pub(super) fn check_unit_concurrency(
     } in &bindings.items
     {
         if let Some(&id) = by_path.get(path) {
-            let classes = reference_classes.entry(id).or_insert_with(|| {
-                modules[id]
-                    .program
-                    .items
-                    .iter()
-                    .filter_map(|decl| match decl {
-                        parser::ast::Item::Class(class) => Some(class.name.as_str()),
-                        _ => None,
-                    })
-                    .collect::<std::collections::HashSet<_>>()
-            });
-            if classes.contains(item) {
+            if dependencies
+                .reference_classes(id)
+                .is_some_and(|classes| classes.contains(item))
+            {
                 analyzer = analyzer.with_reference_class(local.to_owned());
             }
-        }
-    }
-    // Retain one borrowed summary for each source binding for the analyzer run.
-    let mut held = Vec::new();
-    for (id, spellings) in &bindings.imported {
-        if let Some(index) = effects.completed_helpers(modules[*id].id) {
-            for &access in spellings {
-                held.push((access, None, std::sync::Arc::clone(&index)));
+            if let Some(index) = effects.completed_helpers(modules[id].id) {
+                analyzer = analyzer.with_item_helper_index(local, item, path, &index);
             }
         }
-    }
-    for &ModuleItemImport {
-        local,
-        module: path,
-        item,
-        ..
-    } in &bindings.items
-    {
-        if let Some(&id) = by_path.get(path)
-            && let Some(index) = effects.completed_helpers(modules[id].id)
-        {
-            held.push((local, Some((item, path)), index));
-        }
-    }
-    for (access, item, index) in &held {
-        analyzer = match item {
-            Some((item, path)) => analyzer.with_item_helper_index(access, item, path, index),
-            None => analyzer.with_module_helper_index(access, index),
-        };
     }
     match local_helpers {
         Some((helpers, _)) => {
@@ -1898,7 +2096,7 @@ mod diagnostic_emission_tests {
 
 /// Request-local positions stay valid while desugaring/checking module bodies.
 /// Clearing the graph on import failure also clears this index.
-pub(super) struct DiagnosticModuleIndex {
+pub(crate) struct DiagnosticModuleIndex {
     package_names: std::collections::HashMap<String, String>,
     positions: std::collections::HashMap<diagnostics::FileId, usize>,
     #[cfg(test)]
@@ -1906,7 +2104,7 @@ pub(super) struct DiagnosticModuleIndex {
 }
 
 impl DiagnosticModuleIndex {
-    pub(super) fn package_names(
+    pub(crate) fn package_names(
         graph: &module::ModuleGraph,
     ) -> std::collections::HashMap<String, String> {
         graph

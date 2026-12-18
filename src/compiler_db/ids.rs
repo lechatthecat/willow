@@ -224,6 +224,16 @@ pub struct BodyIndex {
     children: HashMap<BodyId, Vec<BodyId>>,
     #[serde(skip)]
     previous: Option<std::rc::Rc<BodyIndex>>,
+    #[serde(skip)]
+    lexical_slots: bool,
+    #[serde(skip)]
+    accepted: std::cell::RefCell<LexicalSlots>,
+    #[serde(skip)]
+    layout: HashMap<BodyId, LexicalLayout>,
+    #[serde(skip)]
+    slot_ends: std::collections::BTreeMap<(UnitId, u64), u64>,
+    #[serde(skip)]
+    labels: HashMap<FunctionId, u64>,
     #[cfg(test)]
     #[serde(skip)]
     visits: usize,
@@ -232,11 +242,179 @@ pub struct BodyIndex {
     origin_visits: usize,
 }
 
+// A cold contract witness prints the ordinal of the lambda in the
+// expanded unit. Keep this presentation separate from its stable graph key.
+// Count the contributing blocks in the existing ownership walk.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LexicalLayout {
+    blocks: i64,
+    lambdas: i64,
+    expressions: i64,
+}
+impl LexicalLayout {
+    fn width(self, expanded: bool) -> i64 {
+        // Parsing allocates each block. Template checking registers the
+        // lexical bodies, synthesizes a block for each expression lambda,
+        // then gives the expanded blocks their own syntax identities.
+        if expanded {
+            self.blocks * 2 + self.lambdas + self.expressions
+        } else {
+            self.blocks
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct LexicalSlots {
+    // Retired children are reusable only within this declaration. The
+    // accepted graph and a speculative replacement never share a free list.
+    vacant: HashMap<BodyId, Vec<BodyId>>,
+    children: HashMap<BodyId, Vec<BodyId>>,
+    roots: HashMap<BodyId, BodyId>,
+    layouts: HashMap<BodyId, LexicalLayout>,
+}
 impl BodyIndex {
+    pub(crate) fn publish_tree(&self, root: BodyId, current: &Self) {
+        let mut slots = self.accepted.borrow_mut();
+        let width = current.layout.get(&root).copied().unwrap_or_default();
+        if width != self.layout.get(&root).copied().unwrap_or_default() {
+            slots.layouts.insert(root, width);
+        } else if !slots.layouts.is_empty() {
+            slots.layouts.remove(&root);
+        }
+        if !current.children.contains_key(&root)
+            && !slots.children.contains_key(&root)
+            && !self.children.contains_key(&root)
+        {
+            return;
+        }
+        let mut vacant = slots.vacant.remove(&root).unwrap_or_default();
+        vacant.retain(|id| !current.owners.contains_key(id));
+        let cold = !slots.children.contains_key(&root);
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            slots.roots.remove(&id);
+            if id != root && !current.owners.contains_key(&id) {
+                vacant.push(id);
+            }
+            if cold {
+                pending.extend(self.children.get(&id).into_iter().flatten().copied());
+            } else if let Some(children) = slots.children.remove(&id) {
+                pending.extend(children);
+            }
+        }
+        if !vacant.is_empty() {
+            slots.vacant.insert(root, vacant);
+        }
+        pending.push(root);
+        while let Some(id) = pending.pop() {
+            if root != id {
+                slots.roots.insert(id, root);
+            }
+            let children = current.children.get(&id).cloned().unwrap_or_default();
+            pending.extend(children.iter().copied());
+            slots.children.insert(id, children);
+        }
+    }
+
+    pub(crate) fn diagnostic_ordinal(&self, id: FunctionId) -> Option<u64> {
+        self.labels.get(&id).copied()
+    }
+
+    /// Only the error-path witness pass needs to translate graph identities.
+    /// Visit changed layouts once, independently of declaration count.
+    pub(crate) fn witness_labels(&mut self, base: &Self, unit: UnitId, expanded: bool) {
+        if self.lambdas.is_empty() {
+            return;
+        }
+        let slots = base.accepted.borrow();
+        let mut changes = slots.layouts.clone();
+        let mut targets = Vec::new();
+        for &root in self.units.get(&unit).into_iter().flatten() {
+            if matches!(self.owner(root), Some((_, BodyOwner::Lambda { .. }))) {
+                continue;
+            }
+            let layout = self.layout.get(&root).copied().unwrap_or_default();
+            changes.insert(root, layout);
+            if layout.lambdas != 0 {
+                targets.push(root);
+            }
+        }
+        let mut delta = 0;
+        let mut offsets = Vec::new();
+        for (root, layout) in changes {
+            if !matches!(base.owner(root),Some((u,_)) if u==unit) {
+                continue;
+            }
+            let cold = base.layout.get(&root).copied().unwrap_or_default();
+            delta += layout.width(expanded) - cold.width(expanded);
+            if layout.lambdas != cold.lambdas {
+                offsets.push((root, layout.lambdas - cold.lambdas));
+            }
+        }
+        offsets.sort_unstable();
+        targets.sort_unstable();
+        let mut offsets = offsets.into_iter().peekable();
+        for root in targets {
+            while offsets.peek().is_some_and(|&(prior, _)| prior < root) {
+                delta += offsets.next().expect("preceding lexical offset").1;
+            }
+            let Some(first) = base
+                .children
+                .get(&root)
+                .and_then(|ids| ids.first())
+                .map(|id| id.raw() & u64::from(u32::MAX))
+                .or_else(|| {
+                    base.slot_ends
+                        .range((unit, 0)..=(unit, root.raw()))
+                        .next_back()
+                        .map(|(_, end)| *end)
+                })
+            else {
+                continue;
+            };
+            let Some(mut n) = first.checked_add_signed(delta) else {
+                continue;
+            };
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                if id != root {
+                    self.labels.insert(FunctionId::lambda(id), n);
+                    n += 1;
+                }
+                if let Some(children) = self.children.get(&id) {
+                    stack.extend(children.iter().rev().copied());
+                }
+            }
+        }
+    }
+
     pub(crate) fn begin_revision(&mut self, previous: std::rc::Rc<BodyIndex>) {
         self.previous = Some(previous);
     }
+    // A replacement checks every child from scratch. Reuse only graph
+    // slots, keyed by lexical parent and ordinal, never expression tables.
+    pub(crate) fn replace_tree(&mut self, previous: std::rc::Rc<BodyIndex>) {
+        self.begin_revision(previous);
+        self.lexical_slots = true;
+    }
+    /// Replaying an already typed candidate must use its child identities,
+    /// including slots that did not yet exist in the accepted revision.
+    pub(crate) fn seed_children(&mut self, staged: &Self, parent: BodyId) {
+        if !staged.children.contains_key(&parent) {
+            return;
+        }
+        let mut pending = vec![parent];
+        while let Some(id) = pending.pop() {
+            for (expr, child) in staged.child_lambdas(id) {
+                self.lambdas.insert(expr, child);
+                pending.push(child);
+            }
+        }
+    }
+
     pub(crate) fn finish_revision(&mut self) {
+        self.lexical_slots = false;
         self.previous = None;
     }
     pub(crate) fn entries(&self) -> impl Iterator<Item = (BodyId, UnitId)> + '_ {
@@ -395,6 +573,9 @@ impl BodyIndex {
 
     /// The declaration body a (possibly nested) lambda body belongs to.
     pub fn root_body(&self, mut body: BodyId) -> BodyId {
+        if let Some(&root) = self.accepted.borrow().roots.get(&body) {
+            return root;
+        }
         while let Some((_, BodyOwner::Lambda { parent, .. })) = self.owner(body) {
             body = parent;
         }
@@ -457,6 +638,8 @@ impl BodyIndex {
     }
 
     fn nested(&mut self, unit: UnitId, parent: BodyId, root: AstEvent<'_>) {
+        let mut layout = LexicalLayout::default();
+        let mut spare = 0;
         let mut parents = vec![parent];
         for event in AstWalk::new(root) {
             #[cfg(test)]
@@ -470,11 +653,30 @@ impl BodyIndex {
                     id: _lambda_id,
                     ..
                 }) => {
-                    let previous = self
-                        .previous
-                        .as_ref()
-                        .and_then(|p| p.lambdas.get(&_lambda_id.to_owned()))
-                        .copied();
+                    layout.lambdas += 1;
+                    layout.expressions += i64::from(matches!(_lambda.body, LambdaBody::Expr(_)));
+                    let parent = *parents.last().expect("enclosing callable");
+                    let previous = self.previous.as_ref().and_then(|p| {
+                        if self.lexical_slots {
+                            let ordinal = self.children.get(&parent).map_or(0, Vec::len);
+                            let slots = p.accepted.borrow();
+                            let root = parents[0];
+                            if !slots.children.contains_key(&root) {
+                                return p.children.get(&parent)?.get(ordinal).copied();
+                            }
+                            slots
+                                .children
+                                .get(&parent)
+                                .and_then(|children| children.get(ordinal).copied())
+                                .or_else(|| {
+                                    let id = *slots.vacant.get(&root)?.get(spare)?;
+                                    spare += 1;
+                                    Some(id)
+                                })
+                        } else {
+                            p.lambdas.get(_lambda_id).copied()
+                        }
+                    });
                     let id = *self
                         .lambdas
                         .entry(_lambda_id.to_owned())
@@ -497,14 +699,29 @@ impl BodyIndex {
                 }) => {
                     parents.pop();
                 }
+                AstEvent::Block(b) if b.id != parent => layout.blocks += 1,
                 _ => {}
             }
         }
+        if !self.lexical_slots && layout.lambdas != 0 {
+            self.slot_ends
+                .insert((unit, parent.raw()), BodyId::next_ordinal());
+        }
+        if layout != LexicalLayout::default() {
+            self.layout.insert(parent, layout);
+        }
     }
 
-    fn block(&mut self, block: &Block, owner: BodyOwner) {
+    fn block(&mut self, first: &mut bool, block: &Block, owner: BodyOwner) {
         let unit = crate::module::ModuleId(block.span.file_id.0);
         if self.register(block.id, unit, owner) {
+            // Expanded programs and later offloads can share a file ID. Keep
+            // the start of each new batch, never the last offload of a file.
+            if *first && !self.lexical_slots {
+                self.slot_ends
+                    .insert((unit, block.id.raw()), BodyId::next_ordinal());
+                *first = false;
+            }
             self.nested(unit, block.id, AstEvent::Block(block));
         }
     }
@@ -598,24 +815,52 @@ impl BodyIndex {
         }
     }
 
+    // A retained injected default is already an instance. Registering its
+    // shell as syntax would turn the copy into its own foreign source.
+    pub(crate) fn inherit_default(
+        &mut self,
+        body: BodyId,
+        unit: UnitId,
+        id: FunctionId,
+    ) -> Option<BodyId> {
+        let base = self.previous.as_ref()?;
+        let (consumer, owner) = base.owner(body)?;
+        let source = base.source_body(body);
+        let (provider, declaration @ BodyOwner::InterfaceDefault(_)) = base.owner(source)? else {
+            return None;
+        };
+        if unit != consumer || owner != base.qualify_owner(unit, BodyOwner::Function(id)) {
+            return None;
+        }
+        self.register(source, provider, declaration);
+        self.register(body, consumer, BodyOwner::Function(id));
+        self.origins.insert(body, source);
+        Some(source)
+    }
+
     /// Called while source bodies are resident, before they are stripped. Each
     /// immutable source body is indexed once, including shared interface defaults.
     pub(crate) fn register_program(&mut self, program: &Program) {
+        let mut first = true;
         for item in &program.items {
             match item {
-                Item::Function(f) => {
-                    self.block(&f.body, BodyOwner::Function(FunctionId::free(&f.name)))
-                }
+                Item::Function(f) => self.block(
+                    &mut first,
+                    &f.body,
+                    BodyOwner::Function(FunctionId::free(&f.name)),
+                ),
                 Item::Class(c) => {
                     let owner = TypeId::local(&c.name);
                     for m in &c.methods {
                         self.block(
+                            &mut first,
                             &m.body,
                             BodyOwner::Function(FunctionId::method(owner, &m.name)),
                         );
                     }
                     for (i, c) in c.constructors.iter().enumerate() {
                         self.block(
+                            &mut first,
                             &c.body,
                             BodyOwner::Constructor {
                                 owner,
@@ -647,6 +892,7 @@ impl BodyIndex {
                     for m in &i.methods {
                         if let Some(body) = &m.default_body {
                             self.block(
+                                &mut first,
                                 body,
                                 BodyOwner::InterfaceDefault(FunctionId::method(
                                     TypeId::local(&i.name),

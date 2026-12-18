@@ -5,15 +5,103 @@ use super::*;
 use crate::compiler_db::effects::UnitEffects;
 use crate::qualified_name::QualifiedName;
 use crate::semantic::call_graph::UnsupportedInitialization;
-use crate::semantic::indirect_lock::IndirectInputs;
+use crate::semantic::indirect_lock::{FunctionValue, IndirectCall, IndirectInputs};
+
+// Precise calls already occur as ordinary edges in the refined graph.
+// Only unresolved calls use the build-wide signature buckets.
+#[derive(Default)]
+pub(super) struct Callbacks {
+    pub(super) calls: indexmap::IndexMap<FunctionId, Vec<IndirectCall>>,
+    pub(super) values: indexmap::IndexMap<Option<FunctionId>, Vec<FunctionValue>>,
+}
+impl From<&IndirectInputs> for Callbacks {
+    fn from(input: &IndirectInputs) -> Self {
+        let mut result = Self::default();
+        for call in &input.calls {
+            if call.targets.is_none() {
+                result
+                    .calls
+                    .entry(call.caller)
+                    .or_default()
+                    .push(call.clone());
+            }
+        }
+        for value in &input.values {
+            result
+                .values
+                .entry(value.creator)
+                .or_default()
+                .push(value.clone());
+        }
+        result
+    }
+}
 
 pub(super) struct Inputs {
     pub(super) effects: std::sync::Arc<UnitEffects>,
     leaves: HashSet<FunctionId>,
-    tasks: Vec<(FunctionId, Span)>,
-    indirect: IndirectInputs,
+    pub(super) tasks: indexmap::IndexMap<FunctionId, Span>,
+    main: Option<Span>,
+    pub(super) indirect: Callbacks,
     std_aliases: HashMap<String, String>,
-    unsafe_static_accesses: Vec<(FunctionId, Diagnostic)>,
+    pub(super) unsafe_static_accesses: indexmap::IndexMap<FunctionId, Vec<Diagnostic>>,
+}
+
+#[derive(Default)]
+pub(super) struct TaskPatch {
+    explicit: Vec<(FunctionId, Option<Span>)>,
+    pub(super) roots: Vec<(FunctionId, bool)>,
+}
+impl TaskPatch {
+    pub(super) fn swap(&mut self, inputs: &mut Inputs) {
+        for (id, next) in &mut self.explicit {
+            *next = if let Some(span) = next.take() {
+                inputs.tasks.insert(*id, span)
+            } else {
+                inputs.tasks.swap_remove(id)
+            };
+        }
+    }
+}
+impl Inputs {
+    fn roots(&self) -> impl Iterator<Item = (FunctionId, Span)> + '_ {
+        let main = FunctionId::free("main");
+        self.tasks.iter().map(|(&id, &span)| (id, span)).chain(
+            self.main
+                .filter(|_| !self.tasks.is_empty() && !self.tasks.contains_key(&main))
+                .map(move |span| (main, span)),
+        )
+    }
+    pub(super) fn task_patch(&self, updates: &HashMap<FunctionId, Option<Span>>) -> TaskPatch {
+        let main = FunctionId::free("main");
+        let mut patch = TaskPatch::default();
+        let mut count = self.tasks.len();
+        for (&id, span) in updates {
+            let old = self.tasks.get(&id);
+            let next = span.as_ref();
+            if old == next {
+                continue;
+            }
+            patch.explicit.push((id, next.copied()));
+            if old.is_some() != next.is_some() {
+                count = count + usize::from(next.is_some()) - usize::from(old.is_some());
+                if id != main || self.main.is_none() {
+                    patch.roots.push((id, next.is_some()));
+                }
+            }
+        }
+        if self.main.is_some() && (count == 0) != self.tasks.is_empty() {
+            patch.roots.push((main, count != 0));
+        }
+        patch
+    }
+
+    pub(super) fn is_leaf(&self, target: &FunctionId) -> bool {
+        self.leaves.contains(target)
+            || crate::semantic::intrinsics::builtin_target_effects(target).is_some()
+            || crate::semantic::intrinsics::builtin_static_effects(target, &self.std_aliases)
+                .is_some()
+    }
 }
 
 impl StaticInitQueries {
@@ -56,18 +144,12 @@ impl StaticInitQueries {
                 _ => {}
             }
         }
-        // Main runs as a task too once the program starts any other task.
-        if !tasks.is_empty()
-            && let Some(main) = program.items.iter().find_map(|item| match item {
-                Item::Function(f) if f.name == "main" => Some(f),
-                _ => None,
-            })
-        {
-            let id = FunctionId::free_from_source_name("main");
-            if !tasks.iter().any(|(task, _)| *task == id) {
-                tasks.push((id, main.span));
-            }
-        }
+        // Keep the explicit roots separate. Main joins the task graph
+        // exactly when the first explicit root in its unit appears.
+        let main = program.items.iter().find_map(|item| match item {
+            Item::Function(f) if f.name == "main" => Some(f.span),
+            _ => None,
+        });
         let std_aliases = program
             .imports
             .iter()
@@ -91,10 +173,19 @@ impl StaticInitQueries {
             .preemption = Some(Inputs {
             effects: std::sync::Arc::clone(effects),
             leaves,
-            tasks,
-            indirect: indirect.clone(),
+            tasks: tasks.into_iter().collect(),
+            main,
+            indirect: indirect.into(),
             std_aliases,
-            unsafe_static_accesses,
+            unsafe_static_accesses: {
+                let mut grouped = indexmap::IndexMap::<_, Vec<_>>::new();
+                for (id, mut diagnostic) in unsafe_static_accesses {
+                    diagnostic.production.origin =
+                        crate::diagnostics::checking::Origin::SharedStatic;
+                    grouped.entry(id).or_default().push(diagnostic);
+                }
+                grouped
+            },
         });
     }
 
@@ -111,12 +202,21 @@ impl StaticInitQueries {
         native: bool,
     ) -> Vec<Diagnostic> {
         let units = self.units.borrow();
-        if units
+        let active = units
             .values()
-            .all(|u| u.preemption.as_ref().is_none_or(|p| p.tasks.is_empty()))
-        {
+            .any(|u| u.preemption.as_ref().is_some_and(|p| !p.tasks.is_empty()));
+        if !active && !effects.retains_regions() {
             return Vec::new();
         }
+        // Preserve the resolved graph for first activation when there
+        // are potential obligations. Plain native units with no hazards
+        // can release it after establishing that all targets are safe.
+        let indexed = active || !native || units.values().any(|u| !u.statics.is_empty());
+        self.domain.set(if indexed {
+            TaskDomain::Indexed
+        } else {
+            TaskDomain::Empty
+        });
         let mut keys = Vec::new();
         let mut positions = HashMap::new();
         for &unit in order {
@@ -140,11 +240,7 @@ impl StaticInitQueries {
         };
         let leaf = |unit, target: &FunctionId| {
             let inputs = units[&unit].preemption.as_ref().expect("preemption inputs");
-            if inputs.leaves.contains(target)
-                || crate::semantic::intrinsics::builtin_target_effects(target).is_some()
-                || crate::semantic::intrinsics::builtin_static_effects(target, &inputs.std_aliases)
-                    .is_some()
-            {
+            if inputs.is_leaf(target) {
                 return true;
             }
             effects
@@ -165,7 +261,7 @@ impl StaticInitQueries {
             let Some(inputs) = &facts.preemption else {
                 continue;
             };
-            let async_callables: HashSet<_> = inputs.tasks.iter().map(|(id, _)| *id).collect();
+            let async_callables: HashSet<_> = inputs.roots().map(|(id, _)| id).collect();
             let copies: HashSet<_> = inputs
                 .effects
                 .preemption_copies
@@ -196,7 +292,12 @@ impl StaticInitQueries {
                     {
                         continue;
                     }
-                    if calls.virtual_calls.contains(target) {
+                    if calls.virtual_calls.contains(target)
+                        || matches!(
+                            target.synthetic_kind(),
+                            crate::qualified_name::SyntheticKind::Indirect { .. }
+                        )
+                    {
                         continue;
                     }
                     if let Some(target) = resolve(unit, target) {
@@ -252,14 +353,15 @@ impl StaticInitQueries {
                 for (bit, key) in inputs
                     .indirect
                     .values
-                    .iter()
+                    .values()
+                    .flatten()
                     .map(|v| (v.bit, v.key.clone()))
                     .chain(
                         inputs
                             .indirect
                             .calls
-                            .iter()
-                            .filter(|c| c.targets.is_none())
+                            .values()
+                            .flatten()
                             .map(|c| (c.bit, c.key.clone())),
                     )
                 {
@@ -279,6 +381,7 @@ impl StaticInitQueries {
         loops.resize(edges.len(), false);
         let mut populated = HashSet::new();
         let mut value_arities = 0u64;
+        let mut uses = [0usize; 64];
         let mut obligations: HashMap<_, Vec<_>> = HashMap::new();
         for (&(bit, ref key), &node) in &bucket_ids {
             edges[all_start + bit.trailing_zeros() as usize].push(node);
@@ -292,7 +395,7 @@ impl StaticInitQueries {
             let Some(inputs) = units.get(&unit).and_then(|u| u.preemption.as_ref()) else {
                 continue;
             };
-            for value in &inputs.indirect.values {
+            for value in inputs.indirect.values.values().flatten() {
                 value_arities |= value.bit;
                 let node = bucket_ids[&(value.bit, value.key.clone())];
                 populated.insert(node);
@@ -307,30 +410,21 @@ impl StaticInitQueries {
                     None => unknown[node] = true,
                 }
             }
-            for call in &inputs.indirect.calls {
+            for call in inputs.indirect.calls.values().flatten() {
                 let Some(&caller) = positions.get(&(unit, call.caller)) else {
                     continue;
                 };
-                if let Some(targets) = &call.targets {
-                    for target in targets {
-                        if let Some(node) = resolve(unit, target) {
-                            edges[caller].push(node);
-                        } else if !leaf(unit, target) {
-                            unknown[caller] = true;
-                        }
-                    }
+                let node = if call.key.is_some() {
+                    bucket_ids[&(call.bit, call.key.clone())]
                 } else {
-                    let node = if call.key.is_some() {
-                        bucket_ids[&(call.bit, call.key.clone())]
-                    } else {
-                        all_start + call.bit.trailing_zeros() as usize
-                    };
-                    edges[caller].push(node);
-                    obligations
-                        .entry((unit, call.caller))
-                        .or_default()
-                        .push((node, call.span));
-                }
+                    all_start + call.bit.trailing_zeros() as usize
+                };
+                uses[call.bit.trailing_zeros() as usize] += 1;
+                edges[caller].push(node);
+                obligations
+                    .entry((unit, call.caller))
+                    .or_default()
+                    .push((node, call.span));
             }
         }
         for (&(bit, ref key), &node) in &bucket_ids {
@@ -349,7 +443,7 @@ impl StaticInitQueries {
         let mut tasks = Vec::new();
         for &unit in order {
             if let Some(inputs) = units.get(&unit).and_then(|u| u.preemption.as_ref()) {
-                for &(id, span) in &inputs.tasks {
+                for (id, span) in inputs.roots() {
                     if let Some(&node) = positions.get(&(unit, id)) {
                         tasks.push((node, span));
                     }
@@ -359,10 +453,24 @@ impl StaticInitQueries {
         // Static accesses consume this same closed-build dispatch/callback graph.
         // Visit the union of all task roots once, not once per task or access.
         let (reachable, _) = task_reachable(&edges, tasks.iter().map(|(node, _)| *node));
+        let mut sites = HashMap::<usize, Vec<((UnitId, FunctionId), Diagnostic)>>::new();
+
         let mut diagnostics = Vec::new();
         for &unit in order {
             if let Some(inputs) = units.get(&unit).and_then(|u| u.preemption.as_ref()) {
-                for (caller, diagnostic) in &inputs.unsafe_static_accesses {
+                for (caller, diagnostic) in inputs
+                    .unsafe_static_accesses
+                    .iter()
+                    .flat_map(|(id, items)| items.iter().map(move |d| (id, d)))
+                {
+                    if effects.retains_regions()
+                        && let Some(&node) = positions.get(&(unit, *caller))
+                    {
+                        sites
+                            .entry(node)
+                            .or_default()
+                            .push(((unit, *caller), diagnostic.clone()));
+                    }
                     if positions
                         .get(&(unit, *caller))
                         .is_some_and(|&node| reachable[node])
@@ -371,6 +479,22 @@ impl StaticInitQueries {
                     }
                 }
             }
+        }
+        if effects.retains_regions() && indexed {
+            let mut seeds = vec![false; edges.len()];
+            for &node in sites.keys() {
+                seeds[node] = true;
+            }
+            let marked = propagate(&edges, seeds).0;
+            self.sharing.replace(Some(sharing::Index::new(
+                &positions,
+                &dispatch.targets,
+                &edges,
+                &tasks,
+                sites,
+                marked,
+                sharing::Buckets::new(bucket_ids, all_start, uses),
+            )));
         }
         let async_nodes: HashSet<_> = tasks.iter().map(|(node, _)| *node).collect();
         for targets in &mut edges {
@@ -392,6 +516,28 @@ impl StaticInitQueries {
         } else {
             propagate(&edges, loops).0
         };
+        if effects.retains_regions() {
+            if let Some(index) = self.sharing.borrow_mut().as_mut() {
+                index.buckets.mark_sensitive(&unknown, &blocked);
+            }
+            self.sensitive.borrow_mut().extend(
+                keys.iter()
+                    .enumerate()
+                    .filter_map(|(node, &key)| (unknown[node] || blocked[node]).then_some(key)),
+            );
+        }
+        // Abstract slots with no executable body cannot become task roots.
+        // Their sensitivity already propagated to any concrete users above.
+        if !indexed
+            && self.sensitive.borrow().iter().any(|(u, id)| {
+                units
+                    .get(u)
+                    .and_then(|facts| facts.preemption.as_ref())
+                    .is_some_and(|p| p.effects.preemption_bodies.contains(id) || id.is_lambda())
+            })
+        {
+            self.domain.set(TaskDomain::Sensitive);
+        }
         tasks
             .into_iter()
             .filter_map(|(node, span)| {
@@ -492,7 +638,9 @@ fn task_reachable(edges: &[Vec<usize>], roots: impl Iterator<Item = usize>) -> (
         }
     }
     let mut visits = 0;
+    let mut nodes = 0;
     while let Some(node) = pending.pop() {
+        nodes += 1;
         for &target in &edges[node] {
             visits += 1;
             if !std::mem::replace(&mut marked[target], true) {
@@ -500,14 +648,20 @@ fn task_reachable(edges: &[Vec<usize>], roots: impl Iterator<Item = usize>) -> (
             }
         }
     }
+    proof_visits("task_reachability", nodes, visits);
     (marked, visits)
 }
 
 /// Each node is queued once, each reverse edge is inspected at most once.
-fn propagate(edges: &[Vec<usize>], mut marked: Vec<bool>) -> (Vec<bool>, Vec<usize>, usize) {
+pub(super) fn propagate(
+    edges: &[Vec<usize>],
+    mut marked: Vec<bool>,
+) -> (Vec<bool>, Vec<usize>, usize) {
     let mut origins: Vec<_> = (0..edges.len()).collect();
     let mut callers = vec![Vec::new(); edges.len()];
+    let mut indexed = 0;
     for (caller, targets) in edges.iter().enumerate() {
+        indexed += targets.len();
         for &target in targets {
             callers[target].push(caller);
         }
@@ -518,7 +672,9 @@ fn propagate(edges: &[Vec<usize>], mut marked: Vec<bool>) -> (Vec<bool>, Vec<usi
         .filter_map(|(i, &b)| b.then_some(i))
         .collect();
     let mut visits = 0;
+    let mut nodes = 0;
     while let Some(target) = pending.pop() {
+        nodes += 1;
         for &caller in &callers[target] {
             visits += 1;
             if !marked[caller] {
@@ -528,11 +684,13 @@ fn propagate(edges: &[Vec<usize>], mut marked: Vec<bool>) -> (Vec<bool>, Vec<usi
             }
         }
     }
+    proof_visits("reverse_index", edges.len(), indexed);
+    proof_visits("reverse_propagation", nodes, visits);
     (marked, origins, visits)
 }
 
 /// Whether a body starts a task: one syntax walk per declaration.
-fn spawns(body: &crate::parser::ast::Block) -> bool {
+pub(crate) fn spawns(body: &crate::parser::ast::Block) -> bool {
     use crate::parser::iter::{AstEvent, AstWalk};
     AstWalk::new(AstEvent::Block(body))
         .any(|event| matches!(event, AstEvent::Expr(expr) if expr.spawn_keyword().is_some()))
@@ -619,7 +777,7 @@ mod tests {
         if erase_keys {
             for facts in queries.static_initializers.units.borrow_mut().values_mut() {
                 if let Some(inputs) = &mut facts.preemption {
-                    for call in &mut inputs.indirect.calls {
+                    for call in inputs.indirect.calls.values_mut().flatten() {
                         call.key = None;
                     }
                 }

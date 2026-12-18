@@ -516,6 +516,7 @@ fn proof_no_panic_verify_edit_dependency_and_output_bounds() {
 
 #[test]
 fn modular_contract_verify_edit_dependency_digests_and_cache() {
+    let _invocation = crate::semantic::verification::service::Scope::begin();
     let mut tree = tree::Tree::new();
     let module =
         "@pure @verified pub fn id(x:i64)->i64 requires x>=0 ensures result==x {return x;}";
@@ -834,4 +835,54 @@ fn approval_summary_spellings_match_wire_contract() {
             assert_eq!(report.exit_code(), 3);
         }
     }
+}
+
+#[test]
+fn contract_policy_publication_requires_single_writer() {
+    let (dir, o, mut p) = fixture();
+    p.write_lock = true;
+    let path = dir.0.join("contracts.lock");
+    let lock = tree::writer_guard(&dir.0).unwrap();
+    assert!(verify(&o, &p).is_err());
+    assert!(!path.exists());
+    assert!(fs::read_dir(&dir.0).unwrap().all(|f| {
+        !f.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".willow-init-")
+    }));
+    drop(lock);
+    let report = verify(&o, &p).unwrap();
+    assert_eq!(
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&report.summary.contracts_lock.unwrap()).unwrap()
+        ),
+        fs::read_to_string(path).unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn contract_policy_discards_report_on_approval_input_race() {
+    let (dir, o, mut p) = fixture();
+    let external = tree::Scratch::new().unwrap();
+    let evidence = external.0.join("approval.sh");
+    let path = dir.0.join("contracts.lock");
+    fs::write(&evidence,format!("printf concurrent > '{}'\nprintf x >> \"$0.count\"\nprintf '{{\"schema\":\"willow.contract-approval.v1\",\"approved\":true,\"binding\":%s}}' \"$1\"\n",path.display())).unwrap();
+    p.approval_evidence = Some(evidence.clone());
+    p.approval_verifier = Some("/bin/sh".into());
+    p.write_lock = true;
+    let report = verify(&o, &p).unwrap();
+    assert_eq!(report.exit_code(), 3);
+    assert!(
+        report.changes.is_empty()
+            && report.summary.contracts_lock.is_none()
+            && report.summary.approval.is_none()
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "concurrent");
+    assert_eq!(
+        fs::read_to_string(evidence.with_extension("sh.count")).unwrap(),
+        "x"
+    );
 }
