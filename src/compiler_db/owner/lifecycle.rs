@@ -118,6 +118,12 @@ impl Registration {
         self.entry.generation += 1;
         self.publish()
     }
+    /// Test owners share the test process, whose resident size reflects every
+    /// concurrently running test rather than the owner's own state.
+    #[cfg(test)]
+    pub(super) fn unbounded(&mut self) {
+        self.entry.budget = u64::MAX;
+    }
     pub(super) fn finish(&mut self) -> Result<bool> {
         self.entry.used = now();
         self.entry.busy = false;

@@ -969,7 +969,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn completed_check_rejects_special_configuration_at_final_validation() {
-        let root = root("configuration-swap");
+        // macOS limits socket paths to 104 bytes; the canonical temp root is long.
+        let root = root("cfg");
         let entry = root.join("main.wi");
         let lock = root.join("project.lock");
         let text = "fn main(){}";
