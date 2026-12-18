@@ -935,8 +935,13 @@ mod tests {
             std::env::temp_dir().join(format!("willow-completed-{name}-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         // Entries are observed by resolved path; macOS reaches temp through
-        // the /var symlink.
-        std::fs::canonicalize(root).unwrap()
+        // the /var symlink. Windows canonical paths are verbatim (`\\?\`),
+        // which would erase the `.` spelling some tests depend on.
+        if cfg!(windows) {
+            root
+        } else {
+            std::fs::canonicalize(root).unwrap()
+        }
     }
     fn request(root: &Path, map: &SourceMap) -> Request {
         Request {
