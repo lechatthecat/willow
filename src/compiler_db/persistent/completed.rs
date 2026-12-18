@@ -935,13 +935,8 @@ mod tests {
             std::env::temp_dir().join(format!("willow-completed-{name}-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         // Entries are observed by resolved path; macOS reaches temp through
-        // the /var symlink. Windows canonical paths are verbatim (`\\?\`),
-        // which would erase the `.` spelling some tests depend on.
-        if cfg!(windows) {
-            root
-        } else {
-            std::fs::canonicalize(root).unwrap()
-        }
+        // the /var symlink.
+        std::fs::canonicalize(root).unwrap()
     }
     fn request(root: &Path, map: &SourceMap) -> Request {
         Request {
@@ -1097,7 +1092,11 @@ mod tests {
             "fn main() {}
 ",
         );
-        let original = root.join("./main.wi").to_string_lossy().into_owned();
+        // Spelled by hand: a Windows verbatim (`\\?\`) root would drop the `.`
+        // component on join and would not resolve it when kept.
+        let separator = std::path::MAIN_SEPARATOR;
+        let plain = root.to_str().unwrap().trim_start_matches(r"\\?\");
+        let original = format!("{plain}{separator}.{separator}main.wi");
         let current = entry.to_string_lossy().into_owned();
         assert_ne!(original, current);
         map.display = Some(original.clone());
