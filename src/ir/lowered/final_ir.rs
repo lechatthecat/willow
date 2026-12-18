@@ -525,15 +525,14 @@ fn assemble_function(
     for local in &mut source.locals {
         finish_local_name(&mut local.name, local.id, collisions);
     }
-    let function = LirFunction {
+    LirFunction {
         name: source.name,
         params: source.params.into_iter().map(Into::into).collect(),
         return_type: source.return_type,
         blocks,
         locals: source.locals,
         captures: source.captures,
-    };
-    function
+    }
 }
 
 #[allow(
