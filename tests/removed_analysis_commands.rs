@@ -35,7 +35,6 @@ fn removed_commands_reject_without_touching_sources_or_saved_files() {
             "saved.json",
         ],
         &["risk", "--before", "saved.json", "--after", "saved.json"],
-        &["daemon", "main.wi"],
     ];
     for args in commands {
         for format in [None, Some("human"), Some("ndjson")] {
@@ -77,6 +76,22 @@ fn removed_commands_reject_without_touching_sources_or_saved_files() {
             assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         }
     }
+    // `daemon` now only manages the resident compiler; the removed
+    // source-watching workflow is rejected by its usage check.
+    for format in [None, Some("human"), Some("ndjson")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_willow"));
+        command.current_dir(&root).args(["daemon", "main.wi"]);
+        if let Some(format) = format {
+            command.args(["--format", format]);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "{format:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("usage: willow daemon stop"),
+            "{output:?}"
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -88,8 +103,12 @@ fn help_and_generated_instructions_only_advertise_supported_commands() {
         .unwrap();
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
-    for name in ["snapshot", "daemon", "risk"] {
+    for name in ["snapshot", "risk"] {
         assert!(!help.contains(&format!("willow {name}")));
+    }
+    // Only the resident compiler's stop command remains under `daemon`.
+    for line in help.lines().filter(|line| line.contains("willow daemon")) {
+        assert_eq!(line.trim(), "willow daemon stop [--all]");
     }
     for agent in ["codex", "claude"] {
         let output = Command::new(env!("CARGO_BIN_EXE_willow"))

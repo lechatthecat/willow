@@ -52,7 +52,11 @@ pub struct DiagnosticCause {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+/// `production` is checker-internal routing metadata. It is excluded from
+/// `Debug`, `PartialEq` and `Hash` (see the impls below) like it is from
+/// serialization, so identical reports compare equal whichever producer or
+/// cache replay made them.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Diagnostic {
     #[serde(skip)]
     pub(crate) production: super::checking::Production,
@@ -85,6 +89,87 @@ pub struct Diagnostic {
     pub notes: Vec<String>,
     pub helps: Vec<String>,
     pub fix_suggestions: Vec<FixSuggestion>,
+}
+
+/// Every field except `production`, borrowed. Named `Diagnostic` so its
+/// derived `Debug` output matches the public type's. Destructuring in
+/// `observed` makes a new field a compile error until it is added here.
+mod observed {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub(super) struct Diagnostic<'a> {
+        phase: &'a DiagnosticPhase,
+        cause: &'a Option<DiagnosticCause>,
+        severity: &'a Severity,
+        code: &'a ErrorCode,
+        message: &'a String,
+        undetermined: &'a bool,
+        invalid_join: &'a bool,
+        purity_obligation: &'a bool,
+        capture_witness: &'a Option<CaptureWitness>,
+        task_loan_origin: &'a Option<Span>,
+        labels: &'a Vec<Label>,
+        notes: &'a Vec<String>,
+        helps: &'a Vec<String>,
+        fix_suggestions: &'a Vec<FixSuggestion>,
+    }
+
+    pub(super) fn observed(diagnostic: &super::Diagnostic) -> Diagnostic<'_> {
+        let super::Diagnostic {
+            production: _,
+            phase,
+            cause,
+            severity,
+            code,
+            message,
+            undetermined,
+            invalid_join,
+            purity_obligation,
+            capture_witness,
+            task_loan_origin,
+            labels,
+            notes,
+            helps,
+            fix_suggestions,
+        } = diagnostic;
+        Diagnostic {
+            phase,
+            cause,
+            severity,
+            code,
+            message,
+            undetermined,
+            invalid_join,
+            purity_obligation,
+            capture_witness,
+            task_loan_origin,
+            labels,
+            notes,
+            helps,
+            fix_suggestions,
+        }
+    }
+}
+
+impl PartialEq for Diagnostic {
+    fn eq(&self, other: &Self) -> bool {
+        observed::observed(self) == observed::observed(other)
+    }
+}
+
+impl Eq for Diagnostic {}
+
+impl std::hash::Hash for Diagnostic {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        observed::observed(self).hash(state);
+    }
+}
+
+impl std::fmt::Debug for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        observed::observed(self).fmt(f)
+    }
 }
 
 impl Diagnostic {
@@ -277,9 +362,7 @@ impl SourceDiagnosticSet {
         if source.primary_span().is_none_or(|span| span.line == 0) {
             return Some(source);
         }
-        let mut key = source.clone();
-        key.production = Default::default();
-        if !self.0.insert(key) {
+        if !self.0.insert(source.clone()) {
             return None;
         }
         Some(source)

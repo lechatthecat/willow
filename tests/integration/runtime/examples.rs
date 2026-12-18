@@ -13,6 +13,8 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "1\n1\n9\n2\n100\n9\n77\n9\n",
         ),
         ("example/array_bulk_init.wi", "bulk initialization ok\n"),
+        ("example/indexed_method_contracts.wi", "42\ntrue\n"),
+        ("example/shared_effect_summaries.wi", "42\n42\n"),
         ("example/allocation_scalar_paths.wi", "8128\n128\n8128\n"),
         (
             "example/compiled_scalar_paths.wi",

@@ -30,6 +30,9 @@ impl Workspace {
             &candidate_ids,
             &revision,
         )?;
+        // The caller may name the workspace revision; the plan records the
+        // snapshot's own revision, which later reproofs compare against.
+        let revision = snapshot.revision.clone();
         let preview = self.prepare_input(
             &entry,
             project,

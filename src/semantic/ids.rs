@@ -298,6 +298,16 @@ impl Handle {
             .expect("symbol owner was dropped or belongs to another thread");
         SymbolInterner { inner }
     }
+    /// Like `with_table`, but `None` once the owner is gone. Debug output uses
+    /// this: diagnostics keep producer identities after their session ends.
+    fn try_with_table<R>(self, f: impl FnOnce(&SymbolTable) -> R) -> Option<R> {
+        OWNERS.with(|owners| {
+            let owners = owners.borrow();
+            owners
+                .get(&self.owner)
+                .map(|owner| f(&owner.table.borrow()))
+        })
+    }
     fn with_table<R>(self, f: impl FnOnce(&SymbolTable) -> R) -> R {
         // Read adapters borrow the registry entry directly: no weak upgrade or
         // reference-count traffic. These private callbacks only read the table;
@@ -875,7 +885,12 @@ impl fmt::Display for TypeId {
 }
 impl fmt::Debug for TypeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let spelling = self.spelling();
+        let Some(spelling) = self
+            .0
+            .try_with_table(|table| table.types[self.0.index as usize].clone())
+        else {
+            return write!(f, "TypeId({:?})", self.0);
+        };
         let mut debug = f.debug_struct("TypeId");
         if let Some(module) = spelling.module {
             debug.field("module", &*module.spelling());
@@ -1200,7 +1215,12 @@ impl fmt::Display for FunctionId {
 }
 impl fmt::Debug for FunctionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = self.spelling();
+        let Some(name) = self
+            .0
+            .try_with_table(|table| table.functions[self.0.index as usize].clone())
+        else {
+            return write!(f, "FunctionId({:?})", self.0);
+        };
         let mut debug = f.debug_struct("FunctionId");
         if let Some(module) = name.module {
             debug.field("module", &*module.spelling());

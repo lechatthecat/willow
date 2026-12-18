@@ -32,7 +32,9 @@ pub struct Profile {
     pub measurements: Vec<Evidence>,
 }
 impl Suggestions {
-    pub fn with_profile(&mut self, profile: Profile) -> Result<()> {
+    /// `workspace_revision` is the revision the command output reports; a
+    /// profile may name it or the snapshot's own revision.
+    pub fn with_profile(&mut self, profile: Profile, workspace_revision: &str) -> Result<()> {
         let indices: std::collections::HashMap<_, _> = self
             .candidates
             .iter()
@@ -40,7 +42,7 @@ impl Suggestions {
             .map(|(i, c)| (c.id.clone(), i))
             .collect();
         profile.validate(
-            &self.revision,
+            [&self.revision, workspace_revision],
             &self.compiler,
             &self.configuration,
             indices.keys().map(String::as_str).collect(),
@@ -57,7 +59,7 @@ impl Suggestions {
 impl Profile {
     pub(crate) fn validate(
         &self,
-        revision: &str,
+        revisions: [&str; 2],
         compiler: &str,
         configuration: &str,
         known: HashSet<&str>,
@@ -67,7 +69,7 @@ impl Profile {
             "unsupported profile schema"
         );
         ensure!(
-            self.revision == revision
+            revisions.contains(&self.revision.as_str())
                 && self.compiler == compiler
                 && self.configuration == configuration,
             "stale or incompatible profile"

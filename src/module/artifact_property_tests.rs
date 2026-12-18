@@ -127,7 +127,12 @@ fn generated_multifile_roundtrips_have_exact_linear_record_counts() {
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
                 .collect();
-            assert_eq!(paths, [std::ffi::OsString::from("artifacts.pack")]);
+            // The pack is unlinked while open where the platform allows it;
+            // no other file may appear beside it.
+            assert!(
+                paths.iter().all(|path| path == "artifacts.pack"),
+                "{paths:?}"
+            );
             eprintln!(
                 "artifact-pack files={files} owners={owners} records={records} bytes={end} pack_files=1"
             );
@@ -187,7 +192,8 @@ fn identical_spans_in_one_file_have_independent_body_artifacts() {
         serde_json::to_vec(&*artifacts.hydrate(&second, FileId(9)).unwrap()).unwrap(),
         expected_second
     );
-    assert_eq!(std::fs::read_dir(&artifacts.directory).unwrap().count(), 1);
+    // One pack at most: it is unlinked while open where the platform allows it.
+    assert!(std::fs::read_dir(&artifacts.directory).unwrap().count() <= 1);
 }
 
 #[test]

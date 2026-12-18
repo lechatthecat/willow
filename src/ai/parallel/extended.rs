@@ -210,7 +210,13 @@ pub(super) fn report(snapshot: &Snapshot, inputs: &mut Inputs, function: &str) -
 }
 
 impl Extended {
-    pub fn with_profile(&mut self, profile: suggest::profile::Profile) -> anyhow::Result<()> {
+    /// `workspace_revision` is the revision the command output reports; a
+    /// profile may name it or the snapshot's own revision.
+    pub fn with_profile(
+        &mut self,
+        profile: suggest::profile::Profile,
+        workspace_revision: &str,
+    ) -> anyhow::Result<()> {
         let indices: HashMap<_, _> = self
             .opportunities
             .iter()
@@ -218,7 +224,7 @@ impl Extended {
             .map(|(i, c)| (c.id.clone(), i))
             .collect();
         profile.validate(
-            &self.revision,
+            [&self.revision, workspace_revision],
             &self.compiler,
             &self.configuration,
             indices.keys().map(String::as_str).collect(),

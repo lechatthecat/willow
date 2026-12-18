@@ -57,13 +57,6 @@ impl Fixture {
         let cold = self.run(args, true);
         assert_eq!(warm.status.code(), cold.status.code(), "{args:?}");
         assert_eq!(output_value(&warm), output_value(&cold), "{args:?}");
-        let diagnostics = |output: &Output| {
-            stderr(output)
-                .lines()
-                .filter(|line| !line.starts_with("willow-query-cache "))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
         assert_eq!(diagnostics(&warm), diagnostics(&cold), "{args:?}");
         assert_eq!(tree(&self.0), before, "query wrote files: {args:?}");
         if let Some((loaded, count)) = expected {
@@ -83,6 +76,14 @@ impl Drop for Fixture {
 }
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+/// Rendered diagnostics, without the cache statistics lines.
+fn diagnostics(output: &Output) -> String {
+    stderr(output)
+        .lines()
+        .filter(|line| !line.starts_with("willow-query-cache "))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 fn stats(output: &Output) -> Value {
     let values: Vec<Value> = stderr(output)
@@ -170,12 +171,8 @@ fn first_check_after_shrink_or_replacement_does_not_restore_old_payloads() {
             assert!(first.status.success(), "{}", stderr(&first));
             assert_eq!(first.status.code(), clean.status.code());
             assert_eq!(first.stdout, clean.stdout);
-            let diagnostics = stderr(&first)
-                .lines()
-                .filter(|line| !line.starts_with("willow-query-cache "))
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert_eq!(diagnostics, stderr(&clean).trim_end());
+            // Cache statistics are reported with the cache enabled or not.
+            assert_eq!(diagnostics(&first), diagnostics(&clean));
             let observed = stats(&first);
             assert_eq!(observed["loaded"], false);
             assert_eq!(observed["reused_bodies"], 0);
@@ -518,13 +515,6 @@ fn editor_effect_inventory_cache_check_run_and_queries_match_disabled() {
     ] {
         fs::write(fixture.0.join(name), source).unwrap();
     }
-    let diagnostics = |output: &Output| {
-        stderr(output)
-            .lines()
-            .filter(|line| !line.starts_with("willow-query-cache "))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
     for command in ["check", "run"] {
         let cache = fixture.0.join("cache");
         if cache.exists() {

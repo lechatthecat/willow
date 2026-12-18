@@ -642,7 +642,10 @@ fn compiler_environment_is_high_and_skips_edges_after_source_edit() {
         "fn main() { println(2); }",
     )
     .unwrap();
-    assert!(next.stats().durability_shortcuts > 0);
+    // The invalidation index never reaches the environment from a source
+    // edit, so nothing is revalidated through a durability shortcut either.
+    assert_eq!(next.stats().green_validations, 0);
+    assert_eq!(next.stats().durability_shortcuts, 0);
     assert_eq!(next.recomputations(&QueryNode::CompilerEnvironment), 0);
 }
 #[test]
@@ -862,7 +865,9 @@ fn per_owner_projections_have_linear_edge_visits() {
                 .unwrap();
             assert_eq!(before == after, i != 0);
         }
-        assert_eq!(next.stats().dependency_edges_visited, 4 + 2 * count);
+        // Only the edited owner's projection is revalidated, independent of count.
+        assert_eq!(next.stats().dependency_edges_visited, 5);
+        assert_eq!(next.stats().invalidation_edges_visited, 6);
         assert_eq!(next.stats().changed, 2); // parse and edited body projection
         assert_eq!(next.stats().green_after_recompute, 2);
         assert_eq!(next.stats().recomputed, 4);
@@ -1077,9 +1082,16 @@ fn measured_symbol_edges_avoid_aggregate_typecheck_fanout() {
                 );
             }
             assert_eq!(demands, if aggregate { count } else { 1 });
-            // Per-owner syntax inputs validate without revisiting Parse.
-            let expected_visits = if aggregate { 5 * count + 1 } else { 6 * count };
+            // Per-owner syntax inputs validate without revisiting Parse, and
+            // unchanged owners are never revalidated: one edited owner costs
+            // constant edge visits, an aggregate signature input one per body.
+            let expected_visits = if aggregate { 3 * count + 1 } else { 4 };
             assert_eq!(next.stats().dependency_edges_visited, expected_visits);
+            // Only dependents of the changed inputs are invalidated.
+            assert_eq!(
+                next.stats().invalidation_edges_visited,
+                if aggregate { 2 * count + 1 } else { 3 }
+            );
             println!(
                 "signature_strategy={} bodies={count} edge_visits={expected_visits} demanded_typechecks={demands}",
                 if aggregate { "aggregate" } else { "per_symbol" }

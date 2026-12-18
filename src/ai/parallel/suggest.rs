@@ -604,7 +604,12 @@ pub fn prepare_request(
     candidate_ids: &[String],
     revision: &str,
 ) -> Result<edit::Request> {
-    ensure!(revision == snapshot.revision, "stale suggestion revision");
+    // The command output reports the workspace revision; accept the
+    // snapshot's own revision too, as edit requests do.
+    ensure!(
+        snapshot.matches_revision(revision)?,
+        "stale suggestion revision"
+    );
     ensure!(!candidate_ids.is_empty(), "no candidates selected");
     let wanted: HashSet<_> = candidate_ids.iter().collect();
     ensure!(

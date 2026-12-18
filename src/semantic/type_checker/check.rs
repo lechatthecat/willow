@@ -2979,42 +2979,6 @@ pub(crate) fn defer_body_contains_direct_recover(
     contains
 }
 
-/// Perspectives for the checker's virtual-dispatch resolution in the E2604
-/// lock-effect graph.
-///
-/// Before this, `concrete_method_effect_id` resolved a receiver call by
-/// walking *up* from the receiver's declared class to the nearest declaring
-/// body. That answers "which body does an instance of exactly this class
-/// run", which is not the question a call site asks: the declared type only
-/// bounds the dynamic type from *above*, so a subclass override was invisible
-/// and a waiting override under a lock compiled clean. Resolution now goes
-/// through the shared [`ClassHierarchy::dispatch_targets`], the same union the
-/// backend's panic-effect analysis uses — the virtual-dispatch effect analysis defect class.
-///
-/// Perspectives:
-///   d01 direct  — the receiver's own class declares the waiting body
-///   d02 union   — a subclass override waits, the base body is pure
-///   d03 pure    — base and override both pure, no diagnostic
-///   d04 self    — `self.hook()` in a base body reaches a subclass override
-///   d05 deep    — three-level chain, the leaf overrides and waits
-///   d06 sibling — one of two siblings waits; base receiver sees it
-///   d07 narrow  — the pure sibling's own type does not see it
-///   d08 inherit — a subclass receiver that does not override reaches the base
-///   d09 static  — a static method of the same name is not a dispatch target
-///   d10 staticcall — `Self::helper()` still resolves as a direct edge
-///   d11 ctor    — `new C()` reaches a waiting `init`
-///   d12 iface   — an interface receiver still resolves to its union node
-///   d13 once    — N waiting overrides produce exactly one diagnostic
-///   d14 unrelated — a same-named method in a disjoint hierarchy is excluded
-///   d15 generic — a `Type::Generic` receiver resolves like its named base
-///   d16 recur   — a self-recursive waiting method terminates and reports
-///   d17 async   — an async override does not propagate into a sync caller
-///   d18 sealed  — a non-open class has itself as its only dispatch target
-///   d19 outside — the same call outside the lock is legal
-///   d20 nested  — the override's wait is reached through an extra helper hop
-///   d21 twoargs — the union is keyed by method name, not by signature shape
-///   d22 order   — the reported witness is stable regardless of declaration order
-///   d23 severity — a caller reaching both kinds of wait reports the blocking one
 #[cfg(test)]
 mod lock_effect_dispatch_tests;
 

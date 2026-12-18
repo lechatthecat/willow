@@ -289,11 +289,25 @@ pub(super) fn protected_commit(root: &Path, commit: &str) -> Result<String> {
 pub(super) fn writer_guard(root: &Path) -> Result<fs::File> {
     use sha2::Digest;
     let raw = git(root, &["rev-parse", "--absolute-git-dir"])?;
-    let metadata = PathBuf::from(String::from_utf8(raw)?.trim_end_matches('\n'));
+    let reported = PathBuf::from(String::from_utf8(raw)?.trim_end_matches('\n'));
+    ensure!(reported.is_absolute(), "redirected Git metadata");
+    let metadata = reported.canonicalize()?;
+    // Git spells Windows paths as `C:/...` (sometimes with 8.3 short names)
+    // while canonicalize yields `\\?\C:\...`, so a textual comparison cannot
+    // detect redirection there; reject any symlink or junction component
+    // instead. Elsewhere the reported path must already be canonical.
+    #[cfg(windows)]
     ensure!(
-        metadata.is_absolute() && metadata.canonicalize()? == metadata,
+        !reported
+            .ancestors()
+            .filter(|a| a.parent().is_some())
+            .any(|a| a
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())),
         "redirected Git metadata"
     );
+    #[cfg(not(windows))]
+    ensure!(metadata == reported, "redirected Git metadata");
     let name = format!(
         "willow-contracts-{:x}.guard",
         crate::hex::Hex(&sha2::Sha256::digest(root.as_os_str().as_encoded_bytes()))
