@@ -114,22 +114,25 @@ search. The diff is one line; the report shows where it reaches:
 $ willow verify-edit --base HEAD --entry main.wi --fail-on effect-growth --explain
 Semantic verification: complete
 ...
+main.wi::function::Pos::eval (forwarding summary): exact
+  Effects added: may-allocate, may-block, may-io; removed: none
+  ...
 main.wi::function::negamax: exact
   Effects added: may-io; removed: none
   Contract unchanged: none -> none
   Contract violations: base none; target none
   cause: target may-io via main.wi::function::negamax -> main.wi::function::quiesce -> main.wi::method::Pos::eval (conservative-bound)
-    ...
-  Impacted callers: main.wi::function::main, main.wi::function::search_child, main.wi::function::search_parallel, main.wi::function::search_sequential, main.wi::function::think
+    main.wi:210:9-16
+  Impacted callers: main.wi::function::main, main.wi::function::negamax (recursive), main.wi::function::search_child, main.wi::function::search_parallel, main.wi::function::search_sequential, main.wi::function::think
 ...
 main.wi::method::Pos::eval: exact
   Effects added: may-allocate, may-io; removed: none
   Contract unchanged: none -> none
   Contract violations: base none; target none
   cause: target may-allocate via main.wi::method::Pos::eval (conservative-bound)
-    ...
+    main.wi:210:17-23
   cause: target may-io via main.wi::method::Pos::eval (conservative-bound)
-    ...
+    main.wi:210:9-16
   ...
 Contract violations: 0; policy violations: 8
 ```
@@ -198,10 +201,16 @@ even when the change list is empty.
   base or target source. Same-line ranges shorten to `path:line:start-end`;
   zero-width spans show one position. Ends are exclusive, and unavailable
   coordinates are marked explicitly.
-- Calls through a class method also have a dispatch summary. In JSON its
-  `symbol` contains `$dispatch$`; the text output prints it by source name as
-  `function::Class::method`, next to the method's own `method::Class::method`
-  entry. Both are counted.
+- Calls through a class method go through a forwarding summary as well as the
+  method itself, so one edited method can produce two entries. The summary has
+  `"forwarding": true` in JSON (its `symbol` contains `$dispatch$`) and prints
+  as `function::Class::method (forwarding summary)` in text, next to the
+  method's own `method::Class::method` entry. Both are counted.
+- `"recursive": true` marks a declaration that calls itself. In
+  `impacted_callers` text, a declaration that reaches itself is printed with
+  `(recursive)`.
+- Treat `symbol` and caller identities as opaque: they can carry a `#N`
+  suffix in JSON.
 - `certainty` is `conservative-bound` when the analysis assumes the effect
   is possible, and `missing-source` when a declaration's source wasn't
   available.

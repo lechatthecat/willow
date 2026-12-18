@@ -5,36 +5,102 @@
 [![CI](https://github.com/lechatthecat/willow/actions/workflows/ci.yml/badge.svg)](https://github.com/lechatthecat/willow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**Willow is a language whose compiler reviews your coding agent's edits.**
+**Willow is a language whose compiler holds your coding agent's edits to what you declared.**
 
-Your agent writes, checks and verifies — and gets a machine answer at every
-step, before a human ever reads the diff.
+Write down what must stay true — this function never waits, never allocates,
+never does I/O. Every build enforces it, however the code is edited and by
+whom. Then ask the compiler what an edit changed, as JSON and exit codes.
 
 ```text
-  write ──▶ willow check         compile errors, with causes and fixes
-    ▲         │
-    │         ▼
-    │     willow effects/impact  what may this wait on, allocate, panic? who calls it?
-    │         │
-    │         ▼
-    └──── willow verify-edit     what did this edit change? (exit 0 / 1 / 2 / 3)
+  declare ─▶ @effects(no_block, no_io, no_alloc)  what must stay true, in the code
+     │
+  write ───▶ willow check         rejects edits that break it, with the call chain
+     ▲           │
+     │           ▼
+     │       willow effects/impact  what may this wait on, allocate, panic? who calls it?
+     │           │
+     │           ▼
+     └────── willow verify-edit     what did this edit change? (exit 0 / 1 / 2 / 3)
 ```
 
 Ordinary compilers stop at "it compiles". Waiting inside a lock, a debug
 print that now runs on every node of a parallel search — those usually wait
-for a human reviewer, or for production. Willow answers them too, as JSON and
-exit codes, so the agent's trial-and-error loop runs to the end without a
-human in it.
+for a human reviewer, or for production. In Willow they fail the build or the
+verification, so the agent's trial-and-error loop runs to the end without a
+human in it, and the human reviews the one line that states the intent
+instead of every line that might break it.
 
 Underneath, Willow is a statically typed, garbage-collected language with
 Go-style lightweight tasks, compiled to native code through
 [Cranelift](https://cranelift.dev/). It is experimental and not ready for
 production use.
 
+## Declare it once. Every edit is held to it.
+
+The evaluation function of a parallel chess search runs on every node of
+every search task. It must not wait, do I/O or allocate. Say so:
+
+```willow
+@effects(no_block, no_io, no_alloc)
+fn piece_value(p: i64) -> i64 { ... }
+
+class Pos {
+    @effects(no_block, no_io, no_alloc)
+    pub fn eval(self) -> i64 {
+        ...
+        let mut v = piece_value(p);
+        ...
+        score * self.side
+    }
+}
+```
+
+An agent later adds a debug print to `eval`. The edit doesn't compile:
+
+```text
+error[E2610]: effect contract `no_io` violated by `Pos::eval`
+ --> main.wi:213:9
+    |
+191 |     @effects(no_block, no_io, no_alloc)
+    |     ------------------------ effect contract declared here
+...
+213 |         println("eval", score);
+    |         ^^^^^^^ root operation `$output::println`
+    |
+note: certainty: compiler-proven; call chain: Pos::eval -> $output::println
+```
+
+`no_alloc` and `no_block` fail too. The contract holds through calls: an
+allocation added two levels down, inside `piece_value`, is reported against
+`eval` as well, with the call that reaches it:
+
+```text
+error[E2610]: effect contract `no_alloc` violated by `Pos::eval`
+ --> main.wi:19:37
+    |
+ 19 |     if a == 6 { let t: Array<i64> = [20000]; return t[0]; }
+    |                                     ^ root operation `allocation`
+...
+191 |     @effects(no_block, no_io, no_alloc)
+    |     ---------------------------------- effect contract declared here
+...
+200 |             let mut v = piece_value(p);
+    |                         ----------- `Pos::eval` calls `piece_value`
+    |
+note: certainty: compiler-proven; call chain: Pos::eval -> piece_value -> allocation
+```
+
+The agent doesn't need to know why the rule exists, or remember it. To break
+it, it has to delete the contract — a one-line change a reviewer can't miss,
+and one `verify-edit --schema v4 --protected-base COMMIT` reports as a lost
+guarantee. Available contracts include `no_block`, `no_suspend`, `no_alloc`,
+`no_io` and `no_panic`; see
+[effect contracts](guide/concurrency.md#effect-contracts-declare-the-property-on-any-function).
+
 ## The diff says one line. The compiler says eight functions.
 
-An agent adds a debug print to the evaluation function of a parallel chess
-search:
+Without a contract, `verify-edit` still shows what an edit changed. The same
+debug print, added to an `eval` with no `@effects`:
 
 ```diff
      pub fn eval(self) -> i64 {
@@ -324,30 +390,62 @@ with E1708. See the
 
 ## Prove contracts with Z3
 
-Mark a function `@verified` and its contract is proved at compile time.
-`@effects(no_panic)` also proves that no overflow, division or bounds check
-can fail.
+Mark a function `@verified` and its contract is proved at compile time, with
+Z3. `@effects(no_panic)` also proves that no overflow, division or bounds check
+can fail. When a proof fails, the error carries a concrete counterexample —
+exactly what an agent needs to fix the code on the next try.
 
 Install Z3 with `python -m pip install z3-solver==4.15.4.0`; put `z3` on `PATH` or set `WILLOW_Z3` to its executable path.
+
+A binary search, proved to stay in bounds, never overflow and always stop:
 
 ```willow
 @effects(no_panic)
 @verified
-fn inc(x: i64) -> i64
-    requires x >= 0 && x < 100
-    ensures result == x + 1
+fn lower_bound(a: FrozenArray<i64>, key: i64) -> i64
+    ensures result >= 0 && result <= a.len()
 {
-    return x + 1;
+    let mut lo = 0;
+    let mut hi = a.len();
+    while lo < hi
+        invariant lo >= 0 && lo <= hi && hi <= a.len()
+        variant hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if a[mid] < key { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
 }
 ```
 
-Drop the `requires` line and the proof fails with a concrete input — exactly
-what an agent needs to fix it:
+Write the midpoint the textbook way, `(lo + hi) / 2`, and the proof fails:
 
 ```text
-error[E2630]: @verified `inc`: COUNTEREXAMPLE: body safety and termination: sat;
-candidate inputs x = 9223372036854775807
+error[E2630]: @verified `lower_bound`: COUNTEREXAMPLE: body safety and termination: sat;
+candidate inputs a = [8, 8, 8, …, 8, … (length = 4611686018427402585)]; key = 0
+ --> main.wi:12:20
+   |
+12 |         let mid = (lo + hi) / 2;
+   |                    ^^^^^^^ failed overflow safety
 ```
+
+This is the overflow that sat in the JDK's `Arrays.binarySearch` for nine
+years. Write `lo = mid` instead of `lo = mid + 1`, and the loop can stop
+making progress — Z3 finds an input where it does:
+
+```text
+error[E2630]: @verified `lower_bound`: COUNTEREXAMPLE: body safety and termination: sat;
+candidate inputs a = [8, 8, 8, …, 8, … (length = 15922)]; key = 0
+ --> main.wi:10:17
+   |
+10 |         variant hi - lo
+   |                 ^^^^^^^ failed variant decrease
+```
+
+The same fragment proves loop results (`sum_to(n) * 2 == n * (n + 1)`),
+clamping and range properties, and quantified facts over frozen arrays such as
+"no element is larger than the result", with `forall(0, a.len(), |k| ...)` in
+`requires` and loop invariants.
 
 Loops take `invariant` and `variant`. Outside the supported fragment —
 recursion, mutable arrays in contracts, calls to functions that aren't `@pure`
