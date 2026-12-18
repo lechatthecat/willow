@@ -498,6 +498,11 @@ impl DebugInfo {
                 let scopes = lexical_scopes(&function.variables, &function.source_ranges);
                 let mut scope_entries = HashMap::new();
                 for scope in scopes {
+                    if let Some(host) = scope.host {
+                        let host = scope_entries[&host];
+                        scope_entries.insert(scope.span, host);
+                        continue;
+                    }
                     let parent = scope
                         .parent
                         .and_then(|span| scope_entries.get(&span).copied())
@@ -572,8 +577,17 @@ fn frame_label() -> ValueLabel {
 struct LexicalScope {
     span: Span,
     parent: Option<Span>,
+    /// Set past `MAX_SCOPE_DEPTH`: the scope's variables live in this
+    /// ancestor's block instead of a block of their own.
+    host: Option<Span>,
     ranges: Vec<(u32, u32)>,
 }
+
+/// Each sequential `let` opens a scope running to the end of its block, so
+/// nesting grows with the declaration count. DWARF writers and readers recurse
+/// once per level; past this depth a variable is shown from its deepest
+/// emitted ancestor's start instead of its own declaration.
+const MAX_SCOPE_DEPTH: usize = 64;
 
 // Preserve the declaring body's nesting. Native code can reorder branches, so
 // scopes have range lists, never a guessed low/high-PC bounding interval.
@@ -597,6 +611,7 @@ fn lexical_scopes(variables: &[Variable], rows: &[(u32, u32, Span)]) -> Vec<Lexi
         scopes.push(LexicalScope {
             span,
             parent: stack.last().map(|&parent| scopes[parent].span),
+            host: (stack.len() >= MAX_SCOPE_DEPTH).then(|| scopes[stack[MAX_SCOPE_DEPTH - 1]].span),
             ranges: Vec::new(),
         });
         stack.push(index);
@@ -1059,6 +1074,41 @@ mod tests {
             let empty = lexical_scopes(&[variable(Span::new(0, 0, 1, 1))], &rows);
             assert!(empty[0].ranges.is_empty());
             eprintln!("declaration suffix ranges N={n}: {n}; empty scope ranges=0");
+        }
+    }
+
+    #[test]
+    fn sequential_declaration_scopes_stop_nesting_at_the_depth_cap() {
+        for n in [MAX_SCOPE_DEPTH, 2 * MAX_SCOPE_DEPTH, 1024] {
+            let suffixes: Vec<_> = (0..n)
+                .map(|i| Variable {
+                    name: "x".into(),
+                    scope: Some(Span::new(i, n, 1, i + 1)),
+                    storage: Some((8, false)),
+                    home_slot: None,
+                    address: None,
+                    ty: "i64".into(),
+                    parameter: false,
+                    line: 1,
+                    size: 8,
+                })
+                .collect();
+            let rows: Vec<_> = (0..n)
+                .map(|i| (i as u32, (i + 1) as u32, Span::new(i, i + 1, 1, i + 1)))
+                .collect();
+            let scopes = lexical_scopes(&suffixes, &rows);
+            assert_eq!(scopes.len(), n);
+            let emitted = scopes.iter().filter(|scope| scope.host.is_none()).count();
+            assert_eq!(emitted, n.min(MAX_SCOPE_DEPTH));
+            let deepest = scopes[MAX_SCOPE_DEPTH - 1].span;
+            for (i, scope) in scopes.iter().enumerate() {
+                if i < MAX_SCOPE_DEPTH {
+                    assert_eq!(scope.host, None);
+                    assert_eq!(scope.ranges, [(i as u32, n as u32)]);
+                } else {
+                    assert_eq!(scope.host, Some(deepest));
+                }
+            }
         }
     }
 
