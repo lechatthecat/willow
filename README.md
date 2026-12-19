@@ -5,40 +5,118 @@
 [![CI](https://github.com/lechatthecat/willow/actions/workflows/ci.yml/badge.svg)](https://github.com/lechatthecat/willow/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**Willow is a language whose compiler holds your coding agent's edits to what you declared.**
+**Willow is a programming language whose compiler tells you what a change does to the rest of the program.**
 
-Write down what must stay true — this function never waits, never allocates,
-never does I/O. Every build enforces it, however the code is edited and by
-whom. Then ask the compiler what an edit changed, as JSON and exit codes.
-
-```text
-  declare ─▶ @effects(no_block, no_io, no_alloc)  what must stay true, in the code
-     │
-  write ───▶ willow check         rejects edits that break it, with the call chain
-     ▲           │
-     │           ▼
-     │       willow effects/impact  what may this wait on, allocate, panic? who calls it?
-     │           │
-     │           ▼
-     └────── willow verify-edit     what did this edit change? (exit 0 / 1 / 2 / 3)
-```
-
-Ordinary compilers stop at "it compiles". Waiting inside a lock, a debug
-print that now runs on every node of a parallel search — those usually wait
-for a human reviewer, or for production. In Willow they fail the build or the
-verification, so the agent's trial-and-error loop runs to the end without a
-human in it, and the human reviews the one line that states the intent
-instead of every line that might break it.
+Add a line to one function, and `willow verify-edit` lists every function
+whose behavior changed with it: which ones now do I/O, allocate, wait or may
+panic. Nothing has to be annotated first. When something must not change, you
+can write that down, and the build fails when an edit breaks it.
 
 Underneath, Willow is a statically typed, garbage-collected language with
 Go-style lightweight tasks, compiled to native code through
 [Cranelift](https://cranelift.dev/). It is experimental and not ready for
 production use.
 
-## Declare it once. Every edit is held to it.
+## One line in the diff, three functions changed
 
-The evaluation function of a parallel chess search runs on every node of
-every search task. It must not wait, do I/O or allocate. Say so:
+A small program:
+
+```willow
+fn score(x: i64) -> i64 {
+    x * x + 1
+}
+
+fn total(n: i64) -> i64 {
+    let mut sum = 0;
+    for i in 0..n { sum = sum + score(i); }
+    sum
+}
+
+fn main() {
+    println(total(10));
+}
+```
+
+A debug print goes into `score`:
+
+```diff
+ fn score(x: i64) -> i64 {
++    println("score", x);
+     x * x + 1
+ }
+```
+
+`verify-edit` compares the program before and after the edit:
+
+```text
+$ willow verify-edit --base HEAD --entry main.wi --fail-on effect-growth
+Semantic verification: complete
+main.wi::function::main: exact
+  Effects added: may-allocate; removed: none
+main.wi::function::score: exact
+  Effects added: may-allocate, may-io; removed: none
+main.wi::function::total: exact
+  Effects added: may-allocate, may-io; removed: none
+Contract violations: 0; policy violations: 3
+$ echo $?
+1
+```
+
+`score` now prints, so it does I/O and allocates. `total` calls it in a loop,
+so it does too. `main` already printed, so it only gains the allocation. The
+diff never mentions `total` or `main`.
+
+Scripts and agents read the exit code:
+
+| Exit | Meaning |
+|---:|---|
+| 0 | Verification complete, no policy violations |
+| 1 | Contract or requested policy violations |
+| 2 | The command failed |
+| 3 | Evidence incomplete — never treat this as success |
+
+This is useful in any code review. It matters most when the change comes from
+a coding agent, which can run the check itself and fix the edit before a person
+looks at it.
+
+## The same check in a parallel search
+
+In a parallel chess search, the evaluation function runs on every node of
+every search task. Someone adds a debug print to it:
+
+```diff
+     pub fn eval(self) -> i64 {
+         ...
++        println("eval", score);
+         score * self.side
+     }
+```
+
+`verify-edit` reports:
+
+```text
+$ willow verify-edit --base HEAD --entry main.wi --fail-on effect-growth
+Semantic verification: complete
+main.wi::method::Pos::eval: exact
+  Effects added: may-allocate, may-io; removed: none
+main.wi::function::negamax: exact
+  Effects added: may-io; removed: none
+main.wi::function::search_parallel: exact
+  Effects added: may-io; removed: none
+...
+Contract violations: 0; policy violations: 8
+$ echo $?
+1
+```
+
+The evaluation function now does I/O and allocates, and so does everything
+that calls it, including the search tasks it spawns. Eight functions changed;
+the diff shows one.
+
+## Declare what must not change
+
+Some properties should hold no matter who edits the code next. The evaluation
+function of the chess search above must not wait, do I/O or allocate. Say so:
 
 ```willow
 @effects(no_block, no_io, no_alloc)
@@ -55,7 +133,7 @@ class Pos {
 }
 ```
 
-An agent later adds a debug print to `eval`. The edit doesn't compile:
+Now the same debug print doesn't compile:
 
 ```text
 error[E2610]: effect contract `no_io` violated by `Pos::eval`
@@ -90,58 +168,32 @@ error[E2610]: effect contract `no_alloc` violated by `Pos::eval`
 note: certainty: compiler-proven; call chain: Pos::eval -> piece_value -> allocation
 ```
 
-The agent doesn't need to know why the rule exists, or remember it. To break
-it, it has to delete the contract — a one-line change a reviewer can't miss,
-and one `verify-edit --schema v4 --protected-base COMMIT` reports as a lost
-guarantee. Available contracts include `no_block`, `no_suspend`, `no_alloc`,
-`no_io` and `no_panic`; see
+Whoever edits `eval` next doesn't need to know why the rule exists. To break
+it, they have to delete the contract: a one-line change a reviewer can't miss,
+and one `verify-edit` reports as `Contract removed`. Available contracts
+include `no_block`, `no_suspend`, `no_alloc`, `no_io` and `no_panic`; see
 [effect contracts](guide/concurrency.md#effect-contracts-declare-the-property-on-any-function).
 
-## The diff says one line. The compiler says eight functions.
-
-Without a contract, `verify-edit` still shows what an edit changed. The same
-debug print, added to an `eval` with no `@effects`:
-
-```diff
-     pub fn eval(self) -> i64 {
-         ...
-+        println("eval", score);
-         score * self.side
-     }
-```
-
-The diff looks harmless. `willow verify-edit` compares the program before and
-after the edit:
+## The loop: ask, edit, check, verify
 
 ```text
-$ willow verify-edit --base HEAD --entry main.wi --fail-on effect-growth
-Semantic verification: complete
-main.wi::method::Pos::eval: exact
-  Effects added: may-allocate, may-io; removed: none
-main.wi::function::negamax: exact
-  Effects added: may-io; removed: none
-main.wi::function::search_parallel: exact
-  Effects added: may-io; removed: none
-...
-Contract violations: 0; policy violations: 8
-$ echo $?
-1
+  declare ─▶ @effects(no_block, no_io, no_alloc)  what must stay true, in the code
+     │
+  write ───▶ willow check         rejects edits that break it, with the call chain
+     ▲           │
+     │           ▼
+     │       willow effects/impact  what may this wait on, allocate, panic? who calls it?
+     │           │
+     │           ▼
+     └────── willow verify-edit     what did this edit change? (exit 0 / 1 / 2 / 3)
 ```
 
-The evaluation function now does I/O and allocates, and that reaches every
-node of the search, including the tasks it spawns. The edit fails the policy
-before anyone has to notice it in review.
-
-The exit code is the contract an agent can rely on:
-
-| Exit | Meaning |
-|---:|---|
-| 0 | Verification complete, no policy violations |
-| 1 | Contract or requested policy violations |
-| 2 | The command failed |
-| 3 | Evidence incomplete — never treat this as success |
-
-## The loop: ask, edit, check, verify
+Ordinary compilers stop at "it compiles". Waiting inside a lock, a debug
+print that now runs on every node of a parallel search — those usually wait
+for a human reviewer, or for production. In Willow they fail the build or the
+verification, so the agent's trial-and-error loop runs to the end without a
+human in it, and the human reviews the one line that states the intent
+instead of every line that might break it.
 
 Willow's semantic CLI runs on the same frontend and query database as
 `willow build`. What it tells an agent and what the compiler does can't
