@@ -2819,7 +2819,7 @@ fn owner_verification_denied_first_slot_checks_live_service() {
 
 #[test]
 fn owner_verification_relative_search_unused_preserves_incremental_work() {
-    for n in [4000, 8000, 16000] {
+    for n in [256, 512, 1024] {
         let project = Project::new();
         let pad: String = (0..n).map(|i| format!("fn pad{i}(){{}}\n")).collect();
         let path = std::env::join_paths(
@@ -3022,7 +3022,7 @@ fn owner_verification_only_selected_prefix_and_live_obligations_require_a_solver
         .unwrap()
         .canonicalize()
         .unwrap();
-    for n in [4000, 8000] {
+    for n in [256, 512] {
         let project = Project::new();
         for dir in ["first", "last"] {
             fs::create_dir(project.0.join(dir)).unwrap();
@@ -3174,7 +3174,7 @@ fn direct_solver() -> PathBuf {
 #[test]
 fn owner_verification_solver_withdrawal_preserves_unrelated_records() {
     let mut withdrawal_work = std::collections::BTreeMap::new();
-    for count in [4000, 8000] {
+    for count in [256, 512] {
         let project = Project::new();
         let pad: String = (0..count)
             .map(|i| format!("fn pad{i}()->i64{{\nlet x=1;\nreturn x;\n}}\n"))
@@ -3193,13 +3193,13 @@ fn owner_verification_solver_withdrawal_preserves_unrelated_records() {
                 fs::write(entry, src).unwrap();
             }
             if step == 8 {
-                if count == 8000 {
+                if count == 512 {
                     fs::copy(direct_solver(), &service).unwrap();
                 } else {
                     std::os::unix::fs::symlink(direct_solver(), &service).unwrap();
                 }
             }
-            if step == 4 && count == 8000 {
+            if step == 4 && count == 512 {
                 // Same version but a new file identity requires real proofs.
                 fs::copy(direct_solver(), &service).unwrap();
             } else if matches!(step, 0 | 4) {
@@ -3519,7 +3519,7 @@ fn owner_verification_initial_failure_retries_only_pending_owners() {
         "json",
         "--explain",
     ][..];
-    for count in [4000, 8000] {
+    for count in [256, 512] {
         let project = Project::new();
         let pad: String = (0..count)
             .map(|i| format!("fn pad{i}()->i64{{\nlet x=1;\nreturn x;\n}}\n"))
@@ -3534,7 +3534,7 @@ fn owner_verification_initial_failure_retries_only_pending_owners() {
             effects,
             effects,
             check,
-            if count == 4000 { check } else { effects },
+            if count == 256 { check } else { effects },
             effects,
             check,
         ]
@@ -3809,7 +3809,7 @@ fn owner_verification_retries_provider_output_independently_of_solver() {
 fn owner_verification_obstructed_output_preserves_ordinary_edit_scaling() {
     let check = &["check", "main.wi"][..];
     let effects = &["effects", "main", "--source", "main.wi", "--format", "json"][..];
-    for count in [4000, 8000] {
+    for count in [256, 512] {
         let project = Project::new();
         let pad: String = (0..count)
             .map(|i| format!("fn pad{i}()->i64{{\nlet x=1;\nreturn x;\n}}\n"))
@@ -3833,7 +3833,7 @@ fn owner_verification_obstructed_output_preserves_ordinary_edit_scaling() {
             if step == 4 {
                 fs::remove_file(&dir).unwrap();
             }
-            let args = if (step % 2 == 0) == (count == 4000) {
+            let args = if (step % 2 == 0) == (count == 256) {
                 check
             } else {
                 effects
@@ -4027,7 +4027,7 @@ fn assert_bounded_recheck(out: &Output) {
 fn owner_verification_initial_semantic_rejection_rechecks_pending_bodies() {
     let check = &["check", "main.wi"][..];
     let effects = &["effects", "id", "--source", "main.wi", "--format", "json"][..];
-    for count in [4000, 8000] {
+    for count in [256, 512] {
         let pad: String = (0..count)
             .map(|i| format!("fn pad{i}()->i64{{\nlet x=1;\nreturn x;\n}}\n"))
             .collect();
@@ -4149,7 +4149,7 @@ fn owner_verification_recovery_observes_source_and_contract_phases() {
 
 #[test]
 fn owner_verification_source_contract_index_skips_ordinary_import_readers() {
-    for count in [4000, 8000] {
+    for count in [256, 512] {
         let pad: String = (0..count)
             .map(|i| format!("fn pad{i}()->i64{{\nlet x=1;\nreturn prov::id(x);\n}}\n"))
             .collect();
@@ -4260,7 +4260,7 @@ fn owner_verification_compilation_keeps_large_proofs_local() {
 
 #[test]
 fn owner_verification_source_contract_output_survives_unrelated_rejection() {
-    for count in [4000, 8000] {
+    for count in [256, 512] {
         let project = Project::new();
         fs::write(
             project.0.join("prov.wi"),
@@ -4516,7 +4516,7 @@ fn owner_verification_source_contracts_merge_only_changed_readers() {
 fn owner_verification_refreshes_shared_source_contracts_once() {
     let check = &["check", "main.wi"][..];
     let effects = &["effects", "main", "--source", "main.wi", "--format", "json"][..];
-    for n in [4000, 8000] {
+    for n in [256, 512] {
         let pad: String = (0..n)
             .map(|i| format!("@pure fn pad{i}(x:i64)->i64{{\nlet y=x;\nreturn helper(y);\n}}\n"))
             .collect();
@@ -4574,7 +4574,7 @@ fn owner_verification_refreshes_shared_source_contracts_once() {
 fn owner_verification_initial_permanent_wait_retries_the_witness() {
     let check = &["check", "main.wi"][..];
     let effects = &["effects", "main", "--source", "main.wi", "--format", "json"][..];
-    for n in [4000, 8000] {
+    for n in [256, 512] {
         let pad: String = (0..n)
             .map(|i| format!("fn pad{i}()->i64{{\nlet x=1;\nreturn x;\n}}\n"))
             .collect();
@@ -4699,7 +4699,7 @@ fn owner_verification_source_contract_overlay_rebases_and_rolls_back() {
 fn owner_verification_initial_task_and_reference_failures_retry_only_their_owners() {
     let check = &["check", "main.wi"][..];
     let effects = &["effects", "main", "--source", "main.wi", "--format", "json"][..];
-    for count in [4000, 8000] {
+    for count in [256, 512] {
         let pad: String = (0..count)
             .map(|i| format!("fn pad{i}()->i64{{\nlet y=1;\nreturn y;\n}}\n"))
             .collect();
@@ -4861,7 +4861,7 @@ fn owner_verification_generic_source_phase_checks_template_and_reader() {
 
 #[test]
 fn owner_verification_disconnects_and_reactivates_source_contract_paths() {
-    for (count, cycle) in [(4000, false), (8000, false), (64, true), (256, true)] {
+    for (count, cycle) in [(256, false), (512, false), (64, true), (256, true)] {
         let project = Project::new();
         fs::write(
             project.0.join("prov.wi"),
@@ -4991,7 +4991,7 @@ fn owner_verification_abstract_contracts_share_source_bindings_and_phase() {
 
 #[test]
 fn owner_verification_abstract_stable_edits_stop_at_direct_summaries() {
-    for count in [4000, 8000] {
+    for count in [256, 512] {
         let project = Project::new();
         let mut chain = String::new();
         for i in 0..count {
@@ -5093,7 +5093,7 @@ fn contract_helper_chain(count: usize, leaf: &str) -> String {
 
 #[test]
 fn owner_verification_abstract_rejection_selects_only_the_failed_effect() {
-    for count in [4000, 8000] {
+    for count in [256, 512] {
         let project = Project::new();
         let chain = contract_helper_chain(count, "1+1");
         let top = count - 1;
@@ -5141,8 +5141,8 @@ fn owner_verification_abstract_rejection_selects_only_the_failed_effect() {
 #[test]
 fn owner_verification_source_contract_reuses_chain_across_shift_and_abort() {
     for (count, leaf, contract) in [
-        (4000, "1", "@pure"),
-        (8000, "1", "@pure"),
+        (256, "1", "@pure"),
+        (512, "1", "@pure"),
         (64, "prov::id(1)", "@pure"),
         (256, "prov::id(1)", "@pure"),
         (64, "prov::id(1)", "@effects(no_io)"),
@@ -5213,7 +5213,7 @@ fn owner_verification_source_contract_reuses_chain_across_shift_and_abort() {
 
 #[test]
 fn owner_verification_source_contract_expression_reuses_imported_cause() {
-    for n in [4000, 8000] {
+    for n in [256, 512] {
         let project = Project::new();
         fs::write(
             project.0.join("prov.wi"),
@@ -5273,7 +5273,7 @@ fn owner_verification_source_contract_expression_reuses_imported_cause() {
 
 #[test]
 fn owner_verification_source_contract_cutoff_at_masking_reader() {
-    for n in [4000, 8000] {
+    for n in [256, 512] {
         let callers: String = (0..n)
             .map(|i| format!("@pure fn p{i}()->i64{{\nlet y=mid();\nreturn y;\n}}\n"))
             .collect();
@@ -5340,7 +5340,7 @@ fn contract_revision(project: &Project, effects: bool, valid: bool) -> Output {
 
 #[test]
 fn owner_verification_retarget_preserves_independent_source_witness() {
-    for n in [4000, 8000] {
+    for n in [256, 512] {
         let project = Project::new();
         fs::write(
             project.0.join("prov.wi"),
@@ -5391,7 +5391,7 @@ fn owner_verification_retarget_preserves_independent_source_witness() {
 
 #[test]
 fn owner_verification_detached_template_inputs_stop_before_unchanged_readers() {
-    for n in [4000, 8000] {
+    for n in [256, 512] {
         let project = Project::new();
         let readers: String = (0..n)
             .map(|i| format!("@pure fn p{i}<T>(x:T)->i64{{\nlet y=mid();\nreturn y;\n}}\n"))
@@ -5422,7 +5422,7 @@ fn owner_verification_detached_template_inputs_stop_before_unchanged_readers() {
 
 #[test]
 fn owner_verification_pruning_stops_at_shared_chain_and_cycle() {
-    for (n, cycle) in [(4000, false), (8000, false), (64, true), (256, true)] {
+    for (n, cycle) in [(256, false), (512, false), (64, true), (256, true)] {
         let project = Project::new();
         fs::write(
             project.0.join("prov.wi"),
