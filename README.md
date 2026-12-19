@@ -609,6 +609,10 @@ flowchart TD
     fe --> cli[Semantic CLI] --> agent[Coding agent]
 ```
 
+The build and the daemon share checked facts. On a 14,500-line project, a
+`willow check` or `willow effects` right after `willow build` returns in
+0.02 s and 0.14 s, and a build after a check reuses its frontend work.
+
 ### Managing the compiler daemon
 
 `willow check` starts one local daemon per canonical query cache. Subsequent
