@@ -733,7 +733,9 @@ impl Request {
             &self.key,
         )
         .unwrap_or_else(|error| {
-            crate::query_stats::query_cache(|| format!("projection cache miss: {error}"));
+            crate::query_stats::query_cache(|| {
+                serde_json::json!({"projection_cache_miss": error.to_string()}).to_string()
+            });
             Default::default()
         })
     }
@@ -747,7 +749,9 @@ impl Request {
     ) -> Option<crate::ai::effect_cache::Prepared> {
         crate::ai::effect_cache::prepare(frontend, entry, source, project, projection)
             .map_err(|error| {
-                crate::query_stats::query_cache(|| format!("projection capture skipped: {error}"))
+                crate::query_stats::query_cache(|| {
+                    serde_json::json!({"projection_capture_skipped": error.to_string()}).to_string()
+                })
             })
             .ok()
     }
@@ -818,7 +822,9 @@ impl Request {
             Ok(())
         })();
         if let Err(error) = result {
-            crate::query_stats::query_cache(|| format!("owned summary write skipped: {error}"));
+            crate::query_stats::query_cache(|| {
+                serde_json::json!({"owned_summary_write_skipped": error.to_string()}).to_string()
+            });
         }
     }
     pub(crate) fn retire_owned_checkpoint(&self) {
@@ -862,7 +868,9 @@ impl Request {
                     snapshot,
                 )
             {
-                crate::query_stats::query_cache(|| format!("projection write skipped: {error}"));
+                crate::query_stats::query_cache(|| {
+                    serde_json::json!({"projection_write_skipped": error.to_string()}).to_string()
+                });
             }
             let effects = snapshot.and_then(|snapshot| {
                 crate::ai::effect_cache::save(
@@ -890,7 +898,9 @@ impl Request {
             replace_cache(&self.path, &bytes)
         })();
         if let Err(error) = result {
-            crate::query_stats::query_cache(|| format!("completed check write skipped: {error}"));
+            crate::query_stats::query_cache(|| {
+                serde_json::json!({"completed_check_write_skipped": error.to_string()}).to_string()
+            });
         }
     }
 }
@@ -924,7 +934,9 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("willow-completed-{name}-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
-        root
+        // Entries are observed by resolved path; macOS reaches temp through
+        // the /var symlink.
+        std::fs::canonicalize(root).unwrap()
     }
     fn request(root: &Path, map: &SourceMap) -> Request {
         Request {
@@ -957,7 +969,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn completed_check_rejects_special_configuration_at_final_validation() {
-        let root = root("configuration-swap");
+        // macOS limits socket paths to 104 bytes; the canonical temp root is long.
+        let root = root("cfg");
         let entry = root.join("main.wi");
         let lock = root.join("project.lock");
         let text = "fn main(){}";
@@ -1079,7 +1092,11 @@ mod tests {
             "fn main() {}
 ",
         );
-        let original = root.join("./main.wi").to_string_lossy().into_owned();
+        // Spelled by hand: a Windows verbatim (`\\?\`) root would drop the `.`
+        // component on join and would not resolve it when kept.
+        let separator = std::path::MAIN_SEPARATOR;
+        let plain = root.to_str().unwrap().trim_start_matches(r"\\?\");
+        let original = format!("{plain}{separator}.{separator}main.wi");
         let current = entry.to_string_lossy().into_owned();
         assert_ne!(original, current);
         map.display = Some(original.clone());

@@ -218,6 +218,9 @@ fn verification_disk_cache_both_workflows(cases: &[(&str, &str, i32)]) {
                     .env("WILLOW_QUERY_CACHE_DIR", f.0.join("cache"))
                     .env("WILLOW_QUERY_CACHE_STATS", "1")
                     .env("WILLOW_QUERY_CACHE", if clean { "0" } else { "1" })
+                    // The counters describe the persistent cache, not the
+                    // resident compiler.
+                    .env("WILLOW_COMPILER_OWNER", "0")
                     .output()
                     .unwrap();
                 assert!(
@@ -228,7 +231,9 @@ fn verification_disk_cache_both_workflows(cases: &[(&str, &str, i32)]) {
                 let stats: Vec<Value> = String::from_utf8_lossy(&out.stderr)
                     .lines()
                     .filter_map(|line| line.strip_prefix("willow-query-cache "))
-                    .map(|json| serde_json::from_str(json).unwrap())
+                    .map(|json| serde_json::from_str::<Value>(json).unwrap())
+                    // Phase reports share the channel; the counters carry `loaded`.
+                    .filter(|value| value.get("loaded").is_some())
                     .collect();
                 (String::from_utf8(out.stdout).unwrap(), stats)
             };

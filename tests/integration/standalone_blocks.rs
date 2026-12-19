@@ -468,15 +468,17 @@ fn recovery_exits_reject_inner_reference_joins_that_can_be_skipped() {
 #[test]
 fn recovery_exits_reject_inner_value_joins_that_can_be_skipped() {
     for work in [
-        "let t = spawn read(a); panic(\"stop\"); t.join();",
-        "let s = TaskScope::new(); s.add(spawn read(a)); panic(\"stop\"); s.finish().join();",
-        "let t = spawn read(a); fail(); t.join();",
-        "let t = spawn read(a); defer println(fail()); t.join();",
-        "let values = [1]; let t = spawn read(a); values[9] = 2; t.join();",
-        "let t = spawn read(a); { defer panic(\"cleanup\"); } t.join();",
+        "let t = spawn write(a); panic(\"stop\"); t.join();",
+        "let s = TaskScope::new(); s.add(spawn write(a)); panic(\"stop\"); s.finish().join();",
+        "let t = spawn write(a); fail(); t.join();",
+        "let t = spawn write(a); defer println(fail()); t.join();",
+        "let values = [1]; let t = spawn write(a); values[9] = 2; t.join();",
+        "let t = spawn write(a); { defer panic(\"cleanup\"); } t.join();",
     ] {
+        // An exclusive loan: a shared read-only array bound by `let t` would
+        // be drained by its lexical cleanup when the block exits.
         let source = format!(
-            "import std::collections::Array; fn read(a: Array<i64>) -> i64 {{ return a[0]; }} fn fail() -> i64 {{ panic(\"helper\"); }} fn main() {{ let a = [5]; {{ defer match recover() {{ Some(_) => {{}}, None => {{}} }}; {work} }} a.push(6); println(a.len()); }}"
+            "class Box {{ pub n: i64; }} fn write(b: Box) -> i64 {{ b.n = 2; return b.n; }} fn fail() -> i64 {{ panic(\"helper\"); }} fn main() {{ let a = new Box(5); {{ defer match recover() {{ Some(_) => {{}}, None => {{}} }}; {work} }} a.n = 6; println(a.n); }}"
         );
         let error = compile_error_stderr(&source);
         assert!(error.contains("E2408"), "{work}: {error}");
@@ -523,14 +525,14 @@ run_case!(
 fn recovery_exits_include_implicit_error_conversion() {
     let error = compile_error_stderr(
         r#"
-import std::collections::Array;
+class Box { pub n: i64; }
 class HighErr { pub code: i64; }
 class LowErr implements Into<HighErr> { pub code: i64; pub fn into(self) -> HighErr { panic("conversion"); } }
-fn read(a: Array<i64>) -> i64 { return a[0]; }
+fn write(b: Box) -> i64 { b.n = 2; return b.n; }
 fn main() -> Result<void, HighErr> {
-    let a = [5]; let r: Result<i64, LowErr> = Result::Err(new LowErr(1));
-    { defer match recover() { Some(_) => {}, None => {} }; let t = spawn read(a); let value = r?; t.join(); }
-    a.push(6); return Result::Ok();
+    let a = new Box(5); let r: Result<i64, LowErr> = Result::Err(new LowErr(1));
+    { defer match recover() { Some(_) => {}, None => {} }; let t = spawn write(a); let value = r?; t.join(); }
+    a.n = 6; return Result::Ok();
 }
 "#,
     );
@@ -543,14 +545,16 @@ fn early_cleanup_recovery_rejects_value_joins_after_exits() {
         for exit in ["return;", "if leave { return; }", "break;", "continue;"] {
             let (start, join) = if scoped {
                 (
-                    "let s = TaskScope::new(); s.add(spawn read(a));",
+                    "let s = TaskScope::new(); s.add(spawn write(a));",
                     "s.finish().join();",
                 )
             } else {
-                ("let t = spawn read(a);", "t.join();")
+                ("let t = spawn write(a);", "t.join();")
             };
+            // An exclusive loan: a shared read-only array bound by `let t`
+            // would be drained by its lexical cleanup on every exit.
             let body = format!(
-                "let a = [5]; let leave = true; {{ defer match recover() {{ Some(_) => {{}}, None => {{}} }}; defer panic(\"cleanup\"); {start} {exit} {join} }} a.push(6);"
+                "let a = new Box(5); let leave = true; {{ defer match recover() {{ Some(_) => {{}}, None => {{}} }}; defer panic(\"cleanup\"); {start} {exit} {join} }} a.n = 6;"
             );
             let body = if matches!(exit, "break;" | "continue;") {
                 format!("for i in 0..1 {{ {body} }}")
@@ -558,7 +562,7 @@ fn early_cleanup_recovery_rejects_value_joins_after_exits() {
                 body
             };
             let source = format!(
-                "import std::collections::Array; fn read(a: Array<i64>) -> i64 {{ return a[0]; }} fn main() {{ {body} }}"
+                "class Box {{ pub n: i64; }} fn write(b: Box) -> i64 {{ b.n = 2; return b.n; }} fn main() {{ {body} }}"
             );
             let error = compile_error_stderr(&source);
             assert!(error.contains("E2408"), "{scoped}: {exit}: {error}");

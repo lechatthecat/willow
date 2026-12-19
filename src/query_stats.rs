@@ -455,7 +455,7 @@ mod tests {
         peaks([2, 1, 1, 1]);
         assert_eq!(
             report(),
-            "[query-stats] hydrates=3 type_checkers=3 nonpreemptible_helpers=3 class_layouts=3 class_vslots=3 effect_solves=3 effect_io_solves=3 effect_inventory=0 effect_edges=0 peak_ast=2 peak_checker=2 peak_declared=1 peak_lir=1 hydrates_by_file=0:1,2:2"
+            "[query-stats] source_reads=0 source_bytes=0 declaration_records=0 analysis_bodies=0 hydrates=3 type_checkers=3 nonpreemptible_helpers=3 class_layouts=3 class_vslots=3 effect_solves=3 effect_io_solves=3 effect_inventory=0 effect_edges=0 peak_ast=2 peak_checker=2 peak_declared=1 peak_lir=1 artifact_read=0 artifact_written=0 hydrates_by_file=0:1,2:2"
         );
     }
 

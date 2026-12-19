@@ -525,16 +525,14 @@ fn assemble_function(
     for local in &mut source.locals {
         finish_local_name(&mut local.name, local.id, collisions);
     }
-    let mut function = LirFunction {
+    LirFunction {
         name: source.name,
         params: source.params.into_iter().map(Into::into).collect(),
         return_type: source.return_type,
         blocks,
         locals: source.locals,
         captures: source.captures,
-    };
-    super::static_arrays::hoist(&mut function);
-    function
+    }
 }
 
 #[allow(
@@ -556,6 +554,9 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                     };
                     *body.function = finished.remove(&child).expect("finished cleanup region");
                 }
+                // Hoisting can remove instructions, so it runs only after the
+                // cleanup bodies are attached by their recorded positions.
+                super::static_arrays::hoist(&mut function);
                 finished.insert(id, function);
             }
             FinishWork::Enter(id, mut source, inherited_collisions) => {

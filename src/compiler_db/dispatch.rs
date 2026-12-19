@@ -213,7 +213,9 @@ mod tests {
                     expected
                 );
                 assert_eq!(next.stats().recomputed, 0);
-                assert_eq!(next.stats().dependency_edges_visited, 2 * (size + 1));
+                // The edited class is outside the union's inputs, so the
+                // invalidation index never schedules it for validation.
+                assert_eq!(next.stats().dependency_edges_visited, 0);
                 let before = next.stats();
                 for _ in 0..128 {
                     next.dispatch_targets(UnitId::ENTRY, TypeId::local("Root"), "m")

@@ -221,7 +221,10 @@ fn execute(
             .take(1_048_577)
             .read_to_end(&mut bytes)?;
         anyhow::ensure!(bytes.len() <= 1_048_576, "profile exceeds 1 MiB");
-        report.with_profile(serde_json::from_slice(&bytes)?)?;
+        report.with_profile(
+            serde_json::from_slice(&bytes)?,
+            &session.snapshot().workspace_revision()?,
+        )?;
     }
     *hidden_flags = report.present(options.all, options.unknown, options.explain);
     let mut result = serde_json::to_value(report)?;

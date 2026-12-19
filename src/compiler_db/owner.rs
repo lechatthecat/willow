@@ -1327,7 +1327,8 @@ mod tests {
     #[test]
     fn owner_accepts_other_clients_during_an_unfinished_request() {
         let directory = Directory::new();
-        let owner = initialize(&directory.0).unwrap();
+        let mut owner = initialize(&directory.0).unwrap();
+        owner.registration.unbounded();
         let identity = owner.identity.clone();
         let server = std::thread::spawn(move || owner.serve());
         let mut first = acquire(&directory.0, &identity).unwrap();
@@ -1386,7 +1387,8 @@ mod tests {
     #[test]
     fn owner_incompatible_protocol_identity_cannot_run_checks_but_can_retire() {
         let directory = Directory::new();
-        let owner = initialize(&directory.0).unwrap();
+        let mut owner = initialize(&directory.0).unwrap();
+        owner.registration.unbounded();
         let endpoint: Endpoint =
             serde_json::from_reader(File::open(directory.0.join("endpoint.json")).unwrap())
                 .unwrap();

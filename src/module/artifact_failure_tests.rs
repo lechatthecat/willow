@@ -191,7 +191,11 @@ fn artifact_failure_copy_flush_names_the_source_pack() {
         pack.writer.flush().unwrap();
         // A buffered flush from the source, rather than the destination's
         // append, is the failing operation in this copy path.
-        pack.writer = BufWriter::new(File::open(source.directory.join("artifacts.pack")).unwrap());
+        // The open pack is already unlinked, so fail through another
+        // read-only handle in the source directory.
+        let read_only = source.directory.join("read-only");
+        File::create(&read_only).unwrap();
+        pack.writer = BufWriter::new(File::open(read_only).unwrap());
         pack.writer.write_all(b"pending").unwrap();
         pack.written += 7;
     }

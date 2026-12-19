@@ -9,8 +9,8 @@
 
 Add a line to one function, and `willow verify-edit` lists every function
 whose behavior changed with it: which ones now do I/O, allocate, wait or may
-panic. Nothing has to be annotated first. When something must not change, you
-can write that down, and the build fails when an edit breaks it.
+panic. Nothing has to be annotated first. Properties that must not change can
+be declared, and the build fails when an edit breaks them.
 
 Underneath, Willow is a statically typed, garbage-collected language with
 Go-style lightweight tasks, compiled to native code through
@@ -18,8 +18,6 @@ Go-style lightweight tasks, compiled to native code through
 production use.
 
 ## One line in the diff, three functions changed
-
-A small program:
 
 ```willow
 fn score(x: i64) -> i64 {
@@ -46,7 +44,7 @@ A debug print goes into `score`:
  }
 ```
 
-`verify-edit` compares the program before and after the edit:
+`willow verify-edit` compares the program before and after the edit:
 
 ```text
 $ willow verify-edit --base HEAD --entry main.wi --fail-on effect-growth
@@ -62,27 +60,26 @@ $ echo $?
 1
 ```
 
-`score` now prints, so it does I/O and allocates. `total` calls it in a loop,
-so it does too. `main` already printed, so it only gains the allocation. The
-diff never mentions `total` or `main`.
+`score` now prints, so it does I/O and allocates. `total` calls it, so it
+does too. `main` already printed, so it only gains the allocation. The diff
+does not mention `total` or `main`.
 
-Scripts and agents read the exit code:
+Exit codes:
 
 | Exit | Meaning |
 |---:|---|
 | 0 | Verification complete, no policy violations |
 | 1 | Contract or requested policy violations |
 | 2 | The command failed |
-| 3 | Evidence incomplete — never treat this as success |
+| 3 | Evidence incomplete; not a success |
 
-This is useful in any code review. It matters most when the change comes from
-a coding agent, which can run the check itself and fix the edit before a person
-looks at it.
+This helps in any code review. With a coding agent, the agent can run the
+check itself and fix the edit before a person reads it.
 
-## The same check in a parallel search
+## A larger program
 
 In a parallel chess search, the evaluation function runs on every node of
-every search task. Someone adds a debug print to it:
+every search task. A debug print goes into it:
 
 ```diff
      pub fn eval(self) -> i64 {
@@ -92,7 +89,7 @@ every search task. Someone adds a debug print to it:
      }
 ```
 
-`verify-edit` reports:
+`willow verify-edit` compares the program before and after the edit:
 
 ```text
 $ willow verify-edit --base HEAD --entry main.wi --fail-on effect-growth
@@ -109,14 +106,13 @@ $ echo $?
 1
 ```
 
-The evaluation function now does I/O and allocates, and so does everything
-that calls it, including the search tasks it spawns. Eight functions changed;
-the diff shows one.
+`eval` now does I/O and allocates, and so do its callers, including the
+spawned search tasks. The diff shows one function; eight changed.
 
-## Declare what must not change
+## Effect contracts
 
-Some properties should hold no matter who edits the code next. The evaluation
-function of the chess search above must not wait, do I/O or allocate. Say so:
+When a property must not change, declare it. The chess evaluation function
+must not wait, do I/O or allocate:
 
 ```willow
 @effects(no_block, no_io, no_alloc)
@@ -133,7 +129,7 @@ class Pos {
 }
 ```
 
-Now the same debug print doesn't compile:
+With the contract, the same debug print doesn't compile:
 
 ```text
 error[E2610]: effect contract `no_io` violated by `Pos::eval`
@@ -168,13 +164,13 @@ error[E2610]: effect contract `no_alloc` violated by `Pos::eval`
 note: certainty: compiler-proven; call chain: Pos::eval -> piece_value -> allocation
 ```
 
-Whoever edits `eval` next doesn't need to know why the rule exists. To break
-it, they have to delete the contract: a one-line change a reviewer can't miss,
-and one `verify-edit` reports as `Contract removed`. Available contracts
-include `no_block`, `no_suspend`, `no_alloc`, `no_io` and `no_panic`; see
+Removing a contract is a one-line change, and
+`verify-edit --schema v4 --protected-base COMMIT` reports it as a lost
+guarantee. Available contracts include `no_block`, `no_suspend`, `no_alloc`,
+`no_io` and `no_panic`; see
 [effect contracts](guide/concurrency.md#effect-contracts-declare-the-property-on-any-function).
 
-## The loop: ask, edit, check, verify
+## Agent workflow
 
 ```text
   declare ─▶ @effects(no_block, no_io, no_alloc)  what must stay true, in the code
@@ -188,16 +184,12 @@ include `no_block`, `no_suspend`, `no_alloc`, `no_io` and `no_panic`; see
      └────── willow verify-edit     what did this edit change? (exit 0 / 1 / 2 / 3)
 ```
 
-Ordinary compilers stop at "it compiles". Waiting inside a lock, a debug
-print that now runs on every node of a parallel search — those usually wait
-for a human reviewer, or for production. In Willow they fail the build or the
-verification, so the agent's trial-and-error loop runs to the end without a
-human in it, and the human reviews the one line that states the intent
-instead of every line that might break it.
+Violations, such as waiting inside a lock or adding I/O to a function
+declared `no_io`, are compile errors or a failing `verify-edit` exit code,
+reported with the call chain that causes them.
 
-Willow's semantic CLI runs on the same frontend and query database as
-`willow build`. What it tells an agent and what the compiler does can't
-disagree.
+The semantic CLI runs on the same frontend and query database as
+`willow build`, so its answers match what the compiler builds.
 
 **1. Ask before editing.** `willow effects` reports what a function may do,
 with a witness location for each effect:
@@ -218,11 +210,10 @@ absent states, the `no_panic` proof status, bounds and witness chains.
 states, `no_panic`, unknown-cause details and builtin paths, and includes
 non-allocating builtins. Add `--all` to either detail mode to remove evidence caps.
 
-`willow impact` lists the callers and callees an edit can reach, and
-`willow refs` finds every reference the compiler resolved — not every line
-that happens to contain the same name.
+`willow impact` lists the callers and callees an edit can reach.
+`willow refs` lists references resolved by the compiler, not text matches.
 
-**2. Edit by symbol, not by text.** `willow rename` resolves the symbol,
+**2. Edit by symbol.** `willow rename` resolves the symbol,
 prepares the edit, validates it and applies it atomically:
 
 ```sh
@@ -247,7 +238,7 @@ fn handle(balance: Mutex<i64>, ch: Channel<i64>) {
 }
 ```
 
-The compiler traces the wait back to its cause:
+The error shows the call and the wait it reaches:
 
 ```text
 error[E2604]: cannot call a waiting helper while holding a Willow lock
@@ -262,7 +253,7 @@ error[E2604]: cannot call a waiting helper while holding a Willow lock
 help: move the helper call outside the critical section
 ```
 
-The same diagnostic as an event stream, for the agent:
+The same diagnostic as NDJSON:
 
 ```sh
 willow check main.wi --format ndjson
@@ -277,7 +268,7 @@ willow check main.wi --format ndjson
  "helps":["move the helper call outside the critical section"], ...}
 ```
 
-**4. Verify the whole edit.** Before handing the change back, the agent runs
+**4. Verify the edit.** Before handing the change back, the agent runs
 `willow verify-edit --base BASE --format json` against the commit it started
 from. Effects that grew, contracts that changed and guarantees that were lost
 are reported per function. `--fail-on effect-growth` turns growth into a
@@ -307,23 +298,6 @@ willow suggest parallel main   # calls that can provably run in parallel
 ```
 
 Every command has a versioned JSON / NDJSON schema and documented exit codes.
-Agents read the schema, never the human text.
-
-## Why an agent can trust it
-
-An agent edits code it has only partly read. Willow is designed so that a
-wrong edit fails loudly instead of compiling quietly:
-
-- **The compiler follows effects through calls.** A helper that waits three
-  calls deep is still a waiting helper — including through function pointers
-  and interface methods.
-- **Unknown means no.** When an analysis can't prove something, Willow rejects
-  or reports `UNKNOWN` — it never reports "safe" or "proven" on a guess.
-- **One frontend for everything.** Queries, edits and builds share one
-  frontend and one cache.
-- **Stable machine output.** Versioned schemas, documented exit codes,
-  coverage and truncation reported with every answer, so "not found" and
-  "not checked" are never confused.
 
 ## What the compiler rejects
 
@@ -331,16 +305,14 @@ None of these need annotations.
 
 | Code | Rule |
 |---|---|
-| [E2604](guide/concurrency.md#e2604-a-lock-body-never-waits) | A `lock` body never waits, including inside the functions it calls — direct calls, function pointers, interface methods. |
+| [E2604](guide/concurrency.md#e2604-a-lock-body-never-waits) | A `lock` body never waits, including in functions it calls directly, through function pointers or through interface methods. |
 | [E2605](guide/concurrency.md#e2605-nested-locks-follow-one-acyclic-order) | Locks that could be taken in opposite orders, or taken again while held. |
 | [E2402](guide/concurrency.md#e2402-async-calls-capture-only-shareable-or-exclusively-lent-values) | A non-`Sync` value can't be lent to a spawned task, including through a field of another object. |
 | [E2408](guide/concurrency.md#concurrency-rules) | A value protected by a `Mutex` can't be stored outside its lock scope. |
 | E1706 | A local can't be lent mutably to a task while another task still borrows it. |
 | E1708 | A task holding a borrow must be joined in the block that lent it. |
 
-Both of these wait while holding a lock. Code like this usually compiles and
-then hangs at run time; Willow finds both waits, including the one hidden
-inside `audit`:
+Both functions below wait while holding a lock, `handle` through `audit`:
 
 ```willow
 fn audit(ch: Channel<i64>) { let v = ch.recv(); }
@@ -380,26 +352,6 @@ program prints which tasks wait on what and exits
 ([deadlock detection](guide/concurrency.md#runtime-channeljoin-deadlock-detection)).
 Integer overflow, division overflow and out-of-bounds access panic with a
 source location.
-
-## What's new here
-
-Willow's parts are not new on their own. Effect systems, lock-order
-checking and compiler databases all exist in research and in tools.
-What Willow changes is where they live: in an ordinary Go-style language,
-on by default, with no annotations to write — and exposed to agents as an API.
-
-- **Effects are inferred, then followed through every call.** You never
-  write `async`, effect rows or `throws`. The compiler still knows which
-  functions may wait, allocate or panic, and points at the line that
-  causes it, however deep it is.
-- **Edits are judged by what they change.** `verify-edit` compares effects
-  and contracts between two revisions, function by function.
-- **Tasks can borrow your locals.** Pass `&x` to a spawned task the way
-  you'd pass it to a function. The compiler makes sure the task is joined
-  before `x` goes out of scope, and that no two tasks write to it at once.
-- **Proofs fail with an input.** When a `@verified` contract can't be
-  proved, Z3's counterexample is in the error, so an agent can fix the code
-  on the next try.
 
 ## Lend locals to tasks
 
@@ -444,8 +396,7 @@ with E1708. See the
 
 Mark a function `@verified` and its contract is proved at compile time, with
 Z3. `@effects(no_panic)` also proves that no overflow, division or bounds check
-can fail. When a proof fails, the error carries a concrete counterexample —
-exactly what an agent needs to fix the code on the next try.
+can fail. A failed proof reports a counterexample.
 
 Install Z3 with `python -m pip install z3-solver==4.15.4.0`; put `z3` on `PATH` or set `WILLOW_Z3` to its executable path.
 
@@ -470,7 +421,7 @@ fn lower_bound(a: FrozenArray<i64>, key: i64) -> i64
 }
 ```
 
-Write the midpoint the textbook way, `(lo + hi) / 2`, and the proof fails:
+With `let mid = (lo + hi) / 2;`:
 
 ```text
 error[E2630]: @verified `lower_bound`: COUNTEREXAMPLE: body safety and termination: sat;
@@ -481,9 +432,7 @@ candidate inputs a = [8, 8, 8, …, 8, … (length = 4611686018427402585)]; key 
    |                    ^^^^^^^ failed overflow safety
 ```
 
-This is the overflow that sat in the JDK's `Arrays.binarySearch` for nine
-years. Write `lo = mid` instead of `lo = mid + 1`, and the loop can stop
-making progress — Z3 finds an input where it does:
+With `lo = mid` instead of `lo = mid + 1`:
 
 ```text
 error[E2630]: @verified `lower_bound`: COUNTEREXAMPLE: body safety and termination: sat;
@@ -499,10 +448,9 @@ clamping and range properties, and quantified facts over frozen arrays such as
 "no element is larger than the result", with `forall(0, a.len(), |k| ...)` in
 `requires` and loop invariants.
 
-Loops take `invariant` and `variant`. Outside the supported fragment —
-recursion, mutable arrays in contracts, calls to functions that aren't `@pure`
-— the result is `UNKNOWN` and the build fails. A proof is never accepted on
-partial evidence. See
+Loops take `invariant` and `variant`. Outside the supported fragment
+(recursion, mutable arrays in contracts, calls to functions that aren't
+`@pure`), the result is `UNKNOWN` and the build fails. See
 [`@verified`](guide/concurrency.md#verified-prove-a-contract-with-z3), and
 [`contract_repair.wi`](example/contract_repair.wi) for a small exercise in
 fixing a function from its counterexample.
@@ -576,7 +524,7 @@ willow --version
 willow init hello
 cd hello
 willow run
-willow agent sync    # teach your coding agent the semantic CLI
+willow agent sync    # write agent instructions to AGENTS.md / CLAUDE.md
 ```
 
 To build from source (Rust 1.96+):
@@ -660,6 +608,10 @@ flowchart TD
     fe --> cg[Code generation] --> bin[Native binary]
     fe --> cli[Semantic CLI] --> agent[Coding agent]
 ```
+
+The build and the daemon share checked facts. On a 14,500-line project, a
+`willow check` or `willow effects` right after `willow build` returns in
+0.02 s and 0.14 s, and a build after a check reuses its frontend work.
 
 ### Managing the compiler daemon
 

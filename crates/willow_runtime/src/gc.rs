@@ -2127,6 +2127,7 @@ static STATIC_DATA: std::sync::OnceLock<StaticData> = std::sync::OnceLock::new()
 /// `starts` has ceil(length / 64) bytes and marks exactly the aligned payload
 /// starts in `base[0..length]`; each marked object has only static descendants.
 #[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
 pub unsafe extern "C" fn willow_gc_register_static_data(
     base: *const u8,
     length: i64,

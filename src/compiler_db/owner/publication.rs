@@ -143,8 +143,14 @@ impl Publication {
             });
             Ok(plan.map(|p| *p))
         };
+        // Report a failed prepare like a failed publish, so every attempt
+        // against a live owner leaves exactly one outcome in the stats.
+        let plan = start().unwrap_or_else(|error| {
+            crate::query_stats::query_cache(|| format!("publication skipped: {error:#}"));
+            None
+        });
         Some(Self {
-            plan: start().ok().flatten(),
+            plan,
             endpoint,
             identity,
         })

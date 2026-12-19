@@ -392,11 +392,21 @@ fn recovery_exits_limit_value_loan_completion() {
         "let a = [5]; { defer { let info = recover(); } let t = spawn take(a); let n = [1][9]; t.join(); } a.push(6);",
         "let a = [5]; { defer { let info = recover(); } let t = spawn take(a); defer println(plain().len()); t.join(); } a.push(6);",
     ] {
-        let found = errors(body);
-        assert!(
-            found.iter().any(|d| d.code == ErrorCode::E2408),
-            "{body}: {found:?}"
-        );
+        for shared in [false, true] {
+            // A read-only array with Sync elements bound by `let t = spawn`
+            // is a shared reader: its lexical cleanup drains the task when
+            // the block exits, on every path. Other loans need the join.
+            let body = exclusive_loan(body, shared);
+            let found = errors(&body);
+            if shared && body.contains("let t = spawn") {
+                assert!(found.is_empty(), "{body}: {found:?}");
+            } else {
+                assert!(
+                    found.iter().any(|d| d.code == ErrorCode::E2408),
+                    "{body}: {found:?}"
+                );
+            }
+        }
     }
     for body in [
         "let a = [5]; { defer { let info = recover(); } let t = spawn take(a); t.join(); panic(\"stop\"); } a.push(6);",
@@ -404,9 +414,22 @@ fn recovery_exits_limit_value_loan_completion() {
         "let a = [5]; let t = spawn take(a); { defer { let info = recover(); } panic(\"stop\"); } t.join(); a.push(6);",
         "let a = [5]; let s = TaskScope::new(); s.add(spawn take(a)); { defer { let info = recover(); } panic(\"stop\"); } s.finish().join(); a.push(6);",
     ] {
-        let found = errors(body);
-        assert!(found.is_empty(), "{body}: {found:?}");
+        for shared in [false, true] {
+            let body = exclusive_loan(body, shared);
+            let found = errors(&body);
+            assert!(found.is_empty(), "{body}: {found:?}");
+        }
     }
+}
+
+/// Rewrites a shared-reader body into an exclusive loan of a mutable object.
+fn exclusive_loan(body: &str, shared: bool) -> String {
+    if shared {
+        return body.to_owned();
+    }
+    body.replace("let a = [5];", "let a = new Box(5);")
+        .replace("take(a)", "boxed(a)")
+        .replace("a.push(6);", "a.n = 6;")
 }
 
 #[test]
@@ -435,14 +458,18 @@ fn early_cleanup_recovery_limits_value_joins_at_each_exit() {
                 } else {
                     body
                 };
-                let found = errors(&body);
-                if complete_first {
-                    assert!(found.is_empty(), "{body}: {found:?}");
-                } else {
-                    assert!(
-                        found.iter().any(|d| d.code == ErrorCode::E2408),
-                        "{body}: {found:?}"
-                    );
+                for shared in [false, true] {
+                    let body = exclusive_loan(&body, shared);
+                    let found = errors(&body);
+                    // Shared-reader cleanup drains at block exit on every path.
+                    if complete_first || (shared && !scoped) {
+                        assert!(found.is_empty(), "{body}: {found:?}");
+                    } else {
+                        assert!(
+                            found.iter().any(|d| d.code == ErrorCode::E2408),
+                            "{body}: {found:?}"
+                        );
+                    }
                 }
             }
         }

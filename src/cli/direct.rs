@@ -457,7 +457,10 @@ impl Options {
                 .extended
                 .as_mut()
                 .context("profile requires extended facts")?;
-            extended.with_profile(serde_json::from_slice(&std::fs::read(path)?)?)?;
+            extended.with_profile(
+                serde_json::from_slice(&std::fs::read(path)?)?,
+                session.session.revision(),
+            )?;
             report.present(self.all);
         }
         if matches!(self.command, DirectCommand::Effects | DirectCommand::Impact)
