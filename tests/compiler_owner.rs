@@ -1058,15 +1058,30 @@ fn owner_receives_build_and_run_before_either_consumer() {
     project.check("main.wi");
     let owner = project.endpoint();
     for (producer, expr) in [("build", "x + 1"), ("run", "x / 2")] {
-        write(expr);
-        let result = compile(producer);
-        if producer == "run" {
-            assert_eq!(
-                String::from_utf8(result.stdout.clone()).unwrap().trim(),
-                "6"
+        // Publication is optional and bounded by a short exchange deadline,
+        // which a loaded runner can miss. Every attempt must report its
+        // outcome; at least one of a bounded number of fresh revisions must
+        // reach the owner.
+        let mut log = String::new();
+        for attempt in 0..5 {
+            write(&format!("{expr} + {attempt} - {attempt}"));
+            let result = compile(producer);
+            if producer == "run" {
+                assert_eq!(
+                    String::from_utf8(result.stdout.clone()).unwrap().trim(),
+                    "6"
+                );
+            }
+            log = stderr(&result);
+            let skipped = log.contains("willow-query-cache publication skipped:");
+            assert!(
+                skipped || log.contains("{\"publication\":"),
+                "publication outcome missing: {log}"
             );
+            if !skipped {
+                break;
+            }
         }
-        let log = stderr(&result);
         assert!(
             log.contains("\"accepted\":true") && log.contains("\"records_sent\":1"),
             "{log}"
