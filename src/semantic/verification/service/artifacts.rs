@@ -26,11 +26,22 @@ pub(super) struct Files {
     scratch: Scratch,
     hash: Sha256,
 }
+fn not_a_directory() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotADirectory,
+        "verification artifact path is not a directory",
+    )
+}
 impl Files {
     pub(super) fn new(dir: &Path) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        if !dir.try_exists()? {
-            fs::create_dir_all(dir)?;
+        match fs::metadata(dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            // Reported directly: the OS error for creating inside a file
+            // differs per platform and names no cause.
+            Ok(_) => return Err(not_a_directory()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir_all(dir)?,
+            Err(e) => return Err(e),
         }
         let scratch = loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);

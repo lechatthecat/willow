@@ -402,9 +402,7 @@ fn verification_artifact_write_failure_is_explicit() {
     let path =
         std::env::temp_dir().join(format!("willow-verification-file-{}", std::process::id()));
     std::fs::write(&path, "not a directory").unwrap();
-    let expected = std::fs::create_dir_all(path.join("child"))
-        .unwrap_err()
-        .to_string();
+    let expected = "verification artifact path is not a directory";
     let program = parse("@pure @verified fn f()->i64 {return 1;}");
     let options = Options {
         artifacts: Some(path.clone()),
@@ -421,10 +419,7 @@ fn verification_artifact_write_failure_is_explicit() {
     );
     let direct = verify(&program, &options, false);
     std::fs::remove_file(path).unwrap();
-    assert_eq!(
-        verification.artifact_error.as_deref(),
-        Some(expected.as_str())
-    );
+    assert_eq!(verification.artifact_error.as_deref(), Some(expected));
     assert_eq!(direct.artifact_error, verification.artifact_error);
     let [diagnostic] = diagnostics.as_slice() else {
         panic!("expected one artifact diagnostic, got {diagnostics:?}")
