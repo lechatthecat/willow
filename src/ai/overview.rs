@@ -78,6 +78,71 @@ pub struct Overview {
     #[serde(skip)]
     pub symbol_visits: usize,
 }
+/// One immutable declaration projection per checked revision. It contains no
+/// request options, truncated results, serialized output, or query history.
+pub(super) struct Index {
+    files: Vec<File>,
+    symbol_visits: usize,
+}
+fn project_source_paths(session: &DirectSession) -> impl Iterator<Item = &String> {
+    let snapshot = session.snapshot();
+    let root_package = snapshot
+        .semantic
+        .modules
+        .first()
+        .map(|module| &module.identity.package);
+    let project_paths: HashSet<_> = snapshot
+        .semantic
+        .modules
+        .iter()
+        .filter(|module| Some(&module.identity.package) == root_package)
+        .map(|module| module.path.as_str())
+        .collect();
+    snapshot
+        .sources
+        .keys()
+        .filter(move |path| root_package.is_none() || project_paths.contains(path.as_str()))
+}
+impl Index {
+    fn build(session: &DirectSession) -> Self {
+        let mut full = Overview::project_uncached(
+            session,
+            Path::new(session.workspace()),
+            1,
+            HARD_LIMIT,
+            None,
+            true,
+            true,
+        );
+        // Keep filesystem identity separate from display spelling, including
+        // Windows verbatim paths and literal backslashes in Unix filenames.
+        // Cached File.path is raw; only request projection renders its spelling.
+        for (file, path) in full.files.iter_mut().zip(project_source_paths(session)) {
+            file.path.clone_from(path);
+        }
+        Self {
+            files: full.files,
+            symbol_visits: full.symbol_visits,
+        }
+    }
+}
+impl Entry {
+    fn header(&self) -> Self {
+        Self {
+            is_default: self.is_default,
+            name: self.name.clone(),
+            kind: self.kind.clone(),
+            selector: self.selector.clone(),
+            is_async: self.is_async,
+            type_params: self.type_params.clone(),
+            extends: self.extends.clone(),
+            implements: self.implements.clone(),
+            type_display: self.type_display.clone(),
+            member_count: self.member_count,
+            members: Vec::new(),
+        }
+    }
+}
 impl Overview {
     pub fn empty(target: String, depth: u8, max_chars: usize, errors: usize) -> Self {
         Self {
@@ -105,6 +170,115 @@ impl Overview {
         kind: Option<&str>,
         absolute: bool,
     ) -> Self {
+        let fresh = session.overview.get().is_none();
+        let index = session.overview.get_or_init(|| Index::build(session));
+        let display = |path: &Path| {
+            let path = if absolute {
+                path
+            } else {
+                path.strip_prefix(session.workspace()).unwrap_or(path)
+            };
+            if path.as_os_str().is_empty() {
+                ".".into()
+            } else {
+                path.to_string_lossy().replace('\\', "/")
+            }
+        };
+        let mut output = Self::empty(display(target), depth, max_chars, 0);
+        if fresh {
+            output.symbol_visits = index.symbol_visits;
+        }
+        let directory = target.is_dir();
+        let kind = kind.map(SymbolKind::from);
+        for source in &index.files {
+            let path = Path::new(&source.path);
+            if if directory {
+                !path.starts_with(target)
+            } else {
+                path != target
+            } {
+                continue;
+            }
+            let mut file = File {
+                path: display(path),
+                module: source.module.clone(),
+                symbols: Vec::new(),
+                counts: Counts::default(),
+            };
+            if kind.is_none() {
+                file.counts = source.counts.clone();
+                output.symbol_visits += source.counts.top_level_symbols;
+                file.symbols = if depth == 1 {
+                    output.symbol_visits += source.counts.members;
+                    source.symbols.clone()
+                } else {
+                    source.symbols.iter().map(Entry::header).collect()
+                };
+            } else {
+                for symbol in &source.symbols {
+                    output.symbol_visits += 1;
+                    let members: Vec<_> = symbol
+                        .members
+                        .iter()
+                        .filter(|member| kind.as_ref().is_none_or(|kind| member.kind == *kind))
+                        .collect();
+                    output.symbol_visits += symbol.members.len();
+                    if kind
+                        .as_ref()
+                        .is_some_and(|kind| symbol.kind != *kind && members.is_empty())
+                    {
+                        continue;
+                    }
+                    let mut projected = symbol.header();
+                    if projected.member_count.is_some() {
+                        projected.member_count = Some(members.len());
+                    }
+                    file.counts.top_level_symbols += 1;
+                    *file.counts.kinds.entry(symbol.kind.clone()).or_default() += 1;
+                    file.counts.members += members.len();
+                    for member in members {
+                        *file.counts.kinds.entry(member.kind.clone()).or_default() += 1;
+                        if depth == 1 {
+                            projected.members.push(member.clone());
+                        }
+                    }
+                    file.symbols.push(projected);
+                }
+            }
+            file.counts.files = 1;
+            file.counts.hidden_members = if depth == 0 { file.counts.members } else { 0 };
+            output.counts.files += 1;
+            output.counts.top_level_symbols += file.counts.top_level_symbols;
+            output.counts.members += file.counts.members;
+            output.counts.hidden_members += file.counts.hidden_members;
+            for (kind, count) in &file.counts.kinds {
+                *output.counts.kinds.entry(kind.clone()).or_default() += count;
+            }
+            output.files.push(file);
+        }
+        output
+    }
+    /// Single-use projection for an invoking-process query. Resident callers
+    /// use `project` to retain declaration preparation across requests.
+    pub fn project_once(
+        session: &DirectSession,
+        target: &Path,
+        depth: u8,
+        max_chars: usize,
+        kind: Option<&str>,
+        absolute: bool,
+    ) -> Self {
+        Self::project_uncached(session, target, depth, max_chars, kind, absolute, false)
+    }
+    fn project_uncached(
+        session: &DirectSession,
+        target: &Path,
+        depth: u8,
+        max_chars: usize,
+        kind: Option<&str>,
+        absolute: bool,
+        all_sources: bool,
+    ) -> Self {
         let kind = kind.map(SymbolKind::from);
         let snapshot = session.snapshot();
         let display = |path: &Path| {
@@ -121,33 +295,15 @@ impl Overview {
         };
         let mut output = Self::empty(display(target), depth, max_chars, 0);
         let directory = target.is_dir();
-        let root_package = snapshot
-            .semantic
-            .modules
-            .first()
-            .map(|m| &m.identity.package);
-        let project_paths: HashSet<_> = snapshot
-            .semantic
-            .modules
-            .iter()
-            .filter(|m| Some(&m.identity.package) == root_package)
-            .map(|m| m.path.as_str())
-            .collect();
-        let paths: Vec<_> = snapshot
-            .sources
-            .keys()
-            .filter(|p| {
-                if root_package.is_some() && !project_paths.contains(p.as_str()) {
-                    return false;
-                }
-                let p = Path::new(p);
-                if directory {
-                    p.starts_with(target)
+        let paths = project_source_paths(session).filter(|path| {
+            let path = Path::new(path);
+            all_sources
+                || if directory {
+                    path.starts_with(target)
                 } else {
-                    p == target
+                    path == target
                 }
-            })
-            .collect();
+        });
         let mut files = HashMap::new();
         for path in paths {
             files.insert(path.as_str(), output.files.len());
@@ -271,15 +427,19 @@ impl Overview {
         output
     }
     /// Each failed attempt owns only a bounded buffer, dropped before retrying.
-    pub fn render(mut self, format: &str, all: bool) -> anyhow::Result<String> {
+    pub fn write(mut self, format: &str, all: bool, output: &mut impl Write) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(format, "human" | "json" | "ndjson"),
             "invalid overview format"
         );
-        let limit = if all { usize::MAX } else { self.max_chars };
+        let limit = if all {
+            HARD_LIMIT
+        } else {
+            self.max_chars.min(HARD_LIMIT)
+        };
         loop {
-            if let Ok(text) = self.attempt(format, limit) {
-                return Ok(text);
+            if self.fits(format, limit) {
+                return self.emit(format, output).map_err(Into::into);
             }
             self.truncated = true;
             self.hint = Some(if self.root_errors > 0 {
@@ -311,24 +471,34 @@ impl Overview {
                     // This indivisible metadata may exceed an impossibly small soft budget.
                     self.files.clear();
                     self.fallback = "counts-only";
-                    return self.attempt(format, usize::MAX).map_err(Into::into);
+                    return self.emit(format, output).map_err(Into::into);
                 }
             }
         }
     }
-    fn attempt(&self, format: &str, limit: usize) -> io::Result<String> {
-        let mut writer = BoundedWriter {
-            output: Vec::new(),
-            chars: 0,
-            limit,
-        };
+    pub fn render(self, format: &str, all: bool) -> anyhow::Result<String> {
+        let mut bytes = Vec::new();
+        self.write(format, all, &mut bytes)?;
+        Ok(String::from_utf8(bytes)?)
+    }
+    fn fits(&self, format: &str, limit: usize) -> bool {
+        self.emit(
+            format,
+            &mut Budget {
+                chars: 0,
+                bytes: 0,
+                limit,
+            },
+        )
+        .is_ok()
+    }
+    fn emit(&self, format: &str, writer: &mut impl Write) -> io::Result<()> {
         if format == "human" {
-            self.human(&mut writer)?;
+            self.human(writer)
         } else {
-            serde_json::to_writer(&mut writer, self).map_err(io::Error::other)?;
-            writer.write_all(b"\n")?;
+            serde_json::to_writer(&mut *writer, self).map_err(io::Error::other)?;
+            writer.write_all(b"\n")
         }
-        String::from_utf8(writer.output).map_err(io::Error::other)
     }
     fn human(&self, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "overview {}: {}", self.target, self.status)?;
@@ -376,7 +546,13 @@ fn is_top(s: &Symbol) -> bool {
             | SymbolKind::Interface
     )
 }
+#[cfg(test)]
+thread_local! {
+    static ENTRY_RENDERINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn entry(session: &DirectSession, symbol: &Symbol) -> Entry {
+    #[cfg(test)]
+    ENTRY_RENDERINGS.set(ENTRY_RENDERINGS.get() + 1);
     let render = |ty: &crate::parser::ast::Type| {
         session
             .session
@@ -461,21 +637,20 @@ fn radix_source_order(items: &mut Vec<(usize, &Symbol)>) -> usize {
     }
     visits
 }
-struct BoundedWriter {
-    output: Vec<u8>,
+struct Budget {
     chars: usize,
+    bytes: usize,
     limit: usize,
 }
-impl Write for BoundedWriter {
+impl Write for Budget {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        // Count UTF-8 leading bytes; serde may split writes at arbitrary boundaries.
-        let chars = bytes.iter().filter(|&&b| b & 0xc0 != 0x80).count();
-        if self.output.len().saturating_add(bytes.len()) > HARD_LIMIT
+        let chars = bytes.iter().filter(|b| (**b & 0xc0) != 0x80).count();
+        if self.bytes.saturating_add(bytes.len()) > HARD_LIMIT
             || self.chars.saturating_add(chars) > self.limit
         {
             return Err(io::Error::other("overview budget exceeded"));
         }
-        self.output.extend_from_slice(bytes);
+        self.bytes += bytes.len();
         self.chars += chars;
         Ok(bytes.len())
     }
@@ -535,6 +710,123 @@ mod tests {
         DirectSession::new(snapshot).unwrap()
     }
     #[test]
+    fn resident_overview_reuses_declaration_projection_across_options() {
+        for n in [8, 32, 128] {
+            for members in [false, true] {
+                let mut session = session(n, 1);
+                if members {
+                    for (i, symbol) in session
+                        .session
+                        .snapshot
+                        .semantic
+                        .symbols
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        symbol.kind = if i % 4 == 0 { "class" } else { "field" }.into();
+                        symbol.name = if i % 4 == 0 {
+                            format!("Owner{}", i / 4)
+                        } else {
+                            format!("field{}", i % 4)
+                        };
+                        symbol.source_name = Some(if i % 4 == 0 {
+                            symbol.name.clone()
+                        } else {
+                            format!("Owner{}::{}", i / 4, symbol.name)
+                        });
+                        symbol.location.as_mut().unwrap().start = i * 10;
+                        symbol.location.as_mut().unwrap().end = i * 10 + 1;
+                    }
+                }
+                let target = std::env::temp_dir().join("overview-0.wi");
+                ENTRY_RENDERINGS.set(0);
+                let first = Overview::project(&session, &target, 1, 12000, None, false);
+                assert_eq!(ENTRY_RENDERINGS.get(), n);
+                assert!(first.symbol_visits >= n);
+                let original = session.overview.get().unwrap() as *const Index;
+                for depth in [0, 1] {
+                    for kind in [None, Some("function"), Some("class"), Some("field")] {
+                        for absolute in [false, true] {
+                            for cap in [1, 120, 12000] {
+                                for format in ["human", "json", "ndjson"] {
+                                    for all in [false, true] {
+                                        let expected = Overview::project_once(
+                                            &session, &target, depth, cap, kind, absolute,
+                                        )
+                                        .render(format, all)
+                                        .unwrap();
+                                        ENTRY_RENDERINGS.set(0);
+                                        let warm = Overview::project(
+                                            &session, &target, depth, cap, kind, absolute,
+                                        );
+                                        assert_eq!(
+                                            ENTRY_RENDERINGS.get(),
+                                            0,
+                                            "resident queries do not re-render declaration types"
+                                        );
+                                        assert_eq!(
+                                            warm.symbol_visits,
+                                            if members && depth == 0 && kind.is_none() {
+                                                n / 4
+                                            } else {
+                                                n
+                                            }
+                                        );
+                                        assert_eq!(
+                                            warm.render(format, all).unwrap(),
+                                            expected,
+                                            "n={n} members={members} depth={depth} kind={kind:?} absolute={absolute} cap={cap} format={format} all={all}"
+                                        );
+                                        assert_eq!(
+                                            session.overview.get().unwrap() as *const Index,
+                                            original
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resident_overview_matches_native_paths_before_display_normalization() {
+        let mut session = session(1, 1);
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        // On Windows canonicalize supplies its native verbatim prefix; on
+        // Unix the literal backslash is a valid filename character.
+        let target = root.join(if cfg!(windows) {
+            "overview-native.wi"
+        } else {
+            "overview\\native.wi"
+        });
+        let raw = target.to_string_lossy().into_owned();
+        let snapshot = &mut session.session.snapshot;
+        snapshot.workspace = root.to_string_lossy().into_owned();
+        snapshot.sources.clear();
+        snapshot.sources.insert(raw.clone(), String::new());
+        snapshot.semantic.symbols[0].location.as_mut().unwrap().path = raw.clone();
+        for selected in [&target, &root] {
+            for absolute in [false, true] {
+                for format in ["human", "json", "ndjson"] {
+                    let cached = Overview::project(&session, selected, 1, 12000, None, absolute);
+                    assert_eq!(cached.counts.files, 1);
+                    assert_eq!(cached.counts.top_level_symbols, 1);
+                    assert_eq!(
+                        cached.render(format, false).unwrap(),
+                        Overview::project_once(&session, selected, 1, 12000, None, absolute)
+                            .render(format, false)
+                            .unwrap()
+                    );
+                }
+            }
+        }
+        assert_eq!(session.overview.get().unwrap().files[0].path, raw);
+    }
+
+    #[test]
     fn projection_scales_linearly_across_files_and_declarations() {
         for n in [100, 1000, 10000] {
             for files in [1, 10, 100] {
@@ -544,7 +836,7 @@ mod tests {
                 } else {
                     std::env::temp_dir()
                 };
-                let result = Overview::project(&session, &target, 1, 12000, None, false);
+                let result = Overview::project_once(&session, &target, 1, 12000, None, false);
                 assert_eq!(result.counts.top_level_symbols, n);
                 assert_eq!(
                     result.symbol_visits,
@@ -595,7 +887,7 @@ mod tests {
                         ordinal += 1;
                     }
                 }
-                let result = Overview::project(
+                let result = Overview::project_once(
                     &s,
                     &std::env::temp_dir().join("overview-0.wi"),
                     1,
@@ -620,15 +912,15 @@ mod tests {
     }
     #[test]
     fn bounded_writer_counts_unicode_and_includes_final_newline() {
-        let mut writer = BoundedWriter {
-            output: vec![],
+        let mut writer = Budget {
+            bytes: 0,
             chars: 0,
             limit: 3,
         };
         writer.write_all("日本".as_bytes()).unwrap();
         writer.write_all(b"\n").unwrap();
         assert!(writer.write_all(b"x").is_err());
-        assert_eq!(writer.output.len(), 7);
+        assert_eq!(writer.bytes, 7);
     }
     #[test]
     fn all_obeys_hard_limit_and_keeps_complete_json() {
@@ -637,7 +929,7 @@ mod tests {
             sym.name.push_str(&"long".repeat(100));
         }
         for format in ["json", "ndjson", "human"] {
-            let result = Overview::project(
+            let result = Overview::project_once(
                 &s,
                 &std::env::temp_dir().join("overview-0.wi"),
                 1,
@@ -666,7 +958,7 @@ mod tests {
         let mut builtin = s.session.snapshot.semantic.symbols[0].clone();
         builtin.location = None;
         s.session.snapshot.semantic.symbols.push(builtin);
-        let result = Overview::project(
+        let result = Overview::project_once(
             &s,
             &std::env::temp_dir().join("overview-0.wi"),
             1,
@@ -688,7 +980,7 @@ mod tests {
             Type::Generic("Channel".into(), vec![Type::I64]),
         ] {
             s.session.snapshot.semantic.symbols[0].ty = Some(ty);
-            let result = Overview::project(
+            let result = Overview::project_once(
                 &s,
                 &std::env::temp_dir().join("overview-0.wi"),
                 1,
@@ -738,7 +1030,7 @@ mod path_tests {
             });
             snapshot.revision = snapshot.digest().unwrap();
             let session = DirectSession::new(snapshot).unwrap();
-            let overview = Overview::project(&session, Path::new(path), 1, 12000, None, false);
+            let overview = Overview::project_once(&session, Path::new(path), 1, 12000, None, false);
             assert_eq!(overview.files[0].symbols[0].name, "計算");
             assert_eq!(overview.files[0].path, path.replace('\\', "/"));
             let text = overview.render("json", false).unwrap();

@@ -1,6 +1,7 @@
 //! Opt-in, compiler-owned impact facts. No backend or runtime dependency.
 use crate::parser::ast::ExprKind;
 pub(crate) mod assumptions;
+pub use assumptions::{AssumedEffect, AssumptionKind, AssumptionLocation};
 mod diff;
 pub mod direct;
 mod dispatch;

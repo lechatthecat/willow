@@ -258,6 +258,17 @@ fn span_key(location: &Location) -> (&str, usize, usize) {
 
 pub(super) fn report(report: &Report, explain: bool, show_id: bool) -> Vec<String> {
     let mut lines = Vec::new();
+    visit_report(report, explain, show_id, |line| lines.push(line));
+    lines
+}
+
+/// Visit complete human rows without retaining the rendered report.
+pub fn visit_report(report: &Report, explain: bool, show_id: bool, mut emit: impl FnMut(String)) {
+    let emitted = std::cell::Cell::new(false);
+    let mut line = |text| {
+        emitted.set(true);
+        emit(text);
+    };
     let mut pairs = std::collections::HashSet::new();
     let mut covered = std::collections::HashSet::new();
     if let Some(extended) = &report.extended {
@@ -277,7 +288,7 @@ pub(super) fn report(report: &Report, explain: bool, show_id: bool) -> Vec<Strin
             } else {
                 String::new()
             };
-            lines.push(single_line(&format!(
+            line(single_line(&format!(
                 "{locations}: {}{id} — {}{}{}{}",
                 verdict(candidate.rewrite_safety),
                 obligation(&candidate.obligations),
@@ -335,7 +346,7 @@ pub(super) fn report(report: &Report, explain: bool, show_id: bool) -> Vec<Strin
                         )
                     },
                 );
-                lines.push(single_line(&format!(
+                line(single_line(&format!(
                     "{}: {status} — {text}{}",
                     at(location),
                     if explain {
@@ -387,7 +398,7 @@ pub(super) fn report(report: &Report, explain: bool, show_id: bool) -> Vec<Strin
                     } else {
                         String::new()
                     };
-                    lines.push(single_line(&format!(
+                    line(single_line(&format!(
                         "{locations}: {status}{id} — {text}; analysis only; no prepared edit{}",
                         if explain {
                             reason_detail(&group.reasons, &report.assumptions)
@@ -399,8 +410,8 @@ pub(super) fn report(report: &Report, explain: bool, show_id: bool) -> Vec<Strin
             }
         }
     }
-    if lines.is_empty() {
-        lines.push("No parallel candidates.".into());
+    if !emitted.get() {
+        line("No parallel candidates.".into());
     }
     if report.coverage.truncated
         || report
@@ -408,9 +419,8 @@ pub(super) fn report(report: &Report, explain: bool, show_id: bool) -> Vec<Strin
             .as_ref()
             .is_some_and(|e| e.coverage.truncated)
     {
-        lines.push("More results available; use --all.".into());
+        line("More results available; use --all.".into());
     }
-    lines
 }
 
 #[cfg(test)]

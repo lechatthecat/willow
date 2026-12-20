@@ -30,11 +30,12 @@ mod publication;
 use super::resident::transfer;
 pub(crate) use publication::Publication;
 mod memory;
+pub mod semantic;
 pub use lifecycle::stop_daemons;
 
 pub const COMMAND: &str = "--internal-compiler-owner";
 use crate::semantic::verification::service;
-const PROTOCOL: u32 = 16;
+const PROTOCOL: u32 = 17;
 const ELECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -55,6 +56,7 @@ struct Hello {
 #[derive(Serialize, Deserialize)]
 enum Request {
     Check(Box<Check>),
+    Semantic(Box<semantic::Request>),
     Effects(Box<Effects>),
     Shutdown,
     Prepare(String),
@@ -123,6 +125,13 @@ enum Reply {
         compatible: bool,
     },
     LocalDriver,
+    SemanticReady,
+    SemanticOutput {
+        error: bool,
+        #[serde(with = "semantic::bytes")]
+        bytes: Vec<u8>,
+    },
+    SemanticDone(i32),
     Prepared(Option<Box<transfer::Plan>>),
     Ready(String),
     Published {
@@ -162,8 +171,11 @@ fn write_frame(writer: &mut impl Write, value: &impl Serialize) -> io::Result<()
     // summary closure or diagnostic source. No arbitrary source-size ceiling.
     let mut length = Length(0);
     ciborium::into_writer(value, &mut length).map_err(io::Error::other)?;
-    writer.write_all(&length.0.to_be_bytes())?;
-    let mut buffered = io::BufWriter::with_capacity(length.0.min(64 * 1024) as usize, writer);
+    // Keep the header with small frames instead of issuing a separate TCP send
+    // for every streamed output chunk. Large frames retain the bounded buffer.
+    let capacity = length.0.saturating_add(8).min(64 * 1024) as usize;
+    let mut buffered = io::BufWriter::with_capacity(capacity, writer);
+    buffered.write_all(&length.0.to_be_bytes())?;
     ciborium::into_writer(value, &mut buffered).map_err(io::Error::other)?;
     buffered.flush()
 }
@@ -343,7 +355,7 @@ fn connect(endpoint: &Endpoint, identity: &str) -> Result<(TcpStream, bool)> {
         endpoint.address.ip().is_loopback(),
         "compiler owner endpoint is not local"
     );
-    let mut stream = TcpStream::connect_timeout(&endpoint.address, Duration::from_secs(5))?;
+    let mut stream = TcpStream::connect_timeout(&endpoint.address, ELECTION_TIMEOUT)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(ELECTION_TIMEOUT))?;
     stream.set_write_timeout(Some(ELECTION_TIMEOUT))?;
@@ -630,7 +642,16 @@ fn receive(
     entry: Option<&str>,
     config: service::Config,
 ) -> io::Result<(Pending, Reply)> {
-    let mut client = service::Client::new(config);
+    receive_with_client(stream, entry, &mut service::Client::new(config))
+}
+
+// A streamed semantic response yields many output frames. Its verification
+// nonce, sequence and solver session belong to the entire request, not a frame.
+fn receive_with_client(
+    stream: &mut TcpStream,
+    entry: Option<&str>,
+    client: &mut service::Client,
+) -> io::Result<(Pending, Reply)> {
     let mut pending = Pending::default();
     loop {
         let reply = if let Some(end) = client.deadline() {
@@ -961,6 +982,7 @@ impl Owner {
             }
         });
         let mut revision = CheckingRevision::default();
+        let mut semantic_cache = crate::SemanticCache::default();
         let mut since = std::time::Instant::now();
         loop {
             let remaining = idle.saturating_sub(since.elapsed());
@@ -980,7 +1002,13 @@ impl Owner {
                     }
                 };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.handle(&mut stream, &mut revision, compatible, end)
+                self.handle(
+                    &mut stream,
+                    &mut revision,
+                    &mut semantic_cache,
+                    compatible,
+                    end,
+                )
             }));
             let result = match result {
                 Ok(result) => result,
@@ -1008,6 +1036,7 @@ impl Owner {
             }
             since = std::time::Instant::now();
         }
+        semantic_cache.clear();
         revision.clear();
         stopped.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.endpoint.address);
@@ -1021,6 +1050,7 @@ impl Owner {
         &mut self,
         stream: &mut TcpStream,
         revision: &mut CheckingRevision,
+        semantic_cache: &mut crate::SemanticCache,
         compatible: bool,
         end: Option<Instant>,
     ) -> Result<bool> {
@@ -1043,6 +1073,12 @@ impl Owner {
             peer.remaining()?;
         }
         match request {
+            Request::Semantic(request) => {
+                anyhow::ensure!(compatible, "incompatible semantic request");
+                self.registration.begin(None)?;
+                semantic::serve(stream, semantic_cache, *request)?;
+                Ok(false)
+            }
             Request::Stop { project } if !self.registration.matches(project.as_deref()) => {
                 write_frame(stream, &Reply::LocalDriver)?;
                 Ok(false)
@@ -1265,6 +1301,46 @@ fn private_windows_directory(path: &Path, create: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owner_frames_coalesce_small_headers_and_bound_large_buffers() {
+        #[derive(Default)]
+        struct Writes {
+            bytes: Vec<u8>,
+            sizes: Vec<usize>,
+        }
+        impl Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.sizes.push(bytes.len());
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for size in [0, 1, 1024, 32768] {
+            let reply = Reply::SemanticOutput {
+                error: false,
+                bytes: vec![42; size],
+            };
+            let mut body = Vec::new();
+            ciborium::into_writer(&reply, &mut body).unwrap();
+            let mut output = Writes::default();
+            write_frame(&mut output, &reply).unwrap();
+            assert_eq!(output.sizes, [body.len() + 8]);
+            assert_eq!(&output.bytes[..8], &(body.len() as u64).to_be_bytes());
+            assert_eq!(&output.bytes[8..], body);
+        }
+        let mut output = Writes::default();
+        write_frame(&mut output, &Reply::Log(vec![13; 128 * 1024])).unwrap();
+        assert!(output.sizes.len() > 1);
+        assert!(output.sizes.iter().all(|&size| size <= 64 * 1024));
+        let Reply::Log(bytes) = read_frame(&mut output.bytes.as_slice()).unwrap() else {
+            panic!("log frame");
+        };
+        assert_eq!(bytes, vec![13; 128 * 1024]);
+    }
+
     struct Directory(PathBuf);
     impl Directory {
         fn new() -> Self {

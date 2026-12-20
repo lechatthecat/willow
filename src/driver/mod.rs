@@ -1,4 +1,5 @@
 mod foreign_review;
+mod semantic_cache;
 use crate::qualified_name::QualifiedName;
 use crate::{
     ai, backend, compiler_db, desugar, diagnostics, errors, ir, lexer, module, package, parser,
@@ -7,6 +8,7 @@ use crate::{
 use anyhow::{Context, Result};
 use compiler_db::dependencies::ModuleDependencies;
 use module::artifacts::{LiveUnit, UnitArtifacts, UnitKind};
+pub use semantic_cache::{SemanticCache, SemanticMode};
 use std::path::{Path, PathBuf};
 mod options;
 pub(crate) use options::OverflowChecks;
@@ -225,7 +227,7 @@ impl<'a> CompilerSession<'a> {
         mode: AnalysisMode,
         consume: impl FnOnce(&Frontend, ai::Snapshot) -> Result<T>,
     ) -> Result<T> {
-        self.analysis_attempt(emitter, mode, consume, true)
+        self.analysis_attempt(emitter, mode, consume, true, None)
     }
 
     fn analysis_attempt<T>(
@@ -234,6 +236,7 @@ impl<'a> CompilerSession<'a> {
         mode: AnalysisMode,
         consume: impl FnOnce(&Frontend, ai::Snapshot) -> Result<T>,
         retry: bool,
+        mut capture: Option<&mut Option<semantic_cache::AdmissionState>>,
     ) -> Result<T> {
         let _symbols = self.symbols.enter();
         let _query_stats = query_stats::Session::enter();
@@ -268,12 +271,13 @@ impl<'a> CompilerSession<'a> {
         }
         context.check_modules.clone_from(&inputs.check_modules);
         use compiler_db::persistent::completed::{Recording, Request, Trace};
-        let guard = (mode == AnalysisMode::Overview)
+        let guard = (mode == AnalysisMode::Overview || capture.is_some())
             .then(|| Request::observe(&inputs, &map).context("cannot observe overview inputs"))
             .transpose()?
             .map(|request| (request, inputs.guard_configuration(), Trace::enter(&map)));
         inputs.capture_analysis = true;
         inputs.verification = mode == AnalysisMode::Verification;
+        let mut admission = None;
         let frontend = if !inputs.verification {
             let mut buffered = Recording::buffered();
             let mut recording = ai::verify::RecordingDiagnostics {
@@ -287,8 +291,12 @@ impl<'a> CompilerSession<'a> {
             let result = run_frontend_with_inputs(&source, root, &map, inputs, &mut recording);
             context.diagnostics = recording.captured.facts;
             if let Some((request, configuration, trace)) = guard {
-                if !trace.stable(&request, &configuration, &map, true)
-                    || !compiler_db::persistent::completed::entry_current(self.src, &path)
+                if !trace.stable(
+                    &request,
+                    &configuration,
+                    &map,
+                    mode == AnalysisMode::Overview,
+                ) || !compiler_db::persistent::completed::entry_current(self.src, &path)
                 {
                     anyhow::ensure!(retry, "inputs changed during verification retry");
                     drop(trace);
@@ -300,9 +308,19 @@ impl<'a> CompilerSession<'a> {
                         &configuration.options,
                         self.project_root,
                     )
-                    .analysis_attempt(emitter, mode, consume, false);
+                    .analysis_attempt(emitter, mode, consume, false, capture);
                 }
-                buffered.finish().emit(&map, emitter)?;
+                let diagnostics = buffered.finish();
+                diagnostics.emit(&map, emitter)?;
+                if capture.is_some() {
+                    admission = Some(semantic_cache::AdmissionState {
+                        request,
+                        inputs: configuration,
+                        observations: trace.finish(),
+                        diagnostics,
+                        map: map.clone(),
+                    });
+                }
             }
             result?
         } else {
@@ -311,7 +329,11 @@ impl<'a> CompilerSession<'a> {
         let mut snapshot = ai::snapshot(&frontend, &path, &source, self.project_root.as_deref())?;
         context.verify_files()?;
         snapshot.edit_context = Some(context);
-        consume(&frontend, snapshot)
+        let result = consume(&frontend, snapshot)?;
+        if let Some(slot) = capture.as_mut() {
+            **slot = admission;
+        }
+        Ok(result)
     }
 
     /// Reuse the checked frontend IR for Cargo-only adapter validation. This

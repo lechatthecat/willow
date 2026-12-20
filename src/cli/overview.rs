@@ -10,6 +10,7 @@ use willow_compiler::{
     project,
 };
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Options {
     target: PathBuf,
     depth: Option<u8>,
@@ -80,7 +81,11 @@ impl Options {
         }
         Ok(result)
     }
-    fn execute(self) -> Result<(String, i32)> {
+    fn execute(
+        self,
+        cache: Option<&mut willow_compiler::SemanticCache>,
+        mut output: &mut dyn std::io::Write,
+    ) -> Result<i32> {
         let target = std::fs::canonicalize(&self.target).context("overview target not found")?;
         let directory = target.is_dir();
         ensure!(
@@ -122,22 +127,41 @@ impl Options {
             display_target.to_string_lossy().replace('\\', "/")
         };
         let mut emitter = ErrorCount::default();
-        let snapshot = CompilerSession::new(
-            entry.to_str().context("non UTF-8 entry")?,
-            "",
-            &CompilerOptions::debug(),
-            root,
-        )
-        .overview_with_emitter(&mut emitter);
-        let overview = match snapshot {
-            Ok(snapshot) => Overview::project(
-                &DirectSession::new(snapshot)?,
+        let project = if cache.is_some() {
+            Overview::project
+        } else {
+            Overview::project_once
+        };
+        let build = |session: &mut DirectSession| {
+            Ok(project(
+                session,
                 &target,
                 depth,
                 self.max_chars,
                 self.kind.as_deref(),
                 self.absolute,
-            ),
+            ))
+        };
+        let result = if let Some(cache) = cache {
+            cache.with_session(
+                entry.to_str().context("non UTF-8 entry")?,
+                root,
+                willow_compiler::SemanticMode::Overview,
+                &mut emitter,
+                build,
+            )
+        } else {
+            CompilerSession::new(
+                entry.to_str().context("non UTF-8 entry")?,
+                "",
+                &CompilerOptions::debug(),
+                root,
+            )
+            .overview_with_emitter(&mut emitter)
+            .and_then(|snapshot| build(&mut DirectSession::new(snapshot)?))
+        };
+        let overview = match result {
+            Ok(overview) => overview,
             Err(_) if emitter.errors > 0 => {
                 Overview::empty(display_target, depth, self.max_chars, emitter.errors)
             }
@@ -149,7 +173,8 @@ impl Options {
             target.display()
         );
         let code = i32::from(overview.status != "ok");
-        Ok((overview.render(self.format.as_str(), self.all)?, code))
+        overview.write(self.format.as_str(), self.all, &mut output)?;
+        Ok(code)
     }
 }
 #[derive(Default)]
@@ -172,14 +197,22 @@ pub(super) fn run(parsed: Result<Options>, human_errors: bool) -> i32 {
     let human_errors = parsed.as_ref().map_or(human_errors, |options| {
         options.format == OutputFormat::Human
     });
-    let result = parsed
-        .map_err(|e| (2, e))
-        .and_then(|o| o.execute().map_err(|e| (1, e)));
-    match result {
-        Ok((text, code)) => {
-            print!("{text}");
-            code
+    if let Ok(options) = &parsed {
+        match remote(options) {
+            Ok(Some(code)) => return code,
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("{error:#}");
+                return 1;
+            }
         }
+    }
+    let result = parsed.map_err(|e| (2, e)).and_then(|o| {
+        o.execute(None, &mut std::io::stdout().lock())
+            .map_err(|e| (1, e))
+    });
+    match result {
+        Ok(code) => code,
         Err((code, error)) => {
             if human_errors {
                 eprintln!("{error:#}");
@@ -190,6 +223,63 @@ pub(super) fn run(parsed: Result<Options>, human_errors: bool) -> i32 {
                 );
             }
             code
+        }
+    }
+}
+
+fn remote(options: &Options) -> Result<Option<i32>> {
+    if !willow_abi::settings::compiler_owner() {
+        return Ok(None);
+    }
+    let Ok(target) = std::fs::canonicalize(&options.target) else {
+        return Ok(None);
+    };
+    let base = if target.is_dir() {
+        target.as_path()
+    } else {
+        target.parent().context("target parent")?
+    };
+    let (entry, root) = match project::find_project_manifest(base) {
+        Some((manifest, root)) => {
+            let Ok(manifest) = project::ProjectManifest::load(&manifest) else {
+                return Ok(None);
+            };
+            (manifest.entry_point(&root), Some(root))
+        }
+        None => (target.clone(), None),
+    };
+    let Some(entry_text) = entry.to_str() else {
+        return Ok(None);
+    };
+    let mut options = serde_json::to_value(options)?;
+    options["target"] = serde_json::to_value(target)?;
+    willow_compiler::compiler_db::owner::semantic::query(
+        entry_text,
+        root.as_deref(),
+        serde_json::json!({"family":"overview", "options": options}),
+    )
+}
+pub(super) fn serve(
+    payload: serde_json::Value,
+    cache: &mut willow_compiler::SemanticCache,
+    output: &mut dyn std::io::Write,
+    errors: &mut dyn std::io::Write,
+) -> Result<i32> {
+    let options: Options = serde_json::from_value(payload["options"].clone())?;
+    let human = options.format == OutputFormat::Human;
+    match options.execute(Some(cache), output) {
+        Ok(code) => Ok(code),
+        Err(error) => {
+            if human {
+                writeln!(errors, "{error:#}")?;
+            } else {
+                serde_json::to_writer(
+                    &mut *output,
+                    &serde_json::json!({"schema":1,"kind":"overview","status":"error","message":format!("{error:#}")}),
+                )?;
+                writeln!(output)?;
+            }
+            Ok(1)
         }
     }
 }

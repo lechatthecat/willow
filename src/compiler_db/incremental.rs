@@ -57,6 +57,15 @@ impl<T: InventoryMeasure> InventoryMeasure for Vec<T> {
         )
     }
 }
+impl<T: InventoryMeasure> InventoryMeasure for Rc<T> {
+    fn inventory_measure(&self) -> (usize, usize) {
+        let (bytes, work) = self.as_ref().inventory_measure();
+        (
+            2 * std::mem::size_of::<usize>() + std::mem::size_of::<T>() + bytes,
+            work,
+        )
+    }
+}
 impl<A: InventoryMeasure, B: InventoryMeasure> InventoryMeasure for (A, B) {
     fn inventory_measure(&self) -> (usize, usize) {
         let (a, aw) = self.0.inventory_measure();
@@ -349,7 +358,7 @@ impl Retained for SourceOwner {
 }
 
 pub(crate) type TokenInventory = Vec<(String, Span)>;
-pub(crate) type TokenPairs = (TokenInventory, TokenInventory);
+pub(crate) type TokenPairs = (Rc<TokenInventory>, Rc<TokenInventory>);
 
 #[derive(Default)]
 pub(crate) struct SyntaxQueries {
@@ -369,7 +378,6 @@ pub(crate) struct SyntaxQueries {
     effect_inventory_owners: usize,
     effect_dependency_reads: std::cell::Cell<usize>,
     effect_epochs: InventoryMap<UnitId, u64>,
-    reference_wires: InventoryMap<super::references::SymbolUseId, CompactJson>,
     reference_symbols: InventorySet<super::references::SymbolId>,
     reference_uses: InventorySet<super::references::SymbolUseId>,
     effects: HashMap<UnitId, PreparedEffects>,
@@ -464,15 +472,26 @@ impl SyntaxQueries {
             self.capture_input(InputNode::ResolvedReference(id), value(Value::Null)?)?;
         }
         self.reference_uses = current_uses.into_iter().collect();
-        for (id, reference) in uses {
-            let mut canonical = reference.clone();
-            if let Some(object) = canonical.as_object_mut() {
+        // Coordinates remain in the snapshot's typed references. This tracked
+        // inventory owns only semantic input bytes, so location-only edits do
+        // not invalidate reverse-reference dependencies.
+        for (id, mut reference) in uses {
+            if let Some(object) = reference.as_object_mut() {
                 object.remove("location");
             }
-            self.reference_wires
-                .replace(id.clone(), CompactJson::new(&reference)?);
-            self.capture_input(InputNode::ResolvedReference(id.clone()), value(canonical)?)?;
-            self.resolved_reference(id)?;
+            let node = InputNode::ResolvedReference(id.clone());
+            let previous = self
+                .table
+                .contains_input(&node)
+                .then(|| self.table.input(&node));
+            let canonical = CompactJson::reuse(
+                &reference,
+                previous
+                    .as_ref()
+                    .and_then(QueryValue::downcast::<CompactJson>),
+            )?;
+            self.capture_input(node, canonical.into_query())?;
+            self.read_resolved_reference(id)?;
         }
         let removed: Vec<_> = self
             .reference_symbols
@@ -498,25 +517,31 @@ impl SyntaxQueries {
         }
         Ok(())
     }
-    pub(crate) fn resolved_reference(
+    fn read_resolved_reference(
         &mut self,
         id: super::references::SymbolUseId,
-    ) -> Result<Value> {
+    ) -> Result<QueryValue> {
         if self.reference_uses.insert(id.clone()) {
             self.capture_input(
                 InputNode::ResolvedReference(id.clone()),
                 value(Value::Null)?,
             )?;
         }
-        let result = self
-            .table
-            .read(&self.provider(), QueryNode::ResolvedReference(id.clone()))?;
-        match self.reference_wires.get(&id) {
-            Some(wire) => wire.decode(),
-            None => result.get::<CompactJson>().decode(),
-        }
+        self.table
+            .read(&self.provider(), QueryNode::ResolvedReference(id))
     }
-    pub(crate) fn references(&mut self, symbol: super::references::SymbolId) -> Result<Vec<Value>> {
+    #[cfg(test)]
+    pub(crate) fn resolved_reference(
+        &mut self,
+        id: super::references::SymbolUseId,
+    ) -> Result<Value> {
+        let result = self.read_resolved_reference(id)?;
+        result.get::<CompactJson>().decode()
+    }
+    pub(crate) fn read_references(
+        &mut self,
+        symbol: super::references::SymbolId,
+    ) -> Result<QueryValue> {
         if self.reference_symbols.insert(symbol.clone()) {
             self.capture_input(
                 InputNode::ReferenceMembers(symbol.clone()),
@@ -526,16 +551,16 @@ impl SyntaxQueries {
                 ),
             )?;
         }
-        let result = self
-            .table
-            .read(&self.provider(), QueryNode::SymbolReferences(symbol))?;
+        self.table
+            .read(&self.provider(), QueryNode::SymbolReferences(symbol))
+    }
+    #[cfg(test)]
+    pub(crate) fn references(&mut self, symbol: super::references::SymbolId) -> Result<Vec<Value>> {
+        let result = self.read_references(symbol)?;
         result
             .get::<Vec<(super::references::SymbolUseId, CompactJson)>>()
             .iter()
-            .map(|(id, semantic)| match self.reference_wires.get(id) {
-                Some(wire) => wire.decode(),
-                None => semantic.decode(),
-            })
+            .map(|(_, semantic)| semantic.decode())
             .collect()
     }
 
@@ -565,10 +590,21 @@ impl SyntaxQueries {
         declarations: Value,
         common: CompactJson,
     ) -> Result<()> {
-        let declarations = CompactJson::new(&declarations)?;
+        let node = InputNode::VisibleDeclarations(unit);
+        let previous = self
+            .table
+            .contains_input(&node)
+            .then(|| self.table.input(&node));
+        let declarations = CompactJson::reuse(
+            &declarations,
+            previous
+                .as_ref()
+                .and_then(QueryValue::downcast::<ScopeValue>)
+                .map(|scope| &scope.declarations),
+        )?;
         let fingerprint = declarations.bytes.fingerprint();
         self.capture_input(
-            InputNode::VisibleDeclarations(unit),
+            node,
             QueryValue::new(
                 ScopeValue {
                     declarations,
@@ -599,7 +635,6 @@ impl SyntaxQueries {
             effect_inventory_owners: 0,
             effect_dependency_reads: Default::default(),
             effect_epochs: self.effect_epochs.clone(),
-            reference_wires: InventoryMap::default(),
             reference_symbols: self.reference_symbols.clone(),
             reference_uses: self.reference_uses.clone(),
             effects: HashMap::new(),
@@ -722,7 +757,21 @@ impl SyntaxQueries {
                 continue;
             }
             let node = InputNode::SemanticSymbol(unit, key.clone());
-            let payload = value((*result).clone())?;
+            // A restored symbol already owns compact canonical bytes. Compare
+            // its expanded bytes before constructing another compressed value;
+            // warm read-only analyses otherwise clone, hash and compress every
+            // first semantic read merely to discover the input is unchanged.
+            let previous = self
+                .table
+                .contains_input(&node)
+                .then(|| self.table.input(&node));
+            let payload = CompactJson::reuse(
+                result.as_ref(),
+                previous
+                    .as_ref()
+                    .and_then(QueryValue::downcast::<CompactJson>),
+            )?
+            .into_query();
             if !self.advanced
                 && !self
                     .table
@@ -914,28 +963,42 @@ impl SyntaxQueries {
         node: QueryNode,
         wire: impl serde::Serialize,
     ) -> Result<()> {
-        let canonical = serde_json::to_vec(&super::syntax::without_spans(&wire))?;
-        let fingerprint = ResultFingerprint::bytes(&canonical);
         let mut encoded = vec![DERIVED_WIRE_VERSION];
         serde_json::to_writer(&mut encoded, &wire)?;
-        let wire: Bytes = encoded.into();
-        if self.table.peek(&node).is_some_and(|old| {
-            let old = old.get::<DerivedValue>();
-            old.epoch == self.coordinate_epoch && old.wire == wire
-        }) {
-            return Ok(());
-        }
-        self.table.refresh_value(
-            &node,
-            QueryValue::new(
-                DerivedValue {
-                    wire,
-                    canonical: canonical.into(),
-                    epoch: self.coordinate_epoch,
-                },
-                fingerprint,
-            ),
-        )
+        let previous = self.table.peek(&node);
+        let previous = previous.as_ref().map(|value| value.get::<DerivedValue>());
+        let value = if let Some(previous) = previous
+            && previous.wire.len() == encoded.len()
+            && previous.wire.decode()?.as_ref() == encoded
+        {
+            if previous.epoch == self.coordinate_epoch {
+                return Ok(());
+            }
+            // Coordinates can advance while this particular body's wire stays
+            // identical. Refresh only the epoch, keeping both compact buffers.
+            DerivedValue {
+                epoch: self.coordinate_epoch,
+                ..previous.clone()
+            }
+        } else {
+            let canonical = serde_json::to_vec(&super::syntax::without_spans(&wire))?;
+            let canonical = if let Some(previous) = previous
+                && previous.canonical.len() == canonical.len()
+                && previous.canonical.decode()?.as_ref() == canonical
+            {
+                previous.canonical.clone()
+            } else {
+                derived_bytes(canonical)
+            };
+            DerivedValue {
+                wire: derived_bytes(encoded),
+                canonical,
+                epoch: self.coordinate_epoch,
+            }
+        };
+        let fingerprint = value.canonical.fingerprint();
+        self.table
+            .refresh_value(&node, QueryValue::new(value, fingerprint))
     }
     pub(crate) fn publish_derived(
         &mut self,
@@ -954,10 +1017,11 @@ impl SyntaxQueries {
         let mut encoded = vec![DERIVED_WIRE_VERSION];
         serde_json::to_writer(&mut encoded, &wire)?;
         let wire = encoded;
-        let fingerprint = ResultFingerprint::bytes(&canonical);
+        let canonical = derived_bytes(canonical);
+        let fingerprint = canonical.fingerprint();
         let value = DerivedValue {
-            wire: wire.into(),
-            canonical: canonical.into(),
+            wire: derived_bytes(wire),
+            canonical,
             epoch: self.coordinate_epoch,
         };
         self.derived.insert(node.clone(), value.clone());
@@ -1276,7 +1340,6 @@ impl SyntaxQueries {
             + self.prepared.heap_bytes()
             + self.symbols.heap_bytes()
             + self.effect_functions.heap_bytes()
-            + self.reference_wires.heap_bytes()
             + self.reference_symbols.heap_bytes()
             + self.reference_uses.heap_bytes()
             + self.effects.heap_bytes()
@@ -1302,7 +1365,6 @@ impl SyntaxQueries {
             + self.bodies.accounting
             + self.effect_functions.accounting
             + self.effect_epochs.accounting
-            + self.reference_wires.accounting
             + self.reference_symbols.values.accounting
             + self.reference_uses.values.accounting
             + self.changed_body_units.accounting
@@ -1414,13 +1476,27 @@ impl SyntaxQueries {
             }
         }
         if let Some(previous) = previous {
-            let old: TokenInventory =
-                serde_json::from_slice(&previous.get::<ParsedValue>().tokens.decode()?)?;
-            let new: TokenInventory = serde_json::from_slice(&parsed.tokens.decode()?)?;
+            let before = &previous.get::<ParsedValue>().tokens;
+            let old = decode_tokens(before)?;
+            let new = if before == &parsed.tokens {
+                Rc::clone(&old)
+            } else {
+                decode_tokens(&parsed.tokens)?
+            };
             self.token_pairs.replace(path.to_owned(), (old, new));
         }
         Ok(serde_json::from_slice(&parsed.wire.decode()?)?)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TOKEN_DECODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn decode_tokens(bytes: &Bytes) -> Result<Rc<TokenInventory>> {
+    #[cfg(test)]
+    TOKEN_DECODINGS.set(TOKEN_DECODINGS.get() + 1);
+    Ok(Rc::new(serde_json::from_slice(&bytes.decode()?)?))
 }
 
 // A compiler-version-bound derived wire; bump when its payload contract changes.
@@ -1429,6 +1505,16 @@ impl SyntaxQueries {
 // Includes direct-child capture retention and continuation callable inventory.
 // Canonical spans preserve optional-marker presence (including spawn).
 const DERIVED_WIRE_VERSION: u8 = 6;
+
+#[cfg(test)]
+thread_local! {
+    static DERIVED_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn derived_bytes(bytes: Vec<u8>) -> Bytes {
+    #[cfg(test)]
+    DERIVED_ENCODINGS.set(DERIVED_ENCODINGS.get() + 1);
+    bytes.into()
+}
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct DerivedValue {
@@ -1635,16 +1721,37 @@ pub(super) mod packed_buffer {
         Ok(bytes)
     }
 }
+#[cfg(test)]
+thread_local! {
+    static COMPACT_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static COMPACT_DECODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 impl CompactJson {
     pub(crate) fn new(value: &Value) -> Result<Self> {
         Ok(Self::from_bytes(serde_json::to_vec(value)?))
     }
+    /// Reuse exact immutable payloads before hashing or compressing them again.
+    /// Compare expanded bytes, retaining neither a duplicate tree nor old revisions.
+    fn reuse(value: &Value, previous: Option<&Self>) -> Result<Self> {
+        let encoded = serde_json::to_vec(value)?;
+        if let Some(previous) = previous
+            && previous.bytes.len() == encoded.len()
+            && previous.bytes.decode()?.as_ref() == encoded
+        {
+            return Ok(previous.clone());
+        }
+        Ok(Self::from_bytes(encoded))
+    }
     fn from_bytes(bytes: Vec<u8>) -> Self {
+        #[cfg(test)]
+        COMPACT_ENCODINGS.set(COMPACT_ENCODINGS.get() + 1);
         Self {
             bytes: bytes.into(),
         }
     }
     fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        #[cfg(test)]
+        COMPACT_DECODINGS.set(COMPACT_DECODINGS.get() + 1);
         Ok(serde_json::from_slice(&self.bytes.decode()?)?)
     }
     fn into_query(self) -> QueryValue {

@@ -176,6 +176,52 @@ fn dead_template(f: &Function) -> bool {
             .all(|r| r.as_str() == generics::UNINSTANTIATED)
 }
 
+#[cfg(test)]
+thread_local! {
+    static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INSTANCE_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WORKSPACE_REVISION_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reverse edges and instance membership are immutable for one snapshot.
+#[derive(Default)]
+pub(super) struct InstanceIndex {
+    callers: Vec<Vec<usize>>,
+    by_function: Vec<Vec<usize>>,
+}
+impl InstanceIndex {
+    pub(super) fn new(instances: &Instances, functions: usize) -> Self {
+        #[cfg(test)]
+        INSTANCE_INDEX_BUILDS.set(INSTANCE_INDEX_BUILDS.get() + 1);
+        if instances.is_empty() {
+            return Self::default();
+        }
+        let mut callers = vec![vec![]; instances.owners.len()];
+        for (node, targets) in instances.callees.iter().enumerate() {
+            for &target in targets {
+                callers[target as usize].push(node);
+            }
+        }
+        let mut by_function = vec![vec![]; functions];
+        for (node, owner) in instances.owners.iter().enumerate() {
+            if let Some(owner) = owner {
+                by_function[*owner as usize].push(node);
+            }
+        }
+        Self {
+            callers,
+            by_function,
+        }
+    }
+}
+
+pub(super) struct ImpactGraph<'a, F> {
+    pub lookup: F,
+    pub callers: &'a [Vec<usize>],
+    pub callees: &'a [Vec<usize>],
+    pub instances: &'a InstanceIndex,
+}
+
 pub(super) struct Index<'a> {
     pub by_id: HashMap<&'a str, usize>,
     pub callers: Vec<Vec<usize>>,
@@ -183,6 +229,8 @@ pub(super) struct Index<'a> {
 }
 impl<'a> Index<'a> {
     pub fn new(functions: &'a [Function]) -> Self {
+        #[cfg(test)]
+        INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
         let by_id: HashMap<_, _> = functions
             .iter()
             .enumerate()
@@ -279,6 +327,8 @@ impl Snapshot {
     /// All query shapes identify the same immutable workspace. The full
     /// snapshot checksum remains valid for consumers of serialized snapshots.
     pub fn workspace_revision(&self) -> Result<String> {
+        #[cfg(test)]
+        WORKSPACE_REVISION_BUILDS.set(WORKSPACE_REVISION_BUILDS.get() + 1);
         super::effect_cache::resident::Revision::new(self)?.value()
     }
     pub(crate) fn matches_revision(&self, revision: &str) -> Result<bool> {
@@ -304,40 +354,52 @@ impl Snapshot {
         self.check_revision(revision)?;
         ensure!(limits.max_nodes > 0, "max_nodes must be positive");
         let index = Index::new(&self.functions);
+        let instances = if matches!(direction, Direction::Callers) {
+            InstanceIndex::new(&self.semantic.instances, self.functions.len())
+        } else {
+            InstanceIndex::default()
+        };
+        self.impact_indexed(
+            seeds,
+            direction,
+            limits,
+            None,
+            ImpactGraph {
+                lookup: |id: &str| index.by_id.get(id).copied(),
+                callers: &index.callers,
+                callees: &index.callees,
+                instances: &instances,
+            },
+            || self.workspace_revision(),
+        )
+    }
+
+    pub(super) fn impact_indexed(
+        &self,
+        seeds: &[String],
+        direction: Direction,
+        limits: Limits,
+        states: Option<&effect_states::Analysis>,
+        graph: ImpactGraph<'_, impl Fn(&str) -> Option<usize>>,
+        revision: impl FnOnce() -> Result<String>,
+    ) -> Result<Impact> {
         let instances = &self.semantic.instances;
         let mut seed_ids = Vec::new();
         for seed in seeds {
-            seed_ids.push(
-                *index
-                    .by_id
-                    .get(seed.as_str())
-                    .context("unknown FunctionId")?,
-            );
+            seed_ids.push((graph.lookup)(seed).context("unknown FunctionId")?);
         }
         let walk = if matches!(direction, Direction::Callers) && !instances.is_empty() {
-            let mut callers = vec![vec![]; instances.owners.len()];
-            for (node, targets) in instances.callees.iter().enumerate() {
-                for &target in targets {
-                    callers[target as usize].push(node);
-                }
-            }
-            let mut by_function = vec![vec![]; self.functions.len()];
-            for (node, owner) in instances.owners.iter().enumerate() {
-                if let Some(owner) = owner {
-                    by_function[*owner as usize].push(node);
-                }
-            }
             self.walk(
                 &seed_ids,
-                &callers,
-                |f| by_function[f].iter().copied(),
+                &graph.instances.callers,
+                |f| graph.instances.by_function[f].iter().copied(),
                 |node| instances.owners[node].map(|f| f as usize),
                 limits,
             )?
         } else {
             let adjacency = match direction {
-                Direction::Callers => &index.callers,
-                Direction::Callees => &index.callees,
+                Direction::Callers => graph.callers,
+                Direction::Callees => graph.callees,
             };
             self.walk(&seed_ids, adjacency, std::iter::once, Some, limits)?
         };
@@ -347,7 +409,14 @@ impl Snapshot {
             truncated,
             edge_visits,
         } = walk;
-        let states = effect_states::Analysis::new(self);
+        let owned;
+        let states = match states {
+            Some(states) => states,
+            None => {
+                owned = effect_states::Analysis::new(self);
+                &owned
+            }
+        };
         let mut nodes = Vec::new();
         // An unresolved caller outside the discovered component could still
         // call a seed through a function value. Do not present a closed reverse
@@ -377,7 +446,7 @@ impl Snapshot {
             }
         }
         nodes.sort_by(|a, b| (a.distance, &a.id).cmp(&(b.distance, &b.id)));
-        let external_dependencies = self.external_dependencies(&index, &distance);
+        let external_dependencies = self.external_dependencies(graph.callees, &distance);
         let dependency_boundary = self
             .semantic
             .interop
@@ -392,7 +461,7 @@ impl Snapshot {
             rust_dependencies,
             dependency_boundary,
             external_dependencies,
-            revision: self.workspace_revision()?,
+            revision: revision()?,
             nodes,
             truncated,
             unknown,
@@ -738,6 +807,268 @@ mod tests {
                 println!(
                     "allocation-witness shape={shape} nodes={n} edges_per_query={edges} queries=3"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn resident_instance_index_is_lazy_and_retains_no_query_history() {
+        for n in [8, 32, 128] {
+            let mut functions: Vec<_> = (0..n).map(node).collect();
+            for (i, function) in functions.iter_mut().enumerate() {
+                if i + 1 < n {
+                    function.callees.push(format!("f{}", i + 1));
+                }
+            }
+            let mut snapshot = Snapshot {
+                edit_context: None,
+                version: 1,
+                compiler: storage::compiler_stamp(),
+                compatibility: String::new(),
+                workspace: String::new(),
+                revision: String::new(),
+                sources: BTreeMap::new(),
+                semantic: Default::default(),
+                functions,
+            };
+            snapshot.semantic.instances = Instances {
+                owners: (0..n * 2).map(|i| Some((i / 2) as u32)).collect(),
+                callees: (0..n * 2)
+                    .map(|i| {
+                        if i + 2 < n * 2 {
+                            vec![(i + 2) as u32]
+                        } else {
+                            vec![]
+                        }
+                    })
+                    .collect(),
+            };
+            snapshot.revision = snapshot.digest().unwrap();
+            let revision = snapshot.revision.clone();
+            let before = INSTANCE_INDEX_BUILDS.get();
+            let mut session = QuerySession::new(snapshot).unwrap();
+            assert_eq!(INSTANCE_INDEX_BUILDS.get(), before);
+            for request in [
+                QueryRequest::References {
+                    revision: revision.clone(),
+                    function: "f0".into(),
+                },
+                QueryRequest::SymbolInfo {
+                    revision: revision.clone(),
+                    function: "f0".into(),
+                },
+                QueryRequest::TypeAt {
+                    revision: revision.clone(),
+                    file: "absent.wi".into(),
+                    byte: 0,
+                },
+            ] {
+                drop(session.query(request));
+            }
+            assert_eq!(
+                INSTANCE_INDEX_BUILDS.get(),
+                before,
+                "ordinary query initialized reverse instances"
+            );
+            let seeds = vec![format!("f{}", n - 1)];
+            drop(
+                session
+                    .impact(&seeds, Direction::Callees, Limits::default(), None)
+                    .unwrap(),
+            );
+            assert_eq!(
+                INSTANCE_INDEX_BUILDS.get(),
+                before,
+                "callee impact initialized reverse instances"
+            );
+            let first = session
+                .impact(&seeds, Direction::Callers, Limits::default(), None)
+                .unwrap();
+            assert_eq!(INSTANCE_INDEX_BUILDS.get(), before + 1);
+            let expected = serde_json::to_vec(&first).unwrap();
+            drop(first);
+            for _ in 0..32 {
+                let result = session
+                    .impact(&seeds, Direction::Callers, Limits::default(), None)
+                    .unwrap();
+                assert_eq!(serde_json::to_vec(&result).unwrap(), expected);
+                assert_eq!(INSTANCE_INDEX_BUILDS.get(), before + 1);
+                drop(
+                    session
+                        .impact(&seeds, Direction::Callees, Limits::default(), None)
+                        .unwrap(),
+                );
+                assert_eq!(INSTANCE_INDEX_BUILDS.get(), before + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn resident_impact_reuses_effect_analysis_and_matches_snapshot_bytes() {
+        for shape in ["chain", "fanout", "cycle", "duplicate_calls", "instances"] {
+            for n in [8, 32, 128] {
+                let mut functions: Vec<_> = (0..n).map(node).collect();
+                for (i, function) in functions.iter_mut().enumerate() {
+                    function.callees = match shape {
+                        "fanout" if i == 0 => (1..n).map(|j| format!("f{j}")).collect(),
+                        "cycle" => vec![format!("f{}", (i + 1) % n)],
+                        "duplicate_calls" if i + 1 < n => vec![format!("f{}", i + 1); 4],
+                        "chain" | "instances" if i + 1 < n => vec![format!("f{}", i + 1)],
+                        _ => vec![],
+                    };
+                }
+                let mut snapshot = Snapshot {
+                    edit_context: None,
+                    semantic: Default::default(),
+                    version: 1,
+                    compiler: storage::compiler_stamp(),
+                    compatibility: String::new(),
+                    workspace: String::new(),
+                    revision: String::new(),
+                    sources: BTreeMap::new(),
+                    functions,
+                };
+                if shape == "instances" {
+                    snapshot.semantic.instances = Instances {
+                        owners: (0..n * 2).map(|i| Some((i / 2) as u32)).collect(),
+                        callees: (0..n * 2)
+                            .map(|i| {
+                                if i + 2 < n * 2 {
+                                    vec![(i + 2) as u32]
+                                } else {
+                                    vec![]
+                                }
+                            })
+                            .collect(),
+                    };
+                }
+                snapshot.revision = snapshot.digest().unwrap();
+                for effects_first in [false, true] {
+                    let mut session = QuerySession::new(snapshot.clone()).unwrap();
+                    // Selected-effects sessions override the source revision. That
+                    // must not change which immutable graph impact identifies.
+                    session.source_revision = "selected-effects-workspace".into();
+                    if effects_first {
+                        session.query(QueryRequest::Effects {
+                            revision: snapshot.revision.clone(),
+                            function: "f0".into(),
+                        });
+                        assert_eq!(session.effect_analysis_builds, 1);
+                    }
+                    let seeds = vec!["f0".into(), format!("f{}", n - 1)];
+                    let mut analysis_edges = None;
+                    for direction in [Direction::Callers, Direction::Callees] {
+                        for limits in [
+                            Limits::default(),
+                            Limits {
+                                max_nodes: 3,
+                                max_depth: 1,
+                            },
+                        ] {
+                            let expected = serde_json::to_vec(
+                                &snapshot.impact(&seeds, direction, limits, None).unwrap(),
+                            )
+                            .unwrap();
+                            // First use may initialize shared effect analysis. Its
+                            // index construction is independent of the retained
+                            // traversal index and must never recur once warm.
+                            let warm = session.impact(&seeds, direction, limits, None).unwrap();
+                            assert_eq!(serde_json::to_vec(&warm).unwrap(), expected);
+                            let workspace_revision = snapshot.workspace_revision().unwrap();
+                            for revision in [
+                                None,
+                                Some(snapshot.revision.as_str()),
+                                Some(workspace_revision.as_str()),
+                            ] {
+                                let before = (
+                                    INDEX_BUILDS.get(),
+                                    INSTANCE_INDEX_BUILDS.get(),
+                                    WORKSPACE_REVISION_BUILDS.get(),
+                                );
+                                let actual =
+                                    session.impact(&seeds, direction, limits, revision).unwrap();
+                                assert_eq!(
+                                    (
+                                        INDEX_BUILDS.get(),
+                                        INSTANCE_INDEX_BUILDS.get(),
+                                        WORKSPACE_REVISION_BUILDS.get()
+                                    ),
+                                    before,
+                                    "resident impact rebuilt immutable indexes or revision: {shape}/{n}"
+                                );
+                                assert_eq!(
+                                    serde_json::to_vec(&actual).unwrap(),
+                                    expected,
+                                    "{shape}/{n}"
+                                );
+                                assert_eq!(session.effect_analysis_builds, 1);
+                                assert_eq!(
+                                    *analysis_edges
+                                        .get_or_insert(session.effect_analysis_edge_visits),
+                                    session.effect_analysis_edge_visits
+                                );
+                            }
+                        }
+                    }
+                    session.query(QueryRequest::Effects {
+                        revision: snapshot.revision.clone(),
+                        function: "f0".into(),
+                    });
+                    assert_eq!(
+                        session.effect_analysis_builds, 1,
+                        "effects and impact share one analysis"
+                    );
+                    for (seeds, limits, revision) in [
+                        (vec!["absent".into()], Limits::default(), None),
+                        (
+                            vec!["f0".into()],
+                            Limits {
+                                max_nodes: 0,
+                                max_depth: 1,
+                            },
+                            None,
+                        ),
+                        (vec!["f0".into()], Limits::default(), Some("stale")),
+                        (
+                            vec!["f0".into()],
+                            Limits::default(),
+                            Some("selected-effects-workspace"),
+                        ),
+                        (vec![], Limits::default(), None),
+                        (
+                            vec!["absent".into()],
+                            Limits {
+                                max_nodes: 0,
+                                max_depth: 0,
+                            },
+                            Some("stale"),
+                        ),
+                        (
+                            vec!["absent".into()],
+                            Limits {
+                                max_nodes: 0,
+                                max_depth: 0,
+                            },
+                            None,
+                        ),
+                        (
+                            vec!["f0".into(), "f1".into()],
+                            Limits {
+                                max_nodes: 1,
+                                max_depth: 0,
+                            },
+                            None,
+                        ),
+                    ] {
+                        let expected = snapshot
+                            .impact(&seeds, Direction::Callers, limits, revision)
+                            .unwrap_err();
+                        let actual = session
+                            .impact(&seeds, Direction::Callers, limits, revision)
+                            .unwrap_err();
+                        assert_eq!(format!("{actual:#}"), format!("{expected:#}"));
+                    }
+                }
             }
         }
     }

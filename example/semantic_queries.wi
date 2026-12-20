@@ -1,0 +1,14 @@
+// Query examples: willow symbol semantic_queries::increment --source example/semantic_queries.wi
+// willow refs semantic_queries::increment --source example/semantic_queries.wi
+// willow overview example/semantic_queries.wi
+pub fn increment(value: i64) -> i64 {
+    return value + 1;
+}
+
+pub fn twice(value: i64) -> i64 {
+    return increment(increment(value));
+}
+
+fn main() {
+    println(twice(40));
+}

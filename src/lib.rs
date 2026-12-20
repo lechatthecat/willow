@@ -79,3 +79,5 @@ mod package_identity_tests;
 
 #[cfg(test)]
 use compiler_db::dependencies::ModuleDependencies;
+
+pub use driver::{SemanticCache, SemanticMode};

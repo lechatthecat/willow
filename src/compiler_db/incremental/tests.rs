@@ -667,8 +667,9 @@ fn review_reference_locations_refresh_without_semantic_recomputation() {
     shifted
         .capture_references(vec![(id.clone(), reference(100))], &members)
         .unwrap();
-    assert_eq!(shifted.resolved_reference(id).unwrap(), reference(100));
-    assert_eq!(shifted.references(symbol).unwrap(), vec![reference(100)]);
+    let semantic = serde_json::json!({"target":"f", "role":"call"});
+    assert_eq!(shifted.resolved_reference(id).unwrap(), semantic);
+    assert_eq!(shifted.references(symbol).unwrap(), vec![semantic]);
     assert_eq!(shifted.stats().recomputed, 0);
     assert!(
         shifted
@@ -1123,5 +1124,476 @@ fn canonical_binary_persistence_preserves_all_bytes_and_rejects_malformed_keys()
     assert_eq!(serde_json::from_slice::<Key>(&wire).unwrap(), key);
     for malformed in ["\"a\"", "\"zz\"", "\"é\""] {
         assert!(serde_json::from_str::<Key>(malformed).is_err());
+    }
+}
+
+#[test]
+fn restored_semantic_inputs_reuse_compact_storage_without_recompression() {
+    for count in [1, 8, 64] {
+        for size in [32, 4096] {
+            let reads: Vec<_> = (0..count)
+                .map(|index| {
+                    (
+                        format!("symbol{index}"),
+                        Rc::new(serde_json::json!({
+                            "index": index, "signature": "a".repeat(size)
+                        })),
+                    )
+                })
+                .collect();
+            let mut accepted = SyntaxQueries::default().candidate().unwrap();
+            accepted
+                .capture_semantic(UnitId::ENTRY, reads.clone())
+                .unwrap();
+            let before: Vec<_> = reads
+                .iter()
+                .map(|(key, _)| {
+                    accepted
+                        .table
+                        .input(&InputNode::SemanticSymbol(UnitId::ENTRY, key.clone()))
+                })
+                .collect();
+            let mut warm = accepted.candidate().unwrap();
+            COMPACT_ENCODINGS.set(0);
+            warm.capture_semantic(UnitId::ENTRY, reads.clone()).unwrap();
+            assert_eq!(
+                COMPACT_ENCODINGS.get(),
+                0,
+                "unchanged inputs require no compact encoding"
+            );
+            let mut reused = 0;
+            for ((key, value), before) in reads.iter().zip(&before) {
+                let after = warm
+                    .table
+                    .input(&InputNode::SemanticSymbol(UnitId::ENTRY, key.clone()));
+                let old = &before.get::<CompactJson>().bytes;
+                let new = &after.get::<CompactJson>().bytes;
+                reused += usize::from(Bytes::ptr_eq(old, new));
+                assert_eq!(old, new);
+                assert_eq!(old.fingerprint(), new.fingerprint());
+                assert_eq!(
+                    after.get::<CompactJson>().decode::<Value>().unwrap(),
+                    **value
+                );
+                assert_eq!(old.retained(), new.retained());
+            }
+            assert_eq!(
+                reused, count,
+                "every unchanged input shares the original compressed buffer"
+            );
+            let mut changed = warm.candidate().unwrap();
+            COMPACT_ENCODINGS.set(0);
+            let replacement = Rc::new(serde_json::json!({"index":0,"signature":"b".repeat(size)}));
+            changed
+                .capture_semantic(
+                    UnitId::ENTRY,
+                    vec![("symbol0".into(), Rc::clone(&replacement))],
+                )
+                .unwrap();
+            assert_eq!(COMPACT_ENCODINGS.get(), 1, "only changed input is encoded");
+            let after = changed
+                .table
+                .input(&InputNode::SemanticSymbol(UnitId::ENTRY, "symbol0".into()));
+            assert!(!Bytes::ptr_eq(
+                &before[0].get::<CompactJson>().bytes,
+                &after.get::<CompactJson>().bytes
+            ));
+            assert_eq!(
+                after.get::<CompactJson>().decode::<Value>().unwrap(),
+                *replacement
+            );
+            assert!(changed.advanced);
+            assert!(
+                changed
+                    .capture_semantic(
+                        UnitId::ENTRY,
+                        vec![("symbol0".into(), Rc::clone(&reads[0].1))]
+                    )
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn derived_refresh_skips_equal_wire_encoding_and_preserves_coordinate_epochs() {
+    #[derive(serde::Serialize)]
+    struct Payload {
+        spans: Vec<Span>,
+        text: String,
+    }
+    struct Counted<'a> {
+        value: &'a Payload,
+        visits: &'a std::cell::Cell<usize>,
+    }
+    impl serde::Serialize for Counted<'_> {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            self.visits.set(self.visits.get() + 1);
+            serde::Serialize::serialize(self.value, serializer)
+        }
+    }
+    for count in [1, 8, 64] {
+        let mut queries = SyntaxQueries::default();
+        let node = QueryNode::LirUnit(UnitId::ENTRY);
+        let mut payload = Payload {
+            spans: (0..count).map(|n| Span::new(n, n + 1, 1, n + 1)).collect(),
+            text: "x".repeat(count * 128),
+        };
+        let visits = std::cell::Cell::new(0);
+        DERIVED_ENCODINGS.set(0);
+        queries
+            .publish_derived(
+                node.clone(),
+                Counted {
+                    value: &payload,
+                    visits: &visits,
+                },
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(visits.get(), 2);
+        assert_eq!(DERIVED_ENCODINGS.get(), 2);
+        let original = queries.table.peek(&node).unwrap();
+        for epoch in [0, 1, 3] {
+            queries.coordinate_epoch = epoch;
+            visits.set(0);
+            DERIVED_ENCODINGS.set(0);
+            queries
+                .refresh_derived(
+                    node.clone(),
+                    Counted {
+                        value: &payload,
+                        visits: &visits,
+                    },
+                )
+                .unwrap();
+            assert_eq!(visits.get(), 1, "equal wire skips span normalization");
+            assert_eq!(DERIVED_ENCODINGS.get(), 0);
+            let current = queries.table.peek(&node).unwrap();
+            let current = current.get::<DerivedValue>();
+            assert_eq!(current.epoch, epoch);
+            assert!(Bytes::ptr_eq(
+                &original.get::<DerivedValue>().wire,
+                &current.wire
+            ));
+            assert!(Bytes::ptr_eq(
+                &original.get::<DerivedValue>().canonical,
+                &current.canonical
+            ));
+        }
+        for span in &mut payload.spans {
+            span.start += 2;
+            span.end += 2;
+        }
+        visits.set(0);
+        DERIVED_ENCODINGS.set(0);
+        queries
+            .refresh_derived(
+                node.clone(),
+                Counted {
+                    value: &payload,
+                    visits: &visits,
+                },
+            )
+            .unwrap();
+        assert_eq!(visits.get(), 2);
+        assert_eq!(
+            DERIVED_ENCODINGS.get(),
+            1,
+            "span-only edit encodes wire only"
+        );
+        let shifted = queries.table.peek(&node).unwrap();
+        assert!(Bytes::ptr_eq(
+            &original.get::<DerivedValue>().canonical,
+            &shifted.get::<DerivedValue>().canonical
+        ));
+        let expected = serde_json::to_value(&payload).unwrap();
+        payload.text = "y".repeat(count * 128);
+        visits.set(0);
+        DERIVED_ENCODINGS.set(0);
+        assert!(
+            queries
+                .refresh_derived(
+                    node.clone(),
+                    Counted {
+                        value: &payload,
+                        visits: &visits
+                    },
+                )
+                .is_err(),
+            "presentation refresh must reject changed semantics"
+        );
+        assert_eq!(visits.get(), 2);
+        assert_eq!(
+            DERIVED_ENCODINGS.get(),
+            2,
+            "changed content encodes wire and canonical value"
+        );
+        let changed = queries.table.peek(&node).unwrap();
+        assert!(Bytes::ptr_eq(
+            &shifted.get::<DerivedValue>().canonical,
+            &changed.get::<DerivedValue>().canonical
+        ));
+        assert_eq!(
+            queries.validate_derived(node, vec![]).unwrap(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn restored_visible_scopes_reuse_compact_records_and_invalidate_exact_changes() {
+    let path = Path::new("reused-scope.wi");
+    let source = "fn main() {}";
+    for count in [1, 8, 64] {
+        for size in [16, 4096] {
+            let declarations = serde_json::json!((0..count).map(|index| {
+                serde_json::json!({"name":format!("function{index}"), "type":"T".repeat(size)})
+            }).collect::<Vec<_>>());
+            let common =
+                CompactJson::new(&serde_json::json!({"prelude":"P".repeat(size)})).unwrap();
+            let mut first = SyntaxQueries::default().candidate().unwrap();
+            first.parse(path, FileId::ENTRY, source).unwrap();
+            first
+                .shared_visible_scope(UnitId::ENTRY, path, declarations.clone(), common.clone())
+                .unwrap();
+            let disk = serde_json::to_vec(&first.disk_snapshot().unwrap()).unwrap();
+            for restored in [false, true] {
+                let accepted = if restored {
+                    SyntaxQueries::from_disk(serde_json::from_slice(&disk).unwrap()).unwrap()
+                } else {
+                    first.candidate().unwrap()
+                };
+                let before = accepted
+                    .table
+                    .input(&InputNode::VisibleDeclarations(UnitId::ENTRY));
+                let mut warm = accepted.candidate().unwrap();
+                warm.parse(path, FileId::ENTRY, source).unwrap();
+                COMPACT_ENCODINGS.set(0);
+                warm.shared_visible_scope(
+                    UnitId::ENTRY,
+                    path,
+                    declarations.clone(),
+                    common.clone(),
+                )
+                .unwrap();
+                assert_eq!(
+                    COMPACT_ENCODINGS.get(),
+                    0,
+                    "unchanged scope recompressed: count={count}, size={size}, restored={restored}"
+                );
+                let after = warm
+                    .table
+                    .input(&InputNode::VisibleDeclarations(UnitId::ENTRY));
+                assert!(Bytes::ptr_eq(
+                    &before.get::<ScopeValue>().declarations.bytes,
+                    &after.get::<ScopeValue>().declarations.bytes
+                ));
+                assert_eq!(
+                    after
+                        .get::<ScopeValue>()
+                        .declarations
+                        .decode::<Value>()
+                        .unwrap(),
+                    declarations
+                );
+                let mut replacement = declarations.clone();
+                replacement[0]["type"] = Value::String("U".repeat(size));
+                let mut changed = warm.candidate().unwrap();
+                changed.parse(path, FileId::ENTRY, source).unwrap();
+                COMPACT_ENCODINGS.set(0);
+                changed
+                    .shared_visible_scope(UnitId::ENTRY, path, replacement.clone(), common.clone())
+                    .unwrap();
+                assert_eq!(COMPACT_ENCODINGS.get(), 1);
+                assert!(changed.advanced);
+                assert_eq!(
+                    changed
+                        .read_visible_scope(UnitId::ENTRY, path)
+                        .unwrap()
+                        .get::<ScopeValue>()
+                        .declarations
+                        .decode::<Value>()
+                        .unwrap(),
+                    replacement
+                );
+                let mut recovered = changed.candidate().unwrap();
+                recovered.parse(path, FileId::ENTRY, source).unwrap();
+                COMPACT_ENCODINGS.set(0);
+                recovered
+                    .shared_visible_scope(UnitId::ENTRY, path, declarations.clone(), common.clone())
+                    .unwrap();
+                assert_eq!(COMPACT_ENCODINGS.get(), 1);
+                assert_eq!(
+                    recovered
+                        .read_visible_scope(UnitId::ENTRY, path)
+                        .unwrap()
+                        .get::<ScopeValue>()
+                        .declarations
+                        .decode::<Value>()
+                        .unwrap(),
+                    declarations
+                );
+                let new_common =
+                    CompactJson::new(&serde_json::json!({"prelude":"Q".repeat(size)})).unwrap();
+                let mut imported = recovered.candidate().unwrap();
+                imported.parse(path, FileId::ENTRY, source).unwrap();
+                COMPACT_ENCODINGS.set(0);
+                imported
+                    .shared_visible_scope(
+                        UnitId::ENTRY,
+                        path,
+                        declarations.clone(),
+                        new_common.clone(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    COMPACT_ENCODINGS.get(),
+                    0,
+                    "unchanged declaration buffer is shared even when common scope changes"
+                );
+                assert!(imported.advanced);
+                assert!(
+                    imported
+                        .read_visible_scope(UnitId::ENTRY, path)
+                        .unwrap()
+                        .get::<ScopeValue>()
+                        .common
+                        == new_common
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn reference_candidates_reuse_canonical_records_preserving_locations_and_recovery() {
+    use super::super::references::{SymbolId, SymbolUseId};
+    let canonical = |reference: &Value| {
+        let mut semantic = reference.clone();
+        semantic.as_object_mut().unwrap().remove("location");
+        semantic
+    };
+    for count in [1, 8, 64] {
+        for size in [16, 4096] {
+            let symbol = SymbolId("target".into());
+            let uses: Vec<_> = (0..count).map(|ordinal| {
+                (SymbolUseId { owner: SymbolId("owner".into()), ordinal },
+                 serde_json::json!({"target":"target", "role":"call", "detail":"x".repeat(size), "location":{"start":ordinal,"end":ordinal+1}}))
+            }).collect();
+            let members = std::iter::once((
+                symbol.clone(),
+                uses.iter().map(|(id, _)| id.clone()).collect(),
+            ))
+            .collect();
+            let mut first = SyntaxQueries::default().candidate().unwrap();
+            first.capture_references(uses.clone(), &members).unwrap();
+            let mut shifted_uses = uses.clone();
+            for (_, reference) in &mut shifted_uses {
+                reference["location"]["start"] = Value::from(1000);
+                reference["location"]["end"] = Value::from(1001);
+            }
+            let mut shifted = first.candidate().unwrap();
+            COMPACT_ENCODINGS.set(0);
+            shifted
+                .capture_references(shifted_uses.clone(), &members)
+                .unwrap();
+            assert_eq!(
+                COMPACT_ENCODINGS.get(),
+                0,
+                "unchanged canonical references require no wire mirror or recompression"
+            );
+            for (id, expected) in &shifted_uses {
+                let node = InputNode::ResolvedReference(id.clone());
+                let before = first.table.input(&node);
+                let after = shifted.table.input(&node);
+                assert!(Bytes::ptr_eq(
+                    &before.get::<CompactJson>().bytes,
+                    &after.get::<CompactJson>().bytes
+                ));
+                assert_eq!(
+                    shifted.resolved_reference(id.clone()).unwrap(),
+                    canonical(expected)
+                );
+            }
+            assert_eq!(shifted.stats().recomputed, 0);
+            let mut changed_uses = shifted_uses.clone();
+            changed_uses[0].1["role"] = Value::String("read".into());
+            let mut changed = shifted.candidate().unwrap();
+            COMPACT_ENCODINGS.set(0);
+            changed
+                .capture_references(changed_uses.clone(), &members)
+                .unwrap();
+            assert_eq!(COMPACT_ENCODINGS.get(), 1);
+            assert!(changed.advanced);
+            assert_eq!(
+                changed.resolved_reference(uses[0].0.clone()).unwrap(),
+                canonical(&changed_uses[0].1)
+            );
+            let mut recovered = changed.candidate().unwrap();
+            COMPACT_ENCODINGS.set(0);
+            recovered
+                .capture_references(shifted_uses.clone(), &members)
+                .unwrap();
+            assert_eq!(COMPACT_ENCODINGS.get(), 1);
+            assert_eq!(
+                recovered.resolved_reference(uses[0].0.clone()).unwrap(),
+                canonical(&shifted_uses[0].1)
+            );
+            let mut removed = recovered.candidate().unwrap();
+            removed
+                .capture_references(vec![], &Default::default())
+                .unwrap();
+            assert!(removed.references(symbol).unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn restored_parse_token_inventories_decode_once_when_unchanged_and_twice_after_edits() {
+    let path = Path::new("shared-tokens.wi");
+    for count in [1, 8, 64] {
+        let source = (0..count)
+            .map(|i| format!("fn f{i}() -> i64 {{ return {i}; }}\n"))
+            .collect::<String>();
+        let mut first = SyntaxQueries::default().candidate().unwrap();
+        first.parse(path, FileId::ENTRY, &source).unwrap();
+        let disk = serde_json::to_vec(&first.disk_snapshot().unwrap()).unwrap();
+        for restored in [false, true] {
+            let accepted = if restored {
+                SyntaxQueries::from_disk(serde_json::from_slice(&disk).unwrap()).unwrap()
+            } else {
+                first.candidate().unwrap()
+            };
+            let mut warm = accepted.candidate().unwrap();
+            TOKEN_DECODINGS.set(0);
+            warm.parse(path, FileId::ENTRY, &source).unwrap();
+            assert_eq!(TOKEN_DECODINGS.get(), 1);
+            let (old, new) = warm.take_token_pairs(path).unwrap();
+            assert!(Rc::ptr_eq(&old, &new));
+            assert_eq!(old, new);
+            for edited in [
+                format!("\n{source}"),
+                source.replace("return 0", "return 9"),
+            ] {
+                let mut changed = warm.candidate().unwrap();
+                TOKEN_DECODINGS.set(0);
+                changed.parse(path, FileId::ENTRY, &edited).unwrap();
+                assert_eq!(TOKEN_DECODINGS.get(), 2);
+                let (before, after) = changed.take_token_pairs(path).unwrap();
+                assert!(!Rc::ptr_eq(&before, &after));
+                assert_ne!(before, after);
+                let mut recovered = changed.candidate().unwrap();
+                TOKEN_DECODINGS.set(0);
+                recovered.parse(path, FileId::ENTRY, &source).unwrap();
+                assert_eq!(TOKEN_DECODINGS.get(), 2);
+                let (prior, current) = recovered.take_token_pairs(path).unwrap();
+                assert_eq!(prior, after);
+                assert_eq!(current, old);
+            }
+        }
     }
 }

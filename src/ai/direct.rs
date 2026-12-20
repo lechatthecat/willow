@@ -251,7 +251,7 @@ impl From<Resolution> for DirectQueryResult {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct SelectorFilter {
     pub kind: Option<SymbolKind>,
     pub module: Option<String>,
@@ -417,6 +417,7 @@ fn inherited_member_rank(
 pub struct DirectSession {
     pub session: QuerySession,
     pub parallel: Option<super::parallel::Inputs>,
+    pub(super) overview: std::cell::OnceCell<super::overview::Index>,
     sources: HashMap<String, SourceIndex>,
     cached_entry: Option<(String, String)>,
     function_names: HashMap<String, String>,
@@ -425,6 +426,68 @@ pub struct DirectSession {
     default_methods: std::collections::HashSet<String>,
     lambda_symbols: HashMap<String, symbols::Symbol>,
     constructor_bodies: HashMap<String, String>,
+}
+/// One display pass may repeat the same module and package path for thousands
+/// of symbols. Keep only distinct raw identity paths for that pass, never query
+/// results or history. OsString keys avoid re-parsing native path components.
+#[derive(Default)]
+struct IdentityPaths {
+    relative: HashMap<std::ffi::OsString, Option<String>>,
+}
+impl IdentityPaths {
+    fn project(&mut self, workspace: &str, path: &Path) -> Option<String> {
+        if let Some(relative) = self.relative.get(path.as_os_str()) {
+            return relative.clone();
+        }
+        let relative = relative_identity_path(workspace, path);
+        self.relative
+            .insert(path.as_os_str().to_owned(), relative.clone());
+        relative
+    }
+}
+#[cfg(test)]
+thread_local! {
+    static IDENTITY_PATH_PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static METHOD_NODE_DEDUPLICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static IMPACT_SORT_KEY_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn relative_identity_path(workspace: &str, path: &Path) -> Option<String> {
+    #[cfg(test)]
+    IDENTITY_PATH_PROJECTIONS.set(IDENTITY_PATH_PROJECTIONS.get() + 1);
+    path.strip_prefix(workspace).ok().map(|relative| {
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if relative.is_empty() {
+            ".".into()
+        } else {
+            relative
+        }
+    })
+}
+fn project_symbol_identity(
+    identity: &mut SymbolIdentity,
+    absolute: bool,
+    mut project: impl FnMut(&Path) -> Option<String>,
+) {
+    use crate::package::PackageSourceIdentity;
+    if absolute {
+        return;
+    }
+    if let Some(relative) = project(Path::new(&identity.module)) {
+        identity.module = relative;
+    }
+    match &mut identity.package.source {
+        PackageSourceIdentity::Path { path } => {
+            if let Some(relative) = project(path) {
+                *path = PathBuf::from(relative);
+            }
+        }
+        PackageSourceIdentity::GitSubdirectory { path, .. } => {
+            if let Some(relative) = project(Path::new(path)) {
+                *path = relative;
+            }
+        }
+        PackageSourceIdentity::Git { .. } => {}
+    }
 }
 fn source_module(path: &str, workspace: &str) -> String {
     let path = Path::new(path)
@@ -511,6 +574,7 @@ impl DirectSession {
             default_methods: Default::default(),
             lambda_symbols,
             constructor_bodies,
+            overview: Default::default(),
         };
         session.index_source_methods();
         Ok(session)
@@ -608,7 +672,7 @@ impl DirectSession {
         reason = "Preserve the exported rename_with_emitter API"
     )]
     pub fn rename_with_emitter(
-        self,
+        mut self,
         entry: &Path,
         project: bool,
         selector: &str,
@@ -626,7 +690,7 @@ impl DirectSession {
         reason = "Preserve the exported rename_with_emitter API"
     )]
     pub fn rename_typed_with_emitter(
-        mut self,
+        &mut self,
         entry: &Path,
         project: bool,
         selector: &str,
@@ -748,7 +812,7 @@ impl DirectSession {
             project,
             request,
             edit::ChangeFormat::Diff,
-            self.session.snapshot,
+            self.session.snapshot.clone(),
         )?;
         let transaction = &preview.transaction;
         workspace.validate(transaction, emitter)?;
@@ -1169,156 +1233,167 @@ impl DirectSession {
             .map(|s| (s, s.chars().collect::<Vec<_>>()))
             .collect();
         let selector_scope = QualifiedName::new(&*suggestion_selector).qualifier();
-        for symbol in self
-            .session
-            .snapshot
-            .semantic
-            .symbols
-            .iter()
-            .chain(self.lambda_symbols.values())
-        {
-            if located
-                .as_ref()
-                .is_some_and(|ids| !ids.contains(&symbol.id))
+        // Exact selectors must still collect every overload and shadowed local,
+        // but do not need edit-distance ranking or fallback source labels.
+        // Only an unsuccessful name lookup pays for a second, fuzzy pass.
+        for fallback in [false, true] {
+            for symbol in self
+                .session
+                .snapshot
+                .semantic
+                .symbols
+                .iter()
+                .chain(self.lambda_symbols.values())
             {
-                continue;
-            }
-            // Builtin member calls are rename evidence, not name-selectable
-            // symbols: `len` must not become ambiguous with `Array::len`.
-            if located.is_none() && symbol.kind == SymbolKind::BuiltinMethod {
-                continue;
-            }
-            let qualified = self.selector(symbol);
-            // Preserve reusable overload selectors, but accept and suggest the
-            // source constructor spelling rather than its internal ordinal.
-            let source_selector = if symbol.kind == SymbolKind::Constructor {
-                qualified
-                    .rsplit_once('#')
-                    .map_or(qualified.as_str(), |(name, _)| name)
-            } else {
-                &qualified
-            };
-            // Scope existence is independent of the requested local kind. Even
-            // an empty function must not borrow another function's locals.
-            owner_exists |= selector_scope.is_some_and(|scope| {
-                source_selector == scope
-                    || QualifiedName::new(source_selector)
-                        .strip_tail(scope)
-                        .is_some()
-            });
-            if !self.matches_filter(symbol, filter) {
-                continue;
-            }
-            let local_name = local_plain(&symbol.kind, &qualified);
-            let matches_name = |name: &str| {
-                selector == name || QualifiedName::new(name).strip_tail(selector).is_some()
-            };
-            if located.is_some()
-                || matches_name(&qualified)
-                || (symbol.kind == SymbolKind::Constructor && matches_name(source_selector))
-                || local_name.is_some_and(matches_name)
-                || local_name.is_some_and(|name| constructor_local_matches(name, selector))
-                || selector == symbol.name
-            {
-                candidates.push(SelectedSymbol::declaration(symbol, qualified));
-            } else if symbol.kind != SymbolKind::Import {
-                // Imports alias declarations owned elsewhere; suggest those
-                // declarations rather than the importing module's alias.
-                let qualified = source_selector;
-                let name = local_name.unwrap_or(qualified);
-                // Lambda pseudo-names expose byte offsets; rank them after
-                // declarations and label them by source position below.
-                let lambda = self.lambda_symbols.contains_key(&symbol.id);
-                // Lambdas and shadowed locals display a source position, never
-                // their internal byte-offset pseudo-names.
-                let anchor = (lambda || local_name.is_some())
-                    .then(|| {
-                        symbol
-                            .location
-                            .as_ref()
-                            .map(|loc| (loc.path.clone(), loc.start))
-                    })
-                    .flatten();
-                let (owner, _) = QualifiedName::new(&name).split_last().unwrap_or(("", name));
-                let same_scope = selector_scope.is_none_or(|scope| {
-                    owner == scope || QualifiedName::new(owner).strip_tail(scope).is_some()
-                });
-                // A private field may be suggested through a same-module
-                // subclass by the checked hierarchy path below. Generic fuzzy
-                // matching must not expose it through another owner/module.
-                if symbol.kind == SymbolKind::Field
-                    && !symbol.details.is_public
-                    && !symbol.details.is_protected
-                    && !same_scope
+                if located
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&symbol.id))
                 {
                     continue;
                 }
-                let score = selector_suggestion_score(name, &segments).or_else(|| {
-                    // An exact declaration path under a different module is a
-                    // useful fallback, even when the module is not a typo.
-                    // Keep locals scoped and rank spelling matches ahead of it.
-                    if local_name.is_some() || lambda {
-                        return None;
+                // Builtin member calls are rename evidence, not name-selectable
+                // symbols: `len` must not become ambiguous with `Array::len`.
+                if located.is_none() && symbol.kind == SymbolKind::BuiltinMethod {
+                    continue;
+                }
+                let qualified = self.selector(symbol);
+                // Preserve reusable overload selectors, but accept and suggest the
+                // source constructor spelling rather than its internal ordinal.
+                let source_selector = if symbol.kind == SymbolKind::Constructor {
+                    qualified
+                        .rsplit_once('#')
+                        .map_or(qualified.as_str(), |(name, _)| name)
+                } else {
+                    &qualified
+                };
+                // Scope existence is independent of the requested local kind. Even
+                // an empty function must not borrow another function's locals.
+                owner_exists |= selector_scope.is_some_and(|scope| {
+                    source_selector == scope
+                        || QualifiedName::new(source_selector)
+                            .strip_tail(scope)
+                            .is_some()
+                });
+                if !self.matches_filter(symbol, filter) {
+                    continue;
+                }
+                let local_name = local_plain(&symbol.kind, &qualified);
+                let matches_name = |name: &str| {
+                    selector == name || QualifiedName::new(name).strip_tail(selector).is_some()
+                };
+                if located.is_some()
+                    || matches_name(&qualified)
+                    || (symbol.kind == SymbolKind::Constructor && matches_name(source_selector))
+                    || local_name.is_some_and(matches_name)
+                    || local_name.is_some_and(|name| constructor_local_matches(name, selector))
+                    || selector == symbol.name
+                {
+                    candidates.push(SelectedSymbol::declaration(symbol, qualified));
+                } else if fallback && symbol.kind != SymbolKind::Import {
+                    // Imports alias declarations owned elsewhere; suggest those
+                    // declarations rather than the importing module's alias.
+                    let qualified = source_selector;
+                    let name = local_name.unwrap_or(qualified);
+                    // Lambda pseudo-names expose byte offsets; rank them after
+                    // declarations and label them by source position below.
+                    let lambda = self.lambda_symbols.contains_key(&symbol.id);
+                    // Lambdas and shadowed locals display a source position, never
+                    // their internal byte-offset pseudo-names.
+                    let anchor = (lambda || local_name.is_some())
+                        .then(|| {
+                            symbol
+                                .location
+                                .as_ref()
+                                .map(|loc| (loc.path.clone(), loc.start))
+                        })
+                        .flatten();
+                    let (owner, _) = QualifiedName::new(&name).split_last().unwrap_or(("", name));
+                    let same_scope = selector_scope.is_none_or(|scope| {
+                        owner == scope || QualifiedName::new(owner).strip_tail(scope).is_some()
+                    });
+                    // A private field may be suggested through a same-module
+                    // subclass by the checked hierarchy path below. Generic fuzzy
+                    // matching must not expose it through another owner/module.
+                    if symbol.kind == SymbolKind::Field
+                        && !symbol.details.is_public
+                        && !symbol.details.is_protected
+                        && !same_scope
+                    {
+                        continue;
                     }
-                    let module = symbol
-                        .identity
-                        .as_ref()
-                        .map(|i| std::borrow::Cow::Borrowed(i.module.as_str()))
-                        .or_else(|| {
-                            symbol.location.as_ref().map(|loc| {
-                                std::borrow::Cow::Owned(source_module(&loc.path, self.workspace()))
-                            })
-                        })?;
-                    wrong_module_suggestion(name, &module, &suggestion_selector)
-                        .then_some(usize::MAX - 1)
-                });
-                if local_name.is_some() && same_scope && selector_scope.is_some() {
-                    scoped_locals += 1;
-                    sole_local =
-                        (scoped_locals == 1).then(|| (qualified.to_owned(), anchor.clone()));
+                    let score = selector_suggestion_score(name, &segments).or_else(|| {
+                        // An exact declaration path under a different module is a
+                        // useful fallback, even when the module is not a typo.
+                        // Keep locals scoped and rank spelling matches ahead of it.
+                        if local_name.is_some() || lambda {
+                            return None;
+                        }
+                        let module = symbol
+                            .identity
+                            .as_ref()
+                            .map(|i| std::borrow::Cow::Borrowed(i.module.as_str()))
+                            .or_else(|| {
+                                symbol.location.as_ref().map(|loc| {
+                                    std::borrow::Cow::Owned(source_module(
+                                        &loc.path,
+                                        self.workspace(),
+                                    ))
+                                })
+                            })?;
+                        wrong_module_suggestion(name, &module, &suggestion_selector)
+                            .then_some(usize::MAX - 1)
+                    });
+                    if local_name.is_some() && same_scope && selector_scope.is_some() {
+                        scoped_locals += 1;
+                        sole_local =
+                            (scoped_locals == 1).then(|| (qualified.to_owned(), anchor.clone()));
+                    }
+                    if local_name.is_none() && same_scope && selector_scope.is_some() {
+                        // Declarations sort by name; lambdas follow in source order.
+                        let order = anchor.clone().filter(|_| lambda);
+                        scope_fallback.push((order, qualified.to_owned(), anchor.clone()));
+                        scope_fallback.sort_unstable();
+                        scope_fallback.dedup();
+                        scope_fallback.truncate(5);
+                    }
+                    let previous = symbol.location.as_ref().is_some_and(|loc| {
+                        hints
+                            .get(&loc.path)
+                            .is_some_and(|starts| starts.contains(&loc.start))
+                    });
+                    if previous || score.is_some() {
+                        // A matching declaration beats spelling similarity. Position
+                        // breaks equal-score ties deterministically within a file.
+                        let position = symbol.location.as_ref().map_or(usize::MAX, |loc| loc.start);
+                        suggestions.push((
+                            !previous,
+                            lambda,
+                            score.unwrap_or(usize::MAX),
+                            position,
+                            qualified.to_owned(),
+                            anchor,
+                        ));
+                        suggestions.sort_unstable();
+                        suggestions.dedup();
+                        suggestions.truncate(5);
+                    } else if local_name.is_some() && renamed_owner_local_matches(name, &segments) {
+                        let position = symbol.location.as_ref().map_or(usize::MAX, |loc| loc.start);
+                        owner_fallback.push((
+                            true,
+                            lambda,
+                            usize::MAX - 2,
+                            position,
+                            qualified.to_owned(),
+                            anchor,
+                        ));
+                        owner_fallback.sort_unstable();
+                        owner_fallback.dedup();
+                        owner_fallback.truncate(5);
+                    }
                 }
-                if local_name.is_none() && same_scope && selector_scope.is_some() {
-                    // Declarations sort by name; lambdas follow in source order.
-                    let order = anchor.clone().filter(|_| lambda);
-                    scope_fallback.push((order, qualified.to_owned(), anchor.clone()));
-                    scope_fallback.sort_unstable();
-                    scope_fallback.dedup();
-                    scope_fallback.truncate(5);
-                }
-                let previous = symbol.location.as_ref().is_some_and(|loc| {
-                    hints
-                        .get(&loc.path)
-                        .is_some_and(|starts| starts.contains(&loc.start))
-                });
-                if previous || score.is_some() {
-                    // A matching declaration beats spelling similarity. Position
-                    // breaks equal-score ties deterministically within a file.
-                    let position = symbol.location.as_ref().map_or(usize::MAX, |loc| loc.start);
-                    suggestions.push((
-                        !previous,
-                        lambda,
-                        score.unwrap_or(usize::MAX),
-                        position,
-                        qualified.to_owned(),
-                        anchor,
-                    ));
-                    suggestions.sort_unstable();
-                    suggestions.dedup();
-                    suggestions.truncate(5);
-                } else if local_name.is_some() && renamed_owner_local_matches(name, &segments) {
-                    let position = symbol.location.as_ref().map_or(usize::MAX, |loc| loc.start);
-                    owner_fallback.push((
-                        true,
-                        lambda,
-                        usize::MAX - 2,
-                        position,
-                        qualified.to_owned(),
-                        anchor,
-                    ));
-                    owner_fallback.sort_unstable();
-                    owner_fallback.dedup();
-                    owner_fallback.truncate(5);
-                }
+            }
+            if !candidates.is_empty() || located.is_some() {
+                break;
             }
         }
         // An absent callable can have been renamed beyond the typo budget.
@@ -1594,7 +1669,7 @@ impl DirectSession {
                     return Ok(result);
                 }
             }
-            let mut impact = self.session.snapshot.impact(
+            let mut impact = self.session.impact(
                 &seeds,
                 Direction::Callers,
                 Limits::default(),
@@ -1614,29 +1689,20 @@ impl DirectSession {
                     _ => super::graph::ImpactRelation::IndirectCaller,
                 });
             }
-            impact.nodes.sort_by_cached_key(|node| {
-                let lambda = self
-                    .lambda_symbols
-                    .get(&node.id)
-                    .and_then(|s| s.location.as_ref());
-                (
-                    node.distance,
-                    lambda.is_some(),
-                    lambda.map_or_else(
-                        || node.selector.as_deref().unwrap_or_default().to_owned(),
-                        |l| l.path.clone(),
-                    ),
-                    lambda.map_or(0, |l| l.start),
-                )
-            });
+            self.sort_impact_nodes(&mut impact.nodes);
             return Ok(DirectQueryResult::new(
                 Status::Ok,
                 DirectQueryData::Impact { impact, symbol },
             ));
         }
+        let mut reference_total = None;
         let mut queried = match command {
             DirectCommand::Refs | DirectCommand::References => {
-                self.session.references_query(&function)
+                let (query, total) = self
+                    .session
+                    .references_query(&function, if all { None } else { Some(50) });
+                reference_total = Some(total);
+                query
             }
             DirectCommand::Effects => self
                 .session
@@ -1682,10 +1748,7 @@ impl DirectSession {
         if let DirectQueryData::Semantic(QueryData::References { references, .. }) =
             &mut result.data
         {
-            let total = references.len();
-            if !all {
-                references.truncate(50);
-            }
+            let total = reference_total.expect("reference queries retain the full match count");
             let shown = references.len();
             result.total = Some(total);
             result.shown = Some(shown);
@@ -1717,25 +1780,64 @@ impl DirectSession {
         result.selected = Some(symbol);
         result
     }
+    fn sort_impact_nodes(&self, nodes: &mut [super::graph::ImpactNode]) {
+        if self.lambda_symbols.is_empty() {
+            // The other cached-key components are constant without lambdas.
+            // Stable borrowed comparison preserves tie order without cloning
+            // every selector merely to sort one query's nodes.
+            nodes.sort_by(|a, b| {
+                (a.distance, a.selector.as_deref().unwrap_or_default())
+                    .cmp(&(b.distance, b.selector.as_deref().unwrap_or_default()))
+            });
+            return;
+        }
+        nodes.sort_by_cached_key(|node| {
+            #[cfg(test)]
+            IMPACT_SORT_KEY_COPIES.set(IMPACT_SORT_KEY_COPIES.get() + 1);
+            let lambda = self
+                .lambda_symbols
+                .get(&node.id)
+                .and_then(|s| s.location.as_ref());
+            (
+                node.distance,
+                lambda.is_some(),
+                lambda.map_or_else(
+                    || node.selector.as_deref().unwrap_or_default().to_owned(),
+                    |l| l.path.clone(),
+                ),
+                lambda.map_or(0, |l| l.start),
+            )
+        });
+    }
     /// Source declarations are the presentation unit, including inherited
     /// copies that were materialized only after a concrete call. Keep the
     /// shortest distance and the union of observed effects, without changing
     /// the graph used to discover callers. Work is linear in emitted nodes:
     /// effect and reason-code counts are fixed by the effect schema.
     fn project_method_nodes(&self, nodes: &mut Vec<super::graph::ImpactNode>) -> usize {
+        if self.source_methods.is_empty() {
+            return nodes.len();
+        }
         let mut visits = 0;
         let mut positions = HashMap::new();
         let mut projected: Vec<super::graph::ImpactNode> = Vec::with_capacity(nodes.len());
         for mut node in std::mem::take(nodes) {
             visits += 1;
-            if let Some(source) = self.source_methods.get(&node.id) {
-                let source = &self.snapshot().semantic.symbols[*source];
-                node.id.clone_from(&source.id);
-                // A lowered copy's identity can contain internal names. The
-                // selector below is the source-facing identity of this node.
-                node.identity.clone_from(&source.identity);
-            }
-            if let Some(&position) = positions.get(&node.id) {
+            let Some(&source_index) = self.source_methods.get(&node.id) else {
+                // Impact emits each validated function ID once. Every mapped
+                // declaration also maps itself, so an unmapped ID cannot
+                // collide with either another ordinary node or a method.
+                projected.push(node);
+                continue;
+            };
+            let source = &self.snapshot().semantic.symbols[source_index];
+            node.id.clone_from(&source.id);
+            // A lowered copy's identity can contain internal names. The
+            // selector below is the source-facing identity of this node.
+            node.identity.clone_from(&source.identity);
+            #[cfg(test)]
+            METHOD_NODE_DEDUPLICATIONS.set(METHOD_NODE_DEDUPLICATIONS.get() + 1);
+            if let Some(&position) = positions.get(&source_index) {
                 let prior: &mut super::graph::ImpactNode = &mut projected[position];
                 prior.distance = prior.distance.min(node.distance);
                 prior.graph_distance = prior.graph_distance.min(node.graph_distance);
@@ -1763,7 +1865,7 @@ impl DirectSession {
                     old.unknown_reasons = reasons;
                 }
             } else {
-                positions.insert(node.id.clone(), projected.len());
+                positions.insert(source_index, projected.len());
                 projected.push(node);
             }
         }
@@ -1930,23 +2032,28 @@ impl DirectSession {
         }
     }
     fn display_symbol_identity(&self, identity: &mut SymbolIdentity, absolute: bool) {
-        use crate::package::PackageSourceIdentity;
-        self.display_path(&mut identity.module, absolute);
-        match &mut identity.package.source {
-            PackageSourceIdentity::Path { path } => {
-                if !absolute && let Ok(relative) = path.strip_prefix(self.workspace()) {
-                    let relative = relative.to_string_lossy().replace('\\', "/");
-                    *path = if relative.is_empty() {
-                        PathBuf::from(".")
-                    } else {
-                        PathBuf::from(relative)
-                    };
-                }
-            }
-            PackageSourceIdentity::GitSubdirectory { path, .. } => {
-                self.display_path(path, absolute)
-            }
-            PackageSourceIdentity::Git { .. } => {}
+        project_symbol_identity(identity, absolute, |path| {
+            relative_identity_path(self.workspace(), path)
+        });
+    }
+    fn display_symbol_identity_cached(
+        &self,
+        identity: &mut SymbolIdentity,
+        absolute: bool,
+        paths: &mut IdentityPaths,
+    ) {
+        project_symbol_identity(identity, absolute, |path| {
+            paths.project(self.workspace(), path)
+        });
+    }
+    fn display_identity_cached(
+        &self,
+        identity: &mut Option<SymbolIdentity>,
+        absolute: bool,
+        paths: &mut IdentityPaths,
+    ) {
+        if let Some(identity) = identity {
+            self.display_symbol_identity_cached(identity, absolute, paths);
         }
     }
     fn display_rust_crate(
@@ -2173,8 +2280,9 @@ impl DirectSession {
             }
             DirectQueryData::Impact { impact, symbol } => {
                 self.display_selected(symbol, absolute)?;
+                let mut paths = IdentityPaths::default();
                 for node in &mut impact.nodes {
-                    self.display_identity(&mut node.identity, absolute);
+                    self.display_identity_cached(&mut node.identity, absolute, &mut paths);
                     for state in &mut node.effects {
                         self.display_effect_state(state, absolute)?;
                     }
@@ -2186,11 +2294,15 @@ impl DirectSession {
                     if let Some(dependency) = &mut boundary.crate_identity {
                         self.display_rust_crate(dependency, absolute)?;
                     }
-                    self.display_identity(&mut boundary.identity, absolute);
+                    self.display_identity_cached(&mut boundary.identity, absolute, &mut paths);
                 }
                 for dependency in &mut impact.external_dependencies {
-                    self.display_symbol_identity(&mut dependency.from, absolute);
-                    self.display_symbol_identity(&mut dependency.target, absolute);
+                    self.display_symbol_identity_cached(&mut dependency.from, absolute, &mut paths);
+                    self.display_symbol_identity_cached(
+                        &mut dependency.target,
+                        absolute,
+                        &mut paths,
+                    );
                 }
             }
             DirectQueryData::Semantic(data) => match data {
@@ -2464,6 +2576,69 @@ fn selector_typo_distance(a: &str, b: &[char]) -> Option<usize> {
 #[cfg(test)]
 mod typo_tests {
     use super::{selector_suggestion_score, selector_typo_distance};
+
+    #[test]
+    fn exact_and_ambiguous_selectors_skip_fuzzy_work_on_increasing_symbols() {
+        use super::*;
+        for size in [16, 64, 256] {
+            let mut snapshot = Snapshot {
+                edit_context: None,
+                version: 1,
+                compiler: storage::compiler_stamp(),
+                compatibility: String::new(),
+                workspace: std::env::temp_dir().to_string_lossy().into_owned(),
+                revision: String::new(),
+                sources: BTreeMap::new(),
+                semantic: Default::default(),
+                functions: vec![],
+            };
+            for index in 0..size + 2 {
+                snapshot.semantic.symbols.push(symbols::Symbol {
+                    identity: None,
+                    id: format!("constant-{index}"),
+                    name: if index < size {
+                        format!("value{index}")
+                    } else {
+                        "shared".into()
+                    },
+                    source_name: None,
+                    origin: Default::default(),
+                    kind: SymbolKind::Const,
+                    location: None,
+                    ty: None,
+                    details: Default::default(),
+                });
+            }
+            snapshot.revision = snapshot.digest().unwrap();
+            let mut session = DirectSession::new(snapshot).unwrap();
+            for selector in ["value0", "shared"] {
+                SEGMENTS.set(0);
+                CELLS.set(0);
+                let result = session
+                    .resolve_typed(selector, &SelectorFilter::default())
+                    .unwrap();
+                match result {
+                    Resolution::Ok { symbol } => assert_eq!(symbol.name, "value0"),
+                    Resolution::Ambiguous { candidates } => {
+                        assert_eq!(selector, "shared");
+                        assert_eq!(candidates.len(), 2);
+                    }
+                    Resolution::Unknown { .. } => panic!("exact selector missing"),
+                }
+                assert_eq!(SEGMENTS.get(), 0, "size={size} selector={selector}");
+                assert_eq!(CELLS.get(), 0);
+            }
+            SEGMENTS.set(0);
+            let missing = session
+                .resolve_typed("vaule0", &SelectorFilter::default())
+                .unwrap();
+            let Resolution::Unknown { suggestions, .. } = missing else {
+                panic!("typo resolved");
+            };
+            assert!(suggestions.iter().any(|name| name == "value0"));
+            assert!(SEGMENTS.get() > 0);
+        }
+    }
 
     #[test]
     fn local_suggestion_normalization_streams_once_with_bounded_candidates() {
@@ -2772,4 +2947,436 @@ pub struct RenameApplied {
     pub edits: usize,
     pub declarations_updated: usize,
     pub references_updated: usize,
+}
+
+#[cfg(test)]
+mod identity_path_tests {
+    use super::*;
+    use crate::package::{PackageIdentity, PackageSourceIdentity};
+
+    fn identity(module: String, source: PackageSourceIdentity) -> SymbolIdentity {
+        SymbolIdentity {
+            package: PackageIdentity {
+                name: "sample".into(),
+                version: "1".into(),
+                source,
+                revision: None,
+            },
+            module,
+            symbol: "selected".into(),
+        }
+    }
+    // Oracle preserves the original direct identity presentation policy.
+    fn original(mut identity: SymbolIdentity, workspace: &str, absolute: bool) -> SymbolIdentity {
+        fn string(path: &mut String, workspace: &str) {
+            if let Ok(relative) = Path::new(path).strip_prefix(workspace) {
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                *path = if relative.is_empty() {
+                    ".".into()
+                } else {
+                    relative
+                };
+            }
+        }
+        if !absolute {
+            string(&mut identity.module, workspace);
+            match &mut identity.package.source {
+                PackageSourceIdentity::Path { path } => {
+                    if let Ok(relative) = path.strip_prefix(workspace) {
+                        let relative = relative.to_string_lossy().replace('\\', "/");
+                        *path = if relative.is_empty() {
+                            PathBuf::from(".")
+                        } else {
+                            PathBuf::from(relative)
+                        };
+                    }
+                }
+                PackageSourceIdentity::GitSubdirectory { path, .. } => string(path, workspace),
+                PackageSourceIdentity::Git { .. } => {}
+            }
+        }
+        identity
+    }
+    #[test]
+    fn identity_path_projection_preserves_native_absolute_and_package_spelling() {
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let workspace = root.to_str().unwrap();
+        let outside = root.parent().unwrap().join("outside-identity");
+        let modules = [
+            workspace.to_owned(),
+            root.join("module.wi").to_string_lossy().into_owned(),
+            root.join("literal\\module.wi")
+                .to_string_lossy()
+                .into_owned(),
+            outside.to_string_lossy().into_owned(),
+            "logical::module".into(),
+        ];
+        let sources = vec![
+            PackageSourceIdentity::Path { path: root.clone() },
+            PackageSourceIdentity::Path {
+                path: root.join("dependency"),
+            },
+            PackageSourceIdentity::Path { path: outside },
+            PackageSourceIdentity::GitSubdirectory {
+                url: "https://example.invalid/library".into(),
+                path: root.join("git-subdir").to_string_lossy().into_owned(),
+            },
+            PackageSourceIdentity::GitSubdirectory {
+                url: "https://example.invalid/library".into(),
+                path: "relative/subdir".into(),
+            },
+            PackageSourceIdentity::Git {
+                url: "https://example.invalid/library".into(),
+            },
+        ];
+        #[cfg(unix)]
+        let sources = {
+            use std::os::unix::ffi::OsStringExt;
+            let mut sources = sources;
+            sources.push(PackageSourceIdentity::Path {
+                path: root.join(std::ffi::OsString::from_vec(b"non-utf8-\xff".to_vec())),
+            });
+            sources
+        };
+        for absolute in [false, true] {
+            let mut paths = IdentityPaths::default();
+            IDENTITY_PATH_PROJECTIONS.set(0);
+            for _ in 0..3 {
+                for module in &modules {
+                    for source in &sources {
+                        let mut actual = identity(module.clone(), source.clone());
+                        let expected = original(actual.clone(), workspace, absolute);
+                        project_symbol_identity(&mut actual, absolute, |path| {
+                            paths.project(workspace, path)
+                        });
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+            assert_eq!(IDENTITY_PATH_PROJECTIONS.get(), paths.relative.len());
+            if absolute {
+                assert!(paths.relative.is_empty());
+            } else {
+                assert!(paths.relative.len() <= modules.len() + sources.len());
+            }
+        }
+    }
+    #[test]
+    fn identity_path_projection_work_scales_with_distinct_paths() {
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let workspace = root.to_str().unwrap();
+        for unique in [1, 8, 32] {
+            for repeats in [1, 8, 32] {
+                let mut paths = IdentityPaths::default();
+                IDENTITY_PATH_PROJECTIONS.set(0);
+                for repetition in 0..repeats {
+                    for module in 0..unique {
+                        let mut actual = identity(
+                            root.join(format!("module-{module}.wi"))
+                                .to_string_lossy()
+                                .into_owned(),
+                            PackageSourceIdentity::Path { path: root.clone() },
+                        );
+                        actual.symbol = format!("symbol-{repetition}");
+                        let expected = original(actual.clone(), workspace, false);
+                        project_symbol_identity(&mut actual, false, |path| {
+                            paths.project(workspace, path)
+                        });
+                        assert_eq!(
+                            serde_json::to_vec(&actual).unwrap(),
+                            serde_json::to_vec(&expected).unwrap()
+                        );
+                    }
+                }
+                assert_eq!(IDENTITY_PATH_PROJECTIONS.get(), unique + 1);
+                assert_eq!(paths.relative.len(), unique + 1);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod method_projection_tests {
+    use super::*;
+    fn original(session: &DirectSession, nodes: &mut Vec<super::graph::ImpactNode>) -> usize {
+        let mut visits = 0;
+        let mut positions = HashMap::new();
+        let mut projected: Vec<super::graph::ImpactNode> = Vec::with_capacity(nodes.len());
+        for mut node in std::mem::take(nodes) {
+            visits += 1;
+            if let Some(source) = session.source_methods.get(&node.id) {
+                let source = &session.snapshot().semantic.symbols[*source];
+                node.id.clone_from(&source.id);
+                // A lowered copy's identity can contain internal names. The
+                // selector below is the source-facing identity of this node.
+                node.identity.clone_from(&source.identity);
+            }
+            if let Some(&position) = positions.get(&node.id) {
+                let prior: &mut super::graph::ImpactNode = &mut projected[position];
+                prior.distance = prior.distance.min(node.distance);
+                prior.graph_distance = prior.graph_distance.min(node.graph_distance);
+                prior.level = (prior.distance + 1).min(3);
+                for (old, mut new) in prior.effects.iter_mut().zip(node.effects) {
+                    visits += 1;
+                    use super::effect_states::State;
+                    let rank = |state| match state {
+                        State::None => 0,
+                        State::Unknown => 1,
+                        State::May => 2,
+                    };
+                    let mut reasons = std::mem::take(&mut old.unknown_reasons);
+                    for reason in std::mem::take(&mut new.unknown_reasons) {
+                        if !reasons.iter().any(|r| r.code == reason.code) {
+                            reasons.push(reason);
+                        }
+                    }
+                    if rank(new.state) > rank(old.state)
+                        || old.state == State::None && new.assumption.is_some()
+                    {
+                        // Absence remains conditional if any copy needed a contract.
+                        *old = new;
+                    }
+                    old.unknown_reasons = reasons;
+                }
+            } else {
+                positions.insert(node.id.clone(), projected.len());
+                projected.push(node);
+            }
+        }
+        *nodes = projected;
+        visits
+    }
+
+    fn original_sort(session: &DirectSession, nodes: &mut [super::graph::ImpactNode]) {
+        nodes.sort_by_cached_key(|node| {
+            let lambda = session
+                .lambda_symbols
+                .get(&node.id)
+                .and_then(|s| s.location.as_ref());
+            (
+                node.distance,
+                lambda.is_some(),
+                lambda.map_or_else(
+                    || node.selector.as_deref().unwrap_or_default().to_owned(),
+                    |l| l.path.clone(),
+                ),
+                lambda.map_or(0, |l| l.start),
+            )
+        });
+    }
+
+    fn session(n: usize, methods: bool) -> DirectSession {
+        let mut snapshot = Snapshot {
+            edit_context: None,
+            version: 1,
+            compiler: storage::compiler_stamp(),
+            compatibility: String::new(),
+            workspace: "/virtual".into(),
+            revision: String::new(),
+            sources: BTreeMap::from([("/virtual/methods.wi".into(), hash("source"))]),
+            functions: Vec::new(),
+            semantic: Default::default(),
+        };
+        for i in 0..n {
+            for variant in 0..3 {
+                let id = format!("f{i}-{variant}");
+                let location = Location {
+                    display: None,
+                    path: "/virtual/methods.wi".into(),
+                    start: i * 10 + if variant == 0 { 0 } else { 2 },
+                    end: i * 10 + if variant == 0 { 1 } else { 4 },
+                };
+                snapshot.functions.push(Function {
+                    synthetic_kind: if variant == 2 {
+                        crate::qualified_name::SyntheticKind::InterfaceDefault
+                    } else {
+                        crate::qualified_name::SyntheticKind::Source
+                    },
+                    identity: None,
+                    source_name: None,
+                    body_id: None,
+                    body_location: None,
+                    rename_calls: vec![],
+                    rename_imports: vec![],
+                    id: id.clone(),
+                    module: location.path.clone(),
+                    name: id.clone(),
+                    locations: vec![location.clone()],
+                    synthetic: false,
+                    fingerprint: String::new(),
+                    body_fingerprint: String::new(),
+                    callees: vec![],
+                    runtime_effects: 0,
+                    unknown: false,
+                    unresolved: vec![],
+                });
+                if methods && variant == 1 {
+                    snapshot.semantic.symbols.push(symbols::Symbol {
+                        origin: Default::default(),
+                        identity: None,
+                        id,
+                        name: format!("method{i}"),
+                        source_name: Some(format!("Owner{i}::method{i}")),
+                        details: Default::default(),
+                        kind: SymbolKind::Method,
+                        location: Some(location),
+                        ty: None,
+                    });
+                }
+            }
+        }
+        snapshot.revision = snapshot.digest().unwrap();
+        DirectSession::new(snapshot).unwrap()
+    }
+    #[test]
+    fn mixed_method_projection_preserves_bytes_and_skips_ordinary_deduplication() {
+        for n in [8, 32, 128, 1024] {
+            let session = session(n, true);
+            assert_eq!(session.source_methods.len(), 2 * n);
+            // Every possible projected ID belongs to the mapped domain, so
+            // unmapped function IDs cannot collide with projected methods.
+            for &source in session.source_methods.values() {
+                let id = &session.snapshot().semantic.symbols[source].id;
+                assert_eq!(session.source_methods.get(id), Some(&source));
+            }
+            for ordinary_only in [false, true] {
+                for reverse in [false, true] {
+                    let mut nodes: Vec<_> = session
+                        .snapshot()
+                        .functions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, function)| {
+                            !ordinary_only || !session.source_methods.contains_key(&function.id)
+                        })
+                        .map(|(i, function)| super::super::graph::ImpactNode {
+                            identity: function.identity.clone(),
+                            id: function.id.clone(),
+                            level: 3,
+                            distance: n * 3 - i,
+                            graph_distance: n * 3 - i,
+                            effects: super::super::effect_states::Analysis::typed_unavailable(),
+                            selector: None,
+                            kind: None,
+                            relation: None,
+                        })
+                        .collect();
+                    if reverse {
+                        nodes.reverse();
+                    }
+                    let mut expected = nodes.clone();
+                    let expected_visits = original(&session, &mut expected);
+                    METHOD_NODE_DEDUPLICATIONS.set(0);
+                    let visits = session.project_method_nodes(&mut nodes);
+                    assert_eq!(visits, expected_visits);
+                    assert_eq!(
+                        serde_json::to_vec(&nodes).unwrap(),
+                        serde_json::to_vec(&expected).unwrap()
+                    );
+                    assert_eq!(
+                        METHOD_NODE_DEDUPLICATIONS.get(),
+                        if ordinary_only { 0 } else { 2 * n }
+                    );
+                    assert_eq!(nodes.len(), if ordinary_only { n } else { 2 * n });
+                }
+            }
+        }
+    }
+    #[test]
+    fn impact_borrowed_sort_preserves_cached_key_order_and_ties() {
+        for n in [8, 32, 128, 1024] {
+            for lambdas in [false, true] {
+                let mut session = session(1, true);
+                let mut nodes = Vec::new();
+                for i in 0..n {
+                    let id = format!("node-{i}");
+                    if lambdas && i % 3 == 0 {
+                        session.lambda_symbols.insert(
+                            id.clone(),
+                            symbols::Symbol {
+                                origin: Default::default(),
+                                identity: None,
+                                id: id.clone(),
+                                name: id.clone(),
+                                source_name: None,
+                                details: Default::default(),
+                                kind: SymbolKind::Function,
+                                location: (i % 2 == 0).then(|| Location {
+                                    display: None,
+                                    path: format!("/virtual/{}.wi", i % 5),
+                                    start: i % 7,
+                                    end: i % 7 + 1,
+                                }),
+                                ty: None,
+                            },
+                        );
+                    }
+                    nodes.push(super::super::graph::ImpactNode {
+                        identity: None,
+                        id,
+                        level: 3,
+                        distance: i % 5,
+                        graph_distance: i % 5,
+                        effects: vec![],
+                        selector: (i % 4 != 0).then(|| format!("selector-{}", i % 3)),
+                        kind: None,
+                        relation: None,
+                    });
+                }
+                for reverse in [false, true] {
+                    let mut actual = nodes.clone();
+                    if reverse {
+                        actual.reverse();
+                    }
+                    let mut expected = actual.clone();
+                    original_sort(&session, &mut expected);
+                    IMPACT_SORT_KEY_COPIES.set(0);
+                    session.sort_impact_nodes(&mut actual);
+                    assert_eq!(
+                        serde_json::to_vec(&actual).unwrap(),
+                        serde_json::to_vec(&expected).unwrap()
+                    );
+                    if !lambdas {
+                        assert_eq!(IMPACT_SORT_KEY_COPIES.get(), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_impact_projection_retains_its_vector_without_deduplication() {
+        for n in [8, 32, 128, 1024] {
+            let session = session(n, false);
+            assert!(session.source_methods.is_empty());
+            let mut nodes: Vec<_> = session
+                .snapshot()
+                .functions
+                .iter()
+                .enumerate()
+                .map(|(i, function)| super::super::graph::ImpactNode {
+                    identity: None,
+                    id: function.id.clone(),
+                    level: 3,
+                    distance: i % 5,
+                    graph_distance: i % 5,
+                    effects: vec![],
+                    selector: None,
+                    kind: None,
+                    relation: None,
+                })
+                .collect();
+            let mut expected = nodes.clone();
+            let expected_visits = original(&session, &mut expected);
+            let allocation = nodes.as_ptr();
+            METHOD_NODE_DEDUPLICATIONS.set(0);
+            assert_eq!(session.project_method_nodes(&mut nodes), expected_visits);
+            assert_eq!(nodes.as_ptr(), allocation);
+            assert_eq!(METHOD_NODE_DEDUPLICATIONS.get(), 0);
+            assert_eq!(
+                serde_json::to_vec(&nodes).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+        }
+    }
 }

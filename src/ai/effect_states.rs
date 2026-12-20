@@ -250,21 +250,6 @@ pub struct EffectState<W = WitnessEvidence, R = UnknownReason, A = assumptions::
     pub unknown_reasons: Vec<R>,
     pub witness: Option<W>,
 }
-type EffectView<'a> =
-    EffectState<&'a WitnessEvidence, &'a UnknownReason, &'a assumptions::Assumption>;
-impl EffectView<'_> {
-    fn into_owned(self) -> EffectState {
-        EffectState {
-            assumption: self.assumption.cloned(),
-            effect: self.effect,
-            evidence_kind: self.evidence_kind,
-            state: self.state,
-            unknown_reasons: self.unknown_reasons.into_iter().cloned().collect(),
-            witness: self.witness.cloned(),
-        }
-    }
-}
-
 #[derive(Clone, Default)]
 struct Fact {
     witness: Option<usize>,
@@ -762,13 +747,22 @@ impl Analysis {
     ) -> assumptions::Assumptions<&assumptions::Assumption> {
         self.assumptions.typed_output(function)
     }
-    fn output_view(&self, function: usize) -> Vec<EffectView<'_>> {
+    // Project directly into the caller's ownership form. In particular, impact
+    // needs owned locations for display conversion, without first allocating a
+    // second complete borrowed row and borrowed reason list for every function.
+    fn output_with<'a, W, R, A>(
+        &'a self,
+        function: usize,
+        witness: impl Fn(&'a WitnessEvidence) -> W,
+        reason: impl Fn(&'a UnknownReason) -> R,
+        assumption: impl Fn(&'a assumptions::Assumption) -> A,
+    ) -> Vec<EffectState<W, R, A>> {
         let assumptions = self.typed_assumptions(function);
         self.facts[function]
             .iter()
             .enumerate()
             .map(|(bit, fact)| {
-                let assumption = if (1 << bit) == RuntimeEffects::MAY_IO.bits() {
+                let assumed = if (1 << bit) == RuntimeEffects::MAY_IO.bits() {
                     assumptions.no_io
                 } else if (1 << bit) == RuntimeEffects::MAY_BLOCK.bits() {
                     assumptions.no_block
@@ -781,7 +775,7 @@ impl Analysis {
                     .reasons
                     .iter()
                     .flatten()
-                    .map(|&i| &self.reasons[i])
+                    .map(|&i| reason(&self.reasons[i]))
                     .collect();
                 EffectState {
                     effect: 1u8 << bit,
@@ -796,27 +790,30 @@ impl Analysis {
                         EvidenceKind::CompilerProven
                     } else if !reasons.is_empty() {
                         EvidenceKind::Unknown
-                    } else if assumption.is_some() {
+                    } else if assumed.is_some() {
                         EvidenceKind::Assumption
                     } else {
                         EvidenceKind::CompilerProven
                     },
-                    assumption,
-                    witness: fact.witness.map(|i| &self.witnesses[i]),
+                    assumption: assumed.map(&assumption),
+                    witness: fact.witness.map(|i| witness(&self.witnesses[i])),
                     unknown_reasons: reasons,
                 }
             })
             .collect()
     }
     pub fn typed_output(&self, function: usize) -> Vec<EffectState> {
-        self.output_view(function)
-            .into_iter()
-            .map(EffectView::into_owned)
-            .collect()
+        self.output_with(function, Clone::clone, Clone::clone, Clone::clone)
     }
     #[cfg(test)]
     pub fn output(&self, function: usize) -> Value {
-        serde_json::to_value(self.output_view(function)).expect("effect states serialize")
+        serde_json::to_value(self.output_with(
+            function,
+            |value| value,
+            |value| value,
+            |value| value,
+        ))
+        .expect("effect states serialize")
     }
     pub fn typed_unavailable() -> Vec<EffectState> {
         (0..COUNT)
@@ -1293,6 +1290,32 @@ mod tests {
             .iter()
             .any(|r| r["code"] == code)
     }
+    #[test]
+    fn owned_effect_rows_match_borrowed_projection_for_shared_witnesses_and_reasons() {
+        for n in [8, 32, 128] {
+            let mut snapshot = fixture(n);
+            witness(&mut snapshot, 0, 1, "panic", "panic");
+            snapshot.functions[0]
+                .unresolved
+                .push("external::callee".into());
+            for i in 1..n {
+                link(&mut snapshot, i, i - 1);
+            }
+            let analysis = Analysis::new(&snapshot);
+            for i in 0..n {
+                let owned = analysis.typed_output(i);
+                let borrowed = analysis.output_with(i, |value| value, |value| value, |value| value);
+                assert_eq!(
+                    serde_json::to_vec(&owned).unwrap(),
+                    serde_json::to_vec(&borrowed).unwrap()
+                );
+                assert_eq!(owned.len(), COUNT);
+                assert!(owned.iter().any(|state| state.witness.is_some()));
+                assert!(owned.iter().any(|state| !state.unknown_reasons.is_empty()));
+            }
+        }
+    }
+
     #[test]
     fn pure_is_none() {
         assert_eq!(output(&fixture(1), 0)[0]["state"], "none");

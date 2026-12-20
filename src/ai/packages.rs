@@ -331,7 +331,7 @@ pub struct ExternalDependency {
 impl Snapshot {
     pub(super) fn external_dependencies(
         &self,
-        index: &graph::Index<'_>,
+        callees: &[Vec<usize>],
         distances: &[usize],
     ) -> Vec<ExternalDependency> {
         let mut edges = Vec::new();
@@ -339,7 +339,7 @@ impl Snapshot {
             if distances[i] == usize::MAX {
                 continue;
             }
-            for &j in &index.callees[i] {
+            for &j in &callees[i] {
                 let target = &self.functions[j];
                 if let (Some(from), Some(to)) = (&f.identity, &target.identity)
                     && from.package != to.package

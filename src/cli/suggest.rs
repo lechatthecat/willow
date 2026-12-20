@@ -8,7 +8,7 @@ use willow_compiler::ai::{
 
 pub(super) const HELP: &str = "willow suggest parallel [SELECTOR] [--kind function|method] [--module MODULE] [--source FILE | --project-dir DIR] [--format human|json|ndjson] [--all] [--include-unknown] [--explain] [--absolute-paths] [--profile FILE]\nExplicit preparation: add --prepare CANDIDATE_ID [--prepare ID ...] --revision REV. Then use edit preview/validate/apply with the returned transaction. Suggestions never apply edits.";
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Options {
     selector: Option<String>,
     source: Option<PathBuf>,
@@ -123,12 +123,25 @@ fn parse(args: &[String]) -> Result<Options> {
     Ok(options)
 }
 
+enum QueryOutput {
+    Streamed,
+    Value(Value),
+    Resolution {
+        result: Box<willow_compiler::ai::direct::DirectQueryResult>,
+        revision: String,
+    },
+}
+
 fn execute(
     options: Options,
-    warnings: &mut usize,
+    warnings: &std::cell::Cell<usize>,
     hidden_flags: &mut Vec<&'static str>,
-) -> Result<Value> {
-    let (entry, root, project) = if let Some(source) = options.source {
+    cache: Option<&mut willow_compiler::SemanticCache>,
+    human: &mut dyn willow_compiler::diagnostics::DiagnosticEmitter,
+    format: OutputFormat,
+    output: &mut dyn std::io::Write,
+) -> Result<QueryOutput> {
+    let (entry, root, project) = if let Some(source) = &options.source {
         let entry = std::fs::canonicalize(source)?;
         let root = entry
             .parent()
@@ -146,8 +159,28 @@ fn execute(
         let manifest = project::ProjectManifest::load(&manifest)?;
         (manifest.entry_point(&root), root, true)
     };
-    let mut emitter = super::direct::WarningFilter {
-        inner: &mut willow_compiler::diagnostics::HumanEmitter,
+    struct WarningFilter<'a> {
+        inner: &'a mut dyn willow_compiler::diagnostics::DiagnosticEmitter,
+        show: bool,
+        count: &'a std::cell::Cell<usize>,
+    }
+    impl willow_compiler::diagnostics::DiagnosticEmitter for WarningFilter<'_> {
+        fn emit(
+            &mut self,
+            diagnostic: &willow_compiler::diagnostics::Diagnostic,
+            sources: &dyn willow_compiler::diagnostics::source_map::SourceLookup,
+        ) -> std::io::Result<()> {
+            if diagnostic.severity == willow_compiler::diagnostics::Severity::Warning {
+                self.count.set(self.count.get() + 1);
+                if !self.show {
+                    return Ok(());
+                }
+            }
+            self.inner.emit(diagnostic, sources)
+        }
+    }
+    let mut emitter = WarningFilter {
+        inner: human,
         show: options.warnings,
         count: warnings,
     };
@@ -164,9 +197,30 @@ fn execute(
             willow_compiler::ai::edit::ChangeFormat::Diff,
             &mut emitter,
         )?;
-        return Ok(json!({"schema":1,"kind":"suggest.parallel","status":"ok","result":prepared}));
+        return Ok(QueryOutput::Value(
+            json!({"schema":1,"kind":"suggest.parallel","status":"ok","result":prepared}),
+        ));
     }
-    let (snapshot, mut inputs) = willow_compiler::CompilerSession::new(
+    if let Some(cache) = cache {
+        return cache.with_session(
+            entry.to_str().context("non UTF-8 source")?,
+            project.then_some(root.clone()),
+            willow_compiler::SemanticMode::Suggest,
+            &mut emitter,
+            |session| {
+                query(
+                    &options,
+                    &root,
+                    hidden_flags,
+                    session,
+                    format,
+                    output,
+                    warnings.get(),
+                )
+            },
+        );
+    }
+    let (snapshot, inputs) = willow_compiler::CompilerSession::new(
         entry.to_str().context("non UTF-8 source")?,
         "",
         &CompilerOptions::debug(),
@@ -174,6 +228,27 @@ fn execute(
     )
     .suggest_parallel_with_emitter(&mut emitter)?;
     let mut session = DirectSession::new(snapshot)?;
+    session.parallel = Some(inputs);
+    query(
+        &options,
+        &root,
+        hidden_flags,
+        &mut session,
+        format,
+        output,
+        warnings.get(),
+    )
+}
+
+fn query(
+    options: &Options,
+    root: &std::path::Path,
+    hidden_flags: &mut Vec<&'static str>,
+    session: &mut DirectSession,
+    format: OutputFormat,
+    output: &mut dyn std::io::Write,
+    warnings: usize,
+) -> Result<QueryOutput> {
     let selected = if let Some(selector) = &options.selector {
         match session.resolve_typed(selector, &options.filter)? {
             Resolution::Ok { symbol } => {
@@ -190,9 +265,10 @@ fn execute(
             resolution => {
                 let mut result = willow_compiler::ai::direct::DirectQueryResult::from(resolution);
                 session.display_query_locations(&mut result, options.absolute)?;
-                return Ok(
-                    json!({"schema":1,"kind":"suggest.parallel","status":result.status,"revision":session.snapshot().workspace_revision()?,"result":result}),
-                );
+                return Ok(QueryOutput::Resolution {
+                    result: Box::new(result),
+                    revision: session.snapshot().workspace_revision()?,
+                });
             }
         }
     } else {
@@ -204,7 +280,14 @@ fn execute(
                 .collect(),
         )
     };
-    let mut report = suggest::query(session.snapshot(), &mut inputs, selected.as_ref())?;
+    let mut inputs = session
+        .parallel
+        .take()
+        .context("missing suggestion inputs")?;
+    let result = suggest::query(session.snapshot(), &mut inputs, selected.as_ref());
+    // Inputs belong to the retained session even when proof evaluation fails.
+    session.parallel = Some(inputs);
+    let mut report = result?;
     let names: HashMap<_, _> = session
         .callable_symbols(&SelectorFilter::default())
         .into_iter()
@@ -214,7 +297,7 @@ fn execute(
             candidate.selector.clone_from(name);
         }
     }
-    if let Some(path) = options.profile {
+    if let Some(path) = &options.profile {
         use std::io::Read;
         let mut bytes = Vec::new();
         std::fs::File::open(path)?
@@ -227,45 +310,133 @@ fn execute(
         )?;
     }
     *hidden_flags = report.present(options.all, options.unknown, options.explain);
-    let mut result = serde_json::to_value(report)?;
+    render_report(
+        report,
+        options,
+        root,
+        session,
+        hidden_flags,
+        format,
+        output,
+        warnings,
+    )?;
+    Ok(QueryOutput::Streamed)
+}
+
+// The typed semantic report owns candidates. Presentation allocates at most
+// one candidate tree, including its displayed locations, at a time.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Streaming presentation borrows independent report, source, format, and output state"
+)]
+fn render_report(
+    report: suggest::Suggestions,
+    options: &Options,
+    root: &std::path::Path,
+    session: &mut DirectSession,
+    hidden_flags: &[&str],
+    format: OutputFormat,
+    output: &mut dyn std::io::Write,
+    warnings: usize,
+) -> Result<()> {
+    // Value maps preserve the historical lexicographic JSON field order.
+    // Only fixed-size report metadata is materialized, never its candidate list.
+    let metadata = json!({
+        "schema": report.schema, "guidance": report.guidance,
+        "compiler": report.compiler, "configuration": report.configuration,
+        "revision": report.revision, "coverage": report.coverage,
+        "total": report.total, "eligible": report.eligible,
+        "shown": report.shown, "truncated": report.truncated,
+        "assumptions": report.assumptions, "work": report.work,
+        "candidates": [],
+    });
     let mut unavailable_sources = HashMap::new();
-    for candidate in result["candidates"]
-        .as_array_mut()
-        .expect("serialized suggestion reports contain a candidates array")
-    {
-        for at in candidate["spans"]
-            .as_array_mut()
-            .expect("serialized suggestion candidates contain a spans array")
-        {
+    let mut candidate_value = |candidate: &suggest::Candidate| -> Result<Value> {
+        let mut candidate = serde_json::to_value(candidate)?;
+        for at in candidate["spans"].as_array_mut().expect("candidate spans") {
             display(
                 at,
-                &root,
+                root,
                 options.absolute,
-                &mut session,
+                session,
                 &mut unavailable_sources,
             );
         }
         for obligation in candidate["obligations"]
             .as_array_mut()
-            .expect("serialized suggestion candidates contain an obligations array")
+            .expect("candidate obligations")
         {
             for key in ["witness", "origin"] {
                 if !obligation[key].is_null() {
                     display(
                         &mut obligation[key],
-                        &root,
+                        root,
                         options.absolute,
-                        &mut session,
+                        session,
                         &mut unavailable_sources,
                     );
                 }
             }
         }
+        Ok(candidate)
+    };
+    if format == OutputFormat::Human {
+        if report.candidates.is_empty() {
+            writeln!(output, "No parallel candidates.")?;
+        }
+        for candidate in &report.candidates {
+            let value = candidate_value(candidate)?;
+            writeln!(
+                output,
+                "{}",
+                human_candidate(
+                    &value,
+                    options.explain,
+                    &metadata["assumptions"],
+                    &metadata["revision"]
+                )
+            )?;
+        }
+        if !hidden_flags.is_empty() {
+            writeln!(
+                output,
+                "More candidates available; use {}.",
+                hidden_flags.join(" ")
+            )?;
+        }
+        return Ok(());
     }
-    let mut value =
-        json!({"schema":1,"kind":"suggest.parallel","status":"ok","revision":result["revision"]});
-    value["result"] = result;
-    Ok(value)
+    output.write_all(b"{\"diagnostics\":{\"warnings\":")?;
+    serde_json::to_writer(&mut *output, &warnings)?;
+    output.write_all(b"},\"kind\":\"suggest.parallel\",\"result\":{")?;
+    for (index, (key, value)) in metadata
+        .as_object()
+        .expect("report metadata")
+        .iter()
+        .enumerate()
+    {
+        if index != 0 {
+            output.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut *output, key)?;
+        output.write_all(b":")?;
+        if key == "candidates" {
+            output.write_all(b"[")?;
+            for (index, candidate) in report.candidates.iter().enumerate() {
+                if index != 0 {
+                    output.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *output, &candidate_value(candidate)?)?;
+            }
+            output.write_all(b"]")?;
+        } else {
+            serde_json::to_writer(&mut *output, value)?;
+        }
+    }
+    output.write_all(b"},\"revision\":")?;
+    serde_json::to_writer(&mut *output, &metadata["revision"])?;
+    output.write_all(b",\"schema\":1,\"status\":\"ok\"}\n")?;
+    Ok(())
 }
 
 fn display(
@@ -442,18 +613,175 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
         })
         .and_then(OutputFormat::parse)
         .unwrap_or_default();
-    let mut warnings = 0;
+    let parsed = parse(args);
+    if let Ok(options) = &parsed
+        && options.prepare.is_empty()
+        && let Some(code) = remote(options, format)?
+    {
+        return Ok(code);
+    }
+    render_result(
+        parsed,
+        format,
+        None,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    )
+}
+
+fn render_resolution<'a>(
+    mut result: willow_compiler::ai::direct::DirectQueryResult,
+    revision: &str,
+    warnings: usize,
+    format: OutputFormat,
+    output: &'a mut dyn std::io::Write,
+    errors: &'a mut dyn std::io::Write,
+) -> Result<i32> {
+    use willow_compiler::ai::{direct::DirectQueryData, query_result::Status};
+    let status = result.status;
+    let mut candidates = Vec::new();
+    let mut suggestions = Vec::new();
+    let mut suggestion_candidates = Vec::new();
+    match &mut result.data {
+        DirectQueryData::Ambiguous { candidates: values } => candidates = std::mem::take(values),
+        DirectQueryData::Unknown {
+            suggestions: values,
+            suggestion_candidates: described,
+        } => {
+            suggestions = std::mem::take(values);
+            suggestion_candidates = std::mem::take(described);
+        }
+        _ => {}
+    }
+    if format == OutputFormat::Human && status == Status::Ambiguous {
+        writeln!(errors, "suggest parallel: ambiguous")?;
+        for candidate in &candidates {
+            let kind = candidate.kind.as_str();
+            let context = if matches!(kind, "function" | "method") {
+                ""
+            } else {
+                "not a callable body; inspect with willow symbol: "
+            };
+            writeln!(
+                errors,
+                "  {context}{}",
+                super::direct::ambiguity_hint(
+                    &candidate.selector,
+                    kind,
+                    candidate.position_selector.as_deref()
+                )
+            )?;
+        }
+        return Ok(1);
+    }
+    // Only scalar/selection metadata is materialized. Candidate lists remain
+    // owned typed records and each candidate gets one temporary canonical map.
+    let mut metadata = serde_json::to_value(&result)?;
+    if !suggestion_candidates.is_empty() {
+        metadata
+            .as_object_mut()
+            .expect("resolution metadata")
+            .insert("suggestion_candidates".into(), Value::Array(Vec::new()));
+    }
+    let machine = format != OutputFormat::Human;
+    let output = if machine { output } else { errors };
+    if machine {
+        output.write_all(b"{\"diagnostics\":{\"warnings\":")?;
+        serde_json::to_writer(&mut *output, &warnings)?;
+        output.write_all(b"},\"kind\":\"suggest.parallel\",\"result\":")?;
+    }
+    output.write_all(b"{")?;
+    for (index, (key, value)) in metadata
+        .as_object()
+        .expect("resolution metadata")
+        .iter()
+        .enumerate()
+    {
+        if index != 0 {
+            output.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut *output, key)?;
+        output.write_all(b":")?;
+        let records = match key.as_str() {
+            "candidates" => Some(&candidates),
+            "suggestion_candidates" => Some(&suggestion_candidates),
+            _ => None,
+        };
+        if let Some(records) = records {
+            output.write_all(b"[")?;
+            for (index, candidate) in records.iter().enumerate() {
+                if index != 0 {
+                    output.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *output, &serde_json::to_value(candidate)?)?;
+            }
+            output.write_all(b"]")?;
+        } else if key == "suggestions" {
+            serde_json::to_writer(&mut *output, &suggestions)?;
+        } else {
+            serde_json::to_writer(&mut *output, value)?;
+        }
+    }
+    output.write_all(b"}")?;
+    if machine {
+        output.write_all(b",\"revision\":")?;
+        serde_json::to_writer(&mut *output, revision)?;
+        output.write_all(b",\"schema\":1,\"status\":")?;
+        serde_json::to_writer(&mut *output, &status)?;
+        output.write_all(b"}")?;
+    }
+    writeln!(output)?;
+    Ok(i32::from(status != Status::Ok))
+}
+
+fn render_result(
+    parsed: Result<Options>,
+    format: OutputFormat,
+    cache: Option<&mut willow_compiler::SemanticCache>,
+    output: &mut dyn std::io::Write,
+    errors: &mut dyn std::io::Write,
+) -> Result<i32> {
+    struct Diagnostics<'a>(&'a mut dyn std::io::Write);
+    impl willow_compiler::diagnostics::DiagnosticEmitter for Diagnostics<'_> {
+        fn emit(
+            &mut self,
+            diagnostic: &willow_compiler::diagnostics::Diagnostic,
+            sources: &dyn willow_compiler::diagnostics::source_map::SourceLookup,
+        ) -> std::io::Result<()> {
+            willow_compiler::diagnostics::reporter::emit_with(diagnostic, sources, &mut self.0)
+        }
+    }
+    let warnings = std::cell::Cell::new(0);
     let mut hidden_flags = Vec::new();
     let mut explain = false;
-    let (mut value, exit) = match parse(args) {
+    let (mut value, exit) = match parsed {
         Err(error) => (
             json!({"schema":1,"kind":"suggest.parallel","status":"invalid","message":error.to_string()}),
             2,
         ),
         Ok(options) => {
             explain = options.explain;
-            match execute(options, &mut warnings, &mut hidden_flags) {
-                Ok(value) => {
+            match execute(
+                options,
+                &warnings,
+                &mut hidden_flags,
+                cache,
+                &mut Diagnostics(errors),
+                format,
+                output,
+            ) {
+                Ok(QueryOutput::Streamed) => return Ok(0),
+                Ok(QueryOutput::Resolution { result, revision }) => {
+                    return render_resolution(
+                        *result,
+                        &revision,
+                        warnings.get(),
+                        format,
+                        output,
+                        errors,
+                    );
+                }
+                Ok(QueryOutput::Value(value)) => {
                     let exit = i32::from(value["status"] != "ok");
                     (value, exit)
                 }
@@ -464,11 +792,12 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             }
         }
     };
-    value["diagnostics"] = json!({"warnings":warnings});
+    value["diagnostics"] = json!({"warnings":warnings.get()});
     if format != OutputFormat::Human {
-        println!("{}", serde_json::to_string(&value)?);
+        serde_json::to_writer(&mut *output, &value)?;
+        writeln!(output)?;
     } else if value["status"] == "ambiguous" {
-        eprintln!("suggest parallel: ambiguous");
+        writeln!(errors, "suggest parallel: ambiguous")?;
         for candidate in value["result"]["candidates"]
             .as_array()
             .into_iter()
@@ -487,23 +816,29 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             } else {
                 "not a callable body; inspect with willow symbol: "
             };
-            eprintln!(
+            writeln!(
+                errors,
                 "  {context}{}",
                 super::direct::ambiguity_hint(
                     selector,
                     kind,
                     candidate["position_selector"].as_str()
                 )
-            );
+            )?;
         }
     } else if exit != 0 {
-        eprintln!("{}", value.get("message").unwrap_or(&value["result"]));
+        writeln!(
+            errors,
+            "{}",
+            value.get("message").unwrap_or(&value["result"])
+        )?;
     } else if let Some(candidates) = value["result"]["candidates"].as_array() {
         if candidates.is_empty() {
-            println!("No parallel candidates.");
+            writeln!(output, "No parallel candidates.")?;
         }
         for candidate in candidates {
-            println!(
+            writeln!(
+                output,
                 "{}",
                 human_candidate(
                     candidate,
@@ -511,15 +846,92 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
                     &value["result"]["assumptions"],
                     &value["revision"]
                 )
-            );
+            )?;
         }
         if !hidden_flags.is_empty() {
-            println!("More candidates available; use {}.", hidden_flags.join(" "));
+            writeln!(
+                output,
+                "More candidates available; use {}.",
+                hidden_flags.join(" ")
+            )?;
         }
     } else {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        serde_json::to_writer_pretty(&mut *output, &value)?;
+        writeln!(output)?;
     }
     Ok(exit)
+}
+
+fn remote(options: &Options, format: OutputFormat) -> Result<Option<i32>> {
+    if !willow_abi::settings::compiler_owner() {
+        return Ok(None);
+    }
+    let paths = (|| -> Result<_> {
+        if let Some(source) = &options.source {
+            return Ok((std::fs::canonicalize(source)?, None));
+        }
+        let (manifest, root) = project::find_project_manifest(
+            options
+                .project
+                .as_deref()
+                .unwrap_or(std::path::Path::new(".")),
+        )
+        .context("project manifest")?;
+        let manifest = project::ProjectManifest::load(&manifest)?;
+        Ok((
+            std::fs::canonicalize(manifest.entry_point(&root))?,
+            Some(std::fs::canonicalize(root)?),
+        ))
+    })();
+    let Ok((source, project)) = paths else {
+        return Ok(None);
+    };
+    let Some(source_str) = source.to_str() else {
+        return Ok(None);
+    };
+    let mut encoded = serde_json::to_value(options)?;
+    if project.is_some() {
+        encoded["project"] = serde_json::to_value(&project)?;
+    } else {
+        encoded["source"] = serde_json::to_value(&source)?;
+    }
+    if let Some(profile) = &options.profile {
+        encoded["profile"] = serde_json::to_value(if profile.is_absolute() {
+            profile.clone()
+        } else {
+            std::env::current_dir()?.join(profile)
+        })?;
+    }
+    willow_compiler::compiler_db::owner::semantic::query(
+        source_str,
+        project.as_deref(),
+        json!({"family":"suggest", "options":encoded, "format":format}),
+    )
+}
+
+pub(super) fn serve(
+    payload: Value,
+    cache: &mut willow_compiler::SemanticCache,
+    output: &mut dyn std::io::Write,
+    errors: &mut dyn std::io::Write,
+) -> Result<i32> {
+    #[derive(serde::Deserialize)]
+    struct Remote {
+        options: Options,
+        format: OutputFormat,
+    }
+    let request: Remote = serde_json::from_value(payload)?;
+    anyhow::ensure!(
+        request.options.prepare.is_empty(),
+        "suggest preparation requires local execution"
+    );
+    render_result(
+        Ok(request.options),
+        request.format,
+        Some(cache),
+        output,
+        errors,
+    )
 }
 
 #[cfg(test)]
@@ -573,6 +985,166 @@ mod tests {
             .suggest_parallel_with_emitter(&mut willow_compiler::diagnostics::HumanEmitter)
             .unwrap()
             .0
+    }
+
+    #[test]
+    fn suggestion_resolution_streams_large_ambiguity_and_unknown_canonical_bytes() {
+        use willow_compiler::ai::direct::{DirectQueryResult, SelectedSymbol};
+        struct BoundedWrites(Vec<u8>);
+        impl std::io::Write for BoundedWrites {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert!(bytes.len() <= 4096, "whole rendered response buffered");
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for count in [1, 32, 1024] {
+            let candidates = (0..count)
+                .map(|index| SelectedSymbol {
+                    id: format!("id:{index}"),
+                    identity: None,
+                    kind: if index % 2 == 0 {
+                        "function".into()
+                    } else {
+                        "class".into()
+                    },
+                    location: None,
+                    name: "f".into(),
+                    qualified_name: Some(format!("module{index}::f")),
+                    selector: format!("module{index}::f"),
+                    position_selector: Some(format!("module{index}.wi:1:1")),
+                    is_static: None,
+                    call_form: None,
+                })
+                .collect::<Vec<_>>();
+            for resolution in [
+                Resolution::Ambiguous {
+                    candidates: candidates.clone(),
+                },
+                Resolution::Unknown {
+                    reason: "No such symbol: é猫".into(),
+                    suggestions: candidates.iter().map(|c| c.selector.clone()).collect(),
+                    suggestion_candidates: candidates.clone(),
+                },
+                Resolution::Unknown {
+                    reason: "No candidates".into(),
+                    suggestions: Vec::new(),
+                    suggestion_candidates: Vec::new(),
+                },
+            ] {
+                let result = DirectQueryResult::from(resolution);
+                let data = serde_json::to_value(&result).unwrap();
+                let envelope = json!({"schema":1,"kind":"suggest.parallel","status":result.status,"revision":"revision","result":data,"diagnostics":{"warnings":7}});
+                for format in [
+                    OutputFormat::Json,
+                    OutputFormat::Ndjson,
+                    OutputFormat::Human,
+                ] {
+                    let mut output = BoundedWrites(Vec::new());
+                    let mut errors = BoundedWrites(Vec::new());
+                    let code = render_resolution(
+                        result.clone(),
+                        "revision",
+                        7,
+                        format,
+                        &mut output,
+                        &mut errors,
+                    )
+                    .unwrap();
+                    assert_eq!(code, 1);
+                    if format != OutputFormat::Human {
+                        assert!(errors.0.is_empty());
+                        assert_eq!(output.0, format!("{envelope}\n").as_bytes());
+                    } else {
+                        assert!(output.0.is_empty());
+                        let expected = if result.status
+                            == willow_compiler::ai::query_result::Status::Ambiguous
+                        {
+                            let mut expected = String::from("suggest parallel: ambiguous\n");
+                            for candidate in data["candidates"].as_array().unwrap() {
+                                let kind = candidate["kind"].as_str().unwrap();
+                                let context = if matches!(kind, "function" | "method") {
+                                    ""
+                                } else {
+                                    "not a callable body; inspect with willow symbol: "
+                                };
+                                expected.push_str(&format!(
+                                    "  {context}{}\n",
+                                    super::super::direct::ambiguity_hint(
+                                        candidate["selector"].as_str().unwrap(),
+                                        kind,
+                                        candidate["position_selector"].as_str()
+                                    )
+                                ));
+                            }
+                            expected
+                        } else {
+                            format!("{data}\n")
+                        };
+                        assert_eq!(errors.0, expected.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn suggestion_streaming_matches_canonical_materialized_output() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/example/parallel_stdlib_origins.wi"
+        );
+        let (snapshot, mut inputs) =
+            willow_compiler::CompilerSession::new(path, "", &CompilerOptions::debug(), None)
+                .suggest_parallel_with_emitter(&mut willow_compiler::diagnostics::HumanEmitter)
+                .unwrap();
+        let root = PathBuf::from(&snapshot.workspace);
+        let mut session = DirectSession::new(snapshot).unwrap();
+        let mut report = suggest::query(session.snapshot(), &mut inputs, None).unwrap();
+        let hidden = report.present(true, true, true);
+        assert!(!report.candidates.is_empty());
+        // Independent legacy presentation oracle; full materialization is confined
+        // to this regression, where it verifies bytes and field ordering.
+        let mut expected = serde_json::to_value(&report).unwrap();
+        let mut unavailable = HashMap::new();
+        for candidate in expected["candidates"].as_array_mut().unwrap() {
+            for at in candidate["spans"].as_array_mut().unwrap() {
+                display(at, &root, false, &mut session, &mut unavailable);
+            }
+            for obligation in candidate["obligations"].as_array_mut().unwrap() {
+                for key in ["witness", "origin"] {
+                    if !obligation[key].is_null() {
+                        display(
+                            &mut obligation[key],
+                            &root,
+                            false,
+                            &mut session,
+                            &mut unavailable,
+                        );
+                    }
+                }
+            }
+        }
+        let expected = json!({"schema":1,"kind":"suggest.parallel","status":"ok",
+            "revision":expected["revision"],"result":expected,"diagnostics":{"warnings":3}});
+        let mut bytes = Vec::new();
+        render_report(
+            report,
+            &Options::default(),
+            &root,
+            &mut session,
+            &hidden,
+            OutputFormat::Json,
+            &mut bytes,
+            3,
+        )
+        .unwrap();
+        let mut oracle = serde_json::to_vec(&expected).unwrap();
+        oracle.push(b'\n');
+        assert_eq!(bytes, oracle);
     }
 
     #[test]

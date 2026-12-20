@@ -939,6 +939,9 @@ impl BuiltinPathOptions {
 /// Own one immutable revision and its indexes. Query calls do no frontend work.
 pub struct QuerySession {
     pub(crate) source_revision: String,
+    // Selected effects can override source_revision; impact still identifies
+    // the immutable snapshot whose graph it walks.
+    impact_revision: String,
     contextual_effects: Option<Box<QuerySession>>,
     effect_states: Option<effect_states::Analysis>,
     packages: packages::PackageIndex,
@@ -954,12 +957,17 @@ pub struct QuerySession {
     /// sorted by `(start, end)`; values index `semantic.references`.
     typed_calls: HashMap<String, Vec<(usize, usize, usize)>>,
     callees: Vec<Vec<usize>>,
+    callers: Vec<Vec<usize>>,
+    instances: std::cell::OnceCell<graph::InstanceIndex>,
     spawn_only_edges: std::collections::HashSet<(usize, usize)>,
     dispatch_callers: Vec<Vec<usize>>,
     indirect_references: HashMap<Type, Vec<usize>>,
     pub queries: usize,
     pub position_comparisons: usize,
     pub effect_edge_visits: usize,
+    /// Revision-wide effect analysis work, distinct from per-query witness walks.
+    pub effect_analysis_builds: usize,
+    pub effect_analysis_edge_visits: usize,
     /// Number of builtin call-chain entries represented by selected output paths.
     pub builtin_chain_entries: usize,
 }
@@ -1010,6 +1018,22 @@ struct PositionEvent {
     add: bool,
     kind: u8,
     index: usize,
+}
+
+fn typed_call_index(snapshot: &Snapshot) -> HashMap<String, Vec<(usize, usize, usize)>> {
+    let mut typed_calls: HashMap<String, Vec<(usize, usize, usize)>> = HashMap::new();
+    for (i, r) in snapshot.semantic.references.iter().enumerate() {
+        if r.role == "call" && r.ty.is_some() && r.location.start < r.location.end {
+            typed_calls
+                .entry(r.location.path.clone())
+                .or_default()
+                .push((r.location.start, r.location.end, i));
+        }
+    }
+    for calls in typed_calls.values_mut() {
+        calls.sort_unstable();
+    }
+    typed_calls
 }
 
 impl QuerySession {
@@ -1175,31 +1199,24 @@ impl QuerySession {
         let graph = graph::Index::new(&snapshot.functions);
         let dispatch_callers = graph
             .callers
-            .into_iter()
+            .iter()
             .map(|callers| {
                 callers
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .filter(|&i| snapshot.functions[i].synthetic)
                     .collect()
             })
             .collect();
         let callees = graph.callees;
+        let callers = graph.callers;
         let packages = packages::PackageIndex::new(&snapshot);
-        let mut typed_calls: HashMap<String, Vec<(usize, usize, usize)>> = HashMap::new();
-        for (i, r) in snapshot.semantic.references.iter().enumerate() {
-            if r.role == "call" && r.ty.is_some() && r.location.start < r.location.end {
-                typed_calls
-                    .entry(r.location.path.clone())
-                    .or_default()
-                    .push((r.location.start, r.location.end, i));
-            }
-        }
-        for calls in typed_calls.values_mut() {
-            calls.sort_unstable();
-        }
+        let typed_calls = typed_call_index(&snapshot);
         let names = display::TypeNames::new(&snapshot);
+        let impact_revision = snapshot.workspace_revision()?;
         Ok(Self {
-            source_revision: snapshot.workspace_revision()?,
+            source_revision: impact_revision.clone(),
+            impact_revision,
             spawn_only_edges: spawn_only_edges(&snapshot),
             effect_states: None,
             contextual_effects: None,
@@ -1214,11 +1231,15 @@ impl QuerySession {
             positions,
             typed_calls,
             callees,
+            callers,
+            instances: Default::default(),
             dispatch_callers,
             indirect_references,
             queries: 0,
             position_comparisons: 0,
             effect_edge_visits: 0,
+            effect_analysis_builds: 0,
+            effect_analysis_edge_visits: 0,
             builtin_chain_entries: 0,
         })
     }
@@ -1259,9 +1280,22 @@ impl QuerySession {
         self.queries += 1;
         self.symbol_info(function)
     }
-    pub(super) fn references_query(&mut self, function: &str) -> QueryResult {
+    pub(super) fn references_query(
+        &mut self,
+        function: &str,
+        limit: Option<usize>,
+    ) -> (QueryResult, usize) {
         self.queries += 1;
-        self.function_references(function)
+        if let Some(limit) = limit {
+            self.function_references_capped(function, limit)
+        } else {
+            let result = self.function_references(function);
+            let QueryData::References { references, .. } = &result.data else {
+                unreachable!("reference query always returns reference data")
+            };
+            let total = references.len();
+            (result, total)
+        }
     }
     pub(super) fn effects_query(
         &mut self,
@@ -1411,6 +1445,62 @@ impl QuerySession {
                 payload_display: vec![],
             }),
         })
+    }
+    fn initialize_effect_states(&mut self) {
+        if self.effect_states.is_none() {
+            let analysis = effect_states::Analysis::new(&self.snapshot);
+            self.effect_analysis_builds += 1;
+            self.effect_analysis_edge_visits += analysis.edge_visits;
+            crate::query_stats::query_cache(|| {
+                serde_json::json!({"semantic_analysis": {
+                "effect_query_nodes": self.snapshot.functions.len(), "effect_query_edges": analysis.edge_visits
+            }}).to_string()
+            });
+            self.effect_states = Some(analysis);
+        }
+    }
+    /// Reuse revision-wide effect states while preserving the snapshot graph walk.
+    pub fn impact(
+        &mut self,
+        seeds: &[String],
+        direction: Direction,
+        limits: Limits,
+        revision: Option<&str>,
+    ) -> Result<Impact> {
+        self.initialize_effect_states();
+        ensure!(
+            revision
+                .is_none_or(|revision| revision == self.snapshot.revision
+                    || revision == self.impact_revision),
+            "stale workspace revision"
+        );
+        ensure!(limits.max_nodes > 0, "max_nodes must be positive");
+        let empty = graph::InstanceIndex::default();
+        let instances = if matches!(direction, Direction::Callers)
+            && !self.snapshot.semantic.instances.is_empty()
+        {
+            self.instances.get_or_init(|| {
+                graph::InstanceIndex::new(
+                    &self.snapshot.semantic.instances,
+                    self.snapshot.functions.len(),
+                )
+            })
+        } else {
+            &empty
+        };
+        self.snapshot.impact_indexed(
+            seeds,
+            direction,
+            limits,
+            self.effect_states.as_ref(),
+            graph::ImpactGraph {
+                lookup: |id: &str| self.functions.get(id).copied(),
+                callers: &self.callers,
+                callees: &self.callees,
+                instances,
+            },
+            || Ok(self.impact_revision.clone()),
+        )
     }
     pub fn revision(&self) -> &str {
         &self.source_revision
@@ -1701,16 +1791,130 @@ impl QuerySession {
         }
     }
 
+    /// Keep full occurrence counts and coverage, but only own records that
+    /// survive the direct command's result cap. Borrowed keys group occurrences;
+    /// links preserve encounter order for field merging at the same location.
+    fn function_references_capped(&self, function: &str, limit: usize) -> (QueryResult, usize) {
+        let Some(&root) = self.functions.get(function) else {
+            let Some(indices) = self.symbol_references.get(function) else {
+                return (self.function_references(function), 0);
+            };
+            let mut references: Vec<_> = indices
+                .iter()
+                .map(|&i| ReferenceSource::Token(&self.snapshot.semantic.references[i], false))
+                .collect();
+            references.sort_by_key(ReferenceSource::key);
+            let total = references.len();
+            return (
+                QueryResult {
+                    status: Status::Ok,
+                    data: QueryData::References {
+                        references: references
+                            .iter()
+                            .take(limit)
+                            .map(ReferenceSource::materialize)
+                            .collect(),
+                        coverage: Some("compiler-resolved".into()),
+                        unresolved_candidates: None,
+                    },
+                },
+                total,
+            );
+        };
+        let mut sources: Vec<(ReferenceSource<'_>, Option<usize>)> = Vec::new();
+        let mut groups: Vec<ReferenceGroup<'_>> = Vec::new();
+        let mut by_location = HashMap::new();
+        self.visit_call_references(function, root, |source| {
+            let key = source.key();
+            let next = sources.len();
+            match by_location.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(groups.len());
+                    groups.push(ReferenceGroup {
+                        key,
+                        first: next,
+                        last: next,
+                        resolved: source.resolved(),
+                    });
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let group = &mut groups[*entry.get()];
+                    sources[group.last].1 = Some(next);
+                    group.last = next;
+                    group.resolved |= source.resolved();
+                }
+            }
+            sources.push((source, None));
+        });
+        drop(by_location);
+        let total = groups.len();
+        let shown = limit.min(total);
+        if shown > 0 {
+            if shown < total {
+                groups.select_nth_unstable_by_key(shown, |group| group.key);
+            }
+            groups[..shown].sort_unstable_by_key(|group| group.key);
+        }
+        // Resolved evidence wins over possible dispatch at an occurrence,
+        // including occurrences omitted by the output cap.
+        let possible_dispatch = groups.iter().any(|group| !group.resolved);
+        let mut references = Vec::with_capacity(limit.min(total));
+        for group in groups.iter().take(limit) {
+            let mut record = sources[group.first].0.materialize();
+            let mut next = sources[group.first].1;
+            while let Some(index) = next {
+                record.merge(sources[index].0.materialize());
+                next = sources[index].1;
+            }
+            references.push(record);
+        }
+        let unresolved = self.signature_matched_candidates(function);
+        let mut coverage = String::from("compiler-resolved");
+        if possible_dispatch {
+            coverage.push_str(" and possible virtual dispatch");
+        }
+        if !unresolved.is_empty() {
+            coverage.push_str("; indirect candidates are signature-matched, not resolved");
+        }
+        (
+            QueryResult {
+                status: if unresolved.is_empty() {
+                    Status::Ok
+                } else {
+                    Status::Incomplete
+                },
+                data: QueryData::References {
+                    references,
+                    unresolved_candidates: Some(unresolved),
+                    coverage: Some(coverage),
+                },
+            },
+            total,
+        )
+    }
+
+    fn call_references(&self, function: &str, root: usize) -> Vec<ReferenceRecord> {
+        let mut references = Vec::new();
+        self.visit_call_references(function, root, |source| {
+            references.push(source.materialize());
+        });
+        references
+    }
+
     /// Calls of `root` and of every override reachable through dispatch
     /// callers, then every compiler-resolved token of `function`.
-    fn call_references(&self, function: &str, root: usize) -> Vec<ReferenceRecord> {
+    fn visit_call_references<'a>(
+        &'a self,
+        function: &str,
+        root: usize,
+        mut visit: impl FnMut(ReferenceSource<'a>),
+    ) {
         let mut seen = std::collections::HashSet::from([root]);
         let mut pending = vec![root];
-        let mut refs = Vec::new();
         while let Some(i) = pending.pop() {
             if let Some(indices) = self.references.get(&self.snapshot.functions[i].id) {
                 for &j in indices {
-                    refs.push(ReferenceRecord::expression(
+                    visit(ReferenceSource::Expression(
                         &self.snapshot.semantic.expressions[j],
                         &self.snapshot.functions[i],
                         i == root,
@@ -1728,12 +1932,9 @@ impl QuerySession {
         if let Some(indices) = self.symbol_references.get(function) {
             for &index in indices {
                 let reference = &self.snapshot.semantic.references[index];
-                let mut value = ReferenceRecord::from(reference);
-                value.certainty = Some(ReferenceCertainty::Resolved);
-                refs.push(value);
+                visit(ReferenceSource::Token(reference, true));
             }
         }
-        refs
     }
 
     /// Indirect calls through a value of the selected callable's type.
@@ -1793,15 +1994,11 @@ impl QuerySession {
                 }),
             };
         };
+        self.initialize_effect_states();
         let states = self
             .effect_states
-            .get_or_insert_with(|| {
-                let analysis = effect_states::Analysis::new(&self.snapshot);
-                crate::query_stats::query_cache(|| serde_json::json!({"semantic_analysis": {
-                    "effect_query_nodes": self.snapshot.functions.len(), "effect_query_edges": analysis.edge_visits
-                }}).to_string());
-                analysis
-            })
+            .as_ref()
+            .expect("effect analysis initialized")
             .typed_output(i);
         let assumptions = self
             .effect_states
@@ -1979,6 +2176,53 @@ impl QuerySession {
         deduplicate_evidence(&mut facts);
         self.present_lock_types(&mut facts);
         Some(facts)
+    }
+}
+
+/// Borrowed compiler facts, kept only while one reference query is projected.
+/// Sorting these descriptors does not clone types, identity, or source strings.
+enum ReferenceSource<'a> {
+    Expression(&'a Expression, &'a Function, bool),
+    Token(&'a symbols::Reference, bool),
+}
+struct ReferenceGroup<'a> {
+    key: (&'a str, usize, usize),
+    first: usize,
+    last: usize,
+    resolved: bool,
+}
+#[cfg(test)]
+thread_local! {
+    static REFERENCE_RECORDS_MATERIALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+impl<'a> ReferenceSource<'a> {
+    fn key(&self) -> (&'a str, usize, usize) {
+        let location = match self {
+            Self::Expression(expression, ..) => &expression.location,
+            Self::Token(reference, _) => &reference.location,
+        };
+        (&location.path, location.start, location.end)
+    }
+    fn resolved(&self) -> bool {
+        match self {
+            Self::Expression(_, _, resolved) | Self::Token(_, resolved) => *resolved,
+        }
+    }
+    fn materialize(&self) -> ReferenceRecord {
+        #[cfg(test)]
+        REFERENCE_RECORDS_MATERIALIZED.set(REFERENCE_RECORDS_MATERIALIZED.get() + 1);
+        match self {
+            Self::Expression(expression, function, resolved) => {
+                ReferenceRecord::expression(expression, function, *resolved)
+            }
+            Self::Token(reference, resolved) => {
+                let mut record = ReferenceRecord::from(*reference);
+                if *resolved {
+                    record.certainty = Some(ReferenceCertainty::Resolved);
+                }
+                record
+            }
+        }
     }
 }
 
@@ -2979,6 +3223,197 @@ mod spawn_effect_tests {
                     }),
                 "{name}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod reference_projection_tests {
+    use super::*;
+
+    fn session(n: usize) -> QuerySession {
+        let location = |i: usize| Location {
+            display: None,
+            path: if i.is_multiple_of(2) {
+                "refs-b.wi"
+            } else {
+                "refs-a.wi"
+            }
+            .into(),
+            start: i * 10,
+            end: i * 10 + 2,
+        };
+        let function = |id: &str, synthetic: bool, callees: Vec<String>| Function {
+            synthetic_kind: Default::default(),
+            identity: None,
+            source_name: None,
+            body_id: None,
+            body_location: None,
+            rename_calls: vec![],
+            rename_imports: vec![],
+            id: id.into(),
+            module: "refs".into(),
+            name: id.into(),
+            locations: vec![],
+            synthetic,
+            fingerprint: String::new(),
+            body_fingerprint: String::new(),
+            callees,
+            runtime_effects: 0,
+            unknown: false,
+            unresolved: vec![],
+        };
+        let ty = Type::Fn(vec![], Box::new(Type::Void));
+        let mut facts = SemanticFacts::default();
+        for (id, kind) in [
+            ("root", "function"),
+            ("binding", "binding"),
+            ("constant", "const"),
+        ] {
+            facts.symbols.push(symbols::Symbol {
+                origin: Default::default(),
+                identity: None,
+                id: id.into(),
+                name: id.into(),
+                source_name: Some(id.into()),
+                details: Default::default(),
+                kind: kind.into(),
+                location: None,
+                ty: Some(ty.clone()),
+            });
+        }
+        facts.flows.push(Flow {
+            function: "caller".into(),
+            nodes: vec![FlowNode {
+                location: location(0),
+                successors: vec![],
+                loop_header: false,
+            }],
+            entry: 0,
+            complete: true,
+        });
+        for i in (0..n).rev() {
+            let loc = location(i);
+            let expression = |target: &str| Expression {
+                function: "caller".into(),
+                location: loc.clone(),
+                ty: (i % 2 == 0).then(|| ty.clone()),
+                target: Some(target.into()),
+                operation: (i % 3 != 0).then(|| Operation::Call(target.into())),
+                fingerprint: format!("expression-{i}-{target}"),
+                flow: 0,
+                node: 0,
+                occurrences: vec![0],
+            };
+            if i % 4 == 0 {
+                facts.expressions.push(expression("root"));
+                facts.expressions.push(expression("dispatch"));
+            } else if i % 4 != 2 {
+                facts.expressions.push(expression("dispatch"));
+            }
+            if i % 4 >= 2 {
+                facts.references.push(symbols::Reference {
+                    identity: None,
+                    target: "root".into(),
+                    location: loc.clone(),
+                    role: if i % 2 == 0 { "import" } else { "call" }.into(),
+                    ty: Some(ty.clone()),
+                });
+            }
+            // A declaration query deliberately preserves duplicate token facts.
+            for _ in 0..2 {
+                facts.references.push(symbols::Reference {
+                    identity: None,
+                    target: "constant".into(),
+                    location: loc.clone(),
+                    role: "value".into(),
+                    ty: None,
+                });
+            }
+        }
+        facts.references.push(symbols::Reference {
+            identity: None,
+            target: "binding".into(),
+            location: location(n),
+            role: "call".into(),
+            ty: None,
+        });
+        let mut snapshot = Snapshot {
+            edit_context: None,
+            version: 1,
+            compiler: storage::compiler_stamp(),
+            compatibility: String::new(),
+            workspace: ".".into(),
+            revision: String::new(),
+            sources: BTreeMap::from([
+                ("refs-a.wi".into(), String::new()),
+                ("refs-b.wi".into(), String::new()),
+            ]),
+            functions: vec![
+                function("root", false, vec![]),
+                function("dispatch", true, vec!["root".into()]),
+                function("caller", false, vec!["dispatch".into()]),
+            ],
+            semantic: facts,
+        };
+        snapshot.revision = snapshot.digest().unwrap();
+        QuerySession::new(snapshot).unwrap()
+    }
+
+    #[test]
+    fn capped_references_match_full_merge_and_bound_record_materialization() {
+        for n in [8, 128, 1024] {
+            let mut session = session(n);
+            for target in ["root", "constant", "missing", "binding"] {
+                for limit in [0, 1, 50, n * 2] {
+                    let mut expected = session.function_references(target);
+                    let QueryData::References { references, .. } = &mut expected.data else {
+                        unreachable!()
+                    };
+                    let total = references.len();
+                    references.truncate(limit);
+                    REFERENCE_RECORDS_MATERIALIZED.set(0);
+                    let (actual, actual_total) = session.references_query(target, Some(limit));
+                    let materialized = REFERENCE_RECORDS_MATERIALIZED.get();
+                    assert_eq!(actual_total, total);
+                    assert_eq!(
+                        serde_json::to_vec(&actual).unwrap(),
+                        serde_json::to_vec(&expected).unwrap(),
+                        "n={n} target={target} limit={limit}"
+                    );
+                    assert!(
+                        materialized <= 2 * total.min(limit),
+                        "n={n} target={target} limit={limit} records={materialized}"
+                    );
+                    if target == "root" {
+                        assert_eq!(total, n);
+                        let QueryData::References {
+                            unresolved_candidates,
+                            coverage,
+                            ..
+                        } = &actual.data
+                        else {
+                            unreachable!()
+                        };
+                        assert_eq!(unresolved_candidates.as_ref().unwrap().len(), 1);
+                        assert!(
+                            coverage
+                                .as_ref()
+                                .unwrap()
+                                .contains("possible virtual dispatch")
+                        );
+                    }
+                }
+                let (all, total) = session.references_query(target, None);
+                assert_eq!(
+                    serde_json::to_vec(&all).unwrap(),
+                    serde_json::to_vec(&session.function_references(target)).unwrap()
+                );
+                let QueryData::References { references, .. } = all.data else {
+                    unreachable!()
+                };
+                assert_eq!(total, references.len());
+            }
         }
     }
 }

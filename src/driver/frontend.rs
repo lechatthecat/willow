@@ -594,14 +594,27 @@ fn expand_templates(
     let source_imports_checked = std::iter::once(&program)
         .chain(graph.files.iter().map(|m| &m.program))
         .any(|p| has_generics(p) || has_foreign_generic_default(p));
-    let prechecks = std::rc::Rc::new(semantic::type_checker::precheck::Cache::revision(
-        reuse.prechecks(),
-        &graph
-            .artifacts
-            .as_ref()
-            .expect("source artifacts")
-            .correspondence,
-    ));
+    let prechecks = std::rc::Rc::new(
+        if inputs.capture_analysis
+            && !inputs.cache_analysis
+            && !inputs.incremental_check
+            && !inputs.resident_check
+            && reuse.prechecks().is_none()
+        {
+            // This read-only frontend is consumed by its snapshot and dropped.
+            // Source/expanded phase facts are required; replay records are not.
+            semantic::type_checker::precheck::Cache::one_shot()
+        } else {
+            semantic::type_checker::precheck::Cache::revision(
+                reuse.prechecks(),
+                &graph
+                    .artifacts
+                    .as_ref()
+                    .expect("source artifacts")
+                    .correspondence,
+            )
+        },
+    );
     let mut source_errors = 0;
     let mut source_warnings = Vec::new();
     if source_imports_checked {

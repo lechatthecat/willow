@@ -700,6 +700,7 @@ fn child_exit_code(status: ExitStatus) -> i32 {
 
 pub(super) fn run(args: Vec<String>) -> i32 {
     use std::io::Write;
+    willow_compiler::compiler_db::owner::semantic::register(semantic_serve);
     if args
         .first()
         .is_some_and(|arg| arg == willow_compiler::compiler_db::owner::COMMAND)
@@ -887,6 +888,20 @@ fn execute_compiler(
         session.run_with_emitter(emitter)
     } else {
         willow_compiler::compiler_db::owner::check(src, out, options, root.clone(), emitter)
+    }
+}
+
+fn semantic_serve(
+    payload: serde_json::Value,
+    cache: &mut willow_compiler::SemanticCache,
+    output: &mut dyn std::io::Write,
+    errors: &mut dyn std::io::Write,
+) -> Result<i32> {
+    match payload.get("family").and_then(serde_json::Value::as_str) {
+        Some("direct") => direct::serve(payload, cache, output, errors),
+        Some("overview") => overview::serve(payload, cache, output, errors),
+        Some("suggest") => suggest::serve(payload, cache, output, errors),
+        _ => anyhow::bail!("unknown semantic request"),
     }
 }
 

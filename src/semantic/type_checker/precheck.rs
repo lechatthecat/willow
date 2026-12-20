@@ -158,8 +158,14 @@ pub(crate) struct Record {
 /// Replay records share compact immutable bytes. Only the record currently
 /// being checked needs its decoded syntax, symbol reads and body outputs.
 pub(crate) struct EncodedRecord(crate::compiler_db::incremental::bytes::Bytes);
+#[cfg(test)]
+thread_local! {
+    static ENCODED_RECORDS: Cell<usize> = const { Cell::new(0) };
+}
 impl EncodedRecord {
     fn new(record: &Record) -> Self {
+        #[cfg(test)]
+        ENCODED_RECORDS.set(ENCODED_RECORDS.get() + 1);
         Self(
             serde_json::to_vec(record)
                 .expect("precheck record serialization")
@@ -240,6 +246,9 @@ impl Serialize for ActiveRecords<'_> {
 
 #[derive(Default)]
 pub(crate) struct Cache {
+    // A fresh read-only frontend has no consumer for cross-revision records.
+    // Keep phase/body facts installed without encoding an unused replay cache.
+    discard_replay: bool,
     // Source-only contracts are observable if another body aborts expansion.
     // Move these contributions into the resident index, never the disk cache.
     pub(crate) source_contracts: RefCell<Vec<Diagnostic>>,
@@ -261,6 +270,12 @@ pub(crate) struct Cache {
     pub validations: Cell<usize>,
 }
 impl Cache {
+    pub(crate) fn one_shot() -> Self {
+        Self {
+            discard_replay: true,
+            ..Self::default()
+        }
+    }
     pub(crate) fn revision(
         previous: Option<&Self>,
         correspondence: &crate::compiler_db::syntax::Correspondence,
@@ -883,27 +898,26 @@ impl TypeChecker {
         cache
             .semantic_us
             .set(cache.semantic_us.get() + semantic_start.elapsed().as_micros());
-        let writes = journal
-            .touched
-            .iter()
-            .map(|key| (key.clone(), self.precheck_input(key, true)))
-            .collect();
         let mut outputs = super::body::BodyOutputs::default();
         self.swap_body_outputs(&mut outputs);
         self.swap_body_outputs(&mut saved);
         let body = super::body::TypedBody::new(id, outputs, HashSet::new(), HashSet::new());
-        let record = Record {
+        let record = (!cache.discard_replay).then(|| Record {
             syntax,
             input_spans,
             context,
             reads: journal.reads.into_iter().collect(),
-            writes,
+            writes: journal
+                .touched
+                .iter()
+                .map(|key| (key.clone(), self.precheck_input(key, true)))
+                .collect(),
             body: crate::compiler_db::syntax::artifact(&body).expect("precheck outputs"),
             result: crate::compiler_db::syntax::artifact(&result).expect("precheck result"),
             pending: self.generics.pending.iter().cloned().collect(),
             emitted: self.generics.emitted.clone(),
             source_symbols: self.generics.source_symbols.clone(),
-        };
+        });
         let mut all_pending = pending;
         all_pending.append(&mut self.generics.pending);
         self.generics.pending = all_pending;
@@ -915,11 +929,13 @@ impl TypeChecker {
         self.error_generation = generation;
         self.absorb_body(body, None)
             .expect("inline precheck output");
-        cache
-            .records
-            .borrow_mut()
-            .insert(key.clone(), Rc::new(EncodedRecord::new(&record)));
-        cache.active.borrow_mut().insert(key);
+        if let Some(record) = record {
+            cache
+                .records
+                .borrow_mut()
+                .insert(key.clone(), Rc::new(EncodedRecord::new(&record)));
+            cache.active.borrow_mut().insert(key);
+        }
         result
     }
     pub(super) fn cached_static_initializer(
@@ -1686,6 +1702,167 @@ mod session_tests {
                 .parse();
         assert!(errors.is_empty(), "{errors:?}");
         program
+    }
+
+    #[test]
+    fn one_shot_prechecks_preserve_phase_facts_without_encoding_replay_records() {
+        for count in [1, 8, 64] {
+            let source = (0..count).map(|i| format!(
+                "enum E{i} {{ A(i64), B }} class C{i} {{ pub fn value(self) -> i64 {{ return 1; }} }} "
+            )).collect::<String>();
+            let program = parse(&source);
+            let mut expected = None;
+            for one_shot in [false, true] {
+                let cache = Rc::new(if one_shot {
+                    Cache::one_shot()
+                } else {
+                    Cache::default()
+                });
+                let mut checker = TypeChecker::new();
+                checker.prechecks = Some(Rc::clone(&cache));
+                checker.prepare_precheck(&program);
+                ENCODED_RECORDS.set(0);
+                for item in &program.items {
+                    checker.precheck_declaration(item);
+                    match item {
+                        Item::Enum(e) => checker.cached_enum_validation(e),
+                        Item::Class(c) => {
+                            checker.cached_class_validation(c);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                let encodings = ENCODED_RECORDS.get();
+                if one_shot {
+                    assert_eq!(encodings, 0);
+                    assert!(cache.records.borrow().is_empty());
+                } else {
+                    assert!(encodings >= count);
+                }
+                let observed = (
+                    checker.errors,
+                    serde_json::to_value(&*cache.body_facts[0].borrow()).unwrap(),
+                    serde_json::to_value(&*cache.body_facts[1].borrow()).unwrap(),
+                );
+                if let Some(expected) = &expected {
+                    assert_eq!(&observed, expected);
+                } else {
+                    expected = Some(observed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_shot_prechecks_preserve_invalid_declarations_and_operation_isolation() {
+        let invalid = parse("enum Invalid { A, A } class Broken extends Missing { }");
+        let operations = parse("fn first() {} fn second() {}");
+        let Item::Function(f) = &operations.items[0] else {
+            unreachable!()
+        };
+        let mut expected = None;
+        for one_shot in [false, true] {
+            let cache = Rc::new(if one_shot {
+                Cache::one_shot()
+            } else {
+                Cache::default()
+            });
+            let mut checker = TypeChecker::new();
+            checker.prechecks = Some(Rc::clone(&cache));
+            checker.prepare_precheck(&invalid);
+            for item in &invalid.items {
+                checker.precheck_declaration(item);
+                match item {
+                    Item::Enum(e) => checker.cached_enum_validation(e),
+                    Item::Class(c) => {
+                        checker.cached_class_validation(c);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            assert!(!checker.errors.is_empty());
+            let diagnostics = std::mem::take(&mut checker.errors);
+            checker.prepare_precheck(&operations);
+            let pending = |item: &Item| generics::Instantiation {
+                item: item.clone(),
+                classes: Default::default(),
+                method_only: false,
+            };
+            checker
+                .generics
+                .pending
+                .push_back(pending(&operations.items[0]));
+            checker.generics.emitted.push(operations.items[0].clone());
+            checker.precheck_operation("isolation".into(), f.body.id, input(&0), |state| {
+                state.generics.pending.clear();
+                state.generics.emitted.clear();
+                state
+                    .generics
+                    .pending
+                    .push_back(pending(&operations.items[1]));
+                state.generics.emitted.push(operations.items[1].clone());
+                state.generic_error(f.span, "operation failure");
+            });
+            assert_eq!(checker.generics.pending.len(), 2);
+            assert_eq!(checker.generics.emitted.len(), 2);
+            assert_eq!(checker.errors.len(), 1);
+            let observed = (
+                diagnostics,
+                checker.errors,
+                checker.error_generation,
+                serde_json::to_value(&checker.generics.pending).unwrap(),
+                serde_json::to_value(&checker.generics.emitted).unwrap(),
+                serde_json::to_value(&*cache.body_facts[0].borrow()).unwrap(),
+                serde_json::to_value(&*cache.body_facts[1].borrow()).unwrap(),
+            );
+            if let Some(expected) = &expected {
+                assert_eq!(&observed, expected);
+            } else {
+                expected = Some(observed);
+            }
+        }
+    }
+
+    #[test]
+    fn one_shot_precheck_operations_execute_fresh_while_replay_mode_keeps_reuse() {
+        let program = parse("fn operation() {}");
+        let Item::Function(f) = &program.items[0] else {
+            unreachable!()
+        };
+        for count in [1, 8, 64, 256] {
+            for one_shot in [false, true] {
+                let cache = Rc::new(if one_shot {
+                    Cache::one_shot()
+                } else {
+                    Cache::default()
+                });
+                let mut checker = TypeChecker::new();
+                checker.prechecks = Some(Rc::clone(&cache));
+                let checks = Cell::new(0);
+                ENCODED_RECORDS.set(0);
+                for _ in 0..2 {
+                    checker.prepare_precheck(&program);
+                    for value in 0..count {
+                        let result = checker.precheck_operation(
+                            "operation".into(),
+                            f.body.id,
+                            input(&value),
+                            |_| {
+                                checks.set(checks.get() + 1);
+                                value
+                            },
+                        );
+                        assert_eq!(result, value);
+                    }
+                }
+                assert_eq!(ENCODED_RECORDS.get(), if one_shot { 0 } else { count });
+                assert_eq!(checks.get(), if one_shot { 2 * count } else { count });
+                assert_eq!(
+                    cache.records.borrow().len(),
+                    if one_shot { 0 } else { count }
+                );
+            }
+        }
     }
 
     #[test]

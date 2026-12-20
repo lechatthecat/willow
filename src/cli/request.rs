@@ -6,7 +6,7 @@ use willow_compiler::package::CommandErrorFamily;
 
 pub(super) type Args<'i, 'a> = &'i mut dyn Iterator<Item = &'a String>;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum OutputFormat {
     #[default]
     Human,
