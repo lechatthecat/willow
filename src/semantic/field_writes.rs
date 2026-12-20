@@ -209,6 +209,10 @@ impl<'a> DeclNames<'a> {
         }
     }
 
+    pub(crate) fn import_path(&self, file: FileId, alias: &str) -> Option<&str> {
+        self.imports.get(&file)?.get(alias).map(String::as_str)
+    }
+
     pub(crate) fn lookup(&self, file: FileId, name: &str) -> Option<usize> {
         self.resolve_name(file, name, self.dependencies)
     }
@@ -225,14 +229,11 @@ impl<'a> DeclNames<'a> {
         let (head, tail) = QualifiedName::new(name)
             .split_first()
             .map_or((name, None), |(h, t)| (h, Some(t)));
-        if let Some(path) = self
-            .imports
-            .get(&file)
-            .and_then(|imports| imports.get(head))
-        {
-            let qualified =
-                tail.map_or_else(|| path.clone(), |tail| QualifiedName::join(path, tail));
-            return self.qualified(file, &qualified, dependencies);
+        if let Some(path) = self.import_path(file, head) {
+            return match tail {
+                Some(tail) => self.qualified(file, &QualifiedName::join(path, tail), dependencies),
+                None => self.qualified(file, path, dependencies),
+            };
         }
         self.qualified(file, name, dependencies)
     }

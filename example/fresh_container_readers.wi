@@ -1,0 +1,17 @@
+import std::collections::Array;
+import std::collections::Map;
+
+fn count(lines: Array) -> Map<String, i64> {
+    let mut m = Map<String, i64>::new();
+    for i in 0..lines.len() {
+        let parts = lines[i].split(" ");
+        m.insert(parts[0], 1);
+    }
+    return m;
+}
+fn report(lines: Array) {
+    let m = count(lines);
+    println(m);
+    eprintln(m);
+}
+fn main() { report(["/ 200", "/a 404"]); }

@@ -4715,3 +4715,94 @@ fn array_aggregate_summaries_retained_edits_match_cold_checks() {
         compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
     }
 }
+
+#[test]
+fn inferred_array_signatures_match_cold_after_evidence_edits() {
+    use crate::compiler_db::normalize::normalize_std_collection_program;
+    use crate::parser::ast::{Item, Program};
+
+    fn signature(program: &Program) -> (Vec<crate::parser::ast::Type>, crate::parser::ast::Type) {
+        let normalized = normalize_std_collection_program(program);
+        normalized
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Function(f) if f.name == "test" => Some((
+                    f.params.iter().map(|p| p.ty.clone()).collect(),
+                    f.return_type.clone(),
+                )),
+                _ => None,
+            })
+            .unwrap()
+    }
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let check = |revision: &mut CheckingRevision, source: &str, code: Option<&str>| {
+        let diagnostics = compare_edit(revision, &path, source, code.is_none());
+        if let Some(code) = code {
+            let error = diagnostics
+                .0
+                .iter()
+                .find(|d| d["code"] == code)
+                .unwrap_or_else(|| panic!("{source}: {:?}", diagnostics.0));
+            if code == "E0201" {
+                let position = error["labels"][0]["span"]["start"].as_u64().unwrap() as usize;
+                assert!(
+                    position >= source.rfind("test(").unwrap(),
+                    "{source}: {error}"
+                );
+            }
+        } else {
+            let _symbols = revision.symbols.enter();
+            let actual = revision.accepted.as_ref().unwrap().frontend.sources[&UnitId::ENTRY]
+                .retained_shell(FunctionId::free("test"))
+                .unwrap();
+            let _bypass = crate::compiler_db::persistent::Bypass::enter();
+            let cold = super::super::tests::parse(source);
+            assert_eq!(signature(&actual), signature(&cold), "{source}");
+        }
+    };
+    for decl in [
+        "fn test(a:Array){println(a.len());}",
+        "fn test(a:Array)->Array{a}",
+        "fn inner(a:Array)->Array{a}fn test(a:Array)->Array{inner(a)}",
+    ] {
+        let mut revision = CheckingRevision::default();
+        for (calls, code) in [
+            ("", Some("E1001")),
+            ("test([1]);", None),
+            (r#"test(["a"]);"#, None),
+            ("test([]);", Some("E1001")),
+            ("test([true]);", None),
+            ("", Some("E1001")),
+            ("test([1]);test([false]);", Some("E0201")),
+            ("test([false]);test([1]);", Some("E0201")),
+            ("test([2]);", None),
+            ("test([2]);", None),
+            ("test([2]);println(1);", None),
+        ] {
+            check(
+                &mut revision,
+                &format!("import std::collections::Array;{decl}fn main(){{{calls}}}"),
+                code,
+            );
+        }
+    }
+    let mut revision = CheckingRevision::default();
+    for (binding, ty, call) in [
+        ("Array", "Array", "println(test([11])[0]+1);"),
+        ("Array", "Array", "println(test([12])[0]+1);"),
+        ("Array", "Array", r#"println(test(["a"])[0].len());"#),
+        ("Array as Rows", "Rows", "println(!test([true])[0]);"),
+        ("Array", "Array<i64>", "println(test([1])[0]+1);"),
+        ("Array", "Array<i64>", "println(test([2])[0]+2);"),
+    ] {
+        check(
+            &mut revision,
+            &format!(
+                "import std::collections::{binding};fn test(a:{ty})->{ty}{{a}}fn main(){{{call}}}"
+            ),
+            None,
+        );
+    }
+}

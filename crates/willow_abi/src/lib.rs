@@ -1179,6 +1179,10 @@ pub mod compiler_frame_descriptor {
 /// a kind followed by integer/float bits or a managed String pointer. The runtime
 /// copies/formats all parts before entering a blocking region.
 pub mod output {
+    /// Flags passed to willow_print_values. Zero selects unmodified stdout.
+    pub const NEWLINE: u8 = 1;
+    pub const STDERR: u8 = 2;
+
     pub const I64: u64 = 0;
     pub const U64: u64 = 1;
     pub const CHAR: u64 = 2;

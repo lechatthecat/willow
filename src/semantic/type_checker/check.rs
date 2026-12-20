@@ -1878,7 +1878,8 @@ impl TypeChecker {
         if self.report_contextless_variant(name, *span) {
             return Self::error_type();
         }
-        if matches!(name, "print" | "println") || self.imported_output_functions.contains_key(name)
+        if OutputBuiltin::from_name(name).is_some()
+            || self.imported_output_functions.contains_key(name)
         {
             self.push(
                 Diagnostic::new(
@@ -2300,8 +2301,8 @@ impl TypeChecker {
             .keys()
             .filter(|id| id.namespace().is_none() && id.owner().is_none() && !id.is_lambda())
             .map(|id| id.name())
-            // Print functions are keywords, not entries in the function table.
-            .chain(["print", "println"].map(std::sync::Arc::<str>::from))
+            // Output builtins are resolved outside the function table.
+            .chain(["print", "println", "eprintln"].map(std::sync::Arc::<str>::from))
             .filter(|name| {
                 name.as_ref() != callee
                     && name.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -2376,13 +2377,15 @@ impl TypeChecker {
             );
             self.local.implicit_display_span = previous;
             self.expr_types.insert(id, result.clone());
-            self.record_resolved_call(&Expr {
+            let conversion = Expr {
                 span: arg.span(),
                 id,
                 kind: ExprKind::MethodCall {
                     data: Box::new(call),
                 },
-            });
+            };
+            self.record_array_access(&conversion, &result);
+            self.record_resolved_call(&conversion);
             if result == Type::String || Self::contains_error_type(&result) {
                 return Type::Void;
             }

@@ -1392,6 +1392,7 @@ fn eligibility_wrapper(leaf: HirExpr, position: usize) -> HirExpr {
             HirExprKind::Print {
                 values: vec![leaf],
                 newline: true,
+                stderr: false,
             },
             Type::Void,
         ),

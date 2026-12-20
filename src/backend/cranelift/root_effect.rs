@@ -406,6 +406,7 @@ mod tests {
                 values: vec![LirOperand::Int(0)],
                 types: vec![Type::Named(TypeId::local("Custom"))],
                 newline: true,
+                stderr: false,
             },
             LirRvalue::ArrayAlloc {
                 length: 0,

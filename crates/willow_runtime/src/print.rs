@@ -205,9 +205,9 @@ pub extern "C" fn willow_print_scalar(value: i64, kind: i64, newline: u8) {
     write_stdout(text);
 }
 
-/// Print a sequence in a single stdout transaction, with one ASCII space between
+/// Print a sequence in a single output transaction, with one ASCII space between
 /// values. Native formatting finishes before blocking, so no managed pointer
-/// escapes into the stdout worker and no per-scalar String is allocated.
+/// escapes into the output worker and no per-scalar String is allocated.
 ///
 /// # Safety
 /// `parts` points to `count` initialized `[kind, bits]` descriptors as specified
@@ -216,7 +216,7 @@ pub extern "C" fn willow_print_scalar(value: i64, kind: i64, newline: u8) {
 /// remain valid until all formatting has finished (before the blocking region).
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
-pub unsafe extern "C" fn willow_print_values(parts: *const [u64; 2], count: i64, newline: u8) {
+pub unsafe extern "C" fn willow_print_values(parts: *const [u64; 2], count: i64, flags: u8) {
     let count = usize::try_from(count).expect("nonnegative output count");
     let parts = if count == 0 {
         &[]
@@ -225,8 +225,18 @@ pub unsafe extern "C" fn willow_print_values(parts: *const [u64; 2], count: i64,
         unsafe { std::slice::from_raw_parts(parts, count) }
     };
     // SAFETY: All string descriptors are stable until formatting finishes.
-    let text = unsafe { format_output_values(parts, newline != 0) };
-    write_stdout(text);
+    let text = unsafe { format_output_values(parts, flags & willow_abi::output::NEWLINE != 0) };
+    if flags & willow_abi::output::STDERR != 0 {
+        if let Some(result) = crate::blocking::run_stdout_call(move || {
+            let mut stderr = io::stderr().lock();
+            stderr.write_all(text.as_bytes())?;
+            stderr.flush()
+        }) {
+            result.expect("failed to write Willow stderr");
+        }
+    } else {
+        write_stdout(text);
+    }
 }
 
 unsafe fn format_output_values(parts: &[[u64; 2]], newline: bool) -> String {

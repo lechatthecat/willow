@@ -2055,12 +2055,17 @@ impl<'r> Builder<'r> {
                 method: method.clone(),
                 args: capture_args(self, args, &mut inputs),
             },
-            HirExprKind::Print { values, newline } => HirExprKind::Print {
+            HirExprKind::Print {
+                values,
+                newline,
+                stderr,
+            } => HirExprKind::Print {
                 values: values
                     .iter()
                     .map(|value| capture(self, "print", value.clone(), &mut inputs))
                     .collect(),
                 newline: *newline,
+                stderr: *stderr,
             },
             ir_variants!(
                 HirExprKind;

@@ -5,6 +5,7 @@ use crate::semantic::ids::{FunctionId, TypeId};
 pub(crate) enum OutputBuiltin {
     Print,
     Println,
+    Eprintln,
 }
 
 impl OutputBuiltin {
@@ -12,6 +13,7 @@ impl OutputBuiltin {
         match name {
             "print" => Some(Self::Print),
             "println" => Some(Self::Println),
+            "eprintln" => Some(Self::Eprintln),
             _ => None,
         }
     }
@@ -20,13 +22,14 @@ impl OutputBuiltin {
         match self {
             Self::Print => "print",
             Self::Println => "println",
+            Self::Eprintln => "eprintln",
         }
     }
 
     pub(crate) fn newline(self) -> bool {
         match self {
             Self::Print => false,
-            Self::Println => true,
+            Self::Println | Self::Eprintln => true,
         }
     }
 
@@ -70,9 +73,17 @@ mod tests {
 
     #[test]
     fn output_identity_roundtrip_and_user_names() {
-        for output in [OutputBuiltin::Print, OutputBuiltin::Println] {
+        for output in [
+            OutputBuiltin::Print,
+            OutputBuiltin::Println,
+            OutputBuiltin::Eprintln,
+        ] {
             assert_eq!(OutputBuiltin::from_name(output.name()), Some(output));
-            assert_eq!(OutputBuiltin::from_newline(output.newline()), output);
+            if output != OutputBuiltin::Eprintln {
+                assert_eq!(OutputBuiltin::from_newline(output.newline()), output);
+            } else {
+                assert!(output.newline());
+            }
             let encoded = {
                 let symbols = SymbolInterner::new();
                 let _guard = symbols.enter();

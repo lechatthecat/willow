@@ -145,9 +145,14 @@ fn shallow_expr(source: &HirExpr) -> HirExpr {
             callee: *callee,
             args: expr_slots(args.len()),
         },
-        HirExprKind::Print { values, newline } => HirExprKind::Print {
+        HirExprKind::Print {
+            values,
+            newline,
+            stderr,
+        } => HirExprKind::Print {
             values: expr_slots(values.len()),
             newline: *newline,
+            stderr: *stderr,
         },
         HirExprKind::Array { elements } => HirExprKind::Array {
             elements: expr_slots(elements.len()),
@@ -915,6 +920,7 @@ mod tests {
             4 => HirExprKind::Print {
                 values: vec![child],
                 newline: true,
+                stderr: false,
             },
             5 => HirExprKind::Array {
                 elements: vec![child, leaf()],

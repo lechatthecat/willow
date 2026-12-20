@@ -266,8 +266,18 @@ fn format_expr(e: &HirExpr) -> String {
                 .join(", ");
             format!("{callee}({args})")
         }
-        HirExprKind::Print { values, newline } => {
-            let name = if *newline { "println" } else { "print" };
+        HirExprKind::Print {
+            values,
+            newline,
+            stderr,
+        } => {
+            let name = if *stderr {
+                "eprintln"
+            } else if *newline {
+                "println"
+            } else {
+                "print"
+            };
             format!(
                 "{name}({})",
                 values

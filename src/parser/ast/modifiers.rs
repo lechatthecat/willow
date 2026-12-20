@@ -3,6 +3,8 @@ bitflags::bitflags! {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Modifiers: u8 {
         const PUBLIC = 1;
+        /// A free function whose signature depends on body evidence.
+        const INFERRED_ARRAY = 1 << 2;
         const PROTECTED = 1 << 1;
         const OPEN = 1 << 3;
         const OVERRIDE = 1 << 4;
@@ -20,7 +22,7 @@ macro_rules! declaration {
     (
         $(#[$doc:meta])* pub struct $name:ident {
             $($(#[doc = $head_doc:literal])* $(#[serde($($head_attr:tt)*)])? pub $head:ident: $head_ty:ty,)*
-            modifiers { $($flag:ident => $bit:ident),+ $(,)? }
+            modifiers { $($(#[$attr:meta])* $flag:ident => $bit:ident),+ $(,)? }
             $($(#[doc = $tail_doc:literal])* $(#[serde($($tail_attr:tt)*)])? pub $tail:ident: $tail_ty:ty,)*
         }
     ) => {
@@ -56,7 +58,7 @@ macro_rules! declaration {
                 #[derive(serde::Serialize)]
                 struct $name<'a> {
                     $($(#[serde($($head_attr)*)])? $head: &'a $head_ty,)*
-                    $($flag: bool,)+
+                    $($(#[$attr])* $flag: bool,)+
                     $($(#[serde($($tail_attr)*)])? $tail: &'a $tail_ty,)*
                 }
                 $name {
@@ -70,7 +72,7 @@ macro_rules! declaration {
                 #[derive(serde::Deserialize)]
                 struct $name {
                     $($(#[serde($($head_attr)*)])? $head: $head_ty,)*
-                    $($flag: bool,)+
+                    $($(#[$attr])* $flag: bool,)+
                     $($(#[serde($($tail_attr)*)])? $tail: $tail_ty,)*
                 }
                 let wire = $name::deserialize(deserializer)?;

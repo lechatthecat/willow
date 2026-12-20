@@ -398,6 +398,7 @@ pub enum LirRvalue {
         values: Vec<LirOperand>,
         types: Vec<Type>,
         newline: bool,
+        stderr: bool,
     },
     IntrinsicCall {
         intrinsic: crate::semantic::intrinsics::Intrinsic,

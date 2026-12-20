@@ -1,3 +1,4 @@
+pub(crate) mod array_parameters;
 pub mod async_borrows;
 pub(crate) mod builtin_constructors;
 pub mod builtin_types;

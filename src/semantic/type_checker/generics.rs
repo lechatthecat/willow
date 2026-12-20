@@ -1629,30 +1629,30 @@ impl TypeChecker {
             visit_item(
                 item,
                 &mut |ty| {
-                    let normalized = self
-                        .normalized_types
-                        .get(ty)
-                        .cloned()
-                        .unwrap_or_else(|| ty.clone());
-                    // Keep a fully qualified collection spelling: the final
-                    // check accepts it without an import, a bare name not.
-                    let mut qualified = Vec::new();
+                    let Some(normalized) = self.normalized_types.get(ty) else {
+                        return ty.clone();
+                    };
+                    // The final checker needs the original qualification even
+                    // when the first pass resolved a module alias to a builtin.
+                    let mut qualified = HashMap::new();
                     ty.map_names(|name| {
-                        if let Some(item) =
-                            QualifiedName::new(name).strip_qualifier("std::collections")
+                        let path = QualifiedName::new(name);
+                        if let Some((module, item)) = path.split_last()
+                            && (module == "std::collections"
+                                || self
+                                    .imported_std_modules
+                                    .get(module)
+                                    .is_some_and(|m| m.module == "collections"))
                         {
-                            qualified.push((item.to_owned(), name.clone()));
+                            qualified
+                                .entry(item.to_owned())
+                                .or_insert_with(|| name.clone());
                         }
                     });
                     if qualified.is_empty() {
-                        return normalized;
+                        return normalized.clone();
                     }
-                    normalized.map_names(|name| {
-                        qualified
-                            .iter()
-                            .find(|(item, _)| item == name)
-                            .map_or_else(|| name.clone(), |(_, path)| path.clone())
-                    })
+                    normalized.map_names(|name| qualified.get(name).unwrap_or(name).clone())
                 },
                 &mut |expr| {
                     if let Some(name) = self.generics.calls.get(&expr.id()) {

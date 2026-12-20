@@ -249,6 +249,7 @@ impl Parser {
             imports,
             items,
         };
+        crate::semantic::array_parameters::infer(&mut program);
         crate::semantic::callable_slots::apply_program(&mut program);
         (program, errors)
     }

@@ -825,7 +825,17 @@ impl TypeChecker {
                         Diagnostic::new(
                             Severity::Error,
                             ErrorCode::E1001,
-                            format!("type `{name}` expects type arguments"),
+                            if self
+                                .imported_collection_aliases
+                                .get(name)
+                                .is_some_and(|item| item == "Array")
+                            {
+                                format!(
+                                    "cannot infer element type for `{name}`; specify `{name}<T>`"
+                                )
+                            } else {
+                                format!("type `{name}` expects type arguments")
+                            },
                         )
                         .with_label(Label::primary(span, "missing type arguments")),
                     );

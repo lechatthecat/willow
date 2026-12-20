@@ -780,14 +780,16 @@ impl TypeChecker {
                     let local = import.alias.as_deref().unwrap_or("collections");
                     self.imported_names
                         .insert(local.to_string(), Some(import.span));
+                    // Both spellings expose qualified items. Only the
+                    // unaliased module also brings bare types into scope.
+                    self.imported_std_modules.insert(
+                        local.to_string(),
+                        ImportedStdModule {
+                            module: "collections".to_string(),
+                            span: import.span,
+                        },
+                    );
                     if import.alias.is_none() {
-                        self.imported_std_modules.insert(
-                            local.to_string(),
-                            ImportedStdModule {
-                                module: "collections".to_string(),
-                                span: import.span,
-                            },
-                        );
                         self.imported_collection_types
                             .insert(Builtin::Array.source_name().to_string());
                         self.imported_collection_types
@@ -873,7 +875,12 @@ impl TypeChecker {
         let imported = self.imported_std_modules.get(module_local).cloned()?;
         let path = QualifiedName::from_segments(["std", &imported.module, item]);
         match std_registry::resolve_std_import(&path, span) {
-            Ok(std_registry::StdImport::Item { module, item }) => Some((module, item)),
+            Ok(std_registry::StdImport::Item { module, item }) => {
+                if module == "collections" {
+                    self.record_signature_collection(item.clone());
+                }
+                Some((module, item))
+            }
             Ok(std_registry::StdImport::Module { .. }) => None,
             Err(diag) => {
                 self.push(diag.with_label(Label::secondary(imported.span, "module imported here")));

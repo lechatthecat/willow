@@ -160,6 +160,7 @@ impl Callable {
 
 pub(super) struct SourceIndex {
     pub(super) source: String,
+    inferred_signatures: bool,
     // Preserve the compilation ordinal beside its shell in a single exact
     // allocation. Most imported source files contain only one declaration.
     functions: Box<[(usize, Callable)]>,
@@ -511,7 +512,9 @@ impl SourceIndex {
             .enumerate()
             .map(|(index, (_, function))| (function.id(), index))
             .collect();
+        let mut inferred_signatures = false;
         for (slot, (_, declaration)) in functions.iter().enumerate() {
+            inferred_signatures |= matches!(declaration, Callable::Free(f) if f.inferred_array());
             if let Callable::Default(i, m) = declaration {
                 // Effects selectors use the source spelling, while readers use the synthetic body.
                 by_name.insert(FunctionId::method(TypeId::local(&i.name), &m.name), slot);
@@ -556,6 +559,7 @@ impl SourceIndex {
         }
         Self {
             source,
+            inferred_signatures,
             functions,
             forwarders,
             positions,
@@ -810,6 +814,11 @@ impl SourceIndex {
         source: String,
         required: &[FunctionId],
     ) -> Option<Vec<Edit>> {
+        // Even an unrelated body can add the first call or remove the last
+        // witness for a signature. Reparse this unit before reusing shells.
+        if self.inferred_signatures && source != self.source {
+            return None;
+        }
         let mut slots = required
             .iter()
             .map(|id| self.by_name.get(id).copied())

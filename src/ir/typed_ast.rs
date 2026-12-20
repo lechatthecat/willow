@@ -768,6 +768,7 @@ pub enum HirExprKind {
     Print {
         values: Vec<HirExpr>,
         newline: bool,
+        stderr: bool,
     },
     /// `[e0, e1, ...]` array literal; `ty` is `Array<element>`.
     Array {

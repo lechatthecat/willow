@@ -1371,7 +1371,7 @@ fn supported_expr_node<'n>(
                 )
                 && args.iter().all(child_supported)
         }
-        HirExprKind::Print { values, newline: _ } => values
+        HirExprKind::Print { values, .. } => values
             .iter()
             .all(|value| (scalar(&value.ty) || value.ty == Type::String) && child_supported(value)),
         // The element type is already vetted by `supported_type(&e.ty)` above.

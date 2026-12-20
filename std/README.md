@@ -435,8 +435,9 @@ measurements and tests, not program logic.
 ## `std::io`
 
 `println(x)` and `print(x)` print a scalar, a `String`, or a value with
-`to_string()`. The import catalogue reserves `eprintln`, but it has no callable
-implementation; it is not a prelude function.
+`to_string()`. `eprintln(x)` uses the same formatting as `println(x)` and writes
+the line to standard error. All three accept zero or more values and separate
+multiple values with a space.
 
 ## `std::path`
 

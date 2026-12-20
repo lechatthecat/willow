@@ -202,10 +202,8 @@ pub(crate) fn std_collection_imports(program: &Program) -> StdCollectionImports 
             continue;
         }
         match std_registry::resolve_std_import(&import.path, import.span) {
-            Ok(std_registry::StdImport::Module { module })
-                if module == "collections" && import.alias.is_none() =>
-            {
-                modules.insert("collections".to_string());
+            Ok(std_registry::StdImport::Module { module }) if module == "collections" => {
+                modules.insert(import.alias.clone().unwrap_or(module));
             }
             Ok(std_registry::StdImport::Module { module })
                 if crate::stdlib_schema::is_function_module(&module) =>

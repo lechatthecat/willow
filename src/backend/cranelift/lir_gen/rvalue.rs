@@ -287,6 +287,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         values: &[LirOperand],
         value_types: &[Type],
         newline: bool,
+        stderr: bool,
     ) {
         use willow_abi::output;
         let bytes = u32::try_from(values.len().max(1) * 16).expect("output argument count");
@@ -327,8 +328,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 }
                 let array = this.builder.ins().stack_addr(ptr_ty, slot, 0);
                 let count = this.builder.ins().iconst(types::I64, values.len() as i64);
-                let newline = this.builder.ins().iconst(types::I8, i64::from(newline));
-                vec![array, count, newline]
+                let flags =
+                    (u8::from(newline) * output::NEWLINE) | (u8::from(stderr) * output::STDERR);
+                let flags = this.builder.ins().iconst(types::I8, i64::from(flags));
+                vec![array, count, flags]
             },
             |_| {},
         );
@@ -753,9 +756,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 values,
                 types: value_types,
                 newline,
+                stderr,
             } => {
-                if values.len() != 1 {
-                    self.emit_print_values(function, values, value_types, *newline);
+                if *stderr || values.len() != 1 {
+                    self.emit_print_values(function, values, value_types, *newline, *stderr);
                     return self.builder.ins().iconst(types::I8, 0);
                 }
                 let ty = &value_types[0];

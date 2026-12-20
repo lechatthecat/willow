@@ -128,6 +128,10 @@ fn array_element(ty: &Type) -> Option<&Type> {
     }
 }
 
+fn map_insert(ty: &Type, method: &str) -> bool {
+    method == "insert" && builtin_types::is(ty, builtin_types::BuiltinTypeId::Map)
+}
+
 impl Access {
     pub(super) fn transferred(&mut self, binding: Span) {
         let id = self.node(Key::Binding(binding));
@@ -376,9 +380,10 @@ impl TypeChecker {
         };
         let aliases = !self.is_sync_cached(value_ty, &mut access.sync);
         let initializer = self.array_initializer_argument(expr);
-        self.record_array_value(&mut access, expr, aliases, initializer);
+        self.record_array_value(&mut access, expr, aliases, initializer, value_ty);
         let array_method = matches!(&expr.kind, ExprKind::MethodCall { data }
-            if self.expr_types.get(&data.object.id()).and_then(array_element).is_some());
+            if self.expr_types.get(&data.object.id()).is_some_and(|ty|
+                array_element(ty).is_some() || map_insert(ty, &data.method)));
         let args = match &expr.kind {
             ExprKind::Call { data } => Some(&data.args),
             ExprKind::StaticCall { data } => Some(&data.args),
@@ -386,14 +391,31 @@ impl TypeChecker {
             ExprKind::New { data } => Some(&data.args),
             _ => None,
         };
-        let summary_reads = self
-            .array_expression_effect(expr)
-            .is_some_and(|e| !e.unknown && e.write.is_none());
+        let builtin_reader = self.output_function(expr).is_some()
+            || matches!(&expr.kind, ExprKind::Call { data }
+            if data.callee == "format" && !self.generics.functions.contains_key(&data.callee)
+                && self.symbols.lookup_var(&data.callee).is_none()
+                && self.symbols.lookup_func(&data.callee).is_none());
         if let Some(args) = args {
+            let effect = if builtin_reader {
+                None
+            } else {
+                self.array_expression_effect(expr)
+            };
+            let summary_reads =
+                builtin_reader || effect.is_some_and(|e| !e.unknown && e.write.is_none());
+            // A free helper has no separate receiver. Carry its field-write
+            // witness (including implicit display calls) to the argument.
+            let write = if matches!(expr.kind, ExprKind::Call { .. }) {
+                effect.and_then(|e| e.write.as_ref())
+            } else {
+                None
+            };
             self.record_array_arguments(
                 &mut access,
                 args,
                 array_method || initializer.is_some() || summary_reads,
+                write,
                 expr.span(),
             );
             self.record_array_replacements(&mut access, args, expr.span());
@@ -403,7 +425,7 @@ impl TypeChecker {
 
     pub(super) fn check_array_super_arguments(&mut self, args: &[CallArg], span: Span) {
         let mut access = std::mem::take(&mut self.local.array_access);
-        self.record_array_arguments(&mut access, args, false, span);
+        self.record_array_arguments(&mut access, args, false, None, span);
         self.record_array_replacements(&mut access, args, span);
         self.local.array_access = access;
     }
@@ -471,6 +493,7 @@ impl TypeChecker {
         access: &mut Access,
         args: &[CallArg],
         array_storage: bool,
+        write: Option<&(String, Span)>,
         span: Span,
     ) {
         if !access.active {
@@ -491,7 +514,10 @@ impl TypeChecker {
                     && array_element(ty).is_none()
                     && !read_callback
             }) {
-                access.require_deep_access(arg.expr.id(), span, AccessReason::UnprovenCall);
+                let reason = write.map_or(AccessReason::UnprovenCall, |(field, at)| {
+                    AccessReason::MethodWrite(field.clone(), *at)
+                });
+                access.require_deep_access(arg.expr.id(), span, reason);
             }
         }
     }
@@ -580,6 +606,7 @@ impl TypeChecker {
         expr: &Expr,
         aliases: bool,
         initializer: Option<usize>,
+        output: &Type,
     ) {
         let result = Key::Value(expr.id());
         let mut inputs = Vec::new();
@@ -625,16 +652,6 @@ impl TypeChecker {
                             AccessReason::Transfer,
                         );
                     }
-                }
-            }
-            ExprKind::Print { expr: value, .. } => {
-                if self
-                    .expr_types
-                    .get(&value.id())
-                    .and_then(array_element)
-                    .is_none()
-                {
-                    access.require_deep_access(value.id(), expr.span(), AccessReason::UnprovenCall);
                 }
             }
             ExprKind::ArrayLiteral { elements } => {
@@ -709,9 +726,63 @@ impl TypeChecker {
             }
             _ => {}
         }
-        if aliases {
+        if aliases && !inputs.is_empty() {
+            let map = builtin_types::binary_args(output, builtin_types::BuiltinTypeId::Map);
+            let immutable_map = map.is_some_and(|(k, v)| {
+                self.is_sync_cached(k, &mut access.sync) && self.is_sync_cached(v, &mut access.sync)
+            });
+            let element = array_element(output);
+            if let Some(effect) = self.array_expression_effect(expr) {
+                // A direct call's argument vector is in formal order. Method
+                // inputs may also include a receiver or implicit arguments.
+                if matches!(expr.kind, ExprKind::Call { .. })
+                    && let Some(roots) = &effect.result_roots
+                    && let Some(contents) = &effect.payload_parameters
+                    && (effect.fresh_container || !roots.is_empty())
+                    && roots.iter().all(|(i, _)| *i < inputs.len())
+                    && contents.iter().all(|&i| i < inputs.len())
+                {
+                    for &(i, selected) in roots {
+                        if selected {
+                            access.project(inputs[i], expr.id());
+                        } else {
+                            access.alias(inputs[i], expr.id());
+                        }
+                    }
+                    for &i in contents {
+                        access.store(inputs[i], expr.id());
+                    }
+                    return;
+                }
+                if effect.fresh_container
+                    && (map.is_some()
+                        || element.is_some()
+                        || builtin_types::is(output, builtin_types::BuiltinTypeId::Option))
+                {
+                    if !immutable_map
+                        && !element.is_some_and(|t| self.is_sync_cached(t, &mut access.sync))
+                        && !effect
+                            .payload_parameters
+                            .as_ref()
+                            .is_some_and(Vec::is_empty)
+                    {
+                        for input in inputs {
+                            access.store(input, expr.id());
+                        }
+                    }
+                    return;
+                }
+            }
             for input in inputs {
-                access.alias(input, expr.id());
+                if !(immutable_map
+                    && self
+                        .expr_types
+                        .get(&input)
+                        .and_then(array_element)
+                        .is_some_and(|element| self.is_sync_cached(element, &mut access.sync)))
+                {
+                    access.alias(input, expr.id());
+                }
             }
         }
     }
@@ -736,6 +807,16 @@ impl TypeChecker {
         } else {
             data.method.as_str()
         };
+        if receiver.is_some_and(|ty| map_insert(ty, name)) {
+            access.require_access(data.object.id(), expr.span(), AccessReason::Store);
+            for arg in &data.args {
+                access.write_storage(arg.expr.id(), data.object.id(), expr.span());
+            }
+            if aliases {
+                access.project(data.object.id(), expr.id());
+            }
+            return;
+        }
         let reader_builtin = receiver
             .and_then(builtin_types::resolve)
             .is_some_and(|resolved| {
@@ -749,13 +830,17 @@ impl TypeChecker {
                         name,
                         "is_ok" | "is_err" | "unwrap" | "unwrap_err" | "unwrap_or" | "expect"
                     ),
+                    B::Task | B::LocalTask => name == "join",
                     B::FrozenArray => name == "len",
                     B::Map | B::FrozenMap => matches!(name, "len" | "get" | "contains"),
                     _ => false,
                 }
             });
         let method_effect = self.array_expression_effect(expr);
-        let read = method_effect.is_some_and(|effect| !effect.unknown && effect.write.is_none())
+        let intrinsic_string =
+            name == "to_string" && receiver.and_then(builtin_types::resolve).is_some();
+        let read = intrinsic_string
+            || method_effect.is_some_and(|effect| !effect.unknown && effect.write.is_none())
             || reader_builtin
             || array.is_some()
                 && matches!(
@@ -824,7 +909,11 @@ impl TypeChecker {
                 }
             } else {
                 access.project(data.object.id(), expr.id());
-                inputs.extend(data.args.iter().map(|a| a.expr.id()));
+                // Lookup keys and expectation messages are read-only
+                // operands. Only a fallback can also supply the payload.
+                if !reader_builtin || name == "unwrap_or" {
+                    inputs.extend(data.args.iter().map(|a| a.expr.id()));
+                }
             }
         }
         if !read {

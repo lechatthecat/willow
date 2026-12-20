@@ -480,6 +480,13 @@ Argument expressions run in order before the output is written as one unit, so
 concurrent calls do not interleave within a line. Scalar arguments do not need
 individual string conversions. See [print_and_println.wi](print_and_println.wi).
 
+`eprintln` uses the same spacing and newline as `println` and writes to
+standard error. [fresh_container_readers.wi](fresh_container_readers.wi)
+prints a map on each stream. Its local functions omit the `Array` element
+type, which the compiler infers from the calling function's string array.
+The function has one concrete signature, so all calls must agree. Write
+`Array<T>` explicitly when there is no concrete argument to infer from.
+
 ### Default floating-point display
 
 `println(value)`, `value.to_string()`, `format("{}", value)`, and

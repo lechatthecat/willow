@@ -148,24 +148,26 @@ fn multi_output_generated_calls_scale_without_scalar_strings() {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let targets = compile_and_collect_relocation_targets_all(
-            &format!("fn main() {{ println({values}); }}"),
-            &[],
-        );
-        assert_eq!(
-            targets
-                .iter()
-                .filter(|s| s.contains("willow_print_values"))
-                .count(),
-            1
-        );
-        assert!(
-            !targets
-                .iter()
-                .any(|s| s.contains("to_string") || s.contains("string_concat")),
-            "{targets:?}"
-        );
-        eprintln!("arguments={count} output_calls=1 scalar_string_calls=0");
+        for output in ["println", "eprintln"] {
+            let targets = compile_and_collect_relocation_targets_all(
+                &format!("fn main() {{ {output}({values}); }}"),
+                &[],
+            );
+            assert_eq!(
+                targets
+                    .iter()
+                    .filter(|s| s.contains("willow_print_values"))
+                    .count(),
+                1
+            );
+            assert!(
+                !targets
+                    .iter()
+                    .any(|s| s.contains("to_string") || s.contains("string_concat")),
+                "{targets:?}"
+            );
+            eprintln!("stream={output} arguments={count} output_calls=1 scalar_string_calls=0");
+        }
     }
 }
 
@@ -207,4 +209,76 @@ fn multi_output_nondisplayable_arguments_and_constructor_recovery() {
         "class Bad { pub fn to_string(self) -> String { panic(\"display\"); } } class C { pub x: i64; pub init(self) { let bad = new Bad(); defer { recover(); } println(1, bad); self.x = 1; } } fn main() {}",
         &["E0842", "not initialized"],
     );
+}
+
+#[test]
+fn multi_output_stderr_and_inferred_array_streams() {
+    for (name, source, stdout, stderr) in [
+        (
+            "report",
+            include_str!("../../example/fresh_container_readers.wi"),
+            "{/: 1, /a: 1}\n",
+            "{/: 1, /a: 1}\n",
+        ),
+        (
+            "qualified_collections",
+            r#"
+            import std::collections as c;
+            fn show(a:c::Array) { eprintln(a[0]+1); }
+            fn relay(ms:c::Array) { show(ms[0].get(1).unwrap()); }
+            fn main() {
+                let m=c::Map<i64,c::Array<i64>>::new();
+                m.insert(1,[40]);
+                relay([m]);
+                show([m.len()]);
+            }
+            "#,
+            "",
+            "41\n2\n",
+        ),
+        (
+            "streams",
+            r#"
+            import std::io::eprintln as warn;
+            import std::io as console;
+            import std::collections::Array;
+            fn numeric(xs: Array) { eprintln(xs[0] + 1); }
+            fn flags(xs: Array) { warn(xs[0], "日本語"); }
+            fn main() {
+                print("out"); eprintln(); numeric([6]); flags([true]);
+                std::io::eprintln("err"); console::eprintln(2.5);
+                let t=spawn eprintln("child"); t.join();
+                println("put");
+            }
+        "#,
+            "output\n",
+            "\n7\ntrue 日本語\nerr\n2.5\nchild\n",
+        ),
+        (
+            "failed_stderr",
+            r#"class Bad {pub fn to_string(self)->String{panic("display");}}
+            fn failed(){defer {match recover(){Some(_)=>eprintln("recovered"),None=>{}}} eprintln("incomplete",new Bad());}
+            fn main(){failed();}"#,
+            "",
+            "recovered\n",
+        ),
+        (
+            "shadow",
+            r#"fn eprintln(n:i64) { println(n); } fn main(){ eprintln(5); }"#,
+            "5\n",
+            "",
+        ),
+    ] {
+        let project = TestProject::new(name, &[("main.wi", source)]);
+        let build = project.compile("main.wi");
+        assert!(
+            build.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let output = project.run();
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), stdout, "{name}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), stderr, "{name}");
+    }
 }

@@ -12,6 +12,16 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "example/array_argument_access.wi",
             "1\n1\n9\n2\n100\n9\n77\n9\n",
         ),
+        ("example/fresh_container_readers.wi", "{/: 1, /a: 1}\n"),
+        ("example/array_aggregate_readers.wi", "3\n"),
+        ("example/array_element_read_methods.wi", "12\n"),
+        ("example/array_interface_readers.wi", "3\n"),
+        (
+            "example/bounded_function_value_loop.wi",
+            "10000\n1000000\n0\n",
+        ),
+        ("example/semantic_queries.wi", "42\n"),
+        ("example/spawn_distribution.wi", "36\n"),
         ("example/array_bulk_init.wi", "bulk initialization ok\n"),
         ("example/mixed_function_value_loop.wi", "10000\n10000\n0\n"),
         ("example/indexed_method_contracts.wi", "42\ntrue\n"),
@@ -2585,6 +2595,8 @@ fn test_runnable_example_files_compile_and_run() {
             // `static mut` state with task execution requires one worker.
             let source = fs::read_to_string(path).unwrap();
             compile_and_run_with_env(&source, &[("WILLOW_WORKERS", "1")])
+        } else if path == "example/spawn_distribution.wi" {
+            compile_and_run_with_program_args(&fs::read_to_string(path).unwrap(), &["8"])
         } else {
             compile_file_and_run(path)
         };

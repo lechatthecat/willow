@@ -109,6 +109,7 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
         let call = lower_print_expr(
             &args.iter().map(|arg| &arg.expr).collect::<Vec<_>>(),
             output.newline(),
+            output == OutputBuiltin::Eprintln,
             expr.span(),
             if spawned {
                 Some(Type::Void)
@@ -154,6 +155,7 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
             return lower_print_expr(
                 &args.iter().map(|arg| &arg.expr).collect::<Vec<_>>(),
                 output.newline(),
+                output == OutputBuiltin::Eprintln,
                 expr.span(),
                 checked_type,
                 ctx,
@@ -335,7 +337,7 @@ fn lower_expr_inner(
                 },
             span,
             ..
-        } => lower_print_expr(&[inner.as_ref()], *newline, *span, checked_type, ctx),
+        } => lower_print_expr(&[inner.as_ref()], *newline, false, *span, checked_type, ctx),
         Expr {
             kind: ExprKind::ArrayLiteral { elements },
             span,
@@ -1303,6 +1305,7 @@ fn lower_call_expr(
 fn lower_print_expr(
     args: &[&Expr],
     newline: bool,
+    stderr: bool,
     span: Span,
     checked_type: Option<Type>,
     ctx: &mut LowerCtx,
@@ -1346,7 +1349,11 @@ fn lower_print_expr(
         }
     }
     Ok(HirExpr {
-        kind: HirExprKind::Print { values, newline },
+        kind: HirExprKind::Print {
+            values,
+            newline,
+            stderr,
+        },
         ty: ctx.result_type(checked_type, || Type::Void),
         span,
     })

@@ -627,7 +627,11 @@ declaration! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub rust_bridge: Option<Box<crate::rust_bridge_ir::RustBridgeSymbol>>,
         pub name: String,
-        modifiers { public => PUBLIC }
+        modifiers {
+            public => PUBLIC,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            inferred_array => INFERRED_ARRAY
+        }
         pub params: Vec<Param>,
         pub return_type: Type,
         /// Source range of the explicit return annotation, absent for synthetic functions.

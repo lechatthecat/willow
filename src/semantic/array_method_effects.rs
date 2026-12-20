@@ -1,6 +1,7 @@
 //! Declaration-scoped read/write evidence for calls on borrowed array elements.
 use super::field_writes::DeclNames;
-use crate::diagnostics::Span;
+use super::intrinsics::{FreeBuiltin, OutputBuiltin};
+use crate::diagnostics::{FileId, Span};
 use crate::parser::ast::*;
 use crate::parser::iter::{AstEvent, AstWalk};
 use std::collections::{HashMap, VecDeque};
@@ -9,6 +10,15 @@ use std::sync::Arc;
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Effect {
     pub unknown: bool,
+    /// Every return is backed by independent outer container storage.
+    pub fresh_container: bool,
+    /// Possible sources of nested mutable storage, in parameter order.
+    /// None means unresolved. An empty set proves deep independence.
+    pub payload_parameters: Option<Vec<usize>>,
+    /// Direct aliases and projections of formal arguments, distinct from
+    /// parameters supplying only the contents of an independent wrapper.
+    #[serde(default)]
+    pub result_roots: Option<Vec<(usize, bool)>>,
     pub implementation: Option<String>,
     pub write: Option<(String, Span)>,
 }
@@ -17,11 +27,30 @@ pub(crate) struct Raw {
     effect: Effect,
     calls: Vec<(Option<String>, String)>,
     assignments: std::collections::HashSet<String>,
-    receivers: Vec<(Arc<Receiver>, String)>,
+    receivers: Vec<(Arc<Receiver>, Invocation)>,
+    payloads: returns::Payloads,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Invocation {
+    Method(String),
+    // Resolve aliases and user shadowing against the declaration index before
+    // attributing an implicit display call to the corresponding argument.
+    Display(usize),
+    CopyReceiver(usize),
+    Lookup(usize),
+    ScalarResult(usize),
+    PayloadLeaf(usize),
+    Projection {
+        node: usize,
+        source: usize,
+        role: returns::Role,
+    },
+    Reader(String),
 }
 impl PartialEq for Raw {
     fn eq(&self, other: &Self) -> bool {
         if self.effect != other.effect
+            || self.payloads != other.payloads
             || self.calls != other.calls
             || self.assignments != other.assignments
             || self.receivers.len() != other.receivers.len()
@@ -41,10 +70,23 @@ impl PartialEq for Raw {
                 continue;
             }
             match (a.as_ref(), b.as_ref()) {
+                (Receiver::Unknown, Receiver::Unknown) => {}
+                (Receiver::Choice(a), Receiver::Choice(b)) if a.len() == b.len() => {
+                    pending.extend(a.iter().zip(b))
+                }
+                (Receiver::Collection(a, ta), Receiver::Collection(b, tb))
+                    if a == b && ta == tb => {}
+                (Receiver::Variant(a, x), Receiver::Variant(b, y)) if a == b && x == y => {}
+                (Receiver::Function(a), Receiver::Function(b)) if a == b => {}
                 (Receiver::Parameter(a), Receiver::Parameter(b)) if a == b => {}
                 (Receiver::Declared(a), Receiver::Declared(b)) if a == b => {}
-                (Receiver::Element(a), Receiver::Element(b)) => pending.push((a, b)),
-                (Receiver::Field(a, af), Receiver::Field(b, bf)) if af == bf => {
+                (Receiver::Literal(a), Receiver::Literal(b))
+                | (Receiver::SomeValue(a), Receiver::SomeValue(b))
+                | (Receiver::Element(a), Receiver::Element(b)) => pending.push((a, b)),
+                (Receiver::BuiltinResult(a, af), Receiver::BuiltinResult(b, bf))
+                | (Receiver::Field(a, af), Receiver::Field(b, bf))
+                    if af == bf =>
+                {
                     pending.push((a, b))
                 }
                 (Receiver::Payload(a, av, ai), Receiver::Payload(b, bv, bi))
@@ -61,6 +103,25 @@ impl PartialEq for Raw {
 impl Eq for Raw {}
 
 impl Raw {
+    fn direct_call(
+        &mut self,
+        name: String,
+        args: &[CallArg],
+        paths: &HashMap<ExprId, Arc<Receiver>>,
+    ) {
+        let id = self.calls.len();
+        self.calls.push((None, name));
+        // The same symbolic path describes a direct argument, local alias,
+        // or projected value. Only resolved output calls consume this edge.
+        for arg in args {
+            let path = paths
+                .get(&arg.expr.id())
+                .cloned()
+                .unwrap_or_else(|| Arc::new(Receiver::Unknown));
+            self.receivers.push((path, Invocation::Display(id)));
+        }
+    }
+
     pub(crate) fn collect(body: &Block) -> Self {
         let mut raw = Self::default();
         // Reassigned bindings cannot prove a stable receiver across branches or loops.
@@ -70,7 +131,7 @@ impl Raw {
             ("super".to_owned(), Some("super")),
         ]);
         let mut initializers = Vec::new();
-        let receiver_types = receiver_paths(body);
+        let receiver_types = receiver_paths(body, &assigned);
         for event in AstWalk::new(AstEvent::Block(body)) {
             match event {
                 AstEvent::EnterScope => aliases.push(),
@@ -127,14 +188,18 @@ impl Raw {
                                     data.method.as_str().to_owned(),
                                 ));
                             } else if let Some(path) = receiver_types.get(&data.object.id()) {
-                                raw.receivers
-                                    .push((path.clone(), data.method.as_str().to_owned()));
+                                raw.receivers.push((
+                                    path.clone(),
+                                    Invocation::Method(data.method.as_str().to_owned()),
+                                ));
                             } else {
                                 raw.effect.unknown = true;
                             }
                         } else if let Some(path) = receiver_types.get(&data.object.id()) {
-                            raw.receivers
-                                .push((path.clone(), data.method.as_str().to_owned()));
+                            raw.receivers.push((
+                                path.clone(),
+                                Invocation::Method(data.method.as_str().to_owned()),
+                            ));
                         } else {
                             raw.effect.unknown = true;
                         }
@@ -154,7 +219,7 @@ impl Raw {
                             raw.effect.unknown = true;
                         }
                         if aliases.get(&data.callee).copied().flatten() != Some("closure") {
-                            raw.calls.push((None, data.callee.clone()));
+                            raw.direct_call(data.callee.clone(), &data.args, &receiver_types);
                         }
                     }
                     ExprKind::StaticCall { data } => {
@@ -168,8 +233,11 @@ impl Raw {
                                     }
                                 )
                             });
-                        raw.calls
-                            .push((None, format!("{}::{}", data.class, data.method)));
+                        raw.direct_call(
+                            format!("{}::{}", data.class, data.method),
+                            &data.args,
+                            &receiver_types,
+                        );
                     }
                     ExprKind::New { .. }
                     | ExprKind::Select { .. }
@@ -192,82 +260,206 @@ impl Raw {
             .calls
             .iter()
             .any(|(receiver, name)| receiver.is_none() && bindings.contains(name.as_str()));
+        returns::collect(body, &assigned, &receiver_types, &mut raw);
         raw
     }
 }
+
+mod returns;
 
 // Symbolic receiver paths survive body offloading; declaration lookup happens
 // in the shared workspace summary, never by guessing from a method spelling.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Receiver {
+    Unknown,
     Parameter(String),
+    Function(String),
+    Literal(Arc<Receiver>),
+    SomeValue(Arc<Receiver>),
+    Choice(Vec<Arc<Receiver>>),
+    Collection(String, Vec<Type>),
+    Variant(Type, String),
     Declared(Type),
     Field(Arc<Receiver>, String),
     Element(Arc<Receiver>),
+    BuiltinResult(Arc<Receiver>, String),
     Payload(Arc<Receiver>, String, usize),
 }
-fn receiver_paths(body: &Block) -> HashMap<ExprId, Arc<Receiver>> {
+fn receiver_path(
+    expr: &Expr,
+    scopes: &super::scopes::Scopes<Option<Arc<Receiver>>>,
+    values: &mut HashMap<ExprId, Option<Arc<Receiver>>>,
+) -> Option<Arc<Receiver>> {
+    if let Some(p) = values.get(&expr.id()) {
+        return p.clone();
+    }
+    let result = (|| match &expr.kind {
+        ExprKind::Var { name } => scopes
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| Some(Arc::new(Receiver::Parameter(name.clone())))),
+        ExprKind::Call { data } if data.spawn.is_none() && scopes.get(&data.callee).is_none() => {
+            if data.callee == "Some" && data.args.len() == 1 {
+                Some(Arc::new(Receiver::SomeValue(receiver_path(
+                    &data.args[0].expr,
+                    scopes,
+                    values,
+                )?)))
+            } else {
+                Some(Arc::new(Receiver::Function(data.callee.clone())))
+            }
+        }
+        ExprKind::Unary { data } => receiver_path(&data.expr, scopes, values),
+        ExprKind::Binary { data } => match data.op {
+            BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or => Some(Arc::new(Receiver::Declared(Type::Bool))),
+            _ => receiver_path(&data.lhs, scopes, values)
+                .or_else(|| receiver_path(&data.rhs, scopes, values)),
+        },
+        ExprKind::Ternary { data } => Some(Arc::new(Receiver::Choice(vec![
+            receiver_path(&data.then_expr, scopes, values)?,
+            receiver_path(&data.else_expr, scopes, values)?,
+        ]))),
+        ExprKind::Match { data } => {
+            let mut choices = Vec::new();
+            for arm in &data.arms {
+                let value = match &arm.body {
+                    MatchBody::Expr(e) => e,
+                    MatchBody::Block(b) => match b.stmts.last() {
+                        Some(Stmt::Expr(s)) => &s.expr,
+                        Some(Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_)) => continue,
+                        _ => return None,
+                    },
+                };
+                choices.push(values.get(&value.id())?.clone()?);
+            }
+            Some(Arc::new(Receiver::Choice(choices)))
+        }
+        // The checker unifies the elements of a literal. Keep its type
+        // witness separate from provenance, which visits every element.
+        ExprKind::ArrayLiteral { elements } => {
+            let witness = elements
+                .iter()
+                .find_map(|e| receiver_path(e, scopes, values))
+                .unwrap_or_else(|| Arc::new(Receiver::Unknown));
+            Some(Arc::new(Receiver::Literal(witness)))
+        }
+        ExprKind::Integer { .. } => Some(Arc::new(Receiver::Declared(Type::I64))),
+        ExprKind::String { .. } => Some(Arc::new(Receiver::Declared(Type::String))),
+        ExprKind::Bool { .. } => Some(Arc::new(Receiver::Declared(Type::Bool))),
+        ExprKind::Float { .. } => Some(Arc::new(Receiver::Declared(Type::F64))),
+        ExprKind::Char { .. } => Some(Arc::new(Receiver::Declared(Type::Char))),
+        ExprKind::StaticCall { data }
+            if data.spawn.is_none()
+                && crate::stdlib_schema::array_storage_flow(
+                    &data.method,
+                    data.args.len(),
+                    true,
+                )
+                .is_some() =>
+        {
+            Some(Arc::new(Receiver::Collection(
+                data.class.clone(),
+                data.type_args.clone(),
+            )))
+        }
+        ExprKind::StaticCall { data } if data.spawn.is_none() => {
+            let ty = if data.type_args.is_empty() {
+                Type::Named(data.class.clone())
+            } else {
+                Type::Generic(data.class.clone(), data.type_args.clone())
+            };
+            Some(Arc::new(Receiver::Variant(ty, data.method.clone())))
+        }
+        ExprKind::New { data } => {
+            Some(Arc::new(Receiver::Declared(if data.type_args.is_empty() {
+                Type::Named(data.class_name.clone())
+            } else {
+                Type::Generic(data.class_name.clone(), data.type_args.clone())
+            })))
+        }
+        ExprKind::FieldAccess { object, field, .. } => Some(Arc::new(Receiver::Field(
+            receiver_path(object, scopes, values)?,
+            field.clone(),
+        ))),
+        ExprKind::Index { array, .. } => Some(Arc::new(Receiver::Element(receiver_path(
+            array, scopes, values,
+        )?))),
+        ExprKind::MethodCall { data }
+            if matches!(
+                data.method.as_str(),
+                "len"
+                    | "to_string"
+                    | "contains"
+                    | "content_equals"
+                    | "is_empty"
+                    | "get"
+                    | "slice"
+                    | "concat"
+                    | "is_some"
+                    | "is_none"
+                    | "unwrap_or"
+                    | "index_of"
+                    | "split"
+            ) =>
+        {
+            Some(Arc::new(Receiver::BuiltinResult(
+                receiver_path(&data.object, scopes, values)?,
+                data.method.as_str().to_owned(),
+            )))
+        }
+        ExprKind::MethodCall { data } if matches!(data.method.as_str(), "unwrap" | "expect") => {
+            Some(Arc::new(Receiver::Element(receiver_path(
+                &data.object,
+                scopes,
+                values,
+            )?)))
+        }
+        _ => None,
+    })();
+    values.insert(expr.id(), result.clone());
+    result
+}
+fn receiver_paths(
+    body: &Block,
+    assigned: &std::collections::HashSet<Span>,
+) -> HashMap<ExprId, Arc<Receiver>> {
     let mut scopes = super::scopes::Scopes::with_frame([]);
     let mut values = HashMap::new();
     let mut patterns = HashMap::new();
     let mut bindings = HashMap::new();
-    let assigned = reassigned_bindings(body);
-    fn path(
-        expr: &Expr,
-        scopes: &super::scopes::Scopes<Option<Arc<Receiver>>>,
-        values: &mut HashMap<ExprId, Option<Arc<Receiver>>>,
-    ) -> Option<Arc<Receiver>> {
-        if let Some(p) = values.get(&expr.id()) {
-            return p.clone();
-        }
-        let result = (|| match &expr.kind {
-            ExprKind::Var { name } => scopes
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| Some(Arc::new(Receiver::Parameter(name.clone())))),
-            ExprKind::FieldAccess { object, field, .. } => Some(Arc::new(Receiver::Field(
-                path(object, scopes, values)?,
-                field.clone(),
-            ))),
-            ExprKind::Index { array, .. } => {
-                Some(Arc::new(Receiver::Element(path(array, scopes, values)?)))
-            }
-            ExprKind::MethodCall { data }
-                if matches!(data.method.as_str(), "unwrap" | "expect") =>
-            {
-                Some(Arc::new(Receiver::Element(path(
-                    &data.object,
-                    scopes,
-                    values,
-                )?)))
-            }
-            _ => None,
-        })();
-        values.insert(expr.id(), result.clone());
-        result
-    }
     for event in AstWalk::new(AstEvent::Block(body)) {
         match event {
             AstEvent::EnterScope => scopes.push(),
             AstEvent::ExitScope => scopes.pop(),
             AstEvent::Bind(name) => scopes.insert(name.to_owned(), bindings.remove(name)),
             AstEvent::Stmt(Stmt::For(s)) => {
-                if let Some(p) = path(&s.iterable, &scopes, &mut values) {
+                if let Some(p) = receiver_path(&s.iterable, &scopes, &mut values) {
                     bindings.insert(s.name.clone(), Arc::new(Receiver::Element(p)));
                 }
             }
             AstEvent::ExitStmt(Stmt::Let(s)) => {
                 let p = if assigned.contains(&s.span) {
                     None
+                } else if let Some(ty) = &s.ty {
+                    Some(Arc::new(Receiver::Declared(ty.clone())))
                 } else {
                     values.get(&s.init.id()).cloned().flatten()
                 };
                 scopes.insert(s.name.clone(), p);
             }
+            AstEvent::ExitExpr(e) => {
+                receiver_path(e, &scopes, &mut values);
+            }
             AstEvent::Expr(e) => {
-                path(e, &scopes, &mut values);
                 if let ExprKind::Match { data } = &e.kind
-                    && let Some(p) = path(&data.scrutinee, &scopes, &mut values)
+                    && let Some(p) = receiver_path(&data.scrutinee, &scopes, &mut values)
                 {
                     for arm in &data.arms {
                         patterns.insert(arm.pattern.id(), p.clone());
@@ -280,6 +472,18 @@ fn receiver_paths(body: &Block) -> HashMap<ExprId, Arc<Receiver>> {
                     Pattern::Binding { name, .. } => {
                         if let Some(p) = parent {
                             bindings.insert(name.clone(), p);
+                        }
+                    }
+                    Pattern::ClassDowncast {
+                        class_name,
+                        binding,
+                        ..
+                    } if binding != "_" => {
+                        if let Some(p) = parent {
+                            bindings.insert(
+                                binding.clone(),
+                                Arc::new(Receiver::Payload(p, class_name.clone(), 0)),
+                            );
                         }
                     }
                     Pattern::EnumVariantTuple {
@@ -313,14 +517,48 @@ fn receiver_paths(body: &Block) -> HashMap<ExprId, Arc<Receiver>> {
         .filter_map(|(id, p)| p.map(|p| (id, p)))
         .collect()
 }
+fn scalar(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::F64
+            | Type::Bool
+            | Type::Char
+            | Type::String
+    )
+}
 fn builtin_reader(ty: &Type, method: &str) -> bool {
     use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
+    if *ty == Type::String && matches!(method, "len" | "split" | "contains") {
+        return true;
+    }
+    if method == "to_string" && scalar(ty) {
+        return true;
+    }
     builtin_types::resolve(ty).is_some_and(|r| match r.id {
         B::Array | B::FrozenArray => matches!(
             method,
-            "len" | "is_empty" | "index_of" | "contains" | "content_equals"
+            "len"
+                | "is_empty"
+                | "index_of"
+                | "contains"
+                | "content_equals"
+                | "to_string"
+                | "slice"
+                | "concat"
         ),
-        B::Option => matches!(method, "is_some" | "is_none" | "unwrap" | "expect"),
+        B::Map | B::FrozenMap => matches!(method, "len" | "contains" | "get" | "to_string"),
+        B::Option => matches!(
+            method,
+            "is_some" | "is_none" | "unwrap" | "expect" | "unwrap_or"
+        ),
         B::Result => matches!(
             method,
             "is_ok" | "is_err" | "unwrap" | "unwrap_err" | "expect"
@@ -328,105 +566,459 @@ fn builtin_reader(ty: &Type, method: &str) -> bool {
         _ => false,
     })
 }
-struct ReceiverResolver<'a> {
-    params: HashMap<&'a str, &'a Type>,
-    cache: HashMap<usize, Option<Type>>,
-    file: crate::diagnostics::FileId,
-    classes: &'a [&'a ClassDecl],
-    class_names: &'a DeclNames<'a>,
-    enums: &'a [&'a EnumDecl],
-    enum_names: &'a DeclNames<'a>,
-    fields: &'a HashMap<(usize, &'a str), &'a FieldDecl>,
-    variants: &'a HashMap<(usize, &'a str), &'a Vec<Type>>,
+// Projections borrow declaration subtrees. Only newly constructed heads
+// (e.g. Option<V> from Map.get) need allocation, and share their children.
+#[derive(Clone)]
+enum View<'a> {
+    Source(&'a Type, FileId),
+    Built(std::rc::Rc<(Type, Vec<View<'a>>, FileId)>),
 }
-impl ReceiverResolver<'_> {
-    fn builtin_reader(&self, ty: &Type, method: &str) -> bool {
-        let declared = match ty {
+
+impl std::ops::Deref for View<'_> {
+    type Target = Type;
+    fn deref(&self) -> &Type {
+        match self {
+            Self::Source(ty, _) => ty,
+            Self::Built(node) => &node.0,
+        }
+    }
+}
+
+impl<'a> View<'a> {
+    fn file(&self) -> FileId {
+        match self {
+            Self::Source(_, file) => *file,
+            Self::Built(node) => node.2,
+        }
+    }
+    fn built(head: Type, args: Vec<Self>, file: FileId) -> Self {
+        #[cfg(test)]
+        {
+            TYPE_NODES.set(TYPE_NODES.get() + 1);
+            CHILD_SLOTS.set(CHILD_SLOTS.get() + args.len());
+        }
+        Self::Built(std::rc::Rc::new((head, args, file)))
+    }
+
+    fn generic(name: &str, args: Vec<Self>, file: FileId) -> Self {
+        Self::built(Type::Generic(name.into(), Vec::new()), args, file)
+    }
+
+    fn child(&self, index: usize) -> Option<Self> {
+        match self {
+            Self::Built(node) => node.1.get(index).cloned(),
+            Self::Source(Type::Generic(_, args), file) => {
+                args.get(index).map(|t| Self::Source(t, *file))
+            }
+            Self::Source(Type::Array(t) | Type::FixedArray(t, _), file) if index == 0 => {
+                Some(Self::Source(t, *file))
+            }
+            _ => None,
+        }
+    }
+
+    fn substitute(
+        &self,
+        ty: &'a Type,
+        bindings: &HashMap<&str, usize>,
+        file: FileId,
+    ) -> Option<Self> {
+        #[cfg(test)]
+        SUBSTITUTIONS.set(SUBSTITUTIONS.get() + 1);
+        match ty {
+            Type::Named(n) if let Some(i) = bindings.get(n.as_str()) => self.child(*i),
+            Type::Generic(n, args) => Some(Self::generic(
+                n,
+                args.iter()
+                    .map(|t| self.substitute(t, bindings, file))
+                    .collect::<Option<_>>()?,
+                file,
+            )),
+            Type::Array(t) => Some(Self::generic(
+                "Array",
+                vec![self.substitute(t, bindings, file)?],
+                file,
+            )),
+            Type::FixedArray(t, len) => Some(Self::built(
+                Type::FixedArray(Box::new(Type::Void), *len),
+                vec![self.substitute(t, bindings, file)?],
+                file,
+            )),
+            _ => Some(Self::Source(ty, file)),
+        }
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum Head {
+    Class(usize),
+    Enum(usize),
+    Interface(usize),
+    Builtin(super::builtin_types::BuiltinTypeId),
+    Fixed(u64),
+    Leaf(Type),
+    Scoped(FileId, usize, Type),
+}
+
+// One index per declaration snapshot. Addresses accelerate identity of
+// live input nodes only. Keep each constructed view alive until the whole
+// solve finishes. Equality uses declaration identities and ordered child IDs.
+#[derive(Default)]
+struct TypeIndex<'a> {
+    ids: HashMap<(*const Type, FileId), (usize, View<'a>)>,
+    shapes: HashMap<(Head, Vec<usize>), usize>,
+    immutable: Vec<bool>,
+    members: HashMap<(usize, *const Type), Option<View<'a>>>,
+    scope: usize,
+}
+
+impl<'a> TypeIndex<'a> {
+    fn head(&self, ty: &View<'a>, decls: &Declarations<'_>) -> Head {
+        use super::builtin_types::BuiltinTypeId as B;
+        let file = ty.file();
+        match &**ty {
+            Type::Array(_) => Head::Builtin(B::Array),
+            Type::FixedArray(_, n) => Head::Fixed(*n),
             Type::Named(n) | Type::Generic(n, _) => {
-                self.class_names
-                    .lookup(self.file, n)
-                    .is_some_and(|id| self.classes[id].abi_storage.is_none())
-                    || self.enum_names.lookup(self.file, n).is_some()
+                if let Some(kind) = decls.collection(file, n).and_then(B::from_name) {
+                    Head::Builtin(kind)
+                } else if let Some(i) = decls.class_names.lookup(file, n) {
+                    Head::Class(i)
+                } else if let Some(i) = decls.enum_names.lookup(file, n) {
+                    Head::Enum(i)
+                } else if let Some(i) = decls.interface_names.lookup(file, n) {
+                    Head::Interface(i)
+                } else if let Some(kind) = B::from_name(n) {
+                    Head::Builtin(kind)
+                } else {
+                    Head::Scoped(file, self.scope, Type::Named(n.clone()))
+                }
+            }
+            Type::Fn(..) | Type::Reference(..) | Type::Closure(..) => {
+                Head::Scoped(file, self.scope, (**ty).clone())
+            }
+            other => Head::Leaf(other.clone()),
+        }
+    }
+
+    fn id(&mut self, ty: &View<'a>, decls: &Declarations<'_>) -> usize {
+        let key = (std::ptr::from_ref(&**ty), ty.file());
+        if let Some(&(id, _)) = self.ids.get(&key) {
+            return id;
+        }
+        #[cfg(test)]
+        CANONICAL_VISITS.set(CANONICAL_VISITS.get() + 1);
+        let head = self.head(ty, decls);
+        let mut children = Vec::new();
+        while let Some(child) = ty.child(children.len()) {
+            children.push(self.id(&child, decls));
+        }
+        // Freezing is shallow. A collection can discharge a mutable
+        // origin only when every argument has the same structural proof.
+        let id = *self
+            .shapes
+            .entry((head, children))
+            .or_insert_with_key(|(head, args)| {
+                use super::builtin_types::BuiltinTypeId as B;
+                let immutable = match head {
+                    Head::Leaf(t) => scalar(t),
+                    Head::Builtin(B::FrozenArray | B::Option) => {
+                        args.len() == 1 && self.immutable[args[0]]
+                    }
+                    Head::Builtin(B::FrozenMap | B::Result) => {
+                        args.len() == 2 && args.iter().all(|&id| self.immutable[id])
+                    }
+                    _ => false,
+                };
+                let id = self.immutable.len();
+                self.immutable.push(immutable);
+                id
+            });
+        self.ids.insert(key, (id, ty.clone()));
+        id
+    }
+
+    fn project(
+        &mut self,
+        owner: &View<'a>,
+        member: &'a Type,
+        bindings: &HashMap<&str, usize>,
+        file: FileId,
+        decls: &Declarations<'_>,
+    ) -> Option<View<'a>> {
+        if bindings.is_empty() {
+            return Some(View::Source(member, file));
+        }
+        if !matches!(
+            member,
+            Type::Generic(..) | Type::Array(_) | Type::FixedArray(..)
+        ) {
+            return owner.substitute(member, bindings, file);
+        }
+        #[cfg(test)]
+        MEMBER_REQUESTS.set(MEMBER_REQUESTS.get() + 1);
+        // Each field and variant position owns its type in the snapshot.
+        let key = (self.id(owner, decls), std::ptr::from_ref(member));
+        self.members
+            .entry(key)
+            .or_insert_with(|| {
+                #[cfg(test)]
+                MEMBER_MISSES.set(MEMBER_MISSES.get() + 1);
+                owner.substitute(member, bindings, file)
+            })
+            .clone()
+    }
+}
+
+struct ReceiverResolver<'a, 'b> {
+    types: &'b mut TypeIndex<'a>,
+    params: HashMap<&'a str, (usize, &'a Type)>,
+    cache: HashMap<usize, (Option<View<'a>>, Option<usize>)>,
+    payloads: returns::Payloads,
+    file: crate::diagnostics::FileId,
+    decls: &'a Declarations<'a>,
+}
+impl<'a> ReceiverResolver<'a, '_> {
+    fn builtin_reader(&self, ty: &View<'_>, method: &str) -> bool {
+        let declared = match &**ty {
+            Type::Named(n) | Type::Generic(n, _) => {
+                self.decls
+                    .class_names
+                    .lookup(ty.file(), n)
+                    .is_some_and(|id| self.decls.classes[id].abi_storage.is_none())
+                    || self.decls.enum_names.lookup(ty.file(), n).is_some()
             }
             _ => false,
         };
         !declared && builtin_reader(ty, method)
     }
 
-    fn resolve(&mut self, receiver: &Arc<Receiver>) -> Option<Type> {
+    fn owner(&self, ty: &View<'a>, interfaces: &DeclNames<'_>) -> Option<String> {
+        let (Type::Named(name) | Type::Generic(name, _)) = &**ty else {
+            return None;
+        };
+        self.decls
+            .class_names
+            .lookup(ty.file(), name)
+            .or_else(|| {
+                interfaces
+                    .lookup(ty.file(), name)
+                    .map(|id| self.decls.classes.len() + id)
+            })
+            .map(|id| id.to_string())
+    }
+
+    fn resolve(&mut self, receiver: &'a Arc<Receiver>) -> Option<View<'a>> {
         let key = Arc::as_ptr(receiver) as usize;
-        if let Some(ty) = self.cache.get(&key) {
+        if let Some((ty, _)) = self.cache.get(&key) {
             return ty.clone();
         }
         #[cfg(test)]
         RECEIVER_RESOLUTIONS.with(|count| count.set(count.get() + 1));
-        let result = (|| match receiver.as_ref() {
-            Receiver::Parameter(n) => self.params.get(n.as_str()).map(|ty| (*ty).clone()),
-            Receiver::Declared(ty) => Some(ty.clone()),
+        let result = self.resolve_path(receiver).map(|ty| {
+            if let Type::Generic(name, _) = &*ty
+                && let Some(kind) = self.decls.collection(ty.file(), name)
+                && name != kind
+            {
+                let children = match &ty {
+                    View::Source(Type::Generic(_, a), file) => {
+                        a.iter().map(|t| View::Source(t, *file)).collect()
+                    }
+                    View::Built(node) => node.1.clone(),
+                    _ => unreachable!(),
+                };
+                return View::generic(kind, children, ty.file());
+            }
+            ty
+        });
+        let root = match receiver.as_ref() {
+            Receiver::Parameter(n) => self.params.get(n.as_str()).map(|(i, _)| *i),
+            Receiver::Element(p) | Receiver::Field(p, _) | Receiver::Payload(p, _, _) => {
+                self.root(p)
+            }
+            Receiver::BuiltinResult(p, method) if method == "get" => self.root(p),
+            _ => None,
+        };
+        self.cache.insert(key, (result.clone(), root));
+        result
+    }
+
+    fn root(&self, receiver: &Arc<Receiver>) -> Option<usize> {
+        self.cache.get(&(Arc::as_ptr(receiver) as usize))?.1
+    }
+
+    fn resolve_path(&mut self, receiver: &'a Receiver) -> Option<View<'a>> {
+        use super::builtin_types::{self, BuiltinTypeId as B};
+        static VOID: Type = Type::Void;
+        static INTEGER: Type = Type::I64;
+        static STRING: Type = Type::String;
+        static BOOL: Type = Type::Bool;
+        match receiver {
+            Receiver::Unknown => None,
+            Receiver::SomeValue(inner) => {
+                if self.params.contains_key("Some")
+                    || self
+                        .decls
+                        .function_names
+                        .lookup(self.file, "Some")
+                        .is_some()
+                {
+                    return None;
+                }
+                Some(View::generic(
+                    "Option",
+                    vec![self.resolve(inner)?],
+                    self.file,
+                ))
+            }
+            Receiver::Function(name) => {
+                if self.params.contains_key(name.as_str()) {
+                    return None;
+                }
+                if let Some(id) = self.decls.function_names.lookup(self.file, name) {
+                    let f = self.decls.functions[id];
+                    return f
+                        .type_params
+                        .is_empty()
+                        .then_some(View::Source(&f.return_type, f.span.file_id));
+                }
+                let ty = FreeBuiltin::from_name(name)?.result();
+                scalar(&ty).then(|| View::built(ty, Vec::new(), self.file))
+            }
+            Receiver::Choice(arms) => {
+                // Only merge agreeing result types. A branch is never a
+                // witness for which parameter owns the selected storage.
+                let (first, rest) = arms.split_first()?;
+                let ty = self.resolve(first)?;
+
+                for arm in rest {
+                    let other = self.resolve(arm)?;
+                    if !std::ptr::eq(&*ty, &*other)
+                        && self.types.id(&ty, self.decls) != self.types.id(&other, self.decls)
+                    {
+                        return None;
+                    }
+                }
+                Some(ty)
+            }
+            Receiver::Literal(witness) => {
+                let element = self
+                    .resolve(witness)
+                    .unwrap_or(View::Source(&VOID, self.file));
+                Some(View::generic("Array", vec![element], self.file))
+            }
+            Receiver::Variant(ty, variant) => {
+                let (Type::Named(n) | Type::Generic(n, _)) = ty else {
+                    return None;
+                };
+                let id = self.decls.enum_names.lookup(self.file, n)?;
+                self.decls.variants.get(&(id, variant.as_str()))?;
+                Some(View::Source(ty, self.file))
+            }
+            Receiver::Collection(owner, args) => {
+                let kind = self.decls.collection(self.file, owner)?;
+                Some(View::generic(
+                    kind,
+                    args.iter().map(|t| View::Source(t, self.file)).collect(),
+                    self.file,
+                ))
+            }
+            Receiver::Parameter(n) => self
+                .params
+                .get(n.as_str())
+                .map(|(_, ty)| View::Source(ty, self.file)),
+            Receiver::Declared(ty) => Some(View::Source(ty, self.file)),
+            Receiver::BuiltinResult(p, method) => {
+                let ty = self.resolve(p)?;
+                if !self.builtin_reader(&ty, method) {
+                    return None;
+                }
+                match method.as_str() {
+                    "slice" | "concat" => Some(ty),
+                    "get" => Some(View::generic("Option", vec![ty.child(1)?], self.file)),
+                    "index_of" => Some(View::generic(
+                        "Option",
+                        vec![View::Source(&INTEGER, self.file)],
+                        self.file,
+                    )),
+                    "split" => Some(View::generic(
+                        "Array",
+                        vec![View::Source(&STRING, self.file)],
+                        self.file,
+                    )),
+                    "unwrap_or" => ty.child(0),
+                    "len" => Some(View::Source(&INTEGER, self.file)),
+                    "to_string" => Some(View::Source(&STRING, self.file)),
+                    "is_some" | "is_none" | "contains" | "content_equals" | "is_empty" => {
+                        Some(View::Source(&BOOL, self.file))
+                    }
+                    _ => None,
+                }
+            }
             Receiver::Element(p) => {
                 let ty = self.resolve(p)?;
-                match &ty {
-                    Type::Generic(_, args) => {
-                        use super::builtin_types::{self, BuiltinTypeId as B};
-                        match builtin_types::resolve(&ty).map(|r| r.id) {
-                            Some(B::Array | B::FrozenArray | B::Option | B::Result) => {
-                                args.first().cloned()
-                            }
-                            Some(B::Map | B::FrozenMap) => args.get(1).cloned(),
-                            _ => None,
-                        }
-                    }
-                    Type::Array(t) | Type::FixedArray(t, _) => Some((**t).clone()),
+                match builtin_types::resolve(&ty).map(|r| r.id) {
+                    Some(B::Array | B::FrozenArray | B::Option | B::Result) => ty.child(0),
+                    Some(B::Map | B::FrozenMap) => ty.child(1),
+                    _ if matches!(*ty, Type::FixedArray(..)) => ty.child(0),
                     _ => None,
                 }
             }
             Receiver::Field(p, field) => {
                 let ty = self.resolve(p)?;
-                let (name, args) = match &ty {
-                    Type::Named(n) => (n, &[][..]),
-                    Type::Generic(n, a) => (n, a.as_slice()),
-                    _ => return None,
+                let (Type::Named(name) | Type::Generic(name, _)) = &*ty else {
+                    return None;
                 };
-                let class_id = self.class_names.lookup(self.file, name)?;
-                let class = self.classes[class_id];
-                let field = self.fields.get(&(class_id, field.as_str()))?;
-                let substitutions = class
-                    .type_params
-                    .iter()
-                    .cloned()
-                    .zip(args.iter().cloned())
-                    .collect();
-                Some(super::symbols::substitute_type(&field.ty, &substitutions))
+                let mut class_id = self.decls.class_names.lookup(ty.file(), name)?;
+                for _ in 0..self.decls.classes.len() {
+                    let class = self.decls.classes[class_id];
+                    if let Some(field) = self.decls.fields.get(&(class_id, field.as_str())) {
+                        return self.types.project(
+                            &ty,
+                            &field.ty,
+                            &self.decls.class_parameters[class_id],
+                            class.span.file_id,
+                            self.decls,
+                        );
+                    }
+                    let base = class.base_class.as_ref()?;
+                    class_id = self
+                        .decls
+                        .class_names
+                        .lookup(class.span.file_id, &base.spelling())?;
+                    // TypePath carries no generic arguments. Do not substitute
+                    // an unrelated derived class's parameters for a base.
+                    if !self.decls.class_parameters[class_id].is_empty() {
+                        return None;
+                    }
+                }
+                None
             }
             Receiver::Payload(p, variant, index) => {
                 let ty = self.resolve(p)?;
-                let (name, args) = match &ty {
-                    Type::Named(n) => (n, &[][..]),
-                    Type::Generic(n, a) => (n, a.as_slice()),
-                    _ => return None,
+                let (Type::Named(name) | Type::Generic(name, _)) = &*ty else {
+                    return None;
                 };
-                if self.enum_names.lookup(self.file, name).is_none()
+                if self.decls.enum_names.lookup(ty.file(), name).is_none()
                     && matches!(name.as_str(), "Option" | "Result")
                 {
-                    return args.get(if variant == "Err" { 1 } else { 0 }).cloned();
+                    return ty.child(usize::from(variant == "Err"));
                 }
-                let enum_id = self.enum_names.lookup(self.file, name)?;
-                let en = self.enums[enum_id];
+                let enum_id = self.decls.enum_names.lookup(ty.file(), name)?;
                 let payload = self
+                    .decls
                     .variants
                     .get(&(enum_id, variant.as_str()))?
                     .get(*index)?;
-                let substitutions = en
-                    .type_params
-                    .iter()
-                    .cloned()
-                    .zip(args.iter().cloned())
-                    .collect();
-                Some(super::symbols::substitute_type(payload, &substitutions))
+                self.types.project(
+                    &ty,
+                    payload,
+                    &self.decls.enum_parameters[enum_id],
+                    self.decls.enum_files[enum_id],
+                    self.decls,
+                )
             }
-        })();
-        self.cache.insert(key, result.clone());
-        result
+        }
     }
 }
 
@@ -478,7 +1070,9 @@ struct Declarations<'a> {
     classes: Vec<&'a ClassDecl>,
     interfaces: Vec<&'a InterfaceDecl>,
     functions: Vec<&'a FunctionDecl>,
-    enums: Vec<&'a EnumDecl>,
+    class_parameters: Vec<HashMap<&'a str, usize>>,
+    enum_parameters: Vec<HashMap<&'a str, usize>>,
+    enum_files: Vec<FileId>,
     enum_names: DeclNames<'a>,
     fields: HashMap<(usize, &'a str), &'a FieldDecl>,
     variants: HashMap<(usize, &'a str), &'a Vec<Type>>,
@@ -486,6 +1080,38 @@ struct Declarations<'a> {
     interface_names: DeclNames<'a>,
     function_names: DeclNames<'a>,
 }
+impl Declarations<'_> {
+    fn collection(&self, file: FileId, owner: &str) -> Option<&'static str> {
+        if let Some(id) = self.class_names.lookup(file, owner) {
+            return matches!(self.classes[id].abi_storage, Some(Type::Array(_))).then_some("Array");
+        }
+        let name = if let Some((module, item)) = owner.rsplit_once("::") {
+            if module != "std::collections"
+                && self.class_names.import_path(file, module) != Some("std::collections")
+            {
+                return None;
+            }
+            item
+        } else if matches!(owner, "Array" | "Map")
+            && self.class_names.import_path(file, owner).is_none()
+            && self.class_names.import_path(file, "collections") == Some("std::collections")
+        {
+            owner
+        } else {
+            self.class_names
+                .import_path(file, owner)?
+                .strip_prefix("std::collections::")?
+        };
+        match name {
+            "Array" => Some("Array"),
+            "Map" => Some("Map"),
+            "FrozenArray" => Some("FrozenArray"),
+            "FrozenMap" => Some("FrozenMap"),
+            _ => None,
+        }
+    }
+}
+
 fn declarations<'a>(
     programs: &[(&'a str, &'a Program)],
     dependencies: Option<&'a crate::compiler_db::dependencies::ModuleDependencies>,
@@ -583,11 +1209,26 @@ fn declarations<'a>(
                 .map(move |v| ((id, v.name.as_str()), &v.payload))
         })
         .collect();
+    // Slots belong to the declaration. Only their actual types vary
+    // between instantiations and are selected from the receiver view.
+    fn index(params: &[String]) -> HashMap<&str, usize> {
+        params
+            .iter()
+            .enumerate()
+            .map(|(slot, name)| {
+                #[cfg(test)]
+                PARAMETER_BINDINGS.with(|count| count.set(count.get() + 1));
+                (name.as_str(), slot)
+            })
+            .collect()
+    }
     Declarations {
+        class_parameters: classes.iter().map(|c| index(&c.type_params)).collect(),
+        enum_parameters: enums.iter().map(|e| index(&e.type_params)).collect(),
         classes,
         interfaces,
         functions,
-        enums,
+        enum_files: enums.iter().map(|e| e.span.file_id).collect(),
         enum_names,
         fields,
         variants,
@@ -596,114 +1237,111 @@ fn declarations<'a>(
         function_names,
     }
 }
+fn output_call(names: &DeclNames<'_>, file: FileId, name: &str) -> bool {
+    let method = if let Some((owner, method)) = name.rsplit_once("::") {
+        if owner != "std::io" && names.import_path(file, owner) != Some("std::io") {
+            return false;
+        }
+        method
+    } else if let Some(path) = names.import_path(file, name) {
+        let Some(method) = path.strip_prefix("std::io::") else {
+            return false;
+        };
+        method
+    } else {
+        name
+    };
+    OutputBuiltin::from_name(method).is_some()
+}
+
+fn declaration_effect(
+    raw: &mut Raw,
+    decls: &Declarations<'_>,
+    caller: usize,
+    span: &Span,
+    params: &[Param],
+    result_type: &Type,
+) -> Effect {
+    let mut effect = std::mem::take(&mut raw.effect);
+    effect.unknown |= exposes_storage(
+        result_type,
+        span.file_id,
+        &decls.class_names,
+        &decls.interface_names,
+    );
+    effect.unknown |= decls
+        .functions
+        .get(caller)
+        .is_some_and(|f| f.rust_bridge.is_some());
+    effect.unknown |= params.iter().any(|p| {
+        p.sending
+            || matches!(p.mode, ParamMode::Reference { mutable: true, .. })
+                && raw.assignments.contains(&p.name)
+    });
+
+    effect
+}
+
 fn solve_counted<'a>(
     programs: &[(&'a str, &'a Program)],
     stored: &HashMap<BodyId, Raw>,
     dependencies: Option<&'a crate::compiler_db::dependencies::ModuleDependencies>,
 ) -> (HashMap<Span, Effect>, Measurements) {
-    let Declarations {
-        classes,
-        interfaces,
-        functions,
-        enums,
-        enum_names,
-        fields,
-        variants,
-        class_names,
-        interface_names,
-        function_names,
-    } = declarations(programs, dependencies);
+    let decls = declarations(programs, dependencies);
     let mut hierarchy = Dispatch::default();
     let mut methods = HashMap::new();
     let mut entries = Vec::new();
-    for f in &functions {
+    for f in &decls.functions {
         entries.push((f.span, None, &f.body, &f.params, &f.return_type));
     }
-    for (id, class) in classes.iter().enumerate() {
-        let base = class
-            .base_class
-            .as_ref()
-            .and_then(|b| class_names.lookup(class.span.file_id, b.name()))
-            .map(|id| id.to_string());
-        hierarchy.add_class(&id.to_string(), base.as_deref());
-        for m in &class.methods {
-            methods.insert((id.to_string(), m.name.clone()), entries.len());
-            entries.push((m.span, Some(id), &m.body, &m.params, &m.return_type));
-        }
-    }
+    add_classes(
+        &decls.classes,
+        &decls.class_names,
+        &mut hierarchy,
+        &mut methods,
+        &mut entries,
+    );
     let interface_outputs = add_interfaces(
-        &interfaces,
-        &classes,
-        &interface_names,
+        &decls.interfaces,
+        &decls.classes,
+        &decls.interface_names,
         &mut hierarchy,
         &mut methods,
         &mut entries,
     );
     let mut facts = vec![Effect::default(); entries.len()];
+    let mut returns = returns::Proofs::new(entries.len());
     let mut families = HashMap::new();
     let mut reverse = vec![Vec::new(); entries.len()];
-    for (caller, (span, class, body, params, result_type)) in entries.iter().enumerate() {
-        let raw = stored
-            .get(&body.id)
-            .cloned()
-            .unwrap_or_else(|| Raw::collect(body));
-        let mut effect = raw.effect;
+    let mut raws: Vec<_> = entries
+        .iter()
+        .map(|(_, _, body, _, _)| {
+            stored
+                .get(&body.id)
+                .cloned()
+                .unwrap_or_else(|| Raw::collect(body))
+        })
+        .collect();
+    let mut types = TypeIndex::default();
+    for (caller, ((span, class, _, params, result_type), raw)) in
+        entries.iter().zip(&mut raws).enumerate()
+    {
+        let mut effect = declaration_effect(raw, &decls, caller, span, params, result_type);
+        types.scope = caller;
         let mut resolver = ReceiverResolver {
-            params: params.iter().map(|p| (p.name.as_str(), &p.ty)).collect(),
+            params: params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.name.as_str(), (i, &p.ty)))
+                .collect(),
             cache: HashMap::new(),
+            types: &mut types,
+            payloads: std::mem::take(&mut raw.payloads),
             file: span.file_id,
-            classes: &classes,
-            class_names: &class_names,
-            enums: &enums,
-            enum_names: &enum_names,
-            fields: &fields,
-            variants: &variants,
+            decls: &decls,
         };
-        for (receiver, method) in &raw.receivers {
-            let ty = resolver.resolve(receiver);
-            let owner = ty.as_ref().and_then(|ty| match ty {
-                Type::Named(n) | Type::Generic(n, _) => class_names
-                    .lookup(span.file_id, n)
-                    .map(|id| id.to_string())
-                    .or_else(|| {
-                        interface_names
-                            .lookup(span.file_id, n)
-                            .map(|id| (classes.len() + id).to_string())
-                    }),
-                _ => None,
-            });
-            let builtin_read = ty
-                .as_ref()
-                .is_some_and(|ty| resolver.builtin_reader(ty, method));
-            if builtin_read {
-                // A user declaration with the same spelling is not a builtin.
-            } else if let Some(owner) = owner {
-                let family = family_node(
-                    (&owner, method, false),
-                    &mut hierarchy,
-                    &methods,
-                    &mut families,
-                    &mut facts,
-                    &mut reverse,
-                );
-                reverse[family].push(caller);
-            } else {
-                effect.unknown = true;
-            }
-        }
-        effect.unknown |=
-            exposes_storage(result_type, span.file_id, &class_names, &interface_names);
-        effect.unknown |= functions
-            .get(caller)
-            .is_some_and(|f| f.rust_bridge.is_some());
-        effect.unknown |= params.iter().any(|p| {
-            p.sending
-                || matches!(p.mode, ParamMode::Reference { mutable: true, .. })
-                    && raw.assignments.contains(&p.name)
-        });
-        let parameter_names: std::collections::HashSet<_> =
-            params.iter().map(|p| p.name.as_str()).collect();
-        for (receiver, name) in raw.calls {
+        let mut output_calls = vec![false; raw.calls.len()];
+        for (id, (receiver, name)) in raw.calls.drain(..).enumerate() {
             if let Some(receiver) = receiver {
                 let owner = class.map(|id| id.to_string());
                 let owner = owner.as_deref().and_then(|owner| {
@@ -727,15 +1365,16 @@ fn solve_counted<'a>(
                 } else {
                     effect.unknown = true;
                 }
-            } else if parameter_names.contains(name.as_str()) {
+            } else if resolver.params.contains_key(name.as_str()) {
                 effect.unknown = true;
-            } else if let Some(callee) = function_names.lookup(span.file_id, &name) {
+            } else if let Some(callee) = decls.function_names.lookup(span.file_id, &name) {
                 reverse[callee].push(caller);
-            } else if matches!(name.as_str(), "print" | "println" | "eprintln") {
-                // Intrinsic formatting reads its arguments. A user declaration
-                // or shadowing callable was resolved above.
+            } else if output_call(&decls.function_names, span.file_id, &name) {
+                output_calls[id] = true;
+            } else if matches!(name.as_str(), "format" | "Some") {
+                // Formatting and wrapping an Option do not mutate arguments.
             } else if let Some((owner, method)) = name.rsplit_once("::") {
-                if let Some(class) = class_names.lookup(span.file_id, owner) {
+                if let Some(class) = decls.class_names.lookup(span.file_id, owner) {
                     let family = family_node(
                         (&class.to_string(), method, true),
                         &mut hierarchy,
@@ -752,25 +1391,67 @@ fn solve_counted<'a>(
                 effect.unknown = true;
             }
         }
-        facts[caller] = effect;
-    }
-    let mut open = Vec::new();
-    for (id, class) in classes.iter().enumerate() {
-        for method in &class.methods {
-            if method.is_open() {
+        let carries_storage =
+            !scalar(result_type) && !matches!(result_type, Type::Void | Type::Never);
+        for (receiver, invocation) in &raw.receivers {
+            let method = match invocation {
+                Invocation::Method(name) => name.as_str(),
+                Invocation::Lookup(_)
+                | Invocation::CopyReceiver(_)
+                | Invocation::ScalarResult(_)
+                | Invocation::Projection { .. }
+                | Invocation::PayloadLeaf(_)
+                | Invocation::Reader(_) => {
+                    if carries_storage {
+                        returns::check_path(&mut resolver, receiver, invocation);
+                    }
+                    continue;
+                }
+                Invocation::Display(id) if output_calls[*id] => "to_string",
+                Invocation::Display(_) => continue,
+            };
+            let ty = resolver.resolve(receiver);
+            if ty
+                .as_ref()
+                .is_some_and(|ty| resolver.builtin_reader(ty, method))
+            {
+                continue;
+            }
+            if let Some(owner) = ty
+                .as_ref()
+                .and_then(|ty| resolver.owner(ty, &decls.interface_names))
+            {
                 let family = family_node(
-                    (&id.to_string(), &method.name, false),
+                    (&owner, method, false),
                     &mut hierarchy,
                     &methods,
                     &mut families,
                     &mut facts,
                     &mut reverse,
                 );
-                open.push((method.span, family));
+                reverse[family].push(caller);
+            } else {
+                effect.unknown = true;
             }
         }
+        if carries_storage {
+            returns.add(caller, &mut resolver, &mut effect);
+        } else {
+            effect.fresh_container = false;
+        }
+        facts[caller] = effect;
     }
-    for (span, owner, name) in interface_outputs {
+    #[cfg(test)]
+    LIVE_MEMBERS.set(types.members.len());
+    let mut open = Vec::new();
+    let class_outputs = decls.classes.iter().enumerate().flat_map(|(id, class)| {
+        class
+            .methods
+            .iter()
+            .filter(|m| m.is_open())
+            .map(move |m| (m.span, id.to_string(), m.name.clone()))
+    });
+    for (span, owner, name) in class_outputs.chain(interface_outputs) {
         let family = family_node(
             (&owner, &name, false),
             &mut hierarchy,
@@ -783,10 +1464,10 @@ fn solve_counted<'a>(
     }
     for (index, (_, owner, _, _, _)) in entries.iter().enumerate() {
         facts[index].implementation = owner.map(|id| {
-            if id < classes.len() {
-                classes[id].name.clone()
+            if id < decls.classes.len() {
+                decls.classes[id].name.clone()
             } else {
-                interfaces[id - classes.len()].name.clone()
+                decls.interfaces[id - decls.classes.len()].name.clone()
             }
         });
     }
@@ -796,10 +1477,32 @@ fn solve_counted<'a>(
         &reverse,
         open,
         hierarchy.discovery,
+        returns,
     )
 }
 
 type Entry<'a> = (Span, Option<usize>, &'a Block, &'a Vec<Param>, &'a Type);
+
+fn add_classes<'a>(
+    classes: &[&'a ClassDecl],
+    class_names: &DeclNames<'_>,
+    hierarchy: &mut Dispatch,
+    methods: &mut HashMap<(String, String), usize>,
+    entries: &mut Vec<Entry<'a>>,
+) {
+    for (id, class) in classes.iter().enumerate() {
+        let base = class
+            .base_class
+            .as_ref()
+            .and_then(|b| class_names.lookup(class.span.file_id, b.name()))
+            .map(|id| id.to_string());
+        hierarchy.add_class(&id.to_string(), base.as_deref());
+        for m in &class.methods {
+            methods.insert((id.to_string(), m.name.clone()), entries.len());
+            entries.push((m.span, Some(id), &m.body, &m.params, &m.return_type));
+        }
+    }
+}
 
 fn add_interfaces<'a>(
     interfaces: &[&'a InterfaceDecl],
@@ -896,6 +1599,7 @@ fn solve_graph(
     reverse: &[Vec<usize>],
     open: Vec<(Span, usize)>,
     discovery: usize,
+    returns: returns::Proofs,
 ) -> (HashMap<Span, Effect>, Measurements) {
     let mut queue: VecDeque<_> = facts
         .iter()
@@ -925,6 +1629,7 @@ fn solve_graph(
             }
         }
     }
+    returns.solve(&mut facts);
     // Inherited declarations and injected defaults can share a source span.
     // Their dispatch contexts must be joined, never overwritten by a later one.
     let mut result: HashMap<Span, Effect> = HashMap::new();
@@ -932,7 +1637,19 @@ fn solve_graph(
         .zip(facts.iter())
         .chain(open.iter().map(|(span, family)| (*span, &facts[*family])))
     {
-        let joined = result.entry(span).or_default();
+        let joined = result.entry(span).or_insert_with(|| Effect {
+            fresh_container: effect.fresh_container,
+            payload_parameters: effect.payload_parameters.clone(),
+            result_roots: effect.result_roots.clone(),
+            ..Effect::default()
+        });
+        joined.fresh_container &= effect.fresh_container;
+        if joined.result_roots != effect.result_roots {
+            joined.result_roots = None;
+        }
+        if joined.payload_parameters != effect.payload_parameters {
+            joined.payload_parameters = None;
+        }
         if !joined.unknown && joined.write.is_none() && (effect.unknown || effect.write.is_some()) {
             joined.implementation = effect.implementation.clone();
         }
@@ -1044,10 +1761,93 @@ fn family_node(
 }
 
 #[cfg(test)]
-thread_local! { static RECEIVER_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    static LIVE_MEMBERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SUBSTITUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANONICAL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MEMBER_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MEMBER_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHILD_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PARAMETER_BINDINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TYPE_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RECEIVER_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn generic_member_access_indexes_parameters_once_per_declaration() {
+        use crate::{lexer::Lexer, parser::Parser};
+        for n in [16, 64, 256] {
+            let params = (0..n)
+                .map(|i| format!("T{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let args = "i64,".repeat(n - 1) + "Array<i64>";
+            let last = n - 1;
+            for repeats in [1, n] {
+                let mut source = format!(
+                    "import std::collections::Array;class C<{params}>{{pub xs:T{last};}}enum E<{params}>{{Rows(T{last})}}fn read(c:C<{args}>,e:E<{args}>){{"
+                );
+                source.push_str(&"c.xs.len();match e {E::Rows(xs)=>{xs.len();}};".repeat(repeats));
+                source.push('}');
+                let (program, errors) =
+                    Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
+                assert!(errors.is_empty(), "{errors:?}");
+                let Item::Function(f) = program.items.last().unwrap() else {
+                    panic!("function")
+                };
+                PARAMETER_BINDINGS.set(0);
+                RECEIVER_RESOLUTIONS.set(0);
+                let facts = solve(&[("", &program)], &HashMap::new());
+                assert!(!facts[&f.span].unknown);
+                assert_eq!(PARAMETER_BINDINGS.get(), 2 * n);
+                assert_eq!(RECEIVER_RESOLUTIONS.get(), 4 * repeats);
+                println!(
+                    "generic_arity={n} repetitions={repeats} bindings={} resolutions={}",
+                    PARAMETER_BINDINGS.get(),
+                    RECEIVER_RESOLUTIONS.get()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn array_aggregate_type_nodes_scale_with_projections() {
+        use crate::{lexer::Lexer, parser::Parser};
+        for depth in [16, 64, 256] {
+            for repeats in [1, 4] {
+                let mut source = String::from("import std::collections::Array;fn read(x0:i64){");
+                for i in 0..depth {
+                    source.push_str(&format!("let row{i}=[x{i}];let x{}=row{i}[0][0];", i + 1));
+                    source.push_str(&format!("row{i}[0].len();").repeat(repeats));
+                }
+                source.push_str(&format!("println(x{depth});}}"));
+                let (mut program, errors) =
+                    Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
+                assert!(errors.is_empty(), "{errors:?}");
+                let Item::Function(f) = &mut program.items[0] else {
+                    panic!("function")
+                };
+                // Build the input directly to measure the resolver independently
+                // of the parser's nesting limit.
+                f.params[0].ty = (0..depth).fold(Type::I64, |ty, _| Type::Array(Box::new(ty)));
+                let span = f.span;
+                TYPE_NODES.set(0);
+                RECEIVER_RESOLUTIONS.set(0);
+                let facts = solve(&[("", &program)], &HashMap::new());
+                assert!(!facts[&span].unknown);
+                assert_eq!(TYPE_NODES.get(), depth);
+                assert!(RECEIVER_RESOLUTIONS.get() <= (repeats + 3) * depth + 1);
+                println!(
+                    "projection_depth={depth} repetitions={repeats} type_nodes={} resolutions={}",
+                    TYPE_NODES.get(),
+                    RECEIVER_RESOLUTIONS.get()
+                );
+            }
+        }
+    }
+
     #[test]
     fn array_aggregate_receiver_resolution_scales() {
         for n in [16, 64, 256] {
@@ -1265,6 +2065,181 @@ mod tests {
                 );
                 println!("deep_classes={n} overrides={overrides} {measured:?}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FRESH_RETURN_EVENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn fresh_container_return_proof_scales_with_body_events() {
+    for count in [16, 64, 256] {
+        let mut source = String::from("fn copy()->Array<i64>{let a0=[];");
+        for i in 1..count {
+            source.push_str(&format!("let a{i}=a{};", i - 1));
+        }
+        source.push_str(&format!("return a{};}}", count - 1));
+        let (program, diagnostics) =
+            crate::parser::Parser::new(crate::lexer::Lexer::new(&source).tokenize().unwrap())
+                .parse();
+        assert!(diagnostics.is_empty());
+        FRESH_RETURN_EVENTS.set(0);
+        let Item::Function(function) = &program.items[0] else {
+            panic!("function");
+        };
+        assert!(Raw::collect(&function.body).effect.fresh_container);
+        let events = FRESH_RETURN_EVENTS.get();
+        assert!(events <= 12 * count + 16, "{count}: {events}");
+        println!("fresh_bindings={count} events={events}");
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use crate::{lexer::Lexer, parser::Parser};
+
+    fn parse(src: &str) -> Program {
+        let (p, ds) = Parser::new(Lexer::new(src).tokenize().unwrap()).parse();
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+        p
+    }
+
+    #[test]
+    fn composite_members_share_substitution_across_bodies() {
+        for d in [16, 64, 256] {
+            for r in [1, 4, 64, 256] {
+                let mut src = String::from(
+                    "import std::collections::Array;class C<T>{pub row:T;}enum E<T>{Rows(T)}",
+                );
+                let helpers = r.min(4);
+                for i in 0..helpers {
+                    src.push_str(&format!(
+                        "fn f{i}(c:C<i64>,other:C<i64>,e:E<i64>){{let x=true ? c : other;let y=e;"
+                    ));
+                    src.push_str(
+                        &"x.row.len();match y{E::Rows(a)=>{a.len();}};".repeat(r / helpers),
+                    );
+                    src.push('}');
+                }
+                let mut p = parse(&src);
+                let member = (0..d).fold(Type::Named("T".into()), |t, _| Type::Array(Box::new(t)));
+                let Item::Class(c) = &mut p.items[0] else {
+                    panic!()
+                };
+                c.fields[0].ty = member.clone();
+                let Item::Enum(e) = &mut p.items[1] else {
+                    panic!()
+                };
+                e.variants[0].payload[0] = member;
+                for counter in [
+                    &MEMBER_REQUESTS,
+                    &MEMBER_MISSES,
+                    &SUBSTITUTIONS,
+                    &CANONICAL_VISITS,
+                    &TYPE_NODES,
+                    &CHILD_SLOTS,
+                    &RECEIVER_RESOLUTIONS,
+                ] {
+                    counter.set(0);
+                }
+                let facts = solve(&[("", &p)], &HashMap::new());
+                assert_eq!(facts.len(), helpers);
+                assert!(facts.values().all(|e| !e.unknown && e.write.is_none()));
+                assert_eq!(MEMBER_REQUESTS.get(), 2 * r);
+                assert_eq!(MEMBER_MISSES.get(), 2);
+                assert_eq!(SUBSTITUTIONS.get(), 2 * (d + 1));
+                assert_eq!(TYPE_NODES.get(), 2 * d);
+                assert_eq!(CHILD_SLOTS.get(), 2 * d);
+                assert_eq!(CANONICAL_VISITS.get(), 6 * helpers);
+                assert!(RECEIVER_RESOLUTIONS.get() <= 6 * r + 4 * helpers);
+                assert_eq!(LIVE_MEMBERS.get(), 2);
+                println!(
+                    "composite depth={d} repetitions={r} requests={} hits={} misses={} visited={} canonical={} nodes={} children={} live={} receivers={}",
+                    MEMBER_REQUESTS.get(),
+                    MEMBER_REQUESTS.get() - MEMBER_MISSES.get(),
+                    MEMBER_MISSES.get(),
+                    SUBSTITUTIONS.get(),
+                    CANONICAL_VISITS.get(),
+                    TYPE_NODES.get(),
+                    CHILD_SLOTS.get(),
+                    LIVE_MEMBERS.get(),
+                    RECEIVER_RESOLUTIONS.get()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn member_identity_and_cache_isolation() {
+        let mut p = parse(
+            "import std::collections::Array;class C<T>{pub a:Array<T>;pub b:Array<T>;}enum E<T>{One(Array<T>,Array<T>),Two(Array<T>)}",
+        );
+        let other = parse("class C<T>{pub a:T;}");
+        let mut other = other;
+        let Item::Class(c) = &mut other.items[0] else {
+            panic!()
+        };
+        c.span.file_id = FileId(1);
+        let owners = [
+            Type::I64,
+            Type::String,
+            Type::FixedArray(Box::new(Type::I64), 2),
+            Type::FixedArray(Box::new(Type::I64), 3),
+        ]
+        .map(|t| Type::Generic("C".into(), vec![t]));
+        let missing = Type::Generic("C".into(), vec![]);
+        let en = Type::Generic("E".into(), vec![Type::I64]);
+        for depth in 1..=2 {
+            if depth == 2 {
+                let Item::Class(c) = &mut p.items[0] else {
+                    panic!()
+                };
+                c.fields[0].ty = Type::Array(Box::new(c.fields[0].ty.clone()));
+            }
+            let decls = declarations(&[("one", &p), ("two", &other)], None);
+            let mut types = TypeIndex::default();
+            let mut project = |ty, field| {
+                types.project(
+                    &View::Source(ty, FileId::ENTRY),
+                    &decls.fields[&(0, field)].ty,
+                    &decls.class_parameters[0],
+                    FileId::ENTRY,
+                    &decls,
+                )
+            };
+            for owner in &owners {
+                let mut t = project(owner, "a").unwrap();
+                assert!(std::ptr::eq(&*t, &*project(owner, "a").unwrap()));
+                for _ in 0..depth {
+                    t = t.child(0).unwrap();
+                }
+                assert_eq!(*t, *View::Source(owner, FileId::ENTRY).child(0).unwrap());
+            }
+            assert!(project(&missing, "a").is_none());
+            assert!(project(&missing, "a").is_none());
+            assert!(project(&owners[0], "b").is_some());
+            assert_eq!(types.members.len(), 6);
+            for (v, i) in [("One", 0), ("One", 1), ("Two", 0)] {
+                let t = types
+                    .project(
+                        &View::Source(&en, FileId::ENTRY),
+                        &decls.variants[&(0, v)][i],
+                        &decls.enum_parameters[0],
+                        FileId::ENTRY,
+                        &decls,
+                    )
+                    .unwrap();
+                assert_eq!(*t.child(0).unwrap(), Type::I64);
+            }
+            assert_eq!(types.members.len(), 9);
+            assert_ne!(
+                types.id(&View::Source(&owners[0], FileId(0)), &decls),
+                types.id(&View::Source(&owners[0], FileId(1)), &decls)
+            );
         }
     }
 }

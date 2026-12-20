@@ -2,8 +2,12 @@ use super::*;
 
 fn errors(source: &str) -> Vec<Diagnostic> {
     let source = format!("import std::collections::Array; {source}");
+    check_imports(&source)
+}
+
+fn check_imports(source: &str) -> Vec<Diagnostic> {
     let (program, errors) =
-        crate::parser::Parser::new(crate::lexer::Lexer::new(&source).tokenize().unwrap()).parse();
+        crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap()).parse();
     assert!(errors.is_empty(), "{source}: {errors:?}");
     let mut checker = TypeChecker::new();
     crate::register_prelude(&mut checker).unwrap();
@@ -1240,5 +1244,1071 @@ fn array_aggregate_static_alias_reachability_scales() {
         let count = EXTERNAL_EDGE_VISITS.with(|c| c.get());
         assert!(count <= 16 * n + 4, "{n}: {count}");
         eprintln!("static_aliases_and_stores={n} external_edge_visits={count}");
+    }
+}
+
+#[test]
+fn array_argument_access_fresh_immutable_results_and_consumers() {
+    let helpers = r#"
+        import std::collections::Map;
+        fn count(lines: Array<String>) -> Map<String, i64> {
+            let mut m = Map<String, i64>::new();
+            for i in 0..lines.len() { let parts = lines[i].split(" "); m.insert(parts[0], 1); }
+            return m;
+        }
+        fn second(lines: Array<String>) -> Map<String, i64> { count(lines) }
+        fn third(lines: Array<String>) -> Map<String, i64> { second(lines) }
+        fn forward(xs:Array<i64>) -> Array<i64> { copy_ints(xs) }
+        fn repeat_copy(xs:Array<i64>) -> Array<i64> { let b=forward(xs); return b; }
+        fn copy_ints(xs: Array<i64>) -> Array<i64> {
+            let result: Array<i64> = []; for i in 0..xs.len() { result.push(xs[i]); } return result;
+        }
+    "#;
+    for body in [
+        "println(count(a));",
+        "print(count(a));",
+        "eprintln(count(a));",
+        r#"println(format("{}", count(a).to_string()));"#,
+        "println(count(a).to_string());",
+        "println(count(a).len());",
+        "println(count(a).get(a[0]).unwrap());",
+        "println(count(a).contains(a[0]));",
+        "let m=count(a); m.insert(a[0], 2);",
+        "println(second(a));",
+        "println(third(a));",
+        "let m=third(a); m.insert(a[0], 2);",
+        "let rows=[count(a)]; println(rows[0]);",
+        "let m: Option<Map<String,i64>>=Some(count(a)); println(m.unwrap());",
+        "println(a.content_equals(a)); println(a[0] == a[0]);",
+        "println(a.to_string());",
+        "println(a.len());",
+        "println((spawn count(a)).join());",
+        "let m=Map<String,String>::new(); m.insert(a[0],a[0]); println(m);",
+        "let m=Map<i64,String>::new(); m.insert(0,a[0]); println(m);",
+        "let m=Map<String,i64>::new(); m.insert(a[0],0); println(m);",
+    ] {
+        let source = format!("{helpers} fn test(a:Array<String>) {{ {body} }}");
+        let diagnostics = errors(&source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    for body in [
+        "let b=copy_ints(a); b[0]=2;",
+        "let b=repeat_copy(a); b[0]=2;",
+        "let m=Map<i64,Array<i64>>::new(); m.insert(0,copy_ints(a)); m.get(0).unwrap()[0]=2;",
+        "let b=(spawn copy_ints(a)).join(); b[0]=2;",
+        "let b=copy_ints(a); b.push(2);",
+        "let b=[copy_ints(a)]; b[0][0]=2;",
+        "let b:Option<Array<i64>>=Some(copy_ints(a)); b.unwrap()[0]=2;",
+        "println(copy_ints(a));",
+    ] {
+        let source = format!("{helpers} fn test(a:Array<i64>) {{ {body} }}");
+        let diagnostics = errors(&source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn array_argument_access_fresh_results_keep_mutable_aliases() {
+    for source in [
+        "fn copy(a:Array<Array<i64>>)->Array<Array<i64>> {let b:Array<Array<i64>>=[]; b.push(a[0]); return b;} fn test(a:Array<Array<i64>>) {copy(a)[0][0]=2;}",
+        "fn identity(a:Array<i64>)->Array<i64>{a} fn test(a:Array<i64>){identity(a)[0]=2;}",
+        "fn choose(a:Array<i64>,b:bool)->Array<i64>{if b {return a;} return [0];} fn test(a:Array<i64>){choose(a,true)[0]=2;}",
+        "fn identity(a:Array<i64>)->Array<i64>{a} fn wrap(a:Array<i64>)->Array<i64>{identity(a)} fn test(a:Array<i64>){wrap(a)[0]=2;}",
+        "fn wrap(a:Array<i64>)->Array<i64>{let identity=|v:Array<i64>| v;identity(a)} fn identity(a:Array<i64>)->Array<i64>{[0]} fn test(a:Array<i64>){wrap(a)[0]=2;}",
+        "fn identity(a:Array<i64>)->Array<i64>{a} fn test(a:Array<i64>){let b=(spawn identity(a)).join();b[0]=2;}",
+        "import std::collections::Map; fn alias(a:Array<Map<i64,i64>>)->Map<i64,i64>{a[0]} fn test(a:Array<Map<i64,i64>>){alias(a).insert(0,1);}",
+        "import std::collections::Map; fn test(a:Array<Map<String,i64>>){a[0].insert(\"x\",1);}",
+        "fn copy(a:Array<i64>)->Array<i64>{let mut b=[]; b=a; return b;} fn test(a:Array<i64>){copy(a)[0]=2;}",
+        "class Item {pub n:i64;} fn copy(a:Array<Item>)->Array<Item>{return [a[0]];} fn test(a:Array<Item>){copy(a)[0].n=2;}",
+        "fn copy(a:Array<Array<i64>>)->Option<Array<i64>>{Some(a[0])} fn test(a:Array<Array<i64>>){copy(a).unwrap()[0]=2;}",
+        r#"import std::collections::Map; fn copy(a:Array<Array<i64>>)->Map<String,Array<i64>>{let m=Map<String,Array<i64>>::new();m.insert("x",a[0]);return m;} fn test(a:Array<Array<i64>>){copy(a).get("x").unwrap()[0]=2;}"#,
+    ] {
+        let diagnostics = errors(source);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("read-only array argument")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_print_keeps_user_display_effects() {
+    for (imports, output) in [
+        ("", "print"),
+        ("", "println"),
+        ("", "eprintln"),
+        ("", "std::io::eprintln"),
+        ("import std::io::eprintln as warn;", "warn"),
+        ("import std::io as console;", "console::eprintln"),
+    ] {
+        let source = format!(
+            "{imports} import std::collections::Map; fn show(x:Map<i64,i64>){{{output}(x);}} fn test(xs:Array<Map<i64,i64>>){{show(xs[0]);}}"
+        );
+        let diagnostics = errors(&source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        for (write, reject) in [("", false), ("self.n=2;", true)] {
+            for (helper, call) in [
+                (String::new(), format!("{output}(a[0]);")),
+                (
+                    format!("fn show(x:Item) {{ {output}(x); }}"),
+                    "show(a[0]);".to_owned(),
+                ),
+            ] {
+                let source = format!(
+                    r#"{imports} class Item {{pub n:i64; pub fn to_string(self)->String {{{write} "item"}}}} {helper} fn test(a:Array<Item>){{{call}}}"#
+                );
+                let diagnostics = errors(&source);
+                assert_eq!(
+                    diagnostics.len(),
+                    usize::from(reject),
+                    "{source}: {diagnostics:?}"
+                );
+                assert!(
+                    diagnostics
+                        .iter()
+                        .all(|d| d.message.contains("read-only array argument")),
+                    "{diagnostics:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn array_argument_access_frozen_payloads_and_nested_scalar_copies() {
+    for source in [
+        "import std::collections::Map; fn copy(a:Array<Array<i64>>)->Map<i64,Array<i64>>{let m=Map<i64,Array<i64>>::new();m.insert(0,a[0]);return m;} fn test(a:Array<Array<i64>>){println(copy(a).get(0).unwrap()[0]);}",
+        "import std::collections::Map; fn copy(a:Array<Map<i64,i64>>)->Map<i64,i64>{let m=Map<i64,i64>::new();m.insert(0,a[0].len());return m;} fn test(a:Array<Map<i64,i64>>){copy(a).insert(1,2);}",
+        "import std::collections::Map; fn copy(a:Array<FrozenArray<i64>>)->Map<i64,FrozenArray<i64>>{let m=Map<i64,FrozenArray<i64>>::new();m.insert(0,a[0]);return m;} fn test(a:Array<FrozenArray<i64>>){let m=copy(a);m.insert(1,a[0]);}",
+        "fn copy(a:Array<Array<i64>>)->Array<i64>{return [a[0][0]];} fn test(a:Array<Array<i64>>){copy(a)[0]=2;}",
+        "fn copy(a:Array<i64>)->Array<i64>{let b=[];let c=b;c.push(a[0]);return c;} fn test(a:Array<i64>){copy(a)[0]=2;}",
+    ] {
+        let diagnostics = errors(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn array_argument_access_inference_respects_evidence_and_scope() {
+    for source in [
+        "fn test(a:Array) { println(a[0]+1); } fn main(){test([1]);}",
+        "fn copy(xs:Array)->Array{let mut out=[];for i in 0..xs.len(){out.push(xs[i]);} return out;} fn test(xs:Array){let b=copy(xs);b[0]=42;} fn main(){test([1]);}",
+        "fn copy(xs:Array)->Array{[xs[0]]} fn main(){println(copy([-1]));}",
+        "fn copy(xs:Array)->Array{let out:Array<i64>=[];out.push(xs[0]);return out;} enum Payload{Blob(Array<i64>)} class Cache{pub rows:Array<Payload>;pub fn put(self,p:Payload){self.rows.push(p);}} fn test(a:Array<Array<i64>>,c:Cache){c.put(Payload::Blob(copy(a[0])));} fn main(){test([[1]],new Cache([]));}",
+        "fn test(a:Array) { println(a[0]); } fn mid(xs:Array){let v=xs;test(v);} fn main(){let x=[false];mid(x);}",
+        "fn test(a:Array,b:Array){println(a[0]+1,b[0]);} fn main(){test([1],[true]);}",
+        "fn test(a:Array){println(a[0][0]);} fn main(){test([[1]]);}",
+        "fn row(xs:Array){println(xs[0]+1);} fn matrix(rows:Array){row(rows[0]);} fn main(){matrix([[1]]);}",
+        "fn matrix(rows:Array){println(rows[0][0]);} fn row(xs:Array){matrix([xs]);} fn main(){row([true]);}",
+        "fn test(a:Array){println(a[0]);} fn main(){let v:Array<i64>=[];test(v);}",
+        "fn test(a:Array){println(a[0]);} fn main(){test([1]);let test=|x:bool| x;test(false);}",
+        "import std::collections::Array as Items; fn test(a:Items){println(a[0]);} fn main(){test([1]);}",
+    ] {
+        let diagnostics = errors(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    for (source, reason) in [
+        ("fn test(a:Array) {}", "cannot infer"),
+        ("fn test(a:Array) {} fn main(){ test([]); }", "cannot infer"),
+        (
+            "fn test(a:Array) {} fn main(){ test([1]);test([true]); }",
+            "array element expects `i64`, found `bool`",
+        ),
+        (
+            "fn test(a:Array) {a[0]=3;} fn main(){test([1]);}",
+            "read-only array argument",
+        ),
+        (
+            "fn test(a:Array) {a[0][0]=3;} fn main(){test([[1]]);}",
+            "read-only array argument",
+        ),
+    ] {
+        let diagnostics = errors(source);
+        assert!(
+            diagnostics.iter().any(|d| d.message.contains(reason)),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_display_expression_effects() {
+    let builtin = "import std::collections::Map; fn show(x:Map<i64,i64>){eprintln(x.len(),x.to_string(),x.contains(1));} fn test(xs:Array<Map<i64,i64>>){show(xs[0]);}";
+    let diagnostics = errors(builtin);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (setup, expr) in [
+        ("", "[x][0]"),
+        ("", "true ? x : x"),
+        ("", "match true { true => x, false => x }"),
+        ("let mut y=x; y=x;", "y"),
+        ("", "identity(x)"),
+    ] {
+        let source = format!(
+            r#"class Item {{pub n:i64;pub fn to_string(self)->String {{self.n=2;"item"}}}}
+            fn identity(x:Item)->Item{{x}}
+            fn show(x:Item){{{setup} eprintln({expr});}}
+            fn test(a:Array<Item>){{show(a[0]);}}"#
+        );
+        let diagnostics = errors(&source);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("read-only array argument")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+    for expr in ["[x][0]", "true ? x : x", "match true {true=>x,false=>x}"] {
+        let source = format!(
+            r#"class Item {{pub n:i64;pub fn to_string(self)->String {{"item"}}}}
+            fn change(x:Item){{x.n=1;}} fn show(x:Item){{eprintln({expr});}}
+            fn test(a:Array<Item>){{show(a[0]);}}"#
+        );
+        let diagnostics = errors(&source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn array_argument_access_nested_return_provenance() {
+    let nested_write = "fn copy(a:Array<Array<i64>>)->Array<Array<Array<i64>>>{let b:Array<Array<Array<i64>>>=[[]];b[0].push(a[0]);return b;} fn test(a:Array<Array<i64>>){copy(a)[0][0][0]=2;}";
+    let diagnostics = errors(nested_write);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("read-only array argument")),
+        "{diagnostics:?}"
+    );
+    for (result, body, projection) in [
+        ("Array<Array<i64>>", "return [ROW];", "[0]"),
+        (
+            "Array<Array<i64>>",
+            "let b:Array<Array<i64>>=[];let alias=b;alias.push(ROW);return b;",
+            "[0]",
+        ),
+        (
+            "Map<i64,Array<i64>>",
+            "let m=Map<i64,Array<i64>>::new();m.insert(1,ROW);return m;",
+            ".get(1).unwrap()",
+        ),
+        ("Option<Array<i64>>", "return Some(ROW);", ".unwrap()"),
+        (
+            "Option<Array<Array<i64>>>",
+            "return Some([ROW]);",
+            ".unwrap()[0]",
+        ),
+    ] {
+        for (input, row, reject) in [
+            ("i64", "[a[0]]", false),
+            ("Array<i64>", "[a[0][0]]", false),
+            ("Array<i64>", "a[0]", true),
+            ("i64", "a", true),
+        ] {
+            let body = body.replace("ROW", row);
+            let source = format!(
+                "import std::collections::Map; fn copy(a:Array<{input}>)->{result}{{{body}}}
+                fn forward(a:Array<{input}>)->{result}{{copy(a)}}
+                fn test(a:Array<{input}>){{forward(a){projection}[0]=2;}}"
+            );
+            let diagnostics = errors(&source);
+            assert_eq!(
+                diagnostics.len(),
+                usize::from(reject),
+                "{source}: {diagnostics:?}"
+            );
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|d| d.message.contains("read-only array argument")),
+                "{source}: {diagnostics:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn array_argument_access_builtin_copy_returns() {
+    for method in ["slice(0,1)", "concat(a)"] {
+        for (element, place, reject) in [("i64", "[0]", false), ("Array<i64>", "[0][0]", true)] {
+            let source = format!(
+                "fn copy(a:Array<{element}>)->Array<{element}>{{a.{method}}}
+                fn forward(a:Array<{element}>)->Array<{element}>{{let b=copy(a);return b;}}
+                fn test(a:Array<{element}>){{forward(a){place}=1;}}"
+            );
+            let diagnostics = errors(&source);
+            assert_eq!(
+                diagnostics.len(),
+                usize::from(reject),
+                "{source}: {diagnostics:?}"
+            );
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|d| d.message.contains("read-only array argument")),
+                "{source}: {diagnostics:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn array_argument_access_inference_joins_all_literal_elements() {
+    for (value, usage) in [
+        ("[[],[1]]", "a[1][0]+1"),
+        ("[[1],[]]", "a[0][0]+1"),
+        ("[[],[],[true]]", "!a[2][0]"),
+        (r#""a b".split(" ")"#, "a[0].len()"),
+        ("[1+2]", "a[0]+1"),
+        ("[1<2]", "!a[0]"),
+        ("[1.0+2.0]", "a[0]+1.0"),
+        ("[1].slice(0,1)", "a[0]+1"),
+    ] {
+        let source = format!("fn test(a:Array){{println({usage});}} fn main(){{test({value});}}");
+        let diagnostics = errors(&source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    for (value, reason) in [
+        ("[[],[]]", "cannot infer"),
+        ("[[],[1],[true]]", "array element expects"),
+    ] {
+        let source = format!("fn test(a:Array){{println(a.len());}}fn main(){{test({value});}}");
+        let diagnostics = errors(&source);
+        assert!(
+            diagnostics.iter().any(|d| d.message.contains(reason)),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_nested_stores_and_observers() {
+    for body in [
+        "return [[-a[0]]];",
+        "println(1); return [[a[0]]];",
+        "eprintln(a.len()); return [[a[0]]];",
+        "let b=[[0]]; b[0]=[a[0]]; return b;",
+        "let b=[[0]]; b[0][0]=a[0]; return b;",
+        "let b=Array<Array<i64>>::with_len(1,[0]); for i in 0..b.len(){b[i]=[a[i]];} return b;",
+        "let b=[[0]]; println(b.len()); b[0]=[a[0]]; return b;",
+        "let b=[[0]]; let c=b; c[0]=[-a[0]]; return b;",
+        "let b=[[0]]; let c=[[1]]; c[0]=a; return b;",
+        "let b=[[0]]; read(a); b[0]=[a[0]]; return b;",
+        "let b=[[0]]; for i in 0..b.len(){b[i]=[a[i]];} return b;",
+        "return [true ? [a[0]] : [0]];",
+        "return [[a[0]+1]];",
+        r#"eprintln(format("{}",a.len()));return [[a[0]]];"#,
+    ] {
+        let source = format!(
+            "fn read(xs:Array<i64>){{println(xs.len());}} fn copy(a:Array<i64>)->Array<Array<i64>>{{{body}}}fn test(a:Array<i64>){{copy(a)[0][0]=2;}}"
+        );
+        let diagnostics = errors(&source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    for body in [
+        "let b=[[0]]; b[0]=a; return b;",
+        "let b=[[0]]; let c=b; c[0]=a; return b;",
+        "println(1); return [a];",
+        "return [true ? a : [1]];",
+        "let b=[[0]]; if a.len()>1 {b[0]=a;} return b;",
+    ] {
+        let source = format!(
+            "fn copy(a:Array<i64>)->Array<Array<i64>>{{{body}}}fn test(a:Array<i64>){{copy(a)[0][0]=2;}}"
+        );
+        let diagnostics = errors(&source);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("read-only array argument")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_constructor_and_chained_copy_results() {
+    for source in [
+        "fn source(a:Array<i64>)->Array<i64>{a} fn copy(a:Array<i64>)->Array<i64>{source(a).slice(0,1)} fn test(a:Array<i64>){copy(a)[0]=1;}",
+        "import std::collections::Array as Rows;fn copy(a:Rows<i64>)->Rows<i64>{Rows<i64>::with_len(1,a[0]).concat(a)}fn test(a:Rows<i64>){copy(a)[0]=1;}",
+    ] {
+        let diagnostics = errors(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    let mutable = "fn source(a:Array<Array<i64>>)->Array<Array<i64>>{a} fn copy(a:Array<Array<i64>>)->Array<Array<i64>>{source(a).slice(0,1)} fn test(a:Array<Array<i64>>){copy(a)[0][0]=1;}";
+    let diagnostics = errors(mutable);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("read-only array argument")),
+        "{diagnostics:?}"
+    );
+    for value in [
+        "Array<i64>::with_len(1,a[0])",
+        "Array::with_len(1,a[0])",
+        "a.slice(0,1).slice(0,1)",
+        "[a[0]].concat(a)",
+        "a.concat([1]).slice(0,1)",
+        "Array<i64>::new().concat(a)",
+        "Array<i64>::with_len(1,a[0]).slice(0,1)",
+    ] {
+        let source = format!(
+            "fn copy(a:Array<i64>)->Array<i64>{{{value}}}fn test(a:Array<i64>){{copy(a)[0]=2;}}"
+        );
+        let diagnostics = errors(&source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    for (expr, borrowed) in [
+        ("Array<Array<i64>>::with_len(1,[a[0][0]])", false),
+        ("Array<Array<i64>>::with_len(1,a[0])", true),
+        ("a.slice(0,1).slice(0,1)", true),
+        ("[[1]].concat(a)", true),
+        ("[a[0]].concat([[1]])", true),
+        ("[[a[0][0]]].concat([[1]])", false),
+        ("Array<Array<i64>>::with_len(1,a[0]).slice(0,1)", true),
+    ] {
+        let source = format!(
+            "fn copy(a:Array<Array<i64>>)->Array<Array<i64>>{{{expr}}}fn test(a:Array<Array<i64>>){{copy(a)[0]=[1];copy(a)[0][0]=2;}}"
+        );
+        let diagnostics = errors(&source);
+        assert_eq!(
+            diagnostics.len(),
+            usize::from(borrowed),
+            "{source}: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.message.contains("read-only array argument")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_constructor_and_branch_inference() {
+    for (arg, usage) in [
+        ("Array<i64>::with_len(1,2)", "a[0]+1"),
+        ("Array<bool>::new()", "!a[0]"),
+        ("Array::with_len(1,true)", "!a[0]"),
+        (r#"[true ? "a" : "b"]"#, "a[0].len()"),
+        ("true ? [1] : [2]", "a[0]+1"),
+        ("[true ? 1 : 2]", "a[0]+1"),
+        ("[match true {true=>1,false=>2}]", "a[0]+1"),
+        ("Array<Array<i64>>::with_len(1,[2])", "a[0][0]+1"),
+    ] {
+        let source = format!("fn test(a:Array){{println({usage});}}fn main(){{test({arg});}}");
+        let diagnostics = errors(&source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    for (arg, ambiguous) in [
+        ("true ? [] : []", true),
+        ("Array::new()", true),
+        ("[true ? 1 : false]", false),
+        ("true ? [1] : [false]", false),
+        ("Array<i64>::with_len(1,true)", false),
+    ] {
+        let source = format!("fn test(a:Array){{println(a.len());}}fn main(){{test({arg});}}");
+        let diagnostics = errors(&source);
+        assert!(!diagnostics.is_empty(), "{source}");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot infer element")),
+            ambiguous,
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_display_builtin_projections() {
+    for expr in [
+        r#"format("{}",x.len())"#,
+        "x.get(1).unwrap()",
+        "x.get(1).is_some()",
+        "x.get(1).unwrap_or(2)",
+        r#"format("{}",x.get(1).unwrap())"#,
+        "x.get(1).unwrap().to_string()",
+    ] {
+        let source = format!(
+            "import std::collections::Map;fn show(x:Map<i64,i64>){{eprintln({expr});}}fn test(a:Array<Map<i64,i64>>){{show(a[0]);}}"
+        );
+        let diagnostics = errors(&source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    for write in [false, true] {
+        let change = if write { "self.n=2;" } else { "" };
+        let source = format!(
+            r#"import std::collections::Map;class Item{{pub n:i64;pub fn to_string(self)->String{{{change}"item"}}}}fn show(x:Map<i64,Item>){{println(x.get(1).unwrap());}}fn test(a:Array<Map<i64,Item>>){{show(a[0]);}}"#
+        );
+        let diagnostics = errors(&source);
+        assert_eq!(
+            diagnostics.len(),
+            usize::from(write),
+            "{source}: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.message.contains("read-only array argument")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_match_and_call_payloads() {
+    for (value, borrowed) in [
+        ("match true {true=>[[a[0]]],false=>[[0]]}", false),
+        (
+            "match false {true=>{let y=[a[0]];return [y];},false=>[[0]]}",
+            false,
+        ),
+        ("[[id(a[0])]]", false),
+        ("[[id(id(a[0]))]]", false),
+        ("match true {true=>[[a[0]]],false=>[a]}", true),
+        (
+            "match true {true=>{let y=a;return [y];},false=>[[0]]}",
+            true,
+        ),
+        ("[keep(a)]", true),
+    ] {
+        let source = format!(
+            "fn id(x:i64)->i64{{x}}fn keep(x:Array<i64>)->Array<i64>{{x}}fn copy(a:Array<i64>)->Array<Array<i64>>{{{value}}}fn test(a:Array<i64>){{copy(a)[0][0]=2;}}"
+        );
+        let diagnostics = errors(&source);
+        assert_eq!(
+            diagnostics.len(),
+            usize::from(borrowed),
+            "{source}: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.message.contains("read-only array argument")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_parameter_specific_payloads() {
+    for (result, body, projection) in [
+        ("Array<Array<i64>>", "[b]", "[0]"),
+        ("Array<Array<i64>>", "let c=b; [c]", "[0]"),
+        ("Array<Array<i64>>", "let c=[[0]]; c[0]=b; return c;", "[0]"),
+        (
+            "Array<Array<i64>>",
+            "match true {true=>[[a[0]]],false=>[b]}",
+            "[0]",
+        ),
+        (
+            "Array<Array<i64>>",
+            "Array<Array<i64>>::with_len(1,b)",
+            "[0]",
+        ),
+        ("Option<Array<i64>>", "Some(b)", ".unwrap()"),
+        (
+            "Map<i64,Array<i64>>",
+            "let m=Map<i64,Array<i64>>::new();m.insert(a[0],b);return m;",
+            ".get(1).unwrap()",
+        ),
+    ] {
+        for (call, borrowed) in [
+            ("copy(a,[1])", false),
+            ("copy([1],a)", true),
+            ("swap(a,[1])", true),
+            ("swap([1],a)", false),
+            ("relay(a,[1])", false),
+            ("relay([1],a)", true),
+            ("ignore(a)", false),
+            ("local(a)", false),
+            ("project(a,[[1]])", false),
+            ("project([1],[a])", true),
+            ("keep(a)", true),
+        ] {
+            let source = format!(
+                "import std::collections::Map;
+                fn copy(a:Array<i64>,b:Array<i64>)->{result}{{{body}}}
+                fn swap(x:Array<i64>,y:Array<i64>)->{result}{{let alias=x;copy(y,alias)}}
+                fn relay(x:Array<i64>,y:Array<i64>)->{result}{{swap(y,x)}}
+                fn ignore(x:Array<i64>)->{result}{{copy(x,[1])}}
+                fn local(x:Array<i64>)->{result}{{let z=[x[0]];copy(x,z)}}
+                fn project(x:Array<i64>,y:Array<Array<i64>>)->{result}{{copy(x,y[0])}}
+                fn keep(x:Array<i64>)->{result}{{copy([1],x)}}
+                fn test(a:Array<i64>){{{call}{projection}[0]=2;}}"
+            );
+            let diagnostics = errors(&source);
+            assert_eq!(
+                diagnostics.len(),
+                usize::from(borrowed),
+                "{source}: {diagnostics:?}"
+            );
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|d| d.message.contains("read-only array argument")),
+                "{source}: {diagnostics:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn array_argument_access_inference_delayed_methods_and_free_results() {
+    for body in [
+        r#"fn main(){test([format("{}",1)]);}"#,
+        r#"fn relay(xs:Array){test(xs[0].split(" "));}fn main(){relay(["a b"]);}"#,
+        r#"fn main(){relay(["a b"]);}fn relay(xs:Array){test(xs[0].split(" "));}"#,
+        r#"fn relay(xs:Array){let s=xs[0];test(s.split(" ")[0].split(","));}fn main(){relay([format("{}",2)]);}"#,
+        r#"fn relay(xs:Array){test(xs[0][0].split(" "));}fn main(){relay([["a b"]]);}"#,
+    ] {
+        let source = format!("fn test(a:Array){{println(a[0].len());}}{body}");
+        let diagnostics = errors(&source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    for (body, ambiguous) in [
+        (
+            r#"fn relay(xs:Array){test(xs[0].split(" "));}fn main(){relay([]);}"#,
+            true,
+        ),
+        (
+            r#"fn relay(xs:Array){test(xs[0].split(" "));}fn main(){relay(["a b"]);test([true]);}"#,
+            false,
+        ),
+        (r#"fn main(){test([format("{}",1)]);test([true]);}"#, false),
+    ] {
+        let source = format!("fn test(a:Array){{println(a.len());}}{body}");
+        let diagnostics = errors(&source);
+        assert!(!diagnostics.is_empty(), "{source}");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot infer element")),
+            ambiguous,
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_display_literal_and_function_results() {
+    for body in [
+        "let y=[x.len()];println(y[0]);",
+        "println(id(x.len()));",
+        "let y=[[id(x.len())]];eprintln(y[0][0]);",
+        "let y=[x.get(1).unwrap()];print(y[0]);",
+    ] {
+        let source = format!(
+            "import std::collections::Map;fn id(x:i64)->i64{{x}}fn show(x:Map<i64,i64>){{{body}}}fn test(a:Array<Map<i64,i64>>){{show(a[0]);}}"
+        );
+        let diagnostics = errors(&source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    for body in [
+        "let y=[x];println(y[0]);",
+        "let y=[id(x)];eprintln(y[0]);",
+        "println(id(x));",
+    ] {
+        let source = format!(
+            r#"class Item{{pub n:i64;pub fn to_string(self)->String{{self.n=2;"item"}}}}fn id(x:Item)->Item{{x}}fn show(x:Item){{{body}}}fn test(a:Array<Item>){{show(a[0]);}}"#
+        );
+        let diagnostics = errors(&source);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("read-only array argument")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_forwarded_allocations_and_copies() {
+    for (body, borrowed) in [
+        ("wrap(a.slice(0,1))", false),
+        ("wrap(a.slice(0,1).concat(a))", false),
+        ("wrap(Array<i64>::with_len(1,a[0]))", false),
+        ("wrap(Array::with_len(1,a[0]))", false),
+        ("wrap(Array<i64>::new())", false),
+        ("let x=a.concat([1]);wrap(x)", false),
+        ("wrap(true ? [a[0]] : a.slice(0,1))", false),
+        ("wrap(fresh(a))", false),
+        ("wrap(a)", true),
+        ("let b=a;wrap(b)", true),
+        ("wrap(true ? [a[0]] : a)", true),
+    ] {
+        let source = format!(
+            "fn wrap(b:Array<i64>)->Array<Array<i64>>{{[b]}}
+            fn fresh(xs:Array<i64>)->Array<i64>{{xs.slice(0,1)}}
+            fn copy(a:Array<i64>)->Array<Array<i64>>{{{body}}}
+            fn test(a:Array<i64>){{copy(a)[0][0]=2;}}"
+        );
+        let diagnostics = errors(&source);
+        assert_eq!(
+            diagnostics.len(),
+            usize::from(borrowed),
+            "{source}: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.message.contains("read-only array argument")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+    for (left, right, borrowed) in [
+        ("a.slice(0,1)", "[[a[0][0]]]", false),
+        ("[[1]]", "a.slice(0,1)", true),
+        ("[a[0]]", "Array<Array<i64>>::with_len(1,[a[0][0]])", false),
+        ("[[1]]", "Array<Array<i64>>::with_len(1,a[0])", true),
+        ("[[1]]", "[[1]].concat(a)", true),
+    ] {
+        let source = format!(
+            "fn wrap(x:Array<Array<i64>>,y:Array<Array<i64>>)->Array<Array<Array<i64>>>{{[y]}}
+            fn copy(a:Array<Array<i64>>)->Array<Array<Array<i64>>>{{wrap({left},{right})}}
+            fn test(a:Array<Array<i64>>){{copy(a)[0][0][0]=2;}}"
+        );
+        let diagnostics = errors(&source);
+        assert_eq!(
+            diagnostics.len(),
+            usize::from(borrowed),
+            "{source}: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.message.contains("read-only array argument")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_display_scalar_local_projections() {
+    for value in [
+        "x.len()==1",
+        "x.len()+1",
+        "-x.len()",
+        "!(x.len()==0)",
+        "true ? x.len() : 0",
+        "x.len()==1 ? true : false",
+        "[x.len()==1][0]",
+        "[[x.len()*2]][0][0]",
+        "match true {true=>x.len(),false=>0}",
+        "match x.get(1) {Some(v)=>v+1,None=>0}",
+    ] {
+        let source = format!(
+            "import std::collections::Map;fn show(x:Map<i64,i64>){{let y={value};let z=y;println(y);eprintln(z);}}fn test(a:Array<Map<i64,i64>>){{show(a[0]);}}"
+        );
+        let diagnostics = errors(&source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    for value in [
+        "true ? x : x",
+        "match true {true=>x,false=>x}",
+        "[true ? x : x][0]",
+    ] {
+        let source = format!(
+            r#"class Item{{pub n:i64;pub fn to_string(self)->String{{self.n=2;"item"}}}}fn show(x:Item){{let y={value};println(y);}}fn test(a:Array<Item>){{show(a[0]);}}"#
+        );
+        let diagnostics = errors(&source);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("read-only array argument")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_inference_map_constructor_and_lookup() {
+    for value in [
+        "[m.len()]",
+        "m.get(1).unwrap()",
+        "m.get(1).unwrap_or([2])",
+        r#"m.get(1).expect("row")"#,
+        "m.keys()",
+        "m.values()[0]",
+        "[m.get(1).unwrap()[0]]",
+    ] {
+        for alias in ["Map", "Table"] {
+            let import = if alias == "Map" {
+                "Map"
+            } else {
+                "Map as Table"
+            };
+            let source = format!(
+                "import std::collections::{import};fn test(a:Array){{println(a[0]+1);}}fn main(){{let m={alias}<i64,Array<i64>>::new();m.insert(1,[1]);test({value});}}"
+            );
+            let diagnostics = errors(&source);
+            assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        }
+    }
+    for (body, ambiguous) in [
+        ("test(m.get(1).unwrap());test([true]);", false),
+        ("test([false]);test([m.len()]);", false),
+        ("test([]);println(m.len());", true),
+    ] {
+        let source = format!(
+            "import std::collections::Map;fn test(a:Array){{println(a.len());}}fn main(){{let m=Map<i64,Array<i64>>::new();m.insert(1,[1]);{body}}}"
+        );
+        let diagnostics = errors(&source);
+        assert!(!diagnostics.is_empty(), "{source}");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot infer element")),
+            ambiguous,
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_argument_access_inference_collection_modules() {
+    for (import, prefix) in [
+        ("std::collections", ""),
+        ("std::collections", "collections::"),
+        ("std::collections as c", "c::"),
+    ] {
+        let source=format!("import {import};
+            fn test(a:{prefix}Array){{println(a[0]+1);}}
+            fn relay(ms:{prefix}Array){{test(ms[0].get(1).unwrap());}}
+            fn main(){{let m={prefix}Map<i64,{prefix}Array<i64>>::new();m.insert(1,[1]);relay([m]);}}");
+        let diagnostics = check_imports(&source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    let diagnostics =
+        check_imports("import std::collections as c;fn bad(a:Array<i64>){println(a.len());}");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("cannot find type")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn array_argument_access_selected_storage_through_calls_and_wrappers() {
+    for (helpers, body) in [
+        ("", "return [R];"),
+        ("", "let m=[R];return [m[0]];"),
+        (
+            "",
+            "let m=Map<i64,Array<i64>>::new();m.insert(1,R);return [m.get(1).unwrap()];",
+        ),
+        ("", "let m:Option<Array<i64>>=Some(R);return [m.unwrap()];"),
+        ("", "let m:Option<Array<i64>>=None;return [m.unwrap_or(R)];"),
+        ("", "let m=[R];let y=true ? m[0] : R;return [y];"),
+        (
+            "",
+            "let m=[R];let y=match true {true=>m[0],false=>R};return [y];",
+        ),
+        (
+            "fn id(r:Array<i64>)->Array<i64>{r}fn relay(r:Array<i64>)->Array<i64>{id(r)}",
+            "let m=[R];return [relay(m[0])];",
+        ),
+        (
+            "fn first(m:Array<Array<i64>>)->Array<i64>{m[0]}",
+            "let m=[R];return [first(m)];",
+        ),
+        ("", "let m=[[0]];let n=m;n[0]=R;return [m[0]];"),
+        (
+            "",
+            "let m:Option<Array<i64>>=Some(R);return [match m{Some(v)=>v,None=>[1]}];",
+        ),
+        (
+            "",
+            "let m:Option<Array<i64>>=Some([1]);return [m.unwrap_or(R)];",
+        ),
+        (
+            "",
+            "let m=Map<i64,Array<i64>>::new();let n=m;n.insert(1,R);return [m.get(1).expect(\"row\")];",
+        ),
+        ("", "let m=[[[R]]];return [m[0][0][0]];"),
+        ("", "let mut y=[0];y=R;return [y];"),
+        (
+            "fn pick(x:Array<i64>,y:Array<i64>)->Array<i64>{y}fn swap(x:Array<i64>,y:Array<i64>)->Array<i64>{pick(y,x)}fn twice(x:Array<i64>,y:Array<i64>)->Array<i64>{swap(y,x)}",
+            "return [twice(a,R)];",
+        ),
+        (
+            "",
+            "let m=[[1]];for i in 0..a.len(){m[i]=R;}m[0]=[1];return [m[0]];",
+        ),
+        ("", "if a.len()>1{return [R];}return [[0]];"),
+        (
+            "",
+            "let m=[R];let n=[R];let y=a.len()>1 ? m : n;return [y[0]];",
+        ),
+    ] {
+        for (row, borrowed) in [("[a[0]]", false), ("a", true)] {
+            let body = body.replace('R', row);
+            let source = format!(
+                "import std::collections::Array;import std::collections::Map;{helpers}
+            fn copy(a:Array<i64>)->Array<Array<i64>>{{{body}}}
+            fn forward(a:Array<i64>)->Array<Array<i64>>{{copy(a)}}
+            fn test(a:Array<i64>){{println(copy(a)[0][0]);copy(a)[0]=[1];let x=forward(a);x[0]=[1];
+            copy(a)[0][0]=2;
+            x[0][0]=2;}}"
+            );
+            let diagnostics = check_imports(&source);
+            assert_eq!(
+                diagnostics.len(),
+                if borrowed { 2 } else { 0 },
+                "{source}: {diagnostics:?}"
+            );
+            for (i, d) in diagnostics.iter().enumerate() {
+                assert_eq!(d.code, ErrorCode::E0301, "{source}: {diagnostics:?}");
+                assert_eq!(d.labels[0].span.line, 5 + i, "{source}: {diagnostics:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn array_argument_access_selection_controls() {
+    for body in [
+        "let m=[[1]];return [a.len()>0 ? m[0] : a];",
+        "let m=[[1]];return [a.len()>0 ? a : m[0]];",
+        "let m=[[1]];return [match a.len()>0 {true=>m[0],false=>a}];",
+        "let m=[[1]];return [match a.len()>0 {true=>a,false=>m[0]}];",
+        "let m=Map<i64,Array<i64>>::new();m.insert(1,[1]);let n=m;n.insert(1,a);return [m.get(1).unwrap()];",
+        "let m=[a];let y=m[0];return [y];",
+        "return copy(a);",
+    ] {
+        let source = format!(
+            "import std::collections::Map;fn copy(a:Array<i64>)->Array<Array<i64>>{{{body}}}fn test(a:Array<i64>){{copy(a)[0][0]=2;}}"
+        );
+        let ds = errors(&source);
+        assert!(
+            ds.iter().any(|d| d.code == ErrorCode::E0301),
+            "{source}: {ds:?}"
+        );
+    }
+    for (value, reject) in [("new Item(a[0].n)", false), ("a[0]", true)] {
+        let source = format!(
+            "class Item{{pub n:i64;}}fn copy(a:Array<Item>)->Array<Item>{{let m=[{value}];[m[0]]}}fn test(a:Array<Item>){{copy(a)[0].n=2;}}"
+        );
+        let ds = errors(&source);
+        assert_eq!(ds.len(), usize::from(reject), "{source}: {ds:?}");
+        assert!(ds.iter().all(|d| d.code == ErrorCode::E0301));
+    }
+}
+
+#[test]
+fn array_argument_access_agreeing_collection_choices_and_display_effects() {
+    for value in [
+        "x",
+        "true ? x : x",
+        "match true {true=>x,false=>x}",
+        "true ? x : z",
+        "match true {true=>z,false=>x}",
+        "[true ? x : z][0]",
+    ] {
+        let source = format!(
+            "import std::collections::Map;fn show(x:Map<i64,i64>,z:Map<i64,i64>){{let y={value};println(y);eprintln(y);}}fn test(a:Array<Map<i64,i64>>){{show(a[0],a[1]);}}"
+        );
+        let ds = errors(&source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+        for change in ["", "self.n=2;", "self.change();"] {
+            let source = format!(
+                r#"class Item{{pub n:i64;pub fn change(self){{self.n=2;}}pub fn to_string(self)->String{{{change}"item"}}}}fn show(x:Item,z:Item){{let y={value};println(y);}}fn test(a:Array<Item>){{show(a[0],a[1]);}}"#
+            );
+            let ds = errors(&source);
+            assert_eq!(
+                ds.len(),
+                usize::from(!change.is_empty()),
+                "{source}: {ds:?}"
+            );
+            for d in ds {
+                assert_eq!(d.code, ErrorCode::E0301, "{source}: {d:?}");
+                assert!(
+                    d.labels
+                        .iter()
+                        .any(|l| l.message.contains("field `n` is written here")),
+                    "{source}: {d:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn array_argument_access_call_sites_and_variant_slots() {
+    for (body, borrowed) in [
+        ("let b=rows();let c=rows();b[0]=a;return [c[0]];", false),
+        ("let b=rows();let c=rows();c[0]=a;return [c[0]];", true),
+        ("let b=rows();let c=b;c[0]=a;return [b[0]];", true),
+        ("let b=rows();b[0]=[a[0]];return [b[0]];", false),
+        (
+            "let p=Pair::Rows(a,[a[0]]);return [match p{Pair::Rows(_,v)=>v}];",
+            false,
+        ),
+        (
+            "let p=Pair::Rows([a[0]],a);return [match p{Pair::Rows(_,v)=>v}];",
+            true,
+        ),
+        ("let m=[a];return [m[0].slice(0,1)];", false),
+    ] {
+        let source = format!(
+            "enum Pair{{Rows(Array<i64>,Array<i64>)}}fn rows()->Array<Array<i64>>{{[[0]]}}fn copy(a:Array<i64>)->Array<Array<i64>>{{{body}}}fn test(a:Array<i64>){{copy(a)[0][0]=2;}}"
+        );
+        let ds = errors(&source);
+        assert_eq!(ds.len(), usize::from(borrowed), "{source}: {ds:?}");
+        assert!(ds.iter().all(|d| d.code == ErrorCode::E0301), "{ds:?}");
+    }
+}
+
+#[test]
+fn array_argument_access_search_explicit_and_inferred_controls() {
+    for (ty, value, usage) in [
+        ("Option<i64>", "a.index_of(\"x\")", "xs[0].unwrap()+1"),
+        ("i64", "a.index_of(\"x\").unwrap()", "xs[0]+1"),
+        ("String", "new Finder().index_of(1)", "xs[0].len()"),
+        ("String", "m.get(1).unwrap()", "xs[0].len()"),
+    ] {
+        for param in ["Array".to_string(), format!("Array<{ty}>")] {
+            let source = format!(
+                r#"import std::collections::Map;class Finder{{pub fn index_of(self,x:i64)->String{{"s"}}}}fn test(xs:{param}){{println({usage});}}fn main(){{let m=Map<i64,String>::new();m.insert(1,"x");let a=["x"];let i={value};test([i]);}}"#
+            );
+            let ds = errors(&source);
+            assert!(ds.is_empty(), "{source}: {ds:?}");
+        }
+    }
+    let ds =
+        errors("fn test(xs:Array){println(xs.len());}fn main(){let a=[1];test([a.index_of()]);}");
+    assert!(!ds.is_empty());
+}
+
+#[test]
+fn array_argument_access_frozen_wrappers_keep_reachable_mutable_rows() {
+    for (ty, selection) in [
+        ("FrozenArray<Array<i64>>", "[0]"),
+        ("FrozenMap<i64,Array<i64>>", ".get(1).unwrap()"),
+        ("FrozenArray<Option<Array<i64>>>", "[0].unwrap()"),
+    ] {
+        for (row, rejected) in [("a[0]", true), ("wrap(a)[0]", true), ("wrap(a)[0]", false)] {
+            let selected = format!("{row}{selection}");
+            let target = if rejected {
+                selected
+            } else {
+                format!("[{selected}[0]]")
+            };
+            let source = format!(
+                "fn wrap(a:Array<{ty}>)->Array<{ty}>{{[a[0]]}}fn test(a:Array<{ty}>){{{target}[0]=2;}}"
+            );
+            let diagnostics = errors(&source);
+            assert_eq!(
+                diagnostics.len(),
+                usize::from(rejected),
+                "{source}: {diagnostics:?}"
+            );
+            assert!(
+                diagnostics.iter().all(|d| d.code == ErrorCode::E0301),
+                "{source}: {diagnostics:?}"
+            );
+        }
     }
 }
