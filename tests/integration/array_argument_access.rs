@@ -149,27 +149,22 @@ fn array_argument_access_read_only_byte_copy_runtime() {
 }
 
 #[test]
-fn array_argument_access_unproven_imported_copy_diagnostic() {
-    let error = compile_temp_project_error_stderr(
+fn array_argument_access_imported_read_only_receiver_call() {
+    let (out, ok) = compile_temp_project_and_run(
         &[
             (
                 "worker.wi",
-                "import std::collections::Array; class Copier { pub fn extend(self, values: Array<i64>) {} } pub fn copy(values: Array<i64>) { let buffer = new Copier(); buffer.extend(values); }",
+                "import std::collections::Array; class Copier {pub fn extend(self,values:Array<i64>) {}} pub fn copy(values:Array<i64>){new Copier().extend(values);}",
             ),
-            ("main.wi", "import worker; fn main() { worker::copy([1]); }"),
+            (
+                "main.wi",
+                "import worker;fn main(){worker::copy([1]);println(7);}",
+            ),
         ],
         "main.wi",
     );
-    assert!(error.contains("error[E2408]"), "{error}");
-    assert!(error.contains("worker.wi"), "{error}");
-    assert!(error.contains("buffer.extend(values)"), "{error}");
-    assert!(
-        error.contains("cannot establish read-only behavior"),
-        "{error}"
-    );
-    assert!(error.contains("array parameter is read-only"), "{error}");
-    assert!(error.contains("keep the input read-only"), "{error}");
-    assert!(!error.contains("`&mut`"), "{error}");
+    assert!(ok, "{out}");
+    assert_eq!(out, "7\n");
 }
 
 #[test]
@@ -194,19 +189,13 @@ fn array_argument_access_cli_structured_reasons() {
             event["event"] == "diagnostic" && (event["code"] == "E0301" || event["code"] == "E2408")
         })
         .collect();
-    assert_eq!(diagnostics.len(), 2, "{events:?}");
-    for (message, label, help) in [
-        (
-            "cannot write through a read-only array argument",
-            "this assignment writes an array element",
-            "if modifying the caller's array is intended",
-        ),
-        (
-            "cannot establish read-only behavior for a call involving a read-only array argument",
-            "this call may expose array data; the checker cannot establish that it only reads",
-            "keep the input read-only",
-        ),
-    ] {
+    assert_eq!(diagnostics.len(), 1, "{events:?}");
+    let (message, label, help) = (
+        "cannot write through a read-only array argument",
+        "this assignment writes an array element",
+        "if modifying the caller's array is intended",
+    );
+    {
         let data = &diagnostics
             .iter()
             .find(|d| d["data"]["message"] == message)
@@ -233,4 +222,39 @@ fn array_argument_access_cli_structured_reasons() {
             assert!(text.contains('['));
         }
     }
+}
+
+#[test]
+fn array_method_effects_imported_read_and_write() {
+    let model = "pub class G {pub c:i64;pub fn cost(self)->i64 {return self.c;} pub fn change(self) {self.c=7;}} pub fn write(g:G) {g.c=2;}";
+    let (out, ok) = compile_temp_project_and_run(
+        &[
+            ("model.wi", model),
+            (
+                "main.wi",
+                "import std::collections::Array; import model; fn total(gs:Array<model::G>)->i64 {return gs[0].cost();} fn main(){let g=new model::G(3);model::write(g);println(total([g]));}",
+            ),
+        ],
+        "main.wi",
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "2\n");
+    let error = compile_temp_project_error_stderr(
+        &[
+            ("model.wi", model),
+            (
+                "main.wi",
+                "import std::collections::Array; import model; fn total(gs:Array<model::G>) {gs[0].change();} fn main(){}",
+            ),
+        ],
+        "main.wi",
+    );
+    assert!(error.contains("field `c`"), "{error}");
+}
+
+#[test]
+fn array_method_effects_example_runtime() {
+    let (out, ok) = compile_and_run(include_str!("../../example/array_element_read_methods.wi"));
+    assert!(ok, "{out}");
+    assert_eq!(out, "12\n");
 }

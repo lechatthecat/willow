@@ -421,6 +421,14 @@ impl TypeChecker {
             }
             "resolution.marker_contracts" => self.marker_contracts.validate_key(key),
             "resolution.marker_contract_proven" => self.marker_contract_proven.validate_key(key),
+            "array_method" => {
+                let _: Span = crate::compiler_db::syntax::decode_artifact(
+                    key.key
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("missing method key"))?,
+                )?;
+                Ok(())
+            }
             "field_write" => {
                 let _: (String, Span) = crate::compiler_db::syntax::decode_artifact(
                     key.key
@@ -615,6 +623,20 @@ impl TypeChecker {
             };
         }
 
+        if key.field == "array_method" {
+            if let Some(writes) = &self.field_writes {
+                writes.array_methods_used.set(true);
+            }
+            let span: Span =
+                crate::compiler_db::syntax::decode_artifact(key.key.clone().expect("method key"))
+                    .expect("validated method key");
+            return serde_json::to_value(
+                self.field_writes
+                    .as_ref()
+                    .and_then(|w| w.array_methods.get(&span)),
+            )
+            .expect("method effect");
+        }
         if key.field == "field_write" {
             let (name, span): (String, Span) = crate::compiler_db::syntax::decode_artifact(
                 key.key

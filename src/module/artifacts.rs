@@ -85,6 +85,7 @@ pub(crate) struct UnitArtifacts {
     /// Field writes of each offloaded body or initializer, recorded while its
     /// syntax is still resident.
     field_writes: HashMap<BodyId, HashSet<RawFieldWrite>>,
+    array_methods: HashMap<BodyId, crate::semantic::array_method_effects::Raw>,
     /// Function-value stores of each offloaded body or initializer, recorded
     /// with its field writes.
     callable_stores: HashMap<BodyId, HashSet<RawStore>>,
@@ -420,6 +421,7 @@ impl UnitArtifacts {
                         blocks: HashMap::new(),
                         initializers: Default::default(),
                         field_writes: HashMap::new(),
+                        array_methods: HashMap::new(),
                         callable_stores: HashMap::new(),
                         sources: HashMap::new(),
                         templates: None,
@@ -457,6 +459,7 @@ impl UnitArtifacts {
     pub(crate) fn freeze_body_inputs(&mut self) {
         self.callable_stores = HashMap::new();
         self.field_writes = HashMap::new();
+        self.array_methods = HashMap::new();
         self.sources = HashMap::new();
         self.parsed = HashMap::new();
         self.expanded = HashMap::new();
@@ -670,6 +673,10 @@ impl UnitArtifacts {
         type_params: &[String],
     ) -> Result<()> {
         if !self.blocks.contains_key(&block.id) {
+            self.array_methods.insert(
+                block.id,
+                crate::semantic::array_method_effects::Raw::collect(block),
+            );
             let id = self.write(block)?;
             self.blocks.insert(block.id, id);
             self.field_writes.insert(
@@ -806,12 +813,43 @@ impl UnitArtifacts {
                 },
             );
         }
-        FieldWrites::resolve_with_index(
+        let inventory: Vec<_> = programs.clone().into_iter().collect();
+        let mut result = FieldWrites::resolve_with_index(
             programs,
             Some(dependencies),
             writes.into_iter().chain(&resident),
             index,
-        )
+        );
+        for (_, program) in &inventory {
+            for item in &program.items {
+                let mut record = |span: crate::diagnostics::Span, body: &Block| {
+                    result.array_method_inputs.insert(
+                        (span.file_id, span.start),
+                        self.array_methods
+                            .get(&body.id)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                crate::semantic::array_method_effects::Raw::collect(body)
+                            }),
+                    );
+                };
+                match item {
+                    Item::Function(f) => record(f.span, &f.body),
+                    Item::Class(c) => {
+                        for m in &c.methods {
+                            record(m.span, &m.body);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        result.array_methods = crate::semantic::array_method_effects::solve_with_dependencies(
+            &inventory,
+            &self.array_methods,
+            Some(dependencies),
+        );
+        result
     }
 
     /// Every function-value store of the live unit shells: recorded facts of

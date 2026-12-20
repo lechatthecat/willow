@@ -73,6 +73,9 @@ pub(crate) enum WriteContext<'a> {
 /// Fields that may be written after their object has been constructed.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FieldWrites {
+    pub(crate) array_methods_used: std::cell::Cell<bool>,
+    pub(crate) array_method_inputs: HashMap<(FileId, usize), super::array_method_effects::Raw>,
+    pub(crate) array_methods: HashMap<Span, super::array_method_effects::Effect>,
     /// Field names written through an unresolved receiver.
     pub(crate) by_name: HashMap<String, usize>,
     /// Resolved field declarations, including writes through other receivers.
@@ -142,7 +145,10 @@ impl FieldWrites {
         for_each_body(program, |body, context, params, type_params| {
             writes.extend(body.collect_with_bindings(context, params, type_params));
         });
-        Self::resolve_programs(std::iter::once(("", program)), None, &writes)
+        let mut result = Self::resolve_programs(std::iter::once(("", program)), None, &writes);
+        result.array_methods =
+            super::array_method_effects::solve(&[("", program)], &HashMap::new());
+        result
     }
 }
 

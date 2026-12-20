@@ -4633,3 +4633,20 @@ fn retained_wait_boundary_change_preserves_new_global_diagnostic_and_old_revisio
             .effects
     ));
 }
+
+#[test]
+fn array_method_effects_retained_edits_match_cold_checks() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let frame = "import std::collections::Array;class G{pub c:i64;pub fn leaf(self)->i64{BODY} pub fn cost(self)->i64{return self.leaf();}} fn read(a:Array<G>)->i64{return a[0].cost();} fn main(){let g=new G(1);g.c=2;}";
+    let mut revision = CheckingRevision::default();
+    for (body, valid) in [
+        ("return self.c;", true),
+        ("self.c=3;return self.c;", false),
+        ("return 4;", true),
+        ("self.c=5;return 5;", false),
+        ("return self.c;", true),
+    ] {
+        compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
+    }
+}

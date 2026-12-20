@@ -177,6 +177,14 @@ elements retain read-only access to those elements. Likewise, `[values]` and
 `Array::with_len(1, values)` allocate writable outer storage: replacing its
 slots is allowed, while mutation through a contained read-only array is rejected.
 
+Calls on class elements use declaration-scoped method summaries, including
+transitive calls through stable receiver aliases and open-class override families. A write to another instance
+elsewhere does not make a reading method mutating. A mutating method call reports
+the written field and its write location; use an `&mut` parameter and pass
+`&mut` when changing the caller's elements is intended. For read-only consumers,
+copy the affected objects or use `FrozenArray` with reading methods. Unknown
+call effects still require independent data.
+
 The analysis is conservative: a binding that can receive a read-only array
 stays read-only in that body. Unknown object methods and passing a container
 that holds such an array to an arbitrary function require writable access;

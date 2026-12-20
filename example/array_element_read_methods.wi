@@ -1,0 +1,18 @@
+import std::collections::Array;
+
+class Price {
+    pub amount: i64;
+    pub fn value(self) -> i64 { return self.amount; }
+}
+
+fn total(prices: Array<Price>) -> i64 {
+    let mut sum = 0;
+    for price in prices { sum += price.value(); }
+    return sum;
+}
+
+fn main() {
+    let first = new Price(3);
+    first.amount = 5;
+    println(total([first, new Price(7)]));
+}

@@ -17,9 +17,10 @@ enum Key {
 
 /// Why an operation needs a capability. Keep this on requirements, not graph
 /// edges: alias propagation needs only one read-only origin, regardless of how
-/// many operations consume it. Strings are static and allocated only on error.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// many operations consume it. Known method writes retain one field witness.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum AccessReason {
+    MethodWrite(String, Span),
     ElementWrite,
     FieldWrite,
     MutatingMethod(&'static str),
@@ -30,8 +31,15 @@ pub(super) enum AccessReason {
 }
 
 impl AccessReason {
-    fn diagnostic(self, span: Span, origin: Span) -> Diagnostic {
+    fn diagnostic(&self, span: Span, origin: Span) -> Diagnostic {
+        if let Self::MethodWrite(field, write) = self {
+            return TypeChecker::error_at(ErrorCode::E0301, "cannot mutate an element of a read-only array argument", span, format!("this call writes field `{field}`"))
+                .with_label(Label::secondary(*write, format!("field `{field}` is written here")))
+                .with_label(Label::secondary(origin, "array parameter is read-only"))
+                .with_help("if modifying the caller's data is intended, declare the array parameter as `&mut` and pass `&mut`; for read-only use, copy the affected objects or use FrozenArray with read-only methods");
+        }
         let (message, label, help) = match self {
+            Self::MethodWrite(..) => unreachable!(),
             Self::ElementWrite => (
                 "cannot write through a read-only array argument",
                 "this assignment writes an array element".to_owned(),
@@ -77,7 +85,7 @@ impl AccessReason {
         TypeChecker::error_at(code, message, span, label)
             .with_label(Label::secondary(origin, "array parameter is read-only"))
             .with_help(help)
-            .with_undetermined(self == Self::UnprovenCall)
+            .with_undetermined(*self == Self::UnprovenCall)
     }
 }
 
@@ -171,7 +179,7 @@ impl Access {
         if !self.active {
             return;
         }
-        self.require_access(value, span, reason);
+        self.require_access(value, span, reason.clone());
         let id = self.node(Key::Contents(value));
         self.required.push((id, span, reason));
     }
@@ -557,7 +565,33 @@ impl TypeChecker {
                     _ => false,
                 }
             });
-        let read = reader_builtin
+        let method_effect = receiver.and_then(|ty| {
+            let Type::Named(class) = ty else {
+                return None;
+            };
+            let (_, method) = self.lookup_method_in_hierarchy(class, &data.method)?;
+            self.field_writes.as_ref()?.array_methods_used.set(true);
+            let effect = self
+                .field_writes
+                .as_ref()?
+                .array_methods
+                .get(&method.declaration_span);
+            if self.symbols.journal.is_active() {
+                self.symbols.journal.read(
+                    precheck_journal::Key::new(
+                        "array_method",
+                        Some(
+                            crate::compiler_db::syntax::artifact(method.declaration_span)
+                                .expect("method dependency"),
+                        ),
+                    ),
+                    serde_json::to_value(effect).expect("method effect"),
+                );
+            }
+            effect
+        });
+        let read = method_effect.is_some_and(|effect| !effect.unknown && effect.write.is_none())
+            || reader_builtin
             || array.is_some()
                 && matches!(
                     name,
@@ -593,7 +627,11 @@ impl TypeChecker {
                 access.require_deep_access(
                     data.object.id(),
                     expr.span(),
-                    AccessReason::UnprovenCall,
+                    method_effect
+                        .and_then(|effect| effect.write.as_ref())
+                        .map_or(AccessReason::UnprovenCall, |(field, span)| {
+                            AccessReason::MethodWrite(field.clone(), *span)
+                        }),
                 );
             }
         }
@@ -615,7 +653,17 @@ impl TypeChecker {
         }
         if !read {
             for arg in &data.args {
-                access.store(arg.expr.id(), data.object.id());
+                // Array parameters enforce their own read-only contract. A
+                // rejected body must not taint its receiver at every caller.
+                if method_effect.is_none()
+                    || self
+                        .expr_types
+                        .get(&arg.expr.id())
+                        .and_then(array_element)
+                        .is_none()
+                {
+                    access.store(arg.expr.id(), data.object.id());
+                }
             }
         }
     }

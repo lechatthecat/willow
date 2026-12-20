@@ -1,0 +1,553 @@
+//! Declaration-scoped read/write evidence for calls on borrowed array elements.
+use super::field_writes::DeclNames;
+use crate::diagnostics::Span;
+use crate::parser::ast::*;
+use crate::parser::iter::{AstEvent, AstWalk};
+use std::collections::{HashMap, VecDeque};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Effect {
+    pub unknown: bool,
+    pub write: Option<(String, Span)>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Raw {
+    effect: Effect,
+    calls: Vec<(Option<String>, String)>,
+    assignments: std::collections::HashSet<String>,
+}
+impl Raw {
+    pub(crate) fn collect(body: &Block) -> Self {
+        let mut raw = Self::default();
+        // Reassigned bindings cannot prove a stable receiver across branches or loops.
+        let assigned = reassigned_bindings(body);
+        let mut aliases = super::scopes::Scopes::with_frame([
+            ("self".to_owned(), Some("self")),
+            ("super".to_owned(), Some("super")),
+        ]);
+        let mut initializers = Vec::new();
+        for event in AstWalk::new(AstEvent::Block(body)) {
+            match event {
+                AstEvent::EnterScope => aliases.push(),
+                AstEvent::ExitScope => aliases.pop(),
+                AstEvent::Bind(name) => aliases.insert(name.to_owned(), None),
+                AstEvent::Stmt(Stmt::Let(binding)) => {
+                    let receiver = match &binding.init.kind {
+                        ExprKind::Var { name } if !assigned.contains(&binding.span) => {
+                            aliases.get(name).copied().flatten()
+                        }
+                        _ => None,
+                    };
+                    initializers.push(receiver);
+                }
+                AstEvent::ExitStmt(Stmt::Let(binding)) => aliases.insert(
+                    binding.name.clone(),
+                    initializers.pop().expect("entered initializer"),
+                ),
+                AstEvent::Stmt(Stmt::FieldAssign(s)) => {
+                    raw.effect
+                        .write
+                        .get_or_insert_with(|| (s.field.clone(), s.span));
+                }
+                AstEvent::Stmt(Stmt::Assign(s)) => {
+                    raw.assignments.insert(s.name.clone());
+                }
+                AstEvent::Stmt(
+                    Stmt::IndexAssign(_) | Stmt::StaticFieldAssign(_) | Stmt::SuperInit(_),
+                ) => raw.effect.unknown = true,
+                AstEvent::Expr(expr) => match &expr.kind {
+                    ExprKind::MethodCall { data } => {
+                        if data.spawn.is_some()
+                            || data
+                                .args
+                                .iter()
+                                .any(|a| !matches!(a.mode, CallArgMode::Value))
+                        {
+                            raw.effect.unknown = true;
+                        }
+                        if let ExprKind::Var { name } = &data.object.kind {
+                            if let Some(receiver) = aliases.get(name).copied().flatten() {
+                                raw.calls.push((
+                                    Some(receiver.to_owned()),
+                                    data.method.as_str().to_owned(),
+                                ));
+                            } else {
+                                raw.effect.unknown = true;
+                            }
+                        } else {
+                            raw.effect.unknown = true;
+                        }
+                    }
+                    ExprKind::Call { data } => {
+                        if data.spawn.is_some()
+                            || data
+                                .args
+                                .iter()
+                                .any(|a| !matches!(a.mode, CallArgMode::Value))
+                        {
+                            raw.effect.unknown = true;
+                        }
+                        raw.calls.push((None, data.callee.clone()));
+                    }
+                    ExprKind::StaticCall { data } => {
+                        raw.effect.unknown |= data.spawn.is_some()
+                            || data
+                                .args
+                                .iter()
+                                .any(|a| !matches!(a.mode, CallArgMode::Value));
+                        raw.calls
+                            .push((None, format!("{}::{}", data.class, data.method)));
+                    }
+                    ExprKind::New { .. }
+                    | ExprKind::Lambda { .. }
+                    | ExprKind::Select { .. }
+                    | ExprKind::TryPropagate { .. } => raw.effect.unknown = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        let bindings: std::collections::HashSet<_> = AstWalk::new(AstEvent::Block(body))
+            .filter_map(|event| {
+                if let AstEvent::Bind(name) = event {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        raw.effect.unknown |= raw
+            .calls
+            .iter()
+            .any(|(receiver, name)| receiver.is_none() && bindings.contains(name.as_str()));
+        raw
+    }
+}
+
+/// Identify unstable lexical slots before resolving receiver aliases. This
+/// prevents loop order from turning a possibly reassigned receiver into proof,
+/// without letting an assignment to a shadowing binding invalidate its parent.
+fn reassigned_bindings(body: &Block) -> std::collections::HashSet<Span> {
+    let mut bindings = super::scopes::Scopes::with_frame([]);
+    let mut assigned = std::collections::HashSet::new();
+    for event in AstWalk::new(AstEvent::Block(body)) {
+        match event {
+            AstEvent::EnterScope => bindings.push(),
+            AstEvent::ExitScope => bindings.pop(),
+            AstEvent::Bind(name) => bindings.insert(name.to_owned(), None),
+            AstEvent::ExitStmt(Stmt::Let(binding)) => {
+                bindings.insert(binding.name.clone(), Some(binding.span))
+            }
+            AstEvent::Stmt(Stmt::Assign(s)) => {
+                if let Some(Some(span)) = bindings.get(&s.name) {
+                    assigned.insert(*span);
+                }
+            }
+            _ => {}
+        }
+    }
+    assigned
+}
+
+/// Solve one monotone union per declaration. Each newly discovered effect
+/// visits a reverse call edge at most once; recursion needs no body rewalk.
+pub(crate) fn solve<'a>(
+    programs: &[(&'a str, &'a Program)],
+    stored: &HashMap<BodyId, Raw>,
+) -> HashMap<Span, Effect> {
+    solve_with_dependencies(programs, stored, None)
+}
+pub(crate) fn solve_with_dependencies<'a>(
+    programs: &[(&'a str, &'a Program)],
+    stored: &HashMap<BodyId, Raw>,
+    dependencies: Option<&'a crate::compiler_db::dependencies::ModuleDependencies>,
+) -> HashMap<Span, Effect> {
+    {
+        let (facts, measured) = solve_counted(programs, stored, dependencies);
+        let _ = measured.total();
+        facts
+    }
+}
+fn solve_counted<'a>(
+    programs: &[(&'a str, &'a Program)],
+    stored: &HashMap<BodyId, Raw>,
+    dependencies: Option<&'a crate::compiler_db::dependencies::ModuleDependencies>,
+) -> (HashMap<Span, Effect>, Measurements) {
+    let classes: Vec<_> = programs
+        .iter()
+        .flat_map(|(_, p)| super::field_writes::classes(p))
+        .collect();
+    let functions: Vec<_> = programs
+        .iter()
+        .flat_map(|(_, p)| {
+            p.items.iter().filter_map(|i| {
+                if let Item::Function(f) = i {
+                    Some(f)
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+    let mut class_names = DeclNames::new(classes.iter().map(|c| (c.span.file_id, c.name.as_str())));
+    let mut function_names =
+        DeclNames::new(functions.iter().map(|f| (f.span.file_id, f.name.as_str())));
+    class_names.dependencies = dependencies;
+    function_names.dependencies = dependencies;
+    for (namespace, program) in programs {
+        class_names.add_imports(program);
+        function_names.add_imports(program);
+        for class in super::field_writes::classes(program) {
+            let id = class_names
+                .local(class.span.file_id, &class.name)
+                .expect("indexed declaration");
+            class_names.qualify(namespace, &class.name, id);
+        }
+        for item in &program.items {
+            if let Item::Function(f) = item {
+                let id = function_names
+                    .local(f.span.file_id, &f.name)
+                    .expect("indexed declaration");
+                function_names.qualify(namespace, &f.name, id);
+            }
+        }
+    }
+    let mut hierarchy = Dispatch::default();
+    let mut methods = HashMap::new();
+    let mut entries = Vec::new();
+    for f in &functions {
+        entries.push((f.span, None, &f.body, &f.params));
+    }
+    for (id, class) in classes.iter().enumerate() {
+        let base = class
+            .base_class
+            .as_ref()
+            .and_then(|b| class_names.lookup(class.span.file_id, b.name()))
+            .map(|id| id.to_string());
+        hierarchy.add_class(&id.to_string(), base.as_deref());
+        for m in &class.methods {
+            methods.insert((id.to_string(), m.name.clone()), entries.len());
+            entries.push((m.span, Some(id), &m.body, &m.params));
+        }
+    }
+    let mut facts = vec![Effect::default(); entries.len()];
+    let mut families = HashMap::new();
+    let mut reverse = vec![Vec::new(); entries.len()];
+    for (caller, (span, class, body, params)) in entries.iter().enumerate() {
+        let raw = stored
+            .get(&body.id)
+            .cloned()
+            .unwrap_or_else(|| Raw::collect(body));
+        let mut effect = raw.effect;
+        effect.unknown |= functions
+            .get(caller)
+            .is_some_and(|f| f.rust_bridge.is_some());
+        effect.unknown |= params.iter().any(|p| {
+            matches!(p.mode, ParamMode::Reference { mutable: true, .. })
+                && raw.assignments.contains(&p.name)
+        });
+        let parameter_names: std::collections::HashSet<_> =
+            params.iter().map(|p| p.name.as_str()).collect();
+        for (receiver, name) in raw.calls {
+            if let Some(receiver) = receiver {
+                let owner = class.map(|id| id.to_string());
+                let owner = owner.as_deref().and_then(|owner| {
+                    if receiver == "super" {
+                        hierarchy.base_of(owner)
+                    } else {
+                        Some(owner)
+                    }
+                });
+                let owner = owner.map(str::to_owned);
+                if let Some(owner) = owner {
+                    let family = family_node(
+                        (&owner, &name, receiver == "super"),
+                        &mut hierarchy,
+                        &methods,
+                        &mut families,
+                        &mut facts,
+                        &mut reverse,
+                    );
+                    reverse[family].push(caller);
+                } else {
+                    effect.unknown = true;
+                }
+            } else if parameter_names.contains(name.as_str()) {
+                effect.unknown = true;
+            } else if let Some(callee) = function_names.lookup(span.file_id, &name) {
+                reverse[callee].push(caller);
+            } else if let Some((owner, method)) = name.rsplit_once("::") {
+                if let Some(class) = class_names.lookup(span.file_id, owner) {
+                    let family = family_node(
+                        (&class.to_string(), method, true),
+                        &mut hierarchy,
+                        &methods,
+                        &mut families,
+                        &mut facts,
+                        &mut reverse,
+                    );
+                    reverse[family].push(caller);
+                } else {
+                    effect.unknown = true;
+                }
+            } else {
+                effect.unknown = true;
+            }
+        }
+        facts[caller] = effect;
+    }
+    let mut open = Vec::new();
+    for (id, class) in classes.iter().enumerate() {
+        for method in &class.methods {
+            if method.is_open() {
+                let family = family_node(
+                    (&id.to_string(), &method.name, false),
+                    &mut hierarchy,
+                    &methods,
+                    &mut families,
+                    &mut facts,
+                    &mut reverse,
+                );
+                open.push((method.span, family));
+            }
+        }
+    }
+    let mut queue: VecDeque<_> = facts
+        .iter()
+        .enumerate()
+        .filter_map(|(id, e)| (e.unknown || e.write.is_some()).then_some(id))
+        .collect();
+    let mut measurements = Measurements {
+        discovery: hierarchy.discovery,
+        nodes: facts.len(),
+        edges: reverse.iter().map(Vec::len).sum(),
+        propagation: 0,
+    };
+    while let Some(callee) = queue.pop_front() {
+        for &caller in &reverse[callee] {
+            measurements.propagation += 1;
+            let unknown = facts[callee].unknown && !facts[caller].unknown;
+            let write = facts[caller].write.is_none() && facts[callee].write.is_some();
+            if unknown || write {
+                facts[caller].unknown |= unknown;
+                if write {
+                    facts[caller].write = facts[callee].write.clone();
+                }
+                queue.push_back(caller);
+            }
+        }
+    }
+    let mut result: HashMap<_, _> = entries
+        .iter()
+        .map(|e| e.0)
+        .zip(facts.iter().cloned())
+        .collect();
+    for (span, family) in open {
+        result.insert(span, facts[family].clone());
+    }
+    (result, measurements)
+}
+
+#[derive(Debug)]
+struct Measurements {
+    discovery: usize,
+    nodes: usize,
+    edges: usize,
+    propagation: usize,
+}
+impl Measurements {
+    fn total(&self) -> usize {
+        self.discovery + self.nodes + self.edges + self.propagation
+    }
+}
+
+/// Families form a graph over immediate inheritance edges. A direct node
+/// inherits its parent's implementation only when this class has no declaration;
+/// a virtual node joins its direct node and immediate child families. Overlapping
+/// descendant sets therefore share nodes instead of expanding target lists.
+#[derive(Default)]
+struct Dispatch {
+    bases: HashMap<String, Option<String>>,
+    children: HashMap<String, Vec<String>>,
+    discovery: usize,
+}
+impl Dispatch {
+    fn add_class(&mut self, owner: &str, base: Option<&str>) {
+        self.discovery += 1;
+        self.bases.insert(owner.to_owned(), base.map(str::to_owned));
+        if let Some(base) = base {
+            self.discovery += 1;
+            self.children
+                .entry(base.to_owned())
+                .or_default()
+                .push(owner.to_owned());
+        }
+    }
+    fn base_of(&self, owner: &str) -> Option<&str> {
+        self.bases.get(owner).and_then(|v| v.as_deref())
+    }
+}
+fn family_node(
+    method: (&str, &str, bool),
+    hierarchy: &mut Dispatch,
+    methods: &HashMap<(String, String), usize>,
+    families: &mut HashMap<(String, String, bool), usize>,
+    facts: &mut Vec<Effect>,
+    reverse: &mut Vec<Vec<usize>>,
+) -> usize {
+    hierarchy.discovery += 1;
+    let root = (method.0.to_owned(), method.1.to_owned(), method.2);
+    if let Some(&id) = families.get(&root) {
+        return id;
+    }
+    let id = facts.len();
+    families.insert(root.clone(), id);
+    facts.push(Effect::default());
+    reverse.push(Vec::new());
+    let mut pending = vec![root];
+    while let Some(key) = pending.pop() {
+        hierarchy.discovery += 1;
+        let node = families[&key];
+        let (owner, name, direct) = &key;
+        let mut dependencies = Vec::new();
+        if *direct {
+            if let Some(&callee) = methods.get(&(owner.clone(), name.clone())) {
+                reverse[callee].push(node);
+            } else if let Some(base) = hierarchy.base_of(owner) {
+                dependencies.push((base.to_owned(), name.clone(), true));
+            } else {
+                facts[node].unknown = true;
+            }
+        } else {
+            dependencies.push((owner.clone(), name.clone(), true));
+            for child in hierarchy.children.get(owner).into_iter().flatten() {
+                dependencies.push((child.clone(), name.clone(), false));
+            }
+        }
+        for dependency in dependencies {
+            hierarchy.discovery += 1;
+            let callee = *families.entry(dependency.clone()).or_insert_with(|| {
+                let next = facts.len();
+                facts.push(Effect::default());
+                reverse.push(Vec::new());
+                pending.push(dependency);
+                next
+            });
+            reverse[callee].push(node);
+        }
+    }
+    id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn array_method_summary_chain_work_is_linear() {
+        for n in [16, 64, 256] {
+            let mut source = String::from("class G {pub c:i64;");
+            for i in 0..n {
+                let body = if i + 1 == n {
+                    "self.c=2;".to_owned()
+                } else {
+                    format!("self.m{}();self.m{}();", i + 1, i + 1)
+                };
+                source.push_str(&format!("pub fn m{i}(self){{{body}}}"));
+            }
+            source.push('}');
+            let (program, errors) = crate::parser::Parser::new(
+                crate::lexer::Lexer::new(&source)
+                    .tokenize()
+                    .expect("tokens"),
+            )
+            .parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            let (facts, work) = solve_counted(&[("", &program)], &HashMap::new(), None);
+            assert_eq!(facts.len(), n);
+            assert!(
+                facts
+                    .values()
+                    .all(|effect| effect.write.as_ref().is_some_and(|(field, _)| field == "c"))
+            );
+            assert!(work.total() <= 24 * n, "{n}: {work:?}");
+            println!("method_chain={n} measurements={work:?}");
+        }
+    }
+    #[test]
+    fn array_method_summary_override_fanout_shares_edges() {
+        for n in [16, 64, 256] {
+            let mut source = String::from(
+                "open class G{pub c:i64;pub open fn cost(self)->i64{return self.c;}pub fn repeat(self){",
+            );
+            for _ in 0..n {
+                source.push_str("self.cost();");
+            }
+            source.push_str("}}");
+            for i in 0..n {
+                let write = if i == 0 { "self.c=2;" } else { "" };
+                source.push_str(&format!("class H{i} extends G{{pub override fn cost(self)->i64{{{write}return self.c;}}}}"));
+            }
+            let (program, errors) = crate::parser::Parser::new(
+                crate::lexer::Lexer::new(&source)
+                    .tokenize()
+                    .expect("tokens"),
+            )
+            .parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            let (facts, work) = solve_counted(&[("", &program)], &HashMap::new(), None);
+            assert_eq!(facts.len(), n + 2);
+            assert!(work.total() <= 24 * n + 24, "{n}: {work:?}");
+            let Item::Class(base) = &program.items[0] else {
+                panic!("class");
+            };
+            assert!(facts[&base.methods[1].span].write.is_some());
+            println!("override_family={n} repeated_calls={n} measurements={work:?}");
+        }
+    }
+    #[test]
+    fn array_method_summary_deep_families_have_linear_discovery_and_storage() {
+        for overrides in [false, true] {
+            for n in [16, 64, 256] {
+                let mut source = String::new();
+                for i in 0..n {
+                    let base = if i == 0 {
+                        String::new()
+                    } else {
+                        format!("extends G{}", i - 1)
+                    };
+                    let field = if i == 0 { "pub c:i64;" } else { "" };
+                    let cost = if i == 0 {
+                        "pub open fn cost(self)->i64{self.c=2;return self.c;}"
+                    } else if overrides {
+                        "pub open override fn cost(self)->i64{return self.c;}"
+                    } else {
+                        ""
+                    };
+                    source.push_str(&format!("open class G{i} {base}{{{field}{cost}pub fn call{i}(self)->i64{{return self.cost();}}}}"));
+                }
+                let (program, errors) = crate::parser::Parser::new(
+                    crate::lexer::Lexer::new(&source)
+                        .tokenize()
+                        .expect("tokens"),
+                )
+                .parse();
+                assert!(errors.is_empty(), "{errors:?}");
+                let (facts, measured) = solve_counted(&[("", &program)], &HashMap::new(), None);
+                assert!(measured.discovery <= 10 * n, "{n}: {measured:?}");
+                assert!(measured.nodes <= 4 * n + 2, "{n}: {measured:?}");
+                assert!(measured.edges <= 5 * n, "{n}: {measured:?}");
+                assert!(measured.propagation <= 10 * n, "{n}: {measured:?}");
+                let Item::Class(last) = &program.items[n - 1] else {
+                    panic!("class");
+                };
+                assert_eq!(
+                    facts[&last.methods.last().expect("method").span]
+                        .write
+                        .is_some(),
+                    !overrides
+                );
+                println!("deep_classes={n} overrides={overrides} {measured:?}");
+            }
+        }
+    }
+}

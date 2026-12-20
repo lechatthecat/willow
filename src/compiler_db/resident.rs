@@ -2204,6 +2204,20 @@ impl RetainedFrontend {
         providers: &ProviderPatch,
         typed: Option<&TypedBody>,
     ) -> Result<EditedRegion> {
+        let writes = &self.frontend.db.field_writes;
+        if writes.array_methods_used.get() {
+            let changed = |span: Span, body: &crate::parser::ast::Block| {
+                writes.array_method_inputs.get(&(span.file_id, span.start))
+                    != Some(&crate::semantic::array_method_effects::Raw::collect(body))
+            };
+            if edit.program.items.iter().any(|item| match item {
+                Item::Function(f) => changed(f.span, &f.body),
+                Item::Class(c) => c.methods.iter().any(|m| changed(m.span, &m.body)),
+                _ => false,
+            }) {
+                return Err(topology_change("array method effect evidence changed"));
+            }
+        }
         let id = self.sources[&unit].id(edit);
         let mut region = self.evaluate_tree(
             unit,

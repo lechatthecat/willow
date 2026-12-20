@@ -66,6 +66,8 @@ fn array_argument_access_rejects_alias_writes() {
 #[test]
 fn array_argument_access_accepts_reads_and_explicit_writes() {
     for source in [
+        "class Holder {pub a:Array<i64>;pub fn read(self)->i64 {self.a[0]} pub fn push(self){}} fn test(a:Array<i64>)->i64 {let h=new Holder(a);h.push();h.read()}",
+        "class Copier {pub fn extend(self,a:Array<i64>){}} fn test(a:Array<i64>){new Copier().extend(a);}",
         "fn test(a: Array<i64>) -> i64 { a[0] }",
         "fn test(a: &Array<i64>) -> i64 { a[0] }",
         "fn test(a: Array<i64>) -> i64 { a.len() }",
@@ -291,16 +293,6 @@ fn array_argument_access_reason_diagnostics_and_output() {
             AccessReason::UnprovenCall,
         ),
         (
-            "let h = new Holder(a); h.inspect();",
-            "h.inspect()",
-            AccessReason::UnprovenCall,
-        ),
-        (
-            "let h = new Holder(a); h.push();",
-            "h.push()",
-            AccessReason::UnprovenCall,
-        ),
-        (
             "let h = new Holder(a); let sink = new Sink(h);",
             "new Sink(h)",
             AccessReason::UnprovenCall,
@@ -308,11 +300,6 @@ fn array_argument_access_reason_diagnostics_and_output() {
         (
             "callback(|| a);",
             "callback(|| a)",
-            AccessReason::UnprovenCall,
-        ),
-        (
-            "let copy = new Copier(); copy.extend(a);",
-            "copy.extend(a)",
             AccessReason::UnprovenCall,
         ),
         (
@@ -478,8 +465,8 @@ fn array_argument_access_mixed_reasons_scale_without_duplicate_reports() {
         source.push('}');
         EDGE_VISITS.set(0);
         let diagnostics = errors(&source);
-        assert_eq!(diagnostics.len(), count * 2);
-        assert_eq!(diagnostics.iter().filter(|d| d.undetermined).count(), count);
+        assert_eq!(diagnostics.len(), count);
+        assert_eq!(diagnostics.iter().filter(|d| d.undetermined).count(), 0);
         assert_eq!(
             diagnostics
                 .iter()
@@ -494,5 +481,234 @@ fn array_argument_access_mixed_reasons_scale_without_duplicate_reports() {
             count * 2,
             diagnostics.len()
         );
+    }
+}
+
+#[test]
+fn array_method_effects_reads_ignore_other_instance_writes() {
+    for mode in ["", "&"] {
+        for body in ["return self.c;", "return 1;", "return self.read();"] {
+            let source = format!(
+                "class G {{ pub c:i64; pub fn read(self)->i64 {{ return self.c; }} pub fn cost(self)->i64 {{ {body} }} }} fn total(gs:{mode}Array<G>)->i64 {{ return gs[0].cost(); }} fn main() {{let g=new G(3);g.c=2;}}"
+            );
+            assert!(
+                errors(&source).is_empty(),
+                "{source}: {:?}",
+                errors(&source)
+            );
+        }
+    }
+}
+#[test]
+fn array_method_effects_writes_have_one_field_witness() {
+    for body in ["self.c=2;", "self.write();"] {
+        let source = format!(
+            "class G {{pub c:i64;pub fn write(self) {{self.c=3;}} pub fn change(self) {{{body}}}}} fn total(gs:Array<G>) {{gs[0].change();}} fn main(){{}}"
+        );
+        let diagnostics = errors(&source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(
+            diagnostics[0]
+                .labels
+                .iter()
+                .any(|l| l.message.contains("field `c` is written here")),
+            "{diagnostics:?}"
+        );
+        assert!(diagnostics[0].helps[0].contains("`&mut`"));
+    }
+}
+
+#[test]
+fn array_method_effects_override_families() {
+    for mode in ["", "&"] {
+        for mutates in [false, true] {
+            let body = if mutates {
+                "self.c=4;return self.c;"
+            } else {
+                "return super.cost();"
+            };
+            let source = format!(
+                "open class G {{pub c:i64;pub open fn cost(self)->i64 {{return self.c;}}}} class H extends G {{pub override fn cost(self)->i64 {{{body}}}}} fn total(gs:{mode}Array<G>)->i64 {{return gs[0].cost();}} fn main(){{let g=new G(3);g.c=2;}}"
+            );
+            let diagnostics = errors(&source);
+            assert_eq!(
+                diagnostics.len(),
+                usize::from(mutates),
+                "{source}: {diagnostics:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn array_method_effects_parameter_and_storage_perspectives() {
+    let cases = [
+        (
+            "generic read",
+            "class G<T>{pub c:T;pub fn cost(self)->T{return self.c;}} fn read(a:Array<G<i64>>)->i64{return a[0].cost();} fn main(){let g=new G<i64>(1);g.c=2;}",
+            false,
+        ),
+        (
+            "generic write",
+            "class G<T>{pub c:T;pub fn set(self,x:T){self.c=x;}} fn read(a:Array<G<i64>>){a[0].set(2);} fn main(){}",
+            true,
+        ),
+        (
+            "constructor",
+            "class G{pub c:i64;pub init(self){self.c=1;} pub fn cost(self)->i64{return self.c;}} fn read(a:Array<G>)->i64{return a[0].cost();} fn main(){}",
+            false,
+        ),
+        (
+            "other field",
+            "class G{pub c:i64;pub d:i64;pub fn cost(self)->i64{return self.c;}} fn read(a:Array<G>)->i64{return a[0].cost();} fn main(){let g=new G(1,2);g.d=3;}",
+            false,
+        ),
+        (
+            "frozen read",
+            "class G{pub c:i64;pub fn cost(self)->i64{return self.c;}} fn read(a:FrozenArray<G>)->i64{return a[0].cost();} fn main(){let g=new G(1);g.c=2;}",
+            false,
+        ),
+        (
+            "mutable input",
+            "class G{pub c:i64;pub fn set(self){self.c=2;}} fn write(a:&mut Array<G>){a[0].set();} fn main(){let mut a=[new G(1)];write(&mut a);}",
+            false,
+        ),
+        (
+            "callee root",
+            "class G{pub c:i64;} fn bad(a:Array<G>){a[0].c=2;} fn caller(a:Array<G>){bad(a);} fn main(){}",
+            true,
+        ),
+        (
+            "read alias",
+            "class G{pub c:i64;pub fn cost(self)->i64{return self.c;}} fn read(a:Array<G>)->i64{let b=a;let g=b[0];return g.cost();} fn main(){let g=new G(1);g.c=2;}",
+            false,
+        ),
+        (
+            "write alias",
+            "class G{pub c:i64;pub fn set(self){self.c=2;}} fn write(a:Array<G>){let b=a;let g=b[0];g.set();} fn main(){}",
+            true,
+        ),
+        (
+            "recursive read",
+            "class G{pub c:i64;pub fn cost(self,n:i64)->i64{if n==0{return self.c;}return self.cost(n-1);}} fn read(a:Array<G>)->i64{return a[0].cost(2);} fn main(){let g=new G(1);g.c=2;}",
+            false,
+        ),
+        (
+            "recursive write",
+            "class G{pub c:i64;pub fn set(self,n:i64){if n==0{self.c=2;}else{self.set(n-1);}}} fn write(a:Array<G>){a[0].set(2);} fn main(){}",
+            true,
+        ),
+    ];
+    for (name, source, rejected) in cases {
+        let diagnostics = errors(source);
+        assert_eq!(!diagnostics.is_empty(), rejected, "{name}: {diagnostics:?}");
+        if name == "callee root" {
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        }
+    }
+}
+
+#[test]
+fn array_method_effects_transfer_boundaries_and_callee_roots() {
+    for (call, rejected) in [
+        ("let t=spawn a[0].cost();t.join();", false),
+        ("let t=spawn a[0].change();t.join();", true),
+        ("ch.send(a[0]);", true),
+    ] {
+        let source = format!(
+            "class G{{pub c:i64;pub fn cost(self)->i64{{return self.c;}}pub fn change(self){{self.c=3;}}}} fn check(a:Array<G>,ch:Channel<G>){{{call}}} fn main(){{let g=new G(1);g.c=2;}}"
+        );
+        let diagnostics = errors(&source);
+        assert_eq!(
+            !diagnostics.is_empty(),
+            rejected,
+            "{source}: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics.iter().all(|d| matches!(
+                d.code,
+                ErrorCode::E0301 | ErrorCode::E2408 | ErrorCode::E2402
+            )),
+            "{diagnostics:?}"
+        );
+    }
+    let diagnostics = errors(
+        "class G{pub c:i64;} class Worker{pub fn bad(self,a:Array<G>){a[0].c=2;}} fn caller(a:Array<G>){new Worker().bad(a);} fn main(){}",
+    );
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code, ErrorCode::E0301);
+}
+
+#[test]
+fn array_method_effects_free_helpers_and_frozen_aliases() {
+    for (body, rejected) in [("return g.c;", false), ("g.c=9;return g.c;", true)] {
+        let source = format!(
+            "class G{{pub c:i64;pub fn cost(self)->i64{{return helper(self);}}}} fn helper(g:G)->i64{{{body}}} fn read(a:Array<G>)->i64{{return a[0].cost();}} fn main(){{let g=new G(1);g.c=2;}}"
+        );
+        let diagnostics = errors(&source);
+        assert_eq!(!diagnostics.is_empty(), rejected, "{diagnostics:?}");
+        if rejected {
+            assert!(
+                diagnostics[0]
+                    .labels
+                    .iter()
+                    .any(|l| l.message.contains("field `c` is written here")),
+                "{diagnostics:?}"
+            );
+        }
+    }
+    let diagnostics = errors(
+        "class G{pub c:i64;pub fn change(self){self.c=9;}} fn check(a:Array<G>){a.freeze()[0].change();}fn main(){}",
+    );
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+}
+
+#[test]
+fn array_method_effects_receiver_alias_reads_and_writes() {
+    for mode in ["", "&"] {
+        for alias in [
+            "let g=self;",
+            "let first=self;let g=first;",
+            "let g=self;{let g=1;let value=g+1;}",
+            "let g=self;{let mut g=1;g=2;let value=g+1;}",
+            "let g=self;{let inner=g;inner.cost();}",
+        ] {
+            for (operation, mutates) in [("cost", false), ("change", true)] {
+                let source = format!(
+                    "class G{{pub c:i64;pub fn cost(self)->i64{{return self.c;}}pub fn change(self)->i64{{self.c=3;return self.c;}}pub fn indirect(self)->i64{{{alias}return g.{operation}();}}}} fn read(a:{mode}Array<G>)->i64{{return a[0].indirect();}}fn main(){{let g=new G(1);g.c=2;}}"
+                );
+                let diagnostics = errors(&source);
+                assert_eq!(
+                    diagnostics.len(),
+                    usize::from(mutates),
+                    "{source}: {diagnostics:?}"
+                );
+                if mutates {
+                    let d = &diagnostics[0];
+                    assert_eq!(d.code, ErrorCode::E0301);
+                    assert!(
+                        d.labels
+                            .iter()
+                            .any(|l| l.message.contains("field `c` is written here")),
+                        "{d:?}"
+                    );
+                    assert!(d.helps[0].contains("`&mut`"));
+                    assert!(d.helps[0].contains("FrozenArray"));
+                }
+            }
+        }
+    }
+}
+#[test]
+fn array_method_effects_receiver_alias_shadow_and_rebind_fail_closed() {
+    for body in [
+        "let g=self;{let g=other;g.cost();}return g.cost();",
+        "let mut g=self;g=other;return g.cost();",
+        "let mut g=self;while false{g.cost();g=other;}return 1;",
+    ] {
+        let source = format!(
+            "class G{{pub c:i64;pub fn cost(self)->i64{{return self.c;}}pub fn indirect(self,other:G)->i64{{{body}}}}}fn read(a:Array<G>,g:G)->i64{{return a[0].indirect(g);}}fn main(){{let g=new G(1);g.c=2;}}"
+        );
+        assert!(!errors(&source).is_empty(), "{source}");
     }
 }
