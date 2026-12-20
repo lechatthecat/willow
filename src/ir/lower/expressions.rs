@@ -815,11 +815,7 @@ fn lower_operator_tree(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Diagn
                 let ty = required_expr_type(binary.id, binary.span, ctx)?
                     .unwrap_or_else(|| binary_result_type(&binary.op, &lhs.ty.to_source()));
                 values.push(HirExpr {
-                    kind: HirExprKind::Binary {
-                        op: binary.op.clone(),
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                    },
+                    kind: lower_binary_kind(ctx, &binary.op, lhs, rhs, binary.span),
                     ty: ctx.normalize(&ty).into(),
                     span: binary.span,
                 });
@@ -838,10 +834,7 @@ fn lower_operator_tree(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Diagn
                     }
                 });
                 values.push(HirExpr {
-                    kind: HirExprKind::Unary {
-                        op: unary.op.clone(),
-                        operand: Box::new(operand),
-                    },
+                    kind: lower_unary_kind(ctx, &unary.op, operand, unary.span),
                     ty: ctx.normalize(&ty).into(),
                     span: unary.span,
                 });
@@ -895,6 +888,66 @@ fn lower_operator_tree(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Diagn
         }
     }
     Ok(values.pop().expect("lowered operator root"))
+}
+
+// Lower source arithmetic while the contract scope is active. This includes
+// quantifier bounds and predicates, but not the generated, proven-safe increment.
+fn lower_binary_kind(
+    ctx: &LowerCtx,
+    op: &BinOp,
+    lhs: HirExpr,
+    rhs: HirExpr,
+    span: Span,
+) -> HirExprKind {
+    if ctx.in_contract && lhs.ty.integer_layout().is_some() {
+        let code = match op {
+            BinOp::Add => Some(0),
+            BinOp::Sub => Some(1),
+            BinOp::Mul => Some(2),
+            BinOp::Div => Some(3),
+            BinOp::Rem => Some(4),
+            BinOp::Pow => Some(5),
+            BinOp::Shl => Some(7),
+            BinOp::Shr => Some(8),
+            _ => None,
+        };
+        if let Some(code) = code {
+            return contract_arithmetic(code, lhs, rhs, span);
+        }
+    }
+    HirExprKind::Binary {
+        op: op.clone(),
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    }
+}
+
+fn lower_unary_kind(ctx: &LowerCtx, op: &UnaryOp, operand: HirExpr, span: Span) -> HirExprKind {
+    if ctx.in_contract && *op == UnaryOp::Neg && operand.ty.integer_layout().is_some() {
+        let zero = HirExpr {
+            kind: HirExprKind::Int(0),
+            ty: operand.ty.clone(),
+            span,
+        };
+        return contract_arithmetic(6, operand, zero, span);
+    }
+    HirExprKind::Unary {
+        op: op.clone(),
+        operand: Box::new(operand),
+    }
+}
+
+fn contract_arithmetic(code: i64, lhs: HirExpr, rhs: HirExpr, span: Span) -> HirExprKind {
+    let layout = lhs
+        .ty
+        .integer_layout()
+        .expect("integer contract expression");
+    let code = willow_abi::integer_overflow::encode(code, layout.bits, layout.signed);
+    HirExprKind::Call {
+        binding: HirCallBinding::Function,
+        callee: "$contract_i64".into(),
+        args: vec![lit(HirExprKind::Int(code), Type::I64, span), lhs, rhs],
+    }
 }
 
 #[inline(never)]

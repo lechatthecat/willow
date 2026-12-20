@@ -878,24 +878,35 @@ fn lower_function(
     let return_type = ctx.normalize(&f.return_type);
     // Contract expressions are outside the statement body resolved below.
     ctx.deferred_callees.skipped = true;
+    ctx.in_contract = true;
     let requires = f
         .requires
         .iter()
-        .map(|e| lower_expr(e, &mut ctx).map(contract_expression))
+        .map(|e| lower_expr(e, &mut ctx))
         .collect::<Result<Vec<_>, _>>()?;
     let ensures = if f.ensures.is_empty() {
         Vec::new()
     } else {
         ctx.push_scope();
-        ctx.bind("result".into(), return_type.clone());
+        // Resolve the epilogue local lexically, including inside quantifier
+        // loops. A predicate binder named result can still shadow it.
+        ctx.scopes.insert(
+            "result".into(),
+            Binding {
+                storage: BindingStorage::Stable,
+                ty: return_type.clone(),
+                hir_name: CONTRACT_RESULT.into(),
+            },
+        );
         let clauses = f
             .ensures
             .iter()
-            .map(|e| lower_expr(e, &mut ctx).map(contract_expression))
+            .map(|e| lower_expr(e, &mut ctx))
             .collect::<Result<Vec<_>, _>>()?;
         ctx.pop_scope();
         clauses
     };
+    ctx.in_contract = false;
     ctx.deferred_callees.skipped = false;
     let mut body = lower_block(&f.body, &mut ctx, true)?;
     ctx.deferred_callees
@@ -1089,6 +1100,7 @@ struct LowerCtx<'a, 'unit> {
     /// function, not only across the scopes currently open.
     binds_seen: HashMap<String, usize>,
     next_defer_id: u32,
+    in_contract: bool,
     deferred_callees: defer_stability::Callees,
     current_class: Option<String>,
     /// The receiver class an interface default's copy lowers the opaque
@@ -1113,6 +1125,7 @@ impl<'a, 'unit> LowerCtx<'a, 'unit> {
             namespace_scope_base: 1,
             binds_seen: HashMap::new(),
             next_defer_id: 0,
+            in_contract: false,
             deferred_callees: Default::default(),
             current_class: None,
             receiver: None,
@@ -1889,70 +1902,7 @@ mod tests;
 #[path = "lower_facts_tests.rs"]
 mod facts_tests;
 
-/// Only contract arithmetic uses this internal builtin. It cannot be spelled
-/// by source identifiers and remains an effectful call through optimization.
-fn contract_expression(mut expression: HirExpr) -> HirExpr {
-    expression.visit_mut_preorder(false, |node| {
-        use crate::parser::ast::{BinOp, UnaryOp};
-        let op = match &node.kind {
-            HirExprKind::Binary { op, lhs, .. } if lhs.ty.integer_layout().is_some() => match op {
-                BinOp::Add => Some(0),
-                BinOp::Sub => Some(1),
-                BinOp::Mul => Some(2),
-                BinOp::Div => Some(3),
-                BinOp::Rem => Some(4),
-                BinOp::Pow => Some(5),
-                BinOp::Shl => Some(7),
-                BinOp::Shr => Some(8),
-                _ => None,
-            },
-            HirExprKind::Unary {
-                op: UnaryOp::Neg,
-                operand,
-            } if operand.ty.integer_layout().is_some() => Some(6),
-            ir_variants!(
-                HirExprKind;
-                Int, Float, Bool, StaticArray, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
-                Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
-                StaticCall, ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
-            ) => None,
-        };
-        if let Some(op) = op {
-            let int = |n| HirExpr {
-                kind: HirExprKind::Int(n),
-                ty: crate::semantic::ids::SemanticType::I64,
-                span: node.span,
-            };
-            let old = std::mem::replace(&mut node.kind, HirExprKind::Int(0));
-            let (lhs, rhs) = match old {
-                HirExprKind::Binary { lhs, rhs, .. } => (*lhs, *rhs),
-                HirExprKind::Unary { operand, .. } => {
-                    let mut zero = int(0);
-                    zero.ty = operand.ty.clone();
-                    (*operand, zero)
-                }
-                ir_variants!(
-                    HirExprKind;
-                    Int, Float, Bool, StaticArray, Str, Var, FnRef, Call, Invoke, Print, Array, Index, Ternary,
-                    New, FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall,
-                    ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
-                ) => unreachable!(),
-            };
-            let layout = lhs
-                .ty
-                .integer_layout()
-                .expect("integer contract expression");
-            let op = willow_abi::integer_overflow::encode(op, layout.bits, layout.signed);
-            node.kind = HirExprKind::Call {
-                binding: HirCallBinding::Function,
-                callee: "$contract_i64".into(),
-                args: vec![int(op), lhs, rhs],
-            };
-        }
-        true
-    });
-    expression
-}
+pub(super) const CONTRACT_RESULT: &str = "$contract_result";
 
 impl PartialCheckerTables<'_> {
     fn native_target(&self, id: ExprId) -> Option<String> {

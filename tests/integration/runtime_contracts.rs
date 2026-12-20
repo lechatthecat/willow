@@ -36,6 +36,18 @@ fn run(source: &str, release: bool) -> (String, String, bool) {
 fn contracts_both_modes_recovery_matrix() {
     let cases = [
         (
+            "ensures forall(0,2,|i:i64| result+i>=0)",
+            "return x;",
+            "9223372036854775807",
+            "evaluation",
+        ),
+        (
+            "requires forall(0,x+1,|i:i64| i>=0)",
+            "return x;",
+            "9223372036854775807",
+            "evaluation",
+        ),
+        (
             "ensures result == 0 || 10 / result > 0",
             "return x;",
             "0",
@@ -296,6 +308,35 @@ fn contracts_imports_and_cache_revisions() {
             );
             assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
         }
+    }
+}
+
+#[test]
+fn contracts_quantified_result_uses_lexical_binding() {
+    let source = r#"
+@pure @verified fn bound(n:i64)->i64
+    requires forall(0,n,|i:i64| i>=0)
+    ensures forall(0,n,|i:i64| result>i)
+    ensures result==n { return n; }
+fn nested(n:i64)->i64
+    ensures forall(0,result,|i:i64| exists(i,result,|j:i64| j==result-1))
+    ensures forall(0,2,|result:i64| result<2) {
+    if n==0 { return 0; }
+    return n;
+}
+fn wrong(n:i64)->i64 ensures forall(0,n,|i:i64| result>i) { return n-1; }
+fn main() {
+    println(bound(4));
+    println(nested(0));
+    println(nested(3));
+    defer match recover() { Some(info) => println(info.message), None => {} }
+    println(wrong(4));
+}
+"#;
+    for release in [false, true] {
+        let (out, err, ok) = run(source, release);
+        assert!(ok, "{out}\n{err}");
+        assert_eq!(out, "4\n0\n3\ncontract violation: ensures\n");
     }
 }
 

@@ -2514,9 +2514,11 @@ impl Builder<'_> {
     /// Share the postcondition CFG across all normal returns. Neither clause
     /// trees nor their arithmetic are copied per exit.
     fn contract_epilogue(&mut self, f: &HirFunction) {
+        use super::lower::CONTRACT_RESULT;
+
         let result = (f.return_type != Type::Void).then(|| {
             self.declare_local(
-                "$contract_result".into(),
+                CONTRACT_RESULT.into(),
                 f.return_type.clone(),
                 None,
                 LocalOptions {
@@ -2544,7 +2546,7 @@ impl Builder<'_> {
                 self.blocks[index].0.push(if let Some(local) = result {
                     SourceInst::Assign {
                         local,
-                        name: "$contract_result".into(),
+                        name: CONTRACT_RESULT.into(),
                         value,
                     }
                 } else {
@@ -2555,16 +2557,7 @@ impl Builder<'_> {
         }
         self.switch_to(exit);
         for clause in &f.ensures {
-            let mut clause = clause.clone();
-            clause.visit_mut_preorder(false, |node| {
-                if let HirExprKind::Var(name) = &mut node.kind
-                    && name == "result"
-                {
-                    *name = "$contract_result".into();
-                }
-                true
-            });
-            self.lower_stmt(&contract_check(clause, true));
+            self.lower_stmt(&contract_check(clause.clone(), true));
         }
         self.terminate(SourceTerminator::Return(
             result.map(|local| self.local_expr(local, f.span)),
