@@ -190,12 +190,19 @@ implementation that may mutate or expose data and suggests `FrozenArray` or a
 read-only implementation. Generic interface templates conservatively include
 all their instantiations.
 
-The analysis is conservative: a binding that can receive a read-only array
-stays read-only in that body. Unknown object methods and passing a container
-that holds such an array to an arbitrary function require writable access;
-the checker does not infer a read-only contract for those operations. Storing
-a read-only argument in external object or static fields is rejected. Use an
-explicit mutable-reference parameter when these operations are needed.
+Helpers that only read enum or class elements containing arrays are checked
+using the same interprocedural summaries as receiver methods. This includes
+nested payloads and recursive helpers. Unknown effects still require writable
+access; a read-only summary does not detach aliases returned by a helper.
+
+Storing borrowed mutable data into an external receiver or its containers is
+rejected at the storing operation. External storage includes static fields and
+aliases derived from them. A rejected store does not make earlier or independent
+receiver calls invalid. Copy scalar arrays at the store with `slice(0, len)`;
+mutable referenced elements need their own independent copies. Fresh local
+containers retain contained read-only aliases without making their outer
+storage read-only. A binding that can receive a read-only array remains
+read-only in that body.
 An `@sending` value parameter instead receives exclusive ownership: its caller
 must relinquish every alias, so it can mutate the transferred array. The
 permission follows exclusive ownership of the storage.

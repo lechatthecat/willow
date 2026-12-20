@@ -4700,3 +4700,18 @@ fn array_interface_dispatch_new_module_implementation_invalidates_readers() {
         compare_edit(&mut revision, &path, source, valid);
     }
 }
+
+#[test]
+fn array_aggregate_summaries_retained_edits_match_cold_checks() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let frame = "import std::collections::Array;enum P{Blob(Array<i64>)}fn read(p:P)->i64{match p {P::Blob(xs)=>{BODY}};0} fn total(a:Array<P>)->i64 {read(a[0])} fn main(){}";
+    let mut revision = CheckingRevision::default();
+    for (body, valid) in [
+        ("println(xs.len());", true),
+        ("xs.push(2);", false),
+        ("println(xs.len());", true),
+    ] {
+        compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
+    }
+}

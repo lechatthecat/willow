@@ -258,3 +258,44 @@ fn array_method_effects_example_runtime() {
     assert!(ok, "{out}");
     assert_eq!(out, "12\n");
 }
+
+#[test]
+fn array_aggregate_readers_runtime_and_modules() {
+    let (out, ok) = compile_and_run(include_str!("../../example/array_aggregate_readers.wi"));
+    assert!(ok, "{out}");
+    assert_eq!(out, "3\n");
+    let worker = "import std::collections::Array; pub enum P { Blob(Array<i64>) } pub fn size(p:P)->i64 {match p {P::Blob(xs)=>xs.len()}}";
+    let main = "import std::collections::Array; import worker; fn total(xs:Array<worker::P>)->i64 {let mut n=0;for p in xs {n+=worker::size(p);}n} fn main(){println(total([worker::P::Blob([1,2])]));}";
+    let (out, ok) =
+        compile_temp_project_and_run(&[("worker.wi", worker), ("main.wi", main)], "main.wi");
+    assert!(ok, "{out}");
+    assert_eq!(out, "2\n");
+    let worker = "import std::collections::Array; pub enum P { Blob(Array<i64>) } pub fn size(p:P)->i64 {match p {P::Blob(xs)=>{xs.push(9);}};0}";
+    let error =
+        compile_temp_project_error_stderr(&[("worker.wi", worker), ("main.wi", main)], "main.wi");
+    assert!(error.contains("read-only"), "{error}");
+}
+
+#[test]
+fn array_aggregate_static_store_rejection_and_copy_execution() {
+    for body in [
+        "Global::rows.push(xs);",
+        "let rows=Global::rows;rows.push(xs);",
+        "Global::rows[0]=xs;",
+        "Global::rows.fill(xs);",
+        "Global::rows.insert(0,xs);",
+    ] {
+        let source = format!(
+            "import std::collections::Array;class Global{{pub static mut rows:Array<Array<i64>>=[[0]];}}fn store(xs:Array<i64>){{{body}}}fn main(){{store([1]);}}"
+        );
+        let error = compile_error_stderr(&source);
+        assert!(
+            error.contains("E2408") && error.contains("writable storage"),
+            "{error}"
+        );
+    }
+    let source = "import std::collections::Array;class Global{pub static mut rows:Array<Array<i64>>=[[0]];}fn store(xs:Array<i64>){Global::rows.push(xs.slice(0,xs.len()));let rows=Global::rows;rows[0]=xs.slice(0,xs.len());Global::rows.fill(xs.slice(0,xs.len()));Global::rows.insert(0,xs.slice(0,xs.len()));}fn main(){let xs=[1];store(xs);Global::rows[0][0]=7;Global::rows[1][0]=9;println(xs[0]);println(Global::rows[0][0]);println(Global::rows[1][0]);}";
+    let (out, ok) = compile_and_run(source);
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n7\n9\n");
+}

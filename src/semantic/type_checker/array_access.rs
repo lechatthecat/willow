@@ -13,6 +13,8 @@ enum Key {
     BindingContents(Span),
     CallInputs(Span),
     CallContents(Span),
+    Field(usize),
+    FieldContents(usize),
 }
 
 /// Why an operation needs a capability. Keep this on requirements, not graph
@@ -75,8 +77,8 @@ impl AccessReason {
             ),
             Self::Store => (
                 "cannot expose a read-only array argument through writable storage",
-                "this assignment makes array data available through writable storage".to_owned(),
-                "store data independent of the input, including any referenced elements; storing an alias does not make the input writable",
+                "this operation makes array data available through writable storage".to_owned(),
+                "copy data at the storing call (for scalar arrays, use `slice(0, len)`); referenced mutable elements also require independent copies",
             ),
             Self::Transfer => (
                 "cannot transfer a read-only array argument into writable ownership",
@@ -101,11 +103,16 @@ impl AccessReason {
 struct Node {
     users: Vec<usize>,
     origin: Option<Span>,
+    external: bool,
+    external_users: Vec<usize>,
 }
 
 #[derive(Default)]
 pub(super) struct Access {
     active: bool,
+    stores: Vec<(ExprId, ExprId, Span)>,
+    constructor_fields: HashMap<Span, HashMap<String, usize>>,
+    next_field_slot: usize,
     nodes: Vec<Node>,
     keys: HashMap<Key, usize>,
     required: Vec<(usize, Span, AccessReason)>,
@@ -125,6 +132,12 @@ impl Access {
     pub(super) fn transferred(&mut self, binding: Span) {
         let id = self.node(Key::Binding(binding));
         self.nodes[id].origin = None;
+        self.nodes[id].external = false;
+    }
+
+    pub(super) fn storage_implementation_input(&mut self, binding: Span) {
+        let id = self.node(Key::Binding(binding));
+        self.nodes[id].origin = None;
     }
 
     fn node(&mut self, key: Key) -> usize {
@@ -139,6 +152,21 @@ impl Access {
         let from = self.node(from);
         let to = self.node(to);
         self.nodes[from].users.push(to);
+        self.nodes[from].external_users.push(to);
+    }
+
+    // Read-only contents constraints can run backward through aliases, but
+    // containment never makes a fresh outer owner externally reachable.
+    fn capability_edge(&mut self, from: Key, to: Key) {
+        let from = self.node(from);
+        let to = self.node(to);
+        self.nodes[from].users.push(to);
+    }
+
+    fn external_edge(&mut self, from: Key, to: Key) {
+        let from = self.node(from);
+        let to = self.node(to);
+        self.nodes[from].external_users.push(to);
     }
 
     pub(super) fn store(&mut self, value: ExprId, target: ExprId) {
@@ -149,13 +177,57 @@ impl Access {
         self.edge(Key::Contents(value), Key::Contents(target));
     }
 
+    pub(super) fn write_storage(&mut self, value: ExprId, target: ExprId, span: Span) {
+        if !self.active {
+            return;
+        }
+        self.external_edge(Key::Value(value), Key::Contents(target));
+        self.external_edge(Key::Contents(value), Key::Contents(target));
+        self.stores.push((value, target, span));
+    }
+
+    fn field_slot(&mut self, owner: Span, field: &str) -> usize {
+        let fields = self.constructor_fields.entry(owner).or_default();
+        if let Some(&slot) = fields.get(field) {
+            return slot;
+        }
+        let slot = self.next_field_slot;
+        self.next_field_slot += 1;
+        fields.insert(field.to_owned(), slot);
+        slot
+    }
+
+    pub(super) fn initialize_field(&mut self, owner: Span, field: &str, value: ExprId) {
+        if !self.active {
+            return;
+        }
+        let slot = self.field_slot(owner, field);
+        self.edge(Key::Value(value), Key::Field(slot));
+        self.edge(Key::Contents(value), Key::FieldContents(slot));
+        self.capability_edge(Key::FieldContents(slot), Key::Contents(value));
+    }
+
+    fn read_initialized_field(&mut self, owner: Span, field: &str, value: ExprId) -> bool {
+        let Some(&slot) = self
+            .constructor_fields
+            .get(&owner)
+            .and_then(|fields| fields.get(field))
+        else {
+            return false;
+        };
+        self.edge(Key::Field(slot), Key::Value(value));
+        self.edge(Key::FieldContents(slot), Key::Contents(value));
+        self.capability_edge(Key::Contents(value), Key::FieldContents(slot));
+        true
+    }
+
     pub(super) fn bind(&mut self, value: ExprId, binding: Span) {
         if !self.active {
             return;
         }
         self.edge(Key::Value(value), Key::Binding(binding));
         self.edge(Key::Contents(value), Key::BindingContents(binding));
-        self.edge(Key::BindingContents(binding), Key::Contents(value));
+        self.capability_edge(Key::BindingContents(binding), Key::Contents(value));
     }
 
     pub(super) fn extract(&mut self, value: ExprId, binding: Span) {
@@ -172,7 +244,7 @@ impl Access {
         }
         self.edge(Key::Binding(binding), Key::Value(value));
         self.edge(Key::BindingContents(binding), Key::Contents(value));
-        self.edge(Key::Contents(value), Key::BindingContents(binding));
+        self.capability_edge(Key::Contents(value), Key::BindingContents(binding));
     }
 
     pub(super) fn require_access(&mut self, value: ExprId, span: Span, reason: AccessReason) {
@@ -195,7 +267,7 @@ impl Access {
     fn alias(&mut self, from: ExprId, to: ExprId) {
         self.edge(Key::Value(from), Key::Value(to));
         self.edge(Key::Contents(from), Key::Contents(to));
-        self.edge(Key::Contents(to), Key::Contents(from));
+        self.capability_edge(Key::Contents(to), Key::Contents(from));
     }
 
     fn project(&mut self, from: ExprId, to: ExprId) {
@@ -205,6 +277,31 @@ impl Access {
     }
 
     fn solve(mut self) -> Vec<(Span, Span, AccessReason)> {
+        let mut external: std::collections::VecDeque<_> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(id, n)| n.external.then_some(id))
+            .collect();
+        while let Some(id) = external.pop_front() {
+            for i in 0..self.nodes[id].external_users.len() {
+                #[cfg(test)]
+                EXTERNAL_EDGE_VISITS.with(|count| count.set(count.get() + 1));
+                let user = self.nodes[id].external_users[i];
+                if !self.nodes[user].external {
+                    self.nodes[user].external = true;
+                    external.push_back(user);
+                }
+            }
+        }
+        for (value, target, span) in std::mem::take(&mut self.stores) {
+            let target_node = self.node(Key::Value(target));
+            if self.nodes[target_node].external {
+                self.require_deep_access(value, span, AccessReason::Store);
+            } else {
+                self.store(value, target);
+            }
+        }
         let mut queue: std::collections::VecDeque<_> = self
             .nodes
             .iter()
@@ -238,6 +335,13 @@ impl Access {
 
 impl TypeChecker {
     pub(super) fn record_array_parameter(&mut self, name: &str, info: &VarInfo) {
+        if info.is_param && !(name == "self" && self.local.in_constructor) {
+            let id = self
+                .local
+                .array_access
+                .node(Key::Binding(info.declaration_span));
+            self.local.array_access.nodes[id].external = true;
+        }
         if name != "self" && info.is_param && !info.mutable && array_element(&info.ty).is_some() {
             self.local.array_access.active = true;
             let id = self
@@ -282,11 +386,14 @@ impl TypeChecker {
             ExprKind::New { data } => Some(&data.args),
             _ => None,
         };
+        let summary_reads = self
+            .array_expression_effect(expr)
+            .is_some_and(|e| !e.unknown && e.write.is_none());
         if let Some(args) = args {
             self.record_array_arguments(
                 &mut access,
                 args,
-                array_method || initializer.is_some(),
+                array_method || initializer.is_some() || summary_reads,
                 expr.span(),
             );
             self.record_array_replacements(&mut access, args, expr.span());
@@ -299,6 +406,64 @@ impl TypeChecker {
         self.record_array_arguments(&mut access, args, false, span);
         self.record_array_replacements(&mut access, args, span);
         self.local.array_access = access;
+    }
+
+    fn array_expression_effect(
+        &self,
+        expr: &Expr,
+    ) -> Option<&crate::semantic::array_method_effects::Effect> {
+        let span = match &expr.kind {
+            ExprKind::Call { data } if self.symbols.lookup_var(&data.callee).is_none() => {
+                self.symbols.lookup_func(&data.callee)?.declaration_span
+            }
+            ExprKind::StaticCall { data } => {
+                if let Some(f) = self.symbols.lookup_module_func(&data.class, &data.method) {
+                    f.declaration_span
+                } else {
+                    let owner = self.resolve_static_call_class_quiet(&data.class)?;
+                    self.lookup_method_in_hierarchy(&owner, &data.method)?
+                        .1
+                        .declaration_span
+                }
+            }
+            ExprKind::MethodCall { data } => {
+                let ty = self.expr_types.get(&data.object.id())?;
+                let (Type::Named(owner) | Type::Generic(owner, _)) = ty else {
+                    return None;
+                };
+                if let Some(interface) = self.symbols.lookup_interface(owner) {
+                    interface
+                        .methods
+                        .get(data.method.as_str())?
+                        .declaration_span
+                } else {
+                    self.lookup_method_in_hierarchy(owner, &data.method)?
+                        .1
+                        .declaration_span
+                }
+            }
+            _ => return None,
+        };
+        self.array_call_effect(span)
+    }
+
+    fn array_call_effect(
+        &self,
+        span: Span,
+    ) -> Option<&crate::semantic::array_method_effects::Effect> {
+        let writes = self.field_writes.as_ref()?;
+        writes.array_methods_used.set(true);
+        let effect = writes.array_methods.get(&span);
+        if self.symbols.journal.is_active() {
+            self.symbols.journal.read(
+                precheck_journal::Key::new(
+                    "array_method",
+                    Some(crate::compiler_db::syntax::artifact(span).expect("call dependency")),
+                ),
+                serde_json::to_value(effect).expect("call effect"),
+            );
+        }
+        effect
     }
 
     fn record_array_arguments(
@@ -424,14 +589,30 @@ impl TypeChecker {
                     access.read(expr.id(), info.declaration_span);
                 }
             }
+            ExprKind::StaticField { .. } => {
+                // Static storage outlives this call. Seed its value here so
+                // aliases, fields and indexed projections share the existing
+                // external-store check without tainting unrelated calls.
+                let node = access.node(result);
+                access.nodes[node].external = true;
+            }
             ExprKind::Index { array, .. } => {
                 if aliases {
                     access.project(array.id(), expr.id());
                 }
             }
-            ExprKind::FieldAccess { object, .. } => {
+            ExprKind::FieldAccess { object, field, .. } => {
                 if aliases {
-                    access.project(object.id(), expr.id());
+                    if self.local.in_constructor
+                        && matches!(&object.kind, ExprKind::Var {name} if name=="self")
+                        && let Some(info) = self.symbols.lookup_var("self")
+                    {
+                        if !access.read_initialized_field(info.declaration_span, field, expr.id()) {
+                            access.project(object.id(), expr.id());
+                        }
+                    } else {
+                        access.project(object.id(), expr.id());
+                    }
                 }
             }
             ExprKind::TryPropagate { expr } => inputs.push(expr.id()),
@@ -573,36 +754,7 @@ impl TypeChecker {
                     _ => false,
                 }
             });
-        let method_effect = receiver.and_then(|ty| {
-            let (Type::Named(class) | Type::Generic(class, _)) = ty else {
-                return None;
-            };
-            let method_span = if let Some(interface) = self.symbols.lookup_interface(class) {
-                interface
-                    .methods
-                    .get(data.method.as_str())?
-                    .declaration_span
-            } else {
-                self.lookup_method_in_hierarchy(class, &data.method)?
-                    .1
-                    .declaration_span
-            };
-            self.field_writes.as_ref()?.array_methods_used.set(true);
-            let effect = self.field_writes.as_ref()?.array_methods.get(&method_span);
-            if self.symbols.journal.is_active() {
-                self.symbols.journal.read(
-                    precheck_journal::Key::new(
-                        "array_method",
-                        Some(
-                            crate::compiler_db::syntax::artifact(method_span)
-                                .expect("method dependency"),
-                        ),
-                    ),
-                    serde_json::to_value(effect).expect("method effect"),
-                );
-            }
-            effect
-        });
+        let method_effect = self.array_expression_effect(expr);
         let read = method_effect.is_some_and(|effect| !effect.unknown && effect.write.is_none())
             || reader_builtin
             || array.is_some()
@@ -679,14 +831,19 @@ impl TypeChecker {
             for arg in &data.args {
                 // Array parameters enforce their own read-only contract. A
                 // rejected body must not taint its receiver at every caller.
-                if method_effect.is_none()
+                if array.is_some()
+                    || method_effect.is_none()
                     || self
                         .expr_types
                         .get(&arg.expr.id())
                         .and_then(array_element)
                         .is_none()
                 {
-                    access.store(arg.expr.id(), data.object.id());
+                    if array.is_some() {
+                        access.write_storage(arg.expr.id(), data.object.id(), expr.span());
+                    } else {
+                        access.require_deep_access(arg.expr.id(), expr.span(), AccessReason::Store);
+                    }
                 }
             }
         }
@@ -706,6 +863,7 @@ impl TypeChecker {
 #[cfg(test)]
 thread_local! {
     static EDGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXTERNAL_EDGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

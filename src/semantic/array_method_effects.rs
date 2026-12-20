@@ -4,6 +4,7 @@ use crate::diagnostics::Span;
 use crate::parser::ast::*;
 use crate::parser::iter::{AstEvent, AstWalk};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Effect {
@@ -11,12 +12,54 @@ pub(crate) struct Effect {
     pub implementation: Option<String>,
     pub write: Option<(String, Span)>,
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Raw {
     effect: Effect,
     calls: Vec<(Option<String>, String)>,
     assignments: std::collections::HashSet<String>,
+    receivers: Vec<(Arc<Receiver>, String)>,
 }
+impl PartialEq for Raw {
+    fn eq(&self, other: &Self) -> bool {
+        if self.effect != other.effect
+            || self.calls != other.calls
+            || self.assignments != other.assignments
+            || self.receivers.len() != other.receivers.len()
+        {
+            return false;
+        }
+        let mut pending = Vec::new();
+        for ((a, am), (b, bm)) in self.receivers.iter().zip(&other.receivers) {
+            if am != bm {
+                return false;
+            }
+            pending.push((a, b));
+        }
+        let mut seen = std::collections::HashSet::new();
+        while let Some((a, b)) = pending.pop() {
+            if !seen.insert((Arc::as_ptr(a), Arc::as_ptr(b))) {
+                continue;
+            }
+            match (a.as_ref(), b.as_ref()) {
+                (Receiver::Parameter(a), Receiver::Parameter(b)) if a == b => {}
+                (Receiver::Declared(a), Receiver::Declared(b)) if a == b => {}
+                (Receiver::Element(a), Receiver::Element(b)) => pending.push((a, b)),
+                (Receiver::Field(a, af), Receiver::Field(b, bf)) if af == bf => {
+                    pending.push((a, b))
+                }
+                (Receiver::Payload(a, av, ai), Receiver::Payload(b, bv, bi))
+                    if av == bv && ai == bi =>
+                {
+                    pending.push((a, b))
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+impl Eq for Raw {}
+
 impl Raw {
     pub(crate) fn collect(body: &Block) -> Self {
         let mut raw = Self::default();
@@ -27,6 +70,7 @@ impl Raw {
             ("super".to_owned(), Some("super")),
         ]);
         let mut initializers = Vec::new();
+        let receiver_types = receiver_paths(body);
         for event in AstWalk::new(AstEvent::Block(body)) {
             match event {
                 AstEvent::EnterScope => aliases.push(),
@@ -62,10 +106,15 @@ impl Raw {
                 AstEvent::Expr(expr) => match &expr.kind {
                     ExprKind::MethodCall { data } => {
                         if data.spawn.is_some()
-                            || data
-                                .args
-                                .iter()
-                                .any(|a| !matches!(a.mode, CallArgMode::Value))
+                            || data.args.iter().any(|a| {
+                                matches!(
+                                    a.mode,
+                                    CallArgMode::Reference {
+                                        mut_span: Some(_),
+                                        ..
+                                    }
+                                )
+                            })
                         {
                             raw.effect.unknown = true;
                         }
@@ -77,19 +126,30 @@ impl Raw {
                                     Some(receiver.to_owned()),
                                     data.method.as_str().to_owned(),
                                 ));
+                            } else if let Some(path) = receiver_types.get(&data.object.id()) {
+                                raw.receivers
+                                    .push((path.clone(), data.method.as_str().to_owned()));
                             } else {
                                 raw.effect.unknown = true;
                             }
+                        } else if let Some(path) = receiver_types.get(&data.object.id()) {
+                            raw.receivers
+                                .push((path.clone(), data.method.as_str().to_owned()));
                         } else {
                             raw.effect.unknown = true;
                         }
                     }
                     ExprKind::Call { data } => {
                         if data.spawn.is_some()
-                            || data
-                                .args
-                                .iter()
-                                .any(|a| !matches!(a.mode, CallArgMode::Value))
+                            || data.args.iter().any(|a| {
+                                matches!(
+                                    a.mode,
+                                    CallArgMode::Reference {
+                                        mut_span: Some(_),
+                                        ..
+                                    }
+                                )
+                            })
                         {
                             raw.effect.unknown = true;
                         }
@@ -99,10 +159,15 @@ impl Raw {
                     }
                     ExprKind::StaticCall { data } => {
                         raw.effect.unknown |= data.spawn.is_some()
-                            || data
-                                .args
-                                .iter()
-                                .any(|a| !matches!(a.mode, CallArgMode::Value));
+                            || data.args.iter().any(|a| {
+                                matches!(
+                                    a.mode,
+                                    CallArgMode::Reference {
+                                        mut_span: Some(_),
+                                        ..
+                                    }
+                                )
+                            });
                         raw.calls
                             .push((None, format!("{}::{}", data.class, data.method)));
                     }
@@ -128,6 +193,240 @@ impl Raw {
             .iter()
             .any(|(receiver, name)| receiver.is_none() && bindings.contains(name.as_str()));
         raw
+    }
+}
+
+// Symbolic receiver paths survive body offloading; declaration lookup happens
+// in the shared workspace summary, never by guessing from a method spelling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Receiver {
+    Parameter(String),
+    Declared(Type),
+    Field(Arc<Receiver>, String),
+    Element(Arc<Receiver>),
+    Payload(Arc<Receiver>, String, usize),
+}
+fn receiver_paths(body: &Block) -> HashMap<ExprId, Arc<Receiver>> {
+    let mut scopes = super::scopes::Scopes::with_frame([]);
+    let mut values = HashMap::new();
+    let mut patterns = HashMap::new();
+    let mut bindings = HashMap::new();
+    let assigned = reassigned_bindings(body);
+    fn path(
+        expr: &Expr,
+        scopes: &super::scopes::Scopes<Option<Arc<Receiver>>>,
+        values: &mut HashMap<ExprId, Option<Arc<Receiver>>>,
+    ) -> Option<Arc<Receiver>> {
+        if let Some(p) = values.get(&expr.id()) {
+            return p.clone();
+        }
+        let result = (|| match &expr.kind {
+            ExprKind::Var { name } => scopes
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| Some(Arc::new(Receiver::Parameter(name.clone())))),
+            ExprKind::FieldAccess { object, field, .. } => Some(Arc::new(Receiver::Field(
+                path(object, scopes, values)?,
+                field.clone(),
+            ))),
+            ExprKind::Index { array, .. } => {
+                Some(Arc::new(Receiver::Element(path(array, scopes, values)?)))
+            }
+            ExprKind::MethodCall { data }
+                if matches!(data.method.as_str(), "unwrap" | "expect") =>
+            {
+                Some(Arc::new(Receiver::Element(path(
+                    &data.object,
+                    scopes,
+                    values,
+                )?)))
+            }
+            _ => None,
+        })();
+        values.insert(expr.id(), result.clone());
+        result
+    }
+    for event in AstWalk::new(AstEvent::Block(body)) {
+        match event {
+            AstEvent::EnterScope => scopes.push(),
+            AstEvent::ExitScope => scopes.pop(),
+            AstEvent::Bind(name) => scopes.insert(name.to_owned(), bindings.remove(name)),
+            AstEvent::Stmt(Stmt::For(s)) => {
+                if let Some(p) = path(&s.iterable, &scopes, &mut values) {
+                    bindings.insert(s.name.clone(), Arc::new(Receiver::Element(p)));
+                }
+            }
+            AstEvent::ExitStmt(Stmt::Let(s)) => {
+                let p = if assigned.contains(&s.span) {
+                    None
+                } else {
+                    values.get(&s.init.id()).cloned().flatten()
+                };
+                scopes.insert(s.name.clone(), p);
+            }
+            AstEvent::Expr(e) => {
+                path(e, &scopes, &mut values);
+                if let ExprKind::Match { data } = &e.kind
+                    && let Some(p) = path(&data.scrutinee, &scopes, &mut values)
+                {
+                    for arm in &data.arms {
+                        patterns.insert(arm.pattern.id(), p.clone());
+                    }
+                }
+            }
+            AstEvent::Pattern(p) => {
+                let parent = patterns.remove(&p.id());
+                match p {
+                    Pattern::Binding { name, .. } => {
+                        if let Some(p) = parent {
+                            bindings.insert(name.clone(), p);
+                        }
+                    }
+                    Pattern::EnumVariantTuple {
+                        enum_name,
+                        variant,
+                        fields,
+                        ..
+                    } => {
+                        let parent = parent.or_else(|| {
+                            (!enum_name.is_empty()).then(|| {
+                                Arc::new(Receiver::Declared(Type::Named(enum_name.clone())))
+                            })
+                        });
+                        if let Some(p) = parent {
+                            for (index, child) in fields.iter().enumerate() {
+                                patterns.insert(
+                                    child.id(),
+                                    Arc::new(Receiver::Payload(p.clone(), variant.clone(), index)),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    values
+        .into_iter()
+        .filter_map(|(id, p)| p.map(|p| (id, p)))
+        .collect()
+}
+fn builtin_reader(ty: &Type, method: &str) -> bool {
+    use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
+    builtin_types::resolve(ty).is_some_and(|r| match r.id {
+        B::Array | B::FrozenArray => matches!(
+            method,
+            "len" | "is_empty" | "index_of" | "contains" | "content_equals"
+        ),
+        B::Option => matches!(method, "is_some" | "is_none" | "unwrap" | "expect"),
+        B::Result => matches!(
+            method,
+            "is_ok" | "is_err" | "unwrap" | "unwrap_err" | "expect"
+        ),
+        _ => false,
+    })
+}
+struct ReceiverResolver<'a> {
+    params: HashMap<&'a str, &'a Type>,
+    cache: HashMap<usize, Option<Type>>,
+    file: crate::diagnostics::FileId,
+    classes: &'a [&'a ClassDecl],
+    class_names: &'a DeclNames<'a>,
+    enums: &'a [&'a EnumDecl],
+    enum_names: &'a DeclNames<'a>,
+    fields: &'a HashMap<(usize, &'a str), &'a FieldDecl>,
+    variants: &'a HashMap<(usize, &'a str), &'a Vec<Type>>,
+}
+impl ReceiverResolver<'_> {
+    fn builtin_reader(&self, ty: &Type, method: &str) -> bool {
+        let declared = match ty {
+            Type::Named(n) | Type::Generic(n, _) => {
+                self.class_names
+                    .lookup(self.file, n)
+                    .is_some_and(|id| self.classes[id].abi_storage.is_none())
+                    || self.enum_names.lookup(self.file, n).is_some()
+            }
+            _ => false,
+        };
+        !declared && builtin_reader(ty, method)
+    }
+
+    fn resolve(&mut self, receiver: &Arc<Receiver>) -> Option<Type> {
+        let key = Arc::as_ptr(receiver) as usize;
+        if let Some(ty) = self.cache.get(&key) {
+            return ty.clone();
+        }
+        #[cfg(test)]
+        RECEIVER_RESOLUTIONS.with(|count| count.set(count.get() + 1));
+        let result = (|| match receiver.as_ref() {
+            Receiver::Parameter(n) => self.params.get(n.as_str()).map(|ty| (*ty).clone()),
+            Receiver::Declared(ty) => Some(ty.clone()),
+            Receiver::Element(p) => {
+                let ty = self.resolve(p)?;
+                match &ty {
+                    Type::Generic(_, args) => {
+                        use super::builtin_types::{self, BuiltinTypeId as B};
+                        match builtin_types::resolve(&ty).map(|r| r.id) {
+                            Some(B::Array | B::FrozenArray | B::Option | B::Result) => {
+                                args.first().cloned()
+                            }
+                            Some(B::Map | B::FrozenMap) => args.get(1).cloned(),
+                            _ => None,
+                        }
+                    }
+                    Type::Array(t) | Type::FixedArray(t, _) => Some((**t).clone()),
+                    _ => None,
+                }
+            }
+            Receiver::Field(p, field) => {
+                let ty = self.resolve(p)?;
+                let (name, args) = match &ty {
+                    Type::Named(n) => (n, &[][..]),
+                    Type::Generic(n, a) => (n, a.as_slice()),
+                    _ => return None,
+                };
+                let class_id = self.class_names.lookup(self.file, name)?;
+                let class = self.classes[class_id];
+                let field = self.fields.get(&(class_id, field.as_str()))?;
+                let substitutions = class
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
+                Some(super::symbols::substitute_type(&field.ty, &substitutions))
+            }
+            Receiver::Payload(p, variant, index) => {
+                let ty = self.resolve(p)?;
+                let (name, args) = match &ty {
+                    Type::Named(n) => (n, &[][..]),
+                    Type::Generic(n, a) => (n, a.as_slice()),
+                    _ => return None,
+                };
+                if self.enum_names.lookup(self.file, name).is_none()
+                    && matches!(name.as_str(), "Option" | "Result")
+                {
+                    return args.get(if variant == "Err" { 1 } else { 0 }).cloned();
+                }
+                let enum_id = self.enum_names.lookup(self.file, name)?;
+                let en = self.enums[enum_id];
+                let payload = self
+                    .variants
+                    .get(&(enum_id, variant.as_str()))?
+                    .get(*index)?;
+                let substitutions = en
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
+                Some(super::symbols::substitute_type(payload, &substitutions))
+            }
+        })();
+        self.cache.insert(key, result.clone());
+        result
     }
 }
 
@@ -175,11 +474,22 @@ pub(crate) fn solve_with_dependencies<'a>(
         facts
     }
 }
-fn solve_counted<'a>(
+struct Declarations<'a> {
+    classes: Vec<&'a ClassDecl>,
+    interfaces: Vec<&'a InterfaceDecl>,
+    functions: Vec<&'a FunctionDecl>,
+    enums: Vec<&'a EnumDecl>,
+    enum_names: DeclNames<'a>,
+    fields: HashMap<(usize, &'a str), &'a FieldDecl>,
+    variants: HashMap<(usize, &'a str), &'a Vec<Type>>,
+    class_names: DeclNames<'a>,
+    interface_names: DeclNames<'a>,
+    function_names: DeclNames<'a>,
+}
+fn declarations<'a>(
     programs: &[(&'a str, &'a Program)],
-    stored: &HashMap<BodyId, Raw>,
     dependencies: Option<&'a crate::compiler_db::dependencies::ModuleDependencies>,
-) -> (HashMap<Span, Effect>, Measurements) {
+) -> Declarations<'a> {
     let classes: Vec<_> = programs
         .iter()
         .flat_map(|(_, p)| super::field_writes::classes(p))
@@ -240,6 +550,69 @@ fn solve_counted<'a>(
             }
         }
     }
+    let enums: Vec<_> = programs
+        .iter()
+        .flat_map(|(_, p)| {
+            p.items
+                .iter()
+                .filter_map(|i| if let Item::Enum(e) = i { Some(e) } else { None })
+        })
+        .collect();
+    let mut enum_names = DeclNames::new(enums.iter().map(|e| (e.span.file_id, e.name.as_str())));
+    enum_names.dependencies = dependencies;
+    for (namespace, p) in programs {
+        enum_names.add_imports(p);
+        for item in &p.items {
+            if let Item::Enum(e) = item {
+                let id = enum_names.local(e.span.file_id, &e.name).expect("enum");
+                enum_names.qualify(namespace, &e.name, id);
+            }
+        }
+    }
+    let fields = classes
+        .iter()
+        .enumerate()
+        .flat_map(|(id, c)| c.fields.iter().map(move |f| ((id, f.name.as_str()), f)))
+        .collect();
+    let variants = enums
+        .iter()
+        .enumerate()
+        .flat_map(|(id, e)| {
+            e.variants
+                .iter()
+                .map(move |v| ((id, v.name.as_str()), &v.payload))
+        })
+        .collect();
+    Declarations {
+        classes,
+        interfaces,
+        functions,
+        enums,
+        enum_names,
+        fields,
+        variants,
+        class_names,
+        interface_names,
+        function_names,
+    }
+}
+fn solve_counted<'a>(
+    programs: &[(&'a str, &'a Program)],
+    stored: &HashMap<BodyId, Raw>,
+    dependencies: Option<&'a crate::compiler_db::dependencies::ModuleDependencies>,
+) -> (HashMap<Span, Effect>, Measurements) {
+    let Declarations {
+        classes,
+        interfaces,
+        functions,
+        enums,
+        enum_names,
+        fields,
+        variants,
+        class_names,
+        interface_names,
+        function_names,
+    } = declarations(programs, dependencies);
     let mut hierarchy = Dispatch::default();
     let mut methods = HashMap::new();
     let mut entries = Vec::new();
@@ -275,14 +648,58 @@ fn solve_counted<'a>(
             .cloned()
             .unwrap_or_else(|| Raw::collect(body));
         let mut effect = raw.effect;
+        let mut resolver = ReceiverResolver {
+            params: params.iter().map(|p| (p.name.as_str(), &p.ty)).collect(),
+            cache: HashMap::new(),
+            file: span.file_id,
+            classes: &classes,
+            class_names: &class_names,
+            enums: &enums,
+            enum_names: &enum_names,
+            fields: &fields,
+            variants: &variants,
+        };
+        for (receiver, method) in &raw.receivers {
+            let ty = resolver.resolve(receiver);
+            let owner = ty.as_ref().and_then(|ty| match ty {
+                Type::Named(n) | Type::Generic(n, _) => class_names
+                    .lookup(span.file_id, n)
+                    .map(|id| id.to_string())
+                    .or_else(|| {
+                        interface_names
+                            .lookup(span.file_id, n)
+                            .map(|id| (classes.len() + id).to_string())
+                    }),
+                _ => None,
+            });
+            let builtin_read = ty
+                .as_ref()
+                .is_some_and(|ty| resolver.builtin_reader(ty, method));
+            if builtin_read {
+                // A user declaration with the same spelling is not a builtin.
+            } else if let Some(owner) = owner {
+                let family = family_node(
+                    (&owner, method, false),
+                    &mut hierarchy,
+                    &methods,
+                    &mut families,
+                    &mut facts,
+                    &mut reverse,
+                );
+                reverse[family].push(caller);
+            } else {
+                effect.unknown = true;
+            }
+        }
         effect.unknown |=
             exposes_storage(result_type, span.file_id, &class_names, &interface_names);
         effect.unknown |= functions
             .get(caller)
             .is_some_and(|f| f.rust_bridge.is_some());
         effect.unknown |= params.iter().any(|p| {
-            matches!(p.mode, ParamMode::Reference { mutable: true, .. })
-                && raw.assignments.contains(&p.name)
+            p.sending
+                || matches!(p.mode, ParamMode::Reference { mutable: true, .. })
+                    && raw.assignments.contains(&p.name)
         });
         let parameter_names: std::collections::HashSet<_> =
             params.iter().map(|p| p.name.as_str()).collect();
@@ -314,6 +731,9 @@ fn solve_counted<'a>(
                 effect.unknown = true;
             } else if let Some(callee) = function_names.lookup(span.file_id, &name) {
                 reverse[callee].push(caller);
+            } else if matches!(name.as_str(), "print" | "println" | "eprintln") {
+                // Intrinsic formatting reads its arguments. A user declaration
+                // or shadowing callable was resolved above.
             } else if let Some((owner, method)) = name.rsplit_once("::") {
                 if let Some(class) = class_names.lookup(span.file_id, owner) {
                     let family = family_node(
@@ -624,8 +1044,96 @@ fn family_node(
 }
 
 #[cfg(test)]
+thread_local! { static RECEIVER_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn array_aggregate_receiver_resolution_scales() {
+        for n in [16, 64, 256] {
+            let mut source = String::from(
+                "import std::collections::Array; enum P { Blob(Array<i64>) } fn read(p:P)->i64 {match p {P::Blob(xs)=>{",
+            );
+            source.push_str("let a0=xs;");
+            for i in 1..n {
+                source.push_str(&format!("let a{i}=a{};", i - 1));
+            }
+            for i in 0..n {
+                source.push_str(&format!("a{i}.len();"));
+            }
+            source.push_str("}};0}");
+            let (program, errors) =
+                crate::parser::Parser::new(crate::lexer::Lexer::new(&source).tokenize().unwrap())
+                    .parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            RECEIVER_RESOLUTIONS.with(|c| c.set(0));
+            let effects = solve(&[("", &program)], &HashMap::new());
+            let Item::Function(f) = program.items.last().unwrap() else {
+                panic!("function")
+            };
+            assert!(!effects[&f.span].unknown);
+            let count = RECEIVER_RESOLUTIONS.with(|c| c.get());
+            assert!(count <= n + 3, "{n}: {count}");
+            assert_eq!(Raw::collect(&f.body), Raw::collect(&f.body));
+            eprintln!("aggregate_aliases={n} receiver_resolutions={count}");
+            let mut source = String::from("import std::collections::Array;");
+            for i in 0..n {
+                source.push_str(&format!("class C{i}{{pub next:C{};}}", i + 1));
+            }
+            source.push_str(&format!(
+                "class C{n}{{pub xs:Array<i64>;}}fn read(p:C0)->i64{{let leaf=p{};",
+                ".next".repeat(n)
+            ));
+            for _ in 0..n {
+                source.push_str("leaf.xs.len();");
+            }
+            source.push_str("0}");
+            let (program, errors) =
+                crate::parser::Parser::new(crate::lexer::Lexer::new(&source).tokenize().unwrap())
+                    .parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            RECEIVER_RESOLUTIONS.with(|c| c.set(0));
+            let effects = solve(&[("", &program)], &HashMap::new());
+            let Item::Function(f) = program.items.last().unwrap() else {
+                panic!("function")
+            };
+            assert!(!effects[&f.span].unknown);
+            let count = RECEIVER_RESOLUTIONS.with(|c| c.get());
+            assert!(count <= 2 * n + 2, "{n}: {count}");
+            assert_eq!(Raw::collect(&f.body), Raw::collect(&f.body));
+            eprintln!("aggregate_depth_and_fanout={n} receiver_resolutions={count}");
+        }
+    }
     use super::*;
+    #[test]
+    fn array_aggregate_shared_source_spans_keep_field_types_separate() {
+        let source = "class A{pub value:Array<i64>;}class B{pub value:Writer;}class Writer{pub n:i64;pub fn len(self)->i64{self.n=1;self.n}}fn read_a(p:A)->i64{p.value.len()}fn read_b(p:B)->i64{p.value.len()}";
+        let (mut program, errors) =
+            crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap())
+                .parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let Item::Class(a) = &program.items[0] else {
+            panic!("class")
+        };
+        let shared = a.span;
+        let Item::Class(b) = &mut program.items[1] else {
+            panic!("class")
+        };
+        b.span = shared;
+        let facts = solve(&[("", &program)], &HashMap::new());
+        for (index, safe) in [(3, true), (4, false)] {
+            let Item::Function(f) = &program.items[index] else {
+                panic!("function")
+            };
+            let effect = &facts[&f.span];
+            assert_eq!(
+                !effect.unknown && effect.write.is_none(),
+                safe,
+                "{effect:?}"
+            );
+        }
+    }
+
     #[test]
     fn array_interface_dispatch_summary_work_is_linear() {
         for n in [16, 64, 256] {

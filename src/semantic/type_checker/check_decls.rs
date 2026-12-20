@@ -2009,6 +2009,22 @@ impl TypeChecker {
             );
         }
 
+        // Bundled Array storage primitives enforce element capabilities at
+        // each call through StorageFlow. Their implementation parameter is
+        // the stored element, not a second read-only array borrowing boundary.
+        if class
+            .abi_storage
+            .as_ref()
+            .is_some_and(|ty| builtin_types::is(ty, builtin_types::BuiltinTypeId::Array))
+            && let Some(crate::semantic::intrinsics::StorageFlow::StoreArgument(index)) =
+                crate::stdlib_schema::array_storage_flow(&m.name, m.params.len(), m.is_static())
+            && let Some(param) = m.params.get(index)
+        {
+            self.local
+                .array_access
+                .storage_implementation_input(param.span);
+        }
+
         let recursion_errors = self.error_generation;
         self.check_block(&m.body);
         // An open receiver can dispatch to a subclass outside this module.

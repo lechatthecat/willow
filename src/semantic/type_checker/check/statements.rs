@@ -367,6 +367,13 @@ impl TypeChecker {
             && matches!(&s.object.kind, ExprKind::Var { name } if name == "self")
         {
             self.local.array_access.store(s.value.id(), s.object.id());
+            if let Some(info) = self.symbols.lookup_var("self") {
+                self.local.array_access.initialize_field(
+                    info.declaration_span,
+                    &s.field,
+                    s.value.id(),
+                );
+            }
         } else {
             self.local.array_access.require_deep_access(
                 s.value.id(),
@@ -399,7 +406,9 @@ impl TypeChecker {
         self.local
             .array_access
             .require_access(s.array.id(), s.span, AccessReason::ElementWrite);
-        self.local.array_access.store(s.value.id(), s.array.id());
+        self.local
+            .array_access
+            .write_storage(s.value.id(), s.array.id(), s.span);
         self.record_element_write(&s.array, reference_start, false);
         let idx_ty = self.check_expr(&s.index);
         if !matches!(idx_ty, Type::I64) && !Self::contains_error_type(&idx_ty) {

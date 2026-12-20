@@ -244,7 +244,7 @@ fn array_argument_access_fresh_constructor_edges_scale() {
 #[test]
 fn array_argument_access_reason_diagnostics_and_output() {
     use crate::diagnostics::{SourceMap, reporter};
-    let definitions = "class Holder { pub a: Array<i64>; pub fn inspect(self) -> i64 { self.a[0] } pub fn push(self) {} pub static fn inspect_static(h: Holder) {} } class Sink { pub init(self, h: Holder) {} } class Copier { pub fn extend(self, values: Array<i64>) {} } class Globals { pub static mut a: Array<i64> = []; } fn inspect(h: Holder) {} fn callback(f: fn() -> Array<i64>) {} fn forward(a: &mut Array<i64>) {} fn scalar(x: &mut i64) {}";
+    let definitions = "class Holder { pub a: Array<i64>; pub fn inspect(self) -> i64 { self.a[0] } pub fn push(self) {} pub static fn inspect_static(h: Holder) { h.a.push(1); } } class Sink { pub init(self, h: Holder) {} } class Copier { pub fn extend(self, values: Array<i64>) {} } class Globals { pub static mut a: Array<i64> = []; } fn inspect(h: Holder) { h.a.push(1); } fn callback(f: fn() -> Array<i64>) { f(); } fn forward(a: &mut Array<i64>) {} fn scalar(x: &mut i64) {}";
     let mut cases = vec![
         ("a[0] = 2;", "a[0] = 2", AccessReason::ElementWrite),
         (
@@ -702,7 +702,6 @@ fn array_method_effects_receiver_alias_reads_and_writes() {
 #[test]
 fn array_method_effects_receiver_alias_shadow_and_rebind_fail_closed() {
     for body in [
-        "let g=self;{let g=other;g.cost();}return g.cost();",
         "let mut g=self;g=other;return g.cost();",
         "let mut g=self;while false{g.cost();g=other;}return 1;",
     ] {
@@ -872,4 +871,374 @@ fn array_interface_dispatch_inherited_span_keeps_unsafe_sibling() {
             .any(|e| e.message.contains("interface dispatch") && format!("{e:?}").contains("Bad")),
         "{diagnostics:?}"
     );
+}
+
+#[test]
+fn array_aggregate_read_summaries() {
+    for mode in ["", "&"] {
+        for body in [
+            "return match p { P::Small(_) => 1, P::Blob(xs) => xs.len() };",
+            "return size2(p);",
+        ] {
+            let source = format!(
+                "enum P {{ Small(i64), Blob(Array<i64>) }} fn size2(p:P)->i64 {{ return match p {{ P::Small(_) => 1, P::Blob(xs) => xs.len() }}; }} fn size(p:P)->i64 {{ {body} }} fn run(ops:{mode}Array<P>)->i64 {{ let mut t=0; for p in ops {{ t += size(p); }} return t; }}"
+            );
+            let found = errors(&source);
+            assert!(found.is_empty(), "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn array_aggregate_store_diagnostic_is_local() {
+    let source = "class Hold { pub seats:Array<i64>; } class Engine { pub holds:Array<Hold>; pub ids:Array<i64>; pub fn tick(self) {} pub fn hold(self,seats:Array<i64>) { self.tick(); self.holds.push(new Hold(seats)); self.ids.push(1); } }";
+    let found = errors(source);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].message.contains("writable storage"), "{found:?}");
+}
+
+#[test]
+fn array_aggregate_summary_perspectives() {
+    let cases = [
+        (
+            "enum P { Blob(Array<i64>) }",
+            "fn read(p:P)->i64 {match p {P::Blob(xs)=>xs.len()}}",
+            "P",
+            "read(p)",
+            true,
+        ),
+        (
+            "class P {pub xs:Array<i64>;}",
+            "fn read(p:P)->i64 {p.xs.len()}",
+            "P",
+            "read(p)",
+            true,
+        ),
+        (
+            "class P {pub xs:Array<i64>;}",
+            "fn read(p:P)->i64 {p.xs.push(1);0}",
+            "P",
+            "read(p)",
+            false,
+        ),
+        (
+            "enum P { Blob(Array<i64>) }",
+            "fn read(p:P)->i64 {match p {P::Blob(xs)=>{xs.push(1);}};0}",
+            "P",
+            "read(p)",
+            false,
+        ),
+        (
+            "",
+            "fn read(p:Option<Array<i64>>)->i64 {p.unwrap().len()}",
+            "Option<Array<i64>>",
+            "read(p)",
+            true,
+        ),
+        (
+            "",
+            "fn read(p:Option<Array<i64>>)->i64 {p.unwrap().push(1);0}",
+            "Option<Array<i64>>",
+            "read(p)",
+            false,
+        ),
+        (
+            "enum P { Blob(Array<i64>) } enum Outer { Wrapped(P) }",
+            "fn read(p:Outer)->i64 {match p {Outer::Wrapped(P::Blob(xs))=>xs.len()}}",
+            "Outer",
+            "read(p)",
+            true,
+        ),
+        (
+            "enum P { Blob(Array<i64>) } enum Outer { Wrapped(P) }",
+            "fn read(p:Outer)->i64 {match p {Outer::Wrapped(P::Blob(xs))=>{xs.push(1);}};0}",
+            "Outer",
+            "read(p)",
+            false,
+        ),
+        (
+            "class Inner {pub xs:Array<i64>;} class P {pub inner:Inner;}",
+            "fn read(p:P)->i64 {p.inner.xs.len()}",
+            "P",
+            "read(p)",
+            true,
+        ),
+        (
+            "enum P { Blob(Array<i64>) }",
+            "fn read(p:P)->i64 {recur(p,2)} fn recur(p:P,n:i64)->i64 {if n>0 {return recur(p,n-1);} return match p {P::Blob(xs)=>xs.len()};}",
+            "P",
+            "read(p)",
+            true,
+        ),
+        (
+            "enum P { Blob(Array<i64>) }",
+            "fn read(p:P)->i64 {recur(p,2)} fn recur(p:P,n:i64)->i64 {if n>0 {return recur(p,n-1);} match p {P::Blob(xs)=>{xs.push(1);}};return 0;}",
+            "P",
+            "read(p)",
+            false,
+        ),
+        (
+            "enum P { Blob(Array<i64>) }",
+            "fn read(p:P)->i64 {match p {P::Blob(xs)=>xs.len()}}",
+            "P",
+            "(spawn read(p)).join()",
+            true,
+        ),
+        (
+            "enum P { Blob(Array<i64>) }",
+            "fn read(p:P)->i64 {match p {P::Blob(xs)=>{xs.push(1);}};0}",
+            "P",
+            "(spawn read(p)).join()",
+            false,
+        ),
+        (
+            "enum P { Blob(Array<i64>) } interface Reader {fn read(self,p:P)->i64;} class R implements Reader {pub fn read(self,p:P)->i64 {match p {P::Blob(xs)=>xs.len()}}}",
+            "fn read(p:P,r:Reader)->i64 {r.read(p)}",
+            "P",
+            "read(p,new R())",
+            true,
+        ),
+        (
+            "enum P { Blob(Array<i64>) } interface Reader<T> {fn read(self,p:T)->i64;} class R implements Reader<P> {pub fn read(self,p:P)->i64 {match p {P::Blob(xs)=>xs.len()}}}",
+            "",
+            "P",
+            "new R().read(p)",
+            true,
+        ),
+    ];
+    for mode in ["", "&"] {
+        for (defs, helpers, element, call, accepted) in cases {
+            let call = if call.starts_with('{') {
+                format!("let value={call}; value")
+            } else {
+                call.to_owned()
+            };
+            let source = format!(
+                "{defs} {helpers} fn run(ops:{mode}Array<{element}>)->i64 {{let mut total=0;for p in ops {{total += {call};}}total}}"
+            );
+            let found = errors(&source);
+            assert_eq!(found.is_empty(), accepted, "{source}: {found:?}");
+            if !accepted {
+                assert!(
+                    found.iter().any(|e| e.message.contains("read-only")),
+                    "{found:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn array_aggregate_external_storage_aliases() {
+    for store in [
+        "self.rows.push(xs)",
+        "let rows=self.rows; rows.push(xs)",
+        "let engine=self; engine.rows.push(xs)",
+    ] {
+        let source = format!(
+            "class Engine {{pub rows:Array<Array<i64>>;pub ids:Array<i64>;pub fn tick(self) {{}} pub fn add(self,xs:Array<i64>) {{self.tick();{store};self.ids.push(1);self.tick();}}}}"
+        );
+        let found = errors(&source);
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert!(found[0].message.contains("writable storage"), "{found:?}");
+    }
+}
+
+#[test]
+fn array_aggregate_reference_helper() {
+    let source = "enum P {Blob(Array<i64>)} fn size(p:&P)->i64 {match p {P::Blob(xs)=>xs.len()}} fn forward(p:&P)->i64 {size(&p)} fn run(ops:&Array<P>)->i64 {let mut n=0;for p in ops {n+=forward(&p);}n}";
+    let found = errors(source);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn array_aggregate_typed_shadow_receivers() {
+    for (body, valid) in [("return self.c;", true), ("self.c=3;return self.c;", false)] {
+        let source = format!(
+            "class G{{pub c:i64;pub fn cost(self)->i64{{{body}}}pub fn indirect(self,other:G)->i64{{let g=self;{{let g=other;g.cost();}}return g.cost();}}}}fn read(a:Array<G>,g:G)->i64{{return a[0].indirect(g);}}fn main(){{let g=new G(1);g.c=2;}}"
+        );
+        assert_eq!(errors(&source).is_empty(), valid, "{source}");
+    }
+}
+
+#[test]
+fn array_aggregate_receiver_calls_do_not_acquire_store_taint() {
+    for generic in [false, true] {
+        let (interface, implementation, receiver) = if generic {
+            (
+                "interface Store<T>{fn name(self)->String;fn put(self,p:T);}",
+                "Store<P>",
+                "Store<P>",
+            )
+        } else {
+            (
+                "interface Store{fn name(self)->String;fn put(self,p:P);}",
+                "Store",
+                "Store",
+            )
+        };
+        for target in [receiver, "S"] {
+            for body in ["", "self.rows.push(p);"] {
+                let source = format!(
+                    "enum P{{Blob(Array<i64>)}} {interface} class S implements {implementation}{{pub rows:Array<P>;pub fn name(self)->String{{return \"s\";}}pub fn put(self,p:P){{{body}}}}}fn run(s:{target},xs:Array<P>){{println(s.name());for p in xs{{s.put(p);}}println(s.name());}}"
+                );
+                let found = errors(&source);
+                assert_eq!(
+                    found.len(),
+                    usize::from(!body.is_empty()),
+                    "{source}: {found:?}"
+                );
+                if let Some(d) = found.first() {
+                    let span = d.primary_span().unwrap();
+                    let full = format!("import std::collections::Array; {source}");
+                    let start = full.find("s.put(p)").unwrap();
+                    assert!((start..start + 8).contains(&span.start), "{d:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn array_aggregate_transfer_summary_is_transitive() {
+    let source = "enum P {Blob(Array<i64>)} fn take(@sending p:P) {} fn relay(p:P) {take(p);} fn run(xs:Array<P>) {for p in xs {relay(p);}}";
+    let found = errors(source);
+    assert!(
+        !found.is_empty(),
+        "transfer must not be certified as a read"
+    );
+}
+
+#[test]
+fn array_aggregate_external_alias_graph_scales() {
+    for n in [16, 64, 256] {
+        let mut source = String::from(
+            "class Engine{pub rows:Array<Array<i64>>;}fn run(e:Engine,xs:Array<i64>){let e0=e;",
+        );
+        for i in 1..n {
+            source.push_str(&format!("let e{i}=e{};", i - 1));
+        }
+        for i in 0..n {
+            source.push_str(&format!("e{i}.rows.push(xs);"));
+        }
+        source.push('}');
+        EXTERNAL_EDGE_VISITS.with(|c| c.set(0));
+        let found = errors(&source);
+        assert_eq!(found.len(), n, "{found:?}");
+        let count = EXTERNAL_EDGE_VISITS.with(|c| c.get());
+        assert!(count <= 32 * n + 4, "{n}: {count}");
+        eprintln!("external_aliases_and_stores={n} external_edge_visits={count}");
+    }
+}
+
+#[test]
+fn array_aggregate_index_stores_and_fresh_construction() {
+    for value in ["xs", "xs.slice(0,xs.len())"] {
+        let source = format!(
+            "class Engine{{pub rows:Array<Array<i64>>;pub ids:Array<i64>;pub fn tick(self){{}}pub fn add(self,xs:Array<i64>){{self.tick();self.rows[0]={value};self.ids.push(1);}}}}"
+        );
+        let found = errors(&source);
+        assert_eq!(found.len(), usize::from(value == "xs"), "{found:?}");
+        if let Some(d) = found.first() {
+            assert!(d.message.contains("writable storage"), "{d:?}");
+        }
+    }
+    let source = "class Fresh {pub rows:Array<Array<i64>>;pub init(self,xs:Array<i64>){self.rows=[];self.rows.push(xs);}} fn read(xs:Array<i64>)->i64 {let f=new Fresh(xs);f.rows[0].len()}";
+    let found = errors(source);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn array_aggregate_constructor_fields_preserve_borrowed_access() {
+    for body in [
+        "self.rows=[xs];self.rows[0].push(9);",
+        "self.rows=[];self.rows.push(xs);self.rows[0].push(9);",
+    ] {
+        let source = format!(
+            "class Fresh{{pub rows:Array<Array<i64>>;pub init(self,xs:Array<i64>){{{body}}}}}"
+        );
+        let found = errors(&source);
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert!(
+            found[0].message.contains("cannot mutate a read-only"),
+            "{found:?}"
+        );
+    }
+}
+
+#[test]
+fn array_aggregate_generic_fields_keep_instantiation_identity() {
+    let declarations = "class Wrapped<T>{pub value:T;}class Writer{pub n:i64;pub fn len(self)->i64 {self.n=9;self.n}} fn safe(p:Wrapped<Array<i64>>)->i64 {p.value.len()} fn unsafe_read(p:Wrapped<Writer>)->i64 {p.value.len()}";
+    for (element, call, valid) in [
+        ("Array<i64>", "safe", true),
+        ("Writer", "unsafe_read", false),
+    ] {
+        let source =
+            format!("{declarations}fn run(xs:Array<Wrapped<{element}>>)->i64 {{{call}(xs[0])}}");
+        let found = errors(&source);
+        assert_eq!(found.is_empty(), valid, "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn array_aggregate_static_storage_requires_independent_values() {
+    for mode in ["", "&"] {
+        for (setup, store) in [
+            ("", "Global::rows.push(VALUE)"),
+            ("let rows=Global::rows;", "rows.push(VALUE)"),
+            ("let rows=Global::rows;let alias=rows;", "alias.push(VALUE)"),
+            ("", "Global::rows[0]=VALUE"),
+            ("let rows=Global::rows;", "rows[0]=VALUE"),
+            ("", "Global::nested[0].push(VALUE)"),
+            ("let rows=Global::nested[0];", "rows.push(VALUE)"),
+            ("", "Global::holder.rows.push(VALUE)"),
+        ] {
+            for (value, rejected) in [
+                ("xs", true),
+                ("xs.slice(0,xs.len())", false),
+                ("[7]", false),
+            ] {
+                let operation = store.replace("VALUE", value);
+                let source = format!(
+                    "class Holder{{pub rows:Array<Array<i64>>;}}class Global{{pub static mut rows:Array<Array<i64>>=[[0]];pub static mut nested:Array<Array<Array<i64>>>=[[[0]]];pub static mut holder:Holder=new Holder([[0]]);}}fn store(xs:{mode}Array<i64>){{println(Global::rows.len());{setup}{operation};println(Global::rows.len());}}"
+                );
+                let found = errors(&source);
+                assert_eq!(found.len(), usize::from(rejected), "{source}: {found:?}");
+                if let Some(d) = found.first() {
+                    assert_eq!(d.code, ErrorCode::E2408);
+                    assert!(d.message.contains("writable storage"), "{d:?}");
+                    assert!(d.helps.iter().any(|h| h.contains("copy")), "{d:?}");
+                    let full = format!("import std::collections::Array; {source}");
+                    let start = full.find(&operation).unwrap();
+                    assert!(
+                        (start..start + operation.len() + 1)
+                            .contains(&d.primary_span().unwrap().start),
+                        "{d:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn array_aggregate_static_alias_reachability_scales() {
+    for n in [16, 64, 256] {
+        let mut source = String::from(
+            "class Global{pub static mut rows:Array<Array<i64>>=[];}fn store(xs:Array<i64>){let a0=Global::rows;",
+        );
+        for i in 1..n {
+            source.push_str(&format!("let a{i}=a{};", i - 1));
+        }
+        for i in 0..n {
+            source.push_str(&format!("a{i}.push(xs);"));
+        }
+        source.push('}');
+        EXTERNAL_EDGE_VISITS.with(|c| c.set(0));
+        let found = errors(&source);
+        assert_eq!(found.len(), n, "{found:?}");
+        let count = EXTERNAL_EDGE_VISITS.with(|c| c.get());
+        assert!(count <= 16 * n + 4, "{n}: {count}");
+        eprintln!("static_aliases_and_stores={n} external_edge_visits={count}");
+    }
 }

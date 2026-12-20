@@ -1,0 +1,17 @@
+import std::collections::Array;
+
+enum Payload { Small(i64), Blob(Array<i64>) }
+fn size(value: Payload) -> i64 {
+    return match value {
+        Payload::Small(_) => 1,
+        Payload::Blob(bytes) => bytes.len()
+    };
+}
+fn total(values: Array<Payload>) -> i64 {
+    let mut result = 0;
+    for value in values { result += size(value); }
+    return result;
+}
+fn main() {
+    println(total([Payload::Small(1), Payload::Blob([1, 2])]));
+}
