@@ -1,0 +1,22 @@
+// Both targets share the same indirect call site. The waiting target takes
+// its synchronous branch in the loop and its waiting branch afterward.
+fn increment(value: i64) -> i64 { value + 1 }
+fn sometimes_wait(value: i64) -> i64 {
+    if value < 0 { sleep(1); }
+    value + 1
+}
+fn repeat(operation: fn(i64) -> i64, count: i64) -> i64 {
+    let mut value = 0;
+    for _ in 0..count { value = operation(value); }
+    return value;
+}
+fn main() {
+    for count in [10000, 1000000] {
+        if repeat(increment, count) != count { panic("wrong synchronous result"); }
+        if repeat(sometimes_wait, count) != count { panic("wrong waiting result"); }
+        // This fixed ceiling also covers debug builds using GC-managed frames.
+        if gc_allocated_bytes() > 134217728 { panic("unbounded frame memory"); }
+        println(count);
+    }
+    println(sometimes_wait(-1));
+}

@@ -1105,3 +1105,64 @@ fn scalar_prefix_dispatch_increasing_loop_counts() {
         assert_eq!(out, format!("{n}\n{n}\n"));
     }
 }
+
+#[test]
+fn function_value_memory_bound_in_debug_and_release() {
+    let source = include_str!("../example/bounded_function_value_loop.wi");
+    for release in [false, true] {
+        let (out, ok) = if release {
+            support::compile_and_run_release_unchecked(source)
+        } else {
+            support::compile_and_run_with_env(source, &[])
+        };
+        assert!(ok, "release={release}: {out}");
+        assert_eq!(out, "10000\n1000000\n0\n");
+    }
+}
+
+#[test]
+fn function_value_memory_scalar_loop_has_no_per_call_allocation() {
+    let source = r#"
+fn inc(x:i64)->i64 { x+1 }
+fn slow(x:i64)->i64 { if x<0 { sleep(1); } x+1 }
+fn via(f:fn(i64)->i64,n:i64)->i64 { let mut s=0; for _ in 0..n { s=f(s); } s }
+fn main() {
+    for n in [10000,1000000] {
+        let before=gc_total_allocated_bytes();
+        let a=via(inc,n);
+        let b=via(slow,n);
+        let after=gc_total_allocated_bytes();
+        if a!=n || b!=n { panic("incorrect result"); }
+        // Fixed entry/exit storage is permitted; per-call frames are not.
+        println(after-before < 4096);
+    }
+}
+"#;
+    let (out, ok) = support::compile_and_run_release_unchecked(source);
+    assert!(ok, "{out}");
+    assert_eq!(out, "true\ntrue\n");
+}
+
+#[test]
+fn function_value_memory_deep_spawned_recursion_and_live_gc() {
+    let source = r#"
+fn apply(f:fn(i64)->i64,n:i64)->i64 { f(n) }
+fn recur(n:i64)->i64 {
+    let kept="frame:"+n.to_string();
+    if n==0 { yield(); gc_minor_collect(); gc_collect(); return 0; }
+    let result=apply(recur,n-1);
+    if kept != "frame:"+n.to_string() { panic("lost live frame reference"); }
+    return result+1;
+}
+fn main() { let t=spawn apply(recur,2048); println(t.join()); }
+"#;
+    for release in [false, true] {
+        let (out, ok) = if release {
+            support::compile_and_run_release_unchecked(source)
+        } else {
+            support::compile_and_run_with_env(source, &[])
+        };
+        assert!(ok, "release={release}: {out}");
+        assert_eq!(out, "2048\n");
+    }
+}
