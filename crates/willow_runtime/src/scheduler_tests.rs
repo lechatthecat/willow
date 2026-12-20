@@ -2102,7 +2102,7 @@ fn scheduler_worker_config_sizes_queues_to_requested_count() {
                 .run_queues
                 .locals
                 .iter()
-                .all(|queue| !queue.prefer_global.load(Ordering::Relaxed))
+                .all(|queue| queue.selection.load(Ordering::Relaxed) & 1 == 0)
         );
         assert_eq!(scheduler.run_queues.worker_metrics.len(), workers);
         assert_eq!(scheduler.task_count(), 0);

@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicU32;
 
 /// Worker-owned FIFO deques with concurrent inbound queues.
 /// Foreign or off-drive publishers write to a worker's inbox. The active owner
@@ -11,6 +12,10 @@ pub(super) struct RunQueues {
     pub(super) locals: Vec<LocalRunQueue>,
     pub(super) global: Injector<RuntimeTaskId>,
     pub(super) global_len: AtomicUsize,
+    /// Overflowed and foreign spawns have a separate admission cadence from
+    /// wakeups, preserving a bounded active working set for yielding tasks.
+    fresh: Injector<RuntimeTaskId>,
+    pub(super) fresh_len: AtomicUsize,
     /// Mid-drive workers share ordinary work but retain a private affinity inbox.
     /// The configured workers never lock this map on their poll path.
     overflow_pinned: Mutex<std::collections::HashMap<usize, Injector<RuntimeTaskId>>>,
@@ -43,7 +48,15 @@ pub(super) struct LocalRunQueue {
     pub(super) runnext: AtomicU64,
     /// Ordinary lanes only; the atomic handoff slot is its own count.
     pub(super) len: AtomicUsize,
-    pub(super) prefer_global: AtomicBool,
+    /// Low bit is the local/global preference; upper bits count selections.
+    pub(super) selection: AtomicU32,
+    observed_selection: AtomicU32,
+    quantum_selection: AtomicU32,
+    /// An idle thief clears this before probing. Every publication exchanges
+    /// it after publishing, so either the thief observes that work or the
+    /// publisher advances the parking generation. Owner-only repeated work
+    /// does not repeatedly contend on the shared generation cache line.
+    advertised: AtomicBool,
 }
 
 impl LocalRunQueue {
@@ -62,7 +75,16 @@ impl LocalRunQueue {
             pinned: Injector::new(),
             runnext: AtomicU64::new(0),
             len: AtomicUsize::new(0),
-            prefer_global: AtomicBool::new(false),
+            selection: AtomicU32::new(0),
+            observed_selection: AtomicU32::new(0),
+            quantum_selection: AtomicU32::new(0),
+            advertised: AtomicBool::new(false),
+        }
+    }
+
+    fn advertise(&self, parking: &parking::Parking, backlog: usize) {
+        if backlog > 1 && !self.advertised.swap(true, Ordering::AcqRel) {
+            parking.notify_local(backlog);
         }
     }
 
@@ -109,22 +131,47 @@ impl LocalRunQueue {
         backlog
     }
 
-    /// Publish a task spawned by the current poll. False when this thread does
+    /// Publish a task spawned by the current poll. None when this thread does
     /// not own the queue; the caller then uses the global queue.
-    pub(super) fn publish_spawned(&self, id: RuntimeTaskId) -> bool {
+    fn publish_spawned_with_overflow(&self, id: RuntimeTaskId, queues: &RunQueues) -> Option<bool> {
         LOCAL_QUEUE_OWNER.with(|slot| {
             let slot = slot.borrow();
-            let Some(owner) = slot
+            let owner = slot
                 .as_ref()
-                .filter(|owner| owner.queue == self as *const _ as usize)
-            else {
-                return false;
-            };
+                .filter(|owner| owner.queue == self as *const _ as usize)?;
             // Count before publication, as in `publish`.
             self.len.fetch_add(1, Ordering::AcqRel);
             owner.spawned.push(id);
-            true
+            // Retain the newest half for depth-first locality. Transfer the
+            // oldest half before the owner can resume a long-running poll.
+            let overflow = owner.spawned.len() > SPAWN_LANE_CAPACITY;
+            if overflow {
+                self.export_spawned(queues);
+            }
+            Some(overflow)
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn publish_spawned(&self, id: RuntimeTaskId, queues: &RunQueues) -> bool {
+        self.publish_spawned_with_overflow(id, queues).is_some()
+    }
+
+    #[inline(never)]
+    fn export_spawned(&self, queues: &RunQueues) {
+        let mut batch = [0; SPAWN_LANE_CAPACITY / 2];
+        let mut moved = 0;
+        for slot in &mut batch {
+            let Some(id) = steal_retry(&self.spawned_stealer, &self.retry_observation) else {
+                break;
+            };
+            *slot = id;
+            moved += 1;
+        }
+        // Publish/count the destination before relinquishing the
+        // source count, preserving idle-stop accounting in flight.
+        queues.publish_fresh_batch(&batch[..moved], true);
+        self.len.fetch_sub(moved, Ordering::AcqRel);
     }
 
     /// Only the active owner publishes into an empty slot. The slot's atomic
@@ -154,17 +201,31 @@ impl LocalRunQueue {
     }
 
     /// Steal for the worker that owns `thief`. Half of the victim's oldest
-    /// spawns move at once: the leaves of a spawn tree last a microsecond each,
-    /// so a thief taking one at a time would idle and park after every task.
+    /// spawns move at once; ordinary FIFO wakes also transfer a bounded batch.
+    /// Short leaves and fanouts otherwise contend on one victim for each task.
     pub(super) fn steal_into(&self, thief: &Self) -> Option<RuntimeTaskId> {
         let batched = LOCAL_QUEUE_OWNER.with(|slot| {
             let slot = slot.borrow();
             let owner = slot
                 .as_ref()
                 .filter(|owner| owner.queue == thief as *const _ as usize)?;
+            // Leave room for the bounded victim batch. A busy thief with a
+            // fuller spawn lane takes one task directly instead of retaining
+            // another batch above the publication bound.
+            if owner.spawned.len() > SPAWN_LANE_CAPACITY / 2 {
+                return None;
+            }
+            let mut spawned = true;
             let id = loop {
-                match self.spawned_stealer.steal_batch_and_pop(&owner.stolen) {
+                let source = if spawned {
+                    &self.spawned_stealer
+                } else {
+                    &self.stealer
+                };
+                match source.steal_batch_with_limit_and_pop(&owner.stolen, SPAWN_LANE_CAPACITY / 2)
+                {
                     Steal::Success(id) => break id,
+                    Steal::Empty if spawned => spawned = false,
                     Steal::Empty => return None,
                     Steal::Retry => std::hint::spin_loop(),
                 }
@@ -174,7 +235,13 @@ impl LocalRunQueue {
             let moved = owner.stolen.len();
             thief.len.fetch_add(moved, Ordering::AcqRel);
             while let Some(stolen) = owner.stolen.pop() {
-                owner.spawned.push(stolen);
+                if spawned {
+                    owner.spawned.push(stolen);
+                } else {
+                    // Crossbeam reverses FIFO input into the LIFO landing
+                    // buffer, so these pops restore its original FIFO order.
+                    owner.worker.push(stolen);
+                }
             }
             self.len.fetch_sub(moved + 1, Ordering::AcqRel);
             Some(id)
@@ -241,6 +308,11 @@ impl LocalRunQueue {
     }
 }
 
+/// At most 64 retained spawns after publication; FIFO wake and pinned lanes
+/// remain independently sized by runnable work. Overflow transfers 32 IDs.
+pub(super) const SPAWN_LANE_CAPACITY: usize = 64;
+pub(super) const BUSY_SPAWN_TURN: u32 = 32;
+pub(super) const FRESH_ADMISSION_TURN: u32 = 256;
 pub(super) const RUNNEXT_TURN: u32 = 8;
 
 /// Every this many owner pops the oldest spawned task goes first. It bounds
@@ -345,6 +417,8 @@ impl RunQueues {
             retry_observation,
             global: Injector::new(),
             global_len: AtomicUsize::new(0),
+            fresh: Injector::new(),
+            fresh_len: AtomicUsize::new(0),
             overflow_pinned: Mutex::new(std::collections::HashMap::new()),
             overflow_len: AtomicUsize::new(0),
             metrics: crate::observability::RunQueueMetrics::default(),
@@ -407,24 +481,137 @@ impl RunQueues {
         self.publish_global_batch(ids, true);
     }
 
-    pub(super) fn push_spawned(&self, id: RuntimeTaskId) {
+    pub(super) fn push_spawned(&self, id: RuntimeTaskId) -> bool {
         let defer = SCHED_RUN_DEPTH.with(|depth| depth.get() > 0);
         if defer {
             let worker = current_worker();
             if let Some(queue) = self.locals.get(worker)
-                && queue.publish_spawned(id)
+                && let Some(overflow) = queue.publish_spawned_with_overflow(id, self)
             {
                 SPAWN_NOTIFICATION_PENDING.with(|pending| pending.set(true));
                 self.worker_metrics[worker]
                     .local_pushes
                     .fetch_add(1, Ordering::Relaxed);
-                return;
+                return overflow;
             }
         }
-        self.publish_global_batch(std::slice::from_ref(&id), !defer);
+        self.publish_fresh_batch(std::slice::from_ref(&id), !defer);
         if defer {
             SPAWN_NOTIFICATION_PENDING.with(|pending| pending.set(true));
         }
+        false
+    }
+
+    /// A preempted spawner may immediately resume its pinned continuation.
+    /// Share the residual bounded lane before it holds that worker again.
+    /// Ordinary short spawn/join polls keep their LIFO lane unchanged.
+    #[inline(never)]
+    pub(super) fn share_preempted_spawns(&self, worker: usize) {
+        if let Some(queue) = self.locals.get(worker) {
+            for _ in 0..2 {
+                if queue.spawned_stealer.is_empty() {
+                    break;
+                }
+                queue.export_spawned(self);
+            }
+        }
+    }
+
+    pub(super) fn redistribute_spawn(&self, id: RuntimeTaskId) {
+        self.publish_fresh_batch(std::slice::from_ref(&id), true);
+    }
+
+    fn publish_fresh_batch(&self, ids: &[RuntimeTaskId], notify: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        self.observation.before_global_publish();
+        let previous = self.fresh_len.fetch_add(ids.len(), Ordering::AcqRel);
+        for &id in ids {
+            self.fresh.push(id);
+        }
+        self.metrics
+            .global_pushes
+            .fetch_add(ids.len() as u64, Ordering::Relaxed);
+        if notify && previous == 0 {
+            self.notify_idle();
+        }
+    }
+
+    fn pop_fresh(
+        &self,
+        worker: usize,
+        metrics: &crate::observability::RunQueueMetrics,
+        refill: bool,
+    ) -> Option<RuntimeTaskId> {
+        if self.fresh_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        metrics.global_pop_attempts.fetch_add(1, Ordering::Relaxed);
+        let id = steal_retry(&self.fresh, &self.retry_observation)?;
+        self.fresh_len.fetch_sub(1, Ordering::AcqRel);
+        if refill {
+            self.refill_local(worker, metrics, &self.fresh, &self.fresh_len, true);
+        }
+        metrics.global_pop_hits.fetch_add(1, Ordering::Relaxed);
+        Some(id)
+    }
+
+    // Preserve neighboring task controls on one worker. Fresh admission
+    // refills the LIFO lane only after its previous batch has been consumed;
+    // its sparse ordinary cadence preserves the active yield working set.
+    #[inline(never)]
+    fn refill_local(
+        &self,
+        worker: usize,
+        metrics: &crate::observability::RunQueueMetrics,
+        source: &Injector<RuntimeTaskId>,
+        source_len: &AtomicUsize,
+        spawned: bool,
+    ) {
+        if self.locals.len() <= 1 {
+            return;
+        }
+        let Some(local) = self.locals.get(worker).filter(|queue| {
+            if spawned {
+                queue.spawned_stealer.is_empty()
+            } else {
+                queue.looks_empty()
+            }
+        }) else {
+            return;
+        };
+        LOCAL_QUEUE_OWNER.with(|slot| {
+            let slot = slot.borrow();
+            let Some(owner) = slot
+                .as_ref()
+                .filter(|owner| owner.queue == local as *const _ as usize)
+            else {
+                return;
+            };
+            let destination = if spawned {
+                &owner.spawned
+            } else {
+                &owner.worker
+            };
+            let count = (source_len.load(Ordering::Acquire) / 2).min(31);
+            let mut transferred = 0;
+            for _ in 0..count {
+                let Some(id) = steal_retry(source, &self.retry_observation) else {
+                    break;
+                };
+                local.len.fetch_add(1, Ordering::AcqRel);
+                destination.push(id);
+                source_len.fetch_sub(1, Ordering::AcqRel);
+                transferred += 1;
+            }
+            if transferred > 0 {
+                metrics
+                    .local_pushes
+                    .fetch_add(transferred, Ordering::Relaxed);
+                self.notify_idle();
+            }
+        });
     }
 
     pub(super) fn publish_global_batch(&self, ids: &[RuntimeTaskId], notify: bool) {
@@ -462,7 +649,7 @@ impl RunQueues {
                         // deferred batch; do not notify twice at its boundary.
                         LOCAL_WAKE_NOTIFICATION_PENDING.with(|pending| pending.set(false));
                     }
-                    self.parking.notify_local(backlog);
+                    queue.advertise(&self.parking, backlog);
                 } else {
                     self.notify_idle();
                 }
@@ -489,7 +676,8 @@ impl RunQueues {
     /// shared queue goes to an idle peer before this worker can take it back.
     pub(super) fn defer_global_pop(&self, worker: usize) {
         if let Some(queue) = self.locals.get(worker) {
-            queue.prefer_global.store(false, Ordering::Relaxed);
+            let previous = queue.selection.load(Ordering::Relaxed);
+            queue.selection.store(previous & !1, Ordering::Relaxed);
         }
     }
 
@@ -610,8 +798,10 @@ impl RunQueues {
     }
 
     pub(super) fn flush_local_wake_notification(&self, worker: usize) -> bool {
-        if LOCAL_WAKE_NOTIFICATION_PENDING.with(|pending| pending.replace(false)) {
-            let backlog = self.locals.get(worker).map_or(0, LocalRunQueue::total_len);
+        if LOCAL_WAKE_NOTIFICATION_PENDING.with(|pending| pending.replace(false))
+            && let Some(queue) = self.locals.get(worker)
+        {
+            let backlog = queue.total_len();
             self.parking.notify_local(backlog);
             return backlog > 1;
         }
@@ -639,36 +829,8 @@ impl RunQueues {
         }
         let id = steal_retry(&self.global, &self.retry_observation)?;
         self.global_len.fetch_sub(1, Ordering::AcqRel);
-        if refill
-            && self.locals.len() > 1
-            && let Some(local) = self.locals.get(worker)
-            && local.looks_empty()
-        {
-            LOCAL_QUEUE_OWNER.with(|slot| {
-                let slot = slot.borrow();
-                if let Some(owner) = slot
-                    .as_ref()
-                    .filter(|ctx| ctx.queue == local as *const _ as usize)
-                {
-                    let count = (self.global_len.load(Ordering::Acquire) / 2).min(31);
-                    let mut transferred = 0;
-                    for _ in 0..count {
-                        let Some(next) = steal_retry(&self.global, &self.retry_observation) else {
-                            break;
-                        };
-                        self.global_len.fetch_sub(1, Ordering::AcqRel);
-                        local.len.fetch_add(1, Ordering::AcqRel);
-                        owner.worker.push(next);
-                        transferred += 1;
-                    }
-                    if transferred > 0 {
-                        metrics
-                            .local_pushes
-                            .fetch_add(transferred, Ordering::Relaxed);
-                        self.notify_idle();
-                    }
-                }
-            });
+        if refill {
+            self.refill_local(worker, metrics, &self.global, &self.global_len, false);
         }
         metrics.global_pop_hits.fetch_add(1, Ordering::Relaxed);
         Some(id)
@@ -688,6 +850,16 @@ impl RunQueues {
     }
 
     pub(super) fn pop_for_worker(&self, worker: usize) -> Option<RuntimeTaskId> {
+        self.pop_for_worker_admitting(worker, false, false, false)
+    }
+
+    pub(super) fn pop_for_worker_admitting(
+        &self,
+        worker: usize,
+        handoff: bool,
+        quantum_expired: bool,
+        released_slot: bool,
+    ) -> Option<RuntimeTaskId> {
         let overflow = worker >= self.locals.len();
         // A pinned continuation and shared work each receive bounded turns.
         if overflow
@@ -697,19 +869,66 @@ impl RunQueues {
             return Some(id);
         }
         let metrics = self.worker_metrics.get(worker).unwrap_or(&self.metrics);
-        let prefer_global = self
+        // Reuse the existing owner-only preference load/store for a bounded
+        // peer-probe cadence, without another TLS borrow on every selection.
+        let selection = self.locals.get(worker).map(|queue| {
+            let previous = queue.selection.load(Ordering::Relaxed);
+            queue
+                .selection
+                .store(previous.wrapping_add(2) ^ 1, Ordering::Relaxed);
+            previous
+        });
+        if quantum_expired && let Some(id) = self.pop_quantum_turn(worker, metrics) {
+            return Some(id);
+        }
+        let retained_spawns = self
             .locals
             .get(worker)
-            .map(|queue| {
-                // This worker alone selects its local/global turns. Publishers
-                // and thieves do not rotate this hint; defer_global_pop is
-                // called by the same driver after spreading a claim. No atomic
-                // read-modify-write is needed to choose the next preference.
-                let previous = queue.prefer_global.load(Ordering::Relaxed);
-                queue.prefer_global.store(!previous, Ordering::Relaxed);
-                previous
-            })
-            .unwrap_or(true);
+            .is_some_and(|queue| !queue.spawned_stealer.is_empty());
+        // Between periodic admissions, preserve the retained depth-first subtree.
+        // Channel handoffs may bypass it to service a busy spawner's backlog.
+        let accelerate = self.fresh_len.load(Ordering::Relaxed) != 0
+            && (handoff
+                || !retained_spawns
+                    && (released_slot
+                        || self
+                            .locals
+                            .get(worker)
+                            .is_some_and(|queue| !queue.looks_empty())));
+        let prefer_global = if accelerate && selection.is_some_and(|turn| (turn >> 1) % 8 == 7) {
+            false
+        } else {
+            selection.is_none_or(|turn| turn & 1 != 0)
+        };
+        // The periodic turn cannot be masked by a replenished LIFO lane.
+        let admission_turn = selection.is_none_or(|turn| {
+            (turn >> 1).wrapping_add(1) % FRESH_ADMISSION_TURN == FRESH_ADMISSION_TURN / 2
+        });
+        // Admission and peer probes use different turns. Freed slots and
+        // handoffs service a spawn burst on three turns out of four; the
+        // remaining turns alternate local/global work. This drains first
+        // polls before old channel traffic can fill another nursery, while
+        // preserving a bounded turn for both existing-work lanes.
+        let handoff_turn = accelerate && selection.is_none_or(|turn| (turn >> 1) % 4 != 3);
+        // Admit one replacement on bounded turns, even with retained local
+        // spawns: those must not mask the older shared backlog. Reserve local
+        // and global turns between admissions so repeated completions cannot
+        // starve existing work. Idle workers retain batched locality.
+        if (handoff_turn || admission_turn)
+            && let Some(id) = self.pop_fresh(worker, metrics, false)
+        {
+            return Some(id);
+        }
+        if let Some(turn) = selection
+            && self.locals.len() > 1
+            && (turn >> 1).wrapping_add(1) % BUSY_SPAWN_TURN == 0
+        {
+            let probe = ((turn >> 1).wrapping_add(1) / BUSY_SPAWN_TURN).wrapping_sub(1);
+            if let Some(id) = self.probe_busy_peer(worker, probe, metrics) {
+                return Some(id);
+            }
+        }
+
         if prefer_global {
             if let Some(id) = self.pop_global(worker, metrics, false) {
                 return Some(id);
@@ -731,6 +950,9 @@ impl RunQueues {
                 return Some(id);
             }
         }
+        if let Some(id) = self.pop_fresh(worker, metrics, true) {
+            return Some(id);
+        }
         if overflow && let Some(id) = self.pop_overflow_pinned(worker) {
             return Some(id);
         }
@@ -739,6 +961,15 @@ impl RunQueues {
         for offset in first..self.locals.len() {
             let victim = (worker + offset) % self.locals.len();
             let queue = &self.locals[victim];
+            // Pair with publication's exchange before checking either count
+            // or deque. If publication precedes us, its queue writes are
+            // visible; otherwise it sees false and notifies our generation.
+            // A false hint needs no write. The drive's generation snapshot
+            // observes any earlier first advertisement; a later first
+            // advertisement advances that generation before a waiter parks.
+            if queue.advertised.load(Ordering::Acquire) {
+                queue.advertised.swap(false, Ordering::AcqRel);
+            }
             if queue.looks_empty() {
                 continue;
             }
@@ -751,6 +982,90 @@ impl RunQueues {
         None
     }
 
+    /// Quantum service has its own cold-path cadence: intervening ordinary
+    /// selections cannot repeatedly align expiry with a fresh-only turn.
+    /// Two initial fresh turns preserve pair service; recurring local/global
+    /// turns bound existing work between fresh turns. Local pop already bounds
+    /// service among retained spawns, pinned continuations, FIFO and runnext.
+    #[inline(never)]
+    fn pop_quantum_turn(
+        &self,
+        worker: usize,
+        metrics: &crate::observability::RunQueueMetrics,
+    ) -> Option<RuntimeTaskId> {
+        let local = self.locals.get(worker)?;
+        let turn = local.quantum_selection.fetch_add(1, Ordering::Relaxed);
+        match turn % 5 {
+            2 => {
+                let id = local.pop()?;
+                metrics.local_pop_hits.fetch_add(1, Ordering::Relaxed);
+                Some(id)
+            }
+            4 => self.pop_global(worker, metrics, false),
+            _ => self
+                .pop_fresh(worker, metrics, false)
+                .or_else(|| self.probe_quantum_boundary(worker, metrics)),
+        }
+    }
+
+    /// A quantum boundary checks all lanes, including our own oldest spawn.
+    /// This rare O(workers) check also covers busy handoff chains that skip
+    /// ordinary selection turns. It adds no clock read to the poll path.
+    #[inline(never)]
+    fn probe_quantum_boundary(
+        &self,
+        worker: usize,
+        metrics: &crate::observability::RunQueueMetrics,
+    ) -> Option<RuntimeTaskId> {
+        for offset in 0..self.locals.len() {
+            let queue = &self.locals[(worker + offset) % self.locals.len()];
+            if queue.spawned_stealer.is_empty() {
+                continue;
+            }
+            metrics.steal_attempts.fetch_add(1, Ordering::Relaxed);
+            if let Some(id) = steal_retry(&queue.spawned_stealer, &self.retry_observation) {
+                queue.len.fetch_sub(1, Ordering::AcqRel);
+                metrics.steal_successes.fetch_add(1, Ordering::Relaxed);
+                return Some(id);
+            }
+            metrics.steal_failures.fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn probe_busy_peer(
+        &self,
+        worker: usize,
+        probe: u32,
+        metrics: &crate::observability::RunQueueMetrics,
+    ) -> Option<RuntimeTaskId> {
+        let peer = (worker + 1 + probe as usize % (self.locals.len() - 1)) % self.locals.len();
+        let victim = &self.locals[peer];
+        // Empty spawn lanes are common during steady yields. Do not write
+        // another worker's cache line just to observe that it has no spawns.
+        if victim.spawned_stealer.is_empty() {
+            return None;
+        }
+        let current = victim.selection.load(Ordering::Relaxed);
+        let previous = victim.observed_selection.load(Ordering::Relaxed);
+        if current != previous {
+            victim.observed_selection.store(current, Ordering::Relaxed);
+            return None;
+        }
+        metrics.steal_attempts.fetch_add(1, Ordering::Relaxed);
+        // Transfer a bounded batch from a stalled spawner, just as an idle
+        // thief does. Taking only one ID per rotating probe leaves the rest
+        // behind for another full pool rotation despite available workers.
+        if let Some(id) = victim.steal_into(&self.locals[worker]) {
+            metrics.steal_successes.fetch_add(1, Ordering::Relaxed);
+            Some(id)
+        } else {
+            metrics.steal_failures.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
     pub(super) fn metrics_snapshot(&self) -> crate::observability::RunQueueMetricsSnapshot {
         let mut snapshot = self.metrics.snapshot();
         for metrics in &self.worker_metrics {
@@ -760,6 +1075,16 @@ impl RunQueues {
     }
 
     pub(super) fn remove(&self, id: RuntimeTaskId) -> bool {
+        if Self::remove_from(
+            &self.retry_observation,
+            &self.fresh,
+            &self.fresh,
+            self.fresh.len(),
+            &self.fresh_len,
+            id,
+        ) {
+            return true;
+        }
         if self.overflow_len.load(Ordering::Acquire) != 0 {
             let queues = willow_abi::sync::recover_lock(self.overflow_pinned.lock());
             if queues.values().any(|queue| {
@@ -801,12 +1126,20 @@ impl RunQueues {
                     .as_ref()
                     .filter(|owner| owner.queue == queue as *const _ as usize)
                 {
-                    Some(Self::remove_from_owner(&owner.worker, &queue.len, id))
+                    Some(
+                        Self::remove_from_owner(&owner.worker, &queue.len, id)
+                            || Self::remove_from_spawned(&owner.spawned, &queue.len, id),
+                    )
                 } else {
                     let owner = willow_abi::sync::recover_lock(queue.owner.lock());
-                    owner
-                        .as_ref()
-                        .map(|worker| Self::remove_from_owner(worker, &queue.len, id))
+                    owner.as_ref().map(|worker| {
+                        Self::remove_from_owner(worker, &queue.len, id)
+                            || willow_abi::sync::recover_lock(queue.spawned_owner.lock())
+                                .as_ref()
+                                .is_some_and(|spawned| {
+                                    Self::remove_from_spawned(spawned, &queue.len, id)
+                                })
+                    })
                 }
             });
             // Physical removal is best-effort when another drive owns this
@@ -827,6 +1160,29 @@ impl RunQueues {
                     )
                 })
         })
+    }
+
+    // Maintenance only: preserve LIFO order, including when the removed token
+    // is not the newest. The spawn lane bounds this temporary storage.
+    fn remove_from_spawned(
+        worker: &Worker<RuntimeTaskId>,
+        len: &AtomicUsize,
+        id: RuntimeTaskId,
+    ) -> bool {
+        let mut retained = Vec::with_capacity(worker.len());
+        let mut found = false;
+        while let Some(next) = worker.pop() {
+            if next == id && !found {
+                found = true;
+                len.fetch_sub(1, Ordering::AcqRel);
+            } else {
+                retained.push(next);
+            }
+        }
+        for next in retained.into_iter().rev() {
+            worker.push(next);
+        }
+        found
     }
 
     pub(super) fn remove_from_owner(
@@ -874,6 +1230,7 @@ impl RunQueues {
 
     pub(super) fn len(&self) -> usize {
         self.global_len.load(Ordering::Acquire)
+            + self.fresh_len.load(Ordering::Acquire)
             + self.overflow_len.load(Ordering::Acquire)
             + self
                 .locals
@@ -907,6 +1264,13 @@ impl RunQueues {
             }
         }
         let mut ids = Vec::with_capacity(self.len());
+        inspect(
+            &self.retry_observation,
+            &self.fresh,
+            &self.fresh,
+            self.fresh.len(),
+            &mut ids,
+        );
         for queue in willow_abi::sync::recover_lock(self.overflow_pinned.lock()).values() {
             inspect(&self.retry_observation, queue, queue, queue.len(), &mut ids);
         }
@@ -978,6 +1342,9 @@ impl RunQueues {
 
     #[cfg(test)]
     pub(super) fn clear(&self) {
+        while steal_retry(&self.fresh, &self.retry_observation).is_some() {
+            self.fresh_len.fetch_sub(1, Ordering::AcqRel);
+        }
         for queue in willow_abi::sync::recover_lock(self.overflow_pinned.lock()).values() {
             while steal_retry(queue, &self.retry_observation).is_some() {
                 self.overflow_len.fetch_sub(1, Ordering::AcqRel);

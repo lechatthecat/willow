@@ -17,9 +17,12 @@ class Response {
 class ClientResult {
     pub checksum: i64;
     pub latencies: Array<i64>;
+    pub delay: i64;
 }
 
-fn handler(requests: Channel<Request>, responses: Channel<Response>, rounds: i64, served: Mutex<i64>) {
+fn handler(requests: Channel<Request>, responses: Channel<Response>, rounds: i64, served: Mutex<i64>, spawned: i64) -> i64 {
+    let started = time::now_ns();
+    let delay = started - spawned;
     let mut i = 0;
     while i < rounds {
         let request = requests.recv();
@@ -32,21 +35,25 @@ fn handler(requests: Channel<Request>, responses: Channel<Response>, rounds: i64
         responses.send(new Response(body));
         i = i + 1;
     }
+    return delay;
 }
 
-fn client(conn: i64, requests: Channel<Request>, responses: Channel<Response>, rounds: i64) -> ClientResult {
+fn client(conn: i64, requests: Channel<Request>, responses: Channel<Response>, rounds: i64, spawned: i64) -> ClientResult {
+    let started = time::now_ns();
+    let delay = started - spawned;
     let latencies: Array<i64> = [];
     let mut checksum = 0;
     let mut seq = 0;
     while seq < rounds {
-        let sent = time::now_ns();
+        let mut sent = time::now_ns();
+        if seq == 0 { sent = started; }
         requests.send(new Request(conn, seq));
         let response = responses.recv();
         latencies.push(time::now_ns() - sent);
         checksum = checksum + response.body[0] + response.body[7];
         seq = seq + 1;
     }
-    return new ClientResult(checksum, latencies);
+    return new ClientResult(checksum, latencies, delay);
 }
 
 // Log-linear bucket: 64 sub-buckets per power of two, under 1.6% relative error.
@@ -100,20 +107,23 @@ fn main() {
     println("START");
     let allocated_before = gc_total_allocated_bytes();
     let clients: Array<Task<ClientResult>> = [];
-    let handlers: Array<Task<void>> = [];
+    let handlers: Array<Task<i64>> = [];
+    let delays: Array<i64> = [];
     let mut i = 0;
     while i < connections {
         let requests = Channel<Request>::with_capacity(1);
         let responses = Channel<Response>::with_capacity(1);
-        handlers.push(spawn handler(requests, responses, rounds, served));
-        clients.push(spawn client(i, requests, responses, rounds));
+        let handler_spawned = time::now_ns();
+        handlers.push(spawn handler(requests, responses, rounds, served, handler_spawned));
+        let client_spawned = time::now_ns();
+        clients.push(spawn client(i, requests, responses, rounds, client_spawned));
         i = i + 1;
     }
     let results: Array<ClientResult> = [];
     i = 0;
     while i < connections {
         results.push(clients[i].join());
-        handlers[i].join();
+        delays.push(handlers[i].join());
         i = i + 1;
     }
     let allocated_after = gc_total_allocated_bytes();
@@ -136,6 +146,14 @@ fn main() {
         histogram.push(0);
         i = i + 1;
     }
+    let delay_histogram: Array<i64> = [];
+    i = 0;
+    while i < 128 * 48 {
+        delay_histogram.push(0);
+        i = i + 1;
+    }
+    let mut spawn_longest = 0;
+    let mut delay_longest = 0;
     let mut checksum = 0;
     let mut longest = 0;
     let mut samples = 0;
@@ -143,9 +161,18 @@ fn main() {
     while i < connections {
         let result = results[i];
         checksum = checksum + result.checksum;
+        let client_delay = result.delay;
+        let handler_delay = delays[i];
+        delay_histogram[bucket_index(client_delay)] = delay_histogram[bucket_index(client_delay)] + 1;
+        delay_histogram[bucket_index(handler_delay)] = delay_histogram[bucket_index(handler_delay)] + 1;
+        if client_delay > delay_longest { delay_longest = client_delay; }
+        if handler_delay > delay_longest { delay_longest = handler_delay; }
         let mut j = 0;
         while j < result.latencies.len() {
             let latency = result.latencies[j];
+            let mut from_spawn = latency;
+            if j == 0 { from_spawn = latency + result.delay; }
+            if from_spawn > spawn_longest { spawn_longest = from_spawn; }
             let index = bucket_index(latency);
             histogram[index] = histogram[index] + 1;
             if latency > longest {
@@ -171,6 +198,16 @@ fn main() {
     println(percentile(histogram, samples, 99));
     println("LATENCY_MAX_NS");
     println(longest);
+    println("SPAWN_LATENCY_MAX_NS");
+    println(spawn_longest);
+    println("SPAWN_DELAY_P50_NS");
+    println(percentile(delay_histogram, 2 * connections, 50));
+    println("SPAWN_DELAY_P90_NS");
+    println(percentile(delay_histogram, 2 * connections, 90));
+    println("SPAWN_DELAY_P99_NS");
+    println(percentile(delay_histogram, 2 * connections, 99));
+    println("SPAWN_DELAY_MAX_NS");
+    println(delay_longest);
     println("WILLOW_TOTAL_ALLOC_BYTES");
     println(allocated_after - allocated_before);
     println("WILLOW_LIVE_BYTES");

@@ -1527,11 +1527,11 @@ impl SpawnTarget<'_> {
         cancel: Option<RuntimeCancelFn>,
         cooperative_poll: bool,
         native_cleanup: bool,
-    ) {
+    ) -> bool {
         let _no_preempt = crate::preempt::NoPreemptGuard::enter();
         let task = self.initialized_task(id, poll, frame, cancel, cooperative_poll, native_cleanup);
         self.tasks.insert(id, task);
-        self.run_queues.push_spawned(id);
+        self.run_queues.push_spawned(id)
     }
 
     #[allow(
@@ -1991,7 +1991,7 @@ fn finish_poll_boundary_in(
     components: &SchedulerComponents,
     id: RuntimeTaskId,
     boundary: GlobalPollBoundary,
-) {
+) -> BoundaryOutcome {
     let tasks = &components.tasks;
     let run_queues = &components.run_queues;
     let direct = matches!(
@@ -2036,54 +2036,57 @@ fn finish_poll_boundary_in(
         if outcome == BoundaryOutcome::Requeue {
             run_queues.push_local(current_worker(), id);
         }
-        return;
+        return outcome;
     }
-    tasks.with_mut(id, |task| {
-        TaskExecution::publish(task);
-        let before = task.state.lifecycle();
-        let yielded = task.yield_requested;
-        task.yield_requested = false;
-        // Source suspension permits transfer of the compiler-checked Send
-        // frame. Quantum expiration does not transfer source-local ownership.
-        // Install/release the lease under the existing boundary shard lock,
-        // before making the task stealable again.
-        match boundary {
-            GlobalPollBoundary::Preempted => {
-                task.worker_affinity
-                    .get_or_insert_with(|| components.affinities.acquire(current_worker()));
+    tasks
+        .with_mut(id, |task| {
+            TaskExecution::publish(task);
+            let before = task.state.lifecycle();
+            let yielded = task.yield_requested;
+            task.yield_requested = false;
+            // Source suspension permits transfer of the compiler-checked Send
+            // frame. Quantum expiration does not transfer source-local ownership.
+            // Install/release the lease under the existing boundary shard lock,
+            // before making the task stealable again.
+            match boundary {
+                GlobalPollBoundary::Preempted => {
+                    task.worker_affinity
+                        .get_or_insert_with(|| components.affinities.acquire(current_worker()));
+                }
+                GlobalPollBoundary::Pending | GlobalPollBoundary::Runnable => {
+                    if task
+                        .worker_affinity
+                        .as_ref()
+                        .is_some_and(|lease| !lease.is_local_task())
+                    {
+                        task.worker_affinity = None;
+                    }
+                }
+                GlobalPollBoundary::BlockedSyscall => {}
             }
-            GlobalPollBoundary::Pending | GlobalPollBoundary::Runnable => {
-                if task
-                    .worker_affinity
-                    .as_ref()
-                    .is_some_and(|lease| !lease.is_local_task())
-                {
-                    task.worker_affinity = None;
+            let outcome = match boundary {
+                GlobalPollBoundary::Pending if yielded => task.state.requeue_after_poll(),
+                GlobalPollBoundary::Pending => task.state.park_after_poll(),
+                GlobalPollBoundary::Runnable | GlobalPollBoundary::Preempted => {
+                    task.state.requeue_after_poll()
+                }
+                GlobalPollBoundary::BlockedSyscall => task.state.block_on_syscall(),
+            };
+            if outcome == BoundaryOutcome::Requeue {
+                // A task that remains runnable after its poll keeps worker
+                // affinity. External wakes and newly spawned work enter the shared
+                // overflow queue, while other workers can still steal from this
+                // local queue. A task bound to one worker goes where no thief can
+                // take it only to reroute it back.
+                match task.required_worker() {
+                    Some(owner) => run_queues.push_pinned(owner, id),
+                    None => run_queues.push_local(current_worker(), id),
                 }
             }
-            GlobalPollBoundary::BlockedSyscall => {}
-        }
-        let outcome = match boundary {
-            GlobalPollBoundary::Pending if yielded => task.state.requeue_after_poll(),
-            GlobalPollBoundary::Pending => task.state.park_after_poll(),
-            GlobalPollBoundary::Runnable | GlobalPollBoundary::Preempted => {
-                task.state.requeue_after_poll()
-            }
-            GlobalPollBoundary::BlockedSyscall => task.state.block_on_syscall(),
-        };
-        if outcome == BoundaryOutcome::Requeue {
-            // A task that remains runnable after its poll keeps worker
-            // affinity. External wakes and newly spawned work enter the shared
-            // overflow queue, while other workers can still steal from this
-            // local queue. A task bound to one worker goes where no thief can
-            // take it only to reroute it back.
-            match task.required_worker() {
-                Some(owner) => run_queues.push_pinned(owner, id),
-                None => run_queues.push_local(current_worker(), id),
-            }
-        }
-        tasks.reconcile_blocked_transition(before, task.state.lifecycle());
-    });
+            tasks.reconcile_blocked_transition(before, task.state.lifecycle());
+            outcome
+        })
+        .unwrap_or(BoundaryOutcome::NotOwner)
 }
 
 /// Snapshot dispatch metadata while the claim owns the task shard. Once

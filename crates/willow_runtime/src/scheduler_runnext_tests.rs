@@ -249,7 +249,7 @@ unsafe extern "C" fn ping_pong(frame: *mut c_void) -> i32 {
         crate::preempt::test_clock::TestClock::advance(Duration::from_micros(100));
         if exchanges == 16 {
             // Publish globally from a foreign thread so the pair still has a
-            // sole local handoff. Only quantum expiry exposes the global turn.
+            // sole local handoff. Shared work must interrupt inheritance.
             let observer = PROBE.load(Ordering::Acquire);
             std::thread::spawn(crate::runtime::serving(move || wake_global_task(observer)))
                 .join()
@@ -321,7 +321,7 @@ fn runnext_ping_pong_cannot_starve_an_already_runnable_observer() {
     assert!(Instant::now() < deadline, "observer exceeded hang guard");
     let exchanges = EXCHANGES.load(Ordering::Acquire);
     assert!(
-        (16..=120).contains(&exchanges),
+        (16..=18).contains(&exchanges),
         "observer ran after {exchanges} exchanges"
     );
     CHANNELS.lock().unwrap().clear();
@@ -674,5 +674,25 @@ fn shared_control_current_handle_rejects_an_aliased_numeric_id() {
     crate::panic_context::replace_current_context(old);
     assert!(Arc::ptr_eq(&current_channel_control(id).unwrap(), &actual));
     with_global(|sched| sched.complete(id));
+    set_current_task(None);
+}
+
+#[test]
+fn runnext_voluntary_yield_cannot_lend_an_unrelated_quantum() {
+    let _runtime = crate::gc::isolated_runtime();
+    let _clock = crate::preempt::test_clock::TestClock::new();
+    let id = with_global(|sched| sched.spawn_placeholder());
+    let scope = crate::preempt::HandoffScope::enter();
+    set_current_task(Some(id));
+    // SAFETY: A null flag is supported and retains no external storage.
+    unsafe {
+        crate::preempt::begin_quantum(
+            crate::preempt::PreemptConfig::from_env_values(None, Some("10")),
+            std::ptr::null(),
+        );
+    }
+    assert!(crate::preempt::HandoffScope::capture(&scope));
+    willow_sched_yield();
+    assert!(!crate::preempt::HandoffScope::capture(&scope));
     set_current_task(None);
 }

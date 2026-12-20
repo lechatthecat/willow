@@ -451,9 +451,7 @@ fn global_burst_notifies_once_and_refill_shares_with_one_successor() {
 fn global_priority_probe_does_not_lock_local_for_refill() {
     let queues = RunQueues::new(2);
     queues.push_global_batch(&(0..64).collect::<Vec<_>>());
-    queues.locals[0]
-        .prefer_global
-        .store(true, Ordering::Relaxed);
+    queues.locals[0].selection.store(1, Ordering::Relaxed);
     let local = queues.locals[0].owner.lock().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
@@ -607,11 +605,11 @@ fn worker_queue_headers_are_separated_and_priority_stays_worker_local() {
     for worker in 0..8 {
         let address = &queues.locals[worker] as *const LocalRunQueue as usize;
         assert_eq!(address % 128, 0);
-        assert!(!queues.locals[worker].prefer_global.load(Ordering::Relaxed));
+        assert!(queues.locals[worker].selection.load(Ordering::Relaxed) & 1 == 0);
         assert_eq!(queues.pop_for_worker(worker), None);
-        assert!(queues.locals[worker].prefer_global.load(Ordering::Relaxed));
+        assert!(queues.locals[worker].selection.load(Ordering::Relaxed) & 1 != 0);
         for other in worker + 1..8 {
-            assert!(!queues.locals[other].prefer_global.load(Ordering::Relaxed));
+            assert!(queues.locals[other].selection.load(Ordering::Relaxed) & 1 == 0);
         }
     }
 }
@@ -843,4 +841,715 @@ fn foreign_owner_placeholder_transition_discards_stale_token_on_claim() {
         assert_eq!(queues.len(), 0);
         gate.wait();
     });
+}
+
+#[test]
+fn spawn_distribution_overflow_is_bounded_and_linear() {
+    for size in [64, 65, 256, 257, 1_000, 10_000, 100_000] {
+        let queues = RunQueues::new(8);
+        queues.with_owner(0, || {
+            for id in 1..=size {
+                assert!(queues.locals[0].publish_spawned(id, &queues));
+                assert!(queues.locals[0].spawned_stealer.len() <= SPAWN_LANE_CAPACITY);
+            }
+            let exported = queues.fresh_len.load(Ordering::Acquire);
+            let retained = queues.locals[0].len.load(Ordering::Acquire);
+            assert_eq!(exported + retained, size as usize);
+            assert_eq!(exported, (size as usize).saturating_sub(SPAWN_LANE_CAPACITY / 2 + 1) / (SPAWN_LANE_CAPACITY / 2) * (SPAWN_LANE_CAPACITY / 2));
+            assert_eq!(queues.metrics_snapshot().global_pushes, exported as u64);
+            // Each spawn has one initial push. Every exported ID adds one
+            // steal and one global push, so <=3 queue operations per spawn.
+            let operations = size as usize + 2 * exported;
+            assert!(operations <= 3 * size as usize);
+            println!("spawns={size} exported={exported} retained={retained} queue_operations={operations}");
+            let mut found = std::collections::HashSet::new();
+            while let Some(id) = queues.pop_for_worker(0) {
+                assert!(found.insert(id));
+            }
+            assert_eq!(found.len(), size as usize);
+            assert_eq!(queues.len(), 0);
+            let metrics = queues.metrics_snapshot();
+            let refilled = exported as u64 - metrics.global_pop_hits;
+            assert_eq!(metrics.local_pushes, refilled);
+            // Initial publication, export, refill and final consumption each
+            // touch an ID a constant number of times, including adverse bursts.
+            let total_operations = 2 * size + 2 * exported as u64 + 2 * refilled;
+            assert!(total_operations <= 6 * size);
+            println!("spawns={size} total_queue_operations={total_operations} refilled={refilled}");
+        });
+    }
+}
+
+#[test]
+fn spawn_distribution_busy_peer_services_pair_with_explicit_turn_bound() {
+    for workers in [2, 8] {
+        let queues = RunQueues::new(workers);
+        queues.with_owner(0, || {
+            assert!(queues.locals[0].publish_spawned(1, &queues));
+            assert!(queues.locals[0].publish_spawned(2, &queues));
+            // The spawner keeps ownership for the entire peer drive. The
+            // peer always has FIFO work: this never exercises idle stealing.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        queues.with_owner(1, || {
+                            let bound = 2 * BUSY_SPAWN_TURN as usize * (workers - 1);
+                            for id in 3..=bound as u64 + 3 {
+                                queues.push_local(1, id);
+                            }
+                            let mut pair = Vec::new();
+                            for turn in 1..=bound {
+                                let id = queues.pop_for_worker(1).unwrap();
+                                if id <= 2 {
+                                    pair.push((id, turn));
+                                }
+                            }
+                            assert_eq!(pair.len(), 2);
+                            assert_eq!(pair[0].0, 1);
+                            assert_eq!(pair[1].0, 2);
+                            assert!(
+                                pair[1].1 - pair[0].1 <= BUSY_SPAWN_TURN as usize * (workers - 1)
+                            );
+                        });
+                    })
+                    .join()
+                    .unwrap();
+            });
+            assert_eq!(queues.locals[0].len.load(Ordering::Acquire), 0);
+        });
+    }
+}
+
+#[test]
+fn spawn_distribution_retains_lifo_and_pinned_affinity() {
+    let queues = RunQueues::new(2);
+    queues.with_owner(0, || {
+        for id in 1..=257 {
+            assert!(queues.locals[0].publish_spawned(id, &queues));
+        }
+        queues.push_pinned(0, 1000);
+        assert_eq!(queues.locals[0].pop(), Some(257));
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    queues.with_owner(1, || {
+                        while let Some(id) = queues.pop_for_worker(1) {
+                            assert_ne!(id, 1000);
+                        }
+                    });
+                })
+                .join()
+                .unwrap();
+        });
+        assert_eq!(queues.locals[0].pop(), Some(1000));
+        assert_eq!(queues.len(), 0);
+    });
+}
+
+#[test]
+fn spawn_distribution_batch_stealing_respects_destination_bound() {
+    let queues = RunQueues::new(2);
+    queues.with_owner(0, || {
+        for id in 1..=SPAWN_LANE_CAPACITY as u64 {
+            queues.locals[0].publish_spawned(id, &queues);
+        }
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    queues.with_owner(1, || {
+                        for id in 1001..=1000 + SPAWN_LANE_CAPACITY as u64 {
+                            queues.locals[1].publish_spawned(id, &queues);
+                        }
+                        for _ in 0..SPAWN_LANE_CAPACITY {
+                            assert!(queues.locals[0].steal_into(&queues.locals[1]).is_some());
+                            assert!(queues.locals[1].spawned_stealer.len() <= SPAWN_LANE_CAPACITY);
+                        }
+                    });
+                })
+                .join()
+                .unwrap();
+        });
+        assert_eq!(queues.len(), SPAWN_LANE_CAPACITY);
+    });
+}
+
+#[test]
+fn spawn_distribution_removal_and_shutdown_cover_both_lanes() {
+    for workers in [1, 2, 8] {
+        let queues = RunQueues::new(workers);
+        queues.with_owner(0, || {
+            for id in 1..=10_000 {
+                queues.locals[0].publish_spawned(id, &queues);
+            }
+            for id in [1, 128, 129, 256, 257, 9999, 10_000] {
+                assert!(queues.remove(id));
+                assert!(!queues.remove(id));
+            }
+            assert_eq!(queues.len(), 9993);
+            queues.clear();
+            assert_eq!(queues.len(), 0);
+            assert_eq!(queues.pop_for_worker(0), None);
+        });
+    }
+}
+
+#[test]
+fn spawn_distribution_busy_admission_is_bounded_without_flooding_local_work() {
+    let queues = RunQueues::new(2);
+    queues.with_owner(0, || {
+        for id in 1..=257 {
+            queues.locals[0].publish_spawned(id, &queues);
+        }
+        // Isolate shared admission from the independently tested peer probe.
+        while queues.locals[0].pop().is_some() {}
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    queues.with_owner(1, || {
+                        queues.push_local(1, 1001);
+                        let before = queues.fresh_len.load(Ordering::Acquire);
+                        // Busy FIFO workers participate without requiring a
+                        // handoff or a completed/parked task first.
+                        // Three admission turns still reserve a turn for
+                        // existing work; no batch multiplies the active set.
+                        let selected = (0..4)
+                            .map(|_| {
+                                queues
+                                    .pop_for_worker_admitting(1, false, false, false)
+                                    .unwrap()
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(selected.iter().filter(|&&id| id < 1000).count(), 3);
+                        assert!(selected.contains(&1001));
+                        assert_eq!(queues.fresh_len.load(Ordering::Acquire), before - 3);
+                    });
+                })
+                .join()
+                .unwrap();
+        });
+    });
+}
+
+#[test]
+fn spawn_distribution_busy_probe_preserves_a_progressing_owners_tree() {
+    let queues = RunQueues::new(2);
+    queues.with_owner(0, || {
+        queues.locals[0].publish_spawned(1, &queues);
+        queues.locals[0].publish_spawned(2, &queues);
+        // The owner made a selection since the last peer observation.
+        queues.locals[0].selection.store(2, Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    queues.with_owner(1, || {
+                        for id in 1001..=1100 {
+                            queues.push_local(1, id);
+                        }
+                        for _ in 0..BUSY_SPAWN_TURN {
+                            assert!(queues.pop_for_worker(1).unwrap() >= 1001);
+                        }
+                        // The owner now holds its poll. A second observation of
+                        // the same sequence makes its oldest spawn eligible.
+                        for _ in 0..BUSY_SPAWN_TURN - 1 {
+                            assert!(queues.pop_for_worker(1).unwrap() >= 1001);
+                        }
+                        assert_eq!(queues.pop_for_worker(1), Some(1));
+                    });
+                })
+                .join()
+                .unwrap();
+        });
+    });
+}
+
+#[test]
+fn spawn_distribution_idle_refill_wakes_a_successor_and_stays_bounded() {
+    let queues = RunQueues::new(8);
+    for id in 1..=1000 {
+        queues.push_spawned(id);
+    }
+    let before = queues
+        .observation
+        .idle_notifications
+        .load(Ordering::Relaxed);
+    queues.with_owner(0, || {
+        assert_eq!(queues.pop_for_worker(0), Some(1));
+        assert_eq!(queues.locals[0].spawned_stealer.len(), 31);
+        assert_eq!(queues.fresh_len.load(Ordering::Acquire), 968);
+        assert_eq!(queues.len(), 999);
+        assert!(
+            queues
+                .observation
+                .idle_notifications
+                .load(Ordering::Relaxed)
+                > before
+        );
+    });
+}
+
+#[test]
+fn spawn_distribution_quantum_boundaries_service_a_pair_before_two_quanta() {
+    let queues = RunQueues::new(8);
+    queues.with_owner(0, || {
+        queues.locals[0].publish_spawned(1, &queues);
+        queues.locals[0].publish_spawned(2, &queues);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    queues.with_owner(1, || {
+                        queues.push_local(1, 1001);
+                        // Explicit quantum sequence points, independent of the
+                        // ordinary selection cadence and the owner's progress.
+                        queues.locals[0].selection.store(2, Ordering::Relaxed);
+                        assert_eq!(
+                            queues.pop_for_worker_admitting(1, false, true, false),
+                            Some(1)
+                        );
+                        queues.locals[0].selection.store(4, Ordering::Relaxed);
+                        assert_eq!(
+                            queues.pop_for_worker_admitting(1, false, true, false),
+                            Some(2)
+                        );
+                        assert_eq!(queues.pop_for_worker(1), Some(1001));
+                    });
+                })
+                .join()
+                .unwrap();
+        });
+    });
+}
+
+#[test]
+fn spawn_distribution_preempted_spawner_shares_residual_pairs_before_resuming() {
+    let queues = RunQueues::new(8);
+    queues.with_owner(0, || {
+        for count in [2, 128, 256] {
+            for id in 1..=count {
+                queues.locals[0].publish_spawned(id, &queues);
+            }
+            queues.push_pinned(0, 1000);
+            // This sequence point is before the spawner resumes its pinned
+            // continuation. All residual pairs become visible to busy peers.
+            queues.share_preempted_spawns(0);
+            assert_eq!(queues.fresh_len.load(Ordering::Acquire), count as usize);
+            assert!(queues.locals[0].spawned_stealer.is_empty());
+            assert_eq!(queues.locals[0].pop(), Some(1000));
+            let mut seen = std::collections::HashSet::new();
+            while let Some(id) = queues.pop_for_worker(1) {
+                assert!(seen.insert(id));
+            }
+            assert_eq!(seen.len(), count as usize);
+            assert_eq!(queues.len(), 0);
+        }
+    });
+}
+
+#[test]
+fn spawn_distribution_notification_coalescing_rearms_before_idle_probes() {
+    let queues = RunQueues::with_parking(2, Arc::new(parking::Parking::default()));
+    let depth = SCHED_RUN_DEPTH.with(|slot| slot.replace(1));
+    queues.with_owner(0, || {
+        let before = queues.parking.generation();
+        for id in 1..=256 {
+            queues.push_local(0, id);
+        }
+        assert_eq!(queues.parking.generation(), before + 1);
+        // Publication preceded the peer's probe: it must observe the task.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    queues.with_owner(1, || {
+                        assert_eq!(queues.pop_for_worker(1), Some(1));
+                    })
+                })
+                .join()
+                .unwrap();
+        });
+        queues.push_local(0, 257);
+        assert_eq!(queues.parking.generation(), before + 2);
+        // A pinned backlog is not stealable and cannot suppress a new wake.
+        queues.push_pinned(0, 1000);
+        queues.push_pinned(0, 1001);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    queues.with_owner(1, || {
+                        for expected in 2..=257 {
+                            assert_eq!(queues.pop_for_worker(1), Some(expected));
+                        }
+                        assert_eq!(queues.pop_for_worker(1), None);
+                    })
+                })
+                .join()
+                .unwrap();
+        });
+        let after_empty_probe = queues.parking.generation();
+        queues.push_local(0, 258);
+        assert_eq!(queues.parking.generation(), after_empty_probe + 1);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    queues.with_owner(1, || {
+                        assert_eq!(queues.pop_for_worker(1), Some(258));
+                        assert_eq!(queues.pop_for_worker(1), None);
+                    })
+                })
+                .join()
+                .unwrap();
+        });
+        assert_eq!(queues.locals[0].len.load(Ordering::Acquire), 2);
+    });
+    SCHED_RUN_DEPTH.with(|slot| slot.set(depth));
+}
+
+#[test]
+fn spawn_distribution_idle_fifo_batches_keep_tokens_unique_and_pinned_work_local() {
+    const COUNT: usize = 4096;
+    let queues = RunQueues::new(8);
+    let seen = (0..COUNT).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
+    queues.with_owner(0, || {
+        for id in 0..COUNT {
+            queues.push_local(0, id as u64);
+        }
+        queues.push_pinned(0, COUNT as u64);
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for worker in [1, 2] {
+                let queues = &queues;
+                let seen = &seen;
+                let start = &start;
+                scope.spawn(move || {
+                    queues.with_owner(worker, || {
+                        start.wait();
+                        while let Some(id) = queues.pop_for_worker(worker) {
+                            assert!((id as usize) < COUNT);
+                            assert_eq!(seen[id as usize].fetch_add(1, Ordering::Relaxed), 0);
+                            assert!(
+                                queues.locals[worker].len.load(Ordering::Acquire)
+                                    <= SPAWN_LANE_CAPACITY / 2
+                            );
+                        }
+                    })
+                });
+            }
+            start.wait();
+        });
+        assert_eq!(queues.locals[0].pop(), Some(COUNT as u64));
+    });
+    assert!(seen.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+    assert_eq!(queues.len(), 0);
+    let metrics = queues.metrics_snapshot();
+    assert!(metrics.steal_successes <= COUNT as u64 / 16 + 32);
+    assert_eq!(
+        metrics.local_pop_hits + metrics.steal_successes,
+        COUNT as u64
+    );
+    assert_eq!(metrics.victim_locks, 0);
+}
+
+#[test]
+fn spawn_distribution_pending_yields_and_wake_races_do_not_free_an_active_slot() {
+    let _runtime = crate::gc::isolated_runtime();
+    reset_global_scheduler_for_test();
+    replace_global_scheduler_for_test(1);
+    unsafe extern "C" fn pending(_: *mut c_void) -> i32 {
+        RUNTIME_POLL_PENDING
+    }
+    let frame = crate::async_frame::willow_async_frame_alloc(0, 0).cast();
+    // SAFETY: The callback accesses no payload; the scheduler retains the frame.
+    let id = unsafe { willow_sched_spawn_cooperative(pending, frame) } as u64;
+    assert_eq!(claim_global_ready_for_worker(0, None).unwrap().0, id);
+    willow_sched_yield();
+    assert_eq!(
+        finish_poll_boundary_in(global_components(), id, GlobalPollBoundary::Pending),
+        BoundaryOutcome::Requeue
+    );
+    set_current_task(None);
+    assert_eq!(claim_global_ready_for_worker(0, None).unwrap().0, id);
+    wake_global_task(id);
+    assert_eq!(
+        finish_poll_boundary_in(global_components(), id, GlobalPollBoundary::Pending),
+        BoundaryOutcome::Requeue
+    );
+    set_current_task(None);
+    assert_eq!(claim_global_ready_for_worker(0, None).unwrap().0, id);
+    assert_eq!(
+        finish_poll_boundary_in(global_components(), id, GlobalPollBoundary::Pending),
+        BoundaryOutcome::Suspended
+    );
+    set_current_task(None);
+    with_global(|sched| sched.finalize_cancelled(id));
+}
+
+#[test]
+fn spawn_distribution_channel_handoffs_preserve_all_lanes_with_retained_spawns() {
+    let queues = RunQueues::new(2);
+    queues.with_owner(0, || {
+        queues.locals[0].publish_spawned(1, &queues);
+        queues.push_local(0, 2);
+        queues.push_global(3);
+        for id in 10..=40 {
+            queues.redistribute_spawn(id);
+        }
+        let mut seen = Vec::new();
+        for _ in 0..16 {
+            seen.push(
+                queues
+                    .pop_for_worker_admitting(0, true, false, false)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            seen[0], 10,
+            "retained spawns must not mask shared admission"
+        );
+        assert_eq!(seen[3], 3, "existing global work retains its turn");
+        assert_eq!(seen[1], 11);
+        assert!(seen.contains(&1), "retained LIFO work must receive service");
+        assert!(seen.contains(&2), "FIFO wakes must receive service");
+    });
+}
+
+#[test]
+fn spawn_distribution_busy_peer_transfers_a_batch_while_owner_holds_its_poll() {
+    let queues = RunQueues::new(8);
+    queues.with_owner(0, || {
+        for id in 1..=64 {
+            queues.locals[0].publish_spawned(id, &queues);
+        }
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    queues.with_owner(1, || {
+                        for id in 1000..2000 {
+                            queues.push_local(1, id);
+                        }
+                        let bound = BUSY_SPAWN_TURN as usize * 7;
+                        for _ in 1..bound {
+                            assert!(queues.pop_for_worker(1).unwrap() >= 1000);
+                        }
+                        let first = queues.pop_for_worker(1).unwrap();
+                        assert!((1..=32).contains(&first));
+                        assert_eq!(queues.locals[0].spawned_stealer.len(), 32);
+                        assert_eq!(queues.locals[1].spawned_stealer.len(), 31);
+                        let mut seen = std::collections::HashSet::from([first]);
+                        for _ in 0..128 {
+                            let id = queues.pop_for_worker(1).unwrap();
+                            if id < 1000 {
+                                assert!(seen.insert(id));
+                            }
+                        }
+                        assert!((1..=32).all(|id| seen.contains(&id)));
+                        assert!(queues.locals[1].len.load(Ordering::Acquire) > 0);
+                    })
+                })
+                .join()
+                .unwrap();
+        });
+    });
+}
+
+#[test]
+fn spawn_distribution_completion_preserves_retained_lifo_subtree() {
+    let queues = RunQueues::new(1);
+    queues.with_owner(0, || {
+        for id in 1..=40 {
+            queues.locals[0].publish_spawned(id, &queues);
+        }
+        queues.redistribute_spawn(1000);
+        for expected in (1..=40).rev() {
+            assert_eq!(
+                queues.pop_for_worker_admitting(0, false, false, true),
+                Some(expected)
+            );
+            assert_eq!(queues.fresh_len.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(
+            queues.pop_for_worker_admitting(0, false, false, true),
+            Some(1000)
+        );
+    });
+}
+
+#[test]
+fn spawn_distribution_overflow_reports_bounded_safepoint_sequence_points() {
+    let queues = RunQueues::new(1);
+    let previous = SCHED_RUN_DEPTH.with(|slot| slot.replace(1));
+    queues.with_owner(0, || {
+        let mut boundaries = Vec::new();
+        for id in 1..=257 {
+            if queues.push_spawned(id) {
+                boundaries.push(id);
+            }
+        }
+        assert_eq!(boundaries, vec![65, 97, 129, 161, 193, 225, 257]);
+        assert_eq!(queues.len(), 257);
+    });
+    SCHED_RUN_DEPTH.with(|slot| slot.set(previous));
+}
+
+#[test]
+fn spawn_distribution_overflow_acknowledges_pending_gc_before_returning() {
+    let _runtime = crate::gc::isolated_runtime();
+    reset_global_scheduler_for_test();
+    replace_global_scheduler_for_test(1);
+    unsafe extern "C" fn ready(_: *mut c_void) -> i32 {
+        RUNTIME_POLL_READY
+    }
+    let mutator = crate::gc::MutatorRegistration::new();
+    let previous = SCHED_RUN_DEPTH.with(|slot| slot.replace(1));
+    let queues = global_run_queues();
+    let mut ids = Vec::new();
+    let mut stopped_after_spawn = false;
+    let collector = queues.with_owner(0, || {
+        for _ in 0..64 {
+            // SAFETY: The native callback never dereferences its null payload.
+            ids.push(unsafe {
+                spawn_global_task_initialized_inner(
+                    ready,
+                    std::ptr::null_mut(),
+                    None,
+                    |_| {},
+                    false,
+                    true,
+                )
+            });
+        }
+        let collector = std::thread::spawn(crate::runtime::serving(|| {
+            crate::gc::minor_collect_pinning_for_test();
+        }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !crate::gc::stop_pending_for_test() {
+            assert!(
+                Instant::now() < deadline,
+                "collector did not request its stop"
+            );
+            std::thread::yield_now();
+        }
+        // No allocation or explicit safepoint between the request and spawn.
+        // SAFETY: The callback accesses no frame; publication roots no payload.
+        ids.push(unsafe {
+            spawn_global_task_initialized_inner(
+                ready,
+                std::ptr::null_mut(),
+                None,
+                |_| {},
+                false,
+                true,
+            )
+        });
+        stopped_after_spawn = crate::gc::stop_pending_for_test();
+        // Release a broken implementation's collector before asserting, so
+        // failure is deterministic instead of hanging while joining it.
+        if stopped_after_spawn {
+            crate::gc::willow_gc_safepoint();
+        }
+        collector
+    });
+    SCHED_RUN_DEPTH.with(|slot| slot.set(previous));
+    drop(mutator);
+    collector.join().unwrap();
+    for id in ids {
+        with_global(|sched| sched.finalize_cancelled(id));
+    }
+    assert!(
+        !stopped_after_spawn,
+        "overflow returned without acknowledging GC"
+    );
+}
+
+#[test]
+fn spawn_distribution_replenished_lifo_cannot_starve_older_fresh_tasks() {
+    for workers in [1, 2, 8] {
+        for quantum_expired in [false, true] {
+            for initial_turn in [0, FRESH_ADMISSION_TURN / 2, FRESH_ADMISSION_TURN - 1] {
+                let queues = RunQueues::new(workers);
+                // Every worker retains a lane throughout the observation.
+                for worker in 0..workers {
+                    queues.with_owner(worker, || {
+                        queues.locals[worker].publish_spawned(100 + worker as u64, &queues);
+                    });
+                }
+                queues.with_owner(0, || {
+                    queues.locals[0]
+                        .selection
+                        .store(initial_turn * 2, Ordering::Relaxed);
+                    for id in 1..=3 {
+                        queues.redistribute_spawn(id);
+                    }
+                    let mut seen = 0;
+                    let mut last_service = 0;
+                    for turn in 1..=3 * FRESH_ADMISSION_TURN {
+                        let id = queues
+                            .pop_for_worker_admitting(0, false, quantum_expired, true)
+                            .unwrap();
+                        if id <= 3 {
+                            seen += 1;
+                            assert_eq!(id, seen);
+                            assert!(turn - last_service <= FRESH_ADMISSION_TURN);
+                            last_service = turn;
+                        } else {
+                            // A short task spawns its successor before completion.
+                            // No drain, idle transition or elapsed-time wait occurs.
+                            queues.locals[0].publish_spawned(id, &queues);
+                        }
+                        assert!(!queues.locals[0].spawned_stealer.is_empty());
+                        if seen == 3 {
+                            break;
+                        }
+                    }
+                    assert_eq!(seen, 3, "fresh tasks starved behind replenished spawns");
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn spawn_distribution_quantum_turns_bound_all_replenished_lanes() {
+    for workers in [1, 2, 8] {
+        let queues = RunQueues::new(workers);
+        queues.with_owner(0, || {
+            queues.redistribute_spawn(1);
+            queues.push_pinned(0, 2);
+            queues.push_local(0, 3);
+            queues.push_global(4);
+            queues.locals[0].publish_spawned(5, &queues);
+            let mut last = [0; 5];
+            let mut counts = [0; 5];
+            for boundary in 1..=128 {
+                // Adversarial ordinary-cadence alignment must not reset the
+                // quantum cadence. Every selected lane is replenished at once.
+                queues.locals[0].selection.store(0, Ordering::Relaxed);
+                let id = queues
+                    .pop_for_worker_admitting(0, true, true, true)
+                    .unwrap();
+                let index = id as usize - 1;
+                assert!(boundary - last[index] <= 32);
+                last[index] = boundary;
+                counts[index] += 1;
+                match id {
+                    1 => queues.redistribute_spawn(id),
+                    2 => {
+                        queues.push_pinned(0, id);
+                    }
+                    3 => {
+                        queues.push_local(0, id);
+                    }
+                    4 => queues.push_global(id),
+                    5 => {
+                        queues.locals[0].publish_spawned(id, &queues);
+                    }
+                    _ => unreachable!(),
+                }
+                for previous in last {
+                    assert!(
+                        boundary - previous <= 32,
+                        "lane starved at quantum {boundary}"
+                    );
+                }
+            }
+            assert!(counts.into_iter().all(|count| count >= 4));
+        });
+    }
 }

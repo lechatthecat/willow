@@ -38,6 +38,11 @@ RESULT_METRICS = frozenset(
         "LATENCY_P50_NS",
         "LATENCY_P99_NS",
         "LATENCY_MAX_NS",
+        "SPAWN_LATENCY_MAX_NS",
+        "SPAWN_DELAY_P50_NS",
+        "SPAWN_DELAY_P90_NS",
+        "SPAWN_DELAY_P99_NS",
+        "SPAWN_DELAY_MAX_NS",
     }
 )
 

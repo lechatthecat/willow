@@ -243,17 +243,22 @@ func serverHandler(requests chan *serverRequest, responses chan *serverResponse,
 	}
 }
 
-func serverClient(conn int64, requests chan *serverRequest, responses chan *serverResponse, rounds int) (int64, []int64) {
+func serverClient(conn int64, requests chan *serverRequest, responses chan *serverResponse, rounds int, spawned time.Time) (int64, []int64, int64) {
+	started := time.Now()
+	delay := int64(started.Sub(spawned))
 	var latencies []int64
 	var checksum int64
 	for seq := 0; seq < rounds; seq++ {
 		sent := time.Now()
+		if seq == 0 {
+			sent = started
+		}
 		requests <- &serverRequest{conn: conn, seq: int64(seq)}
 		response := <-responses
 		latencies = append(latencies, int64(time.Since(sent)))
 		checksum += response.body[0] + response.body[7]
 	}
-	return checksum, latencies
+	return checksum, latencies, delay
 }
 
 // Log-linear bucket: 64 sub-buckets per power of two, under 1.6% relative error.
@@ -291,6 +296,7 @@ func serverSim(connections, rounds int) {
 	var served int64
 	checksums := make([]int64, connections)
 	latencies := make([][]int64, connections)
+	delays := make([]int64, 2*connections)
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
 
@@ -300,13 +306,16 @@ func serverSim(connections, rounds int) {
 	for i := 0; i < connections; i++ {
 		requests := make(chan *serverRequest, 1)
 		responses := make(chan *serverResponse, 1)
-		go func() {
+		handlerSpawned := time.Now()
+		go func(slot int) {
+			delays[2*slot] = int64(time.Since(handlerSpawned))
 			defer wg.Done()
 			serverHandler(requests, responses, rounds, &lock, &served)
-		}()
+		}(i)
+		clientSpawned := time.Now()
 		go func(slot int) {
 			defer wg.Done()
-			checksums[slot], latencies[slot] = serverClient(int64(slot), requests, responses, rounds)
+			checksums[slot], latencies[slot], delays[2*slot+1] = serverClient(int64(slot), requests, responses, rounds, clientSpawned)
 		}(i)
 	}
 	wg.Wait()
@@ -315,10 +324,24 @@ func serverSim(connections, rounds int) {
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
 	histogram := make([]int64, 128*48)
-	var checksum, longest, samples int64
+	var checksum, longest, samples, spawnLongest, delayLongest int64
+	delayHistogram := make([]int64, 128*48)
+	for _, delay := range delays {
+		delayHistogram[bucketIndex(delay)]++
+		if delay > delayLongest {
+			delayLongest = delay
+		}
+	}
 	for i := range latencies {
 		checksum += checksums[i]
-		for _, latency := range latencies[i] {
+		for j, latency := range latencies[i] {
+			fromSpawn := latency
+			if j == 0 {
+				fromSpawn += delays[2*i+1]
+			}
+			if fromSpawn > spawnLongest {
+				spawnLongest = fromSpawn
+			}
 			histogram[bucketIndex(latency)]++
 			if latency > longest {
 				longest = latency
@@ -336,6 +359,13 @@ func serverSim(connections, rounds int) {
 	fmt.Println(percentile(histogram, samples, 99))
 	fmt.Println("LATENCY_MAX_NS")
 	fmt.Println(longest)
+	fmt.Println("SPAWN_LATENCY_MAX_NS")
+	fmt.Println(spawnLongest)
+	for _, percent := range []int64{50, 90, 99} {
+		fmt.Printf("SPAWN_DELAY_P%d_NS\n%d\n", percent, percentile(delayHistogram, int64(len(delays)), percent))
+	}
+	fmt.Println("SPAWN_DELAY_MAX_NS")
+	fmt.Println(delayLongest)
 	printGcMetrics(&before, &after)
 }
 

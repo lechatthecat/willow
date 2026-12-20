@@ -92,7 +92,7 @@ pub(super) unsafe fn spawn_global_task_initialized_inner(
         crate::gc::PublicationPoint::Spawn,
         true,
     );
-    target.publish(id, poll, frame, cancel, cooperative_poll, native_cleanup);
+    let overflow = target.publish(id, poll, frame, cancel, cooperative_poll, native_cleanup);
     root.publish();
     crate::observability::record(
         crate::observability::RuntimeEventKind::TaskSpawn,
@@ -101,6 +101,13 @@ pub(super) unsafe fn spawn_global_task_initialized_inner(
         0,
     );
     crate::gc::stress_collect(StressKind::Scheduler);
+    if overflow {
+        // Publication is complete, the frame is rooted and no queue/table
+        // guard remains. A continuous spawner must acknowledge a pending GC
+        // stop even when publishing already-shared values needed no parking.
+        // The existing bounded overflow cadence keeps this off ordinary polls.
+        crate::gc::willow_gc_safepoint();
+    }
     id
 }
 
@@ -974,6 +981,10 @@ pub extern "C" fn willow_sched_sleep(millis: i64) {
 pub extern "C" fn willow_sched_yield() {
     if let Some(id) = current_task_id() {
         global_task_table().with_mut(id, |task| task.yield_requested = true);
+        // A voluntary yield gives up this quantum. In particular it must not
+        // lend a new handoff to an unrelated task already in runnext merely
+        // because the generated poll returns Pending.
+        crate::preempt::willow_preempt_end();
     }
     crate::gc::stress_collect(StressKind::Await);
 }

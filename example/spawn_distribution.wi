@@ -1,0 +1,45 @@
+import std::collections::Array;
+
+fn leaf(request: Channel<i64>, response: Channel<i64>) {
+    response.send(request.recv() + 1);
+}
+
+fn burst(count: i64) -> i64 {
+    let tasks: Array<Task<void>> = [];
+    let responses: Array<Channel<i64>> = [];
+    let mut i = 0;
+    while i < count {
+        let request = Channel<i64>::with_capacity(1);
+        let response = Channel<i64>::with_capacity(1);
+        tasks.push(spawn leaf(request, response));
+        responses.push(response);
+        request.send(i);
+        i = i + 1;
+        if i == count / 2 { gc_collect(); }
+    }
+    let mut sum = 0;
+    i = 0;
+    while i < count {
+        sum = sum + responses[i].recv();
+        tasks[i].join();
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn chain(depth: i64) -> i64 {
+    if depth == 0 { return 0; }
+    let child = spawn chain(depth - 1);
+    return child.join() + 1;
+}
+
+fn main() {
+    let count = i64::parse(env::arg(0).unwrap()).unwrap();
+    let direct = burst(count);
+    let nested = spawn burst(count);
+    let expected = count * (count + 1) / 2;
+    if direct != expected { panic("incorrect direct sum"); }
+    if nested.join() != expected { panic("incorrect nested sum"); }
+    if chain(512) != 512 { panic("incorrect deep chain"); }
+    println(direct);
+}

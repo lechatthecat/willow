@@ -1122,6 +1122,11 @@ struct CachedDispatch {
 struct HandoffCache {
     entries: [Option<CachedDispatch>; 2],
     replace: usize,
+    /// Per-drive signal; voluntary yields do not request this scan.
+    probe_after_quantum: bool,
+    /// A completed or genuinely parked poll freed an active slot. A Pending
+    /// yield or wake race does not: it remains in the runnable working set.
+    admit_fresh: bool,
 }
 
 impl HandoffCache {
@@ -1197,6 +1202,8 @@ fn claim_ready_with_handoff(
     let components = services.components();
     let queues = &components.run_queues;
     let tasks = &components.tasks;
+    let mut quantum_expired = std::mem::take(&mut cache.probe_after_quantum);
+    let released_slot = std::mem::take(&mut cache.admit_fresh);
     loop {
         // Publish the claim BEFORE the pop removes the id from every queue, and
         // keep it published until the claim has resolved into an active poll or
@@ -1205,7 +1212,20 @@ fn claim_ready_with_handoff(
         // handoff. No queue token can disappear between accounting domains.
         let mut in_flight = (!*active_poll || shared.is_none())
             .then(|| ClaimInFlight::enter_in(&components.claims));
-        let next = if HandoffScope::is_live(scope) {
+        // Overflowed spawns must receive service even while channel partners
+        // can keep inheriting a quantum. Keep the fast handoff when there is
+        // no shared work; otherwise use ordinary local/global fairness.
+        let handoff_status = HandoffScope::status(scope);
+        let handoff = handoff_status == Some(true);
+        quantum_expired |= handoff_status == Some(false);
+        let next = if handoff
+            && queues.global_len.load(Ordering::Relaxed) == 0
+            && queues.fresh_len.load(Ordering::Relaxed) == 0
+            && queues
+                .locals
+                .get(worker)
+                .is_none_or(|queue| queue.spawned_stealer.is_empty())
+        {
             queues.pop_runnext(worker)
         } else {
             None
@@ -1222,7 +1242,7 @@ fn claim_ready_with_handoff(
             if in_flight.is_none() {
                 in_flight = Some(ClaimInFlight::enter_in(&components.claims));
             }
-            queues.pop_for_worker(worker)?
+            queues.pop_for_worker_admitting(worker, handoff, quantum_expired, released_slot)?
         };
         if let Some(in_flight) = &mut in_flight {
             in_flight.popped();
@@ -1245,9 +1265,10 @@ fn claim_ready_with_handoff(
         if shared.is_some_and(|state| state.stop.load(Ordering::Acquire)) {
             drop(claim_guard);
             // The queue token is still set because no claim occurred.
-            match tasks.with(id, |task| task.local_worker()).flatten() {
-                Some(worker) => queues.push_pinned(worker, id),
-                None => queues.push_global(id),
+            match tasks.with(id, |task| (task.local_worker(), task.started)) {
+                Some((Some(worker), _)) => queues.push_pinned(worker, id),
+                Some((None, false)) => queues.redistribute_spawn(id),
+                _ => queues.push_global(id),
             }
             return None;
         }
@@ -1335,7 +1356,9 @@ fn claim_ready_with_handoff(
             Claim::Spread => {
                 HandoffScope::clear(scope);
                 // The queue token is still set because no claim occurred.
-                queues.push_global(id);
+                // Keep first polls out of ordinary wake/FIFO batches, whose
+                // handoff partners may otherwise hide them for a quantum.
+                queues.redistribute_spawn(id);
                 queues.notify_idle();
                 queues.defer_global_pop(worker);
                 return None;
@@ -1395,7 +1418,8 @@ pub(super) fn task_should_spread(
             // - 1 - active polls` peers are idle.
             // Test the per-worker lengths first: a busy pool answers there
             // without reading every accounting word.
-            let waiting = queues.global_len.load(Ordering::Relaxed);
+            let waiting = queues.global_len.load(Ordering::Relaxed)
+                + queues.fresh_len.load(Ordering::Relaxed);
             queues.idle_peers_exceed(worker, waiting)
                 && waiting
                     < queues
@@ -1821,6 +1845,9 @@ pub(super) fn scheduler_run_loop_in(
             });
         }
         if SPAWN_NOTIFICATION_PENDING.with(|pending| pending.replace(false)) {
+            if handoff_cache.probe_after_quantum {
+                components.run_queues.share_preempted_spawns(worker);
+            }
             owner.parking.notify_idle();
         }
         components.run_queues.flush_local_wake_notification(worker);
@@ -2261,6 +2288,7 @@ pub(super) fn scheduler_run_loop_in(
             result
         };
         let outcome = classify_poll_result(result);
+        handoff_cache.probe_after_quantum = outcome == PollOutcome::Preempted;
         if inherited_quantum && outcome == PollOutcome::Pending {
             handoff_cache.remember(id, work);
         }
@@ -2289,6 +2317,10 @@ pub(super) fn scheduler_run_loop_in(
         } else {
             Some(unit)
         };
+        handoff_cache.admit_fresh = matches!(
+            outcome,
+            PollOutcome::Ready | PollOutcome::Panicked | PollOutcome::Invalid(_)
+        );
         match outcome {
             PollOutcome::Ready if native_cancelled => {
                 SchedulerServices::with_scheduler(
@@ -2324,10 +2356,14 @@ pub(super) fn scheduler_run_loop_in(
                 );
             }
             PollOutcome::BlockedSyscall => {
-                finish_poll_boundary_in(components, id, GlobalPollBoundary::BlockedSyscall);
+                handoff_cache.admit_fresh =
+                    finish_poll_boundary_in(components, id, GlobalPollBoundary::BlockedSyscall)
+                        == BoundaryOutcome::Suspended;
             }
             PollOutcome::Pending => {
-                finish_poll_boundary_in(components, id, GlobalPollBoundary::Pending);
+                handoff_cache.admit_fresh =
+                    finish_poll_boundary_in(components, id, GlobalPollBoundary::Pending)
+                        == BoundaryOutcome::Suspended;
             }
             PollOutcome::Panicked | PollOutcome::Invalid(_) => {
                 // Fatal native/main failures close the claim gate before
@@ -2510,6 +2546,8 @@ mod handoff_accounting_tests {
                 None,
             ],
             replace: 1,
+            probe_after_quantum: false,
+            admit_fresh: false,
         };
         assert_eq!(Arc::strong_count(&control), 1);
         assert!(control.task_state.claim_queue_slot());

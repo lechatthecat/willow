@@ -302,3 +302,47 @@ fn idle_peer_count_excludes_the_claimer_and_busy_peers() {
         }
     }
 }
+
+#[test]
+fn spread_first_poll_retains_fresh_admission_through_refill() {
+    let _runtime = crate::gc::isolated_runtime();
+    reset_global_scheduler_for_test();
+    replace_global_scheduler_for_test(4);
+    let ids = with_global(|sched| {
+        (0..3)
+            .map(|_| sched.spawn_placeholder())
+            .collect::<Vec<_>>()
+    });
+    let queues = global_run_queues();
+    for &id in &ids[1..] {
+        assert!(queues.remove(id));
+        queues.push_local(0, id);
+    }
+    // Select the reserved local turn explicitly: ordinary busy turns may now
+    // admit the older fresh task before attempting this local first claim.
+    queues.locals[0].selection.store(6, Ordering::Relaxed);
+    let state = ParallelRunState::default();
+    assert!(claim_global_ready_for_worker(0, Some(&state)).is_none());
+    assert_eq!(queues.global_len.load(Ordering::Acquire), 0);
+    assert_eq!(queues.fresh_len.load(Ordering::Acquire), 2);
+    global_task_table()
+        .with(ids[1], |task| {
+            assert!(!task.started);
+            assert_eq!(task.spread_hops, 1);
+        })
+        .unwrap();
+    queues.with_owner(1, || {
+        queues.push_local(1, 1000);
+        assert_eq!(
+            queues.pop_for_worker_admitting(1, true, false, false),
+            Some(ids[0])
+        );
+        // The shared source keeps a last singleton instead of refilling it.
+        // It remains eligible at the next handoff admission sequence point.
+        assert_eq!(queues.fresh_len.load(Ordering::Acquire), 1);
+        assert_eq!(
+            queues.pop_for_worker_admitting(1, true, false, false),
+            Some(ids[1])
+        );
+    });
+}

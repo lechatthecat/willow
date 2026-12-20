@@ -324,10 +324,12 @@ public final class Bench {
             BlockingQueue<ServerRequest> requests,
             BlockingQueue<ServerResponse> responses,
             int rounds,
-            Latencies latencies) throws InterruptedException {
+            Latencies latencies, long spawned, long[] delays, int slot) throws InterruptedException {
+        long started = System.nanoTime();
+        delays[2 * slot + 1] = started - spawned;
         long checksum = 0;
         for (int seq = 0; seq < rounds; seq++) {
-            long sent = System.nanoTime();
+            long sent = seq == 0 ? started : System.nanoTime();
             requests.put(new ServerRequest(conn, seq));
             ServerResponse response = responses.take();
             latencies.add(System.nanoTime() - sent);
@@ -370,6 +372,7 @@ public final class Bench {
         ServerStats stats = new ServerStats();
         long[] checksums = new long[connections];
         Latencies[] latencies = new Latencies[connections];
+        long[] delays = new long[2 * connections];
         long allocatedBefore = totalAllocatedBytes();
         long gcCountBefore = gcCount();
         long gcTimeBefore = gcTimeMillis();
@@ -381,10 +384,14 @@ public final class Bench {
             BlockingQueue<ServerRequest> requests = new ArrayBlockingQueue<>(1);
             BlockingQueue<ServerResponse> responses = new ArrayBlockingQueue<>(1);
             latencies[slot] = new Latencies();
-            threads[2 * slot] = Thread.startVirtualThread(() -> run(
-                () -> serverHandler(requests, responses, rounds, stats)));
+            long handlerSpawned = System.nanoTime();
+            threads[2 * slot] = Thread.startVirtualThread(() -> {
+                delays[2 * slot] = System.nanoTime() - handlerSpawned;
+                run(() -> serverHandler(requests, responses, rounds, stats));
+            });
+            long clientSpawned = System.nanoTime();
             threads[2 * slot + 1] = Thread.startVirtualThread(() -> run(
-                () -> checksums[slot] = serverClient(slot, requests, responses, rounds, latencies[slot])));
+                () -> checksums[slot] = serverClient(slot, requests, responses, rounds, latencies[slot], clientSpawned, delays, slot)));
         }
         for (Thread thread : threads) {
             thread.join();
@@ -395,11 +402,19 @@ public final class Bench {
         long[] histogram = new long[128 * 48];
         long checksum = 0;
         long longest = 0;
+        long spawnLongest = 0;
+        long delayLongest = 0;
+        long[] delayHistogram = new long[128 * 48];
+        for (long delay : delays) {
+            delayHistogram[bucketIndex(delay)]++;
+            delayLongest = Math.max(delayLongest, delay);
+        }
         long samples = 0;
         for (int i = 0; i < connections; i++) {
             checksum += checksums[i];
             for (int j = 0; j < latencies[i].size; j++) {
                 long latency = latencies[i].values[j];
+                spawnLongest = Math.max(spawnLongest, latency + (j == 0 ? delays[2*i+1] : 0));
                 histogram[bucketIndex(latency)]++;
                 longest = Math.max(longest, latency);
                 samples++;
@@ -410,6 +425,11 @@ public final class Bench {
         metric("LATENCY_P50_NS", percentile(histogram, samples, 50));
         metric("LATENCY_P99_NS", percentile(histogram, samples, 99));
         metric("LATENCY_MAX_NS", longest);
+        metric("SPAWN_LATENCY_MAX_NS", spawnLongest);
+        for (int percent : new int[]{50, 90, 99}) {
+            metric("SPAWN_DELAY_P" + percent + "_NS", percentile(delayHistogram, delays.length, percent));
+        }
+        metric("SPAWN_DELAY_MAX_NS", delayLongest);
         gcMetrics(allocatedBefore, allocatedAfter, gcCountBefore, gcTimeBefore);
     }
 

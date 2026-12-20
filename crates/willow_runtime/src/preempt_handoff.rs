@@ -102,8 +102,15 @@ impl HandoffScope {
         next.is_some()
     }
 
-    pub(crate) fn is_live(_scope: &Self) -> bool {
-        HANDOFF.get().is_some_and(HandoffQuantum::is_live)
+    #[cfg(test)]
+    pub(crate) fn is_live(scope: &Self) -> bool {
+        Self::status(scope) == Some(true)
+    }
+
+    /// None means no inherited quantum; false identifies its expiry using the
+    /// same clock sample already required for handoff selection.
+    pub(crate) fn status(_scope: &Self) -> Option<bool> {
+        HANDOFF.get().map(HandoffQuantum::is_live)
     }
 
     /// Safety: The selected task retains its flag until end of poll.
