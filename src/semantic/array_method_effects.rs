@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Effect {
     pub unknown: bool,
+    pub implementation: Option<String>,
     pub write: Option<(String, Span)>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -35,6 +36,9 @@ impl Raw {
                     let receiver = match &binding.init.kind {
                         ExprKind::Var { name } if !assigned.contains(&binding.span) => {
                             aliases.get(name).copied().flatten()
+                        }
+                        ExprKind::Lambda { .. } if !assigned.contains(&binding.span) => {
+                            Some("closure")
                         }
                         _ => None,
                     };
@@ -66,7 +70,9 @@ impl Raw {
                             raw.effect.unknown = true;
                         }
                         if let ExprKind::Var { name } = &data.object.kind {
-                            if let Some(receiver) = aliases.get(name).copied().flatten() {
+                            if let Some(receiver @ ("self" | "super")) =
+                                aliases.get(name).copied().flatten()
+                            {
                                 raw.calls.push((
                                     Some(receiver.to_owned()),
                                     data.method.as_str().to_owned(),
@@ -87,7 +93,9 @@ impl Raw {
                         {
                             raw.effect.unknown = true;
                         }
-                        raw.calls.push((None, data.callee.clone()));
+                        if aliases.get(&data.callee).copied().flatten() != Some("closure") {
+                            raw.calls.push((None, data.callee.clone()));
+                        }
                     }
                     ExprKind::StaticCall { data } => {
                         raw.effect.unknown |= data.spawn.is_some()
@@ -99,7 +107,6 @@ impl Raw {
                             .push((None, format!("{}::{}", data.class, data.method)));
                     }
                     ExprKind::New { .. }
-                    | ExprKind::Lambda { .. }
                     | ExprKind::Select { .. }
                     | ExprKind::TryPropagate { .. } => raw.effect.unknown = true,
                     _ => {}
@@ -177,6 +184,15 @@ fn solve_counted<'a>(
         .iter()
         .flat_map(|(_, p)| super::field_writes::classes(p))
         .collect();
+    let interfaces: Vec<_> = programs
+        .iter()
+        .flat_map(|(_, p)| {
+            p.items.iter().filter_map(|i| match i {
+                Item::Interface(i) => Some(i),
+                _ => None,
+            })
+        })
+        .collect();
     let functions: Vec<_> = programs
         .iter()
         .flat_map(|(_, p)| {
@@ -190,11 +206,23 @@ fn solve_counted<'a>(
         })
         .collect();
     let mut class_names = DeclNames::new(classes.iter().map(|c| (c.span.file_id, c.name.as_str())));
+    let mut interface_names =
+        DeclNames::new(interfaces.iter().map(|i| (i.span.file_id, i.name.as_str())));
+    interface_names.dependencies = dependencies;
     let mut function_names =
         DeclNames::new(functions.iter().map(|f| (f.span.file_id, f.name.as_str())));
     class_names.dependencies = dependencies;
     function_names.dependencies = dependencies;
     for (namespace, program) in programs {
+        interface_names.add_imports(program);
+        for item in &program.items {
+            if let Item::Interface(i) = item {
+                let id = interface_names
+                    .local(i.span.file_id, &i.name)
+                    .expect("interface");
+                interface_names.qualify(namespace, &i.name, id);
+            }
+        }
         class_names.add_imports(program);
         function_names.add_imports(program);
         for class in super::field_writes::classes(program) {
@@ -216,7 +244,7 @@ fn solve_counted<'a>(
     let mut methods = HashMap::new();
     let mut entries = Vec::new();
     for f in &functions {
-        entries.push((f.span, None, &f.body, &f.params));
+        entries.push((f.span, None, &f.body, &f.params, &f.return_type));
     }
     for (id, class) in classes.iter().enumerate() {
         let base = class
@@ -227,18 +255,28 @@ fn solve_counted<'a>(
         hierarchy.add_class(&id.to_string(), base.as_deref());
         for m in &class.methods {
             methods.insert((id.to_string(), m.name.clone()), entries.len());
-            entries.push((m.span, Some(id), &m.body, &m.params));
+            entries.push((m.span, Some(id), &m.body, &m.params, &m.return_type));
         }
     }
+    let interface_outputs = add_interfaces(
+        &interfaces,
+        &classes,
+        &interface_names,
+        &mut hierarchy,
+        &mut methods,
+        &mut entries,
+    );
     let mut facts = vec![Effect::default(); entries.len()];
     let mut families = HashMap::new();
     let mut reverse = vec![Vec::new(); entries.len()];
-    for (caller, (span, class, body, params)) in entries.iter().enumerate() {
+    for (caller, (span, class, body, params, result_type)) in entries.iter().enumerate() {
         let raw = stored
             .get(&body.id)
             .cloned()
             .unwrap_or_else(|| Raw::collect(body));
         let mut effect = raw.effect;
+        effect.unknown |=
+            exposes_storage(result_type, span.file_id, &class_names, &interface_names);
         effect.unknown |= functions
             .get(caller)
             .is_some_and(|f| f.rust_bridge.is_some());
@@ -312,13 +350,140 @@ fn solve_counted<'a>(
             }
         }
     }
+    for (span, owner, name) in interface_outputs {
+        let family = family_node(
+            (&owner, &name, false),
+            &mut hierarchy,
+            &methods,
+            &mut families,
+            &mut facts,
+            &mut reverse,
+        );
+        open.push((span, family));
+    }
+    for (index, (_, owner, _, _, _)) in entries.iter().enumerate() {
+        facts[index].implementation = owner.map(|id| {
+            if id < classes.len() {
+                classes[id].name.clone()
+            } else {
+                interfaces[id - classes.len()].name.clone()
+            }
+        });
+    }
+    solve_graph(
+        entries.iter().map(|e| e.0),
+        facts,
+        &reverse,
+        open,
+        hierarchy.discovery,
+    )
+}
+
+type Entry<'a> = (Span, Option<usize>, &'a Block, &'a Vec<Param>, &'a Type);
+
+fn add_interfaces<'a>(
+    interfaces: &[&'a InterfaceDecl],
+    classes: &[&'a ClassDecl],
+    names: &DeclNames<'_>,
+    hierarchy: &mut Dispatch,
+    methods: &mut HashMap<(String, String), usize>,
+    entries: &mut Vec<Entry<'a>>,
+) -> Vec<(Span, String, String)> {
+    // Interface families join conformance edges in the same graph as class
+    // dispatch. Generic templates conservatively join all instantiations.
+    let interface_owner = |id: usize| (classes.len() + id).to_string();
+    let mut interface_outputs = Vec::new();
+    for (id, interface) in interfaces.iter().enumerate() {
+        let owner = interface_owner(id);
+        hierarchy.abstract_owners.insert(owner.clone());
+        for base in &interface.extends {
+            if let Some(base) = names.lookup(interface.span.file_id, base) {
+                hierarchy
+                    .children
+                    .entry(interface_owner(base))
+                    .or_default()
+                    .push(owner.clone());
+            }
+        }
+        for method in &interface.methods {
+            interface_outputs.push((method.span, owner.clone(), method.name.clone()));
+            if let Some(body) = &method.default_body {
+                methods.insert((owner.clone(), method.name.clone()), entries.len());
+                entries.push((
+                    method.span,
+                    Some(classes.len() + id),
+                    body,
+                    &method.params,
+                    &method.return_type,
+                ));
+            }
+        }
+    }
+    for (id, class) in classes.iter().enumerate() {
+        for implemented in &class.implements {
+            let name = match implemented {
+                Type::Named(n) | Type::Generic(n, _) => n,
+                _ => continue,
+            };
+            if let Some(interface) = names.lookup(class.span.file_id, name) {
+                let owner = interface_owner(interface);
+                hierarchy
+                    .children
+                    .entry(owner.clone())
+                    .or_default()
+                    .push(id.to_string());
+                hierarchy
+                    .defaults
+                    .entry(id.to_string())
+                    .or_default()
+                    .push(owner);
+            }
+        }
+    }
+    interface_outputs
+}
+
+fn exposes_storage(
+    result_type: &Type,
+    file: crate::diagnostics::FileId,
+    class_names: &DeclNames<'_>,
+    interface_names: &DeclNames<'_>,
+) -> bool {
+    let mut unknown = false;
+    let mut result_types = vec![result_type];
+    while let Some(ty) = result_types.pop() {
+        match ty {
+            Type::Generic(name, args) => {
+                unknown |= matches!(name.rsplit("::").next(), Some("Array" | "Map"));
+                result_types.extend(args);
+            }
+            Type::Named(name) => {
+                unknown |= class_names.lookup(file, name).is_some()
+                    || interface_names.lookup(file, name).is_some()
+            }
+            Type::Array(_) | Type::FixedArray(_, _) | Type::Fn(_, _) | Type::Closure(_, _) => {
+                unknown = true
+            }
+            _ => {}
+        }
+    }
+    unknown
+}
+
+fn solve_graph(
+    spans: impl Iterator<Item = Span>,
+    mut facts: Vec<Effect>,
+    reverse: &[Vec<usize>],
+    open: Vec<(Span, usize)>,
+    discovery: usize,
+) -> (HashMap<Span, Effect>, Measurements) {
     let mut queue: VecDeque<_> = facts
         .iter()
         .enumerate()
         .filter_map(|(id, e)| (e.unknown || e.write.is_some()).then_some(id))
         .collect();
     let mut measurements = Measurements {
-        discovery: hierarchy.discovery,
+        discovery,
         nodes: facts.len(),
         edges: reverse.iter().map(Vec::len).sum(),
         propagation: 0,
@@ -329,6 +494,9 @@ fn solve_counted<'a>(
             let unknown = facts[callee].unknown && !facts[caller].unknown;
             let write = facts[caller].write.is_none() && facts[callee].write.is_some();
             if unknown || write {
+                if facts[caller].implementation.is_none() {
+                    facts[caller].implementation = facts[callee].implementation.clone();
+                }
                 facts[caller].unknown |= unknown;
                 if write {
                     facts[caller].write = facts[callee].write.clone();
@@ -337,13 +505,21 @@ fn solve_counted<'a>(
             }
         }
     }
-    let mut result: HashMap<_, _> = entries
-        .iter()
-        .map(|e| e.0)
-        .zip(facts.iter().cloned())
-        .collect();
-    for (span, family) in open {
-        result.insert(span, facts[family].clone());
+    // Inherited declarations and injected defaults can share a source span.
+    // Their dispatch contexts must be joined, never overwritten by a later one.
+    let mut result: HashMap<Span, Effect> = HashMap::new();
+    for (span, effect) in spans
+        .zip(facts.iter())
+        .chain(open.iter().map(|(span, family)| (*span, &facts[*family])))
+    {
+        let joined = result.entry(span).or_default();
+        if !joined.unknown && joined.write.is_none() && (effect.unknown || effect.write.is_some()) {
+            joined.implementation = effect.implementation.clone();
+        }
+        joined.unknown |= effect.unknown;
+        if joined.write.is_none() {
+            joined.write = effect.write.clone();
+        }
     }
     (result, measurements)
 }
@@ -367,6 +543,8 @@ impl Measurements {
 /// descendant sets therefore share nodes instead of expanding target lists.
 #[derive(Default)]
 struct Dispatch {
+    abstract_owners: std::collections::HashSet<String>,
+    defaults: HashMap<String, Vec<String>>,
     bases: HashMap<String, Option<String>>,
     children: HashMap<String, Vec<String>>,
     discovery: usize,
@@ -415,11 +593,17 @@ fn family_node(
                 reverse[callee].push(node);
             } else if let Some(base) = hierarchy.base_of(owner) {
                 dependencies.push((base.to_owned(), name.clone(), true));
+            } else if let Some(defaults) = hierarchy.defaults.get(owner) {
+                for interface in defaults {
+                    dependencies.push((interface.clone(), name.clone(), true));
+                }
             } else {
                 facts[node].unknown = true;
             }
         } else {
-            dependencies.push((owner.clone(), name.clone(), true));
+            if !hierarchy.abstract_owners.contains(owner) {
+                dependencies.push((owner.clone(), name.clone(), true));
+            }
             for child in hierarchy.children.get(owner).into_iter().flatten() {
                 dependencies.push((child.clone(), name.clone(), false));
             }
@@ -442,6 +626,31 @@ fn family_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn array_interface_dispatch_summary_work_is_linear() {
+        for n in [16, 64, 256] {
+            let mut source = String::from("interface R {fn read(self)->i64;}");
+            for i in 0..n {
+                source.push_str(&format!(
+                    "class C{i} implements R {{pub n:i64;pub fn read(self)->i64 {{self.n=1;1}}}}"
+                ));
+            }
+            let (program, errors) = crate::parser::Parser::new(
+                crate::lexer::Lexer::new(&source)
+                    .tokenize()
+                    .expect("tokens"),
+            )
+            .parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            let (facts, work) = solve_counted(&[("", &program)], &HashMap::new(), None);
+            let Item::Interface(interface) = &program.items[0] else {
+                panic!("interface")
+            };
+            assert!(facts[&interface.methods[0].span].write.is_some());
+            assert!(work.total() <= 24 * n + 24, "{work:?}");
+            println!("conformances={n}: {work:?}");
+        }
+    }
     #[test]
     fn array_method_summary_chain_work_is_linear() {
         for n in [16, 64, 256] {

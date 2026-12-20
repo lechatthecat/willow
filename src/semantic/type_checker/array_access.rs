@@ -26,6 +26,7 @@ pub(super) enum AccessReason {
     MutatingMethod(&'static str),
     MutableReference,
     UnprovenCall,
+    InterfaceDispatch(String),
     Store,
     Transfer,
 }
@@ -61,6 +62,11 @@ impl AccessReason {
                     .to_owned(),
                 "pass an independent mutable copy; if the callee only reads, use a read-only parameter there; require `&mut` on the input only when modifying the caller's data is intended",
             ),
+            Self::InterfaceDispatch(implementation) => (
+                "cannot establish read-only behavior for interface dispatch on a read-only array argument",
+                format!("implementation `{implementation}` may mutate or expose array data"),
+                "use FrozenArray or a read-only implementation of this interface method",
+            ),
             Self::UnprovenCall => (
                 "cannot establish read-only behavior for a call involving a read-only array argument",
                 "this call may expose array data; the checker cannot establish that it only reads"
@@ -79,7 +85,9 @@ impl AccessReason {
             ),
         };
         let code = match self {
-            Self::Store | Self::Transfer | Self::UnprovenCall => ErrorCode::E2408,
+            Self::Store | Self::Transfer | Self::UnprovenCall | Self::InterfaceDispatch(_) => {
+                ErrorCode::E2408
+            }
             _ => ErrorCode::E0301,
         };
         TypeChecker::error_at(code, message, span, label)
@@ -566,22 +574,27 @@ impl TypeChecker {
                 }
             });
         let method_effect = receiver.and_then(|ty| {
-            let Type::Named(class) = ty else {
+            let (Type::Named(class) | Type::Generic(class, _)) = ty else {
                 return None;
             };
-            let (_, method) = self.lookup_method_in_hierarchy(class, &data.method)?;
+            let method_span = if let Some(interface) = self.symbols.lookup_interface(class) {
+                interface
+                    .methods
+                    .get(data.method.as_str())?
+                    .declaration_span
+            } else {
+                self.lookup_method_in_hierarchy(class, &data.method)?
+                    .1
+                    .declaration_span
+            };
             self.field_writes.as_ref()?.array_methods_used.set(true);
-            let effect = self
-                .field_writes
-                .as_ref()?
-                .array_methods
-                .get(&method.declaration_span);
+            let effect = self.field_writes.as_ref()?.array_methods.get(&method_span);
             if self.symbols.journal.is_active() {
                 self.symbols.journal.read(
                     precheck_journal::Key::new(
                         "array_method",
                         Some(
-                            crate::compiler_db::syntax::artifact(method.declaration_span)
+                            crate::compiler_db::syntax::artifact(method_span)
                                 .expect("method dependency"),
                         ),
                     ),
@@ -627,11 +640,22 @@ impl TypeChecker {
                 access.require_deep_access(
                     data.object.id(),
                     expr.span(),
-                    method_effect
-                        .and_then(|effect| effect.write.as_ref())
-                        .map_or(AccessReason::UnprovenCall, |(field, span)| {
-                            AccessReason::MethodWrite(field.clone(), *span)
-                        }),
+                    if receiver.is_some_and(|ty| {
+                        matches!(ty, Type::Named(n) | Type::Generic(n, _)
+                            if self.symbols.lookup_interface(n).is_some())
+                    }) {
+                        AccessReason::InterfaceDispatch(
+                            method_effect
+                                .and_then(|e| e.implementation.clone())
+                                .unwrap_or_else(|| "unresolved implementation".to_owned()),
+                        )
+                    } else {
+                        method_effect
+                            .and_then(|effect| effect.write.as_ref())
+                            .map_or(AccessReason::UnprovenCall, |(field, span)| {
+                                AccessReason::MethodWrite(field.clone(), *span)
+                            })
+                    },
                 );
             }
         }

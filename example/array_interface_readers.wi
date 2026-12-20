@@ -1,0 +1,21 @@
+import std::collections::Array;
+
+interface Rule {
+    fn apply(self, p: i64) -> i64;
+}
+
+class Add implements Rule {
+    pub n: i64;
+    pub fn apply(self, p: i64) -> i64 { return p + self.n; }
+}
+
+fn total(rules: Array<Rule>) -> i64 {
+    let mut p = 0;
+    for r in rules { p = r.apply(p); }
+    return p;
+}
+
+fn main() {
+    let rs: Array<Rule> = [new Add(1), new Add(2)];
+    println(total(rs));
+}

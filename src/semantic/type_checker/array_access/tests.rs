@@ -712,3 +712,164 @@ fn array_method_effects_receiver_alias_shadow_and_rebind_fail_closed() {
         assert!(!errors(&source).is_empty(), "{source}");
     }
 }
+
+#[test]
+fn array_interface_dispatch_reads() {
+    for mode in ["", "&"] {
+        for (decl, element, body) in [
+            (
+                "interface R {fn read(self)->i64;} class A implements R {pub n:i64;pub fn read(self)->i64 {self.n}}",
+                "R",
+                "a[0].read()",
+            ),
+            (
+                "interface R {fn read(self)->i64 {7}} class A implements R {}",
+                "R",
+                "a[0].read()",
+            ),
+            (
+                "interface R<T> {fn read(self)->T;} class A implements R<i64> {pub fn read(self)->i64 {7}}",
+                "R<i64>",
+                "a[0].read()",
+            ),
+            (
+                "interface R {fn read(self)->i64;} class A implements R {pub fn read(self)->i64 {7}}",
+                "Array<R>",
+                "a[0][0].read()",
+            ),
+            (
+                "interface R {fn read(self)->i64;} class A implements R {pub fn read(self)->i64 {7}}",
+                "Option<R>",
+                "a[0].unwrap().read()",
+            ),
+            ("class A {pub fn read(self)->i64 {7}}", "A", "a[0].read()"),
+            (
+                "interface R {fn read(self)->i64;} class A implements R {pub n:i64;pub fn read(self)->i64 {let f=|| self.n; f()}}",
+                "R",
+                "a[0].read()",
+            ),
+            (
+                "interface R {fn read(self)->i64;} open class A implements R {pub open fn read(self)->i64 {7}} class B extends A {pub override fn read(self)->i64 {8}}",
+                "R",
+                "a[0].read()",
+            ),
+            (
+                "interface R {fn read(self)->i64;} interface S extends R {} class A implements S {pub fn read(self)->i64 {7}}",
+                "R",
+                "a[0].read()",
+            ),
+            (
+                "interface R {fn read(self)->i64;} class A implements R {pub fn helper(self)->i64 {7} pub fn read(self)->i64 {self.helper()}}",
+                "R",
+                "a[0].read()",
+            ),
+            (
+                "interface R {fn read(self)->i64;} class A implements R {pub fn read(self)->i64 {7}} class B implements R {pub fn read(self)->i64 {8}}",
+                "R",
+                "let mut n=0;for r in a {n+=r.read();} n",
+            ),
+        ] {
+            let source = format!("{decl} fn total(a:{mode}Array<{element}>)->i64 {{{body}}}");
+            assert!(
+                interface_errors(&source).is_empty(),
+                "{source}: {:?}",
+                interface_errors(&source)
+            );
+        }
+    }
+}
+
+#[test]
+fn array_interface_dispatch_names_unsafe_implementation() {
+    for body in [
+        "self.n=1;1",
+        "let f=|| {self.n=2;self.n}; f()",
+        "self.n=other();self.n",
+    ] {
+        let source = format!(
+            "fn other()->i64 {{1}} interface R {{fn read(self)->i64;}} class Bad implements R {{pub n:i64;pub fn read(self)->i64 {{{body}}}}} fn total(a:Array<R>)->i64 {{a[0].read()}}"
+        );
+        let diagnostics = interface_errors(&source);
+        let diagnostic = diagnostics
+            .iter()
+            .find(|e| e.message.contains("interface dispatch"))
+            .unwrap_or_else(|| panic!("{source}: {diagnostics:?}"));
+        let rendered = format!("{diagnostic:?}");
+        assert!(
+            rendered.contains("Bad")
+                && rendered.contains("FrozenArray")
+                && !rendered.contains("copy-only"),
+            "{rendered}"
+        );
+    }
+}
+
+fn interface_errors(source: &str) -> Vec<Diagnostic> {
+    let source = format!("import std::collections::Array; {source}");
+    let (mut program, parse_errors) =
+        crate::parser::Parser::new(crate::lexer::Lexer::new(&source).tokenize().unwrap()).parse();
+    assert!(parse_errors.is_empty(), "{parse_errors:?}");
+    let desugared = crate::desugar::DesugarPass::run(&mut program, &mut []);
+    assert!(
+        desugared.diagnostics.is_empty(),
+        "{:?}",
+        desugared.diagnostics
+    );
+    let mut checker = TypeChecker::new();
+    crate::register_prelude(&mut checker).unwrap();
+    checker.check_program(&program);
+    checker
+        .errors
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect()
+}
+
+#[test]
+fn array_interface_dispatch_exposure_is_rejected() {
+    for (declarations, body) in [
+        (
+            "class Sink {pub static mut value:i64=0;}",
+            "Sink::value=self.n;1",
+        ),
+        ("class Sink {pub n:i64;}", "let x=new Sink(self.n);x.n"),
+        ("fn worker(n:i64)->i64{n}", "let t=spawn worker(self.n);1"),
+        ("", "let f=|| {self.n=2;};f();1"),
+    ] {
+        let source = format!(
+            "{declarations} interface R {{fn read(self)->i64;}} class Bad implements R {{pub n:i64;pub fn read(self)->i64 {{{body}}}}} fn total(a:Array<R>)->i64 {{a[0].read()}}"
+        );
+        let diagnostics = interface_errors(&source);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|e| e.message.contains("interface dispatch")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn array_interface_dispatch_returned_storage_is_rejected() {
+    let source = "interface R {fn leak(self)->Array<i64>;} class Bad implements R {pub data:Array<i64>;pub fn leak(self)->Array<i64>{self.data}} fn take(a:Array<R>)->Array<i64>{a[0].leak()}";
+    let diagnostics = interface_errors(source);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|e| e.message.contains("interface dispatch") && format!("{e:?}").contains("Bad")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn array_interface_dispatch_inherited_span_keeps_unsafe_sibling() {
+    let diagnostics = interface_errors(
+        "interface R {fn read(self)->i64;} interface S extends R {} class Bad implements R {pub n:i64;pub fn read(self)->i64{self.n=1;1}} class Good implements S {pub fn read(self)->i64{2}} fn total(a:Array<R>)->i64{a[0].read()}",
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|e| e.message.contains("interface dispatch") && format!("{e:?}").contains("Bad")),
+        "{diagnostics:?}"
+    );
+}

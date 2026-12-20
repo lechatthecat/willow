@@ -835,6 +835,13 @@ impl UnitArtifacts {
                 };
                 match item {
                     Item::Function(f) => record(f.span, &f.body),
+                    Item::Interface(i) => {
+                        for m in &i.methods {
+                            if let Some(body) = &m.default_body {
+                                record(m.span, body);
+                            }
+                        }
+                    }
                     Item::Class(c) => {
                         for m in &c.methods {
                             record(m.span, &m.body);

@@ -177,13 +177,18 @@ elements retain read-only access to those elements. Likewise, `[values]` and
 `Array::with_len(1, values)` allocate writable outer storage: replacing its
 slots is allowed, while mutation through a contained read-only array is rejected.
 
-Calls on class elements use declaration-scoped method summaries, including
+Calls on class and interface elements use shared declaration-scoped method summaries, including
 transitive calls through stable receiver aliases and open-class override families. A write to another instance
 elsewhere does not make a reading method mutating. A mutating method call reports
 the written field and its write location; use an `&mut` parameter and pass
 `&mut` when changing the caller's elements is intended. For read-only consumers,
 copy the affected objects or use `FrozenArray` with reading methods. Unknown
-call effects still require independent data.
+call effects still require independent data. Interface dispatch joins the workspace
+conformance set, including inherited implementations and defaults. Every possible
+implementation must have read-only evidence. A rejected interface call names an
+implementation that may mutate or expose data and suggests `FrozenArray` or a
+read-only implementation. Generic interface templates conservatively include
+all their instantiations.
 
 The analysis is conservative: a binding that can receive a read-only array
 stays read-only in that body. Unknown object methods and passing a container

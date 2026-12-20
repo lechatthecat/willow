@@ -2213,6 +2213,11 @@ impl RetainedFrontend {
             if edit.program.items.iter().any(|item| match item {
                 Item::Function(f) => changed(f.span, &f.body),
                 Item::Class(c) => c.methods.iter().any(|m| changed(m.span, &m.body)),
+                Item::Interface(i) => i.methods.iter().any(|m| {
+                    m.default_body
+                        .as_ref()
+                        .is_some_and(|body| changed(m.span, body))
+                }),
                 _ => false,
             }) {
                 return Err(topology_change("array method effect evidence changed"));

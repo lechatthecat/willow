@@ -4650,3 +4650,53 @@ fn array_method_effects_retained_edits_match_cold_checks() {
         compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
     }
 }
+
+#[test]
+fn array_interface_dispatch_retained_edits_match_cold_checks() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    for default in [false, true] {
+        let frame = if default {
+            "import std::collections::Array;interface R{fn read(self)->i64{BODY}} class A implements R{} fn total(a:Array<R>)->i64{a[0].read()} fn main(){}"
+        } else {
+            "import std::collections::Array;interface R{fn read(self)->i64;} class A implements R{pub n:i64;pub fn read(self)->i64{BODY}} fn total(a:Array<R>)->i64{a[0].read()} fn main(){}"
+        };
+        let mut revision = CheckingRevision::default();
+        for (body, valid) in [("1", true), ("let a=[1];a.push(2);1", false), ("2", true)] {
+            compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
+        }
+    }
+}
+
+#[test]
+fn array_interface_dispatch_new_module_implementation_invalidates_readers() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    std::fs::write(
+        project.0.join("api.wi"),
+        "pub interface R {fn read(self)->i64;}",
+    )
+    .unwrap();
+    std::fs::write(
+        project.0.join("reader.wi"),
+        "import std::collections::Array;import api::R;pub fn total(a:Array<R>)->i64{a[0].read()}",
+    )
+    .unwrap();
+    let provider = project.0.join("provider.wi");
+    let source = "import reader;import provider;fn main(){}";
+    let mut revision = CheckingRevision::default();
+    for (body, valid) in [
+        ("", true),
+        (
+            "pub class Bad implements R {pub n:i64;pub fn read(self)->i64 {self.n=2;2}}",
+            false,
+        ),
+        (
+            "pub class Good implements R {pub fn read(self)->i64 {3}}",
+            true,
+        ),
+    ] {
+        std::fs::write(&provider, format!("import api::R;{body}")).unwrap();
+        compare_edit(&mut revision, &path, source, valid);
+    }
+}
