@@ -918,3 +918,190 @@ runs!(
     include_str!("../example/mixed_function_value_loop.wi"),
     "10000\n10000\n0\n"
 );
+
+#[test]
+fn scalar_prefix_dispatch_preserves_selected_waiting_paths() {
+    let source = r#"
+fn plain(x: i64) -> i64 { x + 1 }
+fn conditional(x: i64) -> i64 { if x < 0 { yield(); } x + 1 }
+fn alternate(x: i64) -> i64 { if x > 2 { return x * 2; } sleep(1); return x + 2; }
+fn call(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
+fn main() {
+    println(call(plain, 4));
+    println(call(conditional, 4));
+    println(call(conditional, -1));
+    println(call(alternate, 4));
+    println(call(alternate, 1));
+}
+"#;
+    for release in [false, true] {
+        let (out, ok) = if release {
+            support::compile_and_run_release_unchecked(source)
+        } else {
+            support::compile_and_run_with_env(source, &[])
+        };
+        assert!(ok, "{out}");
+        assert_eq!(out, "5\n5\n0\n8\n3\n");
+    }
+}
+
+#[test]
+fn scalar_prefix_dispatch_does_not_replay_observable_effects() {
+    let source = r#"
+fn effect(x: i64) -> i64 { println(x); if x < 0 { yield(); } x + 1 }
+fn clean(x: i64) -> i64 { defer { println(7); } if x < 0 { yield(); } x + 1 }
+fn call(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
+fn main() { println(call(effect, -1)); println(call(effect, 1)); println(call(clean, -1)); println(call(clean, 1)); }
+"#;
+    let (out, ok) = support::compile_and_run_release_unchecked(source);
+    assert!(ok, "{out}");
+    assert_eq!(out, "-1\n0\n1\n2\n7\n0\n7\n2\n");
+}
+
+#[test]
+fn scalar_prefix_dispatch_correctness_matrix() {
+    let common = "import std::collections::Array; fn inc(x:i64)->i64 { x+1 } fn slow(x:i64)->i64 { if x<0 { yield(); } x+1 } fn apply(f:fn(i64)->i64,x:i64)->i64 { f(x) }";
+    let cases = [
+        (
+            "sync target",
+            "fn main(){ println(apply(inc,4)); println(apply(slow,4)); }",
+            "5\n5\n",
+        ),
+        ("never waits", "fn main(){ println(apply(slow,4)); }", "5\n"),
+        (
+            "every call waits",
+            "fn wait(x:i64)->i64 { yield(); x+1 } fn main(){ println(apply(wait,1)); println(apply(wait,2)); }",
+            "2\n3\n",
+        ),
+        (
+            "some calls wait",
+            "fn main(){ println(apply(slow,-1)); println(apply(slow,1)); }",
+            "0\n2\n",
+        ),
+        (
+            "mixed array",
+            "fn main(){ let fs:Array<fn(i64)->i64>=[inc,slow]; for f in fs { println(apply(f,2)); println(apply(f,-1)); } }",
+            "3\n0\n3\n0\n",
+        ),
+        (
+            "captured closure",
+            "fn main(){ let k=7; let f=|x:i64| -> i64 { if x<0 { yield(); } return x+k; }; println(apply(f,1)); println(apply(f,-1)); }",
+            "8\n6\n",
+        ),
+        (
+            "class field",
+            "class Box { pub f:fn(i64)->i64; } fn main(){ let b=new Box(slow); println(apply(b.f,1)); println(apply(b.f,-1)); }",
+            "2\n0\n",
+        ),
+        (
+            "interface",
+            "interface Op extends Sync { fn run(self,x:i64)->i64; } class Impl implements Op { pub fn run(self,x:i64)->i64 { if x<0 { yield(); } return x+1; } } fn go(o:Op,x:i64)->i64 { o.run(x) } fn main(){ println(go(new Impl(),1)); println(go(new Impl(),-1)); }",
+            "2\n0\n",
+        ),
+        (
+            "generic",
+            "fn twice<T>(f:fn(T)->T,x:T)->T { f(f(x)) } fn main(){ println(twice(slow,-1)); }",
+            "1\n",
+        ),
+        (
+            "nested",
+            "fn outer(x:i64)->i64 { apply(slow,x) } fn main(){ println(apply(outer,-1)); println(apply(outer,2)); }",
+            "0\n3\n",
+        ),
+        (
+            "recursive",
+            "fn recur(n:i64)->i64 { if n==0 { yield(); return 0; } return apply(recur,n-1)+1; } fn main(){ println(apply(recur,8)); }",
+            "8\n",
+        ),
+        (
+            "panic recovery",
+            "fn boom(x:i64)->i64 { if x<0 { panic(\"caught\"); } yield(); x } fn main(){ if true { defer match recover(){Some(p)=>println(p.message),None=>{}}; println(apply(boom,-1)); } println(7); }",
+            "caught\n7\n",
+        ),
+        (
+            "deferred cleanup",
+            "fn clean(x:i64)->i64 { defer { println(7); } if x<0 { yield(); } x+1 } fn main(){ println(apply(clean,1)); println(apply(clean,-1)); }",
+            "7\n2\n7\n0\n",
+        ),
+        (
+            "select timeout",
+            "fn timer(x:i64)->i64 { select { sleep(1)=>{} } x+1 } fn main(){ println(apply(timer,1)); }",
+            "2\n",
+        ),
+        (
+            "spawned callers",
+            "fn main(){ let a=spawn apply(slow,-1); let b=spawn apply(inc,1); println(a.join()); println(b.join()); }",
+            "0\n2\n",
+        ),
+        (
+            "waiting main",
+            "fn main(){ yield(); println(apply(slow,1)); println(apply(slow,-1)); }",
+            "2\n0\n",
+        ),
+        ("native main", "fn main(){ println(apply(inc,1)); }", "2\n"),
+        (
+            "channel function value",
+            "fn main(){ let c=Channel<fn(i64)->i64>::with_capacity(1); c.send(slow); let f=c.recv(); println(apply(f,-1)); }",
+            "0\n",
+        ),
+        (
+            "unused may wait",
+            "fn unused(x:i64)->i64 { sleep(1); x } fn main(){ println(apply(inc,2)); }",
+            "3\n",
+        ),
+        (
+            "sleep call",
+            "fn timer(x:i64)->i64 { sleep(1); x+1 } fn main(){ println(apply(timer,1)); }",
+            "2\n",
+        ),
+        (
+            "channel wait",
+            "fn read(c:Channel<i64>)->i64 { c.recv() } fn call(f:fn(Channel<i64>)->i64,c:Channel<i64>)->i64 { f(c) } fn send(c:Channel<i64>){ c.send(7); } fn main(){ let c=Channel<i64>::new(); let t=spawn send(c); println(call(read,c)); t.join(); }",
+            "7\n",
+        ),
+        (
+            "lock acquisition",
+            "fn read(m:Mutex<i64>)->i64 { lock m as v { return v; } } fn call(f:fn(Mutex<i64>)->i64,m:Mutex<i64>)->i64 { f(m) } fn main(){ let m=Mutex::new(7); let t=spawn call(read,m); println(call(read,m)); println(t.join()); }",
+            "7\n7\n",
+        ),
+    ];
+    for (name, body, expected) in cases {
+        let source = format!("{common} {body}");
+        for release in [false, true] {
+            let (out, ok) = if release {
+                support::compile_and_run_release_unchecked(&source)
+            } else {
+                support::compile_and_run_with_env(&source, &[])
+            };
+            assert!(ok, "{name} release={release}: {out}");
+            assert_eq!(out, expected, "{name} release={release}");
+        }
+    }
+}
+
+#[test]
+fn scalar_prefix_dispatch_keeps_lock_diagnostics_in_spawned_callers() {
+    for spawned in [false, true] {
+        let main = if spawned {
+            "let t=spawn run(); t.join();"
+        } else {
+            "run();"
+        };
+        let source = format!(
+            "fn slow(x:i64)->i64 {{ if x<0 {{ yield(); }} x+1 }} fn apply(f:fn(i64)->i64,x:i64)->i64 {{ f(x) }} fn run() {{ let m=Mutex::new(1); lock m as v {{ println(apply(slow,v)); }} }} fn main(){{ {main} }}"
+        );
+        support::assert_compile_error_contains(&source, &["E2604"]);
+    }
+}
+
+#[test]
+fn scalar_prefix_dispatch_increasing_loop_counts() {
+    for n in [1, 16, 256, 4096] {
+        let source = format!(
+            "fn inc(x:i64)->i64 {{ x+1 }} fn slow(x:i64)->i64 {{ if x<0 {{ yield(); }} x+1 }} fn repeat(f:fn(i64)->i64,n:i64)->i64 {{ let mut x=0; for _ in 0..n {{ x=f(x); }} x }} fn main(){{ println(repeat(inc,{n})); println(repeat(slow,{n})); }}"
+        );
+        let (out, ok) = support::compile_and_run_release_unchecked(&source);
+        assert!(ok, "n={n}: {out}");
+        assert_eq!(out, format!("{n}\n{n}\n"));
+    }
+}

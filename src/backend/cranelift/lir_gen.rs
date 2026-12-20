@@ -1472,7 +1472,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         value
     }
 
-    fn store_lir_local(
+    pub(super) fn store_lir_local(
         &mut self,
         function: &LirFunction,
         local: LirLocalId,

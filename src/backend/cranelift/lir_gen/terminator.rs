@@ -748,7 +748,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             }
             match inst {
                 LirInst::Compute { local, value, span } => {
-                    if let Some((_, resume)) =
+                    if let Some((result_local, resume)) =
                         crate::backend::cranelift::native_dispatch::native_dispatch(
                             block,
                             *local,
@@ -757,6 +757,12 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                         )
                         && let Some((suspends, frame)) = coop.as_mut()
                     {
+                        self.emit_scalar_prefix_dispatch(
+                            function,
+                            value,
+                            result_local,
+                            blocks[resume.0],
+                        );
                         let native = self.emit_native_dispatch_guard(function, value);
                         let fast = self.builder.create_block();
                         let resumable = self.builder.create_block();

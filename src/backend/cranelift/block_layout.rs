@@ -274,6 +274,42 @@ mod tests {
     use cranelift_codegen::flowgraph::ControlFlowGraph;
     use cranelift_codegen::ir::{Block, Opcode};
 
+    #[test]
+    fn scalar_prefix_dispatch_expansion_is_bounded_across_call_sites() {
+        let mut base = 0;
+        for sites in [1, 8, 32] {
+            let source = format!(
+                "fn plain(x:i64)->i64 {{ return x; }} fn waiting(x:i64)->i64 {{ if x < 0 {{ yield(); }} return x; }} fn probe(f:fn(i64)->i64, x:i64)->i64 {{ let mut n=x; {} return n; }} fn main() {{ println(probe(plain, 7)); println(probe(waiting, 8)); }}",
+                "n=f(n);".repeat(sites)
+            );
+            super::super::indirect_leaf::PREFIX_WORK.with(|w| w.set((0, 0, 0)));
+            let functions = compiled_functions(&source);
+            let work = super::super::indirect_leaf::PREFIX_WORK.with(std::cell::Cell::get);
+            assert_eq!(work.0, 1, "one expanded site per caller: {work:?}");
+            assert_eq!(work.1, 2, "both scalar return paths: {work:?}");
+            let instructions: usize = functions
+                .iter()
+                .map(|f| {
+                    f.layout
+                        .blocks()
+                        .map(|b| f.layout.block_insts(b).count())
+                        .sum::<usize>()
+                })
+                .sum();
+            if sites == 1 {
+                base = instructions;
+            }
+            assert!(
+                instructions <= base * sites,
+                "sites={sites} instructions={instructions} base={base}"
+            );
+            eprintln!(
+                "scalar-prefix sites={sites} expansions={} paths={} scalar_operations={} generated_instructions={instructions}",
+                work.0, work.1, work.2
+            );
+        }
+    }
+
     fn compiled_functions(source: &str) -> Vec<Function> {
         compiled_function_scopes(source).1
     }

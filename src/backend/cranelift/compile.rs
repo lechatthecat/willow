@@ -1040,6 +1040,12 @@ impl UnitCodegenContext<'_> {
                 }
                 _ => super::indirect_leaf::LeafOwner::Function(id),
             };
+            self.indirect_leaves.insert_prefixes(
+                function,
+                self.func_ids[name],
+                owner.clone(),
+                self.overflow_checks,
+            );
             if let Some(leaf) = super::indirect_leaf::Leaf::analyze(
                 function,
                 self.func_ids[name],
