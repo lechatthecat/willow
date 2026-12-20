@@ -912,3 +912,9 @@ fn main() {{
         assert_eq!(out, "error\nok\ntrue\nsome\n");
     }
 }
+
+runs!(
+    mixed_function_value_loop,
+    include_str!("../example/mixed_function_value_loop.wi"),
+    "10000\n10000\n0\n"
+);

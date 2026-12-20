@@ -1,0 +1,29 @@
+import std::collections::Array;
+
+fn increment(value: i64) -> i64 {
+    return value + 1;
+}
+
+fn sometimes_wait(value: i64) -> i64 {
+    if value < 0 {
+        yield();
+    }
+    return value + 1;
+}
+
+fn repeat(operation: fn(i64) -> i64, count: i64) -> i64 {
+    let mut value = 0;
+    for _ in 0..count {
+        value = operation(value);
+    }
+    return value;
+}
+
+fn main() {
+    let operations: Array<fn(i64) -> i64> = [increment, sometimes_wait];
+    for operation in operations {
+        println(repeat(operation, 10000));
+    }
+    // Exercise the waiting branch as well as the hot synchronous branches.
+    println(operations[1](-1));
+}
