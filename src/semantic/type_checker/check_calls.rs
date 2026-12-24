@@ -1837,26 +1837,10 @@ impl TypeChecker {
         }
     }
 
-    /// Type-check `format(spec, args...)`: a string-literal
-    /// spec whose placeholders consume exactly the extra arguments. Returns
-    /// `String`.
-    pub(super) fn check_format_call(&mut self, c: Expr<&CallExpr>) -> Type {
-        self.check_interpolation(c, "format");
-        Type::String
-    }
-
-    /// Type-check a variadic `panic(spec, args...)` call. The
-    /// one-argument `panic(message)` form keeps its plain-String semantics and
-    /// never goes through interpolation.
-    pub(super) fn check_panic_interpolation(&mut self, c: Expr<&CallExpr>) -> Type {
-        self.check_interpolation(c, "panic");
-        Type::Never
-    }
-
     /// Shared spec validation for `format`/`panic`: the spec must
     /// be a string literal; each `{}` consumes one printable argument
     /// (i64/f64/bool/String); the f64 precision placeholders require `f64`.
-    fn check_interpolation(&mut self, c: Expr<&CallExpr>, fn_name: &str) {
+    pub(super) fn check_interpolation(&mut self, c: Expr<&CallExpr>, fn_name: &str) {
         let Some(first) = c.args.first() else {
             self.push(
                 Diagnostic::new(
@@ -1894,28 +1878,25 @@ impl TypeChecker {
         // Lowering requires a checked type for every argument, the literal too.
         self.check_expr(&first.expr);
 
-        let segments = match crate::interpolate::parse_spec(spec) {
-            Ok(segments) => segments,
-            Err(message) => {
-                for arg in &c.args[1..] {
-                    self.check_expr(&arg.expr);
+        let placeholders =
+            match crate::semantic::intrinsics::FreeBuiltin::interpolation_parameters(spec) {
+                Ok(segments) => segments,
+                Err(message) => {
+                    for arg in &c.args[1..] {
+                        self.check_expr(&arg.expr);
+                    }
+                    self.push(
+                        Diagnostic::new(
+                            Severity::Error,
+                            ErrorCode::E1401,
+                            format!("invalid format specifier `{spec}`: {message}"),
+                        )
+                        .with_label(Label::primary(*spec_span, "unsupported format specifier")),
+                    );
+                    return;
                 }
-                self.push(
-                    Diagnostic::new(
-                        Severity::Error,
-                        ErrorCode::E1401,
-                        format!("invalid format specifier `{spec}`: {message}"),
-                    )
-                    .with_label(Label::primary(*spec_span, "unsupported format specifier")),
-                );
-                return;
-            }
-        };
+            };
 
-        let placeholders: Vec<_> = segments
-            .iter()
-            .filter(|seg| !matches!(seg, crate::interpolate::Segment::Literal(_)))
-            .collect();
         let args = &c.args[1..];
         if placeholders.len() != args.len() {
             self.push(
@@ -1938,19 +1919,9 @@ impl TypeChecker {
                 continue;
             }
             match placeholders.get(i) {
-                Some(crate::interpolate::Segment::F64(_)) => {
-                    if ty != Type::F64 {
-                        self.push(
-                            Diagnostic::new(
-                                Severity::Error,
-                                ErrorCode::E0201,
-                                format!(
-                                    "mismatched types: expected `f64`, found `{}`",
-                                    self.diagnostic_type_name(&ty)
-                                ),
-                            )
-                            .with_label(Label::primary(arg.expr.span(), "expected `f64`")),
-                        );
+                Some(Some(expected)) => {
+                    if &ty != *expected {
+                        self.push_type_mismatch(expected, &ty, arg.expr.span());
                     }
                 }
                 _ => {

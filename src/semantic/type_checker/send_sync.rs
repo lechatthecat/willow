@@ -101,6 +101,13 @@ impl TypeChecker {
         self.marker_cached(ty, Marker::Sync, cache)
     }
 
+    /// A lock may satisfy Sync while retaining a replaceable protected
+    /// slot. Use the same structural walk for containers and classes, with
+    /// a private cache so this stronger property cannot affect Send/Sync.
+    pub(super) fn storage_independent(&self, ty: &Type, cache: &mut StorageCache) -> bool {
+        self.marker_cached(ty, Marker::Sync, &mut cache.0)
+    }
+
     fn marker_cached(&self, ty: &Type, marker: Marker, cache: &mut MarkerCache) -> bool {
         let walk = &mut cache.0;
         walk.cache_failures = true;
@@ -480,7 +487,7 @@ impl TypeChecker {
             return self.marker_holds_with_reason(ty, marker, visiting, &mut None);
         };
         let journal = &self.symbols.journal;
-        let key = (ty.clone(), marker, journal.is_active());
+        let key = (ty.clone(), marker, journal.is_active(), visiting.storage);
         if let Some(entry) = roots.0.borrow().get(&key) {
             for symbol in &entry.symbols {
                 self.symbols.reads.record(|| symbol.clone());
@@ -494,8 +501,15 @@ impl TypeChecker {
         // root. Every memoized result has its own complete input receipt.
         let capture = journal.is_active().then(|| journal.begin());
         let symbols = self.symbols.reads.begin();
-        let holds =
-            self.marker_holds_with_reason(ty, marker, &mut MarkerWalk::default(), &mut None);
+        let holds = self.marker_holds_with_reason(
+            ty,
+            marker,
+            &mut MarkerWalk {
+                storage: visiting.storage,
+                ..Default::default()
+            },
+            &mut None,
+        );
         let symbols = symbols.finish();
         for symbol in &symbols {
             self.symbols.reads.record(|| symbol.clone());
@@ -564,7 +578,10 @@ impl TypeChecker {
         // A signature describes calls, not stored captures. Do not clone or walk
         // arbitrarily large parameter/return types for a proven shareable value.
         if matches!(ty, Type::Fn(_, _)) {
-            return true;
+            // Even a shareable callable needs its target at invocation.
+            // Preserve the path through Option and frozen collections for
+            // storage analysis without changing either marker contract.
+            return !visiting.storage;
         }
         let send = matches!(marker, Marker::Send);
         let observed = self
@@ -578,7 +595,8 @@ impl TypeChecker {
         // Subscribe before looking up a shared verdict. Only independent
         // roots are eligible: an active generic name can short-circuit a
         // nested walk even when its concrete argument list has changed.
-        let root = observed.filter(|_| visiting.active.is_empty() && reasons.is_none());
+        let root = observed
+            .filter(|_| !visiting.storage && visiting.active.is_empty() && reasons.is_none());
         if let Some((q, unit)) = root
             && let Some(value) = q.fields.marker_value(*unit, ty, send)
         {
@@ -588,7 +606,9 @@ impl TypeChecker {
         if visiting.cache_failures && visiting.failed.contains(&key) {
             return false;
         }
-        if visiting.proven.contains(&key) || self.marker_contract_proven.contains(&key) {
+        if visiting.proven.contains(&key)
+            || (!visiting.storage && self.marker_contract_proven.contains(&key))
+        {
             return true;
         }
         let result = match ty {
@@ -618,6 +638,7 @@ impl TypeChecker {
             Type::Closure(_, _) | Type::Reference(_, _) => false,
 
             Type::Generic(name, args) => match Builtin::from_name(name) {
+                Some(Builtin::Mutex | Builtin::RwLock) if visiting.storage => false,
                 Some(Builtin::LocalTask) => false,
                 // Immutable: Send iff args Send, Sync iff args Sync (the frozen
                 // collections that may be shared across tasks — shared collection tracing).
@@ -850,6 +871,7 @@ struct MarkerFailure {
 struct MarkerWalk {
     #[cfg(test)]
     visits: usize,
+    storage: bool,
     cache_failures: bool,
     failed: HashSet<(Type, Marker)>,
     newly_proven: Vec<(Type, Marker)>,
@@ -865,13 +887,24 @@ struct MarkerEntry {
     journal: precheck_journal::Journal,
 }
 
-type RootMap = std::collections::HashMap<(Type, Marker, bool), MarkerEntry>;
+type RootMap = std::collections::HashMap<(Type, Marker, bool, bool), MarkerEntry>;
 
 #[derive(Default, Clone)]
 pub(super) struct MarkerRoots(std::rc::Rc<std::cell::RefCell<RootMap>>);
 
 #[derive(Default)]
 pub(super) struct MarkerCache(MarkerWalk);
+
+pub(super) struct StorageCache(MarkerCache);
+
+impl Default for StorageCache {
+    fn default() -> Self {
+        Self(MarkerCache(MarkerWalk {
+            storage: true,
+            ..Default::default()
+        }))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(super) enum Marker {
@@ -1205,6 +1238,42 @@ mod tests {
         }
     }
 
+    // Resolved readers must satisfy the array contract even on task calls.
+    // Exercise the independent provenance diagnostic with an open callable
+    // and check that it leaves every task diagnostic intact.
+    fn check_capture_access(source: &str, contrast: bool) -> TypeChecker {
+        let check = |source: &str| {
+            let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            let mut c = TypeChecker::new();
+            c.set_enforce_send_sync(true);
+            c.check_program(&program);
+            c
+        };
+        let resolved = check(source);
+        assert!(
+            resolved.errors.iter().all(|d| !d.undetermined),
+            "{source}: {:?}",
+            resolved.errors
+        );
+        if contrast {
+            let open = format!(
+                "{source} fn open(value: Array<i64>, f: fn(Array<i64>) -> void) {{ f(value); }}"
+            );
+            let mut other = check(&open);
+            let readonly: Vec<_> = other.errors.iter().filter(|d| d.undetermined).collect();
+            assert_eq!(readonly.len(), 1, "{open}: {:?}", other.errors);
+            let d = readonly[0];
+            assert_eq!(d.code, ErrorCode::E2408);
+            assert!(d.message.contains("read-only array"));
+            let span = d.primary_span().unwrap();
+            assert_eq!(span.start, open.rfind("f(value)").unwrap());
+            other.errors.retain(|d| !d.undetermined);
+            assert_eq!(other.errors, resolved.errors);
+        }
+        resolved
+    }
+
     #[test]
     fn immediately_awaited_captures_explain_sharing_and_preserve_remedies() {
         // 3 call forms x 8 types x 4 wait styles = 96 explicit perspectives.
@@ -1257,29 +1326,7 @@ mod tests {
                     let source = format!(
                         "import std::collections::Array; import std::collections::Map; interface Send {{}} class Sheet {{ pub cells: Map<i64, i64>; }} interface Moving extends Send {{}} {declaration} fn invoke(value: {ty}) {{ {body} }} fn main() {{}}"
                     );
-                    let check = |source: &str| {
-                        let (program, errors) =
-                            Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
-                        assert!(errors.is_empty(), "{errors:?}");
-                        let mut c = TypeChecker::new();
-                        c.set_enforce_send_sync(true);
-                        c.check_program(&program);
-                        c
-                    };
-                    let mut c = check(&source);
-                    // Array provenance is an independent obligation on an
-                    // ordinary receiver call, even when no task is started.
-                    let readonly: Vec<_> = c.errors.iter().filter(|d| d.undetermined).collect();
-                    assert_eq!(
-                        readonly.len(),
-                        usize::from(form == 1 && ty == "Array<i64>"),
-                        "{source}: {:?}",
-                        c.errors
-                    );
-                    assert!(readonly.iter().all(
-                        |d| d.code == ErrorCode::E2408 && d.message.contains("read-only array")
-                    ));
-                    c.errors.retain(|d| !d.undetermined);
+                    let c = check_capture_access(&source, form == 1 && ty == "Array<i64>");
                     if wait == "bare" {
                         assert!(
                             c.errors.iter().all(|d| d.severity != Severity::Error),
@@ -1368,24 +1415,7 @@ mod tests {
                 let source = format!(
                     "import std::collections::Array; import std::collections::Map; interface Send {{}} class Sheet {{ pub cells: Map<i64, i64>; }} class Wrapped {{ pub inner: RwLock<Sheet>; }} interface Plain {{}} interface Moving extends Send {{}} {declaration} fn invoke(value: {ty}) {{ {call}; {result_call}; }} fn main() {{}}"
                 );
-                let (program, parse_errors) =
-                    Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
-                assert!(parse_errors.is_empty(), "{parse_errors:?}");
-                let mut c = TypeChecker::new();
-                c.set_enforce_send_sync(true);
-                c.check_program(&program);
-                let readonly: Vec<_> = c.errors.iter().filter(|d| d.undetermined).collect();
-                assert_eq!(
-                    readonly.len(),
-                    usize::from(form == 1 && ty == "Array<i64>"),
-                    "{source}: {:?}",
-                    c.errors
-                );
-                assert!(
-                    readonly.iter().all(
-                        |d| d.code == ErrorCode::E2408 && d.message.contains("read-only array")
-                    )
-                );
+                let c = check_capture_access(&source, form == 1 && ty == "Array<i64>");
                 let diagnostics: Vec<_> = c
                     .errors
                     .iter()

@@ -172,8 +172,8 @@ fn main() {
 }
 
 #[test]
-fn test_diagnostic_unary_not_requires_bool_or_i64_details() {
-    // `!` is logical on `bool` and bitwise on `i64`.
+fn test_diagnostic_unary_not_requires_bool_or_integer_details() {
+    // `!` is logical on `bool` and bitwise on integers.
     assert_compile_error_contains(
         r#"
 fn main() {
@@ -183,7 +183,7 @@ fn main() {
         &[
             "error[E0202]",
             "unary `!`",
-            "requires `bool` or `i64`, found `f64`",
+            "requires `bool` or an integer, found `f64`",
         ],
     );
 }
@@ -322,7 +322,7 @@ fn main() {
 
 #[test]
 fn test_diagnostic_bitwise_and_on_bool_suggests_logical_and() {
-    // Binary `&` is the `i64` bitwise operator; on `bool`
+    // Binary `&` is the integer bitwise operator; on `bool`
     // operands it points at `&&`.
     assert_compile_error_contains(
         r#"
@@ -335,7 +335,7 @@ fn main() {
             "cannot apply operator `&` to `bool` and `bool`",
             ":3:18",
             "3 |     println(true & false);",
-            "                 ^ `&` is defined only for `i64` operands",
+            "                 ^ `&` requires two operands of the same integer type",
             "for `bool` operands, use `&&`",
         ],
     );

@@ -66,7 +66,7 @@ impl TypeChecker {
                     .with_label(Label::primary(arg.span, "remove `&`")),
                 );
             }
-            self.check_print_expr(&arg.expr, &output.newline());
+            self.check_print_expr(&arg.expr, output);
             if expr.spawn_keyword().is_some()
                 && let Some(ty) = self.expr_types.get(&arg.expr.id()).cloned()
             {

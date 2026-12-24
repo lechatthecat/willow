@@ -58,6 +58,17 @@ impl TypeChecker {
                 }
                 AstEvent::Lambda(_) => walk.skip_children(),
                 AstEvent::Expr(expr) => {
+                    // A select join observes readiness inside the same
+                    // executor and consumes no handle outside that scope.
+                    if depth != 0
+                        && let ExprKind::Select { data } = &expr.kind
+                    {
+                        for case in &data.cases {
+                            if let SelectCaseKind::Join { task, .. } = &case.kind {
+                                allowed.insert(task.id());
+                            }
+                        }
+                    }
                     if depth != 0
                         && let ExprKind::MethodCall { data } = &expr.kind
                         && data.spawn.is_none()

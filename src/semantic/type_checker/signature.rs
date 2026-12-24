@@ -291,12 +291,36 @@ impl TypeChecker {
         let missing_before = self.missing_collection_imports_reported.clone();
         let capture = queries.as_ref().map(|_| self.symbols.reads.begin());
         let start = self.errors.len();
-        let params = self.normalize_param_types(&f.params);
-        let param_infos = self.normalize_param_infos(&f.params);
-        let return_type = self.normalize_type(
+        // Both views of a parameter share one normalization and diagnostic.
+        let mut param_infos = self.normalize_param_infos(&f.params);
+        let mut return_type = self.normalize_type(
             &f.return_type,
             f.return_type_span.as_deref().copied().unwrap_or(f.span),
         );
+        // An unresolved array already has a diagnostic. Preserve that
+        // information for both callers and the body instead of treating
+        // the recovery value as an ordinary void parameter or result.
+        let recover = |source: &Type, normalized: &mut Type| {
+            if *normalized == Type::Void
+                && let Type::Named(name) = source
+                && self
+                    .imported_collection_aliases
+                    .get(name)
+                    .is_some_and(|item| item == "Array")
+            {
+                *normalized = Self::error_type();
+            }
+        };
+        recover(&f.return_type, &mut return_type);
+        let params = f
+            .params
+            .iter()
+            .zip(&mut param_infos)
+            .map(|(p, info)| {
+                recover(&p.ty, &mut info.ty);
+                info.ty.clone()
+            })
+            .collect();
         let info = FuncInfo {
             pure: f
                 .effect_contracts

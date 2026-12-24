@@ -1656,7 +1656,7 @@ impl TypeChecker {
             Expr {
                 kind: ExprKind::Print { expr: arg, newline },
                 ..
-            } => self.check_print_expr(arg, newline),
+            } => self.check_print_expr(arg, OutputBuiltin::from_newline(*newline)),
             Expr {
                 id: _t_id,
                 kind: ExprKind::Ternary { data: t },
@@ -2141,12 +2141,9 @@ impl TypeChecker {
             self.builtin_calls.record_free(c.id, builtin);
         }
         use crate::semantic::intrinsics::FreeBuiltin;
-        match builtin {
-            Some(FreeBuiltin::Format) => return self.check_format_call(c),
-            Some(FreeBuiltin::Panic) if c.args.len() != 1 => {
-                return self.check_panic_interpolation(c);
-            }
-            _ => {}
+        if let Some(f) = builtin.filter(|f| f.interpolates(c.args.len())) {
+            self.check_interpolation(c, f.name());
+            return f.result();
         }
 
         // Direct call to a named function.
@@ -2323,7 +2320,7 @@ impl TypeChecker {
             .map(|name| name.to_string())
     }
 
-    pub(super) fn check_print_expr(&mut self, arg: &Expr, newline: &bool) -> Type {
+    pub(super) fn check_print_expr(&mut self, arg: &Expr, output: OutputBuiltin) -> Type {
         let arg_ty = self.check_expr(arg);
         let display_type = if matches!(&arg_ty, Type::Named(name) if is_self_type_name(name)) {
             self.local.self_interface.as_ref().unwrap_or(&arg_ty)
@@ -2407,7 +2404,7 @@ impl TypeChecker {
                 | Type::Never
         ) && !Self::contains_error_type(&arg_ty)
         {
-            let fn_name = if *newline { "println" } else { "print" };
+            let fn_name = output.name();
             self.push(
                 Diagnostic::new(
                     Severity::Error,
@@ -2471,14 +2468,17 @@ impl TypeChecker {
         checked: bool,
     ) -> Type {
         self.check_ternary_condition(&t.condition, checked);
+        self.local.array_access.fork();
         let then_ty = match expected {
             Some(ty) => self.check_argument_expecting(&t.then_expr, ty, checked),
             None => self.check_branch_value(&t.then_expr),
         };
+        self.local.array_access.arm();
         let else_ty = match expected {
             Some(ty) => self.check_argument_expecting(&t.else_expr, ty, checked),
             None => self.check_branch_value(&t.else_expr),
         };
+        self.local.array_access.join();
         // Later child checks may refine the first branch's recorded type.
         let then_ty = self.refreshed_array_type(&t.then_expr, then_ty);
         let else_ty = self.refreshed_array_type(&t.else_expr, else_ty);
@@ -2904,7 +2904,7 @@ pub(super) fn check_source(source: &str) -> Vec<Diagnostic> {
 /// opaque: they are separate functions, so their control flow cannot escape
 /// the defer body that merely constructs the function value. Nested `defer`
 /// bodies validate themselves when `check_stmt` reaches them.
-fn walk_defer_body(
+pub(super) fn walk_defer_body(
     body: &DeferBody,
     on_stmt: &mut impl FnMut(&Stmt),
     on_expr: &mut impl FnMut(&Expr),

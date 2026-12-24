@@ -561,7 +561,7 @@ pub(crate) fn class_signature(class: &ClassDecl) -> ClassDecl {
     }
 }
 
-fn uses_parameters(ty: &Type, parameters: &HashSet<&str>) -> bool {
+pub(in crate::semantic) fn uses_parameters(ty: &Type, parameters: &HashSet<&str>) -> bool {
     mentions(ty, |name| parameters.contains(name))
 }
 

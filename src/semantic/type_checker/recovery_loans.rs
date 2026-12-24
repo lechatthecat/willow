@@ -287,6 +287,14 @@ pub(crate) fn may_panic(
                 }),
         };
     }
+    potential_failure(expr, Some(types))
+}
+
+pub(crate) fn unresolved_may_panic(expr: &Expr) -> bool {
+    expr.spawn_keyword().is_none() && potential_failure(expr, None)
+}
+
+fn potential_failure(expr: &Expr, types: Option<&IdMap<ExprId, Type>>) -> bool {
     match &expr.kind {
         ExprKind::Call { .. }
         | ExprKind::MethodCall { .. }
@@ -301,7 +309,7 @@ pub(crate) fn may_panic(
         | ExprKind::Select { .. }
         | ExprKind::TryPropagate { .. } => true,
         ExprKind::Print { expr: value, .. } => !matches!(
-            types.get(&value.id()),
+            types.and_then(|t| t.get(&value.id())),
             Some(
                 Type::I8
                     | Type::I16
@@ -319,6 +327,14 @@ pub(crate) fn may_panic(
         ),
         _ => false,
     }
+}
+
+pub(crate) fn potential_recovery(body: &crate::parser::ast::DeferBody) -> bool {
+    let mut found = false;
+    super::check::walk_defer_body(body, &mut |_| {}, &mut |e| {
+        found |= matches!(&e.kind, ExprKind::Call {data} if data.callee=="recover");
+    });
+    found
 }
 
 #[cfg(test)]

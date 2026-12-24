@@ -695,36 +695,51 @@ impl TypeChecker {
         self.record_signature_type(ty, span);
         if let Type::Generic(name, args) = ty
             && let Some(template) = self.generics.classes.get(name).cloned()
-            && let Some(storage) = &template.abi_storage
         {
-            if B::from_name(name) == Some(B::Array) {
-                self.check_collection_type_imported(B::Array.source_name(), span);
+            if let Some(storage) = &template.abi_storage {
+                if B::from_name(name) == Some(B::Array) {
+                    self.check_collection_type_imported(B::Array.source_name(), span);
+                }
+                if let Some((module, item)) = self.resolve_fully_qualified_std_item(name, span)
+                    && module == "collections"
+                {
+                    self.record_signature_collection(item);
+                }
+                if args.len() != template.type_params.len() {
+                    self.generic_error(
+                        span,
+                        "wrong number of type arguments for bundled declaration",
+                    );
+                    return Self::error_type();
+                }
+                let normalized: Vec<_> = args
+                    .iter()
+                    .map(|arg| self.normalize_type(arg, span))
+                    .collect();
+                let bindings = template
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(normalized)
+                    .collect();
+                let concrete = crate::semantic::generic_inference::substitute(storage, &bindings);
+                self.record_signature_normalized(ty, &concrete);
+                return concrete;
             }
-            if let Some((module, item)) = self.resolve_fully_qualified_std_item(name, span)
-                && module == "collections"
+            // A bundled method signature resolves in its provider's namespace.
+            // A generic class in the importing file can share a collection name.
+            if template.span.file_id != span.file_id
+                && self.array_abi_files.contains(&span.file_id)
+                && stdlib_schema::type_item("collections", name).is_some()
             {
-                self.record_signature_collection(item);
+                let args = args
+                    .iter()
+                    .map(|arg| self.normalize_type(arg, span))
+                    .collect();
+                let concrete = self.normalize_std_type_item(name, "collections", name, args, span);
+                self.record_signature_normalized(ty, &concrete);
+                return concrete;
             }
-            if args.len() != template.type_params.len() {
-                self.generic_error(
-                    span,
-                    "wrong number of type arguments for bundled declaration",
-                );
-                return Self::error_type();
-            }
-            let normalized: Vec<_> = args
-                .iter()
-                .map(|arg| self.normalize_type(arg, span))
-                .collect();
-            let bindings = template
-                .type_params
-                .iter()
-                .cloned()
-                .zip(normalized)
-                .collect();
-            let concrete = crate::semantic::generic_inference::substitute(storage, &bindings);
-            self.record_signature_normalized(ty, &concrete);
-            return concrete;
         }
         if let Type::Generic(name, args) = ty
             && let Some(concrete) = self.instantiate_class(name, args, span)

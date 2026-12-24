@@ -226,6 +226,19 @@ impl<'a> DeclNames<'a> {
         if let Some(id) = self.local(file, name) {
             return Some(id);
         }
+        // A specialization spells each nominal argument with a private
+        // `$type$mono$` alias. It was registered with the build-wide
+        // identity of its declaration (module-qualified, bare in the root
+        // module), which is never relative to the file using the alias.
+        if QualifiedName::new(name).last_segment().starts_with('$')
+            && crate::semantic::ids::synthetic_name_kind(name)
+                == crate::qualified_name::SyntheticKind::NominalAlias
+        {
+            let identity = crate::semantic::ids::source_name(name);
+            return (identity != name)
+                .then(|| self.qualified(file, &identity, dependencies))
+                .flatten();
+        }
         let (head, tail) = QualifiedName::new(name)
             .split_first()
             .map_or((name, None), |(h, t)| (h, Some(t)));

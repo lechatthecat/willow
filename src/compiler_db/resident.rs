@@ -2212,7 +2212,10 @@ impl RetainedFrontend {
             };
             if edit.program.items.iter().any(|item| match item {
                 Item::Function(f) => changed(f.span, &f.body),
-                Item::Class(c) => c.methods.iter().any(|m| changed(m.span, &m.body)),
+                Item::Class(c) => {
+                    c.constructors.iter().any(|m| changed(m.span, &m.body))
+                        || c.methods.iter().any(|m| changed(m.span, &m.body))
+                }
                 Item::Interface(i) => i.methods.iter().any(|m| {
                     m.default_body
                         .as_ref()

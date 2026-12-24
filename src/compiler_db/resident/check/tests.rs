@@ -4657,12 +4657,22 @@ fn array_interface_dispatch_retained_edits_match_cold_checks() {
     let path = project.0.join("main.wi");
     for default in [false, true] {
         let frame = if default {
-            "import std::collections::Array;interface R{fn read(self)->i64{BODY}} class A implements R{} fn total(a:Array<R>)->i64{a[0].read()} fn main(){}"
+            "import std::collections::Array;interface R{fn dirty(self)->i64;fn read(self)->i64{BODY}} class A implements R{pub n:i64;pub fn dirty(self)->i64{self.n=2;2}} fn total(a:Array<R>)->i64{a[0].read()} fn main(){}"
         } else {
             "import std::collections::Array;interface R{fn read(self)->i64;} class A implements R{pub n:i64;pub fn read(self)->i64{BODY}} fn total(a:Array<R>)->i64{a[0].read()} fn main(){}"
         };
         let mut revision = CheckingRevision::default();
-        for (body, valid) in [("1", true), ("let a=[1];a.push(2);1", false), ("2", true)] {
+        let write = if default {
+            "self.dirty()"
+        } else {
+            "self.n=2;2"
+        };
+        for (body, valid) in [
+            ("1", true),
+            ("let a=[1];a.push(2);1", true),
+            (write, false),
+            ("2", true),
+        ] {
             compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
         }
     }
@@ -4685,16 +4695,16 @@ fn array_interface_dispatch_new_module_implementation_invalidates_readers() {
     let provider = project.0.join("provider.wi");
     let source = "import reader;import provider;fn main(){}";
     let mut revision = CheckingRevision::default();
+    let reader = "pub class Good implements R {pub fn read(self)->i64 {3}}";
     for (body, valid) in [
-        ("", true),
+        ("", false),
+        (reader, true),
         (
             "pub class Bad implements R {pub n:i64;pub fn read(self)->i64 {self.n=2;2}}",
             false,
         ),
-        (
-            "pub class Good implements R {pub fn read(self)->i64 {3}}",
-            true,
-        ),
+        (reader, true),
+        ("", false),
     ] {
         std::fs::write(&provider, format!("import api::R;{body}")).unwrap();
         compare_edit(&mut revision, &path, source, valid);
@@ -4789,6 +4799,68 @@ fn inferred_array_signatures_match_cold_after_evidence_edits() {
         }
     }
     let mut revision = CheckingRevision::default();
+    for (body, code) in [
+        ("let fs=[test];fs[0]([1]);", None),
+        ("let fs=[test];for f in fs{f([true]);}", None),
+        ("let (f,n)=(test,1);", Some("E1001")),
+        ("let (f,n)=(test,1);f([1]);", None),
+        ("let f:Option<fn(Array<bool>)>=Some(test);", None),
+        ("let fs=[test];fs.push(other);", None),
+        ("let fs:[fn(Array<i64>);1]=[test];", None),
+        ("let fs:[fn(Array<bool>);1]=[test];", None),
+        ("let fs:[fn(Array<bool>);2]=[test];", Some("E0201")),
+        ("let fs=[test];let gs=fs.freeze();gs[0]([1]);", None),
+        ("let fs=[test];let gs=fs.freeze();", Some("E1001")),
+        (
+            "let fs=[test];let gs=fs.freeze();for g in gs{g([true]);}",
+            None,
+        ),
+        (
+            "let m=Map::new();m.insert(1,test);let fm=m.freeze();let f=fm.get(1).unwrap();f([1]);",
+            None,
+        ),
+        (
+            "let m=Map::new();m.insert(1,test);let a=[m];let g=a[0].get(1).unwrap();g([1]);",
+            None,
+        ),
+        (
+            "let m=Map::new();m.insert(1,test);let a=[m];let g=a[0].get(1).unwrap();",
+            Some("E1001"),
+        ),
+        (
+            "let m=Map::new();m.insert(1,test);let n=Map::new();n.insert(2,m);let g=n.get(2).unwrap().get(1).unwrap();g([true]);",
+            None,
+        ),
+        ("let fs=[other];fs.push(test);", None),
+        ("let fs=[test];", Some("E1001")),
+        ("let fs=[test];fs[0]([1]);", None),
+    ] {
+        check(
+            &mut revision,
+            &format!(
+                "import std::collections::Map;import std::collections::Array;fn test(xs:Array){{println(xs.len());}}fn other(xs:Array<i64>){{}}fn main(){{{body}}}"
+            ),
+            code,
+        );
+    }
+    let mut revision = CheckingRevision::default();
+    // Only the call through the closure alias constrains the empty result.
+    // Removing that evidence must restore the original signature diagnostic.
+    for (argument, code) in [
+        ("[1]", Some("E1001")),
+        ("test()", None),
+        ("[1]", Some("E1001")),
+        ("test()", None),
+    ] {
+        check(
+            &mut revision,
+            &format!(
+                "import std::collections::Array;fn test()->Array{{[]}}fn main(){{let f=|a:Array<i64>|a.len();let g=f;println(g({argument}));}}"
+            ),
+            code,
+        );
+    }
+    let mut revision = CheckingRevision::default();
     for (binding, ty, call) in [
         ("Array", "Array", "println(test([11])[0]+1);"),
         ("Array", "Array", "println(test([12])[0]+1);"),
@@ -4804,5 +4876,279 @@ fn inferred_array_signatures_match_cold_after_evidence_edits() {
             ),
             None,
         );
+    }
+}
+
+#[test]
+fn constructor_storage_edits_match_cold_checks() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    let frame = "import std::collections::Array;class Global{pub static mut rows:Array<Array<i64>>=[[0]];}class W{pub x:Array<Array<i64>>;pub init(self){self.x=VALUE;}}fn test(a:Array<i64>){let w=new W();w.x[0]=a;Global::rows[0][0]=42;}fn main(){}";
+    for (value, valid) in [("[[1]]", true), ("Global::rows", false), ("[[2]]", true)] {
+        compare_edit(&mut revision, &path, &frame.replace("VALUE", value), valid);
+    }
+}
+
+#[test]
+fn call_storage_ordered_edits_match_cold_checks() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    let pair = "import std::collections::Array;class V{pub row:Array<i64>;}class W{pub x:V;}fn set(w:W,b:W){let v=new V([0]);w.x=v;b.x=v;}";
+    let caller = "fn test(a:Array<i64>){let w=new W(new V([0]));let b=new W(new V([0]));let c=new W(new V([0]));let d=new W(new V([0]));both(w,b,c,d);b.x.row=a;c.x.row[0]=42;}fn main(){}";
+    for (body, ok) in [
+        ("set(w,b);set(w,d);let v=w.x;c.x=v;", true),
+        ("set(w,b);let v=w.x;set(w,d);c.x=v;", false),
+        ("set(w,b);set(w,d);let v=w.x;c.x=v;", true),
+    ] {
+        compare_edit(
+            &mut revision,
+            &path,
+            &format!("{pair}fn both(w:W,b:W,c:W,d:W){{{body}}}{caller}"),
+            ok,
+        );
+    }
+    for (target, ok) in [("own", true), ("old", false), ("own", true)] {
+        let src = format!(
+            "{pair}class G{{pub static mut x:V=new V([0]);}}fn old()->V{{G::x}}fn own()->V{{new V([0])}}fn bind(a:Array<i64>,f:fn()->V){{let v=f();v.row=a;}}fn main(){{let a=[1];bind(a,{target});}}"
+        );
+        compare_edit(&mut revision, &path, &src, ok);
+    }
+    for cb in ["cmp", "|l:W,r:W|{BODY return false;}"] {
+        for (body, ok) in [("let x=l;", true), ("l.x=r.x;", false), ("let x=l;", true)] {
+            let source=format!("{pair}fn cmp(l:W,r:W)->bool{{BODY return false;}}fn test(a:Array<i64>){{let w=new W(new V([0]));let b=new W(new V([0]));let m=[w,b];m.sort_by({cb});w.x.row=a;b.x.row[0]=42;}}fn main(){{}}").replace("BODY",body);
+            compare_edit(&mut revision, &path, &source, ok);
+        }
+    }
+    for (body, ok) in [("[[i]]", true), ("saved", false), ("[[i]]", true)] {
+        let source = format!(
+            "import std::collections::Array;fn test(a:Array<i64>){{let saved=[[0]];let f=|i:i64|{body};let g=|i:i64|match true{{true=>f(i),false=>f(i)}};let m=g(1);let n=g(1);m[0]=a;n[0][0]=42;}}fn main(){{}}"
+        );
+        compare_edit(&mut revision, &path, &source, ok);
+    }
+    for (ty, arg, ok) in [
+        ("i64", "make()", true),
+        ("bool", "make()", true),
+        ("bool", "[true]", false),
+        ("i64", "make()", true),
+    ] {
+        let source = format!(
+            "import std::collections::Array;fn make()->Array{{[]}}fn main(){{let f:fn(Array<{ty}>)->i64=|v|v.len();let g=f;println(g({arg}));}}"
+        );
+        compare_edit(&mut revision, &path, &source, ok);
+    }
+}
+
+#[test]
+fn call_storage_imported_order_matches_cold_checks() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let provider = project.0.join("model.wi");
+    let mut revision = CheckingRevision::default();
+    let main = "import std::collections::Array;import model::V;import model::W;import model::both;fn test(a:Array<i64>){let w=new W(new V([0]));let b=new W(new V([0]));let c=new W(new V([0]));let d=new W(new V([0]));both(w,b,c,d);b.x.row=a;c.x.row[0]=42;}fn main(){}";
+    for (body, ok) in [
+        ("set(w,d);let v=w.x;", true),
+        ("let v=w.x;set(w,d);", false),
+        ("set(w,d);let v=w.x;", true),
+    ] {
+        std::fs::write(&provider,format!("import std::collections::Array;pub class V{{pub row:Array<i64>;}}pub class W{{pub x:V;}}fn set(w:W,b:W){{let v=new V([0]);w.x=v;b.x=v;}}pub fn both(w:W,b:W,c:W,d:W){{set(w,b);{body}c.x=v;}}")).unwrap();
+        compare_edit(&mut revision, &path, main, ok);
+    }
+}
+
+#[test]
+fn call_storage_imported_callback_edits_match_cold_checks() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let provider = project.0.join("model.wi");
+    let mut revision = CheckingRevision::default();
+    let main = "import std::collections::Array;import model::V;import model::W;import model::cmp;fn test(a:Array<i64>){let w=new W(new V([0]));let b=new W(new V([0]));let m=[w,b];let f=cmp;let g=f;m.sort_by(g);w.x.row=a;b.x.row[0]=42;}fn main(){}";
+    for (body, ok) in [
+        ("let x=l;", true),
+        ("l.x=r.x;", false),
+        ("l.x=r.x;", false),
+        ("let x=r;", true),
+    ] {
+        std::fs::write(&provider,format!("import std::collections::Array;pub class V{{pub row:Array<i64>;}}pub class W{{pub x:V;}}pub fn cmp(l:W,r:W)->bool{{{body}return false;}}")).unwrap();
+        compare_edit(&mut revision, &path, main, ok);
+        compare_edit(&mut CheckingRevision::default(), &path, main, ok);
+    }
+}
+
+#[test]
+fn call_storage_control_and_callable_edits_match_cold_checks() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    let observe = |revision: &CheckingRevision| {
+        let state = &revision
+            .accepted
+            .as_ref()
+            .expect("initial good edit")
+            .frontend;
+        let work = &state.work;
+        println!(
+            "storage revision bodies={} compared={} recomputed={}",
+            work.bodies, work.compared, work.recomputed
+        );
+    };
+    let defs = "import std::collections::Array;class V{pub row:Array<i64>;}class W{pub x:V;}fn none(w:W,b:W){}fn set(w:W,b:W){w.x=b.x;}";
+    let before = "fn test(a:Array<i64>,out:W,cond:bool){let w=new W(new V([0]));let b=new W(new V([0]));let x=new V([0]);";
+    for (decl, body, good, bad) in [
+        (
+            "",
+            "let ch=Channel<i64>::new();defer select{let v=ch.recv()=>{}default=>{w.x.row[0]=42;}};w.x.row=EDIT;",
+            "[0]",
+            "a",
+        ),
+        (
+            "",
+            "defer {out.x=x;}x.row=a;EDIT",
+            "x.row=[0];if cond{return;}",
+            "if cond{return;}x.row=[0];",
+        ),
+        (
+            "",
+            "for i in 0..2{if i==1{x.row=a;}else{EDIT}}",
+            "w.x=x;",
+            "out.x=x;",
+        ),
+        (
+            "class G{pub static mut x:V=new V([0]);}",
+            "EDIT=x;x.row=a;",
+            "w.x",
+            "G::x",
+        ),
+        (
+            "",
+            "let fs=[none];fs.push(EDIT);fs[1](w,b);b.x.row=a;w.x.row[0]=42;",
+            "none",
+            "set",
+        ),
+        (
+            "fn pick()->fn(W,W)->void{EDIT}",
+            "let f=cond ? none : pick();f(w,b);b.x.row=a;w.x.row[0]=42;",
+            "none",
+            "set",
+        ),
+        (
+            "fn run(f:fn()->void,g:fn()->void){EDIT}",
+            "let f=||{w.x.row[0]=42;};let g=||{w.x=b.x;};b.x.row=a;run(f,g);",
+            "f();g();",
+            "f();g();f();",
+        ),
+        (
+            "",
+            "w.x.row=a;let f=||{let g=||{w.x.row[0]=42;};EDIT};f();",
+            "",
+            "g();",
+        ),
+        (
+            "fn run(w:W,b:W){if true{none(w,b);return;}else{EDIT(w,b);}}",
+            "run(w,b);b.x.row=a;w.x.row[0]=42;",
+            "none",
+            "set",
+        ),
+        ("", "if cond{out.x=x;}EDIT", "else{x.row=a;}", "x.row=a;"),
+    ] {
+        for (edit, ok) in [(good, true), (bad, false), (good, true), (good, true)] {
+            let src = format!("{defs}{decl}{before}{body}}}fn main(){{}}").replace("EDIT", edit);
+            compare_edit(&mut revision, &path, &src, ok);
+            if ok {
+                observe(&revision);
+            }
+        }
+    }
+    for (defs, expr) in [
+        ("", "let (i,j)=([EDIT],true);take(i);"),
+        (
+            "fn opt<T>(x:T)->Option<T>{Some(x)}",
+            "take([opt([EDIT]).unwrap()[0]]);",
+        ),
+        ("class Box<T>{pub x:T;}", "let x=new Box(EDIT);take([x.x]);"),
+        (
+            "enum E<T>{X(T)}",
+            "let m=E::X(EDIT);match m{E::X(v)=>{take([v]);}};",
+        ),
+    ] {
+        for (edit, ok) in [("1", true), ("false", true), ("false", true), ("1", true)] {
+            let src = format!(
+                "import std::collections::Array;{defs}fn take(a:Array){{}}fn main(){{{expr}}}"
+            )
+            .replace("EDIT", edit);
+            compare_edit(&mut revision, &path, &src, ok);
+            if ok {
+                observe(&revision);
+            }
+        }
+    }
+    for (calls, ok) in [
+        ("test([1]);test([false]);", false),
+        ("test([false]);test([1]);", false),
+        ("let i:i32=1;test([1]);test([i]);", true),
+        ("let i:i32=1;test([i]);test([1]);", true),
+        ("let i:i8=1;test([300]);test([i]);", false),
+        ("let i:i32=1;test([1]);test([i]);", true),
+    ] {
+        compare_edit(
+            &mut revision,
+            &path,
+            &format!("import std::collections::Array;fn test(a:Array){{}}fn main(){{{calls}}}"),
+            ok,
+        );
+        if ok {
+            observe(&revision);
+        }
+    }
+}
+
+#[test]
+fn inferred_array_binding_priority_and_callable_edits_match_cold() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    for body in [
+        "let mut f=test;f([1]);",
+        "let n=1;let x:i32=1;test([n]);test([x]);",
+        "let n=1;let x:i32=1;test([x]);test([n]);",
+        "let a=[1];let x:i32=1;test([a[0]]);test([x]);",
+        "let a=[1];let x:i32=1;test([x]);test([a[0]]);",
+        "let f:fn(Array<i32>)=true?test:test;f([1]);",
+        "let mut f=test;f([true]);",
+        "let mut f=test;f([1]);",
+    ] {
+        let src = format!(
+            "import std::collections::Array;fn test(xs:Array){{println(xs.len());}}fn main(){{{body}}}"
+        );
+        let valid = !body.contains("let x:");
+        let ds = compare_edit(&mut revision, &path, &src, valid);
+        if !valid {
+            let error = ds.0.iter().find(|d| d["code"] == "E0201").unwrap();
+            let pos = error["labels"][0]["span"]["start"].as_u64().unwrap() as usize;
+            assert!(pos >= src.rfind("test(").unwrap(), "{src}: {error}");
+        }
+    }
+}
+
+#[test]
+fn call_storage_retained_same_length_ports_and_captures() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    let frame = "import std::collections::Array;class V{pub row:Array<i64>;}class Pair{pub x:V;pub y:V;}fn make(flag:bool)->Pair{let x=new V([1]);let y=new V([2]);return new Pair(x,flag?TARGET:y);}fn test(a:Array<i64>,flag:bool){let p=make(flag);let x=p.x;let y=p.y;x.row=a;let f=||{CAPTURE.row[0]=3;};f();}fn main(){}";
+    for (target, capture, valid) in [
+        ("y", "y", true),
+        ("y", "y", true),
+        ("x", "y", false),
+        ("y", "y", true),
+        ("y", "x", false),
+        ("y", "y", true),
+    ] {
+        let source = frame.replace("TARGET", target).replace("CAPTURE", capture);
+        let diagnostics = compare_edit(&mut revision, &path, &source, valid);
+        if !valid {
+            assert!(diagnostics.0.iter().any(|d| d["code"] == "E0301"));
+        }
     }
 }

@@ -409,7 +409,7 @@ impl TypeChecker {
         expected_closure: bool,
     ) -> (Type, Vec<String>) {
         let capture_errors_start = self.errors.len();
-        self.local.array_access.lambda_depth += 1;
+        let start = self.begin_array_lambda(l.kind);
         let previous_body = std::mem::replace(&mut self.local.current_body, lambda_body);
         if let Some(callable) = lambda_callable {
             // A lambda without call sites still owns a graph node; a missing
@@ -454,7 +454,7 @@ impl TypeChecker {
             capture_errors_start,
         );
         self.local.current_capture_declarations = capture_declarations;
-        self.local.array_access.lambda_depth -= 1;
+        self.local.array_access.finish_lambda(l, start);
         self.local.lexical_block_depth = saved_lexical;
         self.local.local_executor_depth = saved_local_executor;
         self.local.loop_depth = saved_loop;
@@ -551,7 +551,10 @@ impl TypeChecker {
         );
         // Inference belongs to this callable too: an explicitly typed inner
         // lambda must not feed its returns into an inferred outer lambda.
-        let saved_return_stack = std::mem::take(&mut self.local.lambda_return_stack);
+        let saved_exits = std::mem::replace(
+            &mut self.local.lambda_exits,
+            expected_ret.is_none().then_some(None),
+        );
         let saved_block_depth = self.local.lexical_block_depth;
         // Keep nested blocks from auditing fragments independently. The whole
         // callable is audited once by check_lambda_scoped after inference.
@@ -568,14 +571,20 @@ impl TypeChecker {
                 // Constructors need the complete return type before their
                 // expression type is recorded for lowering, just like `return`.
                 Some(expected) => self.check_expr_expecting(e, expected),
-                None => self.check_lambda_return_value(e),
+                None => {
+                    // A match arm can return before the expression yields its value.
+                    let tail = self.check_lambda_return_value(e);
+                    self.merge_lambda_exit(tail, e.span(), Some(e))
+                }
             },
             LambdaBody::Block(b) => {
                 if let Some(ann) = expected_ret {
                     // Annotation provided: validate return stmts against it.
+                    let cleanup = self.local.array_access.cleanup_scope();
                     for stmt in &b.stmts {
                         self.check_stmt(stmt);
                     }
+                    self.local.array_access.leave_scope(cleanup);
                     self.finish_empty_array_bindings(b);
                     // A block-bodied lambda returns only through `return`, so
                     // one that owes a value has the same obligation a named
@@ -589,17 +598,17 @@ impl TypeChecker {
                     );
                     annotation
                 } else {
-                    // No annotation: collect the return type via the lambda stack.
-                    self.local.lambda_return_stack.push(None);
+                    let cleanup = self.local.array_access.cleanup_scope();
                     for stmt in &b.stmts {
                         self.check_stmt(stmt);
                     }
+                    self.local.array_access.leave_scope(cleanup);
 
                     self.finish_empty_array_bindings(b);
                     let inferred = self
                         .local
-                        .lambda_return_stack
-                        .pop()
+                        .lambda_exits
+                        .take()
                         .flatten()
                         .unwrap_or(Type::Void);
                     // The obligation is the same one an annotated lambda has;
@@ -627,7 +636,7 @@ impl TypeChecker {
         self.local.current_capture_declarations = saved_capture_declarations;
         self.local.lexical_block_depth = saved_block_depth;
         self.local.current_return_type = saved_ret_ty;
-        self.local.lambda_return_stack = saved_return_stack;
+        self.local.lambda_exits = saved_exits;
         self.local.lambda_holes_deferred = saved_holes_deferred;
         self.symbols.pop_scope();
 
@@ -959,7 +968,7 @@ impl TypeChecker {
     /// Run an arm's guard steps in order: `if` conditions must be `bool`;
     /// each `let P = e` link checks `e` with the names bound so far, then
     /// binds `P`'s names for the steps after it and the arm body.
-    fn check_match_guards(&mut self, guards: &[Guard], checked: bool) {
+    fn check_match_guards(&mut self, guards: &[Guard], checked: bool, has_next: bool) {
         for guard in guards {
             match guard {
                 Guard::If(condition) => {
@@ -979,13 +988,17 @@ impl TypeChecker {
                         self.check_pattern(Some(&step.scrutinee), &step.pattern, &ty)
                     };
                     let invalid = self.error_generation != errors_before;
-                    for binding in &bindings {
-                        self.local
-                            .array_access
-                            .extract(step.scrutinee.id(), binding.span);
-                    }
+                    self.local.array_access.pattern(
+                        step.scrutinee.id(),
+                        self.pattern_resolutions
+                            .get(&step.pattern.id())
+                            .unwrap_or(&step.pattern),
+                    );
                     self.bind_checked_pattern(bindings, invalid);
                 }
+            }
+            if has_next {
+                self.local.array_access.guard();
             }
         }
     }
@@ -1032,6 +1045,12 @@ impl TypeChecker {
         let mut invalid_patterns = false;
 
         for (index, arm) in m.arms.iter().enumerate() {
+            if index > 0 {
+                self.local.array_access.arm();
+            }
+            if index + 1 < m.arms.len() {
+                self.local.array_access.fork();
+            }
             let errors_before_pattern = self.error_generation;
             let bindings = self.check_pattern(Some(&m.scrutinee), &arm.pattern, &scrutinee_ty);
             let invalid_pattern = self.error_generation != errors_before_pattern;
@@ -1039,13 +1058,14 @@ impl TypeChecker {
 
             // Check invalid arms too, but their bindings cannot constrain types.
             self.symbols.push_scope();
-            for binding in &bindings {
-                self.local
-                    .array_access
-                    .extract(m.scrutinee.id(), binding.span);
-            }
+            self.local.array_access.pattern(
+                m.scrutinee.id(),
+                self.pattern_resolutions
+                    .get(&arm.pattern.id())
+                    .unwrap_or(&arm.pattern),
+            );
             self.bind_checked_pattern(bindings, invalid_pattern);
-            self.check_match_guards(&arm.guard, checked);
+            self.check_match_guards(&arm.guard, checked, index + 1 < m.arms.len());
             let errors_before_body = self.error_generation;
             let arm_ty = self.check_match_body(
                 &arm.body,
@@ -1082,6 +1102,9 @@ impl TypeChecker {
             );
         }
 
+        for _ in 1..m.arms.len() {
+            self.local.array_access.join();
+        }
         // Reconcile each unresolved arm once, after all sibling constraints.
         for index in pending_array_arms {
             #[cfg(test)]
@@ -1117,7 +1140,7 @@ impl TypeChecker {
         for arm in &m.arms {
             self.symbols.push_scope();
             self.bind_invalid_pattern(&arm.pattern);
-            self.check_match_guards(&arm.guard, checked);
+            self.check_match_guards(&arm.guard, checked, false);
             self.check_match_body(&arm.body, expected, m.source, checked);
             self.symbols.pop_scope();
         }

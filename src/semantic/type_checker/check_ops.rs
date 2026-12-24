@@ -1,4 +1,3 @@
-use super::array_access::AccessReason;
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::parser::ast::ExprKind;
 use crate::parser::ast::*;
@@ -84,16 +83,7 @@ impl TypeChecker {
         expected: Option<&Type>,
         checked: bool,
     ) -> Type {
-        let is_integer_literal = |expr: &Expr| {
-            matches!(
-                expr,
-                Expr {
-                    kind: ExprKind::Integer { .. },
-                    ..
-                }
-            ) || matches!(expr, Expr { kind: ExprKind::Unary { data: unary },   .. } if unary.op == UnaryOp::Neg
-                    && matches!(unary.expr, Expr { kind: ExprKind::Integer { .. }, .. }))
-        };
+        use crate::semantic::array_parameters::is_integer_literal;
         enum Work<'a> {
             Enter(&'a Expr, Option<Type>),
             AfterRightForLiteral(Expr<&'a BinaryExpr>),
@@ -200,12 +190,18 @@ impl TypeChecker {
                         self.expr_types.insert(binary.id, value.clone());
                     } else {
                         let context = left.integer_layout().map(|_| left.clone());
+                        if matches!(binary.op, BinOp::And | BinOp::Or) {
+                            self.local.array_access.fork();
+                        }
                         work.push(Work::FinishBinary(binary, left));
                         work.push(Work::Enter(&binary.rhs, context));
                         value = Type::Void;
                     }
                 }
                 Work::FinishBinary(binary, left) => {
+                    if matches!(binary.op, BinOp::And | BinOp::Or) {
+                        self.local.array_access.join();
+                    }
                     value = self.finish_binary(binary.span, binary.id, binary.kind, left, value);
                     self.expr_types.insert(binary.id, value.clone());
                 }
@@ -381,7 +377,10 @@ impl TypeChecker {
                     )
                     .with_label(Label::primary(
                         _b_span.to_owned(),
-                        format!("`{}` is defined only for `i64` operands", b.op.symbol()),
+                        format!(
+                            "`{}` requires two operands of the same integer type",
+                            b.op.symbol()
+                        ),
                     ));
                     if lty == Type::Bool && rty == Type::Bool {
                         let logical = match b.op {
@@ -628,7 +627,7 @@ impl TypeChecker {
                 }
                 ty
             }
-            // Bitwise complement on `i64`.
+            // Bitwise complement preserves the integer type.
             UnaryOp::Not if ty.integer_layout().is_some() => ty,
             UnaryOp::Not => {
                 if ty != Type::Bool {
@@ -644,7 +643,7 @@ impl TypeChecker {
                         .with_label(Label::primary(
                             _u_span.to_owned(),
                             format!(
-                                "requires `bool` or `i64`, found `{}`",
+                                "requires `bool` or an integer, found `{}`",
                                 self.diagnostic_type_name(&ty)
                             ),
                         )),
@@ -659,9 +658,6 @@ impl TypeChecker {
     /// property must be `static mut`, the value must match its type, and
     /// visibility must allow the write.
     pub(super) fn check_static_field_assign(&mut self, s: &StaticFieldAssignStmt) {
-        self.local
-            .array_access
-            .require_deep_access(s.value.id(), s.span, AccessReason::Store);
         let Some(resolved) = self.resolve_static_call_class_name(&s.class, s.span) else {
             self.check_expr(&s.value);
             return;
@@ -730,6 +726,7 @@ impl TypeChecker {
                 );
             }
         }
+        self.local.array_access.publish(s.value.id(), s.span);
         if info.ty != Type::Void && !self.types_compatible(&info.ty, &val_ty) {
             self.push_value_type_mismatch(&info.ty, &val_ty, s.span, &s.value);
         }

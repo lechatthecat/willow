@@ -84,6 +84,43 @@ free_builtins! {
 }
 
 impl FreeBuiltin {
+    /// A single panic argument is a plain message, even with braces.
+    pub(crate) fn interpolates(self, arity: usize) -> bool {
+        self == Self::Format || (self == Self::Panic && arity != 1)
+    }
+
+    /// Consume placeholders in source order without decoding literal text.
+    /// Display accepts several types and supplies no concrete witness.
+    pub(crate) fn interpolation_parameters(
+        spec: &str,
+    ) -> Result<Vec<Option<&'static Type>>, String> {
+        use crate::interpolate::{SourceSegment, visit_ranges};
+        static PRECISION: Type = Type::F64;
+        let mut params = Vec::new();
+        visit_ranges(spec, |segment| match segment {
+            SourceSegment::Literal(_) => {}
+            SourceSegment::Display => params.push(None),
+            SourceSegment::F64(_) => params.push(Some(&PRECISION)),
+        })
+        .map_err(|error| error.message())?;
+        Ok(params)
+    }
+
+    /// Shared by symbol registration and omitted signature inference.
+    /// Variadic operations supply their own argument checks.
+    pub(crate) fn fixed_parameters(self) -> Option<&'static [Type]> {
+        static POW: [Type; 2] = [Type::F64, Type::F64];
+        static MESSAGE: [Type; 1] = [Type::String];
+        static DELAY: [Type; 1] = [Type::I64];
+        match self {
+            Self::Format | Self::Join => None,
+            Self::Pow | Self::Powf => Some(&POW),
+            Self::Panic => Some(&MESSAGE),
+            Self::Sleep => Some(&DELAY),
+            _ => Some(&[]),
+        }
+    }
+
     pub(crate) fn function_id(self) -> FunctionId {
         FunctionId::method(TypeId::local("$builtin"), self.name())
     }

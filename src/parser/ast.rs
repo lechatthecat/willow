@@ -876,7 +876,35 @@ pub struct LockStmt {
     pub span: Span,
 }
 
+/// One lexical view of the protected slot on an evaluated lock handle.
+/// Simultaneous acquisition evaluates all targets before any name is bound.
+#[derive(Clone, Copy)]
+pub struct LockBinding<'a> {
+    pub target: &'a Expr,
+    pub name: &'a str,
+    pub span: Span,
+    pub mode: LockMode,
+    pub mutable: bool,
+}
+
 impl LockStmt {
+    pub fn bindings(&self) -> impl Iterator<Item = LockBinding<'_>> {
+        std::iter::once(LockBinding {
+            target: &self.target,
+            name: &self.binding,
+            span: self.binding_span,
+            mode: self.mode,
+            mutable: self.mutable && self.mode.allows_mut_binding(),
+        })
+        .chain(self.additional.iter().map(|m| LockBinding {
+            target: &m.target,
+            name: &m.binding,
+            span: m.binding_span,
+            mode: m.mode,
+            mutable: m.mutable && m.mode.allows_mut_binding(),
+        }))
+    }
+
     /// `lock <target> as [mut] <binding>` without the body — the part a
     /// diagnostic should underline, since `span` covers the whole critical
     /// section and would render as a page-wide caret run.
@@ -1505,6 +1533,19 @@ pub enum SelectCaseKind {
     Default,
 }
 
+impl SelectCaseKind {
+    /// The first operand evaluated at select entry. For sends the value
+    /// is evaluated next, but only a successful commit transfers it.
+    pub(crate) fn readiness_operand(&self) -> Option<&Expr> {
+        match self {
+            Self::Recv { channel, .. } | Self::Send { channel, .. } => Some(channel),
+            Self::Timeout { millis } => Some(millis),
+            Self::Join { task, .. } => Some(task),
+            Self::Default => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EnumDecl {
     pub name: String,
@@ -1897,7 +1938,7 @@ pub enum BinOp {
 }
 
 impl BinOp {
-    /// Bitwise and shift operators, which apply only to `i64`.
+    /// Bitwise and shift operators require matching integer types.
     pub fn is_integer_only(&self) -> bool {
         matches!(
             self,
@@ -1933,7 +1974,7 @@ impl BinOp {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum UnaryOp {
     Neg,
-    /// `!`: logical not on `bool`, bitwise not on `i64`.
+    /// `!`: logical not on `bool`, bitwise complement on integers.
     Not,
 }
 

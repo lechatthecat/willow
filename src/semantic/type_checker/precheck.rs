@@ -436,6 +436,14 @@ impl TypeChecker {
             }
             "resolution.marker_contracts" => self.marker_contracts.validate_key(key),
             "resolution.marker_contract_proven" => self.marker_contract_proven.validate_key(key),
+            "array_methods" => {
+                let _: Vec<Span> = crate::compiler_db::syntax::decode_artifact(
+                    key.key
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("missing method keys"))?,
+                )?;
+                Ok(())
+            }
             "array_method" => {
                 let _: Span = crate::compiler_db::syntax::decode_artifact(
                     key.key
@@ -638,6 +646,22 @@ impl TypeChecker {
             };
         }
 
+        if key.field == "array_methods" {
+            if let Some(writes) = &self.field_writes {
+                writes.array_methods_used.set(true);
+            }
+            let spans: Vec<Span> =
+                crate::compiler_db::syntax::decode_artifact(key.key.clone().expect("method keys"))
+                    .expect("validated method keys");
+            return crate::semantic::array_method_effects::returns::method_fingerprint(
+                spans.iter().map(|span| {
+                    self.field_writes
+                        .as_ref()
+                        .and_then(|w| w.array_methods.get(span))
+                        .cloned()
+                }),
+            );
+        }
         if key.field == "array_method" {
             if let Some(writes) = &self.field_writes {
                 writes.array_methods_used.set(true);

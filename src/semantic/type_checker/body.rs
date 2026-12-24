@@ -93,9 +93,9 @@ pub(super) struct BodyState {
     /// Binding identities captured by the lambda currently being checked.
     pub(super) current_capture_declarations: HashSet<Span>,
     pub(super) current_return_type: Type,
-    /// Stack of lambda return types being inferred. When non-empty, `return` stmts
-    /// record their type here instead of checking against `current_return_type`.
-    pub(super) lambda_return_stack: Vec<Option<Type>>,
+    /// Present while inferring a lambda. The inner slot holds the join of
+    /// its explicit exits, initially empty. Nested callables save and restore it.
+    pub(super) lambda_exits: Option<Option<Type>>,
     /// The inferred lambda is a call argument: the callee's signature may
     /// still supply omitted Option/Result parameters of its returns.
     pub(super) lambda_holes_deferred: bool,
@@ -168,7 +168,7 @@ impl Default for BodyState {
             capture_reference_writes: HashMap::new(),
             current_capture_declarations: HashSet::new(),
             current_return_type: Type::Void,
-            lambda_return_stack: Vec::new(),
+            lambda_exits: None,
             lambda_holes_deferred: false,
             current_class: None,
             self_interface: None,

@@ -1440,12 +1440,9 @@ impl<'r> Builder<'r> {
                     // `t.join_result()` binds is built by the emitter from it,
                     // so only the BINDING carries the wrapped type.
                     let cancel_aware = *cancel_aware;
-                    let result_ty = builtin_types::unary_arg(
-                        &task.ty,
-                        crate::semantic::builtin_types::BuiltinTypeId::Task,
-                    )
-                    .cloned()
-                    .expect("checked select join must have a task type");
+                    let result_ty = builtin_types::task_output(&task.ty)
+                        .cloned()
+                        .expect("checked select join must have a task type");
                     let binding_ty = if cancel_aware {
                         crate::semantic::builtin_types::BuiltinTypeId::Result.apply(vec![
                             result_ty.clone(),

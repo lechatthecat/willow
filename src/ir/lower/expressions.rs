@@ -2113,7 +2113,7 @@ fn lower_select_expr(
                 let task = lower_expr(task, ctx)?;
                 // `t.join()` binds `T`; `t.join_result()` binds
                 // `Result<T, Cancelled>`.
-                let result_ty = builtin_types::unary_arg(&task.ty, B::Task)
+                let result_ty = builtin_types::task_output(&task.ty)
                     .cloned()
                     .ok_or_else(|| {
                         internal(task.span, "select join operand is not a Task".to_string())

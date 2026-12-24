@@ -10,6 +10,9 @@ use std::sync::Arc;
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Effect {
     pub unknown: bool,
+    /// An opaque return can expose static storage reachable from the body.
+    #[serde(default)]
+    pub may_external: bool,
     /// Every return is backed by independent outer container storage.
     pub fresh_container: bool,
     /// Possible sources of nested mutable storage, in parameter order.
@@ -18,26 +21,62 @@ pub(crate) struct Effect {
     /// Direct aliases and projections of formal arguments, distinct from
     /// parameters supplying only the contents of an independent wrapper.
     #[serde(default)]
-    pub result_roots: Option<Vec<(usize, bool)>>,
+    pub summary: Option<returns::Summary>,
     pub implementation: Option<String>,
     pub write: Option<(String, Span)>,
+    /// Explicit arguments precede the receiver. None denotes an
+    /// unlocalized write and therefore constrains every possible input.
+    #[serde(default)]
+    pub written_inputs: Option<Witnesses>,
+    /// Selected destinations for each formal write.
+    #[serde(default)]
+    pub write_paths: std::collections::BTreeMap<usize, Paths>,
+    #[serde(default)]
+    pub installations: Vec<Installation>,
+    pub order: Option<returns::Plan>,
+    /// Complete, address-independent evidence for private callable inputs.
+    #[serde(default)]
+    pub callbacks: std::collections::BTreeMap<usize, Vec<CallableInput>>,
+    /// Conservative dependency flag only. Executions live in Program.
+    pub invokes: bool,
+    /// All uncertainty is confined to invoking the caller's known callbacks.
+    pub callback_only: bool,
+    #[serde(default)]
+    pub replacements: std::collections::BTreeMap<usize, Vec<returns::Summary>>,
+    #[serde(default)]
+    pub path_witnesses: std::collections::BTreeMap<usize, Vec<(Path, String, Span)>>,
+    #[serde(default)]
+    pub stored_paths: std::collections::BTreeMap<usize, Paths>,
+    #[serde(default)]
+    pub stored_inputs: std::collections::BTreeSet<usize>,
+    // A store to an external or unselected destination must be checked
+    // even if the same source is also assigned to a known local field.
+    #[serde(default)]
+    pub unbounded_store: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum CallableInput {
+    Named(Span),
+    Closure(returns::Plan),
 }
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Raw {
     effect: Effect,
-    calls: Vec<(Option<String>, String)>,
-    assignments: std::collections::HashSet<String>,
+    calls: Vec<(Option<String>, String, Span)>,
     receivers: Vec<(Arc<Receiver>, Invocation)>,
     payloads: returns::Payloads,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Invocation {
-    Method(String),
+    MethodArgument,
+    Send,
+    IndexWrite(Span),
+    Construct(String),
+    Method(String, Span),
+    Update(Span),
     // Resolve aliases and user shadowing against the declaration index before
     // attributing an implicit display call to the corresponding argument.
     Display(usize),
-    CopyReceiver(usize),
-    Lookup(usize),
     ScalarResult(usize),
     PayloadLeaf(usize),
     Projection {
@@ -45,14 +84,19 @@ enum Invocation {
         source: usize,
         role: returns::Role,
     },
-    Reader(String),
+    Write(String, Span),
+    Producer {
+        method: String,
+        node: usize,
+        args: Vec<usize>,
+        direct: bool,
+    },
 }
 impl PartialEq for Raw {
     fn eq(&self, other: &Self) -> bool {
         if self.effect != other.effect
             || self.payloads != other.payloads
             || self.calls != other.calls
-            || self.assignments != other.assignments
             || self.receivers.len() != other.receivers.len()
         {
             return false;
@@ -71,19 +115,47 @@ impl PartialEq for Raw {
             }
             match (a.as_ref(), b.as_ref()) {
                 (Receiver::Unknown, Receiver::Unknown) => {}
+                (Receiver::Local(a, ta, pa), Receiver::Local(b, tb, pb)) if a == b && ta == tb => {
+                    pending.push((pa, pb))
+                }
                 (Receiver::Choice(a), Receiver::Choice(b)) if a.len() == b.len() => {
                     pending.extend(a.iter().zip(b))
                 }
-                (Receiver::Collection(a, ta), Receiver::Collection(b, tb))
-                    if a == b && ta == tb => {}
-                (Receiver::Variant(a, x), Receiver::Variant(b, y)) if a == b && x == y => {}
-                (Receiver::Function(a), Receiver::Function(b)) if a == b => {}
+                (Receiver::Variant(a, x, p, l), Receiver::Variant(b, y, q, r))
+                    if a == b && x == y && l.len() == r.len() =>
+                {
+                    match (p, q) {
+                        (Some(p), Some(q)) => pending.push((p, q)),
+                        (None, None) => {}
+                        _ => return false,
+                    }
+                    pending.extend(l.iter().zip(r));
+                }
+                (Receiver::Function(a, x), Receiver::Function(b, y))
+                    if a == b && x.len() == y.len() =>
+                {
+                    pending.extend(x.iter().zip(y))
+                }
                 (Receiver::Parameter(a), Receiver::Parameter(b)) if a == b => {}
                 (Receiver::Declared(a), Receiver::Declared(b)) if a == b => {}
-                (Receiver::Literal(a), Receiver::Literal(b))
+                (Receiver::Spawn(a), Receiver::Spawn(b))
+                | (Receiver::Literal(a), Receiver::Literal(b))
                 | (Receiver::SomeValue(a), Receiver::SomeValue(b))
                 | (Receiver::Element(a), Receiver::Element(b)) => pending.push((a, b)),
-                (Receiver::BuiltinResult(a, af), Receiver::BuiltinResult(b, bf))
+                (Receiver::Lock(m, a), Receiver::Lock(n, b)) if m == n => pending.push((a, b)),
+                (Receiver::Protected(m, a), Receiver::Protected(n, b)) if m == n => {
+                    pending.push((a, b))
+                }
+                (Receiver::Transform(a, af, x), Receiver::Transform(b, bf, y)) if af == bf => {
+                    pending.push((a, b));
+                    match (x.get(), y.get()) {
+                        (Some(x), Some(y)) => pending.push((x, y)),
+                        (None, None) => {}
+                        _ => return false,
+                    }
+                }
+                (Receiver::MethodResult(a, af), Receiver::MethodResult(b, bf))
+                | (Receiver::CallbackInput(a, af), Receiver::CallbackInput(b, bf))
                 | (Receiver::Field(a, af), Receiver::Field(b, bf))
                     if af == bf =>
                 {
@@ -102,15 +174,24 @@ impl PartialEq for Raw {
 }
 impl Eq for Raw {}
 
+#[derive(Clone, Copy, PartialEq)]
+enum Alias<'a> {
+    Receiver(&'a str),
+    Rebound,
+    Closure,
+    Named(&'a str),
+}
+
 impl Raw {
     fn direct_call(
         &mut self,
+        span: Span,
         name: String,
         args: &[CallArg],
         paths: &HashMap<ExprId, Arc<Receiver>>,
     ) {
         let id = self.calls.len();
-        self.calls.push((None, name));
+        self.calls.push((None, name, span));
         // The same symbolic path describes a direct argument, local alias,
         // or projected value. Only resolved output calls consume this edge.
         for arg in args {
@@ -122,16 +203,48 @@ impl Raw {
         }
     }
 
+    fn constructor(
+        &mut self,
+        id: ExprId,
+        name: String,
+        args: &[CallArg],
+        paths: &HashMap<ExprId, Arc<Receiver>>,
+    ) {
+        for arg in args {
+            let actual = paths
+                .get(&arg.expr.id())
+                .cloned()
+                .unwrap_or_else(|| Arc::new(Receiver::Unknown));
+            self.receivers.push((actual, Invocation::MethodArgument));
+        }
+        self.receivers
+            .push((paths[&id].clone(), Invocation::Construct(name)));
+    }
+
+    fn select_sends(&mut self, data: &SelectExpr, receiver_types: &HashMap<ExprId, Arc<Receiver>>) {
+        for case in &data.cases {
+            if let SelectCaseKind::Send { value, .. } = &case.kind {
+                if let Some(path) = receiver_types.get(&value.id()) {
+                    self.receivers.push((path.clone(), Invocation::Send));
+                } else {
+                    self.effect.unknown = true;
+                }
+            }
+        }
+    }
+
     pub(crate) fn collect(body: &Block) -> Self {
         let mut raw = Self::default();
         // Reassigned bindings cannot prove a stable receiver across branches or loops.
-        let assigned = reassigned_bindings(body);
+        let (assigned, indexed) = reassigned_bindings(body);
         let mut aliases = super::scopes::Scopes::with_frame([
-            ("self".to_owned(), Some("self")),
-            ("super".to_owned(), Some("super")),
+            ("self".to_owned(), Some(Alias::Receiver("self"))),
+            ("super".to_owned(), Some(Alias::Receiver("super"))),
         ]);
         let mut initializers = Vec::new();
-        let receiver_types = receiver_paths(body, &assigned);
+        let mut static_stores = Vec::new();
+        let mut targets = HashMap::new();
+        let receiver_types = receiver_paths(body, &assigned, &mut raw);
         for event in AstWalk::new(AstEvent::Block(body)) {
             match event {
                 AstEvent::EnterScope => aliases.push(),
@@ -139,11 +252,23 @@ impl Raw {
                 AstEvent::Bind(name) => aliases.insert(name.to_owned(), None),
                 AstEvent::Stmt(Stmt::Let(binding)) => {
                     let receiver = match &binding.init.kind {
-                        ExprKind::Var { name } if !assigned.contains(&binding.span) => {
-                            aliases.get(name).copied().flatten()
+                        ExprKind::Var { name } => {
+                            let prior = aliases
+                                .get(name)
+                                .copied()
+                                .unwrap_or(Some(Alias::Named(name.as_str())));
+                            // Dispatch through an unstable alias of self or super
+                            // cannot assume the original implementation family.
+                            if assigned.contains(&binding.span) {
+                                prior
+                                    .filter(|r| matches!(*r, Alias::Receiver(_) | Alias::Rebound))
+                                    .map(|_| Alias::Rebound)
+                            } else {
+                                prior
+                            }
                         }
                         ExprKind::Lambda { .. } if !assigned.contains(&binding.span) => {
-                            Some("closure")
+                            Some(Alias::Closure)
                         }
                         _ => None,
                     };
@@ -154,16 +279,26 @@ impl Raw {
                     initializers.pop().expect("entered initializer"),
                 ),
                 AstEvent::Stmt(Stmt::FieldAssign(s)) => {
-                    raw.effect
-                        .write
-                        .get_or_insert_with(|| (s.field.clone(), s.span));
+                    raw.receivers.push((
+                        receiver_types
+                            .get(&s.object.id())
+                            .cloned()
+                            .unwrap_or_else(|| Arc::new(Receiver::Unknown)),
+                        Invocation::Write(s.field.clone(), s.span),
+                    ));
                 }
-                AstEvent::Stmt(Stmt::Assign(s)) => {
-                    raw.assignments.insert(s.name.clone());
+                AstEvent::Stmt(Stmt::IndexAssign(s)) => {
+                    raw.receivers.push((
+                        receiver_types
+                            .get(&s.array.id())
+                            .cloned()
+                            .unwrap_or_else(|| Arc::new(Receiver::Unknown)),
+                        Invocation::IndexWrite(s.span),
+                    ));
                 }
-                AstEvent::Stmt(
-                    Stmt::IndexAssign(_) | Stmt::StaticFieldAssign(_) | Stmt::SuperInit(_),
-                ) => raw.effect.unknown = true,
+
+                AstEvent::Stmt(Stmt::StaticFieldAssign(a)) => static_stores.push(a.span),
+                AstEvent::Stmt(Stmt::SuperInit(_)) => raw.effect.unknown = true,
                 AstEvent::Expr(expr) => match &expr.kind {
                     ExprKind::MethodCall { data } => {
                         if data.spawn.is_some()
@@ -179,26 +314,40 @@ impl Raw {
                         {
                             raw.effect.unknown = true;
                         }
-                        if let ExprKind::Var { name } = &data.object.kind {
-                            if let Some(receiver @ ("self" | "super")) =
-                                aliases.get(name).copied().flatten()
-                            {
-                                raw.calls.push((
-                                    Some(receiver.to_owned()),
-                                    data.method.as_str().to_owned(),
-                                ));
-                            } else if let Some(path) = receiver_types.get(&data.object.id()) {
-                                raw.receivers.push((
-                                    path.clone(),
-                                    Invocation::Method(data.method.as_str().to_owned()),
-                                ));
-                            } else {
-                                raw.effect.unknown = true;
-                            }
+                        let alias = if let ExprKind::Var { name } = &data.object.kind {
+                            aliases.get(name).copied().flatten()
+                        } else {
+                            None
+                        };
+                        if alias == Some(Alias::Rebound) {
+                            raw.effect.unknown = true;
+                        } else if let Some(Alias::Receiver(receiver)) = alias {
+                            raw.direct_call(
+                                expr.span(),
+                                data.method.as_str().to_owned(),
+                                &data.args,
+                                &receiver_types,
+                            );
+                            raw.calls.last_mut().expect("recorded method call").0 =
+                                Some(receiver.to_owned());
                         } else if let Some(path) = receiver_types.get(&data.object.id()) {
+                            for arg in &data.args {
+                                let actual = if data.method.as_str() == "sort_by"
+                                    && let ExprKind::Var { name } = &arg.expr.kind
+                                    && let Some(Some(Alias::Named(n))) = aliases.get(name)
+                                {
+                                    Arc::new(Receiver::Parameter((*n).to_owned()))
+                                } else {
+                                    receiver_types
+                                        .get(&arg.expr.id())
+                                        .cloned()
+                                        .unwrap_or_else(|| Arc::new(Receiver::Unknown))
+                                };
+                                raw.receivers.push((actual, Invocation::MethodArgument));
+                            }
                             raw.receivers.push((
                                 path.clone(),
-                                Invocation::Method(data.method.as_str().to_owned()),
+                                Invocation::Method(data.method.as_str().to_owned(), expr.span()),
                             ));
                         } else {
                             raw.effect.unknown = true;
@@ -206,20 +355,41 @@ impl Raw {
                     }
                     ExprKind::Call { data } => {
                         if data.spawn.is_some()
-                            || data.args.iter().any(|a| {
-                                matches!(
-                                    a.mode,
-                                    CallArgMode::Reference {
-                                        mut_span: Some(_),
-                                        ..
-                                    }
-                                )
-                            })
+                            || (aliases.get(&data.callee).copied().flatten()
+                                == Some(Alias::Closure)
+                                && data.args.iter().any(|a| {
+                                    matches!(
+                                        a.mode,
+                                        CallArgMode::Reference {
+                                            mut_span: Some(_),
+                                            ..
+                                        }
+                                    )
+                                }))
                         {
                             raw.effect.unknown = true;
                         }
-                        if aliases.get(&data.callee).copied().flatten() != Some("closure") {
-                            raw.direct_call(data.callee.clone(), &data.args, &receiver_types);
+                        match aliases.get(&data.callee) {
+                            Some(Some(Alias::Closure)) => {}
+                            Some(Some(Alias::Named(target))) => {
+                                targets.insert(expr.id(), (*target).to_owned());
+                                raw.direct_call(
+                                    expr.span(),
+                                    (*target).to_owned(),
+                                    &data.args,
+                                    &receiver_types,
+                                );
+                            }
+                            Some(_) => {
+                                raw.effect.invokes = true;
+                                raw.effect.may_external = true;
+                            }
+                            None => raw.direct_call(
+                                expr.span(),
+                                data.callee.clone(),
+                                &data.args,
+                                &receiver_types,
+                            ),
                         }
                     }
                     ExprKind::StaticCall { data } => {
@@ -234,81 +404,128 @@ impl Raw {
                                 )
                             });
                         raw.direct_call(
+                            expr.span(),
                             format!("{}::{}", data.class, data.method),
                             &data.args,
                             &receiver_types,
                         );
                     }
-                    ExprKind::New { .. }
-                    | ExprKind::Select { .. }
-                    | ExprKind::TryPropagate { .. } => raw.effect.unknown = true,
+                    ExprKind::New { data } => {
+                        raw.constructor(
+                            expr.id(),
+                            data.class_name.clone(),
+                            &data.args,
+                            &receiver_types,
+                        );
+                    }
+                    ExprKind::StaticField { .. } => raw.effect.may_external = true,
+                    ExprKind::Select { data } => raw.select_sends(data, &receiver_types),
                     _ => {}
                 },
                 _ => {}
             }
         }
-        let bindings: std::collections::HashSet<_> = AstWalk::new(AstEvent::Block(body))
-            .filter_map(|event| {
-                if let AstEvent::Bind(name) = event {
-                    Some(name)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        raw.effect.unknown |= raw
-            .calls
+        returns::collect(body, &assigned, indexed, &receiver_types, targets, &mut raw);
+        raw.effect.unknown |= static_stores
             .iter()
-            .any(|(receiver, name)| receiver.is_none() && bindings.contains(name.as_str()));
-        returns::collect(body, &assigned, &receiver_types, &mut raw);
+            .any(|span| !raw.payloads.writes.contains_key(span));
         raw
     }
 }
 
-mod returns;
+pub(crate) mod returns;
+pub(crate) mod storage;
 
 // Symbolic receiver paths survive body offloading; declaration lookup happens
 // in the shared workspace summary, never by guessing from a method spelling.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Receiver {
     Unknown,
+    Callable(Arc<Receiver>),
+    Invoke(Arc<Receiver>),
+    Deferred(std::sync::OnceLock<Arc<Receiver>>),
+    Spawn(Arc<Receiver>),
     Parameter(String),
-    Function(String),
+    Local(Span, Option<Type>, Arc<Receiver>),
+    Function(String, Vec<Arc<Receiver>>),
     Literal(Arc<Receiver>),
     SomeValue(Arc<Receiver>),
+    Lock(&'static str, Arc<Receiver>),
+    Protected(LockMode, Arc<Receiver>),
     Choice(Vec<Arc<Receiver>>),
-    Collection(String, Vec<Type>),
-    Variant(Type, String),
+    // A static call. The actuals type a module function reached by path.
+    Variant(Type, String, Option<Arc<Receiver>>, Vec<Arc<Receiver>>),
     Declared(Type),
     Field(Arc<Receiver>, String),
     Element(Arc<Receiver>),
-    BuiltinResult(Arc<Receiver>, String),
+    MethodResult(Arc<Receiver>, String),
+    // Receiver paths may be requested before the visitor enters a
+    // callback. Complete this edge at the method exit, after resolving
+    // the lexical bindings of the closure body.
+    Transform(Arc<Receiver>, String, std::sync::OnceLock<Arc<Receiver>>),
+    CallbackInput(Arc<Receiver>, String),
     Payload(Arc<Receiver>, String, usize),
+}
+// Lexical value and callable result have distinct receiver types.
+struct ReceiverBinding {
+    target: Option<Arc<String>>,
+    value: Option<Arc<Receiver>>,
 }
 fn receiver_path(
     expr: &Expr,
-    scopes: &super::scopes::Scopes<Option<Arc<Receiver>>>,
+    scopes: &super::scopes::Scopes<ReceiverBinding>,
     values: &mut HashMap<ExprId, Option<Arc<Receiver>>>,
 ) -> Option<Arc<Receiver>> {
     if let Some(p) = values.get(&expr.id()) {
         return p.clone();
     }
     let result = (|| match &expr.kind {
+        ExprKind::Lambda { .. } => Some(Arc::new(Receiver::Callable(Arc::new(
+            Receiver::Deferred(Default::default()),
+        )))),
         ExprKind::Var { name } => scopes
             .get(name)
-            .cloned()
+            .map(|b| b.value.clone())
             .unwrap_or_else(|| Some(Arc::new(Receiver::Parameter(name.clone())))),
-        ExprKind::Call { data } if data.spawn.is_none() && scopes.get(&data.callee).is_none() => {
-            if data.callee == "Some" && data.args.len() == 1 {
+        ExprKind::Call { data } => {
+            let callee = match scopes.get(&data.callee) {
+                Some(binding) => match binding.target.as_ref() {
+                    Some(name) => name.as_str(),
+                    // The result type is shared, but each invocation has
+                    // its own actuals in the storage equations.
+                    None => {
+                        return Some(Arc::new(Receiver::Local(
+                            expr.span(),
+                            None,
+                            Arc::new(Receiver::Invoke(binding.value.clone()?)),
+                        )));
+                    }
+                },
+                None => data.callee.as_str(),
+            };
+            if callee == "Some" && data.args.len() == 1 {
                 Some(Arc::new(Receiver::SomeValue(receiver_path(
                     &data.args[0].expr,
                     scopes,
                     values,
                 )?)))
             } else {
-                Some(Arc::new(Receiver::Function(data.callee.clone())))
+                Some(Arc::new(Receiver::Function(
+                    callee.to_owned(),
+                    data.args
+                        .iter()
+                        .map(|a| {
+                            receiver_path(&a.expr, scopes, values)
+                                .unwrap_or_else(|| Arc::new(Receiver::Unknown))
+                        })
+                        .collect(),
+                )))
             }
         }
+        ExprKind::TryPropagate { expr } => Some(Arc::new(Receiver::MethodResult(
+            receiver_path(expr, scopes, values)?,
+            "unwrap".into(),
+        ))),
         ExprKind::Unary { data } => receiver_path(&data.expr, scopes, values),
         ExprKind::Binary { data } => match data.op {
             BinOp::Eq
@@ -356,26 +573,61 @@ fn receiver_path(
         ExprKind::Float { .. } => Some(Arc::new(Receiver::Declared(Type::F64))),
         ExprKind::Char { .. } => Some(Arc::new(Receiver::Declared(Type::Char))),
         ExprKind::StaticCall { data }
-            if data.spawn.is_none()
-                && crate::stdlib_schema::array_storage_flow(
-                    &data.method,
-                    data.args.len(),
-                    true,
-                )
-                .is_some() =>
+            if let Some(c) = super::builtin_constructors::BuiltinConstructor::resolve(
+                &data.class,
+                &data.method,
+            ) && c.scheduler_lock()
+                && let [arg] = data.args.as_slice() =>
         {
-            Some(Arc::new(Receiver::Collection(
-                data.class.clone(),
-                data.type_args.clone(),
-            )))
+            let child = if let [ty] = data.type_args.as_slice() {
+                Arc::new(Receiver::Declared(ty.clone()))
+            } else {
+                receiver_path(&arg.expr, scopes, values)?
+            };
+            Some(Arc::new(Receiver::Lock(c.class().source_name(), child)))
         }
-        ExprKind::StaticCall { data } if data.spawn.is_none() => {
+        ExprKind::StaticCall { data }
+            if data.class == "Option" && data.method == "Some" && data.args.len() == 1 =>
+        {
+            Some(Arc::new(Receiver::SomeValue(receiver_path(
+                &data.args[0].expr,
+                scopes,
+                values,
+            )?)))
+        }
+        ExprKind::StaticCall { data } => {
             let ty = if data.type_args.is_empty() {
                 Type::Named(data.class.clone())
             } else {
                 Type::Generic(data.class.clone(), data.type_args.clone())
             };
-            Some(Arc::new(Receiver::Variant(ty, data.method.clone())))
+            // An inferred repeated element supplies the type when no type
+            // arguments are written. Resolve the owner before using it.
+            let seed = if data.type_args.is_empty()
+                && data.method == "with_len"
+                && let [_, value] = data.args.as_slice()
+            {
+                receiver_path(&value.expr, scopes, values)
+            } else {
+                None
+            };
+            let actuals = if data.type_args.is_empty() {
+                data.args
+                    .iter()
+                    .map(|a| {
+                        receiver_path(&a.expr, scopes, values)
+                            .unwrap_or_else(|| Arc::new(Receiver::Unknown))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Some(Arc::new(Receiver::Variant(
+                ty,
+                data.method.clone(),
+                seed,
+                actuals,
+            )))
         }
         ExprKind::New { data } => {
             Some(Arc::new(Receiver::Declared(if data.type_args.is_empty() {
@@ -392,72 +644,214 @@ fn receiver_path(
             array, scopes, values,
         )?))),
         ExprKind::MethodCall { data }
-            if matches!(
-                data.method.as_str(),
-                "len"
-                    | "to_string"
-                    | "contains"
-                    | "content_equals"
-                    | "is_empty"
-                    | "get"
-                    | "slice"
-                    | "concat"
-                    | "is_some"
-                    | "is_none"
-                    | "unwrap_or"
-                    | "index_of"
-                    | "split"
-            ) =>
+            if data.args.len() == 1
+                && super::intrinsics::AdtMethod::from_graph_name(&data.method)
+                    .is_some_and(|m| m.callback()) =>
         {
-            Some(Arc::new(Receiver::BuiltinResult(
+            Some(Arc::new(Receiver::Transform(
                 receiver_path(&data.object, scopes, values)?,
-                data.method.as_str().to_owned(),
+                data.method.to_string(),
+                Default::default(),
             )))
         }
-        ExprKind::MethodCall { data } if matches!(data.method.as_str(), "unwrap" | "expect") => {
-            Some(Arc::new(Receiver::Element(receiver_path(
-                &data.object,
-                scopes,
-                values,
-            )?)))
-        }
+        ExprKind::MethodCall { data } => Some(Arc::new(Receiver::MethodResult(
+            receiver_path(&data.object, scopes, values)?,
+            data.method.as_str().to_owned(),
+        ))),
         _ => None,
     })();
+    let result = if expr.spawn_keyword().is_some() {
+        result.map(|v| Arc::new(Receiver::Spawn(v)))
+    } else {
+        result
+    };
     values.insert(expr.id(), result.clone());
     result
 }
+fn receiver_inputs(
+    e: &Expr,
+    scopes: &super::scopes::Scopes<ReceiverBinding>,
+    values: &mut HashMap<ExprId, Option<Arc<Receiver>>>,
+    bindings: &mut HashMap<String, Arc<Receiver>>,
+    callback_inputs: &mut HashMap<Span, Arc<Receiver>>,
+) {
+    // Keep the lexical receiver until declaration resolution.
+    // Only an intrinsic transform can select a callback input.
+    if let ExprKind::MethodCall { data } = &e.kind
+        && let [arg] = data.args.as_slice()
+        && let ExprKind::Lambda { data: lambda } = &arg.expr.kind
+        && let [param] = lambda.params.as_slice()
+        && param.ty.is_none()
+        && super::intrinsics::AdtMethod::from_graph_name(&data.method).is_some_and(|m| m.callback())
+        && let Some(base) = receiver_path(&data.object, scopes, values)
+    {
+        callback_inputs.insert(
+            param.span,
+            Arc::new(Receiver::Local(
+                param.span,
+                None,
+                Arc::new(Receiver::CallbackInput(base, data.method.to_string())),
+            )),
+        );
+    }
+    if let ExprKind::Select { data } = &e.kind {
+        for case in &data.cases {
+            if let SelectCaseKind::Join {
+                binding,
+                task,
+                cancel_aware,
+            } = &case.kind
+                && let Some(v) = receiver_path(task, scopes, values)
+            {
+                let value = Arc::new(Receiver::MethodResult(
+                    v,
+                    if *cancel_aware { "join_result" } else { "join" }.into(),
+                ));
+                bindings.insert(binding.clone(), value);
+            }
+        }
+    }
+}
+
+fn finish_receiver(
+    e: &Expr,
+    scopes: &super::scopes::Scopes<ReceiverBinding>,
+    values: &mut HashMap<ExprId, Option<Arc<Receiver>>>,
+) {
+    if let Some(path) = receiver_path(e, scopes, values)
+        && let Receiver::Transform(_, _, edge) = path.as_ref()
+        && let ExprKind::MethodCall { data } = &e.kind
+        && let [arg] = data.args.as_slice()
+    {
+        let result =
+            receiver_path(&arg.expr, scopes, values).map(|v| Arc::new(Receiver::Invoke(v)));
+        if let Some(v) = result {
+            let _ = edge.set(v);
+        }
+    }
+}
+
 fn receiver_paths(
     body: &Block,
     assigned: &std::collections::HashSet<Span>,
+    raw: &mut Raw,
 ) -> HashMap<ExprId, Arc<Receiver>> {
     let mut scopes = super::scopes::Scopes::with_frame([]);
     let mut values = HashMap::new();
     let mut patterns = HashMap::new();
     let mut bindings = HashMap::new();
+    let mut exits: Vec<Vec<Arc<Receiver>>> = Vec::new();
+    let mut callback_inputs = HashMap::new();
     for event in AstWalk::new(AstEvent::Block(body)) {
         match event {
+            AstEvent::Lambda(l) => {
+                exits.push(Vec::new());
+                for p in &l.kind.params {
+                    if let Some(input) = callback_inputs.remove(&p.span) {
+                        bindings.insert(p.name.clone(), input);
+                    } else if let Some(ty) = &p.ty {
+                        bindings.insert(
+                            p.name.clone(),
+                            Arc::new(Receiver::Local(
+                                p.span,
+                                Some(ty.clone()),
+                                Arc::new(Receiver::Unknown),
+                            )),
+                        );
+                    }
+                }
+            }
+            AstEvent::ExitStmt(Stmt::Return(ret)) if let Some(results) = exits.last_mut() => {
+                if let Some(v) = &ret.value {
+                    results.push(
+                        receiver_path(v, &scopes, &mut values)
+                            .unwrap_or_else(|| Arc::new(Receiver::Unknown)),
+                    );
+                }
+            }
+            AstEvent::ExitExpr(e) if let ExprKind::Lambda { data } = &e.kind => {
+                let mut results = exits.pop().expect("entered lambda");
+                let result = match &data.body {
+                    LambdaBody::Expr(body) => receiver_path(body, &scopes, &mut values),
+                    LambdaBody::Block(_) if results.len() > 1 => {
+                        Some(Arc::new(Receiver::Choice(results)))
+                    }
+                    LambdaBody::Block(_) => results.pop(),
+                };
+                if let Some(path) = receiver_path(e, &scopes, &mut values)
+                    && let Receiver::Callable(path) = path.as_ref()
+                    && let Receiver::Deferred(edge) = path.as_ref()
+                    && let Some(result) = &result
+                {
+                    let _ = edge.set(result.clone());
+                }
+            }
             AstEvent::EnterScope => scopes.push(),
             AstEvent::ExitScope => scopes.pop(),
-            AstEvent::Bind(name) => scopes.insert(name.to_owned(), bindings.remove(name)),
+            AstEvent::LockBinding(b) => {
+                let value = values
+                    .get(&b.target.id())
+                    .cloned()
+                    .flatten()
+                    .map(|p| Arc::new(Receiver::Protected(b.mode, p)));
+                scopes.insert(
+                    b.name.to_owned(),
+                    ReceiverBinding {
+                        target: None,
+                        value,
+                    },
+                );
+            }
+            AstEvent::Bind(name) => scopes.insert(
+                name.to_owned(),
+                ReceiverBinding {
+                    target: None,
+                    value: bindings.remove(name),
+                },
+            ),
             AstEvent::Stmt(Stmt::For(s)) => {
                 if let Some(p) = receiver_path(&s.iterable, &scopes, &mut values) {
                     bindings.insert(s.name.clone(), Arc::new(Receiver::Element(p)));
                 }
             }
             AstEvent::ExitStmt(Stmt::Let(s)) => {
-                let p = if assigned.contains(&s.span) {
-                    None
-                } else if let Some(ty) = &s.ty {
-                    Some(Arc::new(Receiver::Declared(ty.clone())))
+                let init = values.get(&s.init.id()).cloned().flatten();
+                let p = if assigned.contains(&s.span) || s.ty.is_some() {
+                    Some(Arc::new(Receiver::Local(
+                        s.span,
+                        s.ty.clone(),
+                        init.unwrap_or_else(|| Arc::new(Receiver::Unknown)),
+                    )))
                 } else {
-                    values.get(&s.init.id()).cloned().flatten()
+                    init
                 };
-                scopes.insert(s.name.clone(), p);
+                let target = match &s.init.kind {
+                    ExprKind::Var { name } if !assigned.contains(&s.span) => match scopes.get(name)
+                    {
+                        Some(b) => b.target.clone(),
+                        None => Some(Arc::new(name.clone())),
+                    },
+                    _ => None,
+                };
+                scopes.insert(s.name.clone(), ReceiverBinding { value: p, target });
+            }
+            AstEvent::ExitStmt(Stmt::Assign(s)) => {
+                if let Some(path) = scopes.get(&s.name).and_then(|b| b.value.as_ref())
+                    && let Receiver::Local(span, ..) = path.as_ref()
+                {
+                    let source = values
+                        .get(&s.value.id())
+                        .cloned()
+                        .flatten()
+                        .unwrap_or_else(|| Arc::new(Receiver::Unknown));
+                    raw.receivers.push((source, Invocation::Update(*span)));
+                }
             }
             AstEvent::ExitExpr(e) => {
-                receiver_path(e, &scopes, &mut values);
+                finish_receiver(e, &scopes, &mut values);
             }
             AstEvent::Expr(e) => {
+                receiver_inputs(e, &scopes, &mut values, &mut bindings, &mut callback_inputs);
                 if let ExprKind::Match { data } = &e.kind
                     && let Some(p) = receiver_path(&data.scrutinee, &scopes, &mut values)
                 {
@@ -534,7 +928,7 @@ fn scalar(ty: &Type) -> bool {
             | Type::String
     )
 }
-fn builtin_reader(ty: &Type, method: &str) -> bool {
+pub(super) fn builtin_reader(ty: &Type, method: &str) -> bool {
     use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
     if *ty == Type::String && matches!(method, "len" | "split" | "contains") {
         return true;
@@ -543,7 +937,10 @@ fn builtin_reader(ty: &Type, method: &str) -> bool {
         return true;
     }
     builtin_types::resolve(ty).is_some_and(|r| match r.id {
-        B::Array | B::FrozenArray => matches!(
+        // Output also uses the conversion contract for implicit display.
+        B::FrozenArray => matches!(method, "len" | "to_string"),
+        B::FrozenMap => matches!(method, "len" | "get" | "contains" | "to_string"),
+        B::Array => matches!(
             method,
             "len"
                 | "is_empty"
@@ -553,15 +950,21 @@ fn builtin_reader(ty: &Type, method: &str) -> bool {
                 | "to_string"
                 | "slice"
                 | "concat"
+                | "join"
+                | "freeze"
         ),
-        B::Map | B::FrozenMap => matches!(method, "len" | "contains" | "get" | "to_string"),
+        B::Map => matches!(
+            method,
+            "len" | "contains" | "get" | "to_string" | "keys" | "values" | "entries" | "freeze"
+        ),
+        B::Task | B::LocalTask => matches!(method, "join" | "join_result"),
         B::Option => matches!(
             method,
-            "is_some" | "is_none" | "unwrap" | "expect" | "unwrap_or"
+            "is_some" | "is_none" | "unwrap" | "expect" | "unwrap_or" | "?"
         ),
         B::Result => matches!(
             method,
-            "is_ok" | "is_err" | "unwrap" | "unwrap_err" | "expect"
+            "is_ok" | "is_err" | "unwrap" | "unwrap_err" | "unwrap_or" | "expect" | "?"
         ),
         _ => false,
     })
@@ -610,6 +1013,9 @@ impl<'a> View<'a> {
             Self::Source(Type::Generic(_, args), file) => {
                 args.get(index).map(|t| Self::Source(t, *file))
             }
+            Self::Source(Type::Fn(_, result) | Type::Closure(_, result), file) if index == 0 => {
+                Some(Self::Source(result, *file))
+            }
             Self::Source(Type::Array(t) | Type::FixedArray(t, _), file) if index == 0 => {
                 Some(Self::Source(t, *file))
             }
@@ -651,6 +1057,8 @@ impl<'a> View<'a> {
 
 #[derive(Hash, PartialEq, Eq)]
 enum Head {
+    // Receiver inference compares callable result views, not call signatures.
+    Callable,
     Class(usize),
     Enum(usize),
     Interface(usize),
@@ -670,15 +1078,66 @@ struct TypeIndex<'a> {
     immutable: Vec<bool>,
     members: HashMap<(usize, *const Type), Option<View<'a>>>,
     scope: usize,
+    member_owners: HashMap<(usize, bool), HashMap<String, Option<usize>>>,
 }
 
 impl<'a> TypeIndex<'a> {
+    fn declaring_class(
+        &mut self,
+        decls: &Declarations<'_>,
+        mut id: usize,
+        field: &str,
+        method: bool,
+    ) -> Option<usize> {
+        let mut visited = Vec::new();
+        let result = loop {
+            if let Some(v) = self
+                .member_owners
+                .get(&(id, method))
+                .and_then(|m| m.get(field))
+            {
+                break *v;
+            }
+            if visited.len() >= decls.classes.len() {
+                break None;
+            }
+            visited.push(id);
+            #[cfg(test)]
+            FIELD_LOOKUPS.set(FIELD_LOOKUPS.get() + 1);
+            if (method && decls.method_results.contains_key(&(id, field)))
+                || (!method && decls.fields.contains_key(&(id, field)))
+            {
+                break Some(id);
+            }
+            let class = decls.classes[id];
+            let Some(base) = class
+                .base_class
+                .as_ref()
+                .and_then(|b| decls.class_names.lookup(class.span.file_id, &b.spelling()))
+            else {
+                break None;
+            };
+            if !decls.class_parameters[base].is_empty() {
+                break None;
+            }
+            id = base;
+        };
+        for owner in visited {
+            self.member_owners
+                .entry((owner, method))
+                .or_default()
+                .insert(field.to_owned(), result);
+        }
+        result
+    }
+
     fn head(&self, ty: &View<'a>, decls: &Declarations<'_>) -> Head {
         use super::builtin_types::BuiltinTypeId as B;
         let file = ty.file();
         match &**ty {
             Type::Array(_) => Head::Builtin(B::Array),
             Type::FixedArray(_, n) => Head::Fixed(*n),
+            Type::Generic(n, _) if n == "$Callable" => Head::Callable,
             Type::Named(n) | Type::Generic(n, _) => {
                 if let Some(kind) = decls.collection(file, n).and_then(B::from_name) {
                     Head::Builtin(kind)
@@ -694,9 +1153,8 @@ impl<'a> TypeIndex<'a> {
                     Head::Scoped(file, self.scope, Type::Named(n.clone()))
                 }
             }
-            Type::Fn(..) | Type::Reference(..) | Type::Closure(..) => {
-                Head::Scoped(file, self.scope, (**ty).clone())
-            }
+            Type::Fn(..) | Type::Closure(..) => Head::Callable,
+            Type::Reference(..) => Head::Scoped(file, self.scope, (**ty).clone()),
             other => Head::Leaf(other.clone()),
         }
     }
@@ -772,6 +1230,10 @@ impl<'a> TypeIndex<'a> {
 
 struct ReceiverResolver<'a, 'b> {
     types: &'b mut TypeIndex<'a>,
+    updates: HashMap<Span, Vec<&'a Arc<Receiver>>>,
+    origins: HashMap<usize, Option<Vec<usize>>>,
+    locals: HashMap<usize, bool>,
+    sources: &'a [Option<Vec<usize>>],
     params: HashMap<&'a str, (usize, &'a Type)>,
     cache: HashMap<usize, (Option<View<'a>>, Option<usize>)>,
     payloads: returns::Payloads,
@@ -779,8 +1241,60 @@ struct ReceiverResolver<'a, 'b> {
     decls: &'a Declarations<'a>,
 }
 impl<'a> ReceiverResolver<'a, '_> {
+    fn local_collection(&mut self, mut receiver: &'a Arc<Receiver>) -> bool {
+        let mut path = Vec::new();
+        let local = loop {
+            let key = Arc::as_ptr(receiver) as usize;
+            if let Some(&v) = self.locals.get(&key) {
+                break v;
+            }
+            #[cfg(test)]
+            LOCAL_VISITS.set(LOCAL_VISITS.get() + 1);
+            path.push(key);
+            match receiver.as_ref() {
+                Receiver::Local(span, _, init) if !self.updates.contains_key(span) => {
+                    receiver = init
+                }
+                Receiver::Literal(_) => break true,
+                Receiver::Variant(Type::Named(owner) | Type::Generic(owner, _), method, ..) => {
+                    break self.decls.collection(self.file, owner).is_some()
+                        && matches!(method.as_str(), "new" | "with_capacity" | "with_len");
+                }
+                _ => break false,
+            }
+        };
+        for key in path {
+            self.locals.insert(key, local);
+        }
+        local
+    }
+
+    fn builtin_mutator(&self, ty: &View<'_>, method: &str) -> bool {
+        use super::builtin_types::{self, BuiltinTypeId as B};
+        self.builtin_reader(ty, "len")
+            && match builtin_types::resolve(ty).map(|r| r.id) {
+                Some(B::Map) => matches!(method, "insert" | "remove"),
+                Some(B::Array) => matches!(
+                    method,
+                    "insert" | "remove" | "push" | "pop" | "fill" | "sort" | "swap" | "sort_by"
+                ),
+                _ => false,
+            }
+    }
+
+    fn transform(&self, ty: &View<'_>, method: &str) -> Option<super::intrinsics::AdtTransform> {
+        let op = super::intrinsics::AdtMethod::from_graph_name(method)?;
+        let owner = super::builtin_types::resolve(ty)?.id;
+        let transform = op.transform(owner)?;
+        (!self.user_declared(ty)).then_some(transform)
+    }
+
     fn builtin_reader(&self, ty: &View<'_>, method: &str) -> bool {
-        let declared = match &**ty {
+        !self.user_declared(ty) && builtin_reader(ty, method)
+    }
+
+    fn user_declared(&self, ty: &View<'_>) -> bool {
+        match &**ty {
             Type::Named(n) | Type::Generic(n, _) => {
                 self.decls
                     .class_names
@@ -789,8 +1303,7 @@ impl<'a> ReceiverResolver<'a, '_> {
                     || self.decls.enum_names.lookup(ty.file(), n).is_some()
             }
             _ => false,
-        };
-        !declared && builtin_reader(ty, method)
+        }
     }
 
     fn owner(&self, ty: &View<'a>, interfaces: &DeclNames<'_>) -> Option<String> {
@@ -813,6 +1326,62 @@ impl<'a> ReceiverResolver<'a, '_> {
         if let Some((ty, _)) = self.cache.get(&key) {
             return ty.clone();
         }
+        // A later argument can be the first use of a long chain of
+        // projections. Resolve the shared DAG in postorder without relying
+        // on an earlier use to have populated the cache.
+        let mut pending = vec![(receiver, false)];
+        while let Some((path, exit)) = pending.pop() {
+            if self.cache.contains_key(&(Arc::as_ptr(path) as usize)) {
+                continue;
+            }
+            if !exit {
+                pending.push((path, true));
+                match path.as_ref() {
+                    Receiver::Local(_, _, p)
+                    | Receiver::Callable(p)
+                    | Receiver::Invoke(p)
+                    | Receiver::Spawn(p)
+                    | Receiver::Literal(p)
+                    | Receiver::Protected(_, p)
+                    | Receiver::Lock(_, p)
+                    | Receiver::SomeValue(p)
+                    | Receiver::Element(p)
+                    | Receiver::Field(p, _)
+                    | Receiver::CallbackInput(p, _)
+                    | Receiver::MethodResult(p, _)
+                    | Receiver::Payload(p, ..) => pending.push((p, false)),
+                    Receiver::Deferred(edge) => {
+                        if let Some(v) = edge.get() {
+                            pending.push((v, false));
+                        }
+                    }
+                    Receiver::Transform(p, _, edge) => {
+                        pending.push((p, false));
+                        if let Some(v) = edge.get() {
+                            pending.push((v, false));
+                        }
+                    }
+                    Receiver::Choice(arms) | Receiver::Function(_, arms) => {
+                        pending.extend(arms.iter().map(|p| (p, false)))
+                    }
+                    Receiver::Variant(_, _, seed, actuals) => {
+                        pending.extend(seed.iter().chain(actuals).map(|p| (p, false)))
+                    }
+                    _ => {}
+                }
+            } else {
+                self.resolve_node(path);
+            }
+        }
+        self.cached(receiver)
+    }
+
+    fn cached(&self, path: &Arc<Receiver>) -> Option<View<'a>> {
+        self.cache[&(Arc::as_ptr(path) as usize)].0.clone()
+    }
+
+    fn resolve_node(&mut self, receiver: &'a Arc<Receiver>) {
+        let key = Arc::as_ptr(receiver) as usize;
         #[cfg(test)]
         RECEIVER_RESOLUTIONS.with(|count| count.set(count.get() + 1));
         let result = self.resolve_path(receiver).map(|ty| {
@@ -833,28 +1402,386 @@ impl<'a> ReceiverResolver<'a, '_> {
         });
         let root = match receiver.as_ref() {
             Receiver::Parameter(n) => self.params.get(n.as_str()).map(|(i, _)| *i),
-            Receiver::Element(p) | Receiver::Field(p, _) | Receiver::Payload(p, _, _) => {
+            Receiver::Protected(_, p)
+            | Receiver::Element(p)
+            | Receiver::Field(p, _)
+            | Receiver::Payload(p, _, _) => self.root(p),
+            Receiver::MethodResult(p, method)
+                if matches!(method.as_str(), "get" | "unwrap" | "expect")
+                    && self
+                        .cache
+                        .get(&(Arc::as_ptr(p) as usize))
+                        .and_then(|v| v.0.as_ref())
+                        .is_some_and(|ty| self.builtin_reader(ty, method)) =>
+            {
                 self.root(p)
             }
-            Receiver::BuiltinResult(p, method) if method == "get" => self.root(p),
             _ => None,
         };
-        self.cache.insert(key, (result.clone(), root));
-        result
+        self.cache.insert(key, (result, root));
+    }
+
+    // All writes to a lexical binding participate before resolving
+    // uses. This includes a later assignment on a loop back-edge.
+    fn formal(&mut self, path: &'a Arc<Receiver>) -> Option<Vec<usize>> {
+        if let Receiver::Parameter(n) = path.as_ref() {
+            return self.params.get(n.as_str()).map(|p| vec![p.0]);
+        }
+        let key = |p: &Arc<Receiver>| Arc::as_ptr(p) as usize;
+        let root = key(path);
+        if let Some(result) = self.origins.get(&root) {
+            return result.clone();
+        }
+        // Discover the as yet unresolved part of the dependency graph.
+        // Previously solved nodes are closed under all assignment edges.
+        // Propagate distinct witnesses back over new edges, including cycles,
+        // before publishing any of the new results.
+        let mut work = vec![path];
+        let mut users = HashMap::<usize, Vec<usize>>::new();
+        let mut facts = Vec::new();
+        while let Some(p) = work.pop() {
+            let id = key(p);
+            if self.origins.contains_key(&id) {
+                continue;
+            }
+            self.origins.insert(id, Some(Vec::new()));
+            #[cfg(test)]
+            ORIGIN_VISITS.set(ORIGIN_VISITS.get() + 1);
+            let mut depend = |q: &'a Arc<Receiver>| {
+                let source = key(q);
+                users.entry(source).or_default().push(id);
+                work.push(q);
+            };
+            match p.as_ref() {
+                Receiver::Parameter(n) => {
+                    facts.push((id, self.params.get(n.as_str()).map(|p| p.0)))
+                }
+                Receiver::Local(span, _, init) => {
+                    depend(init);
+                    if let Some(v) = self.updates.get(span) {
+                        for q in v {
+                            depend(q);
+                        }
+                    }
+                }
+                Receiver::Choice(v) => v.iter().for_each(depend),
+                Receiver::Function(name, args)
+                    if !self.params.contains_key(name.as_str())
+                        && let Some(callee) = self.decls.function_names.lookup(self.file, name)
+                        && let Some(indices) = &self.sources[callee] =>
+                {
+                    for &i in indices {
+                        if let Some(actual) = args.get(i) {
+                            depend(actual)
+                        } else {
+                            facts.push((id, None));
+                        }
+                    }
+                }
+                Receiver::Declared(t)
+                    if scalar(t)
+                        || matches!(t,Type::Named(n)|Type::Generic(n,_) if self.decls.class_names.lookup(self.file,n).is_some_and(|c|self.decls.classes[c].fields.iter().all(|f|scalar(&f.ty)))) =>
+                    {}
+
+                Receiver::Protected(_, b)
+                | Receiver::Field(b, _)
+                | Receiver::Payload(b, ..)
+                | Receiver::Element(b) => depend(b),
+                Receiver::MethodResult(b, m)
+                    if matches!(m.as_str(), "unwrap" | "expect" | "get")
+                        && self.resolve(b).is_some_and(|t| self.builtin_reader(&t, m)) =>
+                {
+                    depend(b)
+                }
+                _ => facts.push((id, None)),
+            }
+        }
+        for (&id, targets) in &users {
+            match &self.origins[&id] {
+                Some(slots) if slots.is_empty() => {}
+                Some(slots) => {
+                    for &target in targets {
+                        facts.extend(slots.iter().map(|&slot| (target, Some(slot))));
+                    }
+                }
+                None => facts.extend(targets.iter().map(|&target| (target, None))),
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        while let Some((id, origin)) = facts.pop() {
+            if !seen.insert((id, origin)) {
+                continue;
+            }
+            if let Some(v) = self.origins.get_mut(&id) {
+                if let Some(slot) = origin {
+                    if let Some(slots) = v {
+                        slots.push(slot);
+                    }
+                } else {
+                    *v = None;
+                }
+            }
+            if let Some(next) = users.get(&id) {
+                facts.extend(next.iter().map(|&user| (user, origin)));
+            }
+        }
+        self.origins[&root].clone()
+    }
+
+    fn method_result(&mut self, ty: &View<'a>, method: &str) -> Option<View<'a>> {
+        let (Type::Named(name) | Type::Generic(name, _)) = &**ty else {
+            return None;
+        };
+        let owner = self.decls.class_names.lookup(ty.file(), name)?;
+        let id = self
+            .types
+            .declaring_class(self.decls, owner, method, true)?;
+        self.types.project(
+            ty,
+            self.decls.method_results[&(id, method)],
+            &self.decls.class_parameters[id],
+            self.decls.classes[id].span.file_id,
+            self.decls,
+        )
     }
 
     fn root(&self, receiver: &Arc<Receiver>) -> Option<usize> {
         self.cache.get(&(Arc::as_ptr(receiver) as usize))?.1
     }
 
-    fn resolve_path(&mut self, receiver: &'a Receiver) -> Option<View<'a>> {
+    fn choice_type(&mut self, arms: &'a [Arc<Receiver>]) -> Option<View<'a>> {
+        static NEVER: Type = Type::Never;
+        // Only merge agreeing result types. A branch is never a
+        // witness for which parameter owns the selected storage.
+        let mut chosen: Option<View<'a>> = None;
+        for arm in arms {
+            let other = self.cached(arm)?;
+            if *other == Type::Never {
+                continue;
+            }
+            if let Some(ty) = &chosen {
+                if !std::ptr::eq(&**ty, &*other)
+                    && self.types.id(ty, self.decls) != self.types.id(&other, self.decls)
+                {
+                    return None;
+                }
+            } else {
+                chosen = Some(other);
+            }
+        }
+        chosen.or(Some(View::Source(&NEVER, self.file)))
+    }
+
+    fn reader_result(&self, ty: View<'a>, method: &str) -> Option<View<'a>> {
         use super::builtin_types::{self, BuiltinTypeId as B};
-        static VOID: Type = Type::Void;
         static INTEGER: Type = Type::I64;
         static STRING: Type = Type::String;
         static BOOL: Type = Type::Bool;
+        match method {
+            "slice" | "concat" => Some(ty),
+            "join"
+                if matches!(
+                    builtin_types::resolve(&ty).map(|r| r.id),
+                    Some(B::Task | B::LocalTask)
+                ) =>
+            {
+                ty.child(0)
+            }
+            "join_result" => Some(View::generic(
+                "Result",
+                vec![ty.child(0)?, View::generic("Cancelled", vec![], self.file)],
+                self.file,
+            )),
+            "join" => Some(View::Source(&STRING, self.file)),
+            "entries" => Some(View::generic(
+                "Array",
+                vec![View::generic(
+                    "$Tuple2",
+                    vec![ty.child(0)?, ty.child(1)?],
+                    self.file,
+                )],
+                self.file,
+            )),
+            "keys" | "values" => Some(View::generic(
+                "Array",
+                vec![ty.child(usize::from(method == "values"))?],
+                self.file,
+            )),
+            "freeze" if builtin_types::is(&ty, B::Map) => Some(View::generic(
+                "FrozenMap",
+                vec![ty.child(0)?, ty.child(1)?],
+                self.file,
+            )),
+            "freeze" => Some(View::generic("FrozenArray", vec![ty.child(0)?], self.file)),
+            "get" => Some(View::generic("Option", vec![ty.child(1)?], self.file)),
+            "index_of" => Some(View::generic(
+                "Option",
+                vec![View::Source(&INTEGER, self.file)],
+                self.file,
+            )),
+            "split" => Some(View::generic(
+                "Array",
+                vec![View::Source(&STRING, self.file)],
+                self.file,
+            )),
+            "unwrap" | "expect" | "unwrap_or" => ty.child(0),
+            "unwrap_err" => ty.child(1),
+            "len" => Some(View::Source(&INTEGER, self.file)),
+            "to_string" => Some(View::Source(&STRING, self.file)),
+            "is_some" | "is_none" | "is_ok" | "is_err" | "contains" | "content_equals"
+            | "is_empty" => Some(View::Source(&BOOL, self.file)),
+            _ => None,
+        }
+    }
+
+    fn variant_type(
+        &mut self,
+        ty: &'a Type,
+        variant: &str,
+        seed: Option<&Arc<Receiver>>,
+        actuals: &'a [Arc<Receiver>],
+    ) -> Option<View<'a>> {
+        let (Type::Named(n) | Type::Generic(n, _)) = ty else {
+            return None;
+        };
+        if self.decls.builtin_variant(self.file, n, variant) {
+            return Some(View::Source(ty, self.file));
+        }
+        // Specialization replaces the generic owner with a named
+        // class. Its substituted storage still carries the element.
+        if matches!(ty, Type::Named(_))
+            && let Some(id) = self.decls.class_names.lookup(self.file, n)
+            && self.decls.classes[id].type_params.is_empty()
+            && let Some(storage @ Type::Array(_)) = &self.decls.classes[id].abi_storage
+        {
+            return Some(View::Source(storage, self.file));
+        }
+        if let Some(kind) = self.decls.collection(self.file, n) {
+            let args = if let Type::Generic(_, args) = ty {
+                args.iter().map(|t| View::Source(t, self.file)).collect()
+            } else if kind == "Array"
+                && let Some(seed) = seed
+            {
+                self.cached(seed).into_iter().collect()
+            } else {
+                vec![]
+            };
+            return Some(View::generic(kind, args, self.file));
+        }
+        let Some(id) = self.decls.enum_names.lookup(self.file, n) else {
+            // A path that names no type is a module: the call is the same
+            // direct call the effect graph links by its qualified name.
+            if matches!(ty, Type::Named(_))
+                && self.decls.class_names.lookup(self.file, n).is_none()
+                && self.decls.interface_names.lookup(self.file, n).is_none()
+                && let Some(f) = self.decls.function_names.lookup(
+                    self.file,
+                    &crate::qualified_name::QualifiedName::join(n, variant),
+                )
+            {
+                return self.function_result(self.decls.functions[f], actuals);
+            }
+            return self.method_result(&View::Source(ty, self.file), variant);
+        };
+        self.decls.variants.get(&(id, variant))?;
+        Some(View::Source(ty, self.file))
+    }
+
+    fn callable_output(&self, callable: &Arc<Receiver>) -> Option<View<'a>> {
+        let ty = self.cached(callable)?;
+        match &*ty {
+            Type::Generic(name, _) if name == "$Callable" => ty.child(0),
+            Type::Fn(..) | Type::Closure(..) => ty.child(0),
+            _ => None,
+        }
+    }
+
+    fn function_result(
+        &self,
+        f: &'a FunctionDecl,
+        actuals: &'a [Arc<Receiver>],
+    ) -> Option<View<'a>> {
+        if f.type_params.is_empty() {
+            return Some(View::Source(&f.return_type, f.span.file_id));
+        }
+        self.instantiated_result(f, actuals)
+    }
+
+    fn instantiated_result(
+        &self,
+        f: &'a FunctionDecl,
+        actuals: &'a [Arc<Receiver>],
+    ) -> Option<View<'a>> {
+        let indices: HashMap<_, _> = f
+            .type_params
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.as_str(), i))
+            .collect();
+        let mut bound = vec![None; indices.len()];
+        let mut pending = Vec::new();
+        for (param, actual) in f.params.iter().zip(actuals) {
+            if let Some(view) = self.cached(actual) {
+                pending.push((&param.ty, view));
+            }
+        }
+        while let Some((ty, view)) = pending.pop() {
+            match ty {
+                Type::Named(n) if indices.contains_key(n.as_str()) => {
+                    bound[indices[n.as_str()]].get_or_insert(view);
+                }
+                Type::Generic(_, parts) => {
+                    for (i, part) in parts.iter().enumerate() {
+                        if let Some(child) = view.child(i) {
+                            pending.push((part, child));
+                        }
+                    }
+                }
+                Type::Array(part) | Type::FixedArray(part, _) => {
+                    if let Some(child) = view.child(0) {
+                        pending.push((part, child));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let bindings = View::generic(
+            "$Bindings",
+            bound.into_iter().collect::<Option<Vec<_>>>()?,
+            f.span.file_id,
+        );
+        bindings.substitute(&f.return_type, &indices, f.span.file_id)
+    }
+
+    fn resolve_path(&mut self, receiver: &'a Receiver) -> Option<View<'a>> {
+        use super::builtin_types::{self, BuiltinTypeId as B};
+        static NEVER: Type = Type::Never;
+        static VOID: Type = Type::Void;
         match receiver {
             Receiver::Unknown => None,
+            Receiver::Deferred(edge) => self.cached(edge.get()?),
+            Receiver::Callable(result) => Some(View::generic(
+                "$Callable",
+                vec![self.cached(result)?],
+                self.file,
+            )),
+            Receiver::Invoke(callable) => self.callable_output(callable),
+            Receiver::Local(_, Some(ty), _) => Some(View::Source(ty, self.file)),
+            Receiver::Local(_, None, path) => self.cached(path),
+            Receiver::Spawn(inner) => {
+                Some(View::generic("Task", vec![self.cached(inner)?], self.file))
+            }
+            Receiver::Lock(name, inner) => {
+                Some(View::generic(name, vec![self.cached(inner)?], self.file))
+            }
+            Receiver::Protected(mode, target) => {
+                let ty = self.cached(target)?;
+                let class = builtin_types::lock_class(*mode)?;
+                if !builtin_types::is(&ty, class) {
+                    return None;
+                }
+                ty.child(0)
+            }
             Receiver::SomeValue(inner) => {
                 if self.params.contains_key("Some")
                     || self
@@ -867,142 +1794,148 @@ impl<'a> ReceiverResolver<'a, '_> {
                 }
                 Some(View::generic(
                     "Option",
-                    vec![self.resolve(inner)?],
+                    vec![self.cached(inner)?],
                     self.file,
                 ))
             }
-            Receiver::Function(name) => {
+            Receiver::Function(name, actuals) => {
                 if self.params.contains_key(name.as_str()) {
                     return None;
                 }
                 if let Some(id) = self.decls.function_names.lookup(self.file, name) {
-                    let f = self.decls.functions[id];
-                    return f
-                        .type_params
-                        .is_empty()
-                        .then_some(View::Source(&f.return_type, f.span.file_id));
+                    return self.function_result(self.decls.functions[id], actuals);
+                }
+                if name == "panic" {
+                    return Some(View::Source(&NEVER, self.file));
                 }
                 let ty = FreeBuiltin::from_name(name)?.result();
                 scalar(&ty).then(|| View::built(ty, Vec::new(), self.file))
             }
-            Receiver::Choice(arms) => {
-                // Only merge agreeing result types. A branch is never a
-                // witness for which parameter owns the selected storage.
-                let (first, rest) = arms.split_first()?;
-                let ty = self.resolve(first)?;
-
-                for arm in rest {
-                    let other = self.resolve(arm)?;
-                    if !std::ptr::eq(&*ty, &*other)
-                        && self.types.id(&ty, self.decls) != self.types.id(&other, self.decls)
-                    {
-                        return None;
-                    }
-                }
-                Some(ty)
-            }
+            Receiver::Choice(arms) => self.choice_type(arms),
             Receiver::Literal(witness) => {
                 let element = self
-                    .resolve(witness)
+                    .cached(witness)
                     .unwrap_or(View::Source(&VOID, self.file));
                 Some(View::generic("Array", vec![element], self.file))
             }
-            Receiver::Variant(ty, variant) => {
-                let (Type::Named(n) | Type::Generic(n, _)) = ty else {
-                    return None;
-                };
-                let id = self.decls.enum_names.lookup(self.file, n)?;
-                self.decls.variants.get(&(id, variant.as_str()))?;
-                Some(View::Source(ty, self.file))
+            Receiver::Variant(ty, variant, seed, actuals) => {
+                self.variant_type(ty, variant, seed.as_ref(), actuals)
             }
-            Receiver::Collection(owner, args) => {
-                let kind = self.decls.collection(self.file, owner)?;
-                Some(View::generic(
-                    kind,
-                    args.iter().map(|t| View::Source(t, self.file)).collect(),
-                    self.file,
-                ))
+            Receiver::Parameter(n) => {
+                if let Some((_, ty)) = self.params.get(n.as_str()) {
+                    Some(View::Source(ty, self.file))
+                } else {
+                    let id = self.decls.function_names.lookup(self.file, n)?;
+                    let f = self.decls.functions[id];
+                    Some(View::generic(
+                        "$Callable",
+                        vec![View::Source(&f.return_type, f.span.file_id)],
+                        self.file,
+                    ))
+                }
             }
-            Receiver::Parameter(n) => self
-                .params
-                .get(n.as_str())
-                .map(|(_, ty)| View::Source(ty, self.file)),
             Receiver::Declared(ty) => Some(View::Source(ty, self.file)),
-            Receiver::BuiltinResult(p, method) => {
-                let ty = self.resolve(p)?;
+            Receiver::CallbackInput(p, method) => {
+                let ty = self.cached(p)?;
+                let variant = self.transform(&ty, method)?.input?;
+                ty.child(usize::from(variant == "Err"))
+            }
+            Receiver::MethodResult(p, method) | Receiver::Transform(p, method, _) => {
+                let ty = self.cached(p)?;
+                if self.builtin_mutator(&ty, method) {
+                    return match method.as_str() {
+                        "remove" | "insert" if builtin_types::is(&ty, B::Map) => {
+                            Some(View::generic("Option", vec![ty.child(1)?], self.file))
+                        }
+                        "remove" | "pop" => ty.child(0),
+                        _ => Some(View::Source(&VOID, self.file)),
+                    };
+                }
+                if let Some(contract) = self.transform(&ty, method) {
+                    // Keep the ADT owner for chained projections. Never use
+                    // the input's scalar type to erase a callback's result.
+                    let owner = builtin_types::resolve(&ty)?.id;
+                    let output = match receiver {
+                        Receiver::Transform(_, _, edge) => edge.get().and_then(|v| self.cached(v)),
+                        _ => None,
+                    };
+                    let args = (0..if owner == B::Result { 2 } else { 1 })
+                        .map(|i| {
+                            let role = if i == 1 {
+                                "Err"
+                            } else if owner == B::Option {
+                                "Some"
+                            } else {
+                                "Ok"
+                            };
+                            if contract.retained == Some(role) {
+                                ty.child(i)
+                            } else if contract.wrap == Some(role) {
+                                output.clone()
+                            } else {
+                                output
+                                    .as_ref()
+                                    .filter(|v| builtin_types::is(v, owner))
+                                    .and_then(|v| v.child(i))
+                            }
+                            .unwrap_or(View::Source(&VOID, self.file))
+                        })
+                        .collect();
+                    return Some(View::generic(owner.source_name(), args, self.file));
+                }
                 if !self.builtin_reader(&ty, method) {
-                    return None;
+                    return self.method_result(&ty, method);
                 }
-                match method.as_str() {
-                    "slice" | "concat" => Some(ty),
-                    "get" => Some(View::generic("Option", vec![ty.child(1)?], self.file)),
-                    "index_of" => Some(View::generic(
-                        "Option",
-                        vec![View::Source(&INTEGER, self.file)],
-                        self.file,
-                    )),
-                    "split" => Some(View::generic(
-                        "Array",
-                        vec![View::Source(&STRING, self.file)],
-                        self.file,
-                    )),
-                    "unwrap_or" => ty.child(0),
-                    "len" => Some(View::Source(&INTEGER, self.file)),
-                    "to_string" => Some(View::Source(&STRING, self.file)),
-                    "is_some" | "is_none" | "contains" | "content_equals" | "is_empty" => {
-                        Some(View::Source(&BOOL, self.file))
-                    }
-                    _ => None,
-                }
+                self.reader_result(ty, method)
             }
             Receiver::Element(p) => {
-                let ty = self.resolve(p)?;
+                let ty = self.cached(p)?;
                 match builtin_types::resolve(&ty).map(|r| r.id) {
                     Some(B::Array | B::FrozenArray | B::Option | B::Result) => ty.child(0),
-                    Some(B::Map | B::FrozenMap) => ty.child(1),
+                    Some(B::Map) => Some(View::generic(
+                        "$Tuple2",
+                        vec![ty.child(0)?, ty.child(1)?],
+                        self.file,
+                    )),
+                    Some(B::FrozenMap) => ty.child(1),
                     _ if matches!(*ty, Type::FixedArray(..)) => ty.child(0),
                     _ => None,
                 }
             }
             Receiver::Field(p, field) => {
-                let ty = self.resolve(p)?;
+                let ty = self.cached(p)?;
                 let (Type::Named(name) | Type::Generic(name, _)) = &*ty else {
                     return None;
                 };
-                let mut class_id = self.decls.class_names.lookup(ty.file(), name)?;
-                for _ in 0..self.decls.classes.len() {
-                    let class = self.decls.classes[class_id];
-                    if let Some(field) = self.decls.fields.get(&(class_id, field.as_str())) {
-                        return self.types.project(
-                            &ty,
-                            &field.ty,
-                            &self.decls.class_parameters[class_id],
-                            class.span.file_id,
-                            self.decls,
-                        );
-                    }
-                    let base = class.base_class.as_ref()?;
-                    class_id = self
-                        .decls
-                        .class_names
-                        .lookup(class.span.file_id, &base.spelling())?;
-                    // TypePath carries no generic arguments. Do not substitute
-                    // an unrelated derived class's parameters for a base.
-                    if !self.decls.class_parameters[class_id].is_empty() {
-                        return None;
-                    }
-                }
-                None
+                let owner = self.decls.class_names.lookup(ty.file(), name)?;
+                let id = self
+                    .types
+                    .declaring_class(self.decls, owner, field, false)?;
+                self.types.project(
+                    &ty,
+                    &self.decls.fields[&(id, field.as_str())].ty,
+                    &self.decls.class_parameters[id],
+                    self.decls.classes[id].span.file_id,
+                    self.decls,
+                )
             }
             Receiver::Payload(p, variant, index) => {
-                let ty = self.resolve(p)?;
+                let ty = self.cached(p)?;
                 let (Type::Named(name) | Type::Generic(name, _)) = &*ty else {
                     return None;
                 };
+                if self.decls.interface_names.lookup(ty.file(), name).is_some()
+                    && self.decls.class_names.lookup(self.file, variant).is_some()
+                {
+                    return Some(View::built(Type::Named(variant.clone()), vec![], self.file));
+                }
                 if self.decls.enum_names.lookup(ty.file(), name).is_none()
                     && matches!(name.as_str(), "Option" | "Result")
                 {
                     return ty.child(usize::from(variant == "Err"));
+                }
+                if name == "$Tuple2" && variant == "$tuple" {
+                    return ty.child(*index);
                 }
                 let enum_id = self.decls.enum_names.lookup(ty.file(), name)?;
                 let payload = self
@@ -1022,10 +1955,31 @@ impl<'a> ReceiverResolver<'a, '_> {
     }
 }
 
+fn call_arguments(expr: &Expr) -> Option<&[CallArg]> {
+    Some(match &expr.kind {
+        ExprKind::Call { data } => &data.args,
+        ExprKind::StaticCall { data } => &data.args,
+        ExprKind::MethodCall { data } => &data.args,
+        ExprKind::New { data } => &data.args,
+        _ => return None,
+    })
+}
+
+fn mutable_argument(arg: &CallArg) -> bool {
+    matches!(
+        arg.mode,
+        CallArgMode::Reference {
+            mut_span: Some(_),
+            ..
+        }
+    )
+}
+
 /// Identify unstable lexical slots before resolving receiver aliases. This
 /// prevents loop order from turning a possibly reassigned receiver into proof,
 /// without letting an assignment to a shadowing binding invalidate its parent.
-fn reassigned_bindings(body: &Block) -> std::collections::HashSet<Span> {
+fn reassigned_bindings(body: &Block) -> (std::collections::HashSet<Span>, bool) {
+    let mut indexed = false;
     let mut bindings = super::scopes::Scopes::with_frame([]);
     let mut assigned = std::collections::HashSet::new();
     for event in AstWalk::new(AstEvent::Block(body)) {
@@ -1036,6 +1990,17 @@ fn reassigned_bindings(body: &Block) -> std::collections::HashSet<Span> {
             AstEvent::ExitStmt(Stmt::Let(binding)) => {
                 bindings.insert(binding.name.clone(), Some(binding.span))
             }
+            AstEvent::Expr(e) if matches!(e.kind, ExprKind::Index { .. }) => indexed = true,
+            AstEvent::CallArguments(e) => {
+                for arg in call_arguments(e).unwrap_or_default() {
+                    if mutable_argument(arg)
+                        && let ExprKind::Var { name } = &arg.expr.kind
+                        && let Some(Some(span)) = bindings.get(name)
+                    {
+                        assigned.insert(*span);
+                    }
+                }
+            }
             AstEvent::Stmt(Stmt::Assign(s)) => {
                 if let Some(Some(span)) = bindings.get(&s.name) {
                     assigned.insert(*span);
@@ -1044,7 +2009,7 @@ fn reassigned_bindings(body: &Block) -> std::collections::HashSet<Span> {
             _ => {}
         }
     }
-    assigned
+    (assigned, indexed)
 }
 
 /// Solve one monotone union per declaration. Each newly discovered effect
@@ -1075,12 +2040,40 @@ struct Declarations<'a> {
     enum_files: Vec<FileId>,
     enum_names: DeclNames<'a>,
     fields: HashMap<(usize, &'a str), &'a FieldDecl>,
+    method_results: HashMap<(usize, &'a str), &'a Type>,
     variants: HashMap<(usize, &'a str), &'a Vec<Type>>,
     class_names: DeclNames<'a>,
     interface_names: DeclNames<'a>,
     function_names: DeclNames<'a>,
 }
 impl Declarations<'_> {
+    fn lock_constructor(&self, file: FileId, owner: &str, method: &str) -> bool {
+        use super::builtin_constructors::BuiltinConstructor as C;
+        self.class_names.lookup(file, owner).is_none()
+            && C::lookup(
+                super::builtin_types::BuiltinTypeId::from_name(owner),
+                method,
+            )
+            .is_some_and(C::scheduler_lock)
+    }
+    fn channel_constructor(&self, file: FileId, owner: &str, method: &str) -> bool {
+        use super::builtin_constructors::BuiltinConstructor as C;
+        self.class_names.lookup(file, owner).is_none()
+            && matches!(
+                C::lookup(
+                    super::builtin_types::BuiltinTypeId::from_name(owner),
+                    method
+                ),
+                Some(C::Channel | C::BoundedChannel)
+            )
+    }
+    fn builtin_variant(&self, file: FileId, owner: &str, variant: &str) -> bool {
+        matches!(
+            (owner, variant),
+            ("Option", "Some") | ("Result", "Ok" | "Err")
+        ) && self.enum_names.lookup(file, owner).is_none()
+            && self.class_names.lookup(file, owner).is_none()
+    }
     fn collection(&self, file: FileId, owner: &str) -> Option<&'static str> {
         if let Some(id) = self.class_names.lookup(file, owner) {
             return matches!(self.classes[id].abi_storage, Some(Type::Array(_))).then_some("Array");
@@ -1223,6 +2216,15 @@ fn declarations<'a>(
             .collect()
     }
     Declarations {
+        method_results: classes
+            .iter()
+            .enumerate()
+            .flat_map(|(id, c)| {
+                c.methods
+                    .iter()
+                    .map(move |m| ((id, m.name.as_str()), &m.return_type))
+            })
+            .collect(),
         class_parameters: classes.iter().map(|c| index(&c.type_params)).collect(),
         enum_parameters: enums.iter().map(|e| index(&e.type_params)).collect(),
         classes,
@@ -1258,28 +2260,456 @@ fn declaration_effect(
     raw: &mut Raw,
     decls: &Declarations<'_>,
     caller: usize,
-    span: &Span,
     params: &[Param],
-    result_type: &Type,
 ) -> Effect {
     let mut effect = std::mem::take(&mut raw.effect);
-    effect.unknown |= exposes_storage(
-        result_type,
-        span.file_id,
-        &decls.class_names,
-        &decls.interface_names,
-    );
+
     effect.unknown |= decls
         .functions
         .get(caller)
         .is_some_and(|f| f.rust_bridge.is_some());
-    effect.unknown |= params.iter().any(|p| {
-        p.sending
-            || matches!(p.mode, ParamMode::Reference { mutable: true, .. })
-                && raw.assignments.contains(&p.name)
-    });
+    effect.unknown |= params.iter().any(|p| p.sending);
 
     effect
+}
+
+struct CallGraph<'a> {
+    constructors: &'a HashMap<usize, usize>,
+    hierarchy: &'a mut Dispatch,
+    methods: &'a HashMap<(String, String), usize>,
+    families: &'a mut HashMap<(String, String, bool), usize>,
+    facts: &'a mut Vec<Effect>,
+    reverse: &'a mut Vec<Vec<usize>>,
+    bindings: &'a mut CallBindings,
+}
+
+impl CallGraph<'_> {
+    fn family(&mut self, owner: &str, method: &str, direct: bool) -> usize {
+        family_node(
+            (owner, method, direct),
+            self.hierarchy,
+            self.methods,
+            self.families,
+            self.facts,
+            self.reverse,
+        )
+    }
+
+    fn link(&mut self, callee: usize, caller: usize, span: Option<Span>, inputs: Actuals) {
+        self.bindings
+            .insert((callee, self.reverse[callee].len()), (inputs, span));
+        self.reverse[callee].push(caller);
+    }
+
+    fn link_comparator<'a>(
+        &mut self,
+        caller: usize,
+        resolver: &mut ReceiverResolver<'a, '_>,
+        receiver: &'a Arc<Receiver>,
+        callback: Option<&Arc<Receiver>>,
+        (pos, span): (usize, Span),
+        effect: &mut Effect,
+    ) {
+        // A comparator can observe both elements, but never the
+        // array itself. Bind its two formals to possible elements.
+        let cmp = callback.and_then(|v| match v.as_ref() {
+            Receiver::Parameter(n) if !resolver.params.contains_key(n.as_str()) => {
+                resolver.decls.function_names.lookup(resolver.file, n)
+            }
+            _ => None,
+        });
+        let node = resolver.payloads.comparator_element(pos, span);
+        if let Some(c) = cmp {
+            let origin = resolver.formal(receiver);
+            self.link(
+                c,
+                caller,
+                None,
+                vec![(origin.clone(), None, node), (origin, None, node)],
+            );
+        } else if node.is_none() {
+            effect.unknown = true;
+        }
+    }
+
+    fn direct_calls<'a>(
+        &mut self,
+        caller: usize,
+        class: Option<usize>,
+        raw: &'a Raw,
+        resolver: &mut ReceiverResolver<'a, '_>,
+        effect: &mut Effect,
+    ) -> Vec<bool> {
+        let decls = resolver.decls;
+        // The same symbolic actuals used for display also bind formal
+        // write effects. Dispatch-only edges keep the identity mapping.
+        let mut actuals = vec![Vec::new(); raw.calls.len()];
+        for (pos, (path, inv)) in raw.receivers.iter().enumerate() {
+            if let Invocation::Display(id) = inv {
+                actuals[*id].push((
+                    resolver.formal(path),
+                    matches!(path.as_ref(), Receiver::Parameter(_)).then(Vec::new),
+                    resolver.payloads.actuals.get(&pos).copied(),
+                ));
+            }
+        }
+        let mut output_calls = vec![false; raw.calls.len()];
+        for (id, (receiver, name, span)) in raw.calls.iter().enumerate() {
+            if let Some(receiver) = receiver {
+                actuals[id].push((
+                    resolver.params.get("self").map(|p| vec![p.0]),
+                    Some(Vec::new()),
+                    None,
+                ));
+                let owner = class.map(|id| id.to_string());
+                let owner = owner.as_deref().and_then(|owner| {
+                    if receiver == "super" {
+                        self.hierarchy.base_of(owner)
+                    } else {
+                        Some(owner)
+                    }
+                });
+                let owner = owner.map(str::to_owned);
+                if let Some(owner) = owner {
+                    let family = self.family(&owner, name, receiver == "super");
+                    resolver.payloads.observers.push(family);
+                    self.link(
+                        family,
+                        caller,
+                        Some(*span),
+                        std::mem::take(&mut actuals[id]),
+                    );
+                } else {
+                    effect.unknown = true;
+                }
+            } else if resolver.params.contains_key(name.as_str()) {
+                effect.invokes = true;
+                effect.may_external = true;
+            } else if let Some(callee) = decls.function_names.lookup(resolver.file, name) {
+                self.link(
+                    callee,
+                    caller,
+                    Some(*span),
+                    std::mem::take(&mut actuals[id]),
+                );
+            } else if output_call(&decls.function_names, resolver.file, name) {
+                output_calls[id] = true;
+            } else if matches!(
+                name.as_str(),
+                "format" | "Some" | "Ok" | "Err" | "panic" | "recover" | "join"
+            ) {
+                // Formatting and wrapping an Option do not mutate arguments.
+            } else if let Some((owner, method)) = name.rsplit_once("::") {
+                if decls.channel_constructor(resolver.file, owner, method)
+                    || decls.lock_constructor(resolver.file, owner, method)
+                    || decls.collection(resolver.file, owner).is_some()
+                        && matches!(method, "new" | "with_len" | "with_capacity")
+                    || decls.enum_names.lookup(resolver.file, owner).is_some()
+                    || matches!(
+                        (owner, method),
+                        ("Option", "Some") | ("Result", "Ok" | "Err")
+                    )
+                {
+                    continue;
+                }
+                if let Some(class) = decls.class_names.lookup(resolver.file, owner) {
+                    let family = self.family(&class.to_string(), method, true);
+                    self.link(
+                        family,
+                        caller,
+                        Some(*span),
+                        std::mem::take(&mut actuals[id]),
+                    );
+                } else {
+                    effect.unknown = true;
+                }
+            } else {
+                effect.unknown = true;
+            }
+        }
+
+        output_calls
+    }
+
+    fn link_constructor(
+        &mut self,
+        caller: usize,
+        resolver: &ReceiverResolver<'_, '_>,
+        name: &str,
+        inputs: Actuals,
+        effect: &mut Effect,
+    ) {
+        let decls = resolver.decls;
+        if let Some(c) = decls.class_names.lookup(resolver.file, name) {
+            if let Some(&callee) = self.constructors.get(&c) {
+                self.link(callee, caller, None, inputs);
+            } else {
+                effect.unknown |= !decls.classes[c].constructors.is_empty()
+                    || decls.classes[c].base_class.is_some();
+            }
+        } else {
+            effect.unknown = true;
+        }
+    }
+
+    fn propagate_error<'a>(
+        &mut self,
+        caller: usize,
+        resolver: &mut ReceiverResolver<'a, '_>,
+        receiver: &'a Arc<Receiver>,
+        ty: &View<'_>,
+        (node, base): (usize, usize),
+        storage_result: Option<&Type>,
+    ) {
+        use super::builtin_types::{self, BuiltinTypeId as B};
+        // A checked change of named error declaration dispatches Into.
+        // Aliases of the same declaration propagate the original payload.
+        let names = &resolver.decls.class_names;
+        let conversion = ty.child(1).and_then(|source| {
+            let Type::Named(name) = &*source else {
+                return None;
+            };
+            let class = names.lookup(source.file(), name)?;
+            let result = resolver
+                .payloads
+                .propagation_return(node, storage_result?)?;
+            let (_, target) = builtin_types::binary_args(result, B::Result)?;
+            if *target == Type::Void
+                || matches!(target,Type::Named(n) if names.lookup(resolver.file,n)==Some(class))
+            {
+                return None;
+            }
+            Some(self.family(&class.to_string(), "into", false))
+        });
+        let input = resolver.payloads.error_exit(node, base, conversion);
+        if let Some(callee) = conversion {
+            self.link(
+                callee,
+                caller,
+                None,
+                vec![(resolver.formal(receiver), None, Some(input))],
+            );
+        }
+    }
+
+    fn resolve<'a>(
+        &mut self,
+        caller: usize,
+        class: Option<usize>,
+        raw: &'a mut Raw,
+        resolver: &mut ReceiverResolver<'a, '_>,
+        effect: &mut Effect,
+        storage_result: Option<&Type>,
+    ) {
+        let carries_storage = storage_result.is_some();
+        let decls = resolver.decls;
+        let mut written = Some(Witnesses::new());
+        for (p, inv) in &raw.receivers {
+            if let Invocation::Update(span) = inv {
+                resolver.updates.entry(*span).or_default().push(p);
+            }
+        }
+        let output_calls = self.direct_calls(caller, class, raw, resolver, effect);
+        let mut display_indices = vec![0usize; output_calls.len()];
+        let mut callback = None;
+        let mut arguments = Vec::new();
+        for (pos, (receiver, invocation)) in raw.receivers.iter().enumerate() {
+            let method = match invocation {
+                Invocation::MethodArgument => {
+                    callback = Some(receiver);
+                    arguments.push((
+                        resolver.formal(receiver),
+                        matches!(receiver.as_ref(), Receiver::Parameter(_)).then(Vec::new),
+                        resolver.payloads.actuals.get(&pos).copied(),
+                    ));
+                    continue;
+                }
+                Invocation::Construct(name) => {
+                    self.link_constructor(
+                        caller,
+                        resolver,
+                        name,
+                        std::mem::take(&mut arguments),
+                        effect,
+                    );
+                    continue;
+                }
+                Invocation::IndexWrite(span) | Invocation::Write(_, span) => {
+                    // Lambda bodies have separate storage equations. A captured
+                    // write still requires a capability on the enclosing call.
+                    if !resolver.payloads.writes.contains_key(span) {
+                        let name = if let Invocation::Write(name, _) = invocation {
+                            name.as_str()
+                        } else {
+                            "[]"
+                        };
+                        effect.write.get_or_insert_with(|| (name.into(), *span));
+                        record_write(&mut written, resolver.formal(receiver), name, *span);
+                    }
+                    continue;
+                }
+                Invocation::Update(_) => continue,
+                Invocation::Send => {
+                    // A scalar send cannot transfer its producer's arguments.
+                    // The producer call itself still participates in replay.
+                    effect.unknown |= !resolver.resolve(receiver).is_some_and(|ty| scalar(&ty));
+                    continue;
+                }
+                Invocation::Producer {
+                    method,
+                    node,
+                    args,
+                    direct,
+                } => {
+                    if !carries_storage {
+                        continue;
+                    }
+                    let ty = resolver.resolve(receiver);
+                    if *direct
+                        && let Some(ty) = &ty
+                        && let Type::Named(n) = &**ty
+                        && decls.collection(ty.file(), n).is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(transform) = ty.as_ref().and_then(|t| resolver.transform(t, method))
+                        && let [callback, base] = args.as_slice()
+                    {
+                        resolver
+                            .payloads
+                            .transform(*node, *callback, *base, transform);
+                        continue;
+                    }
+                    let reader = ty
+                        .as_ref()
+                        .is_some_and(|t| resolver.builtin_reader(t, method));
+                    if let Some(ref ty) = ty
+                        && (reader || resolver.builtin_mutator(ty, method))
+                    {
+                        use super::builtin_types::{self, BuiltinTypeId as B};
+                        if method == "?"
+                            && builtin_types::is(ty, B::Result)
+                            && let Some(&base) = args.last()
+                        {
+                            self.propagate_error(
+                                caller,
+                                resolver,
+                                receiver,
+                                ty,
+                                (*node, base),
+                                storage_result,
+                            );
+                        }
+                        returns::builtin_result(
+                            &mut resolver.payloads,
+                            *node,
+                            method,
+                            args,
+                            ty,
+                            reader,
+                        );
+                    } else if let Some(owner) = ty
+                        .as_ref()
+                        .and_then(|ty| resolver.owner(ty, &decls.interface_names))
+                    {
+                        let family = self.family(&owner, method, *direct);
+                        returns::producer(&mut resolver.payloads, *node, args.clone(), family);
+                    } else if !*direct {
+                        resolver.payloads.opaque = true;
+                    }
+                    continue;
+                }
+                Invocation::Method(name, _) => name.as_str(),
+                Invocation::ScalarResult(_)
+                | Invocation::Projection { .. }
+                | Invocation::PayloadLeaf(_) => {
+                    if carries_storage || resolver.payloads.returned_leaf(invocation) {
+                        returns::check_path(resolver, receiver, invocation);
+                    }
+                    continue;
+                }
+                Invocation::Display(id) if output_calls[*id] => {
+                    display_indices[*id] += 1;
+                    "to_string"
+                }
+                Invocation::Display(_) => continue,
+            };
+            let mut inputs = std::mem::take(&mut arguments);
+            let ty = resolver.resolve(receiver);
+            if let Invocation::Method(name, span) = invocation
+                && let Some(t) = &ty
+                && resolver.builtin_mutator(t, method)
+            {
+                // A local literal owns only its outer storage. Its elements
+                // remain possible aliases for projected writes and display.
+                if method == "sort_by" {
+                    self.link_comparator(
+                        caller,
+                        resolver,
+                        receiver,
+                        callback,
+                        (pos, *span),
+                        effect,
+                    );
+                }
+                let local = resolver.local_collection(receiver);
+                if resolver.payloads.collection_write(
+                    *span,
+                    name,
+                    super::builtin_types::is(t, super::builtin_types::BuiltinTypeId::Map),
+                    local,
+                ) || local
+                {
+                    continue;
+                }
+                // A mutation through an unmodelled receiver still requires
+                // a deep capability, including a projected Array field.
+                if !resolver
+                    .formal(receiver)
+                    .as_ref()
+                    .is_some_and(Vec::is_empty)
+                {
+                    effect.unknown = true;
+                }
+                continue;
+            }
+            if ty.as_ref().is_some_and(|ty| {
+                resolver.builtin_reader(ty, method) || resolver.transform(ty, method).is_some()
+            }) {
+                continue;
+            }
+            if let Some(owner) = ty
+                .as_ref()
+                .and_then(|ty| resolver.owner(ty, &decls.interface_names))
+            {
+                let family = self.family(&owner, method, false);
+                if let Invocation::Display(id) = invocation {
+                    resolver
+                        .payloads
+                        .display(raw.calls[*id].2, display_indices[*id] - 1, family);
+                }
+                inputs.push((
+                    resolver.formal(receiver),
+                    matches!(receiver.as_ref(), Receiver::Parameter(_)).then(Vec::new),
+                    resolver.payloads.actuals.get(&pos).copied(),
+                ));
+                let span = if let Invocation::Method(_, span) = invocation {
+                    Some(*span)
+                } else {
+                    None
+                };
+                self.link(family, caller, span, inputs);
+            } else {
+                effect.unknown = true;
+            }
+        }
+        if effect.write.is_some() {
+            if written.as_ref().is_some_and(|w| w.is_empty()) {
+                effect.write = None;
+            }
+            effect.written_inputs = written;
+        }
+    }
 }
 
 fn solve_counted<'a>(
@@ -1301,6 +2731,22 @@ fn solve_counted<'a>(
         &mut methods,
         &mut entries,
     );
+    // Constructors participate in the same substitution graph as producers.
+    // Their result is the newly allocated receiver after initialization.
+    let constructor_result = Type::Void;
+    let mut constructors = HashMap::new();
+    for (class, c) in decls.classes.iter().enumerate() {
+        if let [init] = c.constructors.as_slice() {
+            constructors.insert(class, entries.len());
+            entries.push((
+                init.span,
+                Some(class),
+                &init.body,
+                &init.params,
+                &constructor_result,
+            ));
+        }
+    }
     let interface_outputs = add_interfaces(
         &decls.interfaces,
         &decls.classes,
@@ -1310,7 +2756,7 @@ fn solve_counted<'a>(
         &mut entries,
     );
     let mut facts = vec![Effect::default(); entries.len()];
-    let mut returns = returns::Proofs::new(entries.len());
+    let mut returns = returns::Proofs::new(entries.len(), constructors);
     let mut families = HashMap::new();
     let mut reverse = vec![Vec::new(); entries.len()];
     let mut raws: Vec<_> = entries
@@ -1322,11 +2768,20 @@ fn solve_counted<'a>(
                 .unwrap_or_else(|| Raw::collect(body))
         })
         .collect();
+    returns.private_inputs(&decls, &raws);
+    let sources = returns::formal_sources(&decls, &raws);
+    let self_types: Vec<_> = decls
+        .classes
+        .iter()
+        .map(|c| Type::Named(c.name.clone()))
+        .chain(decls.interfaces.iter().map(|i| Type::Named(i.name.clone())))
+        .collect();
     let mut types = TypeIndex::default();
+    let mut bindings = CallBindings::default();
     for (caller, ((span, class, _, params, result_type), raw)) in
         entries.iter().zip(&mut raws).enumerate()
     {
-        let mut effect = declaration_effect(raw, &decls, caller, span, params, result_type);
+        let mut effect = declaration_effect(raw, &decls, caller, params);
         types.scope = caller;
         let mut resolver = ReceiverResolver {
             params: params
@@ -1336,107 +2791,45 @@ fn solve_counted<'a>(
                 .collect(),
             cache: HashMap::new(),
             types: &mut types,
+            updates: HashMap::new(),
+            origins: HashMap::new(),
+            locals: HashMap::new(),
+            sources: &sources,
             payloads: std::mem::take(&mut raw.payloads),
             file: span.file_id,
             decls: &decls,
         };
-        let mut output_calls = vec![false; raw.calls.len()];
-        for (id, (receiver, name)) in raw.calls.drain(..).enumerate() {
-            if let Some(receiver) = receiver {
-                let owner = class.map(|id| id.to_string());
-                let owner = owner.as_deref().and_then(|owner| {
-                    if receiver == "super" {
-                        hierarchy.base_of(owner)
-                    } else {
-                        Some(owner)
-                    }
-                });
-                let owner = owner.map(str::to_owned);
-                if let Some(owner) = owner {
-                    let family = family_node(
-                        (&owner, &name, receiver == "super"),
-                        &mut hierarchy,
-                        &methods,
-                        &mut families,
-                        &mut facts,
-                        &mut reverse,
-                    );
-                    reverse[family].push(caller);
-                } else {
-                    effect.unknown = true;
-                }
-            } else if resolver.params.contains_key(name.as_str()) {
-                effect.unknown = true;
-            } else if let Some(callee) = decls.function_names.lookup(span.file_id, &name) {
-                reverse[callee].push(caller);
-            } else if output_call(&decls.function_names, span.file_id, &name) {
-                output_calls[id] = true;
-            } else if matches!(name.as_str(), "format" | "Some") {
-                // Formatting and wrapping an Option do not mutate arguments.
-            } else if let Some((owner, method)) = name.rsplit_once("::") {
-                if let Some(class) = decls.class_names.lookup(span.file_id, owner) {
-                    let family = family_node(
-                        (&class.to_string(), method, true),
-                        &mut hierarchy,
-                        &methods,
-                        &mut families,
-                        &mut facts,
-                        &mut reverse,
-                    );
-                    reverse[family].push(caller);
-                } else {
-                    effect.unknown = true;
-                }
-            } else {
-                effect.unknown = true;
-            }
+        if let Some(id) = class {
+            resolver
+                .params
+                .insert("self", (params.len(), &self_types[*id]));
         }
-        let carries_storage =
-            !scalar(result_type) && !matches!(result_type, Type::Void | Type::Never);
-        for (receiver, invocation) in &raw.receivers {
-            let method = match invocation {
-                Invocation::Method(name) => name.as_str(),
-                Invocation::Lookup(_)
-                | Invocation::CopyReceiver(_)
-                | Invocation::ScalarResult(_)
-                | Invocation::Projection { .. }
-                | Invocation::PayloadLeaf(_)
-                | Invocation::Reader(_) => {
-                    if carries_storage {
-                        returns::check_path(&mut resolver, receiver, invocation);
-                    }
-                    continue;
-                }
-                Invocation::Display(id) if output_calls[*id] => "to_string",
-                Invocation::Display(_) => continue,
-            };
-            let ty = resolver.resolve(receiver);
-            if ty
-                .as_ref()
-                .is_some_and(|ty| resolver.builtin_reader(ty, method))
-            {
-                continue;
-            }
-            if let Some(owner) = ty
-                .as_ref()
-                .and_then(|ty| resolver.owner(ty, &decls.interface_names))
-            {
-                let family = family_node(
-                    (&owner, method, false),
-                    &mut hierarchy,
-                    &methods,
-                    &mut families,
-                    &mut facts,
-                    &mut reverse,
-                );
-                reverse[family].push(caller);
-            } else {
-                effect.unknown = true;
-            }
+        let carries_storage = returns.constructor(*class, caller)
+            || !scalar(result_type) && !matches!(result_type, Type::Void | Type::Never)
+            || resolver.payloads.has_actions()
+            || resolver.payloads.has_calls();
+        CallGraph {
+            constructors: &returns.constructors,
+            hierarchy: &mut hierarchy,
+            methods: &methods,
+            families: &mut families,
+            facts: &mut facts,
+            reverse: &mut reverse,
+            bindings: &mut bindings,
         }
+        .resolve(
+            caller,
+            *class,
+            raw,
+            &mut resolver,
+            &mut effect,
+            carries_storage.then_some(*result_type),
+        );
         if carries_storage {
-            returns.add(caller, &mut resolver, &mut effect);
+            resolver.payloads.mark_checked_writes(params);
+            returns.add(caller, *class, &mut resolver, &mut effect);
         } else {
+            returns.retain_hazards(caller, &resolver.payloads);
             effect.fresh_container = false;
         }
         facts[caller] = effect;
@@ -1471,6 +2864,31 @@ fn solve_counted<'a>(
             }
         });
     }
+    // Interface storage exposure remains conservative at the dynamic
+    // dispatch boundary. Concrete calls keep their tracked return aliases.
+    let mut queue = VecDeque::new();
+    let mut interface_families = std::collections::HashSet::new();
+    for ((owner, _, _), &family) in &families {
+        if hierarchy.abstract_owners.contains(owner) {
+            queue.push_back(family);
+        }
+    }
+    returns.dispatch(&reverse, &entries);
+    while let Some(node) = queue.pop_front() {
+        if !interface_families.insert(node) {
+            continue;
+        }
+        for &child in returns.targets(node) {
+            if let Some((span, _, _, _, ty)) = entries.get(child) {
+                if exposes_storage(ty, span.file_id, &decls.class_names, &decls.interface_names) {
+                    facts[node].unknown = true;
+                    facts[node].implementation = facts[child].implementation.clone();
+                }
+            } else {
+                queue.push_back(child);
+            }
+        }
+    }
     solve_graph(
         entries.iter().map(|e| e.0),
         facts,
@@ -1478,6 +2896,7 @@ fn solve_counted<'a>(
         open,
         hierarchy.discovery,
         returns,
+        bindings,
     )
 }
 
@@ -1593,18 +3012,440 @@ fn exposes_storage(
     unknown
 }
 
+// Indexed by callee and use edge, so two calls in one body can permute
+// the same arguments differently. An absent entry is a dispatch edge.
+// A forwarding edge adds its own selectors in front of an immutable
+// suffix. Serialize flat paths so journal depth is independent of path length.
+#[derive(Default, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "Vec<returns::Role>", into = "Vec<returns::Role>")]
+pub(crate) struct Path(Option<Arc<(returns::Role, Path)>>);
+// Sibling edges prepend their own selectors to the same suffix. Stop
+// ordering as soon as that shared suffix is reached, just as equality does.
+impl Ord for Path {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let (mut a, mut b) = (self, other);
+        while let (Some(x), Some(y)) = (&a.0, &b.0) {
+            if Arc::ptr_eq(x, y) {
+                return Ordering::Equal;
+            }
+            match x.0.cmp(&y.0) {
+                Ordering::Equal => (a, b) = (&x.1, &y.1),
+                order => return order,
+            }
+        }
+        a.0.is_some().cmp(&b.0.is_some())
+    }
+}
+impl PartialOrd for Path {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Path {
+    pub fn iter(&self) -> impl Iterator<Item = &returns::Role> {
+        std::iter::successors(self.0.as_deref(), |node| node.1.0.as_deref()).map(|node| &node.0)
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.iter().count()
+    }
+    fn prepend(&self, prefix: &[returns::Role]) -> Self {
+        prefix.iter().rev().fold(self.clone(), |tail, role| {
+            #[cfg(test)]
+            SELECTOR_NODES.set(SELECTOR_NODES.get() + 1);
+            Self(Some(Arc::new((role.clone(), tail))))
+        })
+    }
+    fn bind(&self, args: Option<&Actuals>, i: usize) -> Option<Self> {
+        match args {
+            None => Some(self.clone()),
+            Some(args) => Some(self.prepend(args.get(i)?.1.as_ref()?)),
+        }
+    }
+}
+impl From<Vec<returns::Role>> for Path {
+    fn from(v: Vec<returns::Role>) -> Self {
+        Self::default().prepend(&v)
+    }
+}
+impl From<Path> for Vec<returns::Role> {
+    fn from(v: Path) -> Self {
+        v.iter().cloned().collect()
+    }
+}
+type Paths = std::collections::BTreeSet<Path>;
+
+// Keep the complete stored value graph, including fresh sites shared with
+// other outputs. Bind only formals actually referenced by that graph.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Installation {
+    // Zero denotes this body's own allocation arena. Nested calls rebase
+    // the entire group together, even if different roots use different inputs.
+    pub group: usize,
+    pub target: usize,
+    pub path: Path,
+    pub role: returns::Role,
+    pub value: returns::Summary,
+    pub inputs: Vec<(usize, usize, Path)>,
+}
+
+// All values in a solve use one arena, so the normalized root identifies
+// the source without traversing it for every incoming edge.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct InstallationKey(
+    usize,
+    returns::Role,
+    usize,
+    usize,
+    Path,
+    Vec<(usize, usize, Path)>,
+);
+
+impl Installation {
+    fn key(&self) -> InstallationKey {
+        InstallationKey(
+            self.target,
+            self.role.clone(),
+            self.value.root,
+            self.group,
+            self.path.clone(),
+            self.inputs.clone(),
+        )
+    }
+}
+type Installations = std::collections::BTreeSet<InstallationKey>;
+
+fn bind_paths(args: Option<&Actuals>, index: usize, paths: &Option<Paths>) -> Option<Paths> {
+    paths
+        .as_ref()?
+        .iter()
+        .map(|p| p.bind(args, index))
+        .collect()
+}
+// A direct alias has an empty selector. None means the origin is
+// known only at whole-value granularity.
+type Actuals = Vec<(
+    Option<Vec<usize>>,
+    Option<Vec<returns::Role>>,
+    Option<usize>,
+)>;
+type CallBindings = HashMap<(usize, usize), (Actuals, Option<Span>)>;
+type Witnesses = std::collections::BTreeMap<usize, (String, Span)>;
+fn record_write(
+    writes: &mut Option<Witnesses>,
+    origins: Option<Vec<usize>>,
+    name: &str,
+    span: Span,
+) {
+    if let Some(slots) = origins {
+        if let Some(w) = writes {
+            for i in slots {
+                w.entry(i).or_insert_with(|| (name.to_owned(), span));
+            }
+        }
+    } else {
+        *writes = None;
+    }
+}
+#[derive(Default)]
+struct Delta {
+    unknown: bool,
+    invokes: bool,
+    unbounded_store: bool,
+    unlocalized: Option<(String, Span)>,
+    writes: Vec<(usize, (String, Span), Option<Paths>)>,
+    stores: Vec<(usize, Option<Paths>)>,
+    installations: Vec<Installation>,
+}
+impl Delta {
+    fn seed(f: &Effect) -> Self {
+        Self {
+            // The caller must conservatively model an indirect replacement.
+            // Merely passing a mutable reference to a reader is not one.
+            unknown: f.unknown || !f.replacements.is_empty(),
+            invokes: f.invokes,
+            unbounded_store: f.unbounded_store,
+            unlocalized: if f.written_inputs.is_none() {
+                f.write.clone()
+            } else {
+                None
+            },
+            writes: f
+                .written_inputs
+                .iter()
+                .flatten()
+                .map(|(&i, w)| (i, w.clone(), f.write_paths.get(&i).cloned()))
+                .collect(),
+            stores: f
+                .stored_inputs
+                .iter()
+                .map(|&i| (i, f.stored_paths.get(&i).cloned()))
+                .collect(),
+            installations: f.installations.clone(),
+        }
+    }
+    fn empty(&self) -> bool {
+        !self.unknown
+            && !self.invokes
+            && !self.unbounded_store
+            && self.unlocalized.is_none()
+            && self.writes.is_empty()
+            && self.stores.is_empty()
+            && self.installations.is_empty()
+    }
+    fn unlocalized(&mut self, e: &mut Effect, w: &(String, Span)) {
+        if e.write.is_none() || e.written_inputs.is_some() {
+            e.write.get_or_insert_with(|| w.clone());
+            e.written_inputs = None;
+            self.unlocalized = Some(w.clone());
+        }
+    }
+    // Each new formal witness crosses an edge once. Family edges have
+    // identity bindings. An opaque actual cannot prove independence.
+    fn receive(
+        &mut self,
+        e: &mut Effect,
+        from: &Delta,
+        args: Option<&Actuals>,
+        seen: &mut Installations,
+        mut rebase: impl FnMut(&mut Installation) -> bool,
+    ) {
+        let mut unknown = from.unknown;
+        if from.invokes && !e.invokes {
+            self.invokes = true;
+            e.invokes = true;
+        }
+        let mut unbounded = from.unbounded_store;
+        if let Some(w) = &from.unlocalized {
+            self.unlocalized(e, w);
+        }
+        for &(index, ref witness, ref paths) in &from.writes {
+            #[cfg(test)]
+            WITNESS_EDGES.set(WITNESS_EDGES.get() + 1);
+            let Some(targets) = actuals(args, &index) else {
+                self.unlocalized(e, witness);
+                continue;
+            };
+            for &target in targets {
+                // Dispatch and direct formal forwarding retain the same
+                // selector. Widen to deep access once for an uncertain route.
+                let composed = bind_paths(args, index, paths);
+                let selected = composed.as_ref();
+                if e.write.is_none() {
+                    e.write = Some(witness.clone());
+                    e.written_inputs = Some(Witnesses::new());
+                }
+                let Some(writes) = &mut e.written_inputs else {
+                    continue;
+                };
+                if let std::collections::btree_map::Entry::Vacant(slot) = writes.entry(target) {
+                    slot.insert(witness.clone());
+                    if let Some(paths) = selected {
+                        e.write_paths.insert(target, paths.clone());
+                    }
+                    self.writes
+                        .push((target, witness.clone(), selected.cloned()));
+                } else if e.write_paths.get(&target) != selected
+                    && e.write_paths.remove(&target).is_some()
+                {
+                    self.writes.push((target, witness.clone(), None));
+                }
+            }
+        }
+        for (index, paths) in &from.stores {
+            if let Some(targets) = actuals(args, index) {
+                let selected = bind_paths(args, *index, paths);
+                for &target in targets {
+                    if e.stored_inputs.insert(target) {
+                        if let Some(paths) = &selected {
+                            e.stored_paths.insert(target, paths.clone());
+                        }
+                        self.stores.push((target, selected.clone()));
+                    } else if e.stored_paths.get(&target) != selected.as_ref()
+                        && e.stored_paths.remove(&target).is_some()
+                    {
+                        self.stores.push((target, None));
+                    }
+                }
+            } else {
+                unknown = true;
+            }
+        }
+        for store in &from.installations {
+            #[cfg(test)]
+            INSTALLATION_VISITS.set(INSTALLATION_VISITS.get() + 1);
+            let Some(targets) = actuals(args, &store.target) else {
+                unknown = true;
+                continue;
+            };
+            unbounded |= targets.is_empty();
+            for &target in targets {
+                // A cycle adding selectors widens the corresponding formal
+                // access above. Never enumerate its unbounded routes.
+                let Some(path) = store.path.bind(args, store.target) else {
+                    unknown = true;
+                    continue;
+                };
+                let inputs = store
+                    .inputs
+                    .iter()
+                    .map(|(slot, i, p)| {
+                        let &[actual] = actuals(args, i)? else {
+                            return None;
+                        };
+                        Some((*slot, actual, p.bind(args, *i)?))
+                    })
+                    .collect::<Option<Vec<_>>>();
+                let Some(inputs) = inputs else {
+                    // A local source has no caller formal. The ordered body
+                    // supplies the exact site at the call instead.
+                    if e.order.is_some() && matches!(store.role, returns::Role::Field(_)) {
+                        continue;
+                    }
+                    unknown = true;
+                    continue;
+                };
+                let mut next = Installation {
+                    target,
+                    path,
+                    inputs,
+                    ..store.clone()
+                };
+                // Bind returned sites before deduplication. Keep a local
+                // output distinct from a nested occurrence of its producer.
+                // The relation key omits recursive call history.
+                if !rebase(&mut next) || !seen.insert(next.key()) {
+                    continue;
+                }
+                if !e.write_paths.contains_key(&target)
+                    || next
+                        .inputs
+                        .iter()
+                        .any(|(_, i, p)| !e.stored_paths.contains_key(i) && p.0.is_some())
+                {
+                    // A single static path can widen when the same argument
+                    // is written at multiple depths. A complete ordered plan
+                    // still binds each field store at its own program point.
+                    unknown |= e.order.is_none() || !matches!(store.role, returns::Role::Field(_));
+                    continue;
+                }
+                e.installations.push(next.clone());
+                self.installations.push(next);
+            }
+        }
+        if unbounded && !e.unbounded_store {
+            self.unbounded_store = true;
+            e.unbounded_store = true;
+        }
+        if unknown && !e.unknown {
+            e.unknown = true;
+            self.unknown = true;
+        }
+    }
+}
+fn actuals<'a>(args: Option<&'a Actuals>, i: &'a usize) -> Option<&'a [usize]> {
+    match args {
+        None => Some(std::slice::from_ref(i)),
+        Some(args) => args.get(*i)?.0.as_deref(),
+    }
+}
+
+// All destinations written by a call share one substitution per incoming
+// group. A recursive edge must not grow an unbounded call-site history.
+#[derive(Default)]
+struct InstallationGroups<'a> {
+    edges: HashMap<(usize, usize), usize>,
+    equivalent: HashMap<(usize, usize, &'a Actuals), usize>,
+    shared: HashMap<(usize, Span), Span>,
+    sites: HashMap<(usize, Span), (usize, usize)>,
+    components: Option<Vec<usize>>,
+    // Keep the producer and immediate use. A group's parent is not a
+    // context dimension, even on acyclic call diamonds.
+    origins: Vec<(usize, usize)>,
+    ids: HashMap<(usize, usize, (usize, usize)), usize>,
+}
+impl<'a> InstallationGroups<'a> {
+    fn bind(
+        &mut self,
+        reverse: &[Vec<usize>],
+        callee: usize,
+        edge: usize,
+        args: &'a Actuals,
+        span: Option<Span>,
+        group: usize,
+    ) -> usize {
+        let components = self
+            .components
+            .get_or_insert_with(|| super::effects::strongly_connected_components(reverse));
+        let caller = reverse[callee][edge];
+        if components[callee] == components[caller] {
+            return group;
+        }
+        // A repeated effect with the same full substitution has the
+        // same possible destinations. Intern that environment once per
+        // edge so a diamond of identical forwarders stays compact.
+        // A folded projection has two lexical node IDs in Actuals.
+        // Reuse the proven invocation identity across both propagation
+        // edges, including a forwarding wrapper on just one arm.
+        let (callee, edge) = if let Some(&site) = span.and_then(|s| self.shared.get(&(caller, s))) {
+            *self.sites.entry((caller, site)).or_insert((callee, edge))
+        } else {
+            (callee, edge)
+        };
+        let edge = *self.edges.entry((callee, edge)).or_insert_with(|| {
+            *self
+                .equivalent
+                .entry((callee, caller, args))
+                .or_insert(edge)
+        });
+        let producer = if group == 0 {
+            (callee, edge)
+        } else {
+            self.origins[group - 1]
+        };
+        *self.ids.entry((callee, edge, producer)).or_insert_with(|| {
+            self.origins.push(producer);
+            self.origins.len()
+        })
+    }
+}
+
 fn solve_graph(
     spans: impl Iterator<Item = Span>,
     mut facts: Vec<Effect>,
     reverse: &[Vec<usize>],
     open: Vec<(Span, usize)>,
     discovery: usize,
-    returns: returns::Proofs,
+    mut returns: returns::Proofs,
+    mut bindings: CallBindings,
 ) -> (HashMap<Span, Effect>, Measurements) {
-    let mut queue: VecDeque<_> = facts
+    let mut solved = returns.solve(&mut facts);
+    for (&(callee, edge), (args, _)) in &mut bindings {
+        let caller = reverse[callee][edge];
+        for (origin, path, node) in args {
+            if let Some((i, roles)) = node.and_then(|n| solved.arena.projections.get(&(caller, n)))
+            {
+                *origin = Some(vec![*i]);
+                *path = Some(roles.clone());
+            } else if let Some(slots) = node.and_then(|n| solved.arena.roots.get(&(caller, n))) {
+                *origin = Some(slots.clone());
+                *path = Some(Vec::new());
+            }
+        }
+    }
+
+    let mut groups = InstallationGroups::default();
+    returns.publish_order(&mut facts, &solved.arena, &mut groups.shared);
+    let mut installed: Vec<Installations> = facts
+        .iter()
+        .map(|e| e.installations.iter().map(Installation::key).collect())
+        .collect();
+    let mut pending: Vec<_> = facts.iter().map(Delta::seed).collect();
+    let mut queue: VecDeque<_> = pending
         .iter()
         .enumerate()
-        .filter_map(|(id, e)| (e.unknown || e.write.is_some()).then_some(id))
+        .filter_map(|(i, d)| (!d.empty()).then_some(i))
         .collect();
     let mut measurements = Measurements {
         discovery,
@@ -1613,39 +3454,119 @@ fn solve_graph(
         propagation: 0,
     };
     while let Some(callee) = queue.pop_front() {
-        for &caller in &reverse[callee] {
+        let delta = std::mem::take(&mut pending[callee]);
+        let mut applied = HashMap::new();
+        for (edge, &caller) in reverse[callee].iter().enumerate() {
             measurements.propagation += 1;
-            let unknown = facts[callee].unknown && !facts[caller].unknown;
-            let write = facts[caller].write.is_none() && facts[callee].write.is_some();
-            if unknown || write {
+            let changes = &mut pending[caller];
+            let idle = changes.empty();
+            let binding = bindings.get(&(callee, edge));
+            // When the installation set is wider than the argument
+            // vector, comparing substitutions avoids binding every store
+            // for every arm. A shared site proves allocation equivalence
+            // only for this callee and delta. Result-producing sites can
+            // have their own output environments and must bind separately.
+            if let Some((args, Some(span))) = binding
+                && delta.installations.len() > args.len()
+                && let Some(&site) = groups.shared.get(&(caller, *span))
+                && !solved.has_output(caller, *span)
+            {
+                let prior = *applied.entry((caller, site)).or_insert(args);
+                if !std::ptr::eq(prior, args)
+                    && prior.len() == args.len()
+                    && prior
+                        .iter()
+                        .zip(args)
+                        .all(|(x, y)| x.0 == y.0 && x.1 == y.1)
+                {
+                    continue;
+                }
+            }
+            // An identity wrapper and its canonical target share the same
+            // symbolic allocations. Rebasing these again here duplicates
+            // the entire installation set at each forwarding diamond.
+            let forwarded = facts[caller]
+                .order
+                .as_ref()
+                .zip(facts[callee].order.as_ref())
+                .is_some_and(|(a, b)| a.root == b.root);
+            changes.receive(
+                &mut facts[caller],
+                &delta,
+                binding.map(|(args, _)| args),
+                &mut installed[caller],
+                |store| {
+                    // Family edges preserve the original environment. A
+                    // returned setter result already has a caller-side site.
+                    if forwarded {
+                        return true;
+                    }
+                    let Some((args, span)) = binding else {
+                        return true;
+                    };
+                    if store.group == 0
+                        && let Some(span) = span
+                        && solved.bind_output(caller, *span, store)
+                    {
+                        return true;
+                    }
+                    store.group = groups.bind(reverse, callee, edge, args, *span, store.group);
+                    true
+                },
+            );
+            if idle && !changes.empty() {
                 if facts[caller].implementation.is_none() {
                     facts[caller].implementation = facts[callee].implementation.clone();
-                }
-                facts[caller].unknown |= unknown;
-                if write {
-                    facts[caller].write = facts[callee].write.clone();
                 }
                 queue.push_back(caller);
             }
         }
     }
-    returns.solve(&mut facts);
+    // The declaration alone cannot prove a callback safe. Preserve the
+    // distinction for callers that resolve all of the actual targets.
+    for effect in &mut facts {
+        if effect.invokes {
+            effect.callback_only = !effect.unknown;
+            effect.unknown = true;
+        }
+    }
+    solved.finish(&mut facts);
+    returns.invalidate_observers(&mut facts);
+    returns.propagate_external(&mut facts, reverse);
+
     // Inherited declarations and injected defaults can share a source span.
     // Their dispatch contexts must be joined, never overwritten by a later one.
     let mut result: HashMap<Span, Effect> = HashMap::new();
+    let mut merged = HashMap::<Span, Installations>::new();
     for (span, effect) in spans
         .zip(facts.iter())
         .chain(open.iter().map(|(span, family)| (*span, &facts[*family])))
     {
-        let joined = result.entry(span).or_insert_with(|| Effect {
-            fresh_container: effect.fresh_container,
-            payload_parameters: effect.payload_parameters.clone(),
-            result_roots: effect.result_roots.clone(),
-            ..Effect::default()
-        });
+        let joined = match result.entry(span) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(effect.clone());
+                continue;
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+        };
+        if joined.callbacks != effect.callbacks {
+            joined.callbacks.clear();
+        }
+        if joined.order != effect.order {
+            joined.order = None;
+        }
         joined.fresh_container &= effect.fresh_container;
-        if joined.result_roots != effect.result_roots {
-            joined.result_roots = None;
+        if joined.written_inputs != effect.written_inputs {
+            joined.written_inputs = None;
+        }
+        if joined.write_paths != effect.write_paths {
+            joined.write_paths.clear();
+        }
+        if joined.replacements != effect.replacements {
+            joined.unknown = true;
+        }
+        if joined.summary != effect.summary {
+            joined.summary = None;
         }
         if joined.payload_parameters != effect.payload_parameters {
             joined.payload_parameters = None;
@@ -1653,9 +3574,50 @@ fn solve_graph(
         if !joined.unknown && joined.write.is_none() && (effect.unknown || effect.write.is_some()) {
             joined.implementation = effect.implementation.clone();
         }
+        if joined.path_witnesses != effect.path_witnesses {
+            joined.path_witnesses.clear();
+        }
+        if joined.stored_paths != effect.stored_paths {
+            joined.stored_paths.clear();
+        }
+        if !effect.installations.is_empty() {
+            let seen = merged
+                .entry(span)
+                .or_insert_with(|| joined.installations.iter().map(Installation::key).collect());
+            joined.installations.extend(
+                effect
+                    .installations
+                    .iter()
+                    .filter(|store| seen.insert(store.key()))
+                    .cloned(),
+            );
+        }
+        joined.stored_inputs.extend(&effect.stored_inputs);
+        joined.unbounded_store |= effect.unbounded_store;
+        joined.callback_only &= effect.callback_only;
+        joined.invokes |= effect.invokes;
         joined.unknown |= effect.unknown;
+        joined.may_external |= effect.may_external;
         if joined.write.is_none() {
             joined.write = effect.write.clone();
+        }
+    }
+    // Field stores with fully resolved destinations are checked against
+    // the actual receiver site. A local setter preserves identity, while a
+    // setter called on an external object still requires escape permission.
+    for effect in result.values_mut() {
+        if !effect.unknown && !effect.unbounded_store {
+            if effect.order.is_some() {
+                // Replay checks the actual destination for every field installation,
+                // including a source selected from more than one formal.
+                effect.stored_inputs.clear();
+                continue;
+            }
+            for store in &effect.installations {
+                for (_, i, _) in &store.inputs {
+                    effect.stored_inputs.remove(i);
+                }
+            }
         }
     }
     (result, measurements)
@@ -1744,6 +3706,9 @@ fn family_node(
             for child in hierarchy.children.get(owner).into_iter().flatten() {
                 dependencies.push((child.clone(), name.clone(), false));
             }
+            if dependencies.is_empty() {
+                facts[node].unknown = true;
+            }
         }
         for dependency in dependencies {
             hierarchy.discovery += 1;
@@ -1765,11 +3730,17 @@ thread_local! {
     static LIVE_MEMBERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SUBSTITUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANONICAL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FIELD_LOOKUPS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     static MEMBER_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MEMBER_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CHILD_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PARAMETER_BINDINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TYPE_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LOCAL_VISITS: std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    static SELECTOR_NODES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+    pub(crate) static INSTALLATION_VISITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+    static WITNESS_EDGES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+    static ORIGIN_VISITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
     static RECEIVER_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1844,6 +3815,39 @@ mod tests {
                     TYPE_NODES.get(),
                     RECEIVER_RESOLUTIONS.get()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn array_aggregate_origin_back_edges_scale() {
+        use crate::{lexer::Lexer, parser::Parser};
+        for assignments in [16, 64, 256] {
+            for reads in [1, 64, 256] {
+                let src = format!(
+                    r#"class Item{{pub n:i64;pub fn to_string(self)->String{{self.n=42;"ok"}}}}fn show(x:Item,y:Item){{let mut p=y;let mut q=p;for i in 0..2{{{}q=p;{}p=q;}}}}"#,
+                    "println(q);".repeat(reads),
+                    "p=x;".repeat(assignments)
+                );
+                let (p, ds) = Parser::new(Lexer::new(&src).tokenize().unwrap()).parse();
+                assert!(ds.is_empty(), "{ds:?}");
+                let f = p
+                    .items
+                    .iter()
+                    .find_map(|it| match it {
+                        Item::Function(f) if f.name == "show" => Some(f),
+                        _ => None,
+                    })
+                    .expect("show declaration");
+                ORIGIN_VISITS.set(0);
+                let effects = solve(&[("", &p)], &HashMap::new());
+                let writes = effects[&f.span].written_inputs.as_ref().unwrap();
+                assert_eq!(writes.keys().copied().collect::<Vec<_>>(), vec![0, 1]);
+                println!(
+                    "updates={assignments} reads={reads} origin_nodes={}",
+                    ORIGIN_VISITS.get()
+                );
+                assert!((assignments..=assignments + 6).contains(&ORIGIN_VISITS.get()));
             }
         }
     }
@@ -2169,6 +4173,67 @@ mod projection_tests {
                     LIVE_MEMBERS.get(),
                     RECEIVER_RESOLUTIONS.get()
                 );
+                let decls = declarations(&[("", &p)], None);
+                let mut types = TypeIndex::default();
+                let owners = ["C", "E"].map(|name| Type::Generic(name.into(), vec![Type::I64]));
+                for (owner, member, bindings) in [
+                    (
+                        &owners[0],
+                        &decls.fields[&(0, "row")].ty,
+                        &decls.class_parameters[0],
+                    ),
+                    (
+                        &owners[1],
+                        &decls.variants[&(0, "Rows")][0],
+                        &decls.enum_parameters[0],
+                    ),
+                ] {
+                    let mut project = || {
+                        types
+                            .project(
+                                &View::Source(owner, FileId::ENTRY),
+                                member,
+                                bindings,
+                                FileId::ENTRY,
+                                &decls,
+                            )
+                            .unwrap()
+                    };
+                    let mut t = project();
+                    for _ in 0..r {
+                        assert!(std::ptr::eq(&*t, &*project()));
+                    }
+                    for _ in 0..d {
+                        assert!(matches!(&*t,Type::Generic(name,_) if name=="Array"));
+                        assert!(t.child(1).is_none());
+                        t = t.child(0).unwrap();
+                    }
+                    assert_eq!(*t, Type::I64);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_fields_cache_declaring_class() {
+        for d in [16, 64, 256] {
+            let mut src = String::from("open class C0{pub row:i64;}");
+            for i in 1..=d {
+                src.push_str(&format!("open class C{i} extends C{}{{}}", i - 1));
+            }
+            let p = parse(&src);
+            let decls = declarations(&[("", &p)], None);
+            for r in [1, 4, 64, 256] {
+                let mut types = TypeIndex::default();
+                FIELD_LOOKUPS.set(0);
+                for _ in 0..r {
+                    assert_eq!(types.declaring_class(&decls, d, "row", false), Some(0));
+                }
+                assert_eq!(FIELD_LOOKUPS.get(), d + 1);
+                println!(
+                    "inheritance={d} requests={r} visits={}",
+                    FIELD_LOOKUPS.get()
+                );
             }
         }
     }
@@ -2241,5 +4306,141 @@ mod projection_tests {
                 types.id(&View::Source(&owners[0], FileId(1)), &decls)
             );
         }
+    }
+}
+
+#[test]
+fn storage_contract_witness_edges_scale_with_distinct_facts() {
+    use crate::{lexer::Lexer, parser::Parser};
+    for count in [8, 32, 128] {
+        for fanout in [1, 4, 16] {
+            let vars = (0..count).map(|i| format!("x{i}")).collect::<Vec<_>>();
+            let params = vars
+                .iter()
+                .map(|x| format!("{x}:Item"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let args = vars.join(",");
+            let mut src = String::from("class Item{pub n:i64;}");
+            for i in 0..count {
+                src.push_str(&format!("fn put{i}(v:Item){{v.n={i};}}"));
+            }
+            src.push_str(&format!("fn group({params}){{"));
+            for x in 0..count {
+                src.push_str(&format!("put{x}(x{x});"));
+            }
+            src.push('}');
+            for i in 0..fanout {
+                src.push_str(&format!("fn relay{i}({params}){{group({args});}}"));
+            }
+            let (program, ds) = Parser::new(Lexer::new(&src).tokenize().unwrap()).parse();
+            assert!(ds.is_empty(), "{ds:?}");
+            WITNESS_EDGES.set(0);
+            let (facts, work) = solve_counted(&[("", &program)], &HashMap::new(), None);
+            for item in &program.items {
+                if let Item::Function(f) = item
+                    && f.name.starts_with("relay")
+                {
+                    let writes = facts[&f.span].written_inputs.as_ref().unwrap();
+                    assert_eq!(writes.len(), count);
+                    for (i, (_, span)) in writes {
+                        assert!(
+                            src[span.start..]
+                                .split(';')
+                                .next()
+                                .unwrap()
+                                .ends_with(&format!("={i}"))
+                        );
+                    }
+                }
+            }
+            println!(
+                "formal_count={count} fanout={fanout} edge_visits={} witness_edges={}",
+                work.propagation,
+                WITNESS_EDGES.get()
+            );
+            assert_eq!(WITNESS_EDGES.get(), count * (fanout + 1));
+            assert_eq!(work.propagation, count + fanout);
+        }
+    }
+}
+
+#[test]
+fn allocation_contract_local_classification_counts() {
+    use crate::{lexer::Lexer, parser::Parser};
+    for depth in [16, 64, 256] {
+        for calls in [1, 16, 128] {
+            let mut code = "import std::collections::Array;fn inspect(){let v0=[0];".to_owned();
+            for i in 0..depth {
+                code.push_str(&format!("let v{}:Array<i64>=v{i};", i + 1));
+            }
+            code.push_str(&format!("v{depth}.sort();").repeat(calls));
+            code.push('}');
+            let (p, ds) = Parser::new(Lexer::new(&code).tokenize().unwrap()).parse();
+            assert!(ds.is_empty(), "{ds:?}");
+            LOCAL_VISITS.set(0);
+            let facts = solve(&[("", &p)], &HashMap::new());
+            assert!(facts.values().all(|e| !e.unknown && e.write.is_none()));
+            println!(
+                "local_depth={depth} calls={calls} visited={}",
+                LOCAL_VISITS.get()
+            );
+            assert_eq!(LOCAL_VISITS.get(), depth + 1);
+        }
+    }
+}
+
+#[test]
+fn call_storage_forwarding_shares_selector_suffixes() {
+    use crate::{lexer::Lexer, parser::Parser};
+    for depth in [8, 32, 128, 512] {
+        let mut source = String::from(
+            "import std::collections::Map;class W0{pub n:i64;}fn write0(w:W0){w.n=42;}fn store0(m:Map<i64,W0>,w:W0){m.insert(1,w);}",
+        );
+        for i in 1..=depth {
+            let prev = i - 1;
+            source.push_str(&format!("class W{i}{{pub x:W{prev};}}fn write{i}(w:W{i}){{write{prev}(w.x);}}fn store{i}(m:Map<i64,W0>,w:W{i}){{store{prev}(m,w.x);}}"));
+        }
+        let (p, ds) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
+        assert!(ds.is_empty(), "{ds:?}");
+        SELECTOR_NODES.set(0);
+        let effects = solve(&[("", &p)], &HashMap::new());
+        let mut retained = std::collections::HashSet::new();
+        for item in &p.items {
+            let Item::Function(f) = item else { continue };
+            let e = &effects[&f.span];
+            let write = f.name.starts_with("write");
+            let path = if write {
+                e.write_paths[&0].first().unwrap()
+            } else {
+                e.stored_paths[&1].first().unwrap()
+            };
+            let mut track = |mut p: &Path| {
+                while let Some(node) = &p.0 {
+                    if !retained.insert(Arc::as_ptr(node)) {
+                        break;
+                    }
+                    assert_eq!(node.0, returns::Role::Field("x".into()));
+                    p = &node.1;
+                }
+            };
+            track(path);
+            if !write {
+                let [store] = e.installations.as_slice() else {
+                    panic!("missing store at {}", f.name)
+                };
+                track(&store.inputs[0].2);
+            }
+            if f.name[5..].parse::<usize>().unwrap() == depth {
+                assert_eq!(path.len(), depth);
+            }
+        }
+        println!(
+            "selector depth={depth} constructed={} retained={}",
+            SELECTOR_NODES.get(),
+            retained.len()
+        );
+        assert_eq!(retained.len(), depth * 3);
+        assert_eq!(SELECTOR_NODES.get(), depth * 3);
     }
 }

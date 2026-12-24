@@ -313,10 +313,16 @@ fn bitwise_15_non_integer_operands_are_rejected() {
         let stderr = compile_error_stderr(&format!("fn main() {{ println({expr}); }}\n"));
         assert!(stderr.contains("error[E0202]"), "{expr}: {stderr}");
         assert!(
-            stderr.contains("is defined only for `i64` operands"),
+            stderr.contains("requires two operands of the same integer type"),
             "{expr}: {stderr}"
         );
     }
+    let mismatch = compile_error_stderr("fn main() { let x:i32=1; let y:u32=2; println(x & y); }");
+    assert!(
+        mismatch.contains("error[E0202]")
+            && mismatch.contains("requires two operands of the same integer type"),
+        "{mismatch}"
+    );
     let stderr = compile_error_stderr("fn main() { let mut x = 1.0; x |= 2.0; println(x); }\n");
     assert!(stderr.contains("error[E0202]"), "{stderr}");
 }
@@ -326,7 +332,7 @@ fn bitwise_16_not_on_float_names_accepted_types() {
     let stderr = compile_error_stderr("fn main() { println(!1.5); }\n");
     assert!(stderr.contains("error[E0202]"), "{stderr}");
     assert!(
-        stderr.contains("requires `bool` or `i64`, found `f64`"),
+        stderr.contains("requires `bool` or an integer, found `f64`"),
         "{stderr}"
     );
 }

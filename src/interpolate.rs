@@ -152,7 +152,7 @@ pub(crate) enum FormatError<'a> {
 }
 
 impl FormatError<'_> {
-    fn message(self) -> String {
+    pub(crate) fn message(self) -> String {
         match self {
             Self::StrayClose => "stray `}` (use `}}` for a literal closing brace)".to_owned(),
             Self::Unterminated => {

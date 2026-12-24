@@ -9,7 +9,46 @@ use super::*;
 impl TypeChecker {
     pub(super) fn check_select(&mut self, s: Expr<&SelectExpr>) {
         let mut default_count = 0;
+        let mut readiness = Vec::with_capacity(s.cases.len());
         for case in &s.cases {
+            let ty = if let Some(e) = case.kind.readiness_operand() {
+                self.check_expr(e)
+            } else {
+                Type::Void
+            };
+            // Lowering evaluates the channel and its proposed value once,
+            // in order, even if the channel is full and default wins.
+            if let SelectCaseKind::Send { channel, value } = &case.kind {
+                let elem = self.select_channel_elem(&ty, channel.span());
+                // Match ordinary send: the channel supplies the expected
+                // type for shorthand variants such as Some/None.
+                let v_ty = self.check_expr_expecting(value, &elem);
+                if *elem != Type::Void
+                    && v_ty != *elem
+                    && !self.recovery_types_compatible(&elem, &v_ty)
+                {
+                    let diagnostic = Diagnostic::new(
+                        Severity::Error,
+                        ErrorCode::E0201,
+                        format!(
+                            "select send value type `{}` does not match channel element `{}`",
+                            self.diagnostic_type_name(&v_ty),
+                            self.diagnostic_type_name(&elem)
+                        ),
+                    )
+                    .with_label(Label::primary(value.span(), "wrong value type"));
+                    self.push(self.with_callable_kind_help(diagnostic, &elem, &v_ty));
+                }
+            }
+            readiness.push(ty);
+        }
+        for (index, case) in s.cases.iter().enumerate() {
+            if index > 0 {
+                self.local.array_access.arm();
+            }
+            if index + 1 < s.cases.len() {
+                self.local.array_access.fork();
+            }
             self.symbols.push_scope();
             match &case.kind {
                 SelectCaseKind::Recv {
@@ -17,7 +56,7 @@ impl TypeChecker {
                     channel,
                     closed_aware,
                 } => {
-                    let ch_ty = self.check_expr(channel);
+                    let ch_ty = std::mem::replace(&mut readiness[index], Type::Void);
                     let elem = self.select_channel_elem(&ch_ty, channel.span());
                     if binding != "_" {
                         let elem = elem.into_owned();
@@ -38,28 +77,12 @@ impl TypeChecker {
                         );
                     }
                 }
-                SelectCaseKind::Send { channel, value } => {
-                    let ch_ty = self.check_expr(channel);
-                    let elem = self.select_channel_elem(&ch_ty, channel.span());
-                    // Match ordinary send: the channel supplies the expected
-                    // type for shorthand variants such as Some/None.
-                    let v_ty = self.check_expr_expecting(value, &elem);
-                    if *elem != Type::Void
-                        && v_ty != *elem
-                        && !self.recovery_types_compatible(&elem, &v_ty)
-                    {
-                        let diagnostic = Diagnostic::new(
-                            Severity::Error,
-                            ErrorCode::E0201,
-                            format!(
-                                "select send value type `{}` does not match channel element `{}`",
-                                self.diagnostic_type_name(&v_ty),
-                                self.diagnostic_type_name(&elem)
-                            ),
-                        )
-                        .with_label(Label::primary(value.span(), "wrong value type"));
-                        self.push(self.with_callable_kind_help(diagnostic, &elem, &v_ty));
-                    }
+                SelectCaseKind::Send { value, .. } => {
+                    self.local.array_access.require_deep_access(
+                        value.id(),
+                        value.span(),
+                        super::array_access::AccessReason::Transfer,
+                    );
                 }
                 SelectCaseKind::Timeout { millis } => {
                     // The parser recognizes the readiness spelling; resolution
@@ -82,7 +105,7 @@ impl TypeChecker {
                             )),
                         );
                     }
-                    let ms_ty = self.check_expr(millis);
+                    let ms_ty = std::mem::replace(&mut readiness[index], Type::Void);
                     if ms_ty != Type::I64 && !Self::contains_error_type(&ms_ty) {
                         self.push(
                             Diagnostic::new(
@@ -104,7 +127,7 @@ impl TypeChecker {
                 } => {
                     // `t.join()` / `t.join_result()` in a case is a readiness
                     // operation on a task handle, never a user method call.
-                    let task_ty = self.check_expr(task);
+                    let task_ty = std::mem::replace(&mut readiness[index], Type::Void);
                     let output_ty =
                         match crate::semantic::type_checker::types::join_handle_result_type(
                             &task_ty,
@@ -134,6 +157,9 @@ impl TypeChecker {
                         output_ty
                     };
                     if binding != "_" {
+                        self.local
+                            .array_access
+                            .bind_join(task.id(), case.span, *cancel_aware);
                         self.define_var(
                             binding.clone(),
                             VarInfo {
@@ -149,6 +175,9 @@ impl TypeChecker {
             }
             self.check_block(&case.body);
             self.symbols.pop_scope();
+        }
+        for _ in 1..s.cases.len() {
+            self.local.array_access.join();
         }
         if default_count > 1 {
             self.push(
@@ -194,11 +223,14 @@ impl TypeChecker {
             OptionAction::Payload => inner.clone(),
             OptionAction::ErrorPayload => error.clone(),
             OptionAction::Message | OptionAction::Default => {
-                let got = self.check_expr(&call.args[0].expr);
-                let rule = if matches!(action, OptionAction::Message) {
-                    BuiltinArgument::Message
+                let arg = &call.args[0].expr;
+                let (rule, got) = if matches!(action, OptionAction::Message) {
+                    (BuiltinArgument::Message, self.check_expr(arg))
                 } else {
-                    BuiltinArgument::Default
+                    (
+                        BuiltinArgument::Default,
+                        self.check_expr_expecting(arg, inner),
+                    )
                 };
                 self.check_builtin_argument(
                     rule,

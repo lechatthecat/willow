@@ -18,6 +18,7 @@ pub enum AstEvent<'a> {
     EnterScope,
     ExitScope,
     Bind(&'a str),
+    LockBinding(LockBinding<'a>),
     Pattern(&'a Pattern),
     CallArguments(&'a Expr),
     SuperArguments(&'a SuperInitStmt),
@@ -71,6 +72,7 @@ impl<'a> Iterator for AstWalk<'a> {
             | AstEvent::EnterScope
             | AstEvent::ExitScope
             | AstEvent::Bind(_)
+            | AstEvent::LockBinding(_)
             | AstEvent::CallArguments(_)
             | AstEvent::SuperArguments(_) => {}
         }
@@ -126,19 +128,12 @@ fn push_stmt<'a>(pending: &mut Vec<AstEvent<'a>>, stmt: &'a Stmt) {
             DeferBody::Block(block) => pending.push(AstEvent::Block(block)),
         },
         Stmt::Lock(stmt) => {
-            pending.push(AstEvent::Expr(&stmt.target));
-            pending.extend(
-                stmt.additional
-                    .iter()
-                    .map(|member| AstEvent::Expr(&member.target)),
-            );
+            pending.extend(stmt.bindings().map(|b| AstEvent::Expr(b.target)));
             pending.push(AstEvent::EnterScope);
-            pending.push(AstEvent::Bind(&stmt.binding));
-            pending.extend(
-                stmt.additional
-                    .iter()
-                    .map(|member| AstEvent::Bind(&member.binding)),
-            );
+            for binding in stmt.bindings() {
+                pending.push(AstEvent::Bind(binding.name));
+                pending.push(AstEvent::LockBinding(binding));
+            }
             pending.extend(stmt.invariants.iter().map(AstEvent::Expr));
             pending.push(AstEvent::Block(&stmt.body));
             pending.push(AstEvent::ExitScope);

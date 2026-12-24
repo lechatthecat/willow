@@ -843,6 +843,9 @@ impl UnitArtifacts {
                         }
                     }
                     Item::Class(c) => {
+                        for init in &c.constructors {
+                            record(init.span, &init.body);
+                        }
                         for m in &c.methods {
                             record(m.span, &m.body);
                         }

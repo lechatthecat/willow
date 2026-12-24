@@ -50,7 +50,7 @@ fn array_argument_access_rejects_alias_writes() {
         "write(&mut a[0]);",
         "let b = [a]; let row = b[0]; change(&mut b[0]);",
         "let b = new Holder(a); b.a[0] = 2;",
-        "let b = new Holder([0]); b.a = a;",
+        "let b = new Holder([0]); b.a = a; b.a[0]=2;",
     ] {
         for mode in ["", "&"] {
             let source = format!(
@@ -306,11 +306,7 @@ fn array_argument_access_reason_diagnostics_and_output() {
             "callback(|| a)",
             AccessReason::UnprovenCall,
         ),
-        (
-            "let h = new Holder([0]); h.a = a;",
-            "a;",
-            AccessReason::Store,
-        ),
+        ("let h = external; h.a = a;", "a;", AccessReason::Store),
         ("Globals::a = a;", "Globals::a = a", AccessReason::Store),
         ("let m = Mutex::new(a);", "a", AccessReason::Transfer),
     ];
@@ -354,7 +350,8 @@ fn array_argument_access_reason_diagnostics_and_output() {
     ]);
     for mode in ["", "&"] {
         for (body, operation, reason) in &cases {
-            let program = format!("{definitions} fn test(a: {mode}Array<i64>) {{ {body} }}");
+            let program =
+                format!("{definitions} fn test(a: {mode}Array<i64>,external:Holder) {{ {body} }}");
             let source = format!("import std::collections::Array; {program}");
             let errors = errors(&program);
             assert_eq!(errors.len(), 1, "{program}: {errors:?}");
@@ -830,12 +827,23 @@ fn interface_errors(source: &str) -> Vec<Diagnostic> {
 
 #[test]
 fn array_interface_dispatch_exposure_is_rejected() {
+    let copied = interface_errors(
+        "class Sink {pub n:i64;} interface R {fn read(self)->i64;} class Good implements R {pub n:i64;pub fn read(self)->i64 {let x=new Sink(self.n);x.n}} fn total(a:Array<R>)->i64 {a[0].read()}",
+    );
+    assert!(copied.is_empty(), "{copied:?}");
+    let explicit = interface_errors(
+        "class Sink {pub n:i64;pub init(self,n:i64){self.n=n;}} interface R {fn read(self)->i64;} class Good implements R {pub n:i64;pub fn read(self)->i64 {let x=new Sink(self.n);x.n}} fn total(a:Array<R>)->i64 {a[0].read()}",
+    );
+    assert!(explicit.is_empty(), "{explicit:?}");
     for (declarations, body) in [
         (
             "class Sink {pub static mut value:i64=0;}",
             "Sink::value=self.n;1",
         ),
-        ("class Sink {pub n:i64;}", "let x=new Sink(self.n);x.n"),
+        (
+            "class Sink {pub static mut value:i64=0;pub n:i64;pub init(self,n:i64){self.n=n;Sink::value=n;}}",
+            "let x=new Sink(self.n);x.n",
+        ),
         ("fn worker(n:i64)->i64{n}", "let t=spawn worker(self.n);1"),
         ("", "let f=|| {self.n=2;};f();1"),
     ] {
@@ -2137,6 +2145,8 @@ fn array_argument_access_selected_storage_through_calls_and_wrappers() {
             "",
             "let m=[[1]];for i in 0..a.len(){m[i]=R;}m[0]=[1];return [m[0]];",
         ),
+        ("", "let m=[[1]];m[0]=R;m[0]=[1];return [m[0]];"),
+        ("", "let m=[[1]];m.push(R);m[0]=[1];return [m[0]];"),
         ("", "if a.len()>1{return [R];}return [[0]];"),
         (
             "",
@@ -2310,5 +2320,11947 @@ fn array_argument_access_frozen_wrappers_keep_reachable_mutable_rows() {
                 "{source}: {diagnostics:?}"
             );
         }
+    }
+}
+
+fn check_capabilities(source: &str, code: Option<ErrorCode>) {
+    let ds = errors(source);
+    assert_eq!(
+        ds.iter().map(|d| d.code).collect::<Vec<_>>(),
+        code.into_iter().collect::<Vec<_>>(),
+        "{source}: {ds:?}"
+    );
+}
+
+#[test]
+fn projected_comparator_checks_each_element() {
+    for (cmp, code) in [
+        ("|x:Item,y:Item| x.n<y.n", None),
+        ("|x:Item,y:Item| {x.n=42;x.n<y.n}", Some(ErrorCode::E0301)),
+        ("|x:Item,y:Item| {y.n=42;x.n<y.n}", Some(ErrorCode::E0301)),
+        ("cmp", Some(ErrorCode::E2408)),
+    ] {
+        check_capabilities(
+            &format!(
+                "class Item{{pub n:i64;}}fn copy(a:Array<Item>)->Array<Item>{{[a[0],a[1]]}}fn test(a:Array<Item>,cmp:fn(Item,Item)->bool){{copy(a).sort_by({cmp});}}"
+            ),
+            code,
+        );
+    }
+}
+
+#[test]
+fn projected_roles_survive_calls_and_binding() {
+    for (stmt, borrowed) in [
+        ("wrap(a)[0][0]=[2];", false),
+        ("wrap(a)[0][0][0]=2;", true),
+        ("match pair(a){Pair::Rows(_,y)=>{y[0]=1;}};", false),
+        ("match pair(a){Pair::Rows(x,_)=>{x[0]=1;}};", true),
+        (
+            "match Pair::Rows(a,[0]){Pair::Rows(_,y)=>{y[0]=1;}};",
+            false,
+        ),
+        ("match Pair::Rows(a,[0]){Pair::Rows(x,_)=>{x[0]=1;}};", true),
+    ] {
+        check_capabilities(
+            &format!(
+                "enum Pair{{Rows(Array<i64>,Array<i64>)}}fn pair(a:Array<i64>)->Pair{{Pair::Rows(a,[0])}}fn wrap(a:Array<i64>)->Array<Array<Array<i64>>>{{[[a]]}}fn test(a:Array<i64>){{{stmt}}}"
+            ),
+            borrowed.then_some(ErrorCode::E0301),
+        );
+    }
+}
+
+#[test]
+fn projected_alias_stores_and_joined_types() {
+    for body in [
+        "let m=[[0]];let n=id(m);n[0]=ROW;return [m[0]];",
+        "let m=[[0]];let n=true ? m : [[0]];n[0]=ROW;return [m[0]];",
+        "let mut m=[[0]];m=[ROW];return [m[0]];",
+        r#"return match a.len()>0{true=>[ROW],false=>panic("bad")};"#,
+        r#"if a.len()==0{panic("bad");}return [ROW];"#,
+    ] {
+        for (row, code) in [("[a[0]]", None), ("a", Some(ErrorCode::E0301))] {
+            let body = body.replace("ROW", row);
+            check_capabilities(
+                &format!(
+                    "fn id(m:Array<Array<i64>>)->Array<Array<i64>>{{m}}fn copy(a:Array<i64>)->Array<Array<i64>>{{{body}}}fn test(a:Array<i64>){{copy(a)[0][0]=2;}}"
+                ),
+                code,
+            );
+        }
+    }
+    check_capabilities(
+        "import std::collections::Map;fn show(x:Map<i64,i64>,y:Map<i64,i64>){let mut z=x;z=y;println(z);}fn test(a:Array<Map<i64,i64>>){show(a[0],a[1]);}",
+        None,
+    );
+}
+
+#[test]
+fn projected_method_and_task_producers() {
+    for call in ["c.copy(a)", "C::make(a)"] {
+        for (body, code) in [("[a[0]]", None), ("a", Some(ErrorCode::E0301))] {
+            check_capabilities(
+                &format!(
+                    "class C{{pub fn copy(self,a:Array<i64>)->Array<i64>{{{body}}}pub static fn make(a:Array<i64>)->Array<i64>{{{body}}}}}fn pass(c:C,a:Array<i64>)->Array<i64>{{{call}}}fn test(c:C,a:Array<i64>){{pass(c,a)[0]=2;}}"
+                ),
+                code,
+            );
+        }
+    }
+    check_capabilities(
+        "class Item{pub n:i64;pub fn read(self)->i64{self.n}}fn copy(a:Array<Item>)->Array<Array<i64>>{[[a[0].read()]]}fn test(a:Array<Item>){copy(a)[0][0]=2;}",
+        None,
+    );
+    for task in [
+        "(spawn cp(a[0])).join()",
+        "let t=spawn cp(a[0]);return t.join();",
+    ] {
+        check_capabilities(
+            &format!(
+                "fn cp(n:i64)->Array<i64>{{[n]}}fn pass(a:Array<i64>)->Array<i64>{{{task}}}fn test(a:Array<i64>){{pass(a)[0]=2;}}"
+            ),
+            None,
+        );
+    }
+}
+
+#[test]
+fn projected_builtin_reads_and_writes() {
+    for body in [
+        "println(a[0].keys());",
+        "println(a[0].values());",
+        "println(id(a[0]));",
+    ] {
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;fn id(x:Map<i64,i64>)->Map<i64,i64>{{x}}fn test(a:Array<Map<i64,i64>>){{{body}}}"
+            ),
+            None,
+        );
+    }
+    for op in ["keys", "values"] {
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;fn copy(a:Array<i64>)->Array<i64>{{let m=Map<i64,i64>::new();m.insert(0,a[0]);return m.{op}();}}fn test(a:Array<i64>){{copy(a)[0]=2;}}"
+            ),
+            None,
+        );
+    }
+    check_capabilities(
+        "import std::collections::Map;fn copy(a:Array<i64>)->Array<Array<i64>>{let m=Map<i64,Array<i64>>::new();m.insert(0,a);return m.values();}fn test(a:Array<i64>){copy(a)[0][0]=2;}",
+        Some(ErrorCode::E0301),
+    );
+    check_capabilities(
+        r#"fn copy(a:Array<String>)->Array<Array<String>>{[[a.join("")]]}fn test(a:Array<String>){copy(a)[0][0]="x";}"#,
+        None,
+    );
+    check_capabilities(
+        "fn copy(a:Array<i64>)->Array<Array<i64>>{let z=a.freeze();return [[z[0]]];}fn test(a:Array<i64>){copy(a)[0][0]=2;}",
+        None,
+    );
+    check_capabilities(
+        "import std::collections::Map;fn test(a:Array<Map<i64,i64>>){a[0].insert(0,2);}",
+        Some(ErrorCode::E0301),
+    );
+    check_capabilities(
+        "import std::collections::Map;fn test(a:Array<i64>,m:Map<i64,Array<i64>>){m.insert(0,a);}",
+        Some(ErrorCode::E2408),
+    );
+}
+
+#[test]
+fn projected_formal_specific_effects() {
+    for (args, borrowed) in [("a[0],new Item(1)", false), ("new Item(1),a[0]", true)] {
+        check_capabilities(
+            &format!(
+                r#"class Item{{pub n:i64;pub fn to_string(self)->String{{"ok"}}}}fn show(x:Item,y:Item){{println(x);y.n=42;}}fn test(a:Array<Item>){{show({args});}}"#
+            ),
+            borrowed.then_some(ErrorCode::E0301),
+        );
+    }
+}
+
+#[test]
+fn projected_inference_context_and_witnesses() {
+    for src in [
+        "fn make()->Array{[]}fn main(){let x:Array<i64>=make();println(x);}",
+        "fn take(x:Array<i64>){}fn relay(x:Array){take(x);}",
+        "fn make()->Array{[]}fn relay()->Array<i64>{make()}",
+        "fn take(x:Array<i64>){}fn make()->Array{[]}fn main(){take(make());}",
+    ] {
+        check_capabilities(src, None);
+    }
+    for actual in [
+        "let m=[1];test([m.remove(0)]);",
+        "let m=[1];test([m.pop()]);",
+        "let m=[1];test([m.freeze()]);",
+        "test([Some(1)]);",
+    ] {
+        check_capabilities(
+            &format!("fn test(a:Array){{println(a.len());}}fn main(){{{actual}}}"),
+            None,
+        );
+    }
+    for body in [
+        "test([1]);\ntest(Array<bool>::new());",
+        "let x=[1];test([true]);\ntest(x);",
+        "test([true]);\ntest([1]);",
+    ] {
+        let ds = errors(&format!(
+            "fn test(a:Array){{println(a.len());}}fn main(){{{body}}}"
+        ));
+        assert_eq!(ds.len(), 1, "{body}: {ds:?}");
+        assert_eq!(ds[0].code, ErrorCode::E0201, "{body}: {ds:?}");
+        assert_eq!(ds[0].labels[0].span.line, 2, "{body}: {ds:?}");
+    }
+}
+
+#[test]
+fn projected_stderr_diagnostics() {
+    for (import, name) in [
+        ("", "eprintln"),
+        ("", "std::io::eprintln"),
+        ("import std::io::eprintln as warn;", "warn"),
+    ] {
+        let ds = errors(&format!(
+            "{import}class Item{{pub n:i64;}}fn main(){{{name}(new Item(1));}}"
+        ));
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].code, ErrorCode::E1402);
+        assert!(ds[0].message.contains("cannot eprintln"), "{ds:?}");
+    }
+}
+
+#[test]
+fn projected_forwarded_effects_and_receiver_slots() {
+    for (call, borrowed) in [
+        ("relay(new Item(1),a[0]);", false),
+        ("relay(a[0],new Item(1));", true),
+        ("a[0].update(new Item(1));", false),
+        ("new Item(1).update(a[0]);", true),
+        ("a[0].identity().n=1;", true),
+        ("println(a[0].identity());", false),
+        ("let x:Option<Item>=Some(a[0]);x.unwrap().n=1;", true),
+    ] {
+        check_capabilities(
+            &format!(
+                r#"class Item{{pub n:i64;pub fn to_string(self)->String{{"ok"}}pub fn update(self,y:Item){{println(self);y.n=2;}}pub fn identity(self)->Item{{self}}}}fn show(x:Item,y:Item){{println(x);y.n=2;}}fn relay(x:Item,y:Item){{show(y,x);}}fn test(a:Array<Item>){{{call}}}"#
+            ),
+            borrowed.then_some(ErrorCode::E0301),
+        );
+    }
+}
+
+#[test]
+fn projected_independent_field_and_payload_depth() {
+    for (operation, borrowed) in [
+        ("let p=new Pair(a,[1]);p.second[0]=2;", false),
+        ("let p=new Pair(a,[1]);p.first[0]=2;", true),
+        (
+            "let p:Option<Option<Array<Array<i64>>>>=Some(Some([a]));p.unwrap().unwrap()[0]=[1];",
+            false,
+        ),
+        (
+            "let p:Option<Option<Array<Array<i64>>>>=Some(Some([a]));p.unwrap().unwrap()[0][0]=1;",
+            true,
+        ),
+    ] {
+        check_capabilities(
+            &format!(
+                "class Pair{{pub first:Array<i64>;pub second:Array<i64>;}}fn test(a:Array<i64>){{{operation}}}"
+            ),
+            borrowed.then_some(ErrorCode::E0301),
+        );
+    }
+}
+
+#[test]
+fn projected_dispatch_keeps_each_possible_return() {
+    for (body, borrowed) in [("[[a[0]]]", false), ("[a]", true)] {
+        for call in ["c.rows(a)", "C::make(a)"] {
+            check_capabilities(
+                &format!(
+                    "open class C{{pub open fn rows(self,a:Array<i64>)->Array<Array<i64>>{{[[0]]}}pub static fn make(a:Array<i64>)->Array<Array<i64>>{{{body}}}}}class D extends C{{pub override fn rows(self,a:Array<i64>)->Array<Array<i64>>{{{body}}}}}fn copy(c:C,a:Array<i64>)->Array<Array<i64>>{{let m={call};return [m[0]];}}fn test(c:C,a:Array<i64>){{copy(c,a)[0][0]=2;}}"
+                ),
+                borrowed.then_some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_storage_comparators() {
+    for (body, code) in [
+        ("x.n<y.n", None),
+        ("x.n=42;x.n<y.n", Some(ErrorCode::E0301)),
+    ] {
+        for call in [
+            "c.sort_by(cmp);",
+            "let f=cmp;c.sort_by(f);",
+            "let f=cmp;let g=f;c.sort_by(g);",
+        ] {
+            check_capabilities(
+                &format!(
+                    "class Item{{pub n:i64;}}fn cmp(x:Item,y:Item)->bool{{{body}}}fn test(a:Array<Item>){{let c=[a[0],a[1]];{call}}}"
+                ),
+                code,
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_storage_projected_writes() {
+    for body in [
+        "let x=[m];x[0][0]=R;",
+        "let x=[m];first(x)[0]=R;",
+        "let x=Map<i64,Array<Array<i64>>>::new();x.insert(1,m);x.get(1).unwrap()[0]=R;",
+        "let x:Option<Array<Array<i64>>>=Some(m);x.unwrap()[0]=R;",
+    ] {
+        for (row, borrowed) in [("a", true), ("[a[0]]", false)] {
+            let body = body.replace("=R;", &format!("={row};"));
+            check_capabilities(
+                &format!(
+                    "import std::collections::Map;fn first(x:Array<Array<Array<i64>>>)->Array<Array<i64>>{{x[0]}}fn test(a:Array<i64>){{let m=[[1]];{body}m[0][0]=9;}}"
+                ),
+                borrowed.then_some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_storage_alias_fixed_point() {
+    for body in [
+        "let x=[[[1]]];let m=[[0]];let y=id(x);y[0]=m;x[0][0]=R;return m;",
+        "let m=[[0]];wrap(m)[0][0]=R;return m;",
+        "let m=[[0]];let y=wrap(m);let z=id(y);z[0][0]=R;return m;",
+    ] {
+        for (row, borrowed) in [("a", true), ("[a[0]]", false)] {
+            let body = body.replace("=R;", &format!("={row};"));
+            check_capabilities(
+                &format!(
+                    "fn id(x:Array<Array<Array<i64>>>)->Array<Array<Array<i64>>>{{x}}fn wrap(m:Array<Array<i64>>)->Array<Array<Array<i64>>>{{[m]}}fn copy(a:Array<i64>)->Array<Array<i64>>{{{body}}}fn test(a:Array<i64>){{copy(a)[0][0]=9;}}"
+                ),
+                borrowed.then_some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_storage_binding_effects() {
+    for stmt in ["let z:Item=y;z.n=1;", "let mut z:Item=y;z=y;z.n=1;"] {
+        for (args, borrowed) in [("a[0],new Item(1)", false), ("new Item(1),a[0]", true)] {
+            check_capabilities(
+                &format!(
+                    "class Item{{pub n:i64;}}fn write(x:Item,y:Item){{{stmt}}}fn test(a:Array<Item>){{write({args});}}"
+                ),
+                borrowed.then_some(ErrorCode::E0301),
+            );
+        }
+    }
+    for (body, writer) in [("", false), ("self.n=42;", true)] {
+        for args in ["a[0],new Item(1)", "new Item(1),a[0]"] {
+            check_capabilities(
+                &format!(
+                    r#"class Item{{pub n:i64;pub fn to_string(self)->String{{{body}"ok"}}}}fn show(x:Item,y:Item){{let mut p=y;for i in 0..2{{println(p);p=x;}}}}fn test(a:Array<Item>){{show({args});}}"#
+                ),
+                writer.then_some(ErrorCode::E0301),
+            );
+        }
+    }
+    let ds = errors(
+        "class Item{pub n:i64;pub k:i64;}fn write(x:Item,y:Item){x.n=1;\ny.k=2;}fn test(a:Array<Item>){write(new Item(0,0),a[0]);}",
+    );
+    assert_eq!(ds.len(), 1, "{ds:?}");
+    assert_eq!(ds[0].code, ErrorCode::E0301);
+    assert!(
+        ds[0]
+            .labels
+            .iter()
+            .any(|l| l.span.line == 2 && l.message.contains("`k` is written")),
+        "{ds:?}"
+    );
+}
+
+#[test]
+fn shared_storage_declaration_and_task_results() {
+    for expr in ["C::new()", "c.get(a[0])", "(spawn C::make(a[0])).join()"] {
+        check_capabilities(
+            &format!(
+                "class C{{pub static fn new()->Array<i64>{{[1]}}pub fn get(self,k:i64)->Array<i64>{{[k]}}pub static fn make(n:i64)->Array<i64>{{[n]}}}}fn copy(a:Array<i64>,c:C)->Array<Array<i64>>{{[{expr}]}}fn test(a:Array<i64>,c:C){{copy(a,c)[0][0]=9;}}"
+            ),
+            None,
+        );
+    }
+    for body in [
+        "(spawn C::make(a[0])).join()",
+        "let t=spawn C::make(a[0]);return t.join();",
+    ] {
+        check_capabilities(
+            &format!(
+                "class C{{pub static fn make(n:i64)->Array<i64>{{[n]}}}}fn copy(a:Array<i64>)->Array<i64>{{{body}}}fn test(a:Array<i64>){{copy(a)[0]=9;}}"
+            ),
+            None,
+        );
+    }
+    check_capabilities(
+        "class C{pub fn get(self,a:Array<i64>)->Array<i64>{a}}fn copy(a:Array<i64>,c:C)->Array<Array<i64>>{[c.get(a)]}fn test(a:Array<i64>,c:C){copy(a,c)[0][0]=9;}",
+        Some(ErrorCode::E0301),
+    );
+}
+
+#[test]
+fn shared_storage_selected_builtin_and_patterns() {
+    for body in [
+        "let m=[ROW];return [m.pop()];",
+        "let m=[ROW];return [m.remove(0)];",
+        "let m=Map<i64,Array<i64>>::new();m.insert(1,ROW);return [m.remove(1).unwrap()];",
+        "let x:Option<Array<i64>>=Option::Some(ROW);return [x.unwrap()];",
+        "let x:Option<Option<Array<i64>>>=Some(Some(ROW));return [match x{Some(Some(v))=>v,_=>[0]}];",
+        r#"let x=match true{true=>[ROW],false=>panic("bad")};return [x[0]];"#,
+    ] {
+        for (row, borrowed) in [("a", true), ("[a[0]]", false)] {
+            let body = body.replace("ROW", row);
+            check_capabilities(
+                &format!(
+                    "import std::collections::Map;fn copy(a:Array<i64>)->Array<Array<i64>>{{{body}}}fn test(a:Array<i64>){{copy(a)[0][0]=9;}}"
+                ),
+                borrowed.then_some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_storage_map_consumers() {
+    for value in [
+        r#"true ? x : panic("bad")"#,
+        r#"match true{true=>x,false=>panic("bad")}"#,
+    ] {
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;fn show(x:Map<i64,i64>){{println({value});}}fn test(a:Array<Map<i64,i64>>){{show(a[0]);}}"
+            ),
+            None,
+        );
+    }
+    check_capabilities(
+        "import std::collections::Map;fn test(a:Array<Map<i64,i64>>,m:Option<Map<i64,i64>>){println(m.unwrap_or(a[0]));}",
+        None,
+    );
+    check_capabilities(
+        "import std::collections::Map;fn test(a:Array<Map<i64,i64>>){a[0].remove(1);}",
+        Some(ErrorCode::E0301),
+    );
+    for (args, borrowed) in [("a[0],m", false), ("m,a[0]", true)] {
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;fn show(x:Map<i64,i64>,y:Map<i64,i64>){{println(x);y.insert(1,2);}}fn test(a:Array<Map<i64,i64>>){{let m=Map<i64,i64>::new();show({args});}}"
+            ),
+            borrowed.then_some(ErrorCode::E0301),
+        );
+    }
+    for (stmt, borrowed) in [("println(x.unwrap());", false), ("x.unwrap()[0]=2;", true)] {
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;fn test(a:Array<i64>){{let m=Map<i64,Array<i64>>::new();m.insert(1,a);let x=m.remove(1);{stmt}}}"
+            ),
+            borrowed.then_some(ErrorCode::E0301),
+        );
+    }
+}
+
+#[test]
+fn shared_storage_try_and_opaque() {
+    for (ty, ctor, last) in [
+        ("Option<Array<i64>>", "Some", "Some(1)"),
+        ("Result<Array<i64>,String>", "Ok", "Ok(1)"),
+    ] {
+        for (row, borrowed) in [("a", true), ("[a[0]]", false)] {
+            let ret = ty.replace("Array<i64>", "i64");
+            check_capabilities(
+                &format!(
+                    "fn test(a:Array<i64>)->{ret}{{let m:{ty}={ctor}({row});let x=m?;x[0]=42;return {last};}}"
+                ),
+                borrowed.then_some(ErrorCode::E0301),
+            );
+            check_capabilities(
+                &format!(
+                    "fn copy(a:Array<i64>)->{ty}{{let m:{ty}={ctor}({row});let x=m?;return {ctor}(x);}}fn test(a:Array<i64>){{copy(a).unwrap()[0]=42;}}"
+                ),
+                borrowed.then_some(ErrorCode::E0301),
+            );
+        }
+    }
+    for (row, borrowed) in [("a", true), ("[a[0]]", false)] {
+        check_capabilities(
+            &format!(
+                "fn f(m:Array<Array<i64>>)->Array<i64>{{if m.len()>0{{return m[0];}}f(m)}}fn test(a:Array<i64>){{let x=[{row}];f(x)[0]=42;}}"
+            ),
+            borrowed.then_some(ErrorCode::E0301),
+        );
+    }
+}
+
+#[test]
+fn shared_storage_local_object_identity() {
+    for (init, use_, borrowed) in [
+        ("let x=[[0]];return new Pair(x,x);", "p.y[0][0]=9;", true),
+        (
+            "let x=[[0]];return new Pair(x,x);",
+            "let q=pair();q.y[0][0]=9;",
+            false,
+        ),
+        ("return new Pair([[0]],[[0]]);", "p.y[0][0]=9;", false),
+        ("return new Pair(row(),row());", "p.y[0][0]=9;", false),
+        ("let x=row();return new Pair(x,x);", "p.y[0][0]=9;", true),
+    ] {
+        check_capabilities(
+            &format!(
+                "class Pair{{pub x:Array<Array<i64>>;pub y:Array<Array<i64>>;}}fn row()->Array<Array<i64>>{{[[0]]}}fn pair()->Pair{{{init}}}fn test(a:Array<i64>){{let p=pair();p.x[0]=a;{use_}}}"
+            ),
+            borrowed.then_some(ErrorCode::E0301),
+        );
+    }
+    for (field, borrowed) in [("x", true), ("y", false)] {
+        check_capabilities(
+            &format!(
+                "class Item{{pub n:i64;}}class W{{pub x:Item;pub y:Item;}}fn test(a:Array<Item>){{let w=new W(a[0],new Item(1));w.{field}.n=1;}}"
+            ),
+            borrowed.then_some(ErrorCode::E0301),
+        );
+        check_capabilities(
+            &format!(
+                "class W{{pub x:Array<i64>;pub y:Array<i64>;}}fn test(a:Array<i64>){{let w=new W([0],[1]);w.x=a;w.{field}[0]=1;}}"
+            ),
+            borrowed.then_some(ErrorCode::E0301),
+        );
+    }
+    check_capabilities(
+        "class Holder{pub a:Array<i64>;}fn test(a:Array<i64>){let h=new Holder([0]);h.a=a;}",
+        None,
+    );
+    check_capabilities(
+        "class Holder{pub a:Array<i64>;}fn test(a:Array<i64>,h:Holder){h.a=a;}",
+        Some(ErrorCode::E2408),
+    );
+}
+
+#[test]
+fn shared_storage_inference_evidence() {
+    for src in [
+        "fn take(n:i64){}fn relay(a:Array){take(a[0]);}",
+        "fn make()->Array{[]}fn relay()->i64{make()[0]}",
+        "fn make()->Array{[]}fn main(){let mut m:Array<i64>=[];m=make();println(m);}",
+        "fn make()->Array{[]}fn main(){let m:Array<i64>=[];m.push(make()[0]);}",
+        "fn main(){test([Option::Some(1)]);}",
+        "class Maker{pub static fn make()->Array<i64>{[1]}}fn main(){test(Maker::make());}",
+        "class Maker{pub v:Array<i64>;}fn relay(m:Maker){test(m.v);}",
+        "class Maker<T>{pub v:T;}fn relay(m:Maker<Array<i64>>){test(m.v);}",
+        "class Maker<T>{pub v:T;}fn main(){test([new Maker<i64>(1)]);}",
+        "fn relay(m:Option<Array<i64>>){match m{Some(v)=>{test(v);},None=>{}};}",
+    ] {
+        let decl = if src.contains("test(") {
+            "fn test(a:Array){println(a.len());}"
+        } else {
+            ""
+        };
+        check_capabilities(&format!("{decl}{src}"), None);
+    }
+}
+
+#[test]
+fn shared_storage_graphs_retain_linear_sites_and_edges() {
+    use crate::semantic::array_method_effects::{solve, storage::SITE_VISITS};
+    use crate::{lexer::Lexer, parser::Parser};
+    for depth in [16, 64, 256] {
+        for binary in [false, true] {
+            let mut src = String::from(
+                "import std::collections::Array;enum Tree{Leaf(Array<i64>),Branch(Tree,Tree),Wrap(Tree)}fn build(a:Array<i64>)->Tree{let x0=Tree::Leaf(a);",
+            );
+            for i in 0..depth {
+                let v = if binary {
+                    format!("Tree::Branch(x{i},x{i})")
+                } else {
+                    format!("Tree::Wrap(x{i})")
+                };
+                src.push_str(&format!("let x{}={v};", i + 1));
+            }
+            src.push_str(&format!(
+                "return x{depth};}}fn relay(a:Array<i64>)->Tree{{build(a)}}"
+            ));
+            let (p, ds) = Parser::new(Lexer::new(&src).tokenize().unwrap()).parse();
+            assert!(ds.is_empty(), "{ds:?}");
+            let facts = solve(&[("", &p)], &HashMap::new());
+            let Item::Function(f) = p.items.last().unwrap() else {
+                panic!()
+            };
+            let fact = &facts[&f.span];
+            let summary = fact.summary.as_ref().expect("complete summary");
+            let (_, nodes) = summary.local();
+            assert_eq!(nodes.len(), depth + 2);
+            assert!(summary.nodes.len() <= depth + 6);
+            let mut access = Access {
+                active: true,
+                ..Default::default()
+            };
+            let arg = ExprId::fresh();
+            let result = ExprId::fresh();
+            let i = access.node(Key::Value(arg));
+            access.nodes[i].origin = Some(f.span);
+            assert!(access.instantiate(summary, &[arg], result));
+            let slots = access.slots.len();
+            assert_eq!(slots, 1 + depth * (1 + usize::from(binary)));
+            access.require_deep_access(result, f.span, AccessReason::Store);
+            SITE_VISITS.set(0);
+            EDGE_VISITS.set(0);
+            assert_eq!(access.solve().len(), 1);
+            println!(
+                "branch={binary} depth={depth} retained={} slots={slots} sites={} edges={}",
+                summary.nodes.len(),
+                SITE_VISITS.get(),
+                EDGE_VISITS.get()
+            );
+            assert!(SITE_VISITS.get() <= 4 * depth + 4);
+            assert!(EDGE_VISITS.get() <= 10 * depth + 10);
+        }
+    }
+}
+
+#[test]
+fn storage_contract_opaque_calls_and_downcasts() {
+    for (row, code) in [("a", Some(ErrorCode::E0301)), ("[a[0]]", None)] {
+        for src in [
+            "fn cp()->Array<Array<Array<i64>>>{if true{return [[[0]]];}cp()}fn test(a:Array<i64>){let x=cp();x[0][0]=ROW;x[0][0][0]=42;}",
+            "fn cp(m:Array<Array<Array<i64>>>)->Array<Array<i64>>{if true{return m[0];}cp(m)}fn test(a:Array<i64>){let m=[[0]];let x=cp([m]);x[0]=ROW;m[0][0]=42;}",
+            "fn cp()->Array<Array<i64>>{if true{return [[0]];}cp()}fn test(a:Array<i64>){let x=cp();x[0]=ROW;x[0][0]=42;}",
+            "class W{pub x:Array<i64>;pub fn id(self)->W{if true{return self;}self.id()}}fn test(a:Array<i64>){let w=new W([1]);w.id().x=ROW;w.x[0]=42;}",
+            "interface I{}class W implements I{pub x:Array<i64>;}fn test(a:Array<i64>){let w:I=new W(ROW);match w{W(v)=>{v.x[0]=42;},_=>{}};}",
+            "interface I{}class W implements I{pub x:Array<i64>;}fn test(a:Array<i64>){let x=new W([1]);let w:I=x;match w{W(v)=>{v.x=ROW;},_=>{}};x.x[0]=42;}",
+            "interface I{}class W implements I{pub x:Array<i64>;}fn cp(a:Array<i64>)->Array<i64>{let w:I=new W(ROW);match w{W(v)=>v.x,_=>[0]}}fn test(a:Array<i64>){cp(a)[0]=42;}",
+        ] {
+            let program = src.replace("ROW", row);
+            let ds = errors(&program);
+            assert_eq!(ds.is_empty(), code.is_none(), "{program}: {ds:?}");
+            assert!(ds.iter().all(|d| Some(d.code) == code), "{program}: {ds:?}");
+        }
+    }
+}
+
+#[test]
+fn storage_contract_result_exits_and_projection() {
+    for (row, code) in [("a", Some(ErrorCode::E0301)), ("[a[0]]", None)] {
+        check_capabilities(
+            &format!(
+                "fn cp(a:Array<i64>)->Result<i64,Array<i64>>{{let m:Result<i64,Array<i64>>=Err({row});let x=m?;return Ok(x);}}fn test(a:Array<i64>){{cp(a).unwrap_err()[0]=42;}}"
+            ),
+            code,
+        );
+    }
+    for (ok, err) in [("a", "[1]"), ("[1]", "a")] {
+        for (method, v) in [("unwrap", ok), ("unwrap_err", err)] {
+            let init = format!("let m:Result<Array<i64>,Array<i64>>=true ? Ok({ok}) : Err({err});");
+            for program in [
+                format!("fn test(a:Array<i64>){{{init}m.{method}()[0]=42;}}"),
+                format!(
+                    "fn copy(a:Array<i64>)->Array<i64>{{{init}m.{method}()}}fn test(a:Array<i64>){{copy(a)[0]=42;}}"
+                ),
+            ] {
+                check_capabilities(&program, (v == "a").then_some(ErrorCode::E0301));
+            }
+        }
+    }
+    for method in ["is_err", "is_ok", "unwrap_err", "unwrap"] {
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;fn show(x:Result<Map<i64,i64>,Map<i64,i64>>){{println(x.{method}());}}fn test(a:Array<Result<Map<i64,i64>,Map<i64,i64>>>){{show(a[0]);}}"
+            ),
+            None,
+        );
+    }
+}
+
+#[test]
+fn storage_contract_local_calls_and_iteration() {
+    for stmt in [
+        "std::io::eprintln(a);",
+        "std::io::println(a);",
+        "io2::eprintln(a);",
+        "let v=[1];v.sort();",
+        "let v=[1];v.swap(0,0);",
+        "let m=[ROW];for row in m{return [row];}",
+    ] {
+        for (row, code) in [("a", Some(ErrorCode::E0301)), ("[a[0]]", None)] {
+            let end = if stmt.contains("for row") {
+                "[[0]]"
+            } else {
+                "[ROW]"
+            };
+            check_capabilities(&format!("import std::io as io2;fn cp(a:Array<i64>)->Array<Array<i64>>{{{stmt}return {end};}}fn test(a:Array<i64>){{cp(a)[0][0]=42;}}").replace("ROW",row),code);
+        }
+    }
+    for (body, code) in [
+        ("new Pair(row(),other())", None),
+        ("new Pair(other(),row())", None),
+        (
+            "let x=other();return new Pair(x,x);",
+            Some(ErrorCode::E0301),
+        ),
+    ] {
+        check_capabilities(
+            &format!(
+                "class Pair{{pub x:Array<Array<i64>>;pub y:Array<Array<i64>>;}}fn row()->Array<Array<i64>>{{[[0]]}}fn other()->Array<Array<i64>>{{if true{{return row();}}[[1]]}}fn pair()->Pair{{{body}}}fn test(a:Array<i64>){{let p=pair();p.x[0]=a;p.y[0][0]=42;}}"
+            ),
+            code,
+        );
+    }
+}
+
+#[test]
+fn storage_contract_local_and_external_effects() {
+    let item = "class Item{pub n:i64;pub fn write(self){self.n=42;}}";
+    for (args, code) in [
+        ("a[0],new Item(1)", None),
+        ("new Item(1),a[0]", Some(ErrorCode::E0301)),
+    ] {
+        for expr in ["id(y)", "select_y(x,y)", "id(select_y(x,y))"] {
+            check_capabilities(
+                &format!(
+                    "{item}fn id(x:Item)->Item{{x}}fn select_y(x:Item,y:Item)->Item{{id(y)}}fn show(x:Item,y:Item){{{expr}.n=42;}}fn test(a:Array<Item>){{show({args});}}"
+                ),
+                code,
+            );
+        }
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;{item}fn show(x:Item,y:Item,m:Map<i64,Item>){{println(x.n);m.insert(0,y);}}fn test(a:Array<Item>,m:Map<i64,Item>){{show({args},m);}}"
+            ),
+            code.map(|_| ErrorCode::E2408),
+        );
+    }
+    for (extra, code) in [("", None), ("x.n=42;", Some(ErrorCode::E0301))] {
+        check_capabilities(
+            &format!(
+                "{item}fn cmp(x:Item,y:Item)->bool{{let z=new Item(1);{extra}x.n<y.n}}fn test(a:Array<Item>){{let c=[a[0],a[1]];c.sort_by(cmp);}}"
+            ),
+            code,
+        );
+    }
+    for extra in ["", "m.insert(0,1);"] {
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;fn show(x:Map<i64,i64>){{let m=Map<i64,i64>::new();{extra}println(x);}}fn test(a:Array<Map<i64,i64>>){{show(a[0]);}}"
+            ),
+            None,
+        );
+    }
+    for stmt in ["println(a[0]);", "show(a[0]);"] {
+        check_capabilities(
+            &format!(
+                "interface I{{fn to_string(self)->String;}}fn show(x:I){{println(x);}}fn test(a:Array<I>){{{stmt}}}"
+            ),
+            Some(ErrorCode::E2408),
+        );
+    }
+}
+
+#[test]
+fn storage_contract_contextual_results() {
+    for body in [
+        "class W{pub v:Array<i64>;}fn run(w:W){w.v=make();}",
+        "fn run(){let rows:Array<Array<i64>>=[[0]];rows[0]=make();}",
+        "class W{pub fn take(self,a:Array<i64>){}}fn run(w:W){w.take(make());}",
+        "class W{pub static fn take(a:Array<i64>){}}fn run(){W::take(make());}",
+        "fn run(){let m=Map<i64,Array<i64>>::new();m.insert(1,make());}",
+        "class W{pub fn run(self)->Array<i64>{make()}}",
+        "class W{pub fn run(self)->Array<i64>{return make();}}",
+        "fn run(){let m:Option<Array<i64>>=Some(make());}",
+        "fn run(){let m:Option<Array<i64>>=Option::Some(make());}",
+    ] {
+        for ty in ["Array<i64>", "Array"] {
+            check_capabilities(
+                &format!("import std::collections::Map;fn make()->{ty}{{[]}}{body}"),
+                None,
+            );
+        }
+    }
+}
+#[test]
+fn storage_contract_declaration_results() {
+    for (body, ty) in [
+        (
+            "class W{pub fn push(self,n:i64)->Array<i64>{[n]}}fn run(w:W){test(w.push(1));}",
+            "i64",
+        ),
+        (
+            "open class W{pub fn rows(self)->Array<i64>{[0]}}class Derived extends W{}fn run(w:Derived){test(w.rows());}",
+            "i64",
+        ),
+        (
+            "enum E{Rows(Array<i64>)}fn run(){test([E::Rows([0])]);}",
+            "E",
+        ),
+        (
+            "enum E{Rows(Array<i64>)}fn run(e:E){match e{E::Rows(x)=>{test(x);}};}",
+            "i64",
+        ),
+        (
+            "enum E<T>{Rows(T)}fn run(e:E<Array<i64>>){match e{E::Rows(x)=>{test(x);}};}",
+            "i64",
+        ),
+        ("fn run(m:FrozenArray<Array<i64>>){test(m[0]);}", "i64"),
+        ("fn run(){for row in [[1]]{test(row);}}", "i64"),
+    ] {
+        for signature in [format!("Array<{ty}>"), "Array".to_owned()] {
+            check_capabilities(
+                &format!("fn test(a:{signature}){{println(a.len());}}{body}"),
+                None,
+            );
+        }
+    }
+}
+
+#[test]
+fn allocation_contract_contexts() {
+    for case in [
+        "class W{pub x:Array<i64>;}fn run(){let w=new W(make());}",
+        "fn run(){let m=Array<Array<i64>>::with_len(2,make());}",
+        "fn run(){let m=[[1]];m.insert(0,make());}",
+        "fn run(){let m=[[1]];m.fill(make());}",
+        "fn run(){let m=[1];let n=m.concat(make());}",
+        "fn run(m:Option<Array<i64>>){m.unwrap_or(make());}",
+        "fn run(m:Result<Array<i64>,String>){m.unwrap_or(make());}",
+        "fn run(){let m:Result<Array<i64>,String>=Ok(make());}",
+        "fn run(){let m:Result<String,Array<i64>>=Err(make());}",
+        "interface W{fn take(self,m:Array<i64>);}fn run(w:W){w.take(make());}",
+    ] {
+        for result in ["Array<i64>", "Array"] {
+            check_capabilities(&format!("fn make()->{result}{{[]}}{case}"), None);
+        }
+    }
+}
+#[test]
+fn allocation_contract_evidence() {
+    for (case, ty) in [
+        (
+            "interface W{fn rows(self)->Array<i64>;}fn run(w:W){test(w.rows());}",
+            "i64",
+        ),
+        (
+            "fn rows<T>(v:T)->Array<i64>{[1]}fn run(){test(rows(0));}",
+            "i64",
+        ),
+        ("fn run(){let f=|v:Array<i64>| {test(v);};f([1]);}", "i64"),
+        ("fn run<T>(v:T,a:Array<i64>){test(a);}", "i64"),
+        (
+            "fn run(){test([Result<i64,String>::Ok(1).unwrap()]);}",
+            "i64",
+        ),
+        (
+            "fn run(v:Result<Array<i64>,String>)->Result<i64,String>{test(v?);Ok(0)}",
+            "i64",
+        ),
+        (
+            "fn run(x:Array){test(x[0][0]);}fn main(){run([[[1]].freeze()]);}",
+            "i64",
+        ),
+        (
+            "fn run(){let a=[1];let b=[a.freeze()];test([b[0][0]]);}",
+            "i64",
+        ),
+        (
+            "fn run(){let m=Map::new();m.insert(1,\"abc\");test([m.get(1).unwrap()]);}",
+            "String",
+        ),
+    ] {
+        for param in [format!("Array<{ty}>"), "Array".into()] {
+            check_capabilities(
+                &format!(
+                    "import std::collections::Map;fn test(a:{param}){{println(a.len());}}{case}"
+                ),
+                None,
+            );
+        }
+    }
+}
+#[test]
+fn allocation_contract_class_order() {
+    for first in [
+        "pub init(self){test([1]);}",
+        "pub static mut n:i64=test([1]);",
+    ] {
+        let src = format!(
+            "fn test(a:Array)->i64{{a.len()}}class C{{{first}pub fn check(self){{test([true]);}}}}"
+        );
+        let ds = errors(&src);
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].code, ErrorCode::E0201, "{ds:?}");
+        assert!(
+            ds[0].message.contains("bool")
+                && ds[0].labels[0].span.start as usize >= src.find("true").unwrap(),
+            "{ds:?}"
+        );
+    }
+}
+
+#[test]
+fn allocation_contract_opaque_and_initialized() {
+    for template in [
+        "fn cp()->Array<Array<Array<i64>>>{let f=||[1];return [[f()]];}fn test(a:Array<i64>){let p=cp();p[0][0]=ROW;p[0][0][0]=42;}",
+        "class W{pub x:Array<Array<i64>>;pub init(self){self.x=[[1]];}}fn test(a:Array<i64>){let w=new W();w.x[0]=ROW;w.x[0][0]=42;}",
+        "class W{pub x:Array<i64>;pub init(self,a:Array<i64>){self.x=ROW;let other=self;other.x[0]=42;}}",
+        "class W{pub x:Array<i64>;pub init(self,a:Array<i64>){self.x=[0];let other=self;other.x=ROW;self.x[0]=42;}}",
+        "class W{pub x:Array<i64>;pub init(self,a:Array<i64>){self.x=ROW;self.go();}pub fn go(self){self.x[0]=42;}}",
+        "class W{pub x:Array<i64>;}fn wrap(a:Array<i64>)->W{let w=new W([1]);w.x=ROW;return w;}fn test(a:Array<i64>){let w=wrap(a);println(w.x);w.x[0]=42;}",
+    ] {
+        for (row, code) in [("[a[0]]", None), ("a", Some(ErrorCode::E0301))] {
+            check_capabilities(&template.replace("ROW", row), code);
+        }
+    }
+}
+#[test]
+fn allocation_contract_external() {
+    for template in [
+        "class Global{pub static mut rows:Array<Array<i64>>=[[1]];}fn get()->Array<Array<i64>>{Global::rows}fn test(a:Array<i64>){get()[0]=ROW;Global::rows[0][0]=42;}",
+        "class Global{pub static mut m:Map<i64,Array<i64>>=Map<i64,Array<i64>>::new();}fn get()->Map<i64,Array<i64>>{Global::m}fn test(a:Array<i64>){get().insert(1,ROW);Global::m.get(1).unwrap()[0]=42;}",
+    ] {
+        for (row, code) in [("[a[0]]", None), ("a", Some(ErrorCode::E2408))] {
+            check_capabilities(
+                &format!(
+                    "import std::collections::Map;{}",
+                    template.replace("ROW", row)
+                ),
+                code,
+            );
+        }
+    }
+    for (receiver, code) in [("new Item(1)", None), ("a[0]", Some(ErrorCode::E2408))] {
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;class Item{{pub n:i64;pub fn escape(self,m:Map<i64,Item>){{m.insert(1,self);}}}}fn test(a:Array<Item>,m:Map<i64,Item>){{{receiver}.escape(m);m.get(1).unwrap().n=42;}}"
+            ),
+            code,
+        );
+    }
+}
+#[test]
+fn allocation_contract_selected_writes() {
+    for path in [
+        "w.id(y)",
+        "W::pass(y)",
+        "[y][0]",
+        "m.get(0).unwrap()",
+        "new W(x,y).y",
+    ] {
+        for (args, code) in [
+            ("a[0],new Item(1)", None),
+            ("new Item(1),a[0]", Some(ErrorCode::E0301)),
+        ] {
+            check_capabilities(
+                &format!(
+                    "import std::collections::Map;class Item{{pub n:i64;}}class W{{pub x:Item;pub y:Item;pub fn id(self,v:Item)->Item{{v}}pub static fn pass(v:Item)->Item{{v}}}}fn show(x:Item,y:Item){{let w=new W(x,y);let m=Map<i64,Item>::new();m.insert(0,y);{path}.n=42;}}fn test(a:Array<Item>){{show({args});}}"
+                ),
+                code,
+            );
+        }
+    }
+    for (field, code) in [("y", None), ("x", Some(ErrorCode::E0301))] {
+        check_capabilities(
+            &format!(
+                "class Item{{pub n:i64;}}class W{{pub x:Item;pub y:Item;}}fn show(w:W){{w.{field}.n=42;}}fn test(a:Array<Item>){{show(new W(a[0],new Item(1)));}}"
+            ),
+            code,
+        );
+    }
+    for stmt in ["m.remove(1);", "m.insert(1,[2]);"] {
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;fn change(m:Map<i64,Array<i64>>){{{stmt}}}fn test(a:Array<i64>){{let m=Map<i64,Array<i64>>::new();m.insert(1,a);change(m);}}"
+            ),
+            None,
+        );
+    }
+}
+#[test]
+fn allocation_contract_local_sort_and_store() {
+    for stmt in ["let m=[1];m[0]=2;", "let m=[1,2];m.sort_by(cmp);"] {
+        let cmp = "fn cmp(i:i64,j:i64)->bool{i<j}";
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;{cmp}fn show(x:Map<i64,i64>){{{stmt}println(x);}}fn test(a:Array<Map<i64,i64>>){{show(a[0]);}}"
+            ),
+            None,
+        );
+        check_capabilities(
+            &format!(
+                "{cmp}fn copy(a:Array<i64>)->Array<Array<i64>>{{{stmt}[[a[0]]]}}fn test(a:Array<i64>){{copy(a)[0][0]=42;}}"
+            ),
+            None,
+        );
+        check_capabilities(
+            &format!(
+                "{cmp}class Item{{pub n:i64;}}fn less(x:Item,y:Item)->bool{{{stmt}x.n<y.n}}fn test(a:Array<Item>){{let c=[a[0],a[1]];c.sort_by(less);}}"
+            ),
+            None,
+        );
+    }
+}
+#[test]
+fn allocation_contract_readers() {
+    check_capabilities(
+        "fn cp(a:Array<Result<i64,String>>)->Array<Array<bool>>{[[a[0].is_err()]]}fn test(a:Array<Result<i64,String>>){cp(a)[0][0]=false;}",
+        None,
+    );
+    for body in [
+        "println(x.entries().len());",
+        "let (k,v)=x.entries()[0];println(k,v);",
+    ] {
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;fn show(x:Map<i64,i64>){{{body}}}fn test(a:Array<Map<i64,i64>>){{show(a[0]);}}"
+            ),
+            None,
+        );
+    }
+    check_capabilities(
+        "import std::collections::Map;fn show(x:Result<Map<i64,i64>,String>){println(x.unwrap_or(Map<i64,i64>::new()));}fn test(a:Array<Result<Map<i64,i64>,String>>){show(a[0]);}",
+        None,
+    );
+    for (row, code) in [("[a[0]]", None), ("a", Some(ErrorCode::E0301))] {
+        for expression in [
+            "let r:Result<Array<i64>,String>=Ok(ROW);r.unwrap_or([0])",
+            "let r:Result<Array<i64>,String>=Err(\"bad\");r.unwrap_or(ROW)",
+            "let m=Map<i64,Array<i64>>::new();m.insert(0,ROW);let (k,v)=m.entries()[0];return v;",
+        ] {
+            check_capabilities(
+                &format!(
+                    "import std::collections::Map;fn cp(a:Array<i64>)->Array<i64>{{{}}}fn test(a:Array<i64>){{cp(a)[0]=42;}}",
+                    expression.replace("ROW", row)
+                ),
+                code,
+            );
+        }
+    }
+}
+#[test]
+fn allocation_contract_replacement() {
+    for (body, borrowed) in [
+        ("println(rows);", false),
+        ("out=[rows[0]];", false),
+        ("out=other;", false),
+        ("out=rows;", true),
+    ] {
+        let src = format!(
+            "fn change(out:&mut Array<i64>,rows:Array<i64>,other:Array<i64>){{{body}}}fn test(a:Array<i64>){{let mut x=[1];change(&mut x,a,[2]);x[0]=42;}}"
+        );
+        let ds = errors(&src);
+        assert_eq!(!ds.is_empty(), borrowed, "{src}: {ds:?}");
+        assert!(ds.iter().all(|d| d.code == ErrorCode::E0301));
+    }
+}
+
+#[test]
+fn allocation_contract_caller_counts() {
+    use crate::{lexer::Lexer, parser::Parser, semantic::array_method_effects::solve};
+    for depth in [16, 64, 256] {
+        let mut code =
+            "import std::collections::Array;fn mixed0(a:Array<i64>)->Array<i64>{[0]}".to_owned();
+        for i in 1..=depth {
+            code.push_str(&format!(
+                "fn mixed{i}(a:Array<i64>)->Array<i64>{{if a.len()==0{{return a;}}mixed{}(a)}}",
+                i - 1
+            ));
+        }
+        let (p, ds) = Parser::new(Lexer::new(&code).tokenize().unwrap()).parse();
+        assert!(ds.is_empty());
+        let facts = solve(&[("", &p)], &HashMap::new());
+        let Item::Function(f) = p.items.last().unwrap() else {
+            panic!()
+        };
+        let summary = facts[&f.span].summary.as_ref().unwrap();
+        for count in [1, 16, 128] {
+            let mut access = Access {
+                active: true,
+                ..Default::default()
+            };
+            let arg = ExprId::fresh();
+            let i = access.node(Key::Value(arg));
+            access.nodes[i].origin = Some(f.span);
+            INSTANTIATED_NODES.set(0);
+            for _ in 0..count {
+                let id = ExprId::fresh();
+                assert!(access.instantiate(summary, &[arg], id));
+                access.require_access(id, f.span, AccessReason::ElementWrite);
+            }
+            assert_eq!(access.solve().len(), 1);
+            println!(
+                "caller_depth={depth} calls={count} instantiated={}",
+                INSTANTIATED_NODES.get()
+            );
+            assert_eq!(INSTANTIATED_NODES.get(), 4 * count);
+        }
+    }
+}
+
+#[test]
+fn constructor_and_closure_static_roots() {
+    for (source, code) in [("Global::rows", Some(ErrorCode::E2408)), ("[[1]]", None)] {
+        check_capabilities(
+            &format!(
+                "class Global{{pub static mut rows:Array<Array<i64>>=[[0]];}}class W{{pub x:Array<Array<i64>>;pub fn set(self){{self.x={source};}}}}fn test(a:Array<i64>){{let w=new W([[0]]);let alias=w;alias.set();w.x[0]=a;Global::rows[0][0]=42;}}"
+            ),
+            code,
+        );
+    }
+    for helper in [
+        "class W{pub x:Array<Array<i64>>;pub init(self){self.x=Global::rows;}}fn get()->Array<Array<i64>>{new W().x}",
+        "class W{pub x:Array<Array<i64>>;pub init(self){self.x=[[0]];let other=self;let v=Global::rows;other.x=v;}}fn get()->Array<Array<i64>>{let w=new W();w.x}",
+        "fn get()->Array<Array<i64>>{let f=||[0];println(f());Global::rows}",
+        "fn get()->Array<Array<i64>>{let f=||Global::rows;f()}",
+        "class W{pub x:Array<Array<i64>>;pub init(self){self.x=[[0]];self.init_rows();}pub fn init_rows(self){self.x=Global::rows;}}fn get()->Array<Array<i64>>{new W().x}",
+        "open class B{pub x:Array<Array<i64>>;pub init(self){self.x=Global::rows;}}class W extends B{pub init(self){super.init();}}fn get()->Array<Array<i64>>{new W().x}",
+        "fn opaque()->Array<Array<i64>>{let f=||{return Global::rows;};f()}fn get()->Array<Array<i64>>{opaque()}",
+        "fn cp()->Array<Array<Array<i64>>>{let f=||Global::rows;return [f()];}fn get()->Array<Array<i64>>{cp()[0]}",
+    ] {
+        for (src, code) in [("Global::rows", Some(ErrorCode::E2408)), ("[[0]]", None)] {
+            check_capabilities(
+                &format!(
+                    "class Global{{pub static mut rows:Array<Array<i64>>=[[1]];}}{}fn test(a:Array<i64>){{get()[0]=a;Global::rows[0][0]=42;}}",
+                    helper.replace("Global::rows", src)
+                ),
+                code,
+            );
+        }
+    }
+    for (src, code) in [
+        ("Global::m", Some(ErrorCode::E2408)),
+        ("Map<i64,Array<i64>>::new()", None),
+    ] {
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;class Global{{pub static mut m:Map<i64,Array<i64>>=Map<i64,Array<i64>>::new();}}class W{{pub x:Map<i64,Array<i64>>;pub init(self){{self.x={src};}}}}fn test(a:Array<i64>){{let w=new W();w.x.insert(1,a);Global::m.get(1).unwrap()[0]=42;}}"
+            ),
+            code,
+        );
+    }
+}
+
+#[test]
+fn constructor_and_closure_shared_children() {
+    for (row, code) in [("[f()[0]]", None), ("f()", Some(ErrorCode::E0301))] {
+        check_capabilities(
+            &format!(
+                "fn cp(m:Array<Array<i64>>)->Array<Array<i64>>{{let f=||m[0];return [{row}];}}fn test(a:Array<i64>){{let m=[a];cp(m)[0][0]=42;}}"
+            ),
+            code,
+        );
+    }
+    for template in [
+        "class W{pub x:Array<Array<i64>>;pub init(self){self.x=Global::rows;}}class Global{pub static mut rows:Array<Array<i64>>=[[1]];}fn test(a:Array<i64>){let w=new W();w.x[0]=ROW;Global::rows[0][0]=42;}",
+        "class W{pub x:Array<i64>;pub init(self,m:Array<Array<i64>>){self.x=m[0];}}fn test(a:Array<i64>){let m=[ROW];let w=new W(m);w.x[0]=42;}",
+        "class W{pub x:Array<Array<i64>>;pub init(self,p:Array<Array<Array<i64>>>){self.x=p[0];}}fn test(a:Array<i64>){let m=[[0]];let w=new W([m]);w.x[0]=ROW;m[0][0]=42;}",
+        "fn make(out:&mut Array<Array<i64>>)->Array<Array<Array<i64>>>{let v=[[0]];out=v;return [v];}fn test(a:Array<i64>){let mut x=[[0]];let y=make(&mut x);y[0][0]=ROW;x[0][0]=42;}",
+        "fn make(out:&mut Array<Array<i64>>)->Array<Array<i64>>{let v=[[0]];out=v;return v;}fn test(a:Array<i64>){let mut x=[[0]];let y=make(&mut x);y[0]=ROW;x[0][0]=42;}",
+        "fn cp(m:Array<Array<Array<i64>>>)->Array<Array<Array<i64>>>{let f=||m[0];return [f()];}fn test(a:Array<i64>){let m=[[1]];let p=cp([m]);p[0][0]=ROW;m[0][0]=42;}",
+    ] {
+        check_capabilities(&template.replace("ROW", "[a[0]]"), None);
+        let ds = errors(&template.replace("ROW", "a"));
+        let expected = if template.contains("Global") {
+            vec![ErrorCode::E2408]
+        } else if template.contains("&mut") {
+            vec![ErrorCode::E0301, ErrorCode::E0301]
+        } else {
+            vec![ErrorCode::E0301]
+        };
+        assert_eq!(
+            ds.iter().map(|d| d.code).collect::<Vec<_>>(),
+            expected,
+            "{template}: {ds:?}"
+        );
+    }
+    for body in [
+        "let f=||m[0];return [f()];",
+        "let f=||0;println(f());return [m[0]];",
+        "let f=||[0];return [true ? m[0] : f()];",
+        "let f=||[0];return [m[0],f()];",
+    ] {
+        for (src, code) in [("[a[0]]", None), ("a", Some(ErrorCode::E0301))] {
+            check_capabilities(
+                &format!(
+                    "fn cp(m:Array<Array<i64>>)->Array<Array<i64>>{{{body}}}fn test(a:Array<i64>){{let m=[{src}];cp(m)[0][0]=42;}}"
+                ),
+                code,
+            );
+        }
+    }
+    for src in ["[t[0]]", "[1]"] {
+        check_capabilities(
+            &format!(
+                "class W{{pub x:Array<i64>;pub y:Array<i64>;pub init(self,t:Array<i64>){{self.x={src};self.y=t;}}}}fn test(a:Array<i64>){{let w=new W(a);w.x[0]=42;}}"
+            ),
+            None,
+        );
+    }
+}
+
+#[test]
+fn projected_callee_effects_and_witnesses() {
+    let decl = "import std::collections::Map;class Item{pub n:i64;}class W{pub x:Item;pub y:Item;}";
+    for body in [
+        "fn relay(w:W){write(w.y);}",
+        "fn pick(w:W)->Item{w.y}fn relay(w:W){write(pick(w));}",
+        "fn relay(w:W){let m=Map<i64,Item>::new();m.insert(0,w.y);write(m.get(0).unwrap());}",
+        "fn cmp(p:W,q:W)->bool{p.y.n=42;p.y.n<q.y.n}fn relay(w:W){let list=[w,w];list.sort_by(cmp);}",
+    ] {
+        for (args, code) in [
+            ("a[0],new Item(1)", None),
+            ("new Item(1),a[0]", Some(ErrorCode::E0301)),
+        ] {
+            check_capabilities(
+                &format!(
+                    "{decl}fn write(t:Item){{t.n=42;}}{body}fn test(a:Array<Item>){{relay(new W({args}));}}"
+                ),
+                code,
+            );
+        }
+    }
+    for (field, code) in [("x", Some(ErrorCode::E2408)), ("y", None)] {
+        check_capabilities(
+            &format!(
+                "{decl}fn put(m:Map<i64,Item>,w:W){{m.insert(1,w.{field});}}fn test(a:Array<Item>){{let m=Map<i64,Item>::new();put(m,new W(a[0],new Item(1)));m.get(1).unwrap().n=42;}}"
+            ),
+            (field == "x").then_some(ErrorCode::E0301),
+        );
+        // A local installation keeps the alias. Only an external
+        // destination exposes the value at the setter call itself.
+        check_capabilities(
+            &format!(
+                "{decl}fn edit(i:Item){{i.n=42;}}fn put(m:Map<i64,Item>,w:W){{m.insert(1,w.{field});}}fn test(a:Array<Item>,m:Map<i64,Item>){{put(m,new W(a[0],new Item(1)));}}"
+            ),
+            code,
+        );
+        for op in [
+            "push(1)",
+            "fill(1)",
+            "swap(0,0)",
+            "sort()",
+            "pop()",
+            "sort_by(cmp)",
+        ] {
+            check_capabilities(
+                &format!(
+                    "class W{{pub x:Array<i64>;pub y:Array<i64>;}}fn cmp(a:i64,b:i64)->bool{{a<b}}fn edit(w:W){{w.{field}.{op};}}fn test(a:Array<i64>){{edit(new W(a,[1]));}}"
+                ),
+                code,
+            );
+        }
+    }
+    let src = "class Item{pub n:i64;pub k:i64;}class W{pub x:Item;pub y:Item;}fn edit(w:W){w.y.n=4;w.x.k=42;}fn test(a:Array<Item>){edit(new W(a[0],new Item(2,3)));}";
+    let ds = errors(src);
+    assert_eq!(ds.len(), 1);
+    assert!(
+        ds[0].labels.iter().any(|l| l.span.start
+            == "import std::collections::Array; ".len() + src.find("k=42;").unwrap()
+            && l.message == "field `k` is written here"),
+        "{ds:?}"
+    );
+}
+
+#[test]
+fn forwarded_readers_keep_independent_storage() {
+    check_capabilities(
+        "fn ignore(out:&mut Array<i64>,a:Array<i64>){println(a);}fn relay(out:&mut Array<i64>,a:Array<i64>){ignore(&mut out,a);}fn test(a:Array<i64>){let mut x=[1];relay(&mut x,a);x[0]=42;}",
+        None,
+    );
+    assert!(errors("fn set(out:&mut Array<i64>,a:Array<i64>){out=a;}fn relay(out:&mut Array<i64>,a:Array<i64>){set(&mut out,a);}fn test(a:Array<i64>){let mut x=[1];relay(&mut x,a);x[0]=42;}").iter().any(|d|d.code==ErrorCode::E0301));
+    check_capabilities(
+        "class Item{pub n:i64;}fn show(x:Item){let c=[x,new Item(2)];c.sort_by(|u:Item,v:Item|u.n<v.n);}fn test(a:Array<Item>){show(a[0]);}fn change(i:Item){i.n=42;}",
+        None,
+    );
+}
+
+#[test]
+fn inferred_contexts_propagate_through_producers() {
+    for body in [
+        "class W{pub x:Array<i64>;pub init(self,v:Array<i64>){self.x=v;}}fn run(){let w=new W(make());}",
+        "class W{pub static mut x:Array<i64>=make();}",
+        "class W{pub static mut x:Array<i64>=[1];}fn run(){W::x=make();}",
+        "fn run(){let f=||->Array<i64>{return make();};println(f());}",
+        "fn run(){let a=make();a[0]=1;println(a);}",
+        "fn run(){let a=[1];println(a.content_equals(make()));}",
+    ] {
+        for ty in ["Array", "Array<i64>"] {
+            check_capabilities(&format!("fn make()->{ty}{{[]}}{body}"), None);
+        }
+    }
+    for (ty, body) in [
+        (
+            "i64",
+            "class W{pub static mut x:Array<i64>=[1];}fn run(){test(W::x);}",
+        ),
+        (
+            "i64",
+            "fn id<T>(x:T)->T{x}fn run(){test(id<Array<i64>>([1]));}",
+        ),
+        (
+            "i64",
+            "fn cp()->Array<i64>{[1]}fn run(){let f=cp;test(f());}",
+        ),
+        (
+            "i64",
+            "fn run(){let f=|x:i64|->Array<i64>{[x]};test(f(1));}",
+        ),
+        (
+            "Map<i64,String>",
+            "fn run(){let x=Map::new();x.insert(1,\"hi\");test([x]);}",
+        ),
+        (
+            "String",
+            "fn run(){let x=Map::new();x.insert(1,\"hi\");let m=[x];test([m[0].get(1).unwrap()]);}",
+        ),
+        (
+            "String",
+            "fn nested(m:Array){test([m[0].get(1).unwrap()]);}fn run(){let x=Map::new();x.insert(1,\"hi\");nested([x]);}",
+        ),
+        (
+            "i64",
+            "fn run(){let x=Map::new();x.insert(1,\"hi\");test([x.entries().len()]);}",
+        ),
+    ] {
+        for sig in ["Array".to_string(), format!("Array<{ty}>")] {
+            check_capabilities(
+                &format!(
+                    "import std::collections::Map;fn test(a:{sig}){{println(a.len());}}{body}"
+                ),
+                None,
+            );
+        }
+    }
+    check_capabilities("fn make()->Array{[]}fn run()->i64{make()[0][0]}", None);
+}
+
+#[test]
+fn call_storage_setters_preserve_selected_aliases() {
+    for set in ["set(w,v)", "w.set(v)", "relay(v,w)"] {
+        for (src, expected) in [("a", vec![ErrorCode::E0301]), ("[a[0]]", vec![])] {
+            let ds = errors(&format!(
+                "class V{{pub row:Array<i64>;}}class W{{pub x:V;pub fn set(self,v:V){{self.x=v;}}}}fn set(w:W,v:V){{w.x=v;}}fn relay(v:V,w:W){{set(w,v);}}fn test(a:Array<i64>){{let w=new W(new V([1]));let v=new V([2]);{set};w.x.row={src};v.row[0]=42;}}"
+            ));
+            assert_eq!(
+                ds.iter().map(|d| d.code).collect::<Vec<_>>(),
+                expected,
+                "{set}: {ds:?}"
+            );
+        }
+    }
+    for order in ["w.x=[[1]];w.y=G::rows;", "w.y=G::rows;w.x=[[1]];"] {
+        for (field, code) in [("x", None), ("y", Some(ErrorCode::E2408))] {
+            check_capabilities(
+                &format!(
+                    "class G{{pub static mut rows:Array<Array<i64>>=[[0]];}}class W{{pub x:Array<Array<i64>>;pub y:Array<Array<i64>>;}}fn set(w:W){{{order}}}fn test(a:Array<i64>){{let w=new W([[0]],[[0]]);set(w);w.{field}[0]=a;G::rows[0][0]=42;}}"
+                ),
+                code,
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_stable_getters_and_lexical_bindings() {
+    for bind in ["let f=get;", "let h=get;let f=h;"] {
+        for (src, code) in [("G::rows", Some(ErrorCode::E2408)), ("[[0]]", None)] {
+            for call in ["cp()", "f()"] {
+                check_capabilities(
+                    &format!(
+                        "class G{{pub static mut rows:Array<Array<i64>>=[[0]];}}fn get()->Array<Array<i64>>{{{src}}}fn cp()->Array<Array<i64>>{{{bind}return f();}}fn test(a:Array<i64>){{{bind}{call}[0]=a;G::rows[0][0]=42;}}"
+                    ),
+                    code,
+                );
+            }
+        }
+    }
+    for (body, code) in [
+        ("println(x);if true {let println=1;}", None),
+        ("if true {let println=1;}println(x);", None),
+        ("let println=write;println(x);", Some(ErrorCode::E0301)),
+    ] {
+        check_capabilities(
+            &format!(
+                "import std::collections::Map;fn write(x:Map<i64,i64>){{x.insert(1,1);}}fn show(x:Map<i64,i64>){{{body}}}fn test(a:Array<Map<i64,i64>>){{show(a[0]);}}"
+            ),
+            code,
+        );
+    }
+}
+
+#[test]
+fn call_storage_construction_and_forwarded_store() {
+    check_capabilities(
+        "class Item{pub n:i64;pub init(self,n:i64){self.n=n;}}fn cp(x:Item)->Item{new Item(x.n)}fn test(a:Array<Item>){cp(a[0]).n=42;}",
+        None,
+    );
+    check_capabilities(
+        "class Item{pub n:i64;}class W{pub x:Item;pub init(self,x:Item){self.x=x;}}fn cp(x:Item)->W{new W(x)}fn test(a:Array<Item>){cp(a[0]).x.n=42;}",
+        Some(ErrorCode::E0301),
+    );
+    for (field, code) in [("y", None), ("x", Some(ErrorCode::E2408))] {
+        for call in ["put(m,w)", "relay(m,w)", "outer(m,new Outer(w))"] {
+            check_capabilities(
+                &format!(
+                    "import std::collections::Map;class Item{{pub n:i64;pub fn touch(self){{self.n=42;}}}}class W{{pub x:Item;pub y:Item;}}class Outer{{pub pair:W;}}fn put(m:Map<i64,Item>,w:W){{m.insert(1,w.{field});}}fn relay(m:Map<i64,Item>,w:W){{put(m,w);}}fn outer(m:Map<i64,Item>,o:Outer){{relay(m,o.pair);}}fn test(a:Array<Item>,m:Map<i64,Item>){{let w=new W(a[0],new Item(1));{call};}}"
+                ),
+                code,
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_distinct_invocations_and_outputs() {
+    for (body, code) in [("[[1]]", None), ("shared", Some(ErrorCode::E0301))] {
+        check_capabilities(
+            &format!(
+                "fn test(a:Array<i64>){{let shared=[[1]];let f=||{body};let m=f();let n=f();m[0]=a;n[0][0]=42;}}"
+            ),
+            code,
+        );
+        check_capabilities(
+            &format!(
+                "class Pair{{pub x:Array<Array<i64>>;pub y:Array<Array<i64>>;}}fn both()->Pair{{let shared=[[1]];let f=||{body};new Pair(f(),f())}}fn test(a:Array<i64>){{let p=both();p.x[0]=a;p.y[0][0]=42;}}"
+            ),
+            code,
+        );
+    }
+    for (body, count) in [
+        ("l=make();return make();", 0),
+        ("let v=make();l=v;return v;", 2),
+    ] {
+        let ds = errors(&format!(
+            "fn make()->Array<Array<i64>>{{[[0]]}}fn both(l:&mut Array<Array<i64>>)->Array<Array<i64>>{{{body}}}fn test(a:Array<i64>){{let mut l=[[0]];let r=both(&mut l);r[0]=a;l[0][0]=42;}}"
+        ));
+        assert_eq!(
+            ds.iter().map(|e| e.code).collect::<Vec<_>>(),
+            vec![ErrorCode::E0301; count],
+            "{body}: {ds:?}"
+        );
+    }
+}
+
+#[test]
+fn call_storage_inference_matches_explicit_signatures() {
+    for (arg, ty) in [
+        ("[Option::Some([1])]", "Option<c::Array<i64>>"),
+        (
+            "[Option::Some(c::Map<i64,i64>::new())]",
+            "Option<c::Map<i64,i64>>",
+        ),
+    ] {
+        for suffix in [String::new(), format!("<{ty}>")] {
+            let src = format!(
+                "import std::collections as c;fn t(a:c::Array{suffix}){{println(a.len());}}fn main(){{t({arg});}}"
+            );
+            let ds = check_imports(&src);
+            assert!(ds.is_empty(), "{src}: {ds:?}");
+        }
+    }
+    for (body, ty) in [
+        (
+            "let m=c::Map::new();m.insert(1,[1]);t([Some(m)]);",
+            "Option<c::Map<i64,c::Array<i64>>>",
+        ),
+        (
+            "let m=[[1]];t([Some(m.freeze())]);",
+            "Option<FrozenArray<c::Array<i64>>>",
+        ),
+        (
+            "t([Some(Some([[1]]))]);",
+            "Option<Option<c::Array<c::Array<i64>>>>",
+        ),
+    ] {
+        for suffix in [String::new(), format!("<{ty}>")] {
+            let src = format!(
+                "import std::collections as c;fn t(a:c::Array{suffix}){{println(a.len());}}fn main(){{{body}}}"
+            );
+            let ds = check_imports(&src);
+            assert!(ds.is_empty(), "{src}: {ds:?}");
+        }
+    }
+    for body in [
+        r#"t([true ? panic("a") : 1]);"#,
+        r#"t([match true{true=>panic("a"),false=>1}]);"#,
+        r#"t([true ? 1 : panic("a")]);"#,
+        "let f=t;f([1]);",
+        "let f=t;let g=f;g([1]);",
+        "let f=||[1];t(f());",
+    ] {
+        for suffix in ["", "<i64>"] {
+            check_capabilities(
+                &format!("fn t(a:Array{suffix}){{println(a);}}fn main(){{{body}}}"),
+                None,
+            );
+        }
+    }
+    check_capabilities(
+        "fn t(a:Array){println(a);}fn main(){let f=t;f([1]);f([true]);}",
+        Some(ErrorCode::E0201),
+    );
+    let ambiguous = errors("fn t(a:Array){}fn main(){let f=||[];t(f());}");
+    assert!(
+        !ambiguous.is_empty() && ambiguous.iter().all(|d| d.code == ErrorCode::E1001),
+        "{ambiguous:?}"
+    );
+}
+
+#[test]
+fn call_storage_checked_at_the_selected_destination() {
+    for call in ["set(w,v)", "relay(w,v)"] {
+        for (target, code) in [
+            ("new W(new V([0]))", None),
+            ("external", Some(ErrorCode::E2408)),
+        ] {
+            check_capabilities(
+                &format!(
+                    "class V{{pub row:Array<i64>;}}class W{{pub x:V;}}fn set(w:W,v:V){{w.x=v;}}fn relay(w:W,v:V){{set(w,v);}}fn test(a:Array<i64>,external:W){{let w={target};let v=new V(a);{call};println(w.x.row);}}"
+                ),
+                code,
+            );
+        }
+    }
+    for call in ["put(w)", "relay(w)"] {
+        for (field, code) in [("x", None), ("y", Some(ErrorCode::E2408))] {
+            check_capabilities(
+                &format!(
+                    "class G{{pub static mut r:Array<i64>=[1];}}class W{{pub x:Array<i64>;pub y:Array<i64>;}}fn put(w:W){{G::r=w.{field};}}fn relay(w:W){{put(w);}}fn test(a:Array<i64>){{let w=new W([0],a);{call};}}"
+                ),
+                code,
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_reordered_setter_preserves_shared_sites() {
+    for call in ["set(w,new Z(0))", "normal(w,new Z(0))", "both(new Z(0),w)"] {
+        for (other, code) in [("v", Some(ErrorCode::E0301)), ("new V(r,[0])", None)] {
+            check_capabilities(&format!(
+                "class Z{{pub n:i64;}}class V{{pub z:Z;pub row:Array<i64>;}}class W{{pub x:V;pub y:V;}}
+                fn set(w:W,r:Z){{let v=new V(r,[0]);w.x=v;w.y={other};}}
+                fn normal(w:W,r:Z){{set(w,r);}}fn both(r:Z,w:W){{set(w,r);}}
+                fn test(a:Array<i64>){{let w=new W(new V(new Z(0),[1]),new V(new Z(0),[2]));{call};w.x.row=a;w.y.row[0]=42;}}"
+            ),code);
+        }
+    }
+}
+
+#[test]
+fn call_storage_forwarded_allocations_are_per_call() {
+    for call in [
+        "set(w);let v=set(b);",
+        "let v=both(w,b);",
+        "let v=relay(b,w);",
+    ] {
+        for (access, code) in [("b.x", None), ("v", None), ("w.x", Some(ErrorCode::E0301))] {
+            check_capabilities(&format!(
+                "class V{{pub row:Array<i64>;}}class W{{pub x:V;}}
+                 fn set(w:W)->V{{let v=new V([0]);w.x=v;return v;}}
+                 fn both(w:W,b:W)->V{{set(w);return set(b);}}fn relay(b:W,w:W)->V{{both(w,b)}}
+                 fn test(a:Array<i64>){{let w=new W(new V([0]));let b=new W(new V([0]));{call}w.x.row=a;{access}.row[0]=42;}}"
+            ),code);
+        }
+    }
+    for (call, code) in [
+        ("both(w,b)", None),
+        ("both(w,w)", None),
+        ("both(w,b);w.x=b.x", Some(ErrorCode::E0301)),
+    ] {
+        check_capabilities(
+            &format!(
+                "class V{{pub row:Array<i64>;}}class W{{pub x:V;}}fn set(w:W){{w.x=new V([0]);}}fn both(w:W,b:W){{set(w);set(b);}}fn test(a:Array<i64>){{let w=new W(new V([0]));let b=new W(new V([0]));{call};w.x.row=a;b.x.row[0]=42;}}"
+            ),
+            code,
+        );
+    }
+    check_capabilities(
+        "class V{pub row:Array<i64>;}class W{pub x:V;}fn set(w:W)->V{let v=new V([0]);w.x=v;return v;}fn relay(w:W)->V{set(w)}fn test(a:Array<i64>){let w=new W(new V([0]));let v=relay(w);w.x.row=a;v.row[0]=42;}",
+        Some(ErrorCode::E0301),
+    );
+}
+
+#[test]
+fn call_storage_setter_output_tracks_last_definite_store() {
+    for (body, code) in [
+        ("set(w);return set(w);", Some(ErrorCode::E0301)),
+        ("let v=set(w);set(w);return v;", None),
+        (
+            "let v=set(w);if false {set(w);}return v;",
+            Some(ErrorCode::E0301),
+        ),
+        ("if true {set(w);}return set(w);", Some(ErrorCode::E0301)),
+    ] {
+        check_capabilities(&format!(
+            "class V{{pub row:Array<i64>;}}class W{{pub x:V;}}
+            fn set(w:W)->V{{let v=new V([0]);w.x=v;return v;}}
+            fn both(w:W)->V{{{body}}}fn test(a:Array<i64>){{let w=new W(new V([0]));let v=both(w);w.x.row=a;v.row[0]=42;}}"
+        ), code);
+    }
+}
+
+#[test]
+fn call_storage_closure_display_uses_resolved_effects() {
+    for (effect, code) in [("", None), ("self.n=2;", Some(ErrorCode::E0301))] {
+        check_capabilities(
+            &format!(
+                "class Item{{pub n:i64;pub fn to_string(self)->String{{{effect} \"s\"}}}}
+            fn show(x:Item){{let f=|v:Item|v;println(f(x));}}fn test(a:Array<Item>){{show(a[0]);}}"
+            ),
+            code,
+        );
+    }
+}
+
+#[test]
+fn call_storage_expression_lambda_joins_early_returns() {
+    for (target, code) in [("x", Some(ErrorCode::E0301)), ("y", None)] {
+        check_capabilities(
+            &format!(
+                "class W{{pub n:i64;}}fn test(a:Array<W>){{let x=a[0];let y=new W(0);let f=|i:i64|[[i]];let g=|i:i64|match true{{true=>{{{target}.n=1;return f(i);}},false=>f(i)}};println(g(1).len());}}"
+            ),
+            code,
+        );
+    }
+    for rhs in ["true", "{return true;}"] {
+        check_capabilities(
+            &format!("fn main(){{let f=||match true{{true=>{{return [1];}},false=>{rhs}}};}}"),
+            Some(ErrorCode::E0201),
+        );
+    }
+}
+
+#[test]
+fn call_storage_closure_exits_and_captures() {
+    for (lambda, call) in [
+        ("||ROW", "f()"),
+        ("||{return ROW;}", "f()"),
+        ("|i:i64| ROW", "f(1)"),
+        ("|i:i64|{if i>0{return ROW;}return [[0]];}", "f(1)"),
+        ("|i:i64|match i>0{true=>{return ROW;},false=>[[0]]}", "f(1)"),
+        (
+            "|i:i64|match i>0{true=>{return ROW;},false=>{return [[0]];}}",
+            "f(1)",
+        ),
+    ] {
+        for (row, code) in [
+            (if call == "f()" { "[[1]]" } else { "[[i]]" }, None),
+            ("shared", Some(ErrorCode::E0301)),
+        ] {
+            let init = format!("let shared=[[1]];let f={};", lambda.replace("ROW", row));
+            for (extra, invoke) in [
+                (String::new(), call),
+                (format!("let g=||{call};"), "g()"),
+                (format!("let g=||{{let r={call};return r;}};"), "g()"),
+            ] {
+                check_capabilities(
+                    &format!(
+                        "fn test(a:Array<i64>){{{init}{extra}let m={invoke};let n={invoke};m[0]=a;n[0][0]=42;}}"
+                    ),
+                    code,
+                );
+                check_capabilities(
+                    &format!(
+                        "class W{{pub x:Array<Array<i64>>;pub y:Array<Array<i64>>;}}fn make()->W{{{init}{extra}return new W({invoke},{invoke});}}fn test(a:Array<i64>){{let w=make();w.x[0]=a;w.y[0][0]=42;}}"
+                    ),
+                    code,
+                );
+            }
+        }
+    }
+    for (arg, code) in [("a", Some(ErrorCode::E0301)), ("[a[0]]", None)] {
+        check_capabilities(
+            &format!("fn test(a:Array<i64>){{let f=|v:Array<i64>|{{return v;}};f({arg})[0]=42;}}"),
+            code,
+        );
+    }
+}
+
+#[test]
+fn call_storage_block_inference_scopes_returns() {
+    for body in [
+        "return [1];",
+        "[1]",
+        "let h=||{return [false];};return [1];",
+        "if true{return [1];}return [2];",
+        "let h=||{return [1];};h()",
+    ] {
+        for suffix in ["", "<i64>"] {
+            check_capabilities(
+                &format!(
+                    "fn t(a:Array{suffix}){{println(a);}}fn main(){{let f=||{{{body}}};t(f());}}"
+                ),
+                None,
+            );
+        }
+    }
+    check_capabilities(
+        "fn make()->Array{let f=||{return [false];};return [1];}fn main(){let a:Array<i64>=make();}",
+        None,
+    );
+    check_capabilities(
+        "fn t(a:Array){println(a);}fn main(){let f=||{return [1];};t(f());t([false]);}",
+        Some(ErrorCode::E0201),
+    );
+}
+
+#[test]
+fn call_storage_closure_diamonds_share_templates() {
+    use crate::semantic::array_method_effects::returns::CLOSURE_NODES;
+    for (params, base, arg, first, second, code) in [
+        ("", "[[1]]", "", "", "", None),
+        ("i:i64", "[[i]]", "i", "1", "2", None),
+        ("i:i64", "shared", "i", "1", "2", Some(ErrorCode::E0301)),
+    ] {
+        for depth in [4, 16, 64] {
+            let mut src =
+                format!("fn test(a:Array<i64>){{let shared=[[0]];let generate0=|{params}|{base};");
+            for i in 1..=depth {
+                let prev = i - 1;
+                src.push_str(&format!(
+                "let generate{i}=|{params}|true ? generate{prev}({arg}) : generate{prev}({arg});"
+            ));
+            }
+            src.push_str(&format!(
+            "let m=generate{depth}({first});let n=generate{depth}({second});m[0]=a;n[0][0]=42;}}"
+        ));
+            CLOSURE_COPIES.set(0);
+            CLOSURE_NODES.set(0);
+            check_capabilities(&src, code);
+            let (caller, solver) = (CLOSURE_COPIES.get(), CLOSURE_NODES.get());
+            println!(
+                "closure_depth={depth} caller_nodes={caller} solver_nodes={solver} base={base}"
+            );
+            if base == "shared" {
+                assert_eq!(caller, 0, "captured alias needs no copied nodes");
+            } else {
+                assert!((1..=32 * (depth + 1)).contains(&caller));
+            }
+            assert!((1..=64 * (depth + 1)).contains(&solver));
+        }
+    }
+}
+
+#[test]
+fn call_storage_overlapping_destinations_preserve_each_invocation() {
+    for (body, left, right, code) in [
+        ("set(w,b);set(w,c);", "w", "c", Some(ErrorCode::E0301)),
+        ("set(w,b);set(w,c);", "w", "b", None),
+        ("if flag {set(w,b);}set(w,c);", "w", "b", None),
+        (
+            "if flag {set(w,b);}set(w,c);",
+            "w",
+            "c",
+            Some(ErrorCode::E0301),
+        ),
+        ("set(w,b);set(w,c);", "b", "c", None),
+        (
+            "set(w,b);if flag {set(w,c);}",
+            "w",
+            "c",
+            Some(ErrorCode::E0301),
+        ),
+        (
+            "set(w,b);if flag {set(w,c);}",
+            "w",
+            "b",
+            Some(ErrorCode::E0301),
+        ),
+        ("set(w,b);if flag {set(w,c);}", "b", "c", None),
+        (
+            "if flag {set(w,b);}else {set(w,c);}",
+            "w",
+            "c",
+            Some(ErrorCode::E0301),
+        ),
+        (
+            "if flag {set(w,b);}else {set(w,c);}",
+            "w",
+            "b",
+            Some(ErrorCode::E0301),
+        ),
+    ] {
+        for call in ["both(w,b,c,true)", "relay(c,b,w)"] {
+            check_capabilities(&format!("class V{{pub row:Array<i64>;}}class W{{pub x:V;}}
+            fn set(w:W,b:W){{let v=new V([0]);w.x=v;b.x=v;}}
+            fn both(w:W,b:W,c:W,flag:bool){{{body}}}fn relay(c:W,b:W,w:W){{both(w,b,c,true);}}
+            fn test(a:Array<i64>){{let w=new W(new V([0]));let b=new W(new V([0]));let c=new W(new V([0]));{call};{left}.x.row=a;{right}.x.row[0]=42;}}"),code);
+        }
+    }
+}
+
+#[test]
+fn call_storage_separate_and_shared_return_roots() {
+    for (ty, result, path, code) in [
+        ("V", "new V([0])", "r", None),
+        ("V", "v", "r", Some(ErrorCode::E0301)),
+        ("Array<V>", "[new V([0])]", "r[0]", None),
+        ("Array<V>", "[v]", "r[0]", Some(ErrorCode::E0301)),
+        ("Pair", "new Pair(v,new V([0]))", "r.y", None),
+        (
+            "Pair",
+            "new Pair(v,new V([0]))",
+            "r.x",
+            Some(ErrorCode::E0301),
+        ),
+    ] {
+        for name in ["set", "both", "relay"] {
+            check_capabilities(&format!("class V{{pub row:Array<i64>;}}class W{{pub x:V;}}class Pair{{pub x:V;pub y:V;}}
+                fn set(w:W)->{ty}{{let v=new V([0]);w.x=v;return {result};}}fn both(w:W)->{ty}{{set(w)}}fn relay(w:W)->{ty}{{both(w)}}
+                fn test(a:Array<i64>){{let w=new W(new V([0]));let r={name}(w);w.x.row=a;{path}.row[0]=42;}}"), code);
+        }
+    }
+}
+
+#[test]
+fn call_storage_closure_parameter_constraints_follow_aliases() {
+    for ty in ["Array", "Array<i64>"] {
+        for body in ["v.len()", "v", "{return v.len();}"] {
+            for call in ["f", "h"] {
+                check_capabilities(
+                    &format!(
+                        "fn make()->{ty}{{[]}}fn main(){{let f=|v:Array<i64>|{body};let g=f;let h=g;println({call}(make()));}}"
+                    ),
+                    None,
+                );
+            }
+        }
+        check_capabilities(
+            &format!(
+                "fn make()->{ty}{{[]}}fn main(){{let f=|i:i64,v:Array<i64>|i+v.len();println(f(1,make()));}}"
+            ),
+            None,
+        );
+    }
+    check_capabilities(
+        "fn make()->Array{[]}fn main(){let f=|v:Array<i64>|v.len();println(f([1]));}",
+        Some(ErrorCode::E1001),
+    );
+    check_capabilities(
+        "fn make()->Array{[]}fn main(){let f=|v:Array<i64>|v.len();let g=|v:Array<bool>|v.len();println(f(make()),g(make()));}",
+        Some(ErrorCode::E0201),
+    );
+}
+
+const FIELD_PAIR: &str = "class V{pub row:Array<i64>;}class W{pub x:V;}";
+const FIELD_SET: &str = "fn set(w:W,b:W){let v=new V([0]);w.x=v;b.x=v;}";
+const FIELD_ARGS: &str = "let w=new W(new V([0]));let b=new W(new V([0]));let c=new W(new V([0]));let d=new W(new V([0]));";
+
+#[test]
+fn call_storage_saved_reads_bind_before_replacement() {
+    for (body, shared) in [
+        ("let v=w.x;set(w,d);c.x=v;", "b"),
+        ("c.x=w.x;set(w,d);", "b"),
+        ("set(w,d);let v=w.x;c.x=v;", "d"),
+        ("let alias=w;let v=alias.x;set(w,d);c.x=v;", "b"),
+        ("if flag {set(w,d);}else{set(w,d);}c.x=w.x;", "d"),
+        ("if flag {set(w,d);}c.x=w.x;", "bd"),
+        ("while flag {set(w,d);}c.x=w.x;", "bd"),
+        ("let v=w.x;w.x=d.x;c.x=v;", "b"),
+        ("let v=w.x;set(w,b);c.x=v;", ""),
+        ("if flag {c.x=w.x;return;}set(w,d);c.x=w.x;", "bd"),
+    ] {
+        for arg in ["b", "d"] {
+            let code = shared.contains(arg).then_some(ErrorCode::E0301);
+            let src=format!("{FIELD_PAIR}{FIELD_SET}fn both(w:W,b:W,c:W,d:W,flag:bool){{set(w,b);{body}}}
+                fn test(a:Array<i64>){{{FIELD_ARGS}both(w,b,c,d,true);{arg}.x.row=a;c.x.row[0]=42;}}");
+            check_capabilities(&src, code);
+            if !body.contains("return;") {
+                check_capabilities(
+                    &format!(
+                        "{FIELD_PAIR}{FIELD_SET}fn test(a:Array<i64>,flag:bool){{{FIELD_ARGS}set(w,b);{body}{arg}.x.row=a;c.x.row[0]=42;}}"
+                    ),
+                    code,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_saved_values_cross_call_boundaries() {
+    for (helper, call, alias) in [
+        (
+            "fn save(w:W,b:W,d:W)->V{set(w,b);let v=w.x;set(w,d);return v;}",
+            "c.x=save(w,b,d);",
+            "b",
+        ),
+        (
+            "fn save(w:W,b:W,d:W)->V{set(w,b);set(w,d);return w.x;}",
+            "c.x=save(w,b,d);",
+            "d",
+        ),
+        (
+            "fn save(w:W,b:W,r:W,d:W,c:W){set(w,b);let v=r.x;set(w,d);c.x=v;}",
+            "save(w,b,w,d,c);",
+            "b",
+        ),
+        (
+            "fn save(w:W,b:W,r:W,d:W,c:W){set(w,b);let v=r.x;set(w,d);c.x=v;}",
+            "save(w,b,c,d,c);",
+            "",
+        ),
+        (
+            "fn save(v:V,c:W){c.x=v;}",
+            "set(w,b);save(w.x,c);set(w,d);",
+            "b",
+        ),
+    ] {
+        for arg in ["b", "d"] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}{FIELD_SET}{helper}fn test(a:Array<i64>){{{FIELD_ARGS}{call}{arg}.x.row=a;c.x.row[0]=42;}}"
+                ),
+                (arg == alias).then_some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_comparator_installs_element_aliases() {
+    for (body, code) in [
+        ("l.x=r.x;return false;", Some(ErrorCode::E0301)),
+        ("set(l,r);return false;", Some(ErrorCode::E0301)),
+        ("return l.x.row[0]<r.x.row[0];", None),
+        ("return false;", None),
+    ] {
+        for arg in ["cmp".into(), "g".into(), format!("|l:W,r:W|{{{body}}}")] {
+            check_capabilities(&format!("{FIELD_PAIR}{FIELD_SET}fn cmp(l:W,r:W)->bool{{{body}}}
+                fn test(a:Array<i64>){{{FIELD_ARGS}let f=cmp;let g=f;let m=[w,b];m.sort_by({arg});w.x.row=a;b.x.row[0]=42;}}"),code);
+        }
+    }
+}
+
+#[test]
+fn call_storage_declared_function_types_supply_evidence() {
+    for body in [
+        "let f:fn(Array<i64>)->i64=|v|v.len();println(f(make()));",
+        "let f:fn(Array<i64>)->i64=|v|v.len();let g=f;let h=g;println(h(make()));",
+        "let f:fn(Array<i64>)->i64=|v|v.len();println(f(Option::Some(make()).unwrap()));",
+        "let mut f:fn(Array<i64>)->i64=|v|v.len();println(f(make()));",
+        "let f:fn(Array<Array<i64>>)->i64=|v|v.len();println(f([make()]));",
+        "let f:fn(Array<i64>)->i64=|v|v.len();println(f(true ? make() : [1]));",
+        "let f:fn(i64,Array<i64>)->i64=|n,v|v.len()+n;println(f(1,make()));",
+        "let f:fn()->Array<i64>=||make();println(f());",
+        "let f:fn()->Array<i64>=||{return make();};println(f());",
+        "let x:Array<i64>=make().slice(0,0);println(x);",
+        "println(make().contains(1));",
+        "println(make().index_of(1).is_some());",
+        "println(make().content_equals([1]));",
+        "println(make().concat([1]));",
+    ] {
+        for ty in ["Array", "Array<i64>"] {
+            check_capabilities(&format!("fn make()->{ty}{{[]}}fn main(){{{body}}}"), None);
+        }
+    }
+    for (lhs, rhs) in [("bool", "i64"), ("i64", "bool")] {
+        let source = format!(
+            "fn make()->Array{{[]}}fn main(){{let f:fn(Array<{lhs}>)->i64=|v|v.len();let g:fn(Array<{rhs}>)->i64=|v|v.len();println(f(make()),g(make()));}}"
+        );
+        check_capabilities(&source, Some(ErrorCode::E0201));
+    }
+}
+
+fn forwarding_grid(kind: &str, d: usize, b: usize, c: usize) -> String {
+    let variants = (0..b)
+        .map(|i| format!("B{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut s = format!(
+        "enum Flag{{{variants}}}class Holder{{pub rows:Array<Array<i64>>;}}fn pass(m:Array<Array<i64>>)->Array<Array<i64>>{{m}}fn sample(x:Array){{println(x.len());}}fn test(a:Array<i64>){{sample([1]);let shared=[[1]];"
+    );
+    s.push_str(if kind == "capture" {
+        "let layer0=|i:i64|shared;"
+    } else {
+        "let layer0=|i:i64|[[i]];"
+    });
+    for level in 1..=d {
+        let alias = kind == "alias" || kind == "mixed" && level % 2 == 0;
+        let arg = if alias { "j" } else { "i" };
+        let call = format!("layer{}({arg})", level - 1);
+        let expr = if kind == "lexical" {
+            s.push_str(&format!("let alt{level}=layer{};", level - 1));
+            let mut tree = format!("(true ? {call} : alt{level}(i))");
+            for _ in 1..b.ilog2() {
+                tree = format!("(true ? {tree} : {tree})");
+            }
+            tree
+        } else if kind == "match" || kind == "capture" || kind == "mixed" && !alias {
+            let arms = (0..b)
+                .map(|i| format!("Flag::B{i}=>{call}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("match Flag::B0{{{arms}}}")
+        } else {
+            let mut tree = call;
+            for _ in 0..b.ilog2() {
+                tree = format!("(i>0 ? {tree} : {tree})");
+            }
+            tree
+        };
+        let body = if alias {
+            format!("{{let j=i;return {expr};}}")
+        } else {
+            expr
+        };
+        s.push_str(&format!("let layer{level}=|i:i64|{body};"));
+    }
+    for n in 0..c {
+        s.push_str(&format!("let r{n}=layer{d}(1);"));
+    }
+    s.push_str("let h=new Holder([[0]]);h.rows=pass(r0);h.rows[0]=a;r1[0][0]=42;");
+    for n in 2..c {
+        s.push_str(&format!("println(r{n}.len());"));
+    }
+    s.push('}');
+    s
+}
+
+#[test]
+fn call_storage_equivalent_forwarding_grid() {
+    use crate::semantic::{
+        array_method_effects::{
+            returns::{CLOSURE_NODES, EXPANSIONS, SUBSTITUTION_PEAK},
+            storage::{SITE_VISITS, VERSION_PEAK},
+        },
+        array_parameters::{EVENTS, LINKS},
+    };
+    let counters = [
+        &CLOSURE_COPIES,
+        &CLOSURE_NODES,
+        &INSTANTIATED_NODES,
+        &SITE_VISITS,
+        &EVENTS,
+        &LINKS,
+        &TEMPLATE_COUNT,
+        &TEMPLATE_REQUESTS,
+        &EXPANSIONS,
+        &ACCESS_PEAK,
+        &VERSION_PEAK,
+        &SUBSTITUTION_PEAK,
+    ];
+    for kind in ["match", "ternary", "alias", "capture", "mixed", "lexical"] {
+        let mut per_call = None;
+        for (d, b, c) in [
+            (1, 2, 2),
+            (4, 2, 2),
+            (16, 2, 2),
+            (64, 2, 2),
+            (4, 4, 2),
+            (4, 8, 2),
+            (4, 16, 2),
+            (4, 2, 8),
+            (4, 2, 32),
+            (4, 2, 128),
+            (16, 2, 8),
+            (16, 2, 128),
+            (64, 2, 8),
+            (64, 2, 128),
+        ] {
+            let src = forwarding_grid(kind, d, b, c);
+            for counter in counters {
+                counter.set(0);
+            }
+            check_capabilities(&src, (kind == "capture").then_some(ErrorCode::E0301));
+            let counts = counters.map(|x| x.get());
+            println!("grid {kind} {d} {b} {c} {counts:?}");
+            let [
+                copies,
+                nodes,
+                instantiated,
+                sites,
+                events,
+                links,
+                templates,
+                requests,
+                expansions,
+                peak,
+                versions,
+                subst,
+            ] = counts;
+            assert!(
+                (copies > 0 || kind == "capture")
+                    && nodes > 0
+                    && sites > 0
+                    && events > 0
+                    && links > 0
+                    && peak > 0
+                    && instantiated > 0
+                    && versions > 0
+                    && subst > 0
+            );
+            assert_eq!(templates, 1);
+            assert_eq!(requests, d * b + c);
+            assert_eq!(expansions, c);
+            if kind == "capture" {
+                assert_eq!((copies, nodes), (0, 1));
+            } else {
+                assert_eq!(
+                    *per_call.get_or_insert((copies / c, nodes / c)),
+                    (copies / c, nodes / c)
+                );
+            }
+            assert!(copies <= 8 * c && nodes <= 8 * c);
+            assert!(
+                events <= 256 + 64 * d * b + 48 * c
+                    && peak <= 128 + 32 * d * b + 32 * c
+                    && sites <= 64 + 16 * d * b + 16 * c
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_local_setter_sources() {
+    for (body, code) in [
+        ("set(w,new V([0]));", None),
+        ("let f=|i:W,j:W|{i.x=j.x;};f(w,b);", Some(ErrorCode::E0301)),
+        ("let f=|i:W,j:W|{i.x=j.x;};f(w,w);", None),
+        ("let v=new V([0]);set(w,v);", None),
+        (
+            "let v=new V([0]);set(w,v);set(b,v);",
+            Some(ErrorCode::E0301),
+        ),
+        ("let v=new V([0]);set(w,v);b.x=v;", Some(ErrorCode::E0301)),
+    ] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn set(w:W,v:V){{w.x=v;}}fn both(w:W,b:W){{{body}}}fn test(a:Array<i64>){{{FIELD_ARGS}both(w,b);w.x.row=a;b.x.row[0]=42;}}"
+            ),
+            code,
+        );
+    }
+}
+
+#[test]
+fn call_storage_helper_comparator_checks_at_the_write() {
+    for cb in ["cmp", "f", "|l:W,r:W|{l.x=r.x;return false;}", "g"] {
+        for (tail, code) in [
+            ("b.x.row[0]=42;", Some(ErrorCode::E0301)),
+            ("c.x.row[0]=42;", None),
+        ] {
+            let binding = if cb == "g" {
+                "let g=|l:W,r:W|{l.x=r.x;return false;};"
+            } else {
+                ""
+            };
+            let src = format!(
+                "{FIELD_PAIR}fn cmp(l:W,r:W)->bool{{l.x=r.x;return false;}}fn order(w:W,b:W){{let f=cmp;{binding}let m=[w,b];m.sort_by({cb});}}fn test(a:Array<i64>){{{FIELD_ARGS}order(w,b);w.x.row=a;{tail}}}"
+            );
+            check_capabilities(&src, code);
+        }
+    }
+}
+
+#[test]
+fn call_storage_ordered_setter_diamonds_share_plans() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::storage::VERSION_PEAK;
+    let mut unit = None;
+    for alias in ["direct", "alias", "early", "else_return", "both_return"] {
+        for d in [1, 4, 16, 64] {
+            for c in [1, 8, 32] {
+                let mut source = format!("{FIELD_PAIR}{}", FIELD_SET.replace("fn set", "fn set0"));
+                for level in 1..=d {
+                    let prev = level - 1;
+                    let other = if alias == "alias" {
+                        source.push_str(&format!("fn alias{level}(w:W,b:W){{set{prev}(w,b);}}"));
+                        format!("alias{level}")
+                    } else {
+                        format!("set{prev}")
+                    };
+                    if matches!(alias, "else_return" | "both_return") {
+                        let exit = if alias == "both_return" {
+                            "return;"
+                        } else {
+                            ""
+                        };
+                        source.push_str(&format!("fn set{level}(w:W,b:W){{if true{{set{prev}(w,b);return;}}else{{set{prev}(w,b);{exit}}}}}"));
+                    } else if alias == "early" {
+                        source.push_str(&format!("fn set{level}(w:W,b:W){{if true{{set{prev}(w,b);return;}}set{prev}(w,b);}}"));
+                    } else {
+                        source.push_str(&format!("fn set{level}(w:W,b:W){{if true{{set{prev}(w,b);}}else{{{other}(w,b);}}}}"));
+                    }
+                }
+                source.push_str(&format!("fn test(a:Array<i64>){{{FIELD_ARGS}"));
+                source.push_str(&format!("set{d}(w,b);").repeat(c));
+                source.push_str("w.x.row=a;b.x.row[0]=42;}");
+                REPLAY_NODES.set(0);
+                REPLAY_WRITES.set(0);
+                VERSION_PEAK.set(0);
+                check_capabilities(&source, Some(ErrorCode::E0301));
+                let (nodes, versions) = (REPLAY_NODES.get(), VERSION_PEAK.get());
+                assert_eq!(REPLAY_WRITES.get(), 2 * c);
+                println!("setter grid {alias} {d} {c} {nodes} {versions}");
+                assert!(nodes > 0 && versions > 0 && versions <= 16 + 8 * c);
+                assert_eq!(nodes, *unit.get_or_insert(nodes / c) * c);
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_captures_and_permuted_arguments_keep_their_identity() {
+    for (body, shared) in [
+        (
+            "let f=|i:W,j:W|i;let h=|i:W,j:W|f(i,j);let v=h(w,b);",
+            false,
+        ),
+        (
+            "let f=|i:W,j:W|i;let h=|i:W,j:W|true ? f(i,j) : f(j,i);let v=h(w,b);",
+            true,
+        ),
+        (
+            "let f=|i:i64|w;let g=|i:i64|b;let h=|i:i64|match true{true=>f(i),false=>g(i)};let v=h(0);",
+            true,
+        ),
+        (
+            "let f=|i:i64|w;let h=|i:i64|match true{true=>f(i),false=>f(i)};let v=h(0);",
+            false,
+        ),
+        (
+            "let m=[w];m.sort_by(|l:W,r:W|{l.x=b.x;return false;});let v=w;",
+            true,
+        ),
+        (
+            "let m=[w];m.sort_by(|l:W,r:W|{l.x=c.x;return false;});let v=w;",
+            false,
+        ),
+    ] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn test(a:Array<i64>){{{FIELD_ARGS}{body}v.x.row=a;b.x.row[0]=42;}}"
+            ),
+            shared.then_some(ErrorCode::E0301),
+        );
+    }
+}
+
+#[test]
+fn call_storage_write_permissions_follow_reaching_field() {
+    for (ty, exit) in [("", ""), ("->V", "return w.x;"), ("->bool", "return true;")] {
+        for (body, bad) in [
+            ("w.x=b.x;w.x.row=[42];", true),
+            ("b.x.row=[42];b.x=new V([0]);", true),
+            ("b.x=new V([0]);b.x.row=[42];", false),
+            ("w.x.row=[42];w.x=b.x;", false),
+        ] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}fn change(w:W,b:W){ty}{{{body}{exit}}}fn test(a:Array<V>){{let w=new W(new V([0]));let b=new W(a[0]);change(w,b);}}"
+                ),
+                bad.then_some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_implicit_display_installs_alias() {
+    for display in ["println(w);", "println(0,w);", "w.to_string();"] {
+        for change in ["self.x=self.y;", ""] {
+            check_capabilities(
+                &format!(
+                    r#"class V{{pub row:Array<i64>;}}class W{{pub x:V;pub y:V;pub n:i64;pub fn to_string(self)->String{{{change}"ok"}}}}
+            fn show(w:W){{{display}w.n=1;}}fn test(a:Array<i64>){{let w=new W(new V([0]),new V([0]),0);show(w);w.y.row=a;w.x.row[0]=42;}}"#
+                ),
+                (!change.is_empty()).then_some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_skipped_and_repeated_paths() {
+    for (body, write) in [
+        ("let x=false && reset(w);", "w.x.row[0]=42;"),
+        ("let x=true || reset(w);", "w.x.row[0]=42;"),
+        (
+            "let mut i=0;while save(w,c,i){w.x=b.x;i=1;}",
+            "c.x.row[0]=42;",
+        ),
+        ("defer reset(w);", "w.x.row[0]=42;"),
+        (
+            "let ch=Channel<i64>::new();select{let v=ch.recv()=>{reset(w);}default=>{}}",
+            "w.x.row[0]=42;",
+        ),
+        ("match true{true if set(w,b)=>{},_=>{}};", "w.x.row[0]=42;"),
+    ] {
+        for helper in [false, true] {
+            for row in ["a", "[0]"] {
+                let init = if body.starts_with("match") || body.contains("while") {
+                    "b"
+                } else {
+                    "w"
+                };
+                let call = if helper { "run(w,b,c);" } else { body };
+                // Inside the helper the deferred reset is still pending.
+                // On return it has executed, so the caller sees fresh storage.
+                let before_exit = if helper && body.starts_with("defer") {
+                    write
+                } else {
+                    ""
+                };
+                check_capabilities(
+                    &format!(
+                        "{FIELD_PAIR}fn reset(w:W)->bool{{w.x=new V([0]);return true;}}fn save(w:W,c:W,i:i64)->bool{{c.x=w.x;return i==0;}}fn set(w:W,b:W)->bool{{w.x=b.x;return false;}}fn run(w:W,b:W,c:W){{{body}{before_exit}}}fn test(a:Array<i64>){{{FIELD_ARGS}{init}.x.row={row};{call}{write}}}"
+                    ),
+                    (row == "a").then_some(ErrorCode::E0301),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_guard_failure_and_repeated_allocations() {
+    for value in ["a[0]", "new V([1])"] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn set(w:W,b:W)->bool{{w.x=b.x;return false;}}fn show(w:W,b:W){{match true{{true if set(w,b)=>{{}},_=>{{w.x.row=[42];}}}};}}fn test(a:Array<V>){{let w=new W(new V([1]));let b=new W({value});show(w,b);}}"
+            ),
+            (value == "a[0]").then_some(ErrorCode::E0301),
+        );
+    }
+    for row in ["a", "[0]"] {
+        for body in [
+            "b.x.row=ROW;match true{true if set(w,b)=>{},_=>{w.x.row[0]=42;}};",
+            "let m:Array<V>=[];for i in 0..2{m.push(new V([0]));}m[0].row=ROW;m[1].row=[2];m[0].row[0]=42;",
+        ] {
+            check_capabilities(&format!("{FIELD_PAIR}fn set(w:W,b:W)->bool{{w.x=b.x;return false;}}fn test(a:Array<i64>){{{FIELD_ARGS}{body}}}").replace("ROW",row),(row=="a").then_some(ErrorCode::E0301));
+        }
+    }
+}
+
+#[test]
+fn call_storage_lexical_closure_execution() {
+    for (body, bad) in [
+        (
+            "w.x.row=a;let f=|r:W,z:Option<i64>|->Option<i64>{let y=z?;r.x=new V([0]);return Some(y);};let n:Option<i64>=None;f(w,n);w.x.row[0]=42;",
+            true,
+        ),
+        (
+            "w.x.row=a;let f=|r:W|{if true{return;}r.x=new V([0]);};f(w);w.x.row[0]=42;",
+            true,
+        ),
+        (
+            "w.x.row=a;let f=||{if true{return 1;}w.x=new V([0]);return 0;};f();w.x.row[0]=42;",
+            true,
+        ),
+        (
+            "w.x.row=a;let f=||{w.x=new V([0]);};f();w.x.row[0]=42;",
+            false,
+        ),
+        (
+            "let mut x=[0];let f=|y:V|{x=y.row;};f(new V(a));x[0]=42;",
+            true,
+        ),
+        (
+            "let mut x=[0];let f=|y:V|{x=[y.row[0]];};f(new V(a));x[0]=42;",
+            false,
+        ),
+        ("let f=||{w.x=b.x;};b.x.row=a;w.x.row[0]=42;f();", false),
+        ("let f=||{w.x=b.x;};b.x.row=a;w.x.row[0]=42;", false),
+        ("let f=||{w.x=b.x;};b.x.row=a;f();w.x.row[0]=42;", true),
+    ] {
+        check_capabilities(
+            &format!("{FIELD_PAIR}fn test(a:Array<i64>){{{FIELD_ARGS}{body}}}"),
+            bad.then_some(ErrorCode::E0301),
+        );
+    }
+}
+
+#[test]
+fn call_storage_exposure_sees_current_fields() {
+    for (body, bad) in [
+        ("w.x=new V([0]);o.w=w;", false),
+        ("w.x.row=[0];o.w=w;", false),
+        ("o.w=w;w.x=new V([0]);", true),
+        ("let v=w.x;w.x=new V([0]);o.w=new W(v);", true),
+        ("if true{w.x.row=[0];}o.w=w;", true),
+    ] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}class O{{pub w:W;}}fn test(a:Array<i64>,o:O){{{FIELD_ARGS}w.x.row=a;{body}}}"
+            ),
+            bad.then_some(ErrorCode::E2408),
+        );
+    }
+}
+
+#[test]
+fn inferred_array_reverse_context_and_spawn() {
+    check_capabilities(
+        "fn make()->Array{[]}fn main(){let x=make();println(x.len());}",
+        Some(ErrorCode::E1001),
+    );
+    for ty in ["Array", "Array<i64>"] {
+        for body in [
+            "let x=[make()];x[0].push(1);",
+            "let x=true ? make() : make();x.push(1);",
+            "let x=match true{true=>make(),false=>make()};x.push(1);",
+            "make().insert(0,1);",
+            "let i:i64=make().pop();",
+            "let i:i64=make().remove(0);",
+            "let mut f:fn()->Array<i64>=make;println(f());",
+            "let mut f:fn()->Array<i64>=other;f=make;println(f());",
+            "take<i64>(make());",
+        ] {
+            check_capabilities(
+                &format!(
+                    "fn make()->{ty}{{[]}}fn other()->Array<i64>{{[1]}}fn take<T>(a:Array<T>){{}}fn main(){{{body}}}"
+                ),
+                None,
+            );
+        }
+        check_capabilities(
+            &format!(
+                "fn cp(a:Array<i64>)->Array<i64>{{[a[0]]}}fn test(a:{ty}){{println(a.len());}}fn main(){{let a=[1];let b=(spawn cp(a)).join();test(b);}}"
+            ),
+            None,
+        );
+    }
+    for ty in ["Array", "Array<i32>"] {
+        check_capabilities(
+            &format!(
+                "fn test(a:{ty}){{println(a.len());}}fn main(){{let i:i32=1;let j=1+i;test([j]);}}"
+            ),
+            None,
+        );
+    }
+}
+
+#[test]
+fn call_storage_join_result_keeps_producer() {
+    for row in ["a", "[a[0]]"] {
+        for op in [
+            "println(t.join_result().unwrap()[0]);",
+            "t.join_result().unwrap()[0]=42;",
+            "select{let y=t.join_result()=>{y.unwrap()[0]=42;}}",
+        ] {
+            check_capabilities(
+                &format!(
+                    "fn cp(a:Array<i64>)->Array<i64>{{{row}}}fn test(a:Array<i64>){{local {{let t=spawn cp(a);{op}}}}}"
+                ),
+                (row == "a" && op.contains("42")).then_some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_cleanup_order_and_registration() {
+    for (body, bad) in [
+        ("defer {w.x.row[0]=42;}w.x.row=a;", true),
+        ("defer change(w);w.x.row=a;", true),
+        (
+            "defer change(w);w.x.row=a;if true{return;}w.x.row=[0];",
+            true,
+        ),
+        ("defer {w.x.row=[0];}defer change(w);w.x.row=a;", true),
+        ("defer change(w);defer {w.x.row=[0];}w.x.row=a;", false),
+        ("defer act(w.x);w.x=new V(a);", false),
+        ("w.x.row=a;defer act(w.x);w.x=new V([0]);", true),
+        ("if true{defer change(w);w.x.row=a;}w.x.row=[0];", true),
+    ] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn change(w:W){{w.x.row[0]=42;}}fn act(v:V){{v.row[0]=42;}}fn test(a:Array<i64>){{{FIELD_ARGS}{body}}}"
+            ),
+            bad.then_some(ErrorCode::E0301),
+        );
+    }
+}
+
+#[test]
+fn call_storage_external_and_many_receivers() {
+    for row in ["a", "[0]"] {
+        let bad = row == "a";
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn test(a:Array<i64>,v:V){{let x=new V({row});let y=false ? x : v;y.row=[0];x.row[0]=42;}}"
+            ),
+            bad.then_some(ErrorCode::E0301),
+        );
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn make()->Array<V>{{let m:Array<V>=[];for i in 0..2{{m.push(new V([0]));}}return m;}}fn test(a:Array<i64>){{let m=make();m[0].row={row};m[1].row=[2];m[0].row[0]=42;}}"
+            ),
+            bad.then_some(ErrorCode::E0301),
+        );
+        for store in ["out.x=x;", "install(out,x);"] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}fn install(out:W,v:V){{out.x=v;}}fn test(a:Array<i64>,out:W){{let x=new V([0]);let alias=x;{store}alias.row={row};}}"
+                ),
+                bad.then_some(ErrorCode::E2408),
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_indirect_targets_and_captures() {
+    for row in ["a", "[0]"] {
+        for call in [
+            "let mut f=g;f();",
+            "let f=true ? g : g;f();",
+            "let fs=[g];let f=fs[0];f();",
+            "let fs=[g];fs[0]();",
+            "run(g);",
+            "outer(g);",
+        ] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}fn run(f:fn()->void){{f();}}fn outer(f:fn()->void){{run(f);}}fn test(a:Array<i64>){{{FIELD_ARGS}let g=||{{w.x.row[0]=42;}};w.x.row={row};{call}}}"
+                ),
+                (row == "a").then_some(ErrorCode::E0301),
+            );
+        }
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn run(f:fn(W,W)->void,w:W,b:W){{f(w,b);}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};run(set,w,b);w.x.row[0]=42;}}"
+            ),
+            (row == "a").then_some(ErrorCode::E0301),
+        );
+        for call in [
+            "let mut f=set;f(w,b);",
+            "let f=true ? set : set;f(w,b);",
+            "let fs=[set];let f=fs[0];f(w,b);",
+            "let fs=[set];fs[0](w,b);",
+            "run(set,w,b);",
+        ] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn run(f:fn(W,W)->void,w:W,b:W){{f(w,b);}}fn test(a:Array<i64>){{{FIELD_ARGS}{call}b.x.row={row};w.x.row[0]=42;}}"
+                ),
+                (row == "a").then_some(ErrorCode::E0301),
+            );
+        }
+        check_capabilities(
+            &format!(
+                "fn test(a:Array<i64>){{let f=||->Result<i64,Array<i64>>{{let m:Result<i64,Array<i64>>=Err({row});let x=m?;return Ok(x);}};f().unwrap_err()[0]=42;}}"
+            ),
+            (row == "a").then_some(ErrorCode::E0301),
+        );
+    }
+    for call in ["", "f();"] {
+        check_capabilities(
+            &format!(
+                "fn test(a:Array<i64>){{let m:Array<Array<i64>>=[];let f=||{{m.push(a);}};{call}m.push([0]);m[0][0]=42;}}"
+            ),
+            (!call.is_empty()).then_some(ErrorCode::E0301),
+        );
+    }
+    check_capabilities(
+        &format!(
+            "{FIELD_PAIR}fn test(a:Array<i64>){{{FIELD_ARGS}w.x.row=a;let f=||{{w.x.row[0]=42;}};w.x.row=[1];f();}}"
+        ),
+        None,
+    );
+}
+
+#[test]
+fn call_storage_evaluation_order_and_iteration() {
+    for row in ["a", "[0]"] {
+        let error = (row == "a").then_some(ErrorCode::E0301);
+        for body in [
+            "m.insert(1,new V(ROW));for e in m{let (k,x)=e;x.row[0]=42;}",
+            "m.insert(1,w.x);for e in m{let (k,x)=e;x.row=ROW;}w.x.row[0]=42;",
+        ] {
+            check_capabilities(&format!("import std::collections::Map;{FIELD_PAIR}fn test(a:Array<i64>){{{FIELD_ARGS}let m=Map<i64,V>::new();{body}}}").replace("ROW",row),error);
+        }
+        let send = "select{ch.send(value(w,b))=>{}default=>{w.x.row[0]=42;}}";
+        for call in [send, "run(w,b,ch);"] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}fn value(w:W,b:W)->i64{{w.x=b.x;return 1;}}fn run(w:W,b:W,ch:Channel<i64>){{{send}}}fn test(a:Array<i64>){{{FIELD_ARGS}let ch=Channel<i64>::with_capacity(1);ch.send(1);b.x.row={row};{call}}}"
+                ),
+                error,
+            );
+        }
+        let select = "select{let v=make(w,b).recv()=>{}default=>{w.x.row[0]=42;}}";
+        for call in [select, "run(w,b);"] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}fn make(w:W,b:W)->Channel<i64>{{w.x=b.x;return Channel<i64>::new();}}fn run(w:W,b:W){{{select}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};{call}}}"
+                ),
+                error,
+            );
+        }
+        for op in ["println", "eprintln"] {
+            check_capabilities(
+                &format!(
+                    r#"class V{{pub row:Array<i64>;}}class W{{pub x:V;pub y:V;pub fn to_string(self)->String{{self.x=self.y;"ok"}}}}fn reset(w:W)->i64{{w.y=new V([0]);return 0;}}fn show(w:W){{{op}(w,reset(w));}}fn test(a:Array<i64>){{let w=new W(new V([0]),new V({row}));show(w);w.x.row[0]=42;}}"#
+                ),
+                error,
+            );
+        }
+        for (op, item) in [("join", "y"), ("join_result", "y.unwrap()")] {
+            for action in ["return", "x="] {
+                check_capabilities(
+                    &format!(
+                        "fn cp(a:Array<i64>)->Array<i64>{{{row}}}fn run(a:Array<i64>)->Array<i64>{{let mut x=[0];local {{let t=spawn cp(a);select{{let y=t.{op}()=>{{{action} {item};}}}}}}return x;}}fn test(a:Array<i64>){{run(a)[0]=42;}}"
+                    ),
+                    error,
+                );
+            }
+        }
+    }
+    for op in ["w.x.row[0]=42;", "w.x.row.push(42);"] {
+        for init in ["w.x=new V([0]);", "w.x.row=[0];"] {
+            for (body, bad) in [
+                (format!("{op}{init}"), true),
+                (format!("{init}{op}"), false),
+            ] {
+                check_capabilities(
+                    &format!(
+                        "{FIELD_PAIR}fn change(w:W){{{body}}}fn test(a:Array<i64>){{{FIELD_ARGS}w.x.row=a;change(w);}}"
+                    ),
+                    bad.then_some(ErrorCode::E0301),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_array_lexical_contexts() {
+    for ty in ["Array", "Array<i8>"] {
+        check_capabilities(
+            &format!(
+                "fn test(a:{ty}){{println(a.contains(300));}}fn main(){{let i:i8=1;test([i]);}}"
+            ),
+            Some(ErrorCode::E0052),
+        );
+    }
+    for ty in ["Array", "Array<i32>"] {
+        for arg in ["[i]", "[1,i]"] {
+            check_capabilities(
+                &format!(
+                    "fn test(a:{ty}){{println(a.contains(1));println(a.index_of(1).unwrap());}}fn main(){{let i:i32=1;test({arg});}}"
+                ),
+                None,
+            );
+        }
+    }
+    for ty in ["Array", "Array<i64>"] {
+        for body in [
+            "let a=[1];for i in 0..a.len(){test([i]);}",
+            "let (i,j)=(1,true);test([i]);",
+            "let m=Map<i64,i64>::new();m.insert(1,2);for e in m{let (k,v)=e;test([v]);}",
+            "let a:Option<i64>=Some(1);match true{true if let Some(i)=a=>{test([i]);},_=>{}};",
+            "let ch=Channel<i64>::new();select{let i=ch.recv()=>{test([i]);}default=>{}}",
+            "let t=spawn cp();select{let y=t.join()=>{test([y]);}}",
+            "let ch=Channel<i64>::new();test([ch.recv()]);",
+            "test([id(1)]);",
+            "test([payload(Some(1))]);",
+            "test([id<i64>(1)]);",
+        ] {
+            check_capabilities(
+                &format!(
+                    "import std::collections::Map;fn cp()->i64{{1}}fn id<T>(x:T)->T{{x}}fn payload<T>(x:Option<T>)->T{{x.unwrap()}}fn test(a:{ty}){{println(a.len());}}fn main(){{{body}}}"
+                ),
+                None,
+            );
+        }
+        check_capabilities(
+            &format!(
+                "import std::collections::FrozenArray as F;fn relay(x:F<i64>){{test([x[0]]);}}fn test(a:{ty}){{}}"
+            ),
+            None,
+        );
+    }
+}
+
+#[test]
+fn call_storage_cleanup_edges_and_publication() {
+    for (row, error) in [("a", Some(ErrorCode::E0301)), ("[0]", None)] {
+        for body in [
+            "let ch=Channel<i64>::new();defer select{let n=ch.recv()=>{}default=>{w.x.row[0]=42;}};w.x.row=ROW;",
+            "let ch=Channel<i64>::new();defer {select{let n=ch.recv()=>{}default=>{w.x.row[0]=42;}}}w.x.row=ROW;",
+            "defer match recover(){Some(info)=>{w.x.row[0]=42;},None=>{}}w.x.row=ROW;fail();w.x.row=[0];",
+            "defer match recover(){Some(info)=>{w.x.row[0]=42;},None=>{}}w.x.row=ROW;let i=a[8];w.x.row=[0];",
+        ] {
+            check_capabilities(&format!("{FIELD_PAIR}fn fail(){{panic(\"bad\");}}fn test(a:Array<i64>){{{FIELD_ARGS}{body}}}").replace("ROW",row),error);
+        }
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn test(a:Array<i64>)->Result<void,String>{{{FIELD_ARGS}defer {{w.x.row[0]=42;}}w.x.row={row};if true{{return Result::Ok();}}w.x.row=[0];return Result::Ok();}}"
+            ),
+            error,
+        );
+        for (body, escape) in [
+            ("defer {out.x=x;}x.row=ROW;if cond{return;}x.row=[0];", true),
+            ("for i in 0..2{if i==1{x.row=ROW;}else{out.x=x;}}", true),
+            ("Global::x=x;x.row=ROW;", true),
+            ("store(x);x.row=ROW;", true),
+            ("insert(m,x);x.row=ROW;", true),
+            ("if cond{out.x=x;}else{x.row=ROW;}", false),
+            ("if cond{x.row=ROW;}else{out.x=x;}", false),
+            ("if cond{out.x=x;}x.row=ROW;", true),
+            (
+                "for i in 0..2{if cond{out.x=x;break;}else{x.row=ROW;x.row=[0];}}",
+                false,
+            ),
+        ] {
+            check_capabilities(&format!("import std::collections::Map;{FIELD_PAIR}class Global{{pub static mut x:V=new V([0]);}}fn store(x:V){{Global::x=x;}}fn insert(m:Map<i64,V>,x:V){{m.insert(0,x);}}fn test(a:Array<i64>,out:W,m:Map<i64,V>,cond:bool){{let x=new V([0]);{body}}}").replace("ROW",row),(escape&&error.is_some()).then_some(ErrorCode::E2408));
+        }
+    }
+}
+
+#[test]
+fn call_storage_reaching_destination_sets() {
+    for (body, borrowed) in [
+        ("w.x=v;w.x.row=[0];w.x.row[0]=42;", false),
+        ("w.x=v;let r=w.x;w.x.row=[0];r.row[0]=42;", false),
+        ("if cond{w.x=v;}else{w.x=v;}w.x.row=[0];v.row[0]=42;", false),
+        ("if cond{w.x=v;}w.x.row=[0];v.row[0]=42;", true),
+        ("w.x=v;let r=w.x.row;w.x.row=[0];r[0]=42;", true),
+        (
+            "w.x=v;for i in 0..2{if i==1{w.x=ext;}}w.x.row=[0];v.row[0]=42;",
+            true,
+        ),
+        (
+            "let u=new V([2]);let z=new W(u);z.x=v;z.x.row=[0];v.row[0]=42;",
+            false,
+        ),
+    ] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn test(a:Array<i64>,ext:V,cond:bool){{let w=new W(ext);let v=new V(a);{body}}}"
+            ),
+            borrowed.then_some(ErrorCode::E0301),
+        );
+    }
+}
+
+#[test]
+fn call_storage_callable_values_and_execution_order() {
+    let decl = "fn set(w:W,b:W){w.x=b.x;}fn none(w:W,b:W){}fn pick()->fn(W,W)->void{set}fn run(f:fn(W,W)->void,w:W,b:W){f([w][0],b);}fn array(f:fn(W,W)->void,w:W,b:W){let g=[f];g[0](w,b);}";
+    for (row, error) in [("a", Some(ErrorCode::E0301)), ("[0]", None)] {
+        for (body, changed) in [
+            ("let fs=[none];fs.push(set);fs[1](w,b);", true),
+            ("let fs=[none];fs[0]=set;fs[0](w,b);", true),
+            ("let fs=[none];let x=fs;x[0]=set;let f=fs[0];f(w,b);", true),
+            (
+                "let fs=[none];let x=[none];x[0]=set;let f=fs[0];f(w,b);",
+                false,
+            ),
+            ("let mut h=none;for i in 0..2{h(w,b);h=set;}", true),
+            ("let mut h=set;h=none;h(w,b);", false),
+            ("let f=pick();f(w,b);", true),
+            ("let f=true ? pick() : none;f(w,b);", true),
+            (
+                "let f:Option<fn(W,W)->void>=Some(set);let g=f.unwrap();g(w,b);",
+                true,
+            ),
+            ("run(set,w,b);", true),
+            ("array(set,w,b);", true),
+            ("run(none,w,b);", false),
+            ("let mut h=none;let f=||{h=set;};h(w,b);", false),
+            ("let mut h=none;let f=||{h=set;};f();h(w,b);", true),
+            ("let mut h=none;let mut f=||{h=set;};f();h(w,b);", true),
+            ("let mut h=set;let mut f=||{h=none;};f();h(w,b);", false),
+            ("let fs=[none];fs[0](w,b);fs.push(set);", false),
+            ("let mut f=pick;let h=f();h(w,b);", true),
+        ] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}{decl}fn test(a:Array<i64>){{{FIELD_ARGS}{body}b.x.row={row};w.x.row[0]=42;}}"
+                ),
+                if changed { error } else { None },
+            );
+        }
+        for (order, changed) in [
+            ("g();f();", true),
+            ("f();g();f();", true),
+            ("f();g();", false),
+        ] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}fn run(f:fn()->void,g:fn()->void){{{order}}}fn test(a:Array<i64>){{{FIELD_ARGS}let f=||{{w.x.row[0]=42;}};let g=||{{w.x=b.x;}};b.x.row={row};run(f,g);}}"
+                ),
+                if changed { error } else { None },
+            );
+        }
+        for (body, changed) in [
+            ("let f=||{let g=||{w.x.row[0]=42;};};f();", false),
+            ("let f=||{let g=||{w.x.row[0]=42;};g();};f();", true),
+            (
+                "let g=||{};let f=||{w.x.row[0]=42;};let fs=[g];fs.push(f);fs[1]();",
+                true,
+            ),
+        ] {
+            check_capabilities(
+                &format!("{FIELD_PAIR}fn test(a:Array<i64>){{{FIELD_ARGS}w.x.row={row};{body}}}"),
+                if changed { error } else { None },
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_continuation_grid() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    for writes in [1, 2] {
+        let mut unit = None;
+        for shape in [
+            "explicit", "implicit", "both", "wrapper", "local", "empty", "ternary", "match",
+        ] {
+            for depth in [0, 3, 4, 6, 7, 9, 10, 16, 64] {
+                for count in [1, 2] {
+                    let mut src = format!(
+                        "{FIELD_PAIR}fn s0(w:W,b:W)->bool{{{}return true;}}",
+                        "w.x=b.x;".repeat(writes)
+                    );
+                    for d in 1..=depth {
+                        let prev = d - 1;
+                        let call = format!("s{prev}(w,b)");
+                        let branch = match shape {
+                            "explicit" => {
+                                format!("if true{{{call};return true;}}else{{{call};}}return true;")
+                            }
+                            "implicit" => {
+                                format!("if true{{{call};return true;}}{call};return true;")
+                            }
+                            "both" => format!("if true{{return {call};}}else{{return {call};}}"),
+                            "wrapper" => {
+                                src.push_str(&format!(
+                                    "fn bridge{d}(w:W,b:W)->bool{{return {call};}}"
+                                ));
+                                format!("if true{{return {call};}}return bridge{d}(w,b);")
+                            }
+                            "local" => format!(
+                                "if true{{return {call};}}else{{let u=w;return s{prev}(u,b);}}"
+                            ),
+                            "empty" => {
+                                format!("if true{{if false{{}}return {call};}}return {call};")
+                            }
+                            "ternary" => format!("return true ? {call} : {call};"),
+                            _ => format!("return match true{{true=>{call},false=>{call}}};"),
+                        };
+                        src.push_str(&format!("fn s{d}(w:W,b:W)->bool{{{branch}}}"));
+                    }
+                    src.push_str(&format!(
+                        "fn test(a:Array<i64>){{{FIELD_ARGS}{}b.x.row=a;w.x.row[0]=42;}}",
+                        format!("s{depth}(w,b);").repeat(count)
+                    ));
+                    REPLAY_NODES.set(0);
+                    REPLAY_WRITES.set(0);
+                    check_capabilities(&src, Some(ErrorCode::E0301));
+                    let n = REPLAY_NODES.get();
+                    println!(
+                        "continuation {shape} {depth} {writes} {count} {n} {}",
+                        REPLAY_WRITES.get()
+                    );
+                    assert_eq!(REPLAY_WRITES.get(), writes * count);
+                    assert_eq!(n, *unit.get_or_insert(n) * count, "{shape} at {depth}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_unresolved_callable_retains_clean_arguments() {
+    for (body, error) in [
+        ("b.x.row=a;", Some(ErrorCode::E2408)),
+        ("b.x.row=a;w.x.row[0]=42;", Some(ErrorCode::E0301)),
+        ("b.x.row=[0];w.x.row[0]=42;", None),
+    ] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn test(a:Array<i64>,f:fn(W,W)->void){{{FIELD_ARGS}f(w,b);{body}}}"
+            ),
+            error,
+        );
+    }
+}
+
+#[test]
+fn call_storage_callable_candidate_scaling() {
+    for n in [1, 4, 16, 64] {
+        for (choices, calls) in [(n, 1), (1, n)] {
+            let mut code = FIELD_PAIR.to_owned();
+            for i in 0..choices {
+                code.push_str(&format!("fn set{i}(w:W,b:W){{w.x=b.x;}}"));
+            }
+            let items = (0..choices)
+                .map(|i| format!("set{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            code.push_str(&format!(
+                "fn test(a:Array<i64>){{{FIELD_ARGS}let fs=[{items}];{}b.x.row=a;w.x.row[0]=42;}}",
+                "fs[0](w,b);".repeat(calls)
+            ));
+            replay::REPLAY_WRITES.set(0);
+            replay::REPLAY_NODES.set(0);
+            check_capabilities(&code, Some(ErrorCode::E0301));
+            let writes = replay::REPLAY_WRITES.get();
+            assert_eq!(writes, choices * calls);
+            println!(
+                "dispatch choices={choices} calls={calls} writes={writes} nodes={}",
+                replay::REPLAY_NODES.get()
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_projected_callback_timing() {
+    for (op, changed) in [
+        ("fs.push(f);fs[1](w,b);", true),
+        ("fs[0](w,b);fs.push(f);", false),
+        ("fs[0]=f;fs[0](w,b);", true),
+        ("let other=fs;other.push(f);fs[1](w,b);", true),
+        ("let g=||{f(w,b);};g();", true),
+        ("let g=||{f(w,b);};", false),
+    ] {
+        for (row, borrowed) in [("a", true), ("[0]", false)] {
+            let src = format!(
+                "{FIELD_PAIR}fn none(w:W,b:W){{}}fn set(w:W,b:W){{w.x=b.x;}}fn run(w:W,b:W,f:fn(W,W)->void){{let fs=[none];{op}}}fn test(a:Array<i64>){{{FIELD_ARGS}run(w,b,set);b.x.row={row};w.x.row[0]=42;}}"
+            );
+            check_capabilities(&src, (changed && borrowed).then_some(ErrorCode::E0301));
+        }
+    }
+}
+
+#[test]
+fn call_storage_unwind_continuations_keep_their_versions() {
+    for (body, error) in [
+        ("if c{defer {println(0);}x.row=a;return;}x.row[0]=42;", None),
+        (
+            "if c{defer {println(0);}if d{x.row=a;return;}}x.row[0]=42;",
+            None,
+        ),
+        (
+            "if c{defer {println(0);}if d{out.x=x;return;}}x.row=a;",
+            None,
+        ),
+        (
+            "if c{defer {println(0);}if d{x.row=a;}}x.row[0]=42;",
+            Some(ErrorCode::E0301),
+        ),
+        (
+            "if c{defer {out.x=x;}if d{x.row=a;return;}}x.row=[0];",
+            Some(ErrorCode::E2408),
+        ),
+        (
+            "if c{defer {x.row[0]=42;}if d{x.row=a;return;}}x.row=[0];",
+            Some(ErrorCode::E0301),
+        ),
+        (
+            "for i in 0..2{defer {println(0);}if d{x.row=a;return;}x.row=[0];}x.row[0]=42;",
+            None,
+        ),
+    ] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn test(a:Array<i64>,out:W,c:bool,d:bool){{let x=new V([0]);{body}}}"
+            ),
+            error,
+        );
+    }
+}
+
+#[test]
+fn call_storage_saved_static_elements_keep_their_value() {
+    for (body, error) in [
+        ("G::x[0]=m[0];m[0]=a;", None),
+        ("let row=m[0];m[0]=a;G::x[0]=row;", None),
+        ("m[0]=a;G::x[0]=m[0];", Some(ErrorCode::E2408)),
+        ("G::x=m;m[0]=a;", Some(ErrorCode::E2408)),
+    ] {
+        check_capabilities(
+            &format!(
+                "class G{{pub static mut x:Array<Array<i64>>=[[0]];}}fn test(a:Array<i64>){{let m=[[0]];{body}G::x[0][0]=42;}}"
+            ),
+            error,
+        );
+    }
+}
+
+#[test]
+fn call_storage_generic_indirect_checks_concrete_elements() {
+    for (body, error) in [("println(x.n);", None), ("x.n=42;", Some(ErrorCode::E0301))] {
+        check_capabilities(
+            &format!(
+                "class V{{pub n:i64;}}fn apply<T>(xs:Array<T>,f:fn(T)->void){{for x in xs{{f(x);}}}}fn test(a:Array<V>){{apply(a,|x|{{{body}}});}}"
+            ),
+            error,
+        );
+    }
+}
+
+#[test]
+fn call_storage_branch_conditions_preserve_shared_continuations() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    let mut unit = None;
+    for condition in ["true", "1==1", "flag"] {
+        for depth in [0, 3, 6, 9, 16, 64] {
+            for (alias, alternative) in [(false, ""), (false, "else"), (true, "else")] {
+                for calls in [1, 2] {
+                    let mut src = format!(
+                        "{FIELD_PAIR}fn s0(w:W,b:W,flag:bool)->bool{{w.x=b.x;return true;}}"
+                    );
+                    for i in 1..=depth {
+                        let prev = i - 1;
+                        let op = format!("s{prev}(w,b,flag)");
+                        let other = if alias {
+                            src.push_str(&format!(
+                                "fn forward{i}(w:W,b:W,flag:bool)->bool{{return {op};}}"
+                            ));
+                            format!("forward{i}(w,b,flag)")
+                        } else {
+                            op.clone()
+                        };
+                        let tail = if alternative.is_empty() {
+                            format!("return {other};")
+                        } else {
+                            format!("else{{return {other};}}")
+                        };
+                        src.push_str(&format!("fn s{i}(w:W,b:W,flag:bool)->bool{{if {condition}{{return {op};}}{tail}}}"));
+                    }
+                    src.push_str(&format!(
+                        "fn test(a:Array<i64>,flag:bool){{{FIELD_ARGS}{}b.x.row=a;w.x.row[0]=42;}}",
+                        format!("s{depth}(w,b,flag);").repeat(calls)
+                    ));
+                    REPLAY_WRITES.set(0);
+                    REPLAY_NODES.set(0);
+                    check_capabilities(&src, Some(ErrorCode::E0301));
+                    println!(
+                        "branch {condition} depth={depth} alias={alias} else={} calls={calls} writes={} nodes={}",
+                        !alternative.is_empty(),
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get()
+                    );
+                    assert_eq!(REPLAY_WRITES.get(), calls);
+                    assert_eq!(
+                        REPLAY_NODES.get(),
+                        *unit.get_or_insert(REPLAY_NODES.get()) * calls
+                    );
+                }
+            }
+        }
+    }
+    for body in [
+        "if set(w,b){return same(w,b);}else{return same(w,b);}",
+        "if flag{set(w,b);return same(w,b);}return same(w,b);",
+        "if flag{return same(w,b);}same(w,b);return set(w,b);",
+    ] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn same(w:W,b:W)->bool{{true}}fn set(w:W,b:W)->bool{{w.x=b.x;true}}fn run(w:W,b:W,flag:bool)->bool{{{body}}}fn test(a:Array<i64>){{{FIELD_ARGS}run(w,b,true);b.x.row=a;w.x.row[0]=42;}}"
+            ),
+            Some(ErrorCode::E0301),
+        );
+    }
+}
+
+#[test]
+fn call_storage_nested_callable_bindings_and_sort() {
+    for (row, code) in [("a", Some(ErrorCode::E0301)), ("[0]", None)] {
+        for call in ["g();", "let mut h=g;h();", "run(g);", "let fs=[g];fs[0]();"] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}fn run(f:fn()->void){{f();}}fn test(a:Array<i64>){{{FIELD_ARGS}let make=|x:W|{{let g=||{{x.x.row[0]=42;}};{call}}};w.x.row={row};make(w);}}"
+                ),
+                code,
+            );
+        }
+        for receiver in ["w", "b"] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}fn test(a:Array<i64>){{{FIELD_ARGS}let make=|x:W|{{let g=||{{x.x.row[0]=42;}};return g;}};let f=make(w);let h=make(b);{receiver}.x.row={row};f();}}"
+                ),
+                if receiver == "w" { code } else { None },
+            );
+        }
+        for cmp in ["f", "[f][0]", "true ? f : f"] {
+            for binding in ["let", "let mut"] {
+                check_capabilities(
+                    &format!(
+                        "{FIELD_PAIR}fn test(a:Array<i64>){{{FIELD_ARGS}{binding} f=|l:i64,r:i64|{{w.x.row[0]=42;return false;}};w.x.row={row};let m=[1,2];m.sort_by({cmp});}}"
+                    ),
+                    code,
+                );
+            }
+        }
+        for (helper, call) in [
+            (
+                "",
+                "let mut f=|l:i64,r:i64|{w.x=b.x;return false;};m.sort_by(f);",
+            ),
+            (
+                "fn run(w:W,b:W){let m=[0,1];m.sort_by(|x:i64,y:i64|{w.x=b.x;if true{return false;}w.x=new V([0]);return false;});}",
+                "run(w,b);",
+            ),
+            (
+                "fn run(m:Array<i64>,f:fn(i64,i64)->bool){let y=m.slice(0,2);y.sort_by(f);}",
+                "let mut f=|x:i64,y:i64|{w.x=b.x;return false;};run(m,f);",
+            ),
+            (
+                "fn run(w:W,b:W){let t:Option<V>=Some(b.x);match true{true if let Some(x)=t=>{w.x=x;},_=>{}};}",
+                "run(w,b);",
+            ),
+        ] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}{helper}fn test(a:Array<i64>){{{FIELD_ARGS}let m=[0,1];{call}b.x.row={row};w.x.row[0]=42;}}"
+                ),
+                code,
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_loop_allocations_survive_lazy_dispatch() {
+    for (row, code) in [("a", Some(ErrorCode::E0301)), ("[0]", None)] {
+        for binding in ["let", "let mut"] {
+            for builder in ["build", "||new V([0])", "||apply(build)"] {
+                let make = format!(
+                    "{binding} f={builder};let m:Array<V>=[];for i in 0..2{{m.push(f());}}"
+                );
+                for helper in [false, true] {
+                    let (prefix, body) = if helper {
+                        (
+                            format!("fn make()->Array<V>{{{make}return m;}}"),
+                            "let m=make();".into(),
+                        )
+                    } else {
+                        (String::new(), make.clone())
+                    };
+                    check_capabilities(
+                        &format!(
+                            "{FIELD_PAIR}fn build()->V{{new V([0])}}fn apply(f:fn()->V)->V{{f()}}{prefix}fn test(a:Array<i64>){{{body}m[0].row={row};m[1].row=[2];m[0].row[0]=42;}}"
+                        ),
+                        code,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_unwind_after_partial_effects() {
+    for (row, code) in [("a", Some(ErrorCode::E0301)), ("[0]", None)] {
+        for op in [
+            "let bad=new Bad();",
+            "let opt:Option<i64>=None;let i=opt.unwrap();",
+            "let y=[0];y[5]=1;",
+            "let y=[0];let i=y[5];",
+            "let z=0;let i=1/z;",
+            "let mut f=fail;f();",
+        ] {
+            for kind in ["direct", "helper", "lambda", "deferred"] {
+                let partial = format!("w.x=b.x;{op}w.x=new V([0]);");
+                let (helper, body) = match kind {
+                    "helper" => (
+                        format!("fn run(w:W,b:W){{{partial}}}"),
+                        "run(w,b);".to_owned(),
+                    ),
+                    "lambda" => (String::new(), format!("let mut g=||{{{partial}}};g();")),
+                    "deferred" => (String::new(), format!("defer {{{partial}}}")),
+                    _ => (String::new(), partial),
+                };
+                check_capabilities(
+                    &format!(
+                        r#"{FIELD_PAIR}fn fail(){{panic("stop");}}class Bad{{pub init(self){{panic("stop");}}}}{helper}fn test(a:Array<i64>){{{FIELD_ARGS}defer match recover(){{Some(info)=>{{w.x.row[0]=42;}},None=>{{}}}}b.x.row={row};{body}}}"#
+                    ),
+                    code,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_callable_values_follow_the_selected_version() {
+    for (body, aliases) in [
+        ("let mut f=set;f=none;let h=f;h(w,b);", false),
+        ("let mut f=none;let h=f;f=set;h(w,b);", false),
+        ("let mut f=none;f=set;let h=f;h(w,b);", true),
+        (
+            "let mut f=|p:W|{let g=||{p.x=b.x;};return g;};let h=f(w);h();",
+            true,
+        ),
+        ("let mut f=|p:W|{let g=||{p.x=b.x;};};f(w);", false),
+        (
+            "let mut f=|i:i64,j:i64|{w.x=b.x;return false;};let m=[0,1];f=|i:i64,j:i64|false;m.sort_by(f);",
+            false,
+        ),
+        (
+            "let mut f=|i:i64,j:i64|{w.x=b.x;return false;};let m=[0,1];m.sort_by([f][0]);",
+            true,
+        ),
+        (
+            "let f=|p:W|{let m=[0,1];let mut h=|i:i64,j:i64|{p.x=b.x;return true;};m.sort_by(h);};f(w);",
+            true,
+        ),
+    ] {
+        for row in ["a", "[0]"] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn none(w:W,b:W){{}}fn run(w:W,b:W){{{body}}}fn test(a:Array<i64>){{{FIELD_ARGS}run(w,b);b.x.row={row};w.x.row[0]=42;}}"
+                ),
+                (aliases && row == "a").then_some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_callable_entry_and_retained_capture() {
+    for (visibility, actuals, open) in [
+        ("", "test(a,make);", false),
+        ("", "test(a,||new V([0]));", false),
+        ("", "test(a,make);test(a,get);", true),
+        ("", "test(a,get);", true),
+        ("", "let h=test;test(a,make);", true),
+        ("", "", true),
+        ("pub ", "test(a,make);", true),
+    ] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}class G{{pub static mut x:V=new V([0]);}}fn get()->V{{G::x}}fn make()->V{{new V([0])}}{visibility}fn test(a:Array<i64>,f:fn()->V){{let v=f();v.row=a;}}fn main(){{let a=[1];{actuals}}}"
+            ),
+            open.then_some(ErrorCode::E2408),
+        );
+    }
+    for (actual, code) in [("reader", None), ("writer", Some(ErrorCode::E0301))] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn reader(v:V){{println(v.row);}}fn writer(v:V){{v.row[0]=42;}}fn run(a:Array<V>,f:fn(V)->void){{f(a[0]);}}fn main(){{let m=[new V([0])];run(m,{actual});}}"
+            ),
+            code,
+        );
+    }
+    for (op, code) in [
+        ("println(w.x.row[0]);", None),
+        ("w.x.row[0]=42;", Some(ErrorCode::E0301)),
+    ] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn make(w:W)->fn()->void{{||{{{op}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}let g=|p:W|{{let h=make(p);h();}};w.x.row=a;g(w);}}"
+            ),
+            code,
+        );
+    }
+}
+
+#[test]
+fn call_storage_recovered_frames_rejoin_after_cleanup() {
+    for (op, err) in [
+        (r#"panic("stop");"#, true),
+        ("let n=divide(0);", true),
+        ("", false),
+    ] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn divide(i:i64)->i64{{1/i}}fn run(w:W,b:W){{defer match recover(){{Some(info)=>{{}},None=>{{}}}}w.x=b.x;{op}w.x.row=[0];}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row=a;run(w,b);w.x.row[0]=42;}}"
+            ),
+            err.then_some(ErrorCode::E0301),
+        );
+    }
+    for reset in ["reset(w);", "relay(w);"] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn reset(w:W){{w.x.row=[0];}}fn relay(w:W){{reset(w);}}fn test(a:Array<i64>){{{FIELD_ARGS}defer {{w.x.row[0]=42;}}w.x.row=a;{reset}}}"
+            ),
+            None,
+        );
+    }
+}
+
+#[test]
+fn inferred_array_operand_context_matches_explicit_signature() {
+    for (ty, body) in [
+        ("bool", "if x[0]&&true{println(1);}"),
+        ("String", r#"let v=x[0]=="hi";"#),
+        ("String", r#"println(x.join(","));"#),
+        ("i32", "let v:i32=1;let y=v+x[0];"),
+        ("i64", "let z=[0];println(z[x[0]]);"),
+        ("i64", "println(pick(x,[1]));"),
+    ] {
+        for param in ["Array".to_owned(), format!("Array<{ty}>")] {
+            check_capabilities(
+                &format!(
+                    "fn pick<T>(a:T,b:T)->bool{{true}}fn test(x:{param}){{{body}}}fn main(){{test([]);}}"
+                ),
+                None,
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_nested_comparator_loads_in_its_own_frame() {
+    for (receiver, writes) in [("w", true), ("b", false)] {
+        for (effect, mutates) in [("i.x.row[0]=42;", true), ("let n=i.x.row[0];", false)] {
+            for binding in ["let", "let mut"] {
+                check_capabilities(
+                    &format!(
+                        "{FIELD_PAIR}fn run(w:W,b:W){{let f=|p:W|{{let m=[p,p];{binding} h=|i:W,j:W|{{{effect}return false;}};m.sort_by(h);}};f({receiver});}}fn test(a:Array<i64>){{{FIELD_ARGS}w.x.row=a;run(w,b);}}"
+                    ),
+                    (writes && mutates).then_some(ErrorCode::E0301),
+                );
+            }
+        }
+    }
+    for (target, code) in [("none", None), ("set", Some(ErrorCode::E0301))] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn none(w:W,b:W){{}}fn test(a:Array<i64>,f:fn(W,W)->void){{{FIELD_ARGS}f(w,b);b.x.row=a;w.x.row[0]=42;}}fn main(){{test([1],{target});}}"
+            ),
+            code,
+        );
+    }
+}
+
+#[test]
+fn call_storage_projection_replay_is_linear() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    for (condition, prefix, left, right) in [
+        ("v.row[0]==1", "", "v", "v"),
+        ("v.row[0]==1", "", "w.x", "w.x"),
+        ("true", "let alias=w;", "alias.x", "w.x"),
+        ("1==1", "let alias=w.x;", "alias", "w.x"),
+        ("flag", "let alias=o;", "alias.w.x", "o.w.x"),
+        ("flag", "let alias=o.w;", "alias.x", "o.w.x"),
+    ] {
+        for depth in [3, 6, 9, 32, 64] {
+            for calls in [1, 2] {
+                let mut src = format!(
+                    "{FIELD_PAIR}class O{{pub w:W;}}fn s0(w:W,b:W,v:V,o:O,flag:bool)->bool{{w.x=b.x;return v.row[0]==1;}}"
+                );
+                for i in 1..=depth {
+                    let prev = i - 1;
+                    src.push_str(&format!("fn s{i}(w:W,b:W,v:V,o:O,flag:bool)->bool{{{prefix}if {condition}{{return s{prev}(w,b,{left},o,flag);}}else{{return s{prev}(w,b,{right},o,flag);}}}}"));
+                }
+                let body = format!("s{depth}(w,b,b.x,o,flag);").repeat(calls);
+                src.push_str(&format!("fn test(a:Array<i64>,flag:bool){{{FIELD_ARGS}let o=new O(w);{body}b.x.row=a;w.x.row[0]=42;}}"));
+                INSTALLATION_VISITS.set(0);
+                ACCESS_PEAK.set(0);
+                REPLAY_WRITES.set(0);
+                REPLAY_NODES.set(0);
+                check_capabilities(&src, Some(ErrorCode::E0301));
+                let (writes, nodes) = (REPLAY_WRITES.get(), REPLAY_NODES.get());
+                let visits = INSTALLATION_VISITS.get();
+                let peak = ACCESS_PEAK.get();
+                println!(
+                    "projection {condition} {left} {right} {depth} {calls} {writes} {nodes} {visits} {peak}"
+                );
+                assert!(visits > 0 && visits <= 8 * (depth + calls));
+                assert!(peak > 0 && peak <= 200 * (depth + 1) * calls);
+                assert_eq!(writes, calls, "{condition} {left} {right} at {depth}");
+                assert!(nodes <= 32 * (depth + 1) * calls);
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_projection_versions_keep_effects() {
+    for (body, origin) in [
+        ("if flag{return edit(w.x);}return edit(b.x);", "b.x"),
+        ("if flag{return edit(b.x);}return edit(w.x);", "b.x"),
+        (
+            "let old=w.x;w.x=b.x;if flag{return edit(old);}return edit(w.x);",
+            "b.x",
+        ),
+        (
+            "let old=w.x;w.x=b.x;if flag{return edit(old);}return edit(w.x);",
+            "w.x",
+        ),
+        ("if flag{w.x=b.x;return edit(w.x);}return edit(w.x);", "b.x"),
+        (
+            "let change=||{w.x=b.x;};if flag{change();return edit(w.x);}return edit(w.x);",
+            "b.x",
+        ),
+        (
+            "if flag{return edit(w.x);}edit(w.x);return edit(b.x);",
+            "b.x",
+        ),
+        (
+            "if flag{defer {b.x.row[0]=42;}return edit(w.x);}return edit(w.x);",
+            "b.x",
+        ),
+    ] {
+        for (row, code) in [("a", Some(ErrorCode::E0301)), ("[1]", None)] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}fn edit(v:V)->bool{{v.row[0]=42;true}}fn act(w:W,b:W,flag:bool)->bool{{{body}}}fn test(a:Array<i64>,flag:bool){{{FIELD_ARGS}{origin}.row={row};act(w,b,flag);}}"
+                ),
+                code,
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_local_map_installations_preserve_borrowed_values() {
+    for source in ["a[0]", "new V(a[0].row)", "new V([a[0].row[0]])"] {
+        for install in [
+            "m.insert(1,x);",
+            "put(m,x);",
+            "let f=put;f(m,x);",
+            "relay(m,x);",
+        ] {
+            for op in [
+                "println(m.get(1).unwrap().row);",
+                "m.get(1).unwrap().row[0]=42;",
+            ] {
+                check_capabilities(
+                    &format!(
+                        "import std::collections::Map;class V{{pub row:Array<i64>;}}fn put(m:Map<i64,V>,x:V){{m.insert(1,x);}}fn relay(m:Map<i64,V>,x:V){{put(m,x);}}fn test(a:Array<V>){{let m=Map<i64,V>::new();let x={source};{install}{op}}}"
+                    ),
+                    (source != "new V([a[0].row[0]])" && op.contains("42"))
+                        .then_some(ErrorCode::E0301),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_binding_writes_follow_protected_storage() {
+    for (family, mode, read) in [("Mutex", "", ""), ("RwLock", "write ", "read ")] {
+        let ty = format!("{family}<Array<i64>>");
+        let head = format!("class V{{pub row:Array<i64>;}}class W{{pub l:{ty};}}");
+        for target in ["l", "w.l", "alias"] {
+            for (source, code) in [("a", Some(ErrorCode::E2408)), ("[a[0]]", None)] {
+                check_capabilities(
+                    &format!(
+                        "{head}fn test(a:Array<i64>,l:{ty},w:W){{let alias=l;lock {mode}{target} as mut x{{x={source};}}}}"
+                    ),
+                    code,
+                );
+            }
+        }
+        let save = format!("lock {mode}l as mut x{{x=a;}}");
+        let change = format!("lock {mode}other as x{{x[0]=42;}}");
+        let get = format!("lock {read}other as x{{println(x);}}");
+        let init = format!("let l={family}::new([0]);let other=l;");
+        let helpers = format!(
+            "fn set(l:{ty},v:V){{lock {mode}l as mut x{{x=v.row;}}}}fn edit(l:{ty}){{lock {mode}l as x{{x[0]=42;}}}}"
+        );
+        for (body, writes) in [
+            (format!("{save}{change}"), true),
+            (format!("{save}{get}"), false),
+            (
+                format!("lock {mode}l as mut x{{x=a;let alias=x;alias[0]=42;}}"),
+                true,
+            ),
+            (
+                format!("lock {mode}l as mut x{{let alias=x;x=a;alias[0]=42;}}"),
+                false,
+            ),
+            (
+                format!("{save}lock {mode}other as mut x{{x=[0];x[0]=42;}}"),
+                false,
+            ),
+            (
+                format!("lock {mode}l as mut x{{if true{{let mut x=[0];x=a;}}}}{change}"),
+                false,
+            ),
+            (
+                format!("let q=Mutex::new(1);lock q as l, {mode}l as mut x{{x=a;}}{change}"),
+                true,
+            ),
+            (
+                format!("let q={family}::new([1]);lock {mode}q as mut x{{x=a;}}{change}"),
+                false,
+            ),
+            (
+                format!("let w=new W(l);lock {mode}w.l as mut x{{x=a;}}{change}"),
+                true,
+            ),
+            (format!("set(l,new V(a));{change}"), true),
+            (format!("set(l,new V([a[0]]));{change}"), false),
+            (format!("set(l,new V(a));{get}"), false),
+            (format!("{save}edit(other);"), true),
+            ("edit(other);".into(), false),
+        ] {
+            check_capabilities(
+                &format!("{head}{helpers}fn test(a:Array<i64>){{{init}{body}}}"),
+                writes.then_some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn lock_binding_resolution_scales_with_members() {
+    use crate::parser::iter::{AstEvent, AstWalk};
+    for n in [2, 8, 32, 128] {
+        let mut src = "import std::collections::Array;fn test(a:Array<i64>){".to_string();
+        let mut names = vec![];
+        for i in 0..n {
+            src.push_str(&format!("let l{i}=Mutex::new([0]);"));
+            names.push(format!("l{i} as mut x{i}"));
+        }
+        src.push_str(&format!("lock {}{{", names.join(",")));
+        for i in 0..n {
+            src.push_str(&format!("x{i}=a;println(x{i}[0]);"));
+        }
+        src.push_str("}}");
+        let (program, diagnostics) =
+            crate::parser::Parser::new(crate::lexer::Lexer::new(&src).tokenize().unwrap()).parse();
+        assert!(diagnostics.is_empty());
+        let Item::Function(f) = &program.items[0] else {
+            panic!()
+        };
+        let bindings = AstWalk::new(AstEvent::Block(&f.body))
+            .filter(|e| matches!(e, AstEvent::LockBinding(_)))
+            .count();
+        assert_eq!(bindings, n);
+        ACCESS_PEAK.set(0);
+        let errors = check_imports(&src);
+        assert!(errors.is_empty(), "{errors:?}");
+        let peak = ACCESS_PEAK.get();
+        println!("lock bindings {bindings} graph {peak}");
+        assert!((n..=64 * n).contains(&peak));
+    }
+}
+
+#[test]
+fn call_storage_guarded_and_indexed_suffixes() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    for (guard, condition, arg) in [
+        ("if v.row[0]==9{return false;}", "v.row[0]==1", "w.x"),
+        ("", "v.row[0]==1 && w.x.row[0]==2", "w.x"),
+        ("", "v.row[0]==1", "w.vs[0]"),
+    ] {
+        for depth in [3, 6, 9, 32] {
+            for calls in [1, 2] {
+                let mut src = String::from(
+                    "class V{pub row:Array<i64>;}class W{pub x:V;pub vs:Array<V>;}fn s0(w:W,b:W,v:V)->bool{w.x=b.x;return v.row[0]==1;}",
+                );
+                for i in 1..=depth {
+                    let prev = i - 1;
+                    src.push_str(&format!("fn s{i}(w:W,b:W,v:V)->bool{{{guard}if {condition}{{return s{prev}(w,b,{arg});}}else{{return s{prev}(w,b,{arg});}}}}"));
+                }
+                let body = format!("s{depth}(w,b,b.x);").repeat(calls);
+                src.push_str(&format!("fn test(a:Array<i64>){{let w=new W(new V([0]),[new V([0])]);let b=new W(new V([0]),[new V([0])]);{body}b.x.row=a;w.x.row[0]=42;}}"));
+                REPLAY_WRITES.set(0);
+                REPLAY_NODES.set(0);
+                INSTALLATION_VISITS.set(0);
+                check_capabilities(&src, Some(ErrorCode::E0301));
+                assert_eq!(
+                    REPLAY_WRITES.get(),
+                    calls,
+                    "{guard} {condition} {arg} {depth}"
+                );
+                let nodes = REPLAY_NODES.get();
+                let visits = INSTALLATION_VISITS.get();
+                println!("suffix {condition} {arg} {depth} {calls} {nodes} {visits}");
+                assert!(nodes <= 48 * (depth + 1) * calls);
+                assert!(visits <= 8 * (depth + calls));
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_distinct_subscripts_and_guard_exits() {
+    use super::replay::REPLAY_WRITES;
+    for (right, writes) in [("0", 1), ("1", 2), ("i", 2)] {
+        let src = format!(
+            "class V{{pub row:Array<i64>;}}class W{{pub vs:Array<V>;}}fn edit(v:V){{v.row[0]=42;}}fn act(w:W,i:i64){{if i==9{{return;}}if i==0{{edit(w.vs[0]);}}else{{edit(w.vs[{right}]);}}}}fn test(a:Array<i64>){{act(new W([new V(a),new V([0])]),1);}}"
+        );
+        // A scalar element write is checked from its path alone. Exercise
+        // the same subscript choices on an installation that needs replay.
+        check_capabilities(&src, Some(ErrorCode::E0301));
+        let src = format!(
+            "class V{{pub row:Array<i64>;}}class W{{pub vs:Array<V>;}}fn edit(v:V){{v.row=[42];}}fn act(w:W,i:i64){{if i==9{{return;}}if i==0{{edit(w.vs[0]);}}else{{edit(w.vs[{right}]);}}}}fn test(a:Array<V>){{act(new W([a[0],new V([0])]),1);}}"
+        );
+        REPLAY_WRITES.set(0);
+        check_capabilities(&src, Some(ErrorCode::E0301));
+        assert_eq!(REPLAY_WRITES.get(), writes, "{right}");
+    }
+    // The early exit prevents the suffix from definitely replacing w.x.
+    let src = format!(
+        "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn act(w:W,b:W,i:i64){{if i==9{{return;}}if i==0{{set(w,b);}}else{{set(w,b);}}}}fn test(a:Array<i64>){{{FIELD_ARGS}w.x.row=a;act(w,b,9);w.x.row[0]=42;}}"
+    );
+    check_capabilities(&src, Some(ErrorCode::E0301));
+}
+
+#[test]
+fn call_storage_immutable_indices_share_replay() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    let observations = [
+        "0.5<1.0?j:0",
+        "Some(j).unwrap()",
+        "v.row.slice(0,1).len()-1",
+        "v.row.freeze().len()-1",
+        "v.row.concat(v.row).len()-2",
+        "Option::Some(j).unwrap_or(0)",
+        "Option::Some(j+1).unwrap()-1",
+        "Option::Some(j).unwrap()",
+        "v.row.slice(0,1)[0]",
+        "v.row.freeze()[0]",
+        "w.vs.slice(0,1).len()-1",
+        "v.row.slice(0,1).freeze().len()-1",
+        "v.row.concat([j]).slice(0,1).len()-1",
+        "Option::Some(v.row.slice(0,1)).unwrap().len()-1",
+        "v.row.slice(0,1).contains(j)?j:0",
+        "v.row.concat(v.row).index_of(j).unwrap_or(0)",
+        "Result<i64,String>::Ok(j).unwrap()",
+        r#""x".split(",").len()-1"#,
+    ];
+    for (prefix, left, right) in [
+        ("", "j", "j"),
+        ("let k=j;", "j", "k"),
+        ("", "w.i", "w.i"),
+        ("", "j+0", "j+0"),
+        ("let mut k=j;", "k", "k"),
+        ("let mut k=j;", "j", "k"),
+        ("let k=w.i;", "k", "w.i"),
+        ("let k=w.i+1;", "k", "w.i+1"),
+        ("", "!(w.i+j)", "!(w.i+j)"),
+        ("", "v.row.contains(j)?0:j", "v.row.contains(j)?0:j"),
+        (
+            "",
+            "v.row.index_of(j).unwrap_or(0)",
+            "v.row.index_of(j).unwrap_or(0)",
+        ),
+        (
+            "",
+            "v.row.content_equals(v.row)?0:j",
+            "v.row.content_equals(v.row)?0:j",
+        ),
+        (
+            "",
+            "v.row.index_of(j).is_some()?j:0",
+            "v.row.index_of(j).is_some()?j:0",
+        ),
+        (
+            "",
+            "v.row.index_of(j).unwrap()",
+            "v.row.index_of(j).unwrap()",
+        ),
+        ("", "[j].contains(w.i)?0:j", "[j].contains(w.i)?0:j"),
+        (
+            "",
+            "v.row.content_equals([j])?0:j",
+            "v.row.content_equals([j])?0:j",
+        ),
+        ("let k=j;", "v.row.contains(k)?0:j", "v.row.contains(j)?0:j"),
+        (
+            "let k=v.row.index_of(j);",
+            "k.unwrap_or(j)",
+            "v.row.index_of(j).unwrap_or(j)",
+        ),
+        ("let k=v.row.contains(j);", "k?0:j", "v.row.contains(j)?0:j"),
+        (
+            "",
+            "v.row.index_of(j+1).unwrap_or(j+2)",
+            "v.row.index_of(j+1).unwrap_or(j+2)",
+        ),
+        (
+            "",
+            "v.row.contains(v.row.index_of(j).unwrap_or(j))?j:0",
+            "v.row.contains(v.row.index_of(j).unwrap_or(j))?j:0",
+        ),
+        (
+            "",
+            "v.row.to_string().contains(j.to_string())?0:j",
+            "v.row.to_string().contains(j.to_string())?0:j",
+        ),
+        (
+            "",
+            r#"["x"].join("").contains("x")?0:j"#,
+            r#"["x"].join("").contains("x")?0:j"#,
+        ),
+        ("", "w.vs.len()-1", "w.vs.len()-1"),
+        ("", "v.row.len()-1", "v.row.len()-1"),
+        ("", "[j].len()-1", "[j].len()-1"),
+        ("let k=w.vs;", "k.len()-1", "w.vs.len()-1"),
+        ("let k=w.vs.len();", "k-1", "w.vs.len()-1"),
+        ("let k=[j];", "k.len()-1", "k.len()-1"),
+        ("let k=[j].freeze();", "k.len()-1", "k.len()-1"),
+        ("", "w.vs[j].row.len()-1", "w.vs[j].row.len()-1"),
+        ("", "[j][0]", "[j][0]"),
+        ("let k=[j];", "k[0]", "k[0]"),
+        ("", "[j,0][j]", "[j,0][j]"),
+        ("", "[[j]][0][0]", "[[j]][0][0]"),
+        ("let k=j;", "[j,w.i][0]", "[k,w.i][0]"),
+        ("", "[j][[0][0]]", "[j][[0][0]]"),
+        ("", "j==0?j:j", "j==0?j:j"),
+        ("", "j==0?0:1", "j==0?0:1"),
+        (
+            "",
+            "match true{true=>j,false=>j}",
+            "match true{true=>j,false=>j}",
+        ),
+        ("let k=j;", "match j{0=>1,_=>j}", "match k{0=>1,_=>k}"),
+        ("", "j==0?w.i+1:j", "j==0?w.i+1:j"),
+        ("", "match j{0=>1,x=>x}", "match j{0=>1,y=>y}"),
+        (
+            "",
+            "match j{0 if j==0=>0,_=>1}",
+            "match j{0 if j==0=>0,_=>1}",
+        ),
+    ]
+    .into_iter()
+    .chain(observations.map(|expr| ("", expr, expr)))
+    {
+        for depth in [3, 6, 9, 32, 64] {
+            for calls in [1, 2] {
+                let scalar = !matches!((prefix, right), ("", "j") | ("let k=j;", "k"));
+                let extra = if scalar { "pub i:i64;" } else { "" };
+                let init = if scalar { ",0" } else { "" };
+                let mut src = format!(
+                    "class V{{pub row:Array<i64>;}}class W{{pub x:V;pub vs:Array<V>;{extra}}}fn s0(w:W,b:W,v:V,j:i64)->bool{{w.x=b.x;return v.row[0]==1;}}"
+                );
+                for i in 1..=depth {
+                    let prev = i - 1;
+                    src.push_str(&format!("fn s{i}(w:W,b:W,v:V,j:i64)->bool{{{prefix}if v.row[0]==1{{return s{prev}(w,b,w.vs[{left}],j);}}else{{return s{prev}(w,b,w.vs[{right}],j);}}}}"));
+                }
+                let body = format!("s{depth}(w,b,b.x,0);").repeat(calls);
+                src.push_str(&format!("fn test(a:Array<i64>){{let w=new W(new V([0]),[new V([0])]{init});let b=new W(new V([0]),[new V([0])]{init});{body}b.x.row=a;w.x.row[0]=42;}}"));
+                REPLAY_WRITES.set(0);
+                REPLAY_NODES.set(0);
+                INSTALLATION_VISITS.set(0);
+                ACCESS_PEAK.set(0);
+                if right == "Some(j).unwrap()" {
+                    // The shorthand needs an expected Option type. Preserve
+                    // these diagnostics as well as the borrowed write.
+                    let ds = errors(&src);
+                    assert_eq!(ds.len(), 2 * depth + 1);
+                    assert!(
+                        ds[..2 * depth].iter().all(|d| d.code == ErrorCode::E1001
+                            && d.message.contains("shorthand `Some`"))
+                    );
+                    assert_eq!(ds[2 * depth].code, ErrorCode::E0301);
+                } else {
+                    check_capabilities(&src, Some(ErrorCode::E0301));
+                }
+                let (writes, nodes, visits, peak) = (
+                    REPLAY_WRITES.get(),
+                    REPLAY_NODES.get(),
+                    INSTALLATION_VISITS.get(),
+                    ACCESS_PEAK.get(),
+                );
+                if observations.contains(&right) {
+                    println!(
+                        "observation {right} {depth} {calls} {writes} {nodes} {visits} {peak}"
+                    );
+                    assert!(nodes <= (7 * depth + 8) * calls, "{right} {nodes}");
+                    assert!(peak <= 58 + 15 * calls, "{right} {peak}");
+                    assert_eq!(visits, 2 * depth + calls, "{right}");
+                } else if right.contains(".contains(")
+                    || right.contains(".index_of(")
+                    || right.contains(".content_equals(")
+                {
+                    println!(
+                        "reader {left} {right} {depth} {calls} {writes} {nodes} {visits} {peak}"
+                    );
+                    assert!(nodes <= (9 * depth + 8) * calls, "{left} {right}");
+                    assert_eq!(visits, 2 * depth + calls, "{left} {right}");
+                } else if right.contains(".len(") {
+                    println!(
+                        "length {left} {right} {depth} {calls} {writes} {nodes} {visits} {peak}"
+                    );
+                    assert_eq!(visits, 2 * depth + calls, "{left} {right}");
+                } else if left.starts_with('[') || left == "k[0]" {
+                    println!(
+                        "literal selection {left} {depth} {calls} {writes} {nodes} {visits} {peak}"
+                    );
+                    assert_eq!(visits, 2 * depth + calls);
+                } else if left.contains('?') || left.starts_with("match ") {
+                    println!(
+                        "conditional {left:?} {depth} {calls} {writes} {nodes} {visits} {peak}"
+                    );
+                } else if scalar {
+                    println!(
+                        "scalar {left} {right} {depth} {calls} {writes} {nodes} {visits} {peak}"
+                    );
+                } else {
+                    println!("subscript {right} {depth} {calls} {writes} {nodes} {visits} {peak}");
+                }
+                assert_eq!(writes, calls, "{prefix} {left} {right} {depth}");
+                assert!((1..=48 * (depth + 1) * calls).contains(&nodes));
+                assert!((1..=8 * (depth + calls)).contains(&visits));
+                assert!((1..=200 * (depth + 1) * calls).contains(&peak));
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_live_destination_grids() {
+    live_destination_grid(&[
+        ("simple", "j"),
+        (
+            "guard",
+            "match j{0 if let Some(n)=v.row.index_of(j)=>n,_=>j}",
+        ),
+        (
+            "chain",
+            "match j{x if let Some(n)=v.row.index_of(x) && let Some(y)=Option::Some(n) && y==x=>y,_=>j}",
+        ),
+        (
+            "mixed",
+            "Option::Some(v.row.concat([j]).freeze()[0]).unwrap_or(j)",
+        ),
+        (
+            "nested",
+            "match j{x if let Some(n)=v.row.slice(0,1).index_of(x)=>match n{z if let Some(k)=Option::Some(z)=>k,_=>j},_=>j}",
+        ),
+        // The selectors intentionally differ. The leaf keeps its distinct
+        // writes, and only the remaining forwarding work can be shared.
+        ("alternatives", "j+ARM"),
+        // A static field currently has no scalar number. Sharing the
+        // continuation cannot depend on recognizing its syntax.
+        ("opaque", "Global::i+j"),
+    ]);
+}
+#[test]
+fn call_storage_adt_transform() {
+    for (method, callback, output, copied) in [
+        ("map", "copy", "[x[0]]", true),
+        ("map", "copy", "x", false),
+        ("map", "|x:Array<i64>|[x[0]]", "x", true),
+        ("map", "|x:Array<i64>|x", "x", false),
+        ("and_then", "next", "[x[0]]", true),
+        ("and_then", "next", "x", false),
+        ("and_then", "|x:Array<i64>|Option::Some([x[0]])", "x", true),
+        ("and_then", "|x:Array<i64>|Option::Some(x)", "x", false),
+    ] {
+        let decl = format!(
+            "fn copy(x:Array<i64>)->Array<i64>{{{output}}}fn next(x:Array<i64>)->Option<Array<i64>>{{Some({output})}}"
+        );
+        let expr = format!("o.{method}({callback}).unwrap()");
+        for (helper, call) in [
+            (String::new(), expr.clone()),
+            (
+                format!("fn relay(o:Option<Array<i64>>)->Array<i64>{{{expr}}}"),
+                "relay(o)".into(),
+            ),
+        ] {
+            check_capabilities(
+                &format!(
+                    "{decl}{helper}fn test(a:Array<i64>){{let o:Option<Array<i64>>=Some(a);let m={call};m[0]=42;}}"
+                ),
+                (!copied).then_some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_adt_transform_effects_and_bypasses() {
+    for (expr, borrowed) in [
+        ("o.map(copy).unwrap()", false),
+        ("o.map(copy).map(identity).unwrap()", false),
+        ("o.map(identity).unwrap()", true),
+        ("o.map(|x:Array<i64>|a).unwrap()", true),
+        ("o.or_else(||Option::Some([0])).unwrap()", true),
+        ("none.or_else(||Option::Some(a)).unwrap()", true),
+        ("none.or_else(||Option::Some([a[0]])).unwrap()", false),
+        ("r.map(copy).unwrap()", false),
+        ("r.map(copy).unwrap_err()", true),
+        ("r.map_err(copy).unwrap()", true),
+        ("r.map_err(copy).unwrap_err()", false),
+        ("r.and_then(to_result).unwrap()", false),
+        ("r.and_then(to_result).unwrap_err()", true),
+        ("r.or_else(to_result).unwrap()", true),
+        ("r.or_else(to_result).unwrap_err()", false),
+    ] {
+        let src = format!(
+            "fn copy(x:Array<i64>)->Array<i64>{{[x[0]]}}fn identity(x:Array<i64>)->Array<i64>{{x}}fn to_result(x:Array<i64>)->Result<Array<i64>,Array<i64>>{{Ok([x[0]])}}fn test(a:Array<i64>){{let o:Option<Array<i64>>=Some(a);let none:Option<Array<i64>>=None;let r:Result<Array<i64>,Array<i64>>=true?Ok(a):Err(a);let v={expr};v[0]=42;}}"
+        );
+        check_capabilities(&src, borrowed.then_some(ErrorCode::E0301));
+    }
+    for (body, code) in [
+        (
+            "o.map(|v:V|{v.row[0]=42;return [0];});",
+            Some(ErrorCode::E0301),
+        ),
+        (
+            "o.map(|v:V|{x.row[0]=42;return [0];});",
+            Some(ErrorCode::E0301),
+        ),
+        (
+            "o.map(|v:V|{x.row=[0];return [0];});x.row[0]=42;",
+            Some(ErrorCode::E0301),
+        ),
+        ("o.map(|v:V|[v.row[0]]).unwrap()[0]=42;", None),
+        ("o.map(edit);", Some(ErrorCode::E0301)),
+        ("o.map(f);", Some(ErrorCode::E2408)),
+    ] {
+        check_capabilities(
+            &format!(
+                "class V{{pub row:Array<i64>;}}fn edit(v:V)->i64{{v.row[0]=42;return 1;}}fn test(a:Array<V>,f:fn(V)->i64){{let x=new V(a[0].row);let o:Option<V>=Some(a[0]);{body}}}"
+            ),
+            code,
+        );
+    }
+}
+
+#[test]
+fn call_storage_nested_destination_effects() {
+    for row in ["a", "[0]"] {
+        let source = format!(
+            "class V{{pub children:Array<V>;pub row:Array<i64>;}}class W{{pub x:V;}}fn index(w:W,x:V)->i64{{w.x=x;return 0;}}fn leaf(v:V){{v.row=[42];}}fn relay(v:V){{leaf(v.children[0]);}}fn run(v:V,w:W,x:V,y:V){{if true{{relay(v.children[index(w,x)].children[0]);}}else{{relay(v.children[index(w,y)].children[0]);}}}}fn test(v:V,a:Array<i64>){{let x=new V([],{row});let y=new V([],[0]);let w=new W(y);run(v,w,x,y);w.x.row[0]=42;}}"
+        );
+        super::replay::REPLAY_WRITES.set(0);
+        check_capabilities(&source, (row == "a").then_some(ErrorCode::E0301));
+        assert_eq!(super::replay::REPLAY_WRITES.get(), 4);
+    }
+}
+#[test]
+fn call_storage_nested_destination_grids() {
+    live_destination_grid(&[
+        ("path", "j].children[0"),
+        ("static_path", "Global::i+j].children[0"),
+        ("helper_path", "identity(j)].children[0"),
+        (
+            "deep_path",
+            "identity(j)].children[Global::i].children[j+ARM",
+        ),
+    ]);
+}
+fn live_destination_grid(cases: &[(&str, &str)]) {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    for &(kind, index) in cases {
+        for depth in [1, 3, 6, 9, 32, 64] {
+            for arms in [2, 4, 8] {
+                let mut defs = String::from(
+                    "fn identity(x:i64)->i64{x}class Global{pub static i:i64=0;}class V{pub row:Array<i64>;pub children:Array<V>;}fn s0(v:V,j:i64){v.row=[42];}",
+                );
+                for i in 1..=depth {
+                    defs.push_str(&format!("fn s{i}(v:V,j:i64){{"));
+                    for arm in 0..arms {
+                        if arm + 1 < arms {
+                            defs.push_str(&format!("if v.row[0]=={}{{", arm + 1));
+                        }
+                        let ix = index.replace("ARM", &arm.to_string());
+                        defs.push_str(&format!("s{}(v.children[{ix}],j);", i - 1));
+                        if arm + 1 < arms {
+                            defs.push_str("}else{");
+                        }
+                    }
+                    defs.push_str(&"}".repeat(arms));
+                }
+                for (params, root, error, calls) in [
+                    ("a:Array<V>", "a[0]", Some(ErrorCode::E0301), 1),
+                    ("a:V,readonly:Array<i64>", "a", None, 1),
+                    ("a:V,readonly:Array<i64>", "a", None, 2),
+                ] {
+                    let body = format!("s{depth}({root},0);").repeat(calls);
+                    let src = format!("{defs}fn test({params}){{{body}}}fn main(){{}}");
+                    REPLAY_WRITES.set(0);
+                    REPLAY_NODES.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    ACCESS_PEAK.set(0);
+                    check_capabilities(&src, error);
+                    let (writes, nodes, visits, peak) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        INSTALLATION_VISITS.get(),
+                        ACCESS_PEAK.get(),
+                    );
+                    println!(
+                        "live destination {kind} {depth} {arms} {root} {calls} {writes} {nodes} {visits} {peak}"
+                    );
+                    let leaves = if matches!(
+                        kind,
+                        "alternatives" | "opaque" | "static_path" | "helper_path" | "deep_path"
+                    ) {
+                        arms
+                    } else {
+                        1
+                    };
+                    assert_eq!(writes, calls * leaves, "{kind} {depth} {arms}");
+                    assert!((writes..=20 * (1 + depth * arms) * calls).contains(&nodes));
+                    assert_eq!(visits, arms * depth + calls);
+                    assert!((1..=56 * (1 + depth * arms) * calls).contains(&peak));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_live_destination_exception_edges() {
+    // Failure while selecting the child reaches the caller's handler
+    // before the replacement. The normal path sees the clean row.
+    for (row, code) in [("a", Some(ErrorCode::E0301)), ("[0]", None)] {
+        for index in [
+            "j",
+            "match j{0 if let Some(n)=Option::Some(j)=>n,_=>j}",
+            "j+ARM",
+        ] {
+            for tail in ["", "println(w.vs[0].row[0]);"] {
+                let mut arms = String::new();
+                for i in 0..4 {
+                    if i < 3 {
+                        arms.push_str(&format!("if j=={i}{{"));
+                    }
+                    arms.push_str(&format!(
+                        "relay(w.vs[{}]);{tail}",
+                        index.replace("ARM", &i.to_string())
+                    ));
+                    if i < 3 {
+                        arms.push_str("}else{");
+                    }
+                }
+                arms.push_str("}}}");
+                check_capabilities(
+                    &format!(
+                        "class V{{pub row:Array<i64>;}}class W{{pub vs:Array<V>;}}fn clear(v:V){{v.row=[0];}}fn relay(v:V){{clear(v);}}fn act(w:W,j:i64){{{arms}}}fn test(a:Array<i64>){{let v=new V({row});let w=new W([v]);defer match recover(){{Some(info)=>{{v.row[0]=42;}},None=>{{}}}}act(w,9);v.row=[0];}}"
+                    ),
+                    code,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_guard_binding_identity() {
+    check_index_replays(&[
+        (
+            "",
+            "match j{0 if let Some(n)=Option::Some(j)=>n,_=>k}",
+            "",
+            "match j{0 if let Some(x)=Option::Some(j)=>x,_=>k}",
+            1,
+        ),
+        (
+            "",
+            "match j{0 if let Some(n)=Option::Some(j)=>n,_=>k}",
+            "",
+            "match j{0 if let Some(n)=Option::Some(k)=>n,_=>k}",
+            2,
+        ),
+        (
+            "",
+            "match j{0 if let Some(k)=Option::Some(j)=>k,_=>k}",
+            "",
+            "match j{0 if let Some(x)=Option::Some(j)=>k,_=>k}",
+            2,
+        ),
+        (
+            "",
+            "match j{x if let Some(k)=Option::Some(x)=>k,_=>k}",
+            "",
+            "match j{x if let Some(y)=Option::Some(x)=>y,_=>k}",
+            1,
+        ),
+        (
+            "",
+            "match j{0 if let Some(n)=Option::Some(choose(j))=>n,_=>j}",
+            "",
+            "match j{0 if let Some(n)=Option::Some(choose(j))=>n,_=>j}",
+            2,
+        ),
+        (
+            "let x=[j];",
+            "match j{0 if let Some(n)=x.index_of(j)=>n,_=>j}",
+            "x[0]=k;",
+            "match j{0 if let Some(n)=x.index_of(j)=>n,_=>j}",
+            3,
+        ),
+    ]);
+}
+
+#[test]
+fn call_storage_replay_inputs_across_joins() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    // Each arm can present a different index or even one that has no
+    // structural number. The callee only observes w and b for storage.
+    for (shape, index) in [
+        (
+            "opaque",
+            "match j{0 if let Some(n)=v.row.index_of(j)=>n,_=>j}",
+        ),
+        ("different", "j+ARM"),
+        (
+            "mixed",
+            "Option::Some(v.row.concat([j]).freeze()[0]).unwrap_or(j)",
+        ),
+    ] {
+        for depth in [1, 3, 6, 9, 32, 64] {
+            for arms in [2, 4, 8] {
+                for calls in [1, 2] {
+                    let mut src = String::from(
+                        "class V{pub row:Array<i64>;}class W{pub x:V;pub vs:Array<V>;}fn s0(w:W,b:W,v:V,j:i64)->bool{w.x=b.x;return v.row[0]==1;}",
+                    );
+                    for i in 1..=depth {
+                        src.push_str(&format!("fn s{i}(w:W,b:W,v:V,j:i64)->bool{{"));
+                        for arm in 0..arms {
+                            if arm + 1 < arms {
+                                src.push_str(&format!("if v.row[0]=={arm}{{"));
+                            }
+                            let ix = index.replace("ARM", &arm.to_string());
+                            src.push_str(&format!("return s{}(w,b,w.vs[{ix}],j);", i - 1));
+                            if arm + 1 < arms {
+                                src.push('}');
+                            }
+                        }
+                        src.push('}');
+                    }
+                    let call = format!("s{depth}(w,b,b.x,0);").repeat(calls);
+                    src.push_str(&format!("fn test(a:Array<i64>){{let w=new W(new V([0]),[new V([0])]);let b=new W(new V([0]),[new V([0])]);{call}b.x.row=a;w.x.row[0]=42;}}"));
+                    REPLAY_WRITES.set(0);
+                    REPLAY_NODES.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    ACCESS_PEAK.set(0);
+                    check_capabilities(&src, Some(ErrorCode::E0301));
+                    let (w, n, v, p) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        INSTALLATION_VISITS.get(),
+                        ACCESS_PEAK.get(),
+                    );
+                    println!("demand {shape} {depth} {arms} {calls} {w} {n} {v} {p}");
+                    assert_eq!(w, calls);
+                    assert_eq!(v, arms * depth + calls);
+                    assert_eq!(n, 8 * calls);
+                    // The leaf's unused return load adds no access events.
+                    assert!((1..=54 + 15 * calls).contains(&p));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_replay_inputs_keep_evaluation_effects() {
+    use super::replay::REPLAY_WRITES;
+    // A forwarded scalar or receiver used to select a live destination
+    // must survive even though the storage role itself has no index.
+    for (index, other, writes) in [
+        ("j", "j,x", 1),
+        ("j", "k,x", 2),
+        ("x.row.len()-1", "j,y", 2),
+        ("x.row.index_of(j).unwrap_or(0)", "k,x", 2),
+        ("x.row.slice(0,1).freeze().len()-1", "j,y", 2),
+    ] {
+        let src = format!(
+            "class V{{pub row:Array<i64>;}}class W{{pub vs:Array<V>;}}
+             fn edit(v:V){{v.row=[42];}}
+             fn route(w:W,j:i64,x:V){{edit(w.vs[{index}]);}}
+             fn act(w:W,j:i64,k:i64,x:V,y:V){{if j==0{{route(w,j,x);}}else{{route(w,{other});}}}}
+             fn test(a:Array<V>){{act(new W([a[0],new V([0])]),0,1,new V([0]),new V([1]));}}"
+        );
+        REPLAY_WRITES.set(0);
+        check_capabilities(&src, Some(ErrorCode::E0301));
+        assert_eq!(REPLAY_WRITES.get(), writes, "{index} {other}");
+    }
+    // These calls ignore the projected argument. Each index evaluation
+    // installs a different alias before the common setter can execute.
+    for row in ["a", "[0]"] {
+        let src = format!(
+            "class V{{pub row:Array<i64>;}}class W{{pub x:V;pub y:V;pub vs:Array<V>;}}
+             fn choose(w:W,v:V)->i64{{w.x=v;return 0;}}
+             fn set(w:W,b:W,v:V){{w.y=b.y;}}
+             fn act(w:W,b:W,v:V,j:i64){{if j==0{{set(w,b,w.vs[choose(w,v)]);}}else{{set(w,b,w.vs[choose(w,b.x)]);}}}}
+             fn test(a:Array<i64>){{let w=new W(new V([0]),new V([0]),[new V([0])]);let b=new W(new V([0]),new V([0]),[new V([0])]);let v=new V([0]);act(w,b,v,0);v.row={row};w.x.row[0]=42;}}"
+        );
+        REPLAY_WRITES.set(0);
+        check_capabilities(&src, (row == "a").then_some(ErrorCode::E0301));
+        assert_eq!(REPLAY_WRITES.get(), 4);
+    }
+}
+
+#[test]
+fn call_storage_frozen_readers_require_resolved_methods() {
+    for read in ["x.contains(1)", "x.slice(0,1)", "x.freeze()"] {
+        let source = format!("fn f(){{let x=[1].freeze();println({read});}}");
+        check_capabilities(&source, Some(ErrorCode::E0350));
+    }
+}
+
+#[test]
+fn call_storage_index_identity_is_lexical() {
+    check_index_replays(&[
+        ("", "j", "", "j", 1),
+        (
+            "let x=[j];",
+            "x.contains(j)?0:j",
+            "",
+            "x.contains(k)?0:j",
+            2,
+        ),
+        (
+            "let x=[j];",
+            "x.contains(j)?0:j",
+            "",
+            "x.index_of(j).is_some()?0:j",
+            2,
+        ),
+        (
+            "let x=[j];",
+            "x.index_of(j).unwrap_or(j)",
+            "",
+            "x.index_of(j).unwrap_or(k)",
+            2,
+        ),
+        (
+            "let x=[j];",
+            "x.index_of(j).unwrap_or(j)",
+            "",
+            "x.index_of(k).unwrap_or(j)",
+            2,
+        ),
+        (
+            "let x=[j];let y=[j];",
+            "x.content_equals(y)?0:j",
+            "",
+            "x.content_equals(x)?0:j",
+            2,
+        ),
+        (
+            "let x=[j];let old=x.contains(j);x[0]=k;",
+            "old?0:j",
+            "",
+            "x.contains(j)?0:j",
+            3,
+        ),
+        (
+            "let x=[j];let y=x;let old=x.index_of(j);y.push(j);",
+            "old.unwrap_or(0)",
+            "",
+            "x.index_of(j).unwrap_or(0)",
+            3,
+        ),
+        (
+            "let x=[j];let y=[j];let old=x.content_equals(y);y[0]=k;",
+            "old?0:j",
+            "",
+            "x.content_equals(y)?0:j",
+            3,
+        ),
+        (
+            "let x=[j];",
+            "x.contains(choose(j))?0:j",
+            "",
+            "x.contains(choose(j))?0:j",
+            2,
+        ),
+        (
+            "let x=[j];",
+            "x.index_of(j).unwrap_or(choose(j))",
+            "",
+            "x.index_of(j).unwrap_or(choose(j))",
+            2,
+        ),
+        ("", "w.contains(j)?0:j", "", "w.contains(j)?0:j", 2),
+        ("", "w.vs.len()-1", "", "w.vs.len()-2", 2),
+        ("", "w.vs.len()-1", "w.vs=[new V([0])];", "w.vs.len()-1", 3),
+        ("", "[j].len()-1", "", "[j,k].len()-1", 2),
+        ("", "[choose(j)].len()-1", "", "[choose(j)].len()-1", 2),
+        ("let x=[j];let y=[j];", "x.len()-1", "", "y.len()-1", 2),
+        (
+            "let x=[j];let old=x.len();x.push(k);",
+            "old-1",
+            "",
+            "x.len()-1",
+            3,
+        ),
+        ("let x=[j];let old=x.len();", "old-1", "", "x.len()-1", 1),
+        (
+            "let x=[j];let y=x;let old=x.len();y.push(k);",
+            "old-1",
+            "",
+            "x.len()-1",
+            3,
+        ),
+        (
+            "let old=w.vs.len();w.vs.push(new V([0]));",
+            "old-1",
+            "",
+            "w.vs.len()-1",
+            3,
+        ),
+        ("", "w.len()", "", "w.len()", 2),
+        ("", "[j][0]", "", "[k][0]", 2),
+        ("", "[j,k][0]", "", "[j,k][1]", 2),
+        ("", "[j,k][j]", "", "[k,j][j]", 2),
+        ("", "[choose(j)][0]", "", "[choose(j)][0]", 2),
+        ("", "[j,choose(k)][0]", "", "[j,choose(k)][0]", 2),
+        ("", "[w.i][0]", "w.i=k;", "[w.i][0]", 3),
+        ("let z=[j];", "z[0]", "z[0]=k;", "z[0]", 3),
+        ("let x=[j];let y=[j];", "x[0]", "", "y[0]", 2),
+        ("", "j+0", "", "j-0", 2),
+        ("", "match j{k=>k}", "", "match j{x=>k}", 2),
+        (
+            "",
+            "match j{0 if j==0=>0,_=>1}",
+            "",
+            "match j{0 if k==0=>0,_=>1}",
+            2,
+        ),
+        ("", "j==0?0:1", "", "k==0?0:1", 2),
+        ("", "j==0?0:1", "", "j==0?1:0", 2),
+        ("", "w.i==0?j:k", "w.i=k;", "w.i==0?j:k", 3),
+        ("", "j==0?choose(j):k", "", "j==0?choose(j):k", 2),
+        ("", "match j{0=>j,_=>k}", "", "match j{1=>j,_=>k}", 2),
+        (
+            "",
+            "match j{0=>choose(j),_=>k}",
+            "",
+            "match j{0=>choose(j),_=>k}",
+            2,
+        ),
+        ("", "j+0", "", "j+1", 2),
+        ("", "w.i", "", "w.k", 2),
+        ("", "w.i", "w.i=k;", "w.i", 3),
+        ("let z=w.i;w.i=k;", "z", "", "w.i", 3),
+        ("", "choose(j)", "", "choose(j)", 2),
+        ("", "j+choose(k)", "", "j+choose(k)", 2),
+        ("", "j", "", "k", 2),
+        ("let z=j;", "z", "", "j", 1),
+        ("let z=j+1;", "z", "", "z", 1),
+        ("let z=j;", "z", "let z=k;", "z", 2),
+        ("let z=j;", "j", "let z=z;", "z", 1),
+        // Both setters execute in the analysis, plus the intervening
+        // write to the local cell or the object field.
+        ("let mut z=j;", "z", "z=k;", "z", 3),
+        ("let mut z=j;z=k;", "z", "", "z", 2),
+        ("let mut z=j;let old=z;z=k;", "old", "", "z", 3),
+        ("", "j", "w.vs=[new V([0])];", "j", 3),
+    ]);
+}
+
+#[test]
+fn call_storage_observations_keep_distinct_evaluations() {
+    // Here the selected object is itself the destination. Sharing requires
+    // the resolved operation, all operands and the same memory version.
+    for index in [
+        "0.5<1.0?j:0",
+        "Option::Some(j).unwrap()",
+        "v.row.slice(0,1).len()-1",
+        "v.row.freeze().len()-1",
+        "v.row.concat(v.row).len()-2",
+        "v.row.contains(j)?0:j",
+        "v.row.index_of(j).unwrap_or(0)",
+        "v.row.content_equals(v.row)?0:j",
+        "Option::Some(v.row.concat([j]).freeze()[0]).unwrap_or(j)",
+        "Result<i64,String>::Ok(j).unwrap()",
+        "v.row.concat([j]).slice(0,1).index_of(j).unwrap_or(k)",
+    ] {
+        check_index_replays(&[("let v=w.vs[j];", index, "", index, 1)]);
+    }
+    check_index_replays(&[
+        ("", "0.5<1.0?j:0", "", "1.5<1.0?j:0", 2),
+        (
+            "",
+            "Option::Some(j).unwrap()",
+            "",
+            "Option::Some(k).unwrap()",
+            2,
+        ),
+        (
+            "",
+            "Option::Some(choose(j)).unwrap()",
+            "",
+            "Option::Some(choose(j)).unwrap()",
+            2,
+        ),
+        (
+            "let x=[j,k];",
+            "x.slice(0,1).len()",
+            "",
+            "x.slice(1,2).len()",
+            2,
+        ),
+        (
+            "let x=[j,k];",
+            "x.slice(0,1).len()",
+            "",
+            "x.slice(0,2).len()",
+            2,
+        ),
+        (
+            "let x=[j];",
+            "x.concat([k]).len()",
+            "",
+            "x.concat([j]).len()",
+            2,
+        ),
+        (
+            "let x=[j];",
+            "x.slice(0,choose(j)).len()",
+            "",
+            "x.slice(0,choose(j)).len()",
+            2,
+        ),
+        (
+            "let x=[j];let y=x;let old=x.freeze();y.push(k);",
+            "old.len()",
+            "",
+            "x.freeze().len()",
+            3,
+        ),
+        (
+            "let x=[j];let y=x;let old=x.concat(x).len();y.push(k);",
+            "old",
+            "",
+            "x.concat(x).len()",
+            3,
+        ),
+        (
+            "let x=[j];let y=x.slice(0,1);let z=x.slice(0,1);",
+            "y.len()",
+            "",
+            "z.len()",
+            2,
+        ),
+    ]);
+}
+
+fn check_index_replays(cases: &[(&str, &str, &str, &str, usize)]) {
+    use super::replay::REPLAY_WRITES;
+    for &(before, left, update, right, writes) in cases {
+        let src = format!(
+            "class V{{pub row:Array<i64>;}}class W{{pub vs:Array<V>;pub i:i64;pub k:i64;pub fn len(self)->i64{{return self.i;}}pub fn contains(self,n:i64)->bool{{return n==self.i;}}}}fn choose(j:i64)->i64{{return j;}}fn edit(v:V){{v.row=[42];}}fn act(w:W,j:i64,k:i64){{{before}if j==0{{edit(w.vs[{left}]);}}else{{{update}edit(w.vs[{right}]);}}}}fn test(a:Array<V>){{act(new W([a[0],new V([0])],0,1),0,1);}}"
+        );
+        REPLAY_WRITES.set(0);
+        check_capabilities(&src, Some(ErrorCode::E0301));
+        assert_eq!(REPLAY_WRITES.get(), writes, "{src}");
+    }
+}
+
+#[test]
+fn call_storage_method_operands_keep_effectful_selections() {
+    for receiver in ["w", "[w][0]"] {
+        for arg in ["v", "[v][0]"] {
+            for (row, expected) in [("a", Some(ErrorCode::E0301)), ("[a[0]]", None)] {
+                let source = format!(
+                    "class V{{pub row:Array<i64>;}}class W{{pub x:V;pub fn contains(self,v:V)->bool{{self.x=v;return true;}}}}fn act(w:W,v:V){{let n=[1];let y=n[{receiver}.contains({arg})?0:0];}}fn test(a:Array<i64>){{let w=new W(new V([0]));let v=new V([1]);act(w,v);v.row={row};w.x.row[0]=42;}}"
+                );
+                check_capabilities(&source, expected);
+            }
+        }
+    }
+    // Two evaluations of an unknown callback need not yield the same key.
+    super::replay::REPLAY_WRITES.set(0);
+    check_capabilities(
+        "class V{pub row:Array<i64>;}class W{pub vs:Array<V>;}fn edit(v:V){v.row=[42];}fn act(w:W,f:fn(i64)->i64){let x=[0];if true{edit(w.vs[x.contains(f(1))?0:1]);}else{edit(w.vs[x.contains(f(1))?0:1]);}}fn test(a:Array<V>,f:fn(i64)->i64){act(new W([a[0],new V([0])]),f);}",
+        Some(ErrorCode::E0301),
+    );
+    assert_eq!(super::replay::REPLAY_WRITES.get(), 2);
+}
+
+#[test]
+fn inferred_array_callable_slots_match_explicit_declarations() {
+    for ty in ["Array", "Array<i64>"] {
+        for body in [
+            "take(test);",
+            "let mut f=test;f([1]);",
+            "let f:fn(Array<i64>)=true?test:test;f([1]);",
+            "let mut f=test;let mut g=f;g([1]);",
+            "let f=true?test:other;f([1]);",
+            "let f=match true{true=>test,false=>test};f([1]);",
+            "let fs=[test];let f=fs[0];f([1]);",
+            "let mut f=test;f=other;f([1]);",
+            "let mut f=other;f=test;f([1]);",
+            "let mut f=test;take(f);",
+            "take(true?test:test);",
+            "let fs=[test];take(fs[0]);",
+        ] {
+            check_capabilities(
+                &format!(
+                    "fn test(xs:{ty}){{println(xs.len());}}fn other(xs:Array<i64>){{println(xs.len());}}fn take(f:fn(Array<i64>)){{f([1]);}}fn main(){{{body}}}"
+                ),
+                None,
+            );
+        }
+        for body in [
+            "take(make);",
+            "let mut f=make;let out:Array<i64>=f();",
+            "let f:fn()->Array<i64>=true?make:make;let out=f();",
+            "let f=true?make:make;let out:Array<i64>=f();",
+            "let mut f=make;take(f);",
+        ] {
+            check_capabilities(
+                &format!(
+                    "fn make()->{ty}{{[]}}fn take(f:fn()->Array<i64>){{println(f().len());}}fn main(){{{body}}}"
+                ),
+                None,
+            );
+        }
+    }
+    check_capabilities(
+        "fn test(xs:Array){}fn main(){let mut f=test;f([1]);f([false]);}",
+        Some(ErrorCode::E0201),
+    );
+    check_capabilities(
+        "fn test(xs:Array){}fn main(){let mut f=test;}",
+        Some(ErrorCode::E1001),
+    );
+    for body in ["let mut f=test;", "test([]);"] {
+        check_capabilities(
+            &format!("fn test(xs:Array){{println(xs.len());}}fn main(){{{body}}}"),
+            Some(ErrorCode::E1001),
+        );
+    }
+}
+
+#[test]
+fn inferred_array_bound_integer_witnesses_are_concrete() {
+    for (decl, expr) in [
+        ("let n=1;", "n"),
+        ("let a=[1];", "a[0]"),
+        ("let a=[[1]];", "a[0][0]"),
+        ("let n=-1;", "n"),
+        ("let n=1+2;", "n"),
+        ("let n=true?1:2;", "n"),
+        ("let (n,k)=(1,2);", "n"),
+        ("", "[1][0]"),
+        ("", "[1].pop()"),
+    ] {
+        for (first, last, element) in [(expr, "x", "i64"), ("x", expr, "i32")] {
+            for ty in ["Array".to_owned(), format!("Array<{element}>")] {
+                let src = format!(
+                    "import std::collections::Array;fn test(xs:{ty}){{println(xs.len());}}fn main(){{{decl}let x:i32=1;test([{first}]);test([{last}]);}}"
+                );
+                let ds = check_imports(&src);
+                assert_eq!(ds.len(), 1, "{src}: {ds:?}");
+                assert_eq!(ds[0].code, ErrorCode::E0201);
+                assert!(
+                    ds[0].primary_span().unwrap().start >= src.rfind("test(").unwrap(),
+                    "{src}: {ds:?}"
+                );
+            }
+        }
+    }
+    for expr in ["1", "-1", "1+2", "true?1:2"] {
+        check_capabilities(
+            &format!("fn test(xs:Array){{}}fn main(){{let x:i32=1;test([{expr}]);test([x]);}}"),
+            None,
+        );
+    }
+    check_capabilities(
+        "fn test(xs:Array){}fn main(){let x:i8=1;test([128]);test([x]);}",
+        Some(ErrorCode::E0052),
+    );
+}
+
+#[test]
+fn inferred_array_callable_component_context() {
+    for (decl, body) in [
+        (
+            "class C{pub fn take(self,f:fn(Array<i64>)){f([1]);}}",
+            "let c=new C();c.take(test);",
+        ),
+        (
+            "class C{pub static fn take(f:fn(Array<i64>)){f([1]);}}",
+            "C::take(test);",
+        ),
+        ("class C{pub f:fn(Array<i64>);}", "let c=new C(test);"),
+        (
+            "class C{pub f:fn(Array<i64>);}",
+            "let c=new C(other);c.f=test;",
+        ),
+        ("", "let fs:Array<fn(Array<i64>)>=[test];"),
+        ("", "let f:fn(Array<i64>)=other;let g=true?test:f;"),
+        ("", "let fs=[other];fs[0]=test;"),
+        ("", "let f=|g:fn(Array<i64>)|{g([1]);};f(test);"),
+    ] {
+        for ty in ["Array", "Array<i64>"] {
+            check_capabilities(
+                &format!(
+                    "fn test(xs:{ty}){{println(xs.len());}}fn other(xs:Array<i64>){{println(xs.len());}}{decl}fn main(){{{body}}}"
+                ),
+                None,
+            );
+        }
+    }
+}
+
+#[test]
+fn inferred_array_callable_projections_and_component_constraints() {
+    for ty in ["Array", "Array<i64>"] {
+        for body in [
+            "let fs=[test];fs[0]([1]);",
+            "let (f,n)=(test,1);f([1]);",
+            "let fs=[test];for f in fs{f([1]);}",
+            "let mut fs=[test];fs.push(other);",
+            "let mut fs=[other];fs.push(test);",
+            "let f:Option<fn(Array<i64>)> = Some(test);let g=f.unwrap();g([1]);",
+            "let fs=[[test]];for row in fs{for f in row{f([1]);}}",
+            "let (n,f)=(1,test);f([1]);",
+            "let f:Result<fn(Array<i64>),String>=Ok(test);let g=f.unwrap();g([1]);",
+            "let f:Result<String,fn(Array<i64>)>=Err(test);let g=f.unwrap_err();g([1]);",
+            "let fs=[test];fs[0]=other;",
+            "let (f,n)=(test,1);let a:fn(Array<i64>)=f;",
+            "let fs=[test];let g=fs.pop();g([1]);",
+            "let fs=[test];fs.insert(0,other);",
+            "let fs=[test];fs.fill(other);",
+            "let fs=[test];let g=fs.concat([other]);",
+            "let f:Option<Option<fn(Array<i64>)>>=Some(Some(test));",
+            "let fs:Array<Option<fn(Array<i64>)>>=[Some(test)];",
+            "let f:Option<Array<fn(Array<i64>)>>=Some([test]);",
+            "let f:Option<fn(Array<i64>)>=Some(test);match f{Some(g)=>g([1]),None=>{}};",
+            "let f:Option<fn(Array<i64>)>=Some(other);let g=f.unwrap_or(test);",
+            "let mut fs=[test];fs.push(other);fs[0]([1]);",
+            "let a=[test];for f in a{let g=f;g([1]);}",
+            "let c=[test];let p:Option<fn(Array<i64>)>=Some(c[0]);",
+            "let fs=[Option::Some(test)];let f=fs[0].unwrap();f([1]);",
+            "let fs=[Option::Some(test)];fs.push(Option::Some(other));",
+            "let fs=[Option::Some(other)];fs.push(Option::Some(test));",
+            "let f=Option::Some(test);match f{Some(g)=>g([1]),None=>{}};",
+            "let x:Option<fn(Array<i64>)>=Some(other);let a=[x];a.push(Some(test));",
+            "let fs=[(test,1)];fs.push((other,2));",
+            "let fs=[(other,1)];fs.push((test,2));",
+            "let fs=[(test,1)];for pair in fs{let (f,n)=pair;f([1]);}",
+        ] {
+            check_capabilities(
+                &format!(
+                    "fn test(xs:{ty}){{println(xs.len());}}fn other(xs:Array<i64>){{println(xs.len());}}fn main(){{{body}}}"
+                ),
+                None,
+            );
+        }
+        for body in [
+            "let fs:Array<fn(Array<i64>)>=[take];fs[0](make());",
+            "let f:Option<fn(Array<i64>)>=Some(take);match f{Some(g)=>g(make()),None=>{}};",
+            "let fs=[make];let x:Array<i64>=fs[0]();",
+            "let (f,n)=(make,1);let x:Array<i64>=f();",
+            "let fs=[make];for f in fs{let x:Array<i64>=f();}",
+            "let f:Option<fn()->Array<i64>>=Some(make);",
+        ] {
+            check_capabilities(
+                &format!("fn make()->{ty}{{[]}}fn take(a:Array<i64>){{}}fn main(){{{body}}}"),
+                None,
+            );
+        }
+    }
+    check_capabilities(
+        "fn test(xs:Array){}fn main(){let fs=[test];fs[0]([1]);fs[0]([false]);}",
+        Some(ErrorCode::E0201),
+    );
+    check_capabilities(
+        "fn test(xs:Array){}fn main(){let (n,f)=(1,test);println(n);}",
+        Some(ErrorCode::E1001),
+    );
+}
+
+#[test]
+fn inferred_array_fixed_and_frozen_callable_evidence() {
+    let imports = "import std::collections::Map;import std::collections::FrozenArray;import std::collections::FrozenMap;";
+    for ty in ["Array", "Array<i64>"] {
+        check_capabilities(
+            &format!(
+                "class FrozenMap<T>{{pub value:T;pub fn get(self,i:i64)->T{{self.value}}}}fn test(xs:{ty}){{println(xs.len());}}fn main(){{let c=new FrozenMap(test);let f=c.get(0);f([1]);}}"
+            ),
+            None,
+        );
+        let decl = format!(
+            "{imports}fn test(xs:{ty}){{println(xs.len());}}fn other(xs:Array<i64>){{}}fn take(fs:[fn(Array<i64>);1]){{println(fs.len());}}"
+        );
+        for body in [
+            "let fs:[fn(Array<i64>);1]=[test];fs[0]([1]);",
+            "let fs:[fn(Array<i64>);2]=[test,other];",
+            "take([test]);",
+            "let fs:[[fn(Array<i64>);1];1]=[[test]];",
+            "let a:[Option<fn(Array<i64>)>;1]=[Some(test)];",
+            "let a:Option<[fn(Array<i64>);1]>=Some([test]);",
+            "let fs=[test];let gs=fs.freeze();gs[0]([1]);",
+            "let fs=[test];let gs=fs.freeze();for g in gs{g([1]);}",
+            "let fs=[[test]];let gs=fs.freeze();gs[0][0]([1]);",
+            "let fs=[Option::Some(test)];let gs=fs.freeze();let f=gs[0].unwrap();f([1]);",
+            "let fs=[test];let gs:FrozenArray<fn(Array<i64>)>=fs.freeze();",
+            "let m=Map::new();m.insert(1,test);let fm=m.freeze();let g=fm.get(1).unwrap();g([1]);",
+            "let m=Map::new();m.insert(1,test);let fm=m.freeze();match fm.get(1){Some(g)=>g([1]),None=>{}};",
+            "let m=Map::new();m.insert(1,test);let fm=m.freeze();let g=fm.get(1).unwrap_or(other);",
+            "let m=Map::new();m.insert(1,[test]);let fm=m.freeze();let gs=fm.get(1).unwrap();gs[0]([1]);",
+            "let m=Map::new();m.insert(1,test);let fm:FrozenMap<i64,fn(Array<i64>)>=m.freeze();",
+        ] {
+            check_capabilities(&format!("{decl}fn main(){{{body}}}"), None);
+        }
+        for body in [
+            "let fs:[fn(Array<i64>);2]=[test];",
+            "let fs:[fn(Array<i64>);1]=[test,test];",
+            "take([test,test]);",
+            "let fs:[fn(Array<i64>);1]=[test];fs[0]([true]);",
+            "let fs=[test];let gs=fs.freeze();gs[0]([1]);gs[0]([false]);",
+        ] {
+            check_capabilities(
+                &format!("{decl}fn main(){{{body}}}"),
+                Some(ErrorCode::E0201),
+            );
+        }
+        for body in [
+            "let fs:[fn()->Array<i64>;1]=[make];",
+            "let fs=[make];let gs=fs.freeze();let x:Array<i64>=gs[0]();",
+            "let m=Map::new();m.insert(1,make);let fm=m.freeze();let g=fm.get(1).unwrap();let x:Array<i64>=g();",
+        ] {
+            check_capabilities(
+                &format!("{imports}fn make()->{ty}{{[]}}fn main(){{{body}}}"),
+                None,
+            );
+        }
+    }
+    check_capabilities(
+        "fn test(xs:Array){}fn main(){let fs=[test];let gs=fs.freeze();}",
+        Some(ErrorCode::E1001),
+    );
+}
+
+#[test]
+fn call_storage_fixed_callback_inputs_require_complete_literals() {
+    for ty in ["Array", "Array<i64>"] {
+        check_capabilities(
+            &format!(
+                "fn test(xs:{ty}){{println(xs.len());}}fn take(fs:[fn(Array<i64>);1]){{fs[0]([1]);}}fn main(){{take([test]);}}"
+            ),
+            None,
+        );
+    }
+    for (visibility, calls, code) in [
+        ("", "run([reader],a);", None),
+        ("", "run([writer],a);", Some(ErrorCode::E0301)),
+        (
+            "",
+            "run([reader],a);run([writer],a);",
+            Some(ErrorCode::E0301),
+        ),
+        ("pub ", "run([reader],a);", Some(ErrorCode::E2408)),
+        ("", "let alias=run;run([reader],a);", Some(ErrorCode::E2408)),
+        (
+            "",
+            "let fs:[fn(V);1]=[reader];fs[0]=writer;run(fs,a);",
+            Some(ErrorCode::E2408),
+        ),
+    ] {
+        check_capabilities(
+            &format!(
+                "{FIELD_PAIR}fn reader(v:V){{println(v.row);}}fn writer(v:V){{v.row[0]=42;}}{visibility}fn run(fs:[fn(V);1],a:Array<V>){{fs[0](a[0]);}}fn main(){{let a=[new V([1])];{calls}}}"
+            ),
+            code,
+        );
+    }
+}
+
+#[test]
+fn call_storage_projected_callable_results_keep_actual_aliases() {
+    for path in [
+        "let fs:[fn(Array<i64>)->Array<i64>;1]=[id];let y=fs[0](a);",
+        "let fs=[id];let gs=fs.freeze();let y=gs[0](a);",
+        "let fs=[id];let gs=fs.freeze();for g in gs{let y=g(a);",
+        "let m=Map::new();m.insert(1,id);let g=m.get(1).unwrap();let y=g(a);",
+        "let m=Map::new();m.insert(1,id);let n=[m];let g=n[0].get(1).unwrap();let y=g(a);",
+        "let m=Map::new();m.insert(1,id);let n=[m];let g=n[0].freeze().get(1).unwrap();let y=g(a);",
+        "let m=Map::new();m.insert(1,id);let n=Map::new();n.insert(2,m);let g=n.get(2).unwrap().get(1).unwrap();let y=g(a);",
+        "let m=Map::new();m.insert(1,id);let fm=m.freeze();let g=fm.get(1).unwrap();let y=g(a);",
+        "let m=Map<i64,fn(Array<i64>)->Array<i64>>::new();m.insert(1,id);let fm=m.freeze();let g=fm.get(1).unwrap();let y=g(a);",
+    ] {
+        for ty in ["Array", "Array<i64>"] {
+            for (result, code) in [("a", Some(ErrorCode::E0301)), ("[a[0]]", None)] {
+                let end = if path.contains("for g") { "}" } else { "" };
+                check_capabilities(
+                    &format!(
+                        "import std::collections::Map;fn id(a:{ty})->Array<i64>{{return {result};}}fn test(a:Array<i64>){{{path}y[0]=42;{end}}}"
+                    ),
+                    code,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_array_map_components_survive_storage_and_selection() {
+    for ty in ["Array", "Array<i64>"] {
+        for body in [
+            "let a:M<i64,fn(Array<i64>)>=m;",
+            "let a:Array<M<i64,fn(Array<i64>)>>=[m];",
+            "let n=M<i64,fn(Array<i64>)>::new();let a=[m,n];",
+            "let n=M<i64,fn(Array<i64>)>::new();let a=[n,m];",
+        ] {
+            check_capabilities(
+                &format!(
+                    "import std::collections::Map as M;fn test(xs:{ty}){{}}fn main(){{let m=M::new();m.insert(1,test);{body}}}"
+                ),
+                None,
+            );
+        }
+        for body in [
+            "let a=[m];let g=a[0].get(1).unwrap();g([1]);",
+            "let a=[m];let g=a[0].freeze().get(1).unwrap();g([1]);",
+            "let n=Map::new();n.insert(2,m);let g=n.get(2).unwrap().get(1).unwrap();g([1]);",
+            "let n=true?m:m;let g=n.get(1).unwrap();g([1]);",
+            "let a=[m];for n in a{let g=n.get(1).unwrap();g([1]);}",
+            "let a=[m];let gs=a[0].values();gs[0]([1]);",
+            "let a=[m];let g=a[0].remove(1).unwrap();g([1]);",
+            "for e in m{let (x,g)=e;g([1]);}",
+            "for e in m.entries(){let (x,g)=e;g([1]);}",
+            "let n=Map::new();n.insert(2,m);let g=n.values()[0].get(1).unwrap();g([1]);",
+            "let n=Option::Some(m).unwrap();let g=n.get(1).unwrap();g([1]);",
+            "let a=[m];let n=a.freeze()[0];let g=n.get(1).unwrap();g([1]);",
+            "let a=[m];let n=a.pop();let g=n.get(1).unwrap();g([1]);",
+            "let a:Array<Map<i64,fn(Array<i64>)>>=[m];",
+            "let a=[m];a[0].insert(2,other);",
+            "let n=Map::new();n.insert(2,other);let a=true?n:m;",
+        ] {
+            check_capabilities(
+                &format!(
+                    "import std::collections::Map;fn test(xs:{ty}){{println(xs.len());}}fn other(xs:Array<i64>){{}}fn main(){{let m=Map::new();m.insert(1,test);{body}}}"
+                ),
+                None,
+            );
+        }
+        for body in [
+            "let g=a[0].get(false).unwrap();g([1]);",
+            "let g=a[0].get(1).unwrap();g([1]);g([true]);",
+        ] {
+            check_capabilities(
+                &format!(
+                    "import std::collections::Map;fn test(xs:{ty}){{}}fn main(){{let m=Map::new();m.insert(1,test);let a=[m];{body}}}"
+                ),
+                Some(ErrorCode::E0201),
+            );
+        }
+    }
+    check_capabilities(
+        "import std::collections::Map;fn test(xs:Array){}fn main(){let m=Map::new();m.insert(1,test);let a=[m];println(a[0].keys());}",
+        Some(ErrorCode::E1001),
+    );
+}
+
+#[test]
+fn inferred_array_callback_context() {
+    for ty in ["Array", "Array<i64>"] {
+        for (decl, call) in [
+            ("", "let x:Array<i64>=o.map(make).unwrap();"),
+            (
+                "",
+                "let x:Array<i64>=o.map(|x:Array<i64>|make(x)).unwrap();",
+            ),
+            ("", "let x:Array<i64>=o.map(|x|make(x)).unwrap();"),
+            ("", "let f=make;let x:Array<i64>=o.map(f).unwrap();"),
+            ("", "let fs=[make];let x:Array<i64>=o.map(fs[0]).unwrap();"),
+            ("", "let x:Option<Array<i64>>=o.map(make);"),
+            (
+                "",
+                "let f=Option::Some(make).unwrap();let x:Array<i64>=o.map(f).unwrap();",
+            ),
+            (
+                "",
+                "let z=o.map(make);let x:Array<i64>=z.unwrap();let y:Array<i64>=z.unwrap();",
+            ),
+            ("", "let x:Array<i64>=o.map(make).unwrap_or([1]);"),
+            (
+                "",
+                "let x:Array<i64>=o.and_then(|n:Array<i64>|Option::Some(make(n))).unwrap();",
+            ),
+            (
+                "",
+                "let r:Result<i64,Array<i64>>=Err([1]);let x:Array<i64>=r.map_err(make).unwrap_err();",
+            ),
+            (
+                "fn relay(a:Array){let x:Array<i64>=a[0].map(make).unwrap();}",
+                "relay([o]);",
+            ),
+            (
+                "fn relay(a:Array){let f=|x:Array<i64>|make(x);let x:Array<i64>=a[0].map(f).unwrap();}",
+                "relay([o]);",
+            ),
+        ] {
+            check_capabilities(
+                &format!(
+                    "fn make(xs:Array<i64>)->{ty}{{[]}}{decl}fn main(){{let o:Option<Array<i64>>=Some([1]);{call}}}"
+                ),
+                None,
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_captured_callback_inputs() {
+    for callback in ["f", "|x:Array<i64>|f(x)", "|x|f(x)"] {
+        for (body, code) in [("[x[0]]", None), ("x", Some(ErrorCode::E0301))] {
+            check_capabilities(
+                &format!(
+                    "fn copy(x:Array<i64>)->Array<i64>{{{body}}}fn relay(o:Option<Array<i64>>,f:fn(Array<i64>)->Array<i64>)->Array<i64>{{o.map({callback}).unwrap()}}fn test(a:Array<i64>){{let o:Option<Array<i64>>=Some(a);let m=relay(o,copy);m[0]=42;}}"
+                ),
+                code,
+            );
+        }
+    }
+    check_capabilities(
+        "fn identity(x:Array<i64>)->Array<i64>{x}fn relay(o:Option<Array<i64>>,f:fn(Array<i64>)->Array<i64>)->Array<i64>{o.map(|x:Array<i64>|f(x)).unwrap()}fn test(a:Array<i64>){let o:Option<Array<i64>>=Some(a);println(relay(o,identity));}",
+        None,
+    );
+    check_capabilities(
+        "fn relay(o:Option<Array<i64>>,f:fn(Array<i64>)->Array<i64>)->Array<i64>{o.map(|x:Array<i64>|f(x)).unwrap()}",
+        Some(ErrorCode::E2408),
+    );
+}
+
+fn forwarding_branches(
+    depth: usize,
+    arms: usize,
+    left: &str,
+    right: &str,
+    tail: &str,
+    [before, inside, after]: [&str; 3],
+) -> String {
+    forwarding_layout(depth, arms, left, right, before, after, |_| (inside, tail))
+}
+
+fn forwarding_layout<'a>(
+    depth: usize,
+    arms: usize,
+    left: &str,
+    right: &str,
+    before: &str,
+    after: &str,
+    layout: impl Fn(usize) -> (&'a str, &'a str),
+) -> String {
+    let mut defs = String::from(
+        "fn identity(x:i64)->i64{x}class Global{pub static i:i64=0;}class V{pub row:Array<i64>;pub children:Array<V>;}fn s0(v:V,w:V,j:i64){v.row=[42];w.row=[43];}",
+    );
+    for i in 1..=depth {
+        defs.push_str(&format!("fn s{i}(v:V,w:V,j:i64){{"));
+        defs.push_str(before);
+        for arm in 0..arms {
+            if arm + 1 < arms {
+                defs.push_str(&format!("if v.row[0]=={arm}{{"));
+            }
+            let (inside, tail) = layout(arm);
+            defs.push_str(inside);
+            let a = left.replace("ARM", &arm.to_string());
+            let b = right.replace("REV", &(arms - arm - 1).to_string());
+            defs.push_str(&format!(
+                "s{}(v.children[{a}].children[0],w.children[{b}].children[0],j);",
+                i - 1
+            ));
+            defs.push_str(&tail.replace("ARM", &arm.to_string()));
+            if arm + 1 < arms {
+                defs.push_str("}else{");
+            }
+        }
+        defs.push_str(&"}".repeat(arms - 1));
+        defs.push_str(after);
+        defs.push('}');
+    }
+    defs
+}
+
+#[test]
+fn call_storage_argument_vector_grids() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    for (kind, left, right) in [
+        ("simple", "j", "j"),
+        ("static", "Global::i+j", "Global::i+j"),
+        ("helper", "identity(j)", "identity(j)"),
+        ("paired", "identity(j)+ARM", "Global::i+REV"),
+    ] {
+        for depth in [1, 3, 6, 9, 32, 64] {
+            for arms in [2, 4, 8] {
+                let defs = forwarding_branches(depth, arms, left, right, "", [""; 3]);
+                for (args, calls, error) in [
+                    ("v,w", 1, None),
+                    ("v,w", 2, None),
+                    ("a[0],w", 1, Some(ErrorCode::E0301)),
+                    ("v,a[0]", 1, Some(ErrorCode::E0301)),
+                ] {
+                    let body = format!("s{depth}({args},0);").repeat(calls);
+                    let source = format!("{defs}fn test(v:V,w:V,a:Array<V>){{{body}}}");
+                    REPLAY_WRITES.set(0);
+                    REPLAY_NODES.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    ACCESS_PEAK.set(0);
+                    check_capabilities(&source, error);
+                    let (writes, nodes, visits, peak) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        INSTALLATION_VISITS.get(),
+                        ACCESS_PEAK.get(),
+                    );
+                    println!(
+                        "argument vector {kind} {depth} {arms} {args} {calls} {writes} {nodes} {visits} {peak}"
+                    );
+                    if kind == "helper" {
+                        // Scalar forwarding evidence belongs to the compiler.
+                        // Replaying it would allocate a frame per index read.
+                        let leaf = 21 * arms + 1;
+                        let layer = 12 * arms + 3;
+                        assert!(nodes <= (leaf + layer * (depth - 1)) * calls);
+                    }
+                    let leaves = if kind == "simple" { 1 } else { arms };
+                    assert_eq!(writes, 2 * calls * leaves);
+                    assert!((writes..=40 * (1 + arms * depth) * calls).contains(&nodes));
+                    assert_eq!(visits, 2 * (arms * depth + calls));
+                    assert!((1..=112 * (1 + arms * depth) * calls).contains(&peak));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_array_bypassed_payload_context() {
+    for ty in ["Array", "Array<i64>"] {
+        for (decl, body) in [
+            ("", "let x=o.map(make).or_else(fallback).unwrap();"),
+            (
+                "",
+                "let x=o.map(make).or_else(||Option::Some([1])).unwrap();",
+            ),
+            (
+                "",
+                "let x:Array<i64>=o.map(make).or_else(fallback).unwrap();",
+            ),
+            (
+                "",
+                "let x:Array<i64>=o.map(make).or_else(||Option::Some([1])).unwrap();",
+            ),
+            (
+                "",
+                "let z=o.map(make);let x:Option<Array<i64>>=z.or_else(fallback);",
+            ),
+            (
+                "",
+                "let x:Array<i64>=o.map(|x|make(x)).or_else(fallback).or_else(fallback).unwrap();",
+            ),
+            (
+                "",
+                "let x:Array<i64>=o.or_else(||Option::Some(make([1]))).unwrap();",
+            ),
+            (
+                "",
+                "let r:Result<Array<i64>,i64>=Ok([1]);let x:Array<i64>=r.map(make).map_err(|i:i64|i).unwrap();",
+            ),
+            (
+                "",
+                "let r:Result<i64,Array<i64>>=Err([1]);let x:Array<i64>=r.map_err(make).map(|i:i64|i).unwrap_err();",
+            ),
+            (
+                "fn relay(a:Array){let x:Array<i64>=a[0].map(make).or_else(fallback).unwrap();}",
+                "relay([o]);",
+            ),
+        ] {
+            check_capabilities(
+                &format!(
+                    "fn make(xs:Array<i64>)->{ty}{{[]}}fn fallback()->Option<Array<i64>>{{Some([1])}}{decl}fn main(){{let o:Option<Array<i64>>=Some([1]);{body}}}"
+                ),
+                None,
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_captured_callback_aliases() {
+    for binding in [
+        "let g=f;",
+        "let h=f;let g=h;",
+        "let g:fn(Array<i64>)->Array<i64>=f;",
+    ] {
+        for callback in ["g", "|x:Array<i64>|g(x)", "|x|g(x)"] {
+            let relay = format!(
+                "fn relay(o:Option<Array<i64>>,f:fn(Array<i64>)->Array<i64>)->Array<i64>{{{binding}o.map({callback}).unwrap()}}"
+            );
+            for (body, code) in [("[x[0]]", None), ("x", Some(ErrorCode::E0301))] {
+                check_capabilities(
+                    &format!(
+                        "fn copy(x:Array<i64>)->Array<i64>{{{body}}}{relay}fn test(a:Array<i64>){{let o:Option<Array<i64>>=Some(a);let m=relay(o,copy);m[0]=42;}}"
+                    ),
+                    code,
+                );
+            }
+            if callback != "g" {
+                check_capabilities(&relay, Some(ErrorCode::E2408));
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_continuation_grids() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    for (kind, index, tail, stores) in [
+        ("read", "Global::i+j", "println(v.row[0]);", 0),
+        (
+            "sequence",
+            "identity(j)",
+            "let n=v.row[0];let m=w.row[0];println(n+m);",
+            0,
+        ),
+        (
+            "branch",
+            "identity(j)",
+            "if w.row[0]==0{println(v.row);}else{println(w.row);}",
+            0,
+        ),
+        (
+            "writes",
+            "Global::i+j",
+            "println(v.row[0]);if j==0{v.row=[ARM];}else{w.row=[ARM];}",
+            2,
+        ),
+        (
+            "distinct",
+            "identity(j)+ARM",
+            "v.row=[ARM];println(w.row[0]);",
+            1,
+        ),
+    ] {
+        for depth in [3, 6, 9, 32] {
+            for arms in [2, 4, 8] {
+                let defs = forwarding_branches(
+                    depth,
+                    arms,
+                    index,
+                    &index.replace("ARM", "REV"),
+                    tail,
+                    [""; 3],
+                );
+                for (args, calls, code) in [
+                    ("v,w", 1, None),
+                    ("v,w", 2, None),
+                    ("a[0],w", 1, Some(ErrorCode::E0301)),
+                    ("v,a[0]", 1, Some(ErrorCode::E0301)),
+                ] {
+                    let body = format!("s{depth}({args},0);").repeat(calls);
+                    let src = format!("{defs}fn test(v:V,w:V,a:Array<V>){{{body}}}");
+                    REPLAY_WRITES.set(0);
+                    REPLAY_NODES.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    ACCESS_PEAK.set(0);
+                    check_capabilities(&src, code);
+                    let (w, n, v, p) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        INSTALLATION_VISITS.get(),
+                        ACCESS_PEAK.get(),
+                    );
+                    println!("postcall {kind} {depth} {arms} {args} {calls} {w} {n} {v} {p}");
+                    assert_eq!(w, calls * arms * (2 + depth * stores));
+                    assert!((w..=48 * (1 + arms * depth) * calls).contains(&n));
+                    match stores {
+                        0 => assert_eq!(v, 2 * (depth * arms + calls)),
+                        2 => assert_eq!(v, 2 * arms * (depth + calls)),
+                        _ => assert!(
+                            (depth * arms + calls..=4 * arms * (depth + calls)).contains(&v)
+                        ),
+                    }
+                    assert!((1..=128 * (1 + arms * depth) * calls).contains(&p));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_continuation_order_and_capture() {
+    for (left, right, code) in [
+        (
+            "w.x=new V([0]);w.x.row[0]=42;",
+            "w.x=new V([1]);w.x.row[0]=42;",
+            None,
+        ),
+        (
+            "w.x.row[0]=42;w.x=new V([0]);",
+            "w.x=new V([1]);w.x.row[0]=42;",
+            Some(ErrorCode::E0301),
+        ),
+        (
+            "w.x=new V([0]);",
+            "if j==0{w.x.row[0]=42;}",
+            Some(ErrorCode::E0301),
+        ),
+    ] {
+        check_capabilities(
+            &format!(
+                "class V{{pub row:Array<i64>;}}class W{{pub x:V;pub vs:Array<V>;}}fn index(j:i64)->i64{{j}}fn set(v:V){{v.row=[0];}}fn relay(v:V){{set(v);}}fn act(w:W,j:i64){{if j==0{{relay(w.vs[index(j)]);{left}}}else{{relay(w.vs[index(j)]);{right}}}}}fn test(a:Array<i64>){{let w=new W(new V(a),[new V([1])]);act(w,0);}}"
+            ),
+            code,
+        );
+    }
+    // The selection saved before replacement cannot be merged with a
+    // later read of the same field, even through an element projection.
+    for (old, new) in [("a[0]", "new V([1])"), ("new V([1])", "a[0]")] {
+        check_capabilities(
+            &format!(
+                "class V{{pub row:Array<i64>;}}class W{{pub vs:Array<V>;}}fn set(v:V){{v.row=[0];}}fn relay(v:V){{set(v);}}fn act(w:W,v:V,j:i64){{let saved=w.vs[j];w.vs=[v];if j==0{{relay(saved);println(j);}}else{{relay(w.vs[j]);println(j);}}}}fn test(a:Array<V>){{act(new W([{old}]),{new},0);}}"
+            ),
+            Some(ErrorCode::E0301),
+        );
+    }
+}
+
+#[test]
+fn call_storage_equivalent_post_call_sequences() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    for depth in [3, 6, 9, 32] {
+        for arms in [2, 4, 8] {
+            for tail in [
+                "touch(v);touch(w);println(v.row[0]);",
+                "if j==0{touch(v);}else{touch(w);}",
+            ] {
+                let defs =
+                    forwarding_branches(depth, arms, "Global::i+j", "Global::i+j", tail, [""; 3]);
+                let src = format!(
+                    "{defs}fn touch(v:V){{v.row=[1];}}fn test(v:V,w:V,a:Array<V>){{s{depth}(v,w,0);}}"
+                );
+                REPLAY_WRITES.set(0);
+                REPLAY_NODES.set(0);
+                check_capabilities(&src, None);
+                // The leaf retains every weak selector. Each higher level
+                // shares a two-operation continuation across all arms.
+                let writes = REPLAY_WRITES.get();
+                let nodes = REPLAY_NODES.get();
+                println!("post operations {depth} {arms} {writes} {nodes}");
+                assert_eq!(writes, 4 * arms + 2 * (depth - 1));
+                assert!(nodes <= 48 * (1 + arms * depth));
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_array_guards_and_unary_evidence() {
+    for guard in ["xs[0]", "!xs[0]", "!(!xs[0])"] {
+        for (ty, code) in [
+            ("Array", None),
+            ("Array<bool>", None),
+            ("Array<i64>", Some(ErrorCode::E0201)),
+        ] {
+            check_capabilities(
+                &format!(
+                    "fn test(xs:{ty}){{match 1{{1 if {guard}=>println(1),_=>println(2)}};}}fn main(){{test([]);}}"
+                ),
+                code,
+            );
+        }
+    }
+    for (ty, code) in [
+        ("Array", Some(ErrorCode::E1001)),
+        ("Array<bool>", None),
+        ("Array<i64>", None),
+    ] {
+        for expr in ["!xs[0]", "!(!xs[0])"] {
+            let result = expr.replace("xs", "make()");
+            check_capabilities(
+                &format!("fn make()->{ty}{{[]}}fn main(){{println({result});}}"),
+                code,
+            );
+            check_capabilities(
+                &format!("fn test(xs:{ty}){{println({expr});}}fn main(){{test([]);}}"),
+                code,
+            );
+        }
+    }
+    for (ty, actual) in [("bool", "false"), ("i64", "1")] {
+        for param in ["Array".to_owned(), format!("Array<{ty}>")] {
+            for (input, body) in [
+                (actual, "println(!xs[0]);".to_string()),
+                ("", format!("let x:{ty}=!xs[0];println(x);")),
+                ("", format!("let x=!xs[0];let y:{ty}=x;println(y);")),
+            ] {
+                check_capabilities(
+                    &format!("fn test(xs:{param}){{{body}}}fn main(){{test([{input}]);}}"),
+                    None,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_loop_boundaries_share_forwarding() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    let reading = "for k in 0..j{println(k);}";
+    for (kind, before, inside, after, index, tail) in [
+        ("control", "", "", "", "j", ""),
+        ("prefix", reading, "", "", "j", ""),
+        ("suffix", "", "", reading, "j", ""),
+        (
+            "nested",
+            "for n in 0..j{for k in 0..n{if k==1{println(v.row[0]);}}}",
+            "",
+            "",
+            "j",
+            "",
+        ),
+        (
+            "while",
+            "while j<0{println(w.row[0]);break;}",
+            "",
+            "",
+            "j",
+            "",
+        ),
+        ("arms", "", reading, "", "j", ""),
+        ("weak", reading, "", "", "identity(j)", "println(v.row[0]);"),
+        (
+            "both",
+            reading,
+            "",
+            reading,
+            "Global::i+j",
+            "println(w.row[0]);",
+        ),
+    ] {
+        for depth in [3, 6, 9, 32] {
+            for arms in [2, 4, 8] {
+                let defs =
+                    forwarding_branches(depth, arms, index, index, tail, [before, inside, after]);
+                for (args, calls, code) in [
+                    ("v,w", 1, None),
+                    ("v,w", 2, None),
+                    ("a[0],w", 1, Some(ErrorCode::E0301)),
+                ] {
+                    let body = format!("s{depth}({args},0);").repeat(calls);
+                    let test = format!("{defs}fn test(v:V,w:V,a:Array<V>){{{body}}}");
+                    REPLAY_WRITES.set(0);
+                    REPLAY_NODES.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    ACCESS_PEAK.set(0);
+                    check_capabilities(&test, code);
+                    let (writes, nodes, visits, peak) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        INSTALLATION_VISITS.get(),
+                        ACCESS_PEAK.get(),
+                    );
+                    println!(
+                        "loop boundary {kind} {depth} {arms} {args} {calls} {writes} {nodes} {visits} {peak}"
+                    );
+                    assert_eq!(writes, 2 * calls * if index == "j" { 1 } else { arms });
+                    assert_eq!(visits, 2 * (depth * arms + calls));
+                    assert!((writes..=48 * (1 + arms * depth) * calls).contains(&nodes));
+                    assert!((1..=144 * (1 + arms * depth) * calls).contains(&peak));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_loop_effects_survive_folding() {
+    // A return bypasses the definite replacement. A break or continue
+    // rejoins the shared call, including when the loop has no iterations.
+    for (effect, code) in [
+        ("break;", None),
+        ("continue;", None),
+        ("return;", Some(ErrorCode::E0301)),
+        ("w.x.row[0]=42;", Some(ErrorCode::E0301)),
+    ] {
+        let src = format!(
+            "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn act(w:W,b:W,i:i64){{for k in 0..i{{if k==0{{{effect}}}}}if i==0{{set(w,b);}}else{{set(w,b);}}}}fn test(a:Array<i64>){{{FIELD_ARGS}w.x.row=a;act(w,b,1);w.x.row[0]=42;}}"
+        );
+        check_capabilities(&src, code);
+    }
+    // An installation before one call changes the selected destination.
+    // A loop after it changes the destination for the caller's next write.
+    for (arm, inner) in [
+        ("for k in 0..i{w.x=b.x;}edit(w.x);", Some(ErrorCode::E0301)),
+        ("edit(w.x);for k in 0..i{w.x=b.x;}", None),
+    ] {
+        let body = format!(
+            "{FIELD_PAIR}fn edit(v:V){{v.row[0]=42;}}fn act(w:W,b:W,i:i64){{if i==0{{edit(w.x);}}else{{{arm}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row=a;act(w,b,1);"
+        );
+        check_capabilities(&format!("{body}}}"), inner);
+        let ds = errors(&format!("{body}w.x.row[0]=42;}}"));
+        assert_eq!(ds.len(), 1 + usize::from(inner.is_some()), "{body}: {ds:?}");
+        assert!(ds.iter().all(|d| d.code == ErrorCode::E0301));
+    }
+}
+
+#[test]
+fn inferred_array_intrinsic_parameter_contracts() {
+    for (owner, init, element, methods) in [
+        (
+            "String",
+            "\"hello\"",
+            "String",
+            &[
+                "split(xs[0])",
+                "contains(xs[0])",
+                "find(xs[0]).is_some()",
+                "starts_with(xs[0])",
+                "ends_with(xs[0])",
+                "replace(xs[0],xs[1])",
+            ][..],
+        ),
+        (
+            "String",
+            "\"hello\"",
+            "i64",
+            &[
+                "slice(xs[0],2)",
+                "substring(0,xs[0])",
+                "byte_at(xs[0])",
+                "repeat(xs[0])",
+            ][..],
+        ),
+        ("Option<i64>", "Some(1)", "String", &["expect(xs[0])"][..]),
+        (
+            "Result<i64,String>",
+            "Ok(1)",
+            "String",
+            &["expect(xs[0])"][..],
+        ),
+        (
+            "i32",
+            "1",
+            "i32",
+            &["wrapping_add(xs[0])", "checked_mul(xs[0]).is_some()"][..],
+        ),
+    ] {
+        for method in methods {
+            for (ty, code) in [
+                ("Array".to_owned(), None),
+                (format!("Array<{element}>"), None),
+                (
+                    if element == "String" {
+                        "Array<i64>"
+                    } else {
+                        "Array<String>"
+                    }
+                    .to_owned(),
+                    Some(ErrorCode::E0201),
+                ),
+            ] {
+                for (bindings, receiver, args) in [
+                    (format!("let x:{owner}={init};"), "x", ""),
+                    (String::new(), "items[0]", ",items:Array"),
+                ] {
+                    let actual = if args.is_empty() { "" } else { ",[x]" };
+                    let source = format!(
+                        "fn test(xs:{ty}{args}){{{bindings}println({receiver}.{method});}}fn main(){{let x:{owner}={init};test([]{actual});}}"
+                    );
+                    let ds = errors(&source);
+                    assert_eq!(ds.first().map(|d| d.code), code, "{source}: {ds:?}");
+                    assert!(ds.iter().all(|d| Some(d.code) == code), "{source}: {ds:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_region_sharing() {
+    use super::replay::{REPLAY_NODES, REPLAY_REGISTRATIONS, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    for (case, before, inside, after, index, tail) in [
+        (
+            "nested_choice",
+            "",
+            "defer println(j);for k in 0..1{if k==0{println(j);}else{println(k);}",
+            "",
+            "j",
+            "continue;}",
+        ),
+        (
+            "recovery",
+            "",
+            "defer match recover(){Some(info)=>println(info.message),None=>{}}",
+            "",
+            "j",
+            "return;",
+        ),
+        ("local_pre", "", "defer println(j);", "", "j", ""),
+        ("local_post", "", "", "", "j", "defer println(j);"),
+        ("local_loop", "", "for k in 0..1{", "", "j", "}"),
+        ("handler_loop", "", "defer {for k in 0..1{", "", "j", "}}"),
+        (
+            "mixed",
+            "defer println(j);for n in 0..1{",
+            "defer println(j);for k in 0..1{defer println(k);",
+            "}",
+            "j",
+            "}defer println(j);",
+        ),
+        (
+            "while_exit",
+            "",
+            "while j>0{defer println(j);",
+            "",
+            "j",
+            "break;}",
+        ),
+        (
+            "local_weak",
+            "",
+            "defer println(j);for k in 0..1{",
+            "",
+            "identity(j)",
+            "}",
+        ),
+        ("return", "defer println(j);", "", "", "j", "return;"),
+        ("break", "for k in 0..1{", "", "}", "j", "break;"),
+        ("continue", "for k in 0..j{", "", "}", "j", "continue;"),
+        (
+            "pre",
+            "defer println(j);",
+            "for k in 0..j{println(k);}",
+            "",
+            "j",
+            "",
+        ),
+        (
+            "post",
+            "defer println(j);",
+            "",
+            "",
+            "j",
+            "for k in 0..j{println(k);}",
+        ),
+        (
+            "nested_exit",
+            "defer {println(j);}for k in 0..j{",
+            "for n in 0..k{println(n);}",
+            "}",
+            "identity(j)",
+            "println(v.row[0]);break;",
+        ),
+        ("registration", "defer println(j);", "", "", "j", ""),
+        ("block", "defer {println(j);}", "", "", "j", ""),
+        ("body", "for k in 0..1{", "", "}", "j", ""),
+        (
+            "nested",
+            "for k in 0..j{while j<0{",
+            "",
+            "break;}}",
+            "j",
+            "println(v.row[0]);",
+        ),
+        ("cleanup", "defer {", "", "}", "j", ""),
+        (
+            "combined",
+            "defer println(j);for k in 0..j{defer {println(k);}",
+            "",
+            "}",
+            "identity(j)",
+            "println(w.row[0]);",
+        ),
+        (
+            "backedge",
+            "for k in 0..j{if k==0{continue;}",
+            "",
+            "if k==1{break;}}",
+            "Global::i+j",
+            "",
+        ),
+    ] {
+        for depth in [3, 6, 9, 24] {
+            for arms in [2, 4, 8] {
+                let defs =
+                    forwarding_branches(depth, arms, index, index, tail, [before, inside, after]);
+                for (args, calls, code) in [
+                    ("v,w", 1, None),
+                    ("v,w", 2, None),
+                    ("a[0],w", 1, Some(ErrorCode::E0301)),
+                ] {
+                    let body = format!("s{depth}({args},0);").repeat(calls);
+                    let source = format!("{defs}fn test(v:V,w:V,a:Array<V>){{{body}}}");
+                    REPLAY_REGISTRATIONS.set(0);
+                    REPLAY_WRITES.set(0);
+                    REPLAY_NODES.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    ACCESS_PEAK.set(0);
+                    check_capabilities(&source, code);
+                    let (writes, nodes, visits, peak) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        INSTALLATION_VISITS.get(),
+                        ACCESS_PEAK.get(),
+                    );
+                    println!(
+                        "region cases {case} {depth} {arms} {args} {calls} {writes} {nodes} {visits} {peak}"
+                    );
+                    let registrations = REPLAY_REGISTRATIONS.get();
+                    let outside =
+                        before.matches("defer ").count() + after.matches("defer ").count();
+                    let arm = inside.matches("defer ").count() + tail.matches("defer ").count();
+                    let leaves = if index == "j" { 1 } else { arms };
+                    println!("handler counts {case} {depth} {arms} {args} {calls} {registrations}");
+                    assert_eq!(
+                        registrations,
+                        calls * (depth * outside + (depth - 1 + leaves) * arm)
+                    );
+                    assert_eq!(writes, 2 * calls * if index == "j" { 1 } else { arms });
+                    assert_eq!(visits, 2 * (depth * arms + calls));
+                    assert!((writes..=48 * (1 + arms * depth) * calls).contains(&nodes));
+                    assert!((1..=144 * (1 + arms * depth) * calls).contains(&peak));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_array_intrinsic_owners_and_messages() {
+    for (element, body) in [
+        ("String", "println(Option::Some(xs[0]).expect(xs[0]));"),
+        ("String", "let o=Option::Some(1);println(o.expect(xs[0]));"),
+        ("bool", "let c=new C();println(c.split(xs[0]));"),
+        ("bool", "let c=new C();println(c.expect(xs[0]));"),
+        ("bool", "let c=AtomicBool::new(true);c.store(xs[0]);"),
+        ("bool", "let c=AtomicBool::new(xs[0]);println(c.load());"),
+        (
+            "i64",
+            "let c=AtomicI64::new(0);println(c.compare_exchange(0,xs[0]));",
+        ),
+        ("i64", "let c=Channel<i64>::with_capacity(xs[0]);c.close();"),
+        ("i64", "let c=BlockingCell<i64>::new(1);c.set(xs[0]);"),
+        (
+            "bool",
+            "let c=BlockingRwCell<bool>::new(true);c.write(xs[0]);",
+        ),
+    ] {
+        for (ty, code) in [
+            ("Array".to_owned(), None),
+            (format!("Array<{element}>"), None),
+            ("Array<f64>".to_owned(), Some(ErrorCode::E0201)),
+        ] {
+            let src = format!(
+                "class C{{pub fn split(self,a:bool)->bool{{a}}pub fn expect(self,b:bool)->bool{{b}}}}fn test(xs:{ty}){{{body}}}fn main(){{test([]);}}"
+            );
+            check_capabilities(&src, code);
+        }
+    }
+}
+
+#[test]
+fn call_storage_region_exits_and_cleanup_order() {
+    for (before, after, bad) in [
+        ("defer {w.x.row[0]=42;}defer {w.x=c.x;}", "", false),
+        ("defer {w.x=c.x;}defer {w.x.row[0]=42;}", "", true),
+        (
+            "defer match recover(){Some(info)=>{w.x.row[0]=42;},None=>{}}",
+            "panic(\"fail\");",
+            true,
+        ),
+        ("for k in 0..i{", "break;}w.x.row[0]=42;", true),
+        ("for k in 0..i{", "continue;}w.x.row[0]=42;", true),
+        ("for k in 0..i{", "return;}w.x.row[0]=42;", false),
+    ] {
+        let src = format!(
+            "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn act(w:W,b:W,c:W,i:i64){{{before}if i==0{{set(w,b);}}else{{set(w,b);}}{after}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row=a;act(w,b,c,1);}}"
+        );
+        check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+    }
+}
+
+#[test]
+fn call_storage_region_sequential_calls() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    for n in [1, 4, 16, 64] {
+        let choices = "if i==0{set(w,b);}else{set(w,b);}".repeat(n);
+        let src = format!(
+            "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn act(w:W,b:W,i:i64){{defer println(i);for k in 0..i{{{choices}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}act(w,b,1);}}"
+        );
+        REPLAY_NODES.set(0);
+        REPLAY_WRITES.set(0);
+        INSTALLATION_VISITS.set(0);
+        check_capabilities(&src, None);
+        let (writes, nodes, visits) = (
+            REPLAY_WRITES.get(),
+            REPLAY_NODES.get(),
+            INSTALLATION_VISITS.get(),
+        );
+        println!("sequential regions {n} {writes} {nodes} {visits}");
+        assert_eq!(writes, n);
+        assert!(nodes <= 32 * (1 + n) && visits <= 8 * (1 + n));
+    }
+}
+
+#[test]
+fn inferred_array_free_builtin_inputs() {
+    for (element, body) in [
+        ("String", "panic(xs[0]);"),
+        ("i64", "sleep(xs[0]);"),
+        ("f64", "println(pow(xs[0],2.0));"),
+        ("f64", "println(pow(2.0,xs[0]));"),
+        ("f64", "println(powf(xs[0],2.0));"),
+        ("f64", "println(powf(2.0,xs[0]));"),
+        ("f64", "let f=pow;let g=f;println(g(xs[0],2.0));"),
+        ("f64", "let mut f=pow;println(f(xs[0],2.0));"),
+    ] {
+        for (ty, code) in [
+            ("Array".to_owned(), None),
+            (format!("Array<{element}>"), None),
+            ("Array<bool>".to_owned(), Some(ErrorCode::E0201)),
+        ] {
+            let source = format!("fn test(xs:{ty}){{{body}}}fn main(){{test([]);}}");
+            let ds = errors(&source);
+            assert_eq!(ds.first().map(|d| d.code), code, "{source}: {ds:?}");
+            assert!(ds.iter().all(|d| Some(d.code) == code), "{source}: {ds:?}");
+        }
+    }
+}
+
+#[test]
+fn inferred_array_free_builtin_resolution() {
+    for (decl, body) in [
+        ("fn pow(x:bool,y:f64)->bool{x}", "println(pow(xs[0],2.0));"),
+        ("fn sleep(x:bool){println(x);}", "sleep(xs[0]);"),
+        ("", "let panic=|x:bool|x;println(panic(xs[0]));"),
+        ("", "let powf=|x:bool,y:f64|x;println(powf(xs[0],2.0));"),
+    ] {
+        let source = format!("{decl}fn test(xs:Array){{{body}}}fn main(){{test([]);}}");
+        check_capabilities(&source, None);
+    }
+    for call in ["pow(xs[0])", "powf(xs[0],2.0,3.0)", "sleep(xs[0],1)"] {
+        let source = format!("fn test(xs:Array){{{call};}}fn main(){{test([]);}}");
+        let ds = errors(&source);
+        assert!(
+            ds.iter().any(|d| d.code == ErrorCode::E1001),
+            "{source}: {ds:?}"
+        );
+        assert!(
+            ds.iter().any(|d| d.code == ErrorCode::E0201),
+            "{source}: {ds:?}"
+        );
+    }
+}
+
+#[test]
+fn call_storage_region_distinct_transfers() {
+    for (left, right, after, bad) in [
+        ("return;", "return;", "w.x.row[0]=42;", false),
+        ("return;", "break;", "w.x.row[0]=42;", true),
+        ("break;", "return;", "w.x.row[0]=42;", true),
+        ("continue;", "return;", "w.x.row[0]=42;", true),
+        ("break;", "break;", "w.x=c.x;w.x.row[0]=42;", false),
+    ] {
+        let src = format!(
+            "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn act(w:W,b:W,c:W,i:i64){{defer println(i);for k in 0..i{{if k==0{{set(w,b);{left}}}else{{set(w,b);{right}}}}}{after}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row=a;act(w,b,c,1);}}"
+        );
+        check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+    }
+}
+
+#[test]
+fn inferred_array_static_and_format_contracts() {
+    for (ty, expr) in [
+        ("String", "println(i64::parse(xs[0]).unwrap())"),
+        ("String", "println(f64::parse(xs[0]).unwrap())"),
+        ("f64", "println(f64::sqrt(xs[0]))"),
+        ("i64", "println(f64::from_i64(xs[0]))"),
+        ("i64", "println(i64::clamp(1,0,xs[0]))"),
+        ("f64", r#"println(format("{:.6f}",xs[0]))"#),
+        ("f64", r#"panic("{:.6f}",xs[0])"#),
+        ("f64", r#"println(format("{{}} {} {:.17g}",true,xs[0]))"#),
+        ("f64", r#"panic("{{{:.16f}}} {}",xs[0],0)"#),
+    ] {
+        let wrong = if ty == "i64" { "String" } else { "i64" };
+        for (param, error) in [
+            ("Array".to_owned(), None),
+            (format!("Array<{ty}>"), None),
+            (format!("Array<{wrong}>"), Some(ErrorCode::E0201)),
+        ] {
+            let src = format!("fn test(xs:{param}){{{expr};}}fn main(){{test([]);}}");
+            check_capabilities(&src, error);
+        }
+    }
+    for (ty, expr) in [
+        ("i64", r#"i64::parse("1").unwrap()"#),
+        ("f64", r#"f64::parse("1").unwrap()"#),
+        ("i64", "f64::trunc_to_i64(1.0)"),
+        ("String", "f64::to_string(1.0)"),
+        ("f64", "f64::max(1.0,2.0)"),
+        ("Result<i64,ParseIntError>", r#"i64::parse("1")"#),
+        ("Result<f64,ParseFloatError>", r#"f64::parse("1")"#),
+    ] {
+        for (param, error) in [
+            ("Array".to_owned(), None),
+            (format!("Array<{ty}>"), None),
+            ("Array<bool>".to_owned(), Some(ErrorCode::E0201)),
+        ] {
+            let src =
+                format!("fn test(xs:{param}){{println(xs.len());}}fn main(){{test([{expr}]);}}");
+            check_capabilities(&src, error);
+        }
+    }
+    for expr in [
+        r#"println(format("{}",xs[0]))"#,
+        r#"panic("{} {:.6f}",xs[0],1.0)"#,
+        r#"println(format("{{:.6f}} {}",xs[0]))"#,
+    ] {
+        let src = format!("fn test(xs:Array){{{expr};}}fn main(){{test([]);}}");
+        assert!(
+            errors(&src).iter().any(|e| e.code == ErrorCode::E1001),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn call_storage_region_compares_effects_in_order() {
+    use super::replay::{REPLAY_REGISTRATIONS, REPLAY_WRITES};
+    let clear_last = "defer set(w,c);defer set(w,b);";
+    let borrow_last = "defer set(w,b);defer set(w,c);";
+    let clear_loop = "for k in 0..i{set(w,c);}";
+    let borrow_loop = "for k in 0..i{set(w,b);}";
+    let safe = "defer set(w,c);set(w,b);";
+    let twice = "defer set(w,c);set(w,b);set(w,b);";
+    for (left, right, bad, writes, handlers) in [
+        (clear_last, clear_last, false, 2, 2),
+        (clear_last, borrow_last, true, 4, 4),
+        (borrow_last, clear_last, true, 4, 4),
+        (clear_loop, clear_loop, false, 1, 0),
+        (clear_loop, borrow_loop, true, 2, 0),
+        (safe, safe, false, 2, 1),
+        (safe, twice, false, 5, 2),
+        (twice, twice, false, 3, 1),
+        (
+            "defer {set(w,c);}set(w,b);",
+            "defer {set(w,b);}set(w,c);",
+            true,
+            4,
+            2,
+        ),
+    ] {
+        let source = format!(
+            "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn act(w:W,b:W,c:W,i:i64){{if i==0{{{left}}}else{{{right}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row=a;act(w,b,c,1);w.x.row[0]=42;}}"
+        );
+        REPLAY_REGISTRATIONS.set(0);
+        REPLAY_WRITES.set(0);
+        check_capabilities(&source, bad.then_some(ErrorCode::E0301));
+        assert_eq!(
+            (REPLAY_WRITES.get(), REPLAY_REGISTRATIONS.get()),
+            (writes, handlers),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn inferred_array_formats_respect_resolution_and_arity() {
+    for name in ["format", "panic"] {
+        let source = format!(
+            r#"fn {name}(s:String,b:bool){{println(b);}}fn test(xs:Array){{{name}("{{:.6f}}",xs[0]);}}fn main(){{test([true]);}}"#
+        );
+        check_capabilities(&source, None);
+    }
+    for (call, diagnostic) in [
+        (r#"format("{:.6f} {}",xs[0])"#, ErrorCode::E1401),
+        (r#"panic("{:.6f} {:x}",xs[0],true)"#, ErrorCode::E1401),
+        ("i64::parse(xs[0],xs[0])", ErrorCode::E0201),
+    ] {
+        let source = format!("fn test(xs:Array){{{call};}}fn main(){{test([]);}}");
+        let ds = errors(&source);
+        for code in [ErrorCode::E1001, diagnostic] {
+            assert!(ds.iter().any(|d| d.code == code), "{source}: {ds:?}");
+        }
+    }
+}
+
+#[test]
+fn call_storage_region_guard_failure_reaches_handler() {
+    // The scrutinee can fail before set. Failure of the later read can
+    // reach the same handler with a different value of w.x.
+    for scrutinee in ["1", "s[0]"] {
+        for (row, code) in [("[0]", None), ("a", Some(ErrorCode::E0301))] {
+            let src = format!(
+                "{FIELD_PAIR}fn set(w:W,b:W)->bool{{w.x=b.x;return false;}}fn act(w:W,b:W,c:W,s:Array<i64>){{defer {{w.x.row[0]=42;}}match {scrutinee}{{1 if set(w,b)=>{{w.x=c.x;}},_=>{{println(s[2]);w.x=c.x;}}}};}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,[1]);}}"
+            );
+            check_capabilities(&src, code);
+        }
+    }
+}
+
+#[test]
+fn call_storage_region_guarded_joins() {
+    use super::replay::{REPLAY_NODES, REPLAY_REGISTRATIONS, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    for guard in ["", " if true", " if j==0"] {
+        for depth in [3, 6, 9, 24] {
+            for width in [2, 4, 8] {
+                let mut src = forwarding_branches(0, 0, "", "", "", [""; 3]);
+                for i in 1..=depth {
+                    src.push_str(&format!("fn s{i}(v:V,w:V,j:i64){{match v.row[0]{{"));
+                    for arm in 0..width {
+                        if arm + 1 < width {
+                            src.push_str(&format!("{arm}{guard}"));
+                        } else {
+                            src.push('_');
+                        }
+                        src.push_str(&format!("=>{{defer println(j);s{}(v.children[j].children[0],w.children[j].children[0],j);}},",i-1));
+                    }
+                    src.push_str("};}");
+                }
+                src.push_str(&format!("fn test(v:V,w:V,a:Array<V>){{s{depth}(v,w,0);}}"));
+                REPLAY_NODES.set(0);
+                REPLAY_WRITES.set(0);
+                REPLAY_REGISTRATIONS.set(0);
+                INSTALLATION_VISITS.set(0);
+                check_capabilities(&src, None);
+                let counts = (
+                    REPLAY_WRITES.get(),
+                    REPLAY_REGISTRATIONS.get(),
+                    INSTALLATION_VISITS.get(),
+                );
+                let nodes = REPLAY_NODES.get();
+                println!("guarded joins {guard:?} {depth} {width} {counts:?} {nodes}");
+                assert_eq!(counts, (2, depth, 2 * (depth * width + 1)));
+                assert!((2..=48 * (1 + depth)).contains(&nodes));
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_array_constructor_payload_consumers() {
+    for body in [
+        r#"if let Some(v)=a{println(format("{:.6f}",v));}"#,
+        r#"match a{Some(v)=>println(format("{:.6f}",v)),None=>{}};"#,
+        "println(a.unwrap_or(1.0));",
+        "println(a.map(|v:f64|v).unwrap());",
+        r#"println(format("{:.6f}",a.unwrap()));"#,
+        "println(a.and_then(|v:f64|Option::Some(v)).unwrap());",
+        r#"if let Some(Some(v))=Option::Some(a){println(format("{:.6f}",v));}"#,
+    ] {
+        for (ty, error) in [
+            ("Array", None),
+            ("Array<f64>", None),
+            ("Array<i64>", Some(ErrorCode::E0201)),
+        ] {
+            let src =
+                format!("fn f(xs:{ty}){{let a=Option::Some(xs[0]);{body}}}fn main(){{f([]);}}");
+            check_capabilities(&src, error);
+        }
+    }
+    for body in ["if let Some(v)=a{println(v);}", "println(a.unwrap());"] {
+        let src = format!("fn f(xs:Array){{let a=Option::Some(xs[0]);{body}}}fn main(){{f([]);}}");
+        assert!(
+            errors(&src).iter().any(|e| e.code == ErrorCode::E1001),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn call_storage_handler_sharing() {
+    use super::replay::{REPLAY_NODES, REPLAY_REGISTRATIONS, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+
+    for (case, before, after, one) in [
+        ("before", "defer {v.row=[1];}", "", false),
+        ("after", "", "defer {v.row=[1];}", false),
+        ("one_pre", "defer println(j);", "", true),
+        ("one_post", "", "defer println(j);", true),
+        ("one_write", "defer {v.row=[1];}", "", true),
+        (
+            "nested",
+            "for k in 0..1{defer {v.row=[1];}",
+            "break;}",
+            false,
+        ),
+        (
+            "multiple",
+            "defer {w.row=[2];}defer {v.row=[1];}",
+            "",
+            false,
+        ),
+        (
+            "multiple_post",
+            "",
+            "defer {v.row=[1];}defer {w.row=[2];}",
+            false,
+        ),
+        (
+            "mix",
+            "defer println(j);defer {v.row=[1];}",
+            "defer println(j);",
+            false,
+        ),
+    ] {
+        for depth in [3, 6, 9, 24] {
+            for arms in [2, 4, 8] {
+                let mut defs = forwarding_branches(depth, arms, "j", "j", after, ["", before, ""]);
+                if one {
+                    // Leave the first branch without a registration.
+                    defs = defs.replace(&format!("==0{{{before}"), "==0{");
+                    if !after.is_empty() {
+                        defs = defs.replace(&format!("j);{after}}}else"), "j);}else");
+                    }
+                }
+                for calls in [1, 2] {
+                    let body = format!("s{depth}(v,w,0);").repeat(calls);
+                    let src = format!("{defs}fn test(v:V,w:V,a:Array<V>){{{body}}}");
+                    REPLAY_WRITES.set(0);
+                    REPLAY_NODES.set(0);
+                    REPLAY_REGISTRATIONS.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    ACCESS_PEAK.set(0);
+                    check_capabilities(&src, None);
+                    let (writes, nodes, regs, visits, peak) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        REPLAY_REGISTRATIONS.get(),
+                        INSTALLATION_VISITS.get(),
+                        ACCESS_PEAK.get(),
+                    );
+                    println!(
+                        "shared handler {case} {depth} {arms} {calls} {writes} {nodes} {regs} {visits} {peak}"
+                    );
+                    let fresh = before.matches(".row=[").count() + after.matches(".row=[").count();
+                    let per_layer = fresh * (arms - usize::from(one));
+                    assert_eq!(
+                        writes,
+                        calls * (2 + per_layer * depth),
+                        "{case} {depth} {arms}"
+                    );
+                    let per_frame = match case {
+                        "mix" => arms + 2,
+                        "multiple" | "multiple_post" => arms + 1,
+                        _ => 1,
+                    };
+                    assert_eq!(regs, calls * depth * per_frame, "{case}");
+                    let size = 1 + arms * depth;
+                    assert!((writes..=48 * size * calls).contains(&nodes));
+                    assert!((1..=12 * size * calls).contains(&visits));
+                    assert!((1..=144 * size * calls).contains(&peak));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_handler_choices_keep_unwind_and_allocation_order() {
+    let call = "partial(w,b,c);";
+    for (before, after, bad) in [
+        ("defer {w.x.row[0]=42;}", "", true),
+        ("", "defer {w.x.row[0]=42;}", false),
+        ("defer {w.x.row[0]=42;}defer {w.x=new V([0]);}", "", false),
+        ("defer {w.x=new V([0]);}defer {w.x.row[0]=42;}", "", true),
+    ] {
+        for (left, right) in [
+            (call.to_string(), format!("{before}{call}{after}")),
+            (format!("{before}{call}{after}"), call.to_string()),
+        ] {
+            for row in ["a", "[1]"] {
+                let source = format!(
+                    "{FIELD_PAIR}fn partial(w:W,b:W,c:W){{w.x=b.x;let t=[1];println(t[2]);w.x=c.x;}}fn act(w:W,b:W,c:W,i:i64){{if i==0{{{left}}}else{{{right}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,0);}}"
+                );
+                check_capabilities(&source, (bad && row == "a").then_some(ErrorCode::E0301));
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_array_joined_payload_consumers() {
+    for join in [
+        "a",
+        "true ? a : a",
+        "match true{true=>a,false=>a}",
+        "[a][0]",
+        "[true ? a : a][0]",
+        "[[a]][0][0]",
+        "true ? a : Option::Some(xs[0])",
+        "match true{true=>[a],false=>[a]}[0]",
+    ] {
+        for body in [
+            r#"println(format("{:.6f}",b.unwrap()));"#,
+            r#"if let Some(v)=b{println(format("{:.6f}",v));}"#,
+            "println(b.unwrap_or(1.0));",
+            "println(b.map(|v:f64|v).unwrap());",
+        ] {
+            for (ty, error) in [
+                ("Array", None),
+                ("Array<f64>", None),
+                ("Array<i64>", Some(ErrorCode::E0201)),
+            ] {
+                let src = format!(
+                    "fn f(xs:{ty}){{let a=Option::Some(xs[0]);let b={join};{body}}}fn main(){{f([]);}}"
+                );
+                check_capabilities(&src, error);
+            }
+        }
+    }
+    for join in ["true ? a : b", "[b,a][0]", "match true{true=>b,false=>a}"] {
+        let src = format!(
+            r#"fn f(xs:Array,ys:Array){{let a=Option::Some(xs[0]);let b=Option::Some(ys[0]);let c={join};println(format("{{:.6f}}",c.unwrap()));}}fn main(){{f([],[]);}}"#
+        );
+        check_capabilities(&src, None);
+    }
+    let src = "fn f(xs:Array){let a=Option::Some(xs[0]);let b=[a][0];println(b.unwrap());}fn main(){f([]);}";
+    assert!(errors(src).iter().any(|d| d.code == ErrorCode::E1001));
+}
+
+#[test]
+fn call_storage_correlated_handlers() {
+    use super::replay::{REPLAY_NODES, REPLAY_REGISTRATIONS, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    for (case, pre, post, fresh) in [
+        ("output", "defer println(j);", "defer println(j);", 0),
+        ("writes", "defer {v.row=[1];}", "defer {w.row=[2];}", 2),
+        (
+            "stack",
+            "defer {v.row=[1];}defer println(j);",
+            "defer {w.row=[2];}defer println(j);",
+            2,
+        ),
+    ] {
+        for depth in [3, 5, 7, 12, 24] {
+            for arms in [2, 4, 8] {
+                let defs = forwarding_branches(depth, arms, "j", "j", post, ["", pre, ""])
+                    .replace(&format!("==0{{{pre}"), "==0{")
+                    .replace(&format!("j);{post}}}else"), "j);}else");
+                for calls in [1, 2] {
+                    let body = format!("s{depth}(v,w,0);").repeat(calls);
+                    let src = format!("{defs}fn test(v:V,w:V,a:Array<V>){{{body}}}");
+                    REPLAY_NODES.set(0);
+                    REPLAY_WRITES.set(0);
+                    REPLAY_REGISTRATIONS.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    ACCESS_PEAK.set(0);
+                    check_capabilities(&src, None);
+                    let (w, n, h, v, p) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        REPLAY_REGISTRATIONS.get(),
+                        INSTALLATION_VISITS.get(),
+                        ACCESS_PEAK.get(),
+                    );
+                    println!("staged handlers {case} {depth} {arms} {calls} {w} {n} {h} {v} {p}");
+                    let size = 1 + depth * arms;
+                    assert_eq!(
+                        w,
+                        calls * (2 + fresh * depth * arms / 2),
+                        "{case} {depth} {arms}"
+                    );
+                    // Two registration points protect the shared work.
+                    // Identical output-only stacks also share their bodies.
+                    let handlers = match case {
+                        "output" => 2,
+                        "writes" => arms,
+                        _ => 2 * arms,
+                    };
+                    assert_eq!(h, calls * depth * (2 + handlers));
+                    assert!(
+                        n <= 48 * size * calls
+                            && h <= 8 * size * calls
+                            && v <= 12 * size * calls
+                            && p <= 144 * size * calls
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_correlated_handler_exits() {
+    // The last handler can only run after partial has completed.
+    // A failure in partial must see exactly the earlier registrations.
+    let call = "partial(w,b,c);";
+    let write = "defer {w.x.row[0]=42;}";
+    let clear = "defer {w.x=c.x;}";
+    let borrow = "defer {w.x=b.x;}";
+    let read = "defer println(i);";
+    for (left, right, bad) in [
+        (call.to_owned(), format!("{write}{call}{clear}"), true),
+        (call.to_owned(), format!("{clear}{call}{write}"), false),
+        (call.to_owned(), format!("{clear}{call}{borrow}"), false),
+        (call.to_owned(), format!("{borrow}{call}{clear}"), true),
+        (
+            format!("{write}{clear}{call}{read}"),
+            format!("{read}{call}{write}"),
+            false,
+        ),
+        (
+            format!("{call}{call}"),
+            format!("{clear}{call}{write}{call}{read}"),
+            true,
+        ),
+        (
+            format!("{call}{call}"),
+            format!("{write}{call}{clear}{call}{read}"),
+            true,
+        ),
+        (
+            format!("{call}{call}"),
+            format!("{clear}{call}{read}{call}{write}"),
+            false,
+        ),
+    ] {
+        for (first, second) in [(&left, &right), (&right, &left)] {
+            for row in ["a", "[1]"] {
+                let src = format!(
+                    "{FIELD_PAIR}fn partial(w:W,b:W,c:W){{w.x=b.x;let t=[1];println(t[2]);w.x=c.x;}}fn act(w:W,b:W,c:W,i:i64){{if i==0{{{first}}}else{{{second}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,0);w.x.row[0]=42;}}"
+                );
+                check_capabilities(&src, (bad && row == "a").then_some(ErrorCode::E0301));
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_correlated_nested_unwind() {
+    use super::replay::REPLAY_WRITES;
+    let inner = "if i==0{set(w,c);}else{defer println(i);set(w,c);defer println(i);}";
+    for (last, bad) in [("c", false), ("b", true)] {
+        let src = format!(
+            "{FIELD_PAIR}fn set(w:W,v:W){{w.x=v.x;}}fn act(w:W,b:W,c:W,i:i64){{if i==0{{set(w,c);}}else{{defer set(w,{last});set(w,c);defer {{{inner}}}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row=a;act(w,b,c,0);w.x.row[0]=42;}}"
+        );
+        REPLAY_WRITES.set(0);
+        check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+        assert_eq!(REPLAY_WRITES.get(), 3);
+    }
+}
+
+#[test]
+fn call_storage_shared_transfers() {
+    use super::replay::{REPLAY_NODES, REPLAY_REGISTRATIONS, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    let register = "defer println(j);";
+    for (case, pre, post) in [
+        (
+            "nested",
+            "defer println(j);if j==0{defer println(j);}",
+            register,
+        ),
+        ("trailing", register, "defer println(j);println(j);"),
+        (
+            "scopes",
+            "defer println(j);{defer println(j);",
+            "}defer println(j);",
+        ),
+        (
+            "mixed",
+            "defer println(j);if j==0{defer println(j);}{defer println(j);",
+            "}defer println(j);println(j);",
+        ),
+    ] {
+        for depth in [3, 5, 7, 12, 24] {
+            for arms in [2, 4, 8] {
+                let defs = forwarding_layout(depth, arms, "j", "j", "", "", |arm| {
+                    if arm % 2 == 0 { ("", "") } else { (pre, post) }
+                });
+                for calls in [1, 2] {
+                    let body = format!("s{depth}(v,w,0);").repeat(calls);
+                    let src = format!("{defs}fn test(v:V,w:V,a:Array<V>){{{body}}}");
+                    REPLAY_NODES.set(0);
+                    REPLAY_WRITES.set(0);
+                    REPLAY_REGISTRATIONS.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    ACCESS_PEAK.set(0);
+                    check_capabilities(&src, None);
+                    let (w, n, h, v, p) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        REPLAY_REGISTRATIONS.get(),
+                        INSTALLATION_VISITS.get(),
+                        ACCESS_PEAK.get(),
+                    );
+                    println!("transfer work {case} {depth} {arms} {calls} {w} {n} {h} {v} {p}");
+                    let size = (1 + depth * arms) * calls;
+                    assert_eq!(w, 2 * calls, "{case} {depth} {arms}");
+                    assert!(
+                        n <= 48 * size
+                            && h >= 2 * depth * calls
+                            && h <= 8 * size
+                            && v <= 12 * size
+                            && p <= 144 * size
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_array_forwarded_variant_constraints() {
+    for path in [
+        "let b=pass([a])[0];",
+        "let mut l=[];l=[a];let b=l[0];",
+        "let mut l=[];l=pass(pass([a]));let b=l[0];",
+        "let mut l=[];l.push(a);let b=l[0];",
+        "let b=[a][0];",
+        "let b=pass([[a]])[0][0];",
+    ] {
+        for consumer in [
+            r#"println(format("{:.6f}",b.unwrap()));"#,
+            "println(b.unwrap_or(1.0));",
+            "println(b.map(|v:f64|v).unwrap());",
+            r#"if let Some(y)=b{println(format("{:.6f}",y));}"#,
+        ] {
+            for (ty, error) in [
+                ("Array", None),
+                ("Array<f64>", None),
+                ("Array<i64>", Some(ErrorCode::E0201)),
+            ] {
+                let helper = if path.contains("pass") {
+                    "fn pass(v:Array)->Array{v}"
+                } else {
+                    ""
+                };
+                let src = format!(
+                    "fn f(xs:{ty}){{let a=Option::Some(xs[0]);{path}{consumer}}}{helper}fn main(){{f([]);}}"
+                );
+                check_capabilities(&src, error);
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_shared_transfer_destinations() {
+    let call = "partial(w,b,c);";
+    let write = "defer {w.x.row[0]=42;}";
+    let clear = "defer {w.x=c.x;}";
+    let read = "if i==1{defer println(i);}";
+    for (first, second, bad) in [
+        (
+            call.to_owned(),
+            format!("{write}{read}{call}{clear}println(i);"),
+            true,
+        ),
+        (
+            call.to_owned(),
+            format!("{clear}{read}{call}{write}println(i);"),
+            false,
+        ),
+        (
+            call.to_owned(),
+            format!("{write}{{{clear}{call}}}defer println(i);"),
+            false,
+        ),
+        (
+            call.to_owned(),
+            format!("{clear}{{{write}{call}}}defer println(i);"),
+            true,
+        ),
+        (
+            format!("{write}{clear}{call}"),
+            format!("{read}{call}{write}println(i);"),
+            false,
+        ),
+        (
+            format!("{call}{call}"),
+            format!("{clear}{read}{call}{write}{call}println(i);"),
+            true,
+        ),
+        (call.to_owned(), format!("{write}defer {{{call}}}"), true),
+        (
+            call.to_owned(),
+            format!("{write}{clear}defer {{{call}}}"),
+            false,
+        ),
+        (
+            call.to_owned(),
+            format!("while true{{{write}defer {{{call}}}break;}}"),
+            true,
+        ),
+        (
+            call.to_owned(),
+            format!("while true{{{write}{clear}defer {{{call}}}break;}}"),
+            false,
+        ),
+    ] {
+        for (left, right) in [(&first, &second), (&second, &first)] {
+            for row in ["a", "[1]"] {
+                let src = format!(
+                    "{FIELD_PAIR}fn partial(w:W,b:W,c:W){{w.x=b.x;let t=[1];println(t[2]);w.x=c.x;}}fn act(w:W,b:W,c:W,i:i64){{if i==0{{{left}}}else{{{right}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,0);w.x.row[0]=42;}}"
+                );
+                check_capabilities(&src, (bad && row == "a").then_some(ErrorCode::E0301));
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_array_forwarded_payload_chains() {
+    for body in [
+        "let b=pass([Option::Some(a)])[0].unwrap();",
+        "let mut l=[];l=[Option::Some(a)];let b=l[0].unwrap();",
+        "let b=pass([a])[0];",
+    ] {
+        let pass = if body.contains("pass") {
+            "fn pass(v:Array)->Array{v}"
+        } else {
+            ""
+        };
+        let src = format!(
+            r#"{pass}fn f(xs:Array){{let a=Option::Some(xs[0]);{body}println(format("{{:.6f}}",b.unwrap()));}}fn main(){{f([]);}}"#
+        );
+        check_capabilities(&src, None);
+        let ambiguous = src.replace(r#"format("{:.6f}",b.unwrap())"#, "b.unwrap()");
+        assert!(
+            errors(&ambiguous)
+                .iter()
+                .any(|d| d.code == ErrorCode::E1001)
+        );
+    }
+}
+
+#[test]
+fn inferred_array_callback_identity_context() {
+    for path in [
+        "a.map(|v|v)",
+        "a.map(|v|{return v;})",
+        "a.map(|v|{let x=v;return x;})",
+        "a.map(|v|v).map(|w|w)",
+        "pass([a])[0].map(|v|v)",
+        "pass([a.map(|v|v)])[0]",
+        "pass([a.map(|v|v)])[0].map(|x|x)",
+        "a.and_then(|v|Option::Some(v))",
+    ] {
+        for (ty, error) in [
+            ("Array", None),
+            ("Array<f64>", None),
+            ("Array<i64>", Some(ErrorCode::E0201)),
+        ] {
+            let helper = if path.contains("pass") {
+                "fn pass(v:Array)->Array{v}"
+            } else {
+                ""
+            };
+            let src = format!(
+                r#"{helper}fn f(xs:{ty}){{let a=Option::Some(xs[0]);let b={path};println(format("{{:.6f}}",b.unwrap()));}}fn main(){{f([]);}}"#
+            );
+            check_capabilities(&src, error);
+        }
+    }
+    for body in [
+        "println(a.map(|v|v).unwrap());",
+        r#"println(format("{:.6f}",a.map(|v|1.0).unwrap()));"#,
+    ] {
+        let src = format!("fn f(xs:Array){{let a=Option::Some(xs[0]);{body}}}fn main(){{f([]);}}");
+        assert!(
+            errors(&src).iter().any(|e| e.code == ErrorCode::E1001),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn call_storage_dynamic_scopes() {
+    use super::replay::{REPLAY_NODES, REPLAY_REGISTRATIONS, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    for (case, pre, post) in [
+        ("while", "while j==0{defer println(j);", "break;}"),
+        ("range", "for k in 0..j{defer println(k);", "}"),
+        ("defer", "defer {", "}"),
+        ("nested", "for k in 0..j{defer {", "}}"),
+        ("reverse", "defer {for k in 0..j{", "}}"),
+    ] {
+        let extra = format!("println(j);{post}");
+        for depth in [3, 5, 7, 12, 24] {
+            for arms in [2, 4, 8] {
+                let defs = forwarding_layout(depth, arms, "j", "j", "", "", |arm| {
+                    (pre, if arm % 2 == 0 { post } else { &extra })
+                });
+                for calls in [1, 2] {
+                    let body = format!("s{depth}(v,w,0);").repeat(calls);
+                    let src = format!("{defs}fn test(v:V,w:V,a:Array<V>){{{body}}}");
+                    REPLAY_NODES.set(0);
+                    REPLAY_WRITES.set(0);
+                    REPLAY_REGISTRATIONS.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    ACCESS_PEAK.set(0);
+                    check_capabilities(&src, None);
+                    let (w, n, h, v, p) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        REPLAY_REGISTRATIONS.get(),
+                        INSTALLATION_VISITS.get(),
+                        ACCESS_PEAK.get(),
+                    );
+                    println!("dynamic work {case} {depth} {arms} {calls} {w} {n} {h} {v} {p}");
+                    let size = (1 + depth) * calls;
+                    assert_eq!(w, 2 * calls, "{case} {depth} {arms}");
+                    assert_eq!(h, depth * calls);
+                    assert_eq!(v, 2 * (depth * arms + calls));
+                    assert!(n <= 16 * size && p <= 48 * size);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_dynamic_scope_unwind_and_order() {
+    for (open, close) in [
+        ("while i==0{defer println(i);", "break;}"),
+        ("for k in 0..i{defer println(k);", "}"),
+        ("defer {", "}"),
+    ] {
+        let first = format!("{open}set(w,b);set(w,c);{close}");
+        for (body, bad) in [
+            ("set(w,b);println([1][i]);set(w,c);", true),
+            ("set(w,b);set(w,c);println([1][i]);", false),
+            ("set(w,c);set(w,b);", true),
+            ("set(w,b);set(w,c);set(w,b);", true),
+            ("set(w,b);set(w,c);set(w,c);", false),
+        ] {
+            let other = format!("{open}{body}{close}");
+            for (left, right) in [(&first, &other), (&other, &first)] {
+                for row in ["a", "[1]"] {
+                    let src = format!(
+                        "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn act(w:W,b:W,c:W,i:i64){{defer {{w.x.row[0]=42;}}if i==0{{{left}}}else{{{right}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,2);}}"
+                    );
+                    check_capabilities(&src, (bad && row == "a").then_some(ErrorCode::E0301));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_deferred_prefix_scaling() {
+    use super::replay::{REPLAY_NODES, REPLAY_REGISTRATIONS, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    for (case, pre, suffix, end) in [
+        ("inner", "defer {{defer {", "if j==0{println(j);}", "}"),
+        ("inner_reg", "defer {{defer {", "defer println(j);", "}"),
+        (
+            "inner_loop",
+            "defer {{defer {",
+            "for k in 0..j{println(k);}",
+            "}",
+        ),
+        ("branch", "defer {", "if j==0{println(j);}", "}"),
+        ("register", "defer {", "defer println(j);", "}"),
+        ("loop", "defer {", "for k in 0..j{println(k);}", "}"),
+        (
+            "combined",
+            "defer {",
+            "if j==0{defer println(j);}for k in 0..j{defer println(k);}",
+            "}",
+        ),
+        ("write", "defer {", "v.row=[1];", "}"),
+        ("nested", "defer {defer {", "if j==0{println(j);}", "}}"),
+        (
+            "child",
+            "defer {if j==0{println(j);}",
+            "defer println(j);",
+            "}",
+        ),
+        ("range", "for k in 0..j{defer {", "defer println(j);", "}}"),
+        (
+            "reverse",
+            "defer {for k in 0..j{",
+            "if j==0{println(j);}",
+            "}}",
+        ),
+    ] {
+        let close = if case.starts_with("inner") { "}}" } else { "" };
+        let plain = format!("{close}{end}");
+        let extra = format!("{close}{suffix}{end}");
+        for depth in [3, 5, 7, 12, 24] {
+            for arms in [2, 4, 8] {
+                let defs = forwarding_layout(depth, arms, "j", "j", "", "", |i| {
+                    (pre, if i % 2 == 0 { &plain } else { &extra })
+                });
+                for calls in [1, 2] {
+                    let body = format!("s{depth}(v,w,0);").repeat(calls);
+                    let src = format!("{defs}fn test(v:V,w:V,a:Array<V>){{{body}}}");
+                    REPLAY_NODES.set(0);
+                    REPLAY_WRITES.set(0);
+                    REPLAY_REGISTRATIONS.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    ACCESS_PEAK.set(0);
+                    check_capabilities(&src, None);
+                    let (w, n, h, v, p) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        REPLAY_REGISTRATIONS.get(),
+                        INSTALLATION_VISITS.get(),
+                        ACCESS_PEAK.get(),
+                    );
+                    println!("prefix work {case} {depth} {arms} {calls} {w} {n} {h} {v} {p}");
+                    let size = (1 + depth * arms) * calls;
+                    let extra_writes = usize::from(case == "write") * depth * arms / 2;
+                    assert_eq!(w, (2 + extra_writes) * calls, "{case} {depth} {arms}");
+                    // A choice containing only output can reduce to a
+                    // single unwind edge. Registrations around a live
+                    // transfer still have to protect the original work.
+                    let handlers = if case == "inner_reg" {
+                        1 + arms + arms / 2
+                    } else {
+                        pre.matches("defer").count()
+                    };
+                    assert_eq!(h, handlers * depth * calls, "{case} {depth} {arms}");
+                    assert!(n <= 32 * size && v <= 12 * size && p <= 120 * size);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_deferred_prefix_destinations() {
+    use super::replay::REPLAY_WRITES;
+    for (first, second, bad, writes) in [
+        (
+            "{defer {set(w,c);}}",
+            "{defer {set(w,c);}}if i==1{set(w,b);}",
+            true,
+            2,
+        ),
+        ("set(w,c);", "set(w,c);if i==1{set(w,b);}", true, 2),
+        (
+            "set(w,c);",
+            "set(w,c);defer set(w,b);defer set(w,c);",
+            true,
+            3,
+        ),
+        (
+            "set(w,c);",
+            "set(w,c);defer set(w,c);defer set(w,b);",
+            false,
+            3,
+        ),
+        ("set(w,c);", "set(w,c);for k in 0..i{set(w,b);}", true, 2),
+        ("set(w,c);", "set(w,b);if i==1{println(i);}", true, 2),
+        ("set(w,c);", "set(w,c);set(w,b);set(w,c);", false, 3),
+        (
+            "set(w,b);set(w,c);",
+            "set(w,b);println([0][i]);set(w,c);",
+            true,
+            2,
+        ),
+        (
+            "set(w,b);set(w,c);",
+            "set(w,b);set(w,c);println([0][i]);",
+            false,
+            2,
+        ),
+    ] {
+        for (left, right) in [(first, second), (second, first)] {
+            for row in ["a", "[1]"] {
+                for exit in ["", "println([0][i]);"] {
+                    let src = format!(
+                        "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn act(w:W,b:W,c:W,i:i64){{defer {{w.x.row[0]=42;}}if i==0{{defer {{{left}}}{exit}}}else{{defer {{{right}}}{exit}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,2);}}"
+                    );
+                    REPLAY_WRITES.set(0);
+                    check_capabilities(&src, (bad && row == "a").then_some(ErrorCode::E0301));
+                    // Include the indexed write in the outer cleanup.
+                    assert_eq!(REPLAY_WRITES.get(), writes + 1, "{src}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_neutral_regions_across_dynamic_scopes() {
+    use super::replay::{REPLAY_NODES, REPLAY_REGISTRATIONS, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    use crate::semantic::array_method_effects::storage::FLOW_PEAK;
+    let branch = "if j==0{println(j);}";
+    let nested = "if j==0{for l in 0..j{defer println(l);}}";
+    for (case, layout, extra) in [
+        ("while", "while j==0{TAIL CALLbreak;}", branch),
+        ("range", "for k in 0..j{TAIL CALL}", branch),
+        ("deferred", "defer {{defer {CALL}println(j);}TAIL}", branch),
+        ("around", "for k in 0..j{TAIL CALL TAIL}", branch),
+        (
+            "inside",
+            "defer {{defer {TAIL CALL TAIL}println(j);}TAIL}",
+            branch,
+        ),
+        (
+            "jump",
+            "for k in 0..j{TAIL CALL}",
+            "if j==0{while k==0{println(j);break;}}",
+        ),
+        (
+            "reader",
+            "for k in 0..j{TAIL CALL TAIL}",
+            "if j==0{read(j);}",
+        ),
+        (
+            "stack",
+            "for k in 0..j{TAIL CALL TAIL}",
+            "defer println(j);if j==0{println(j);}",
+        ),
+        ("after", "for k in 0..j{CALL TAIL}", branch),
+        (
+            "protected",
+            "while j==0{defer println(j);TAIL CALLbreak;}",
+            branch,
+        ),
+        ("nested", "for k in 0..j{for l in 0..k{TAIL CALL}}", branch),
+        ("control", "for k in 0..j{TAIL CALL}", nested),
+        (
+            "both",
+            "while j==0{TAIL CALLbreak;}",
+            "if j==0{println(j);}else{println(0);}",
+        ),
+        (
+            "many",
+            "for k in 0..j{TAIL CALL}",
+            "if j==0{println(j);}if k==1{println(k);}for l in 0..k{println(l);}",
+        ),
+    ] {
+        let alternatives = ["", extra].map(|tail| layout.replace("TAIL", tail));
+        let arms_by_parity = alternatives
+            .each_ref()
+            .map(|arm| arm.split_once("CALL").unwrap());
+        for depth in [3, 5, 7, 12, 24] {
+            for arms in [2, 4, 8] {
+                let defs =
+                    forwarding_layout(depth, arms, "j", "j", "", "", |i| arms_by_parity[i % 2]);
+                for (args, calls, code) in [
+                    ("v,w", 1, None),
+                    ("v,w", 2, None),
+                    ("a[0],w", 1, Some(ErrorCode::E0301)),
+                ] {
+                    let body = format!("s{depth}({args},0);").repeat(calls);
+                    let src = format!(
+                        "fn read(j:i64){{println(j);}}{defs}fn test(v:V,w:V,a:Array<V>){{{body}}}"
+                    );
+                    REPLAY_NODES.set(0);
+                    REPLAY_WRITES.set(0);
+                    REPLAY_REGISTRATIONS.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    ACCESS_PEAK.set(0);
+                    FLOW_PEAK.set(0);
+                    check_capabilities(&src, code);
+                    let (w, n, h, v, p) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        REPLAY_REGISTRATIONS.get(),
+                        INSTALLATION_VISITS.get(),
+                        ACCESS_PEAK.get(),
+                    );
+                    let flow = FLOW_PEAK.get();
+                    println!(
+                        "neutral work {case} {depth} {arms} {args} {calls} {w} {n} {h} {v} {p} {flow}"
+                    );
+                    let size = (1 + depth * if case == "stack" { arms } else { 1 }) * calls;
+                    assert_eq!(w, 2 * calls, "{case} {depth} {arms}");
+                    let handlers = if case == "stack" {
+                        arms
+                    } else {
+                        layout.matches("defer").count()
+                    };
+                    assert_eq!(h, handlers * depth * calls, "{case} {depth} {arms}");
+                    assert_eq!(v, 2 * (depth * arms + calls));
+                    assert!(flow <= 96 * size, "{case} {depth} {arms} {flow}");
+                    assert!(n <= 16 * size && p <= 64 * size, "{case} {depth} {arms}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_neutral_regions_keep_failure_destinations() {
+    // The outer handler can observe the borrowed row only while it is
+    // installed. Omitting the panic edge or moving it past the clear
+    // would make the middle case unsound.
+    for region in [
+        "if i==1{println([0][i]);}",
+        "if i==1{read(i);}",
+        "if i==1{while i>0{println([0][i]);break;}}",
+        "if i==1{defer println([0][i]);}",
+        "if i==1{defer {println([0][i]);}}",
+        "for k in 0..i{if k==0{println([0][i]);}}",
+        "while i<0{println([0][i]);}",
+        "if i==1{for k in 0..i{defer {println([0][i]);}}}",
+    ] {
+        for (position, bad) in [(0, false), (1, true), (2, false)] {
+            let mut steps = vec!["set(w,b);", "set(w,c);"];
+            steps.insert(position, region);
+            let other = steps.join("");
+            let plain = "set(w,b);set(w,c);";
+            for (first, second) in [(plain, other.as_str()), (other.as_str(), plain)] {
+                for row in ["a", "[1]"] {
+                    let src = format!(
+                        "{FIELD_PAIR}fn read(i:i64){{println([0][i]);}}fn set(w:W,b:W){{w.x=b.x;}}fn act(w:W,b:W,c:W,i:i64){{defer {{w.x.row[0]=42;}}if i==0{{{first}}}else{{{second}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,1);}}"
+                    );
+                    check_capabilities(&src, (bad && row == "a").then_some(ErrorCode::E0301));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_loop_inputs_include_enclosing_back_edges() {
+    use super::replay::REPLAY_WRITES;
+    // The immediate input agrees. A different update after the inner
+    // loop changes the input of its next execution in the outer loop.
+    for (tail, writes, borrowed) in [
+        ("if i==1{println(i);}", 1, false),
+        ("w.x=b.x;", 3, true),
+        ("defer {w.x=b.x;}", 3, true),
+        ("set(w,b);set(w,c);", 4, false),
+        ("set(w,c);set(w,b);", 4, true),
+    ] {
+        for row in ["a", "[1]"] {
+            let src = format!(
+                "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn act(w:W,b:W,c:W,i:i64){{if i==0{{for k in 0..i{{for l in 0..k{{set(w,c);}}}}}}else{{for k in 0..i{{for l in 0..k{{defer println(l);set(w,c);}}{tail}}}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,2);w.x.row[0]=42;}}"
+            );
+            REPLAY_WRITES.set(0);
+            check_capabilities(&src, (borrowed && row == "a").then_some(ErrorCode::E0301));
+            assert_eq!(REPLAY_WRITES.get(), writes, "{tail}");
+        }
+    }
+}
+
+#[test]
+fn inferred_array_task_result_context() {
+    for body in [
+        "let t:Task<Array<i64>> = spawn id();println(t.join());",
+        "let t=spawn id();select{let x=t.join()=>{let y:Array<i64> = x;println(y);}}",
+    ] {
+        check_capabilities(&format!("fn id()->Array{{[]}}fn main(){{{body}}}"), None);
+    }
+    for (prefix, result) in [
+        ("", "id()"),
+        ("let t=spawn id();", "t.join()"),
+        ("", "join(spawn id())"),
+        ("let t=spawn id();let z=t;", "join(z)"),
+        ("let t=spawn id();", "t.join_result().unwrap()"),
+        ("let (a,b)=join(spawn id(),spawn id());", "b"),
+        ("let mut t=spawn id();t=spawn id();", "t.join()"),
+    ] {
+        for (ty, code) in [
+            ("Array", None),
+            ("Array<i64>", None),
+            ("Array<bool>", Some(ErrorCode::E0201)),
+        ] {
+            check_capabilities(
+                &format!(
+                    "fn id()->{ty}{{[]}}fn main(){{{prefix}let x:Array<i64> = {result};println(x);}}"
+                ),
+                code,
+            );
+        }
+        let ambiguous = format!("fn id()->Array{{[]}}fn main(){{{prefix}println({result});}}");
+        assert!(
+            errors(&ambiguous)
+                .iter()
+                .any(|e| e.code == ErrorCode::E1001),
+            "{ambiguous}"
+        );
+        check_capabilities(
+            &format!(
+                "fn id()->Array{{[]}}fn main(){{let y:Array<bool> = id();{prefix}let x:Array<i64> = {result};println(x);}}"
+            ),
+            Some(ErrorCode::E0201),
+        );
+    }
+}
+
+#[test]
+fn call_storage_single_execution_transfers() {
+    use super::replay::{REPLAY_NODES, REPLAY_REGISTRATIONS, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    use crate::semantic::array_method_effects::storage::FLOW_PEAK;
+    for (case, left, right) in [
+        ("deferred", "CALL", "defer {CALL}"),
+        ("prefix", "CALL", "if j==0{println(j);}defer {CALL}"),
+        (
+            "loop",
+            "for k in 0..j{CALL}",
+            "for k in 0..j{if k==0{println(k);}defer {CALL}}",
+        ),
+        (
+            "nested",
+            "defer {CALL}",
+            "defer {if j==0{println(j);}defer {CALL}}",
+        ),
+        ("single", "CALL", "while true{CALL break;}"),
+        (
+            "read",
+            "CALL",
+            "while true{if j==0{println(j);}CALL break;}",
+        ),
+        ("mixed", "defer {CALL}", "while true{defer {CALL}break;}"),
+        ("double", "CALL", "defer {defer {CALL}}"),
+        (
+            "exits",
+            "CALL",
+            "while j==0{CALL if j==1{break;}else{break;}}",
+        ),
+        ("optional", "CALL", "for k in 0..j{CALL break;}"),
+        ("guard", "CALL", "while true{if j==1{break;}CALL break;}"),
+        (
+            "outer",
+            "for k in 0..j{CALL}",
+            "for k in 0..j{while true{CALL break;}}",
+        ),
+        (
+            "combined",
+            "CALL",
+            "while true{if j==1{println(j);}defer{if j==0{println(j);}CALL}if j==0{println(j);}break;}",
+        ),
+    ] {
+        for depth in [3, 5, 7, 16] {
+            for arms in [2, 4, 8] {
+                for (args, calls, code, swap) in [
+                    ("v,w", 1, None, 0),
+                    ("v,w", 2, None, 1),
+                    ("a[0],w", 1, Some(ErrorCode::E0301), 0),
+                ] {
+                    let layout = [left, right].map(|arm| arm.split_once("CALL").unwrap());
+                    let defs = forwarding_layout(depth, arms, "j", "j", "", "", |i| {
+                        layout[(i + swap) % 2]
+                    });
+                    let body = format!("s{depth}({args},0);").repeat(calls);
+                    let src = format!("{defs}fn test(v:V,w:V,a:Array<V>){{{body}}}");
+                    REPLAY_NODES.set(0);
+                    REPLAY_WRITES.set(0);
+                    REPLAY_REGISTRATIONS.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    FLOW_PEAK.set(0);
+                    check_capabilities(&src, code);
+                    let (w, n, h, v, flow) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        REPLAY_REGISTRATIONS.get(),
+                        INSTALLATION_VISITS.get(),
+                        FLOW_PEAK.get(),
+                    );
+                    println!(
+                        "single work {case} {depth} {arms} {args} {calls} {w} {n} {h} {v} {flow}"
+                    );
+                    let size = (1 + depth * arms) * calls;
+                    assert_eq!(w, 2 * calls, "{case} {depth} {arms}");
+                    assert_eq!(v, 2 * (depth * arms + calls));
+                    // The nested arms factor one common outer registration.
+                    let handlers = match case {
+                        "nested" => 1 + arms / 2,
+                        "double" | "mixed" => arms,
+                        "deferred" | "prefix" | "loop" | "combined" => arms / 2,
+                        _ => 0,
+                    };
+                    assert_eq!(h, handlers * depth * calls, "{case} {depth} {arms}");
+                    assert!(
+                        n <= 24 * size && flow <= 96 * size,
+                        "{case} {depth} {arms} {h} {n} {flow}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_single_execution_keeps_changed_inputs() {
+    use super::replay::REPLAY_WRITES;
+    for (arm, writes, bad) in [
+        ("while true{set(w,c);break;}", 1, false),
+        ("while true{set(w,c);set(w,c);break;}", 3, false),
+        ("while true{set(w,c);set(w,b);break;}", 3, true),
+        ("while true{set(w,b);set(w,c);break;}", 3, false),
+        ("while i>0{set(w,c);if i==1{break;}continue;}", 2, false),
+        ("for k in 0..i{set(w,c);}", 2, false),
+        ("for k in 0..i{set(w,c);w.x=b.x;}", 3, true),
+        ("defer {set(w,b);}set(w,c);", 2, true),
+        ("defer {set(w,c);}set(w,b);", 3, false),
+    ] {
+        for row in ["a", "[1]"] {
+            let src = format!(
+                "{FIELD_PAIR}fn set(w:W,b:W){{w.x=b.x;}}fn act(w:W,b:W,c:W,i:i64){{if i==0{{set(w,c);}}else{{{arm}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,2);w.x.row[0]=42;}}"
+            );
+            REPLAY_WRITES.set(0);
+            check_capabilities(&src, (bad && row == "a").then_some(ErrorCode::E0301));
+            assert_eq!(REPLAY_WRITES.get(), writes, "{arm}");
+        }
+    }
+}
+
+#[test]
+fn inferred_array_context_through_composite_positions() {
+    let imports = "import std::collections::Array; import std::collections::FrozenArray;";
+    for (ty, expr) in [
+        ("(Array<i64>,i64)", "(id(),1)"),
+        ("(i64,Array<i64>)", "(1,id())"),
+        ("(Array<i64>,Array<i64>)", "join(spawn id(),spawn id())"),
+        ("(i64,(Array<i64>,bool))", "(1,(id(),true))"),
+        ("FrozenArray<i64>", "id().freeze()"),
+        (
+            "(FrozenArray<i64>,(i64,Array<i64>))",
+            "(id().freeze(),(2,id()))",
+        ),
+        ("Array<(i64,Array<i64>)>", "[(2,id())]"),
+        ("Option<(Array<i64>,bool)>", "Some((id(),false))"),
+        ("FrozenArray<Array<i64>>", "[id()].freeze()"),
+    ] {
+        for ret in ["Array", "Array<i64>", "Array<bool>"] {
+            let src = format!("{imports}fn id()->{ret}{{[]}}fn main(){{let x:{ty} = {expr};}}");
+            let ds = check_imports(&src);
+            if ret == "Array<bool>" {
+                assert!(
+                    !ds.is_empty() && ds.iter().all(|d| d.code == ErrorCode::E0201),
+                    "{src} {ds:?}"
+                );
+            } else {
+                assert!(ds.is_empty(), "{src} {ds:?}");
+            }
+        }
+        let src = format!("{imports}fn id()->Array{{[]}}fn main(){{let x={expr};}}");
+        assert!(
+            check_imports(&src)
+                .iter()
+                .any(|e| e.code == ErrorCode::E1001),
+            "{src}"
+        );
+    }
+    for body in [
+        "let mut pair=(id(),1);pair=([1],2);",
+        "let mut pair=([1],2);pair=(id(),1);",
+        "let x:(bool,(Array<i64>,Array<i64>)) = (true,join(spawn id(),spawn id()));",
+        "let x:Array<(Array<i64>,i64)> = [];x.push((id(),1));",
+        "let x:Result<(Array<i64>,bool),String> = Ok((id(),true));",
+    ] {
+        for (ret, code) in [
+            ("Array", None),
+            ("Array<i64>", None),
+            ("Array<bool>", Some(ErrorCode::E0201)),
+        ] {
+            check_capabilities(&format!("fn id()->{ret}{{[]}}fn main(){{{body}}}"), code);
+        }
+    }
+    for expr in ["(first(),second())", "join(spawn first(),spawn second())"] {
+        for second in ["second", "first"] {
+            let expr = expr.replace("second", second);
+            let decl = if second == "second" {
+                "fn second()->Array{[]}"
+            } else {
+                ""
+            };
+            let src = format!(
+                "fn first()->Array{{[]}}{decl}fn main(){{let x:(Array<i64>,Array<bool>)={expr};}}"
+            );
+            check_capabilities(&src, (second == "first").then_some(ErrorCode::E0201));
+        }
+    }
+}
+
+#[test]
+fn call_storage_helper_write_input_grid() {
+    let helpers = "fn fresh(j:i64)->Array<i64>{[j]}fn put(x:V){x.row=[1];}fn make(j:i64)->Array<i64>{fresh(j)}fn either(j:i64)->Array<i64>{j==1?[j]:[0]}fn indirect(x:V){put(x);}fn inside(v:V){let x=new V(v.row,[]);put(x);}fn install(x:V,v:V){x.row=v.row;}fn boxed(x:V)->V{new V(x.row,[])}fn same(x:V)->V{x}fn rows(w:V)->Array<Array<i64>>{[w.row]}";
+    check_write_inputs(
+        helpers,
+        &[
+            ("fresh", "CALL", "let x=fresh(j);x[0]=j;CALL"),
+            ("put", "CALL", "let x=new V(w.row,[]);put(x);CALL"),
+            ("inline", "CALL", "let x=new V(w.row,[]);x.row=[1];CALL"),
+            ("fresh_push", "CALL", "fresh(j).push(j);CALL"),
+            ("fresh_chain", "CALL", "let x=make(j);x[0]=j;CALL"),
+            ("fresh_cond", "CALL", "let x=either(j);x[0]=j;CALL"),
+            (
+                "put_chain",
+                "CALL",
+                "let x=new V(w.row,[]);indirect(x);CALL",
+            ),
+            ("private", "CALL", "inside(w);CALL"),
+            ("put_two", "CALL", "let x=new V(w.row,[]);install(x,v);CALL"),
+            ("fresh_object", "CALL", "put(boxed(w));CALL"),
+            (
+                "put_both",
+                "CALL",
+                "let x=new V(w.row,[]);put(x);put(x);CALL",
+            ),
+            (
+                "put_live",
+                "CALL",
+                "let x=new V(w.row,[]);put(x);println(x.row);CALL",
+            ),
+            (
+                "put_exit",
+                "CALL",
+                "let x=new V(w.row,[]);defer {put(x);}CALL",
+            ),
+            ("put_arg", "CALL", "let x=new V(w.row,[]);put(same(x));CALL"),
+            ("fresh_rows", "CALL", "let x=rows(w);x[0]=v.row;CALL"),
+            (
+                "put_selected",
+                "CALL",
+                "let x=[new V(w.row,[])];put(x[0]);CALL",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn call_storage_selected_write_input_grid() {
+    let helpers = "fn put(x:V){x.row=[1];}
+        fn nested(j:i64)->Array<Array<i64>>{[[j]]}
+        fn first(x:Array<Array<i64>>)->Array<i64>{x[0]}
+        fn choose(x:Array<i64>,y:Array<i64>,j:i64)->Array<i64>{j==0?x:y}
+        fn editv(x:V){x.row[0]=1;}
+        fn relay(x:V){editv(x);}
+        fn assign(x:V,y:V){x.row=y.row;}
+        fn relay_nested(j:i64)->Array<Array<i64>>{nested(j)}
+        fn deep(j:i64)->Array<Array<Array<i64>>>{[nested(j)]}
+        fn both(x:V){put(x);editv(x);}";
+    check_write_inputs(
+        helpers,
+        &[
+            ("select_nested", "CALL", "let x=nested(j);x[0][0]=j;CALL"),
+            ("select_literal", "CALL", "let x=[[j]];x[0][0]=j;CALL"),
+            ("select_first", "CALL", "let x=[[j]];first(x)[0]=j;CALL"),
+            (
+                "select_choose",
+                "CALL",
+                "let x=choose([j],[1],j);x[0]=j;CALL",
+            ),
+            ("select_edit", "CALL", "let x=new V([j],[]);editv(x);CALL"),
+            (
+                "select_inline",
+                "CALL",
+                "let x=new V([j],[]);x.row[0]=1;CALL",
+            ),
+            (
+                "select_installed",
+                "CALL",
+                "let x=new V([j],[]);put(x);x.row[0]=j;CALL",
+            ),
+            ("select_composed", "CALL", "first(nested(j))[0]=j;CALL"),
+            ("select_relay", "CALL", "let x=new V([j],[]);relay(x);CALL"),
+            (
+                "select_putedit",
+                "CALL",
+                "let x=new V([j],[]);put(x);editv(x);CALL",
+            ),
+            (
+                "select_putarg",
+                "CALL",
+                "let x=new V([j],[]);assign(x,new V([1],[]));x.row[0]=j;CALL",
+            ),
+            (
+                "select_choosechild",
+                "CALL",
+                "first([choose([1],[2],j)])[0]=j;CALL",
+            ),
+            (
+                "select_nestedpass",
+                "CALL",
+                "let x=relay_nested(j);x[0][0]=j;CALL",
+            ),
+            ("select_deep", "CALL", "let x=deep(j);x[0][0][0]=j;CALL"),
+            ("select_both", "CALL", "let x=new V([j],[]);both(x);CALL"),
+            (
+                "select_edited",
+                "CALL",
+                "let x=new V([j],[]);editv(x);x.row[0]=j;CALL",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn call_storage_write_input_grid() {
+    check_write_inputs(
+        "",
+        &[
+            ("field", "v.row=w.row;CALL", "v.row=w.row;CALL"),
+            ("index", "v.row[0]=0;CALL", "v.row[0]=0;CALL"),
+            ("nestedlocal", "CALL", "let x=[[1]];x[0][0]=0;CALL"),
+            ("projected", "CALL", "let x=new V([1],[]);x.row[0]=0;CALL"),
+            ("update", "CALL", "let x=[1];x[0]=x[0]+1;CALL"),
+            (
+                "alias",
+                "CALL",
+                "let x=[1];let y=x;y[0]=2;println(x[0]);CALL",
+            ),
+            ("control", "CALL", "if j==0{let x=[1];x[0]=0;}CALL"),
+            ("push", "CALL", "let x=[1];x.push(0);CALL"),
+            ("scalar", "CALL", "let x=[j];x[0]=j;CALL"),
+            ("replace", "CALL", "let x=[w.row];x[0]=v.row;CALL"),
+            ("append", "CALL", "let x=[w.row];x.push(v.row);CALL"),
+            ("read_replace", "CALL", "let x=[1];x[0]=identity(j);CALL"),
+            ("read_append", "CALL", "let x=[1];x.push(identity(j));CALL"),
+            ("direct", "CALL", "let x=[1];x.push(j);CALL"),
+            ("holder", "CALL", "let x=[w];let y=x;y[0]=v;CALL"),
+            (
+                "nested_holder",
+                "CALL",
+                "let x=[[w.row]];x[0].push(v.row);CALL",
+            ),
+            (
+                "read_nested",
+                "CALL",
+                "let x=[j];x.push(identity(identity(j)));CALL",
+            ),
+            (
+                "read_arg",
+                "CALL",
+                "let x=[j];x.push(identity(v.row[0]));CALL",
+            ),
+            (
+                "siblings",
+                "CALL",
+                "let r=[1];let x=[w.row];x.push(r);r[0]=j;CALL",
+            ),
+            (
+                "literal_siblings",
+                "CALL",
+                "let r=[1];let x=[w.row,r];r[0]=j;CALL",
+            ),
+            (
+                "row_helper",
+                "CALL",
+                "let x=[w.row];x.push(pass(v.row));CALL",
+            ),
+            (
+                "arg_reader",
+                "CALL",
+                "let x=[w.row];x.push(v.row);println(size(x));CALL",
+            ),
+            (
+                "row_receiver",
+                "CALL",
+                "let x=[w.row];pass_rows(x).push(v.row);CALL",
+            ),
+            (
+                "row_object",
+                "CALL",
+                "let x=new V(w.row,[]);x.row=v.row;CALL",
+            ),
+            (
+                "joined_holder",
+                "CALL",
+                "let x=[v.row];let y=true?x:x;y[0]=w.row;CALL",
+            ),
+            ("local", "CALL", "let x=[1];x[0]=0;CALL"),
+            (
+                "localboth",
+                "let x=[1];x[0]=0;CALL",
+                "let x=[1];x[0]=0;CALL",
+            ),
+            (
+                "seq",
+                "v.row=w.row;v.row=w.row;CALL",
+                "v.row=w.row;v.row=w.row;CALL",
+            ),
+            ("wrapped", "v.row=w.row;CALL", "v.row=w.row;defer {CALL}"),
+            ("localfield", "CALL", "let x=new V([1],[]);x.row=[0];CALL"),
+            (
+                "combined",
+                "v.row=w.row;CALL",
+                "let x=[1];x[0]=0;v.row=w.row;CALL",
+            ),
+        ],
+    );
+}
+
+fn check_write_inputs(helpers: &str, cases: &[(&str, &str, &str)]) {
+    use super::replay::{REPLAY_NODES, REPLAY_REGISTRATIONS, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    use crate::semantic::array_method_effects::storage::FLOW_PEAK;
+    for &(case, left, right) in cases {
+        for depth in [3, 5, 7, 16] {
+            for arms in [2, 4, 8] {
+                for calls in [1, 2] {
+                    let layout = [left, right].map(|arm| arm.split_once("CALL").unwrap());
+                    let defs = forwarding_layout(depth, arms, "j", "j", "", "", |i| {
+                        layout[(i + calls + 1) % 2]
+                    });
+                    let body = format!("s{depth}(v,w,0);").repeat(calls);
+                    let readers = "fn pass(x:Array<i64>)->Array<i64>{x}fn pass_rows(x:Array<Array<i64>>)->Array<Array<i64>>{x}fn size(x:Array<Array<i64>>)->i64{x.len()}";
+                    let src =
+                        format!("{defs}{readers}{helpers}fn test(v:V,w:V,a:Array<V>){{{body}}}");
+                    REPLAY_NODES.set(0);
+                    REPLAY_WRITES.set(0);
+                    REPLAY_REGISTRATIONS.set(0);
+                    INSTALLATION_VISITS.set(0);
+                    FLOW_PEAK.set(0);
+                    check_capabilities(&src, None);
+                    let (w, n, h, v, flow) = (
+                        REPLAY_WRITES.get(),
+                        REPLAY_NODES.get(),
+                        REPLAY_REGISTRATIONS.get(),
+                        INSTALLATION_VISITS.get(),
+                        FLOW_PEAK.get(),
+                    );
+                    println!("write input {case} {depth} {arms} {calls} {w} {n} {h} {v} {flow}");
+                    let size = (1 + depth * arms) * calls;
+                    let per_layer = match case {
+                        "field" | "index" | "private" => 1,
+                        "seq" => 2,
+                        "wrapped" | "localboth" | "siblings" | "put_both" | "select_installed"
+                        | "select_putedit" | "select_putarg" | "select_both" | "select_edited" => {
+                            arms
+                        }
+                        "combined" => arms + arms / 2,
+                        _ => arms / 2,
+                    };
+                    assert_eq!(w, (2 + per_layer * depth) * calls, "{case} {depth} {arms}");
+                    assert_eq!(
+                        h,
+                        if matches!(case, "wrapped" | "put_exit") {
+                            depth * arms / 2 * calls
+                        } else {
+                            0
+                        }
+                    );
+                    assert!(
+                        n <= 32 * size && flow <= 128 * size && v <= 16 * size,
+                        "{case} {depth} {arms} {w} {n} {h} {v} {flow}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_write_inputs_keep_real_differences() {
+    use super::replay::REPLAY_WRITES;
+    for (left, right, writes, bad) in [
+        ("w.x=c.x;", "w.x=c.x;", 2, false),
+        ("assign(w,c);", "assign(w,b);", 4, true),
+        ("assign(w,c);", "w.x=b.x;", 4, true),
+        ("assign(w,c);", "w.x=c.x;", 3, false),
+        ("w.x=pass(c.x);", "w.x=pass(b.x);", 4, true),
+        ("w.x.row[0]=c.x.row[0];", "w.x.row[0]=c.x.row[1];", 4, false),
+        ("w.x.row[0]=id(i);", "w.x.row[0]=id(i+1);", 4, false),
+        ("w.x.row[0]=id(i);", "w.x.row[0]=adjust(i);", 4, false),
+        ("w.x.row[0]=id(i);", "w.x.row[0]=id(i);", 2, false),
+        ("w.x.row[0]=id(i);", "w.x.row[0]=id(id(i));", 2, false),
+        ("w.x.row[0]=id(0);", "w.x.row[0]=id(1);", 4, false),
+        ("w.x.row[0]=id(i);", "w.x.row[0]=id(change(w,b));", 5, true),
+        ("w.x=c.x;", "w.x=b.x;", 4, true),
+        ("w.x=c.x;w.x=b.x;", "w.x=b.x;w.x=c.x;", 6, true),
+        ("w.x=b.x;w.x=c.x;", "w.x=b.x;w.x=c.x;", 3, false),
+        ("w.x=new V([1]);", "w.x=new V([1]);", 4, false),
+        ("w.x.row[0]=0;", "w.x.row[0]=1;", 4, false),
+        ("w.x.row.push(0);", "w.x.row.push(0);", 2, false),
+        ("w.x.row.push(0);", "w.x.row.push(1);", 4, false),
+        ("w.x.row.push(0);", "w.x.row.fill(0);", 4, false),
+        ("w.x.row.swap(0,1);", "w.x.row.swap(1,0);", 4, false),
+        ("w.x.row[0]=0;", "w.x.row[1]=0;", 4, false),
+        ("", "let vs=[w];vs[0].x=b.x;", 3, true),
+        ("", "let x=new W(c.x);w.x=x.x;x.x=b.x;", 4, false),
+    ] {
+        for row in ["a", "[1]"] {
+            let src = format!(
+                "{FIELD_PAIR}fn assign(w:W,b:W){{w.x=b.x;}}fn pass(v:V)->V{{v}}fn id(i:i64)->i64{{i}}fn adjust(i:i64)->i64{{id(i+1)}}fn change(w:W,b:W)->i64{{w.x=b.x;return 1;}}fn touch(w:W){{w.x.row[0]=42;}}fn act(w:W,b:W,c:W,i:i64){{w.x.row=[0,1];if i==0{{{left}touch(w);}}else{{{right}touch(w);}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,2);}}"
+            );
+            REPLAY_WRITES.set(0);
+            check_capabilities(&src, (bad && row == "a").then_some(ErrorCode::E0301));
+            // The common row installation enables ordered replay even
+            // when both arms only store scalar elements.
+            assert_eq!(REPLAY_WRITES.get(), writes + 1, "{src}");
+        }
+    }
+}
+
+#[test]
+fn call_storage_write_inputs_keep_binding_versions() {
+    use super::replay::REPLAY_WRITES;
+    for (value, writes) in [("0", 2), ("1", 4)] {
+        let src = format!(
+            "class V{{pub row:Array<i64>;}}class W{{pub vs:Array<V>;}}fn edit(v:V){{v.row=[42];}}fn act(w:W,j:i64){{let mut k=j;if j==0{{k=0;edit(w.vs[k]);}}else{{k={value};edit(w.vs[k]);}}}}fn test(a:Array<V>){{act(new W([a[0],new V([0])]),1);}}"
+        );
+        REPLAY_WRITES.set(0);
+        check_capabilities(&src, Some(ErrorCode::E0301));
+        assert_eq!(REPLAY_WRITES.get(), writes, "{src}");
+    }
+}
+
+#[test]
+fn call_storage_local_destinations_preserve_observable_writes() {
+    use super::replay::REPLAY_WRITES;
+    for (prefix, writes, changed) in [
+        ("let x=[w];x[0]=b;", 2, false),
+        ("let x=[w];x.push(b);", 2, false),
+        ("let x=[w];x[0].x=b.x;", 3, true),
+        ("let x=[c];x[0]=w;x[0].x=b.x;", 4, true),
+        ("let x=[c];x.push(w);x[1].x=b.x;", 4, true),
+        ("let x=[[w]];x[0][0].x=b.x;", 3, true),
+        ("let x=[w];let y=rows(x);y[0]=b;", 2, false),
+        ("let x=[w];let y=rows(x);y[0].x=b.x;", 3, true),
+        ("let x=[0];x[0]=read(set(w,b));", 4, true),
+        ("let x=[0];x.push(read(set(w,b)));", 4, true),
+    ] {
+        for row in ["a", "[1]"] {
+            let src = format!(
+                "{FIELD_PAIR}fn touch(w:W){{w.x.row[0]=42;}}fn rows(x:Array<W>)->Array<W>{{x}}fn read(j:i64)->i64{{j}}fn set(w:W,b:W)->i64{{w.x=b.x;return 1;}}fn act(w:W,b:W,c:W,i:i64){{if i==0{{touch(w);}}else{{{prefix}touch(w);}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,2);}}"
+            );
+            REPLAY_WRITES.set(0);
+            check_capabilities(&src, (changed && row == "a").then_some(ErrorCode::E0301));
+            assert_eq!(REPLAY_WRITES.get(), writes, "{src}");
+        }
+    }
+}
+
+#[test]
+fn call_storage_local_destinations_preserve_reader_unwind() {
+    for store in ["x.push(read(i));", "x[0]=read(i);"] {
+        for (position, bad) in [(0, false), (1, true), (2, false)] {
+            let mut steps = vec!["set(w,b);", "set(w,c);"];
+            steps.insert(position, store);
+            let other = steps.join("");
+            for row in ["a", "[1]"] {
+                let src = format!(
+                    "{FIELD_PAIR}fn read(i:i64)->i64{{[0][i]}}fn set(w:W,b:W){{w.x=b.x;}}fn act(w:W,b:W,c:W,i:i64){{let x=[0];defer {{w.x.row[0]=42;}}if i==0{{set(w,b);set(w,c);}}else{{{other}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,1);}}"
+                );
+                check_capabilities(&src, (bad && row == "a").then_some(ErrorCode::E0301));
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_helper_destinations_preserve_visible_aliases() {
+    use super::replay::REPLAY_WRITES;
+    for (prefix, writes, changed) in [
+        ("let x=wrap(w);x[0]=b;", 2, false),
+        ("let x=wrap(w);x[0].x=b.x;", 3, true),
+        ("let x=wrap(w);set(x[0],b);", 3, true),
+        ("let x=copy(w);set(x,b);", 2, false),
+        ("let x=choose(w,i);set(x,b);", 3, true),
+        ("let x=copy(w);set(x,b);w.x=x.x;", 4, true),
+        ("let x=copy(w);set(x,b);x.x.row[0]=1;", 4, true),
+        ("let x=copy(w);set(x,mutate(w,b));", 4, true),
+        ("let x=copy(w);both(x,w,b);", 4, true),
+        ("let x=copy(w);both(x,x,b);", 3, false),
+        ("let x=copy(w);set(x,b);set(w,x);", 4, true),
+        ("let x=copy(w);let y=copy(w);set(x,b);set(w,y);", 4, false),
+    ] {
+        for row in ["a", "[1]"] {
+            let src = format!(
+                "{FIELD_PAIR}
+            fn touch(w:W){{w.x.row[0]=42;}}
+            fn wrap(w:W)->Array<W>{{[w]}}
+            fn copy(w:W)->W{{new W(w.x)}}
+            fn choose(w:W,i:i64)->W{{i==0?copy(w):w}}
+            fn set(w:W,b:W){{w.x=b.x;}}
+            fn mutate(w:W,b:W)->W{{w.x=b.x;return b;}}
+            fn both(x:W,y:W,b:W){{set(x,b);set(y,b);}}
+            fn act(w:W,b:W,i:i64){{if i==0{{touch(w);}}else{{{prefix}touch(w);}}}}
+            fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,2);}}"
+            );
+            REPLAY_WRITES.set(0);
+            check_capabilities(&src, (changed && row == "a").then_some(ErrorCode::E0301));
+            assert_eq!(REPLAY_WRITES.get(), writes, "{prefix} {row}");
+        }
+    }
+}
+
+#[test]
+fn call_storage_helper_destinations_preserve_writer_unwind() {
+    for (receiver, borrows) in [("w", true), ("x", false)] {
+        for row in ["a", "[1]"] {
+            let src=format!("{FIELD_PAIR}
+            fn change(w:W,b:W,c:W,i:i64){{w.x=b.x;println([1][i]);w.x=c.x;}}
+            fn touch(w:W){{w.x.row[0]=42;}}
+            fn act(w:W,b:W,c:W,i:i64){{let x=new W(c.x);defer {{touch(w);}}if i==0{{touch(w);}}else{{change({receiver},b,c,i);touch(w);}}}}
+            fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,2);}}");
+            check_capabilities(&src, (borrows && row == "a").then_some(ErrorCode::E0301));
+        }
+    }
+}
+#[test]
+fn call_storage_selected_destinations_keep_observable_alternatives() {
+    use super::replay::REPLAY_WRITES;
+    // Each arm still invokes touch. Only a private prefix can share its
+    // incoming memory with the first arm. Check both clean and borrowed rows.
+    for (prefix, writes, borrowed) in [
+        ("let x=wrap(b);x[0][0]=1;", 3, true),
+        ("let x=[b.x.row];first(x)[0]=1;", 3, true),
+        ("let x=pick([1],b.x.row,i);x[0]=1;", 3, true),
+        ("let x=pick(b.x.row,[1],i);x[0]=1;", 3, true),
+        ("let x=pick([1],[2],i);x[0]=1;", 2, false),
+        ("let x=new V(b.x.row);edit(x);", 3, true),
+        ("let x=new V([1]);edit(x);", 2, false),
+        ("let x=new V(b.x.row);forward(x);", 3, true),
+        ("let x=new V([1]);forward(x);", 2, false),
+        ("let x=new V([1]);install(x,b.x);x.row[0]=1;", 4, true),
+        ("let x=new V([1]);install(x,b.x);edit(x);", 4, true),
+        ("let x=new V([1]);install(x,new V([2]));edit(x);", 3, false),
+        ("let x=new V([1]);install(x,b.x);w.x=x;", 4, true),
+        ("let x=new V([1]);install(x,b.x);", 2, false),
+        ("let x=new V([1]);install(x,change(w,b));", 4, true),
+        ("edit(w.x);", 3, false),
+    ] {
+        for row in ["a", "[1]"] {
+            let src = format!(
+                "{FIELD_PAIR}
+                fn wrap(b:W)->Array<Array<i64>>{{[b.x.row]}}
+                fn first(x:Array<Array<i64>>)->Array<i64>{{x[0]}}
+                fn pick(x:Array<i64>,y:Array<i64>,i:i64)->Array<i64>{{i==0?x:y}}
+                fn edit(x:V){{x.row[0]=1;}}
+                fn forward(x:V){{edit(x);}}
+                fn install(x:V,y:V){{x.row=y.row;}}
+                fn change(w:W,b:W)->V{{w.x=b.x;return b.x;}}
+                fn touch(w:W){{w.x.row[0]=42;}}
+                fn act(w:W,b:W,i:i64){{w.x.row=[0];if i==0{{touch(w);}}else{{{prefix}touch(w);}}}}
+                fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,2);}}"
+            );
+            REPLAY_WRITES.set(0);
+            check_capabilities(&src, (borrowed && row == "a").then_some(ErrorCode::E0301));
+            assert_eq!(REPLAY_WRITES.get(), writes + 1, "{prefix} {row}");
+        }
+    }
+}
+
+#[test]
+fn call_storage_writer_bindings_share_projection_only() {
+    use super::replay::{REPLAY_WRITES, SERIAL_WRITES};
+    use crate::semantic::array_method_effects::returns::{PROJECTED_STORES, WRITER_VISITS};
+    for depth in [3, 5, 7] {
+        for (setup, arg, result) in [
+            ("", "x", ""),
+            ("", "x", "x"),
+            ("", "nested_writer", "x"),
+            ("", "same(x)", ""),
+            ("", "same(x)", "x"),
+            ("", "same(same(x))", "x"),
+            ("", "x", "new V([1],[])"),
+            ("", "same(x)", "new V([1],[])"),
+            ("", "true?x:x", ""),
+            ("", "[x][0]", ""),
+            ("", "forward(x)", "x"),
+            ("", "wrapped(x).children[0]", ""),
+            ("", "pick(x,x)", ""),
+            ("let h=[x];", "h[0]", ""),
+            ("let h=[x];", "h[0]", "same(x)"),
+            ("let h=[x];", "same(h[0])", ""),
+            ("let h=[x];", "first(h)", ""),
+            ("let h=[[x]];", "h[0][0]", ""),
+            ("let h=[[x]];", "read(h)", ""),
+            ("let h=[[x]];", "nested_writer", "read(h)"),
+            ("let h=[x];", "(x.row[0]==0?h:h)[0]", ""),
+            ("let h=[x];", "first(pass(h))", ""),
+            ("let h=[x];", "nested_writer", "first(h)"),
+            ("let h=wrapped(x);", "first(h.children)", ""),
+            ("let h=[x];", "pass(h)[0]", ""),
+            ("let h=wrapped(x);", "h.children[0]", ""),
+            ("let h=wrapped(x);", "h.children[0]", "h.children[0]"),
+            ("", "nested_writer", "same(x)"),
+            ("", "nested_writer", "[x][0]"),
+            ("", "nested_writer", "same([same(x)][0])"),
+            ("", "nested_writer", "wrapped(x).children[0]"),
+            ("", "nested_writer", "pick(x,x)"),
+            ("", "nested_writer", "x.row[0]==0?x:same(x)"),
+            ("let h=[x];", "nested_writer", "h[0]"),
+            ("", "both([x],[x])", ""),
+            ("", "nested_writer", "both([x],[x])"),
+            ("", "nested_writer", "(x.row[0]==1?[x]:[x])[0]"),
+            ("", "(x.row[0]==1?[x]:[x])[0]", ""),
+            ("", "deep([[x]],[[x]])", ""),
+            ("", "nested_writer", "(x.row[0]==1?[[x]]:[[x]])[0][0]"),
+            ("", "nested_writer", "choose(x,[x])"),
+        ] {
+            let prefix = format!("let x=new V([0],[]);z{depth}(x);");
+            let mut src = forwarding_layout(1, 2, "j", "j", "", "", |i| {
+                if i == 0 { ("", "") } else { (&prefix, "") }
+            });
+            src.push_str(
+                "fn same(x:V)->V{x}fn forward(x:V)->V{same(x)}
+                fn first(h:Array<V>)->V{h[0]}
+                fn pass(h:Array<V>)->Array<V>{h}
+                fn read(h:Array<Array<V>>)->V{h[0][0]}
+                fn both(a:Array<V>,b:Array<V>)->V{a.len()==1?a[0]:b[0]}
+                fn deep(a:Array<Array<V>>,b:Array<Array<V>>)->V{a.len()==1?a[0][0]:b[0][0]}
+                fn choose(x:V,a:Array<V>)->V{a.len()==1?a[0]:x}
+                fn wrapped(x:V)->V{new V([1],[x])}
+                fn pick(x:V,y:V)->V{x.row[0]==1?x:y}
+                fn test(a:V,b:V,readonly:Array<i64>){s1(a,b,0);}",
+            );
+            for i in 0..=depth {
+                let signature = if result.is_empty() { "" } else { "->V" };
+                let body = if i == 0 {
+                    "x.row=[0];".into()
+                } else if arg == "nested_writer" {
+                    format!("z{0}(z{0}(x));", i - 1)
+                } else {
+                    format!("z{}({arg});", i - 1).repeat(2)
+                };
+                src.push_str(&format!("fn z{i}(x:V){signature}{{{setup}{body}{result}}}"));
+            }
+            WRITER_VISITS.set(0);
+            PROJECTED_STORES.set(0);
+            REPLAY_WRITES.set(0);
+            SERIAL_WRITES.set(0);
+            check_capabilities(&src, None);
+            // Both serial sites remain distinct, with two more writes in
+            // the continuation. Check their full multiplicity separately.
+            assert_eq!(REPLAY_WRITES.get(), 6, "{setup} {arg} {result} {depth}");
+            assert_eq!(
+                (
+                    WRITER_VISITS.get(),
+                    PROJECTED_STORES.get(),
+                    SERIAL_WRITES.get()
+                ),
+                (2 * depth + 1, 1, 2 + (1 << depth)),
+                "{setup} {arg} {result} {depth}"
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_writer_bindings_keep_visible_destinations() {
+    use super::replay::REPLAY_WRITES;
+    for (body, visible) in [
+        ("edit(same(x));edit(same(x));", false),
+        ("edit(same(x));edit(same(y));", true),
+        ("edit(same(y));edit(same(x));", true),
+        ("edit(same(x));edit(pick(x,y,i));", true),
+        ("let h=[x];edit(h[0]);h[0]=y;edit(h[0]);", true),
+        ("let h=[x];edit(h[0]);h[0]=new V([1]);edit(h[0]);", false),
+        ("edit(same(x));edit(second(x,y));", true),
+        ("edit(x);edit(project([x],[x],i));", false),
+        ("edit(x);edit(project([x],[y],i));", true),
+        ("edit(x);edit((i==0?[x]:[y])[0]);", true),
+        ("edit(x);edit((i==0?[x]:[x])[0]);", false),
+    ] {
+        for row in ["a", "[1]"] {
+            let src = format!(
+                "{FIELD_PAIR}
+                fn same(x:V)->V{{x}}
+                fn pick(x:V,y:V,i:i64)->V{{i==0?x:y}}
+                fn second(x:V,y:V)->V{{y}}
+                fn project(a:Array<V>,b:Array<V>,i:i64)->V{{i==0?a[0]:b[0]}}
+                fn edit(x:V)->V{{x.row[0]=3;x}}
+                fn both(x:V,y:V,i:i64){{{body}}}
+                fn touch(w:W){{w.x.row[0]=42;}}
+                fn act(w:W,b:W,i:i64){{w.x.row=[0];if i==0{{touch(w);}}else{{both(new V([0]),b.x,i);touch(w);}}}}
+                fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,2);}}"
+            );
+            REPLAY_WRITES.set(0);
+            check_capabilities(&src, (visible && row == "a").then_some(ErrorCode::E0301));
+            let extra = usize::from(body.contains("h[0]="));
+            assert_eq!(
+                REPLAY_WRITES.get(),
+                4 + usize::from(visible) + extra,
+                "{body} {row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_writer_origins_preserve_replacement_through_aliases() {
+    use super::replay::REPLAY_WRITES;
+    for (setup, before, store, after) in [
+        ("let h=[x];", "h[0]", "let a=h;a[0]=y;", "h[0]"),
+        ("let h=[x];", "h[0]", "pass(h)[0]=y;", "first(h)"),
+        ("let h=[[x]];", "h[0][0]", "pass(h[0])[0]=y;", "h[0][0]"),
+        ("let h=new W(x);", "h.x", "swap(h,y);", "h.x"),
+        ("let h=new W(x);", "h.x", "let a=h;a.x=y;", "h.x"),
+        ("", "x", "", "replace(x,y)"),
+    ] {
+        for row in ["a", "[1]"] {
+            let src = format!(
+                "{FIELD_PAIR}
+                fn pass(h:Array<V>)->Array<V>{{h}}
+                fn first(h:Array<V>)->V{{h[0]}}
+                fn swap(w:W,y:V){{w.x=y;}}
+                fn replace(x:V,y:V)->V{{let h=[x];pass(h)[0]=y;h[0]}}
+                fn edit(x:V)->V{{x.row[0]=3;x}}
+                fn both(x:V,y:V){{{setup}edit({before});{store}edit({after});}}
+                fn touch(w:W){{w.x.row[0]=42;}}
+                fn act(w:W,b:W,i:i64){{w.x.row=[0];if i==0{{touch(w);}}else{{both(new V([0]),b.x);touch(w);}}}}
+                fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,2);}}"
+            );
+            REPLAY_WRITES.set(0);
+            check_capabilities(&src, (row == "a").then_some(ErrorCode::E0301));
+            assert_eq!(REPLAY_WRITES.get(), 6, "{setup} {store} {after} {row}");
+        }
+    }
+}
+
+#[test]
+fn call_storage_equivalent_store_grid() {
+    let helpers = "fn edit(x:V,w:V){x.row=w.row;}fn pass(a:Array<i64>)->Array<i64>{a}fn other(x:V,w:V){x.row=pass(w.row);}fn read(w:V)->Array<i64>{w.row}";
+    check_store_grid(
+        "equivalent",
+        helpers,
+        &[
+            ("edit(v,w);", "edit(v,w);", 1),
+            ("edit(v,w);", "v.row=w.row;", 2),
+            ("edit(v,w);", "other(v,w);", 2),
+            ("v.row[0]=w.row[0];", "v.row[0]=w.row[0];", 1),
+            ("v.row[0]=identity(j);", "v.row[0]=identity(j);", 1),
+            ("v.row=pass(w.row);", "v.row=pass(w.row);", 1),
+            ("v.row=pass(pass(w.row));", "v.row=pass(pass(w.row));", 1),
+            (
+                "v.row[j]=identity(w.row[j]+1);",
+                "v.row[j]=identity(w.row[j]+1);",
+                1,
+            ),
+            ("v.row=read(w);", "v.row=read(w);", 1),
+            ("v.row[0]=j;", "v.row[0]=identity(j);", 2),
+            ("edit(v,w);edit(w,v);", "v.row=w.row;w.row=v.row;", 4),
+        ],
+    );
+}
+
+#[test]
+fn call_storage_ordered_store_grid() {
+    let helpers = "fn idx(x:V,y:V){x.row[0]=y.row[0];}
+        fn pair(x:V,y:V){x.row=y.row;y.row=x.row;}
+        fn head(a:Array<i64>)->i64{a[0]}
+        fn at(a:Array<i64>,i:i64)->i64{a[i]}
+        fn put_at(x:V,y:V,i:i64){x.row[i]=y.row[i];}
+        fn nested_head(x:V)->i64{head(x.row)}
+        fn mixed(x:V,y:V){x.row=y.row;y.row[0]=x.row[0];}";
+    check_store_grid(
+        "ordered",
+        helpers,
+        &[
+            ("idx(v,w);", "v.row[0]=w.row[0];", 2),
+            ("pair(v,w);", "v.row=w.row;w.row=v.row;", 4),
+            ("v.row[0]=head(w.row);", "v.row[0]=head(w.row);", 1),
+            ("v.row[0]=head(w.row);", "v.row[0]=w.row[0];", 2),
+            ("v.row[0]=at(w.row,j);", "v.row[0]=at(w.row,j);", 1),
+            ("put_at(v,w,0);", "v.row[0]=w.row[0];", 2),
+            ("put_at(v,w,j);", "v.row[j]=w.row[j];", 2),
+            ("v.row[0]=nested_head(w);", "v.row[0]=nested_head(w);", 1),
+            ("mixed(v,w);", "v.row=w.row;w.row[0]=v.row[0];", 4),
+        ],
+    );
+}
+
+#[test]
+fn call_storage_composed_effect_grid() {
+    let helpers = "fn edit(x:V,y:V){x.row=y.row;}
+        fn at(a:Array<i64>,i:i64)->i64{a[i]}
+        fn two(x:V,y:V){edit(x,y);edit(y,x);}
+        fn zero(a:Array<i64>)->i64{at(a,0)}
+        fn next(a:Array<i64>)->i64{a[0]+1}
+        fn one()->i64{1}
+        fn either(a:Array<i64>,j:i64)->i64{j==0?a[0]:a[0]}
+        fn plus(x:V,y:V){x.row[0]=y.row[0]+1;}
+        fn layer(a:Array<i64>,j:i64)->i64{at(a,j+1)+1}
+        fn nested(a:Array<i64>,j:i64)->i64{let k=j+1;at(a,k)+1}
+        fn decide(a:Array<i64>,j:i64)->i64{if j==0{return zero(a);}return a[0];}
+        fn label()->String{\"cat\"}
+        fn offset(i:i64)->i64{i+1}
+        fn shift(a:Array<i64>,i:i64)->i64{at(a,offset(i))}
+        fn either_store(x:V,y:V,i:i64){x.row[0]=i==0?zero(y.row):y.row[0];}
+        fn inner(x:V,y:V,j:i64){x.row[j]=layer(y.row,j);}
+        fn relay(x:V,y:V,j:i64){inner(x,y,j);edit(y,x);}
+        fn both(x:V,y:V,j:i64){if j==0{edit(x,y);}else{x.row=y.row;}}";
+    check_store_grid(
+        "composed",
+        helpers,
+        &[
+            ("two(v,w);", "v.row=w.row;w.row=v.row;", 4),
+            ("v.row[0]=zero(w.row);", "v.row[0]=zero(w.row);", 1),
+            ("v.row[0]=next(w.row);", "v.row[0]=next(w.row);", 1),
+            ("v.row[0]=one();", "v.row[0]=one();", 1),
+            ("v.row[0]=either(w.row,j);", "v.row[0]=either(w.row,j);", 1),
+            ("plus(v,w);", "v.row[0]=w.row[0]+1;", 2),
+            ("v.row[0]=either(w.row,j);", "v.row[0]=w.row[0];", 2),
+            ("v.row[0]=next(w.row);", "v.row[0]=w.row[0]+1;", 2),
+            ("v.row[0]=one();", "v.row[0]=1;", 2),
+            ("v.row[0]=decide(w.row,j);", "v.row[0]=w.row[0];", 2),
+            ("v.row[0]=nested(w.row,j);", "v.row[0]=w.row[j+1]+1;", 2),
+            ("v.row[0]=layer(w.row,j);", "v.row[0]=w.row[j+1]+1;", 2),
+            ("v.row[0]=zero(w.row);", "v.row[0]=w.row[0];", 2),
+            ("both(v,w,j);", "v.row=w.row;", 3),
+            (
+                "v.row[0]=label()==\"dog\"?0:1;",
+                "v.row[0]=\"cat\"==\"dog\"?0:1;",
+                1,
+            ),
+            ("v.row[0]=offset(j);", "v.row[0]=j+1;", 2),
+            ("v.row[0]=shift(w.row,j);", "v.row[0]=w.row[j+1];", 2),
+            ("either_store(v,w,j);", "v.row[0]=w.row[0];", 2),
+            (
+                "v.row[0]=j==0?w.row[0]:w.row[0];",
+                "v.row[0]=zero(w.row);",
+                2,
+            ),
+        ],
+    );
+    // A composed prefix includes four additional nested frames.
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    for depth in [3, 5, 7, 16] {
+        for arms in [2, 4, 8] {
+            for calls in [1, 2] {
+                let defs = forwarding_layout(depth, arms, "j", "j", "", "", |i| {
+                    (
+                        if i % 2 == 0 {
+                            "relay(v,w,j);"
+                        } else {
+                            "v.row[j]=w.row[j+1]+1;w.row=v.row;"
+                        },
+                        "",
+                    )
+                });
+                let body = format!("s{depth}(v,w,0);").repeat(calls);
+                REPLAY_NODES.set(0);
+                INSTALLATION_VISITS.set(0);
+                REPLAY_WRITES.set(0);
+                check_capabilities(
+                    &format!("{defs}{helpers}fn test(v:V,w:V,a:Array<V>){{{body}}}"),
+                    None,
+                );
+                let (w, n, v) = (
+                    REPLAY_WRITES.get(),
+                    REPLAY_NODES.get(),
+                    INSTALLATION_VISITS.get(),
+                );
+                println!("mixed composition {depth} {arms} {calls} {w} {n} {v}");
+                // One shared two-write call and one inline pair per odd arm.
+                assert_eq!(w, (2 + (arms + 2) * depth) * calls);
+                assert!(
+                    n <= (7 + 35 * arms * depth) * calls && v <= (3 + 4 * arms * depth) * calls
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_builtin_match_grid() {
+    for (label, body) in [
+        ("length", "a.len()"),
+        ("wrapped", "identity(a.len())"),
+        ("binding", "match j{n=>n}"),
+        ("agree", "match j{0=>identity(a.len()),_=>a.len()}"),
+        ("read", "match j{0=>a[0],_=>a[0]}"),
+        ("literal", "match j{0=>1,_=>1}"),
+        ("early", "if j==0{return a[0];}return a[0];"),
+        ("guard", "match j{0 if a.len()>0=>a[0],_=>a[0]}"),
+        ("many", "match j{0=>1,1=>1,2=>1,_=>1}"),
+        ("chain", "a.index_of(j).unwrap_or(j)"),
+        ("computed", "a.len()+j"),
+        ("saved", "let n=a.len();n"),
+        ("nested", "match j{0=>a.len(),_=>a.len()}"),
+        ("search", "a.contains(j)?1:0"),
+        ("variable", "match j{0=>a[0],_=>a[1]}"),
+    ] {
+        let helpers = format!("fn foo(a:Array<i64>,j:i64)->i64{{{body}}}");
+        check_store_grid(
+            &format!("reader {label}"),
+            &helpers,
+            &[("v.row[0]=foo(w.row,j);", "v.row[0]=foo(w.row,j);", 1)],
+        );
+    }
+    check_store_grid(
+        "reader mixed",
+        "fn size(a:Array<i64>)->i64{a.len()}
+         fn put(x:V,y:V){x.row[0]=size(y.row);}
+         fn same(a:Array<i64>,j:i64)->i64{match j{0=>a[0],_=>a[0]}}",
+        &[
+            ("put(v,w);", "v.row[0]=w.row.len();", 2),
+            ("v.row[0]=same(w.row,j);", "v.row[0]=w.row[0];", 2),
+            // With no call boundary the equal writes can fold as well.
+            ("v.row[0]=match j{0=>1,_=>1};", "v.row[0]=1;", 1),
+        ],
+    );
+}
+
+#[test]
+fn call_storage_deterministic_applications() {
+    for (name, body, per_level) in [
+        ("block", "match j{0=>{return a[0];},_=>{return a[0];}}", 1),
+        (
+            "locals",
+            "match j{0=>{let n=a[0];return n;},_=>{let k=a[0];return k;}}",
+            1,
+        ),
+        (
+            "bindings",
+            "match j{0=>{let n=j+1;return n;},_=>{let k=j+1;return k;}}",
+            1,
+        ),
+        ("exits", "if j==0{return a[0];}return a[1];", 1),
+        ("constants", "if j==0{return 1;}return 2;", 1),
+        ("local", "let mut x=1;if j==0{x=2;}return x;", 1),
+        ("loop", "for i in 0..a.len(){let x=a[i];}return 1;", 1),
+        (
+            "sum",
+            "let mut x=0;for i in 0..a.len(){x=x+a[i];}return x;",
+            2,
+        ),
+        ("condition", "if a[j]==0{return 1;}return 2;", 1),
+        ("control", "j==0?a[0]:a[1]", 1),
+    ] {
+        let helpers = format!("fn foo(a:Array<i64>,j:i64)->i64{{{body}}}");
+        check_store_grid(
+            &format!("application {name}"),
+            &helpers,
+            &[(
+                "v.row[0]=foo(w.row,j);",
+                "v.row[0]=foo(w.row,j);",
+                per_level,
+            )],
+        );
+    }
+    check_store_grid(
+        "application mixed",
+        "fn same(a:Array<i64>,j:i64)->i64{match j{0=>{let x=a[0];return x;},_=>{let n=a[0];return n;}}}",
+        &[("v.row[0]=same(w.row,j);", "v.row[0]=w.row[0];", 2)],
+    );
+}
+
+#[test]
+fn call_storage_private_collection_readers() {
+    for (name, body, per_level) in [
+        ("array", "let x=[0];x[0]=a[j];return x[0];", 2),
+        (
+            "sum",
+            "let x=[0];for i in 0..a.len(){x[0]=x[0]+a[i];}return x[0];",
+            2,
+        ),
+        (
+            "map",
+            "let m:Map<i64,i64>=Map::new();m.insert(j,a[j]);return m.get(j).unwrap();",
+            3,
+        ),
+        ("fresh", "let x=mk(a,j);return x[0];", 1),
+        ("inline", "let x=[a[j]];return x[0];", 1),
+        ("push", "let x:Array<i64>=[];x.push(a[j]);return x[0];", 2),
+        ("build", "let x=build(a,j);return x[0];", 2),
+        ("alias", "let x=mk(a,j);let y=x;y[0]=a[j]+1;return x[0];", 2),
+        ("nested", "let x=[[0]];x[0][0]=a[j];return x[0][0];", 2),
+        ("copy", "let x=relay(a,j);return x[0];", 1),
+        ("pair", "let x=mk(a,j);let y=mk(a,j);x[0]=1;return y[0];", 2),
+        ("map_build", "let m=table(a,j);return m.get(j).unwrap();", 3),
+        ("swap", "let x=[a[j],j];x.swap(0,1);return x[1];", 2),
+    ] {
+        let helpers = format!(
+            "import std::collections::Map;
+             fn mk(a:Array<i64>,j:i64)->Array<i64>{{[a[j]]}}
+             fn relay(a:Array<i64>,j:i64)->Array<i64>{{mk(a,j)}}
+             fn build(a:Array<i64>,j:i64)->Array<i64>{{let x=[0];x[0]=a[j];return x;}}
+             fn table(a:Array<i64>,j:i64)->Map<i64,i64>{{let m:Map<i64,i64>=Map::new();m.insert(j,a[j]);return m;}}
+             fn foo(a:Array<i64>,j:i64)->i64{{{body}}}"
+        );
+        let prefix = "v.row[0]=foo(w.row,j);";
+        // A Map-producing call in the reader declaration replays its
+        // two installation slots once when that declaration is checked.
+        let setup = if name == "map_build" { 2 } else { 0 };
+        check_store_grid_with_setup(
+            &format!("private {name}"),
+            &helpers,
+            &[(prefix, prefix, per_level)],
+            setup,
+        );
+    }
+}
+
+#[test]
+fn call_storage_private_producer_observations() {
+    let helpers = "import std::collections::Map;
+                   fn table(a:Array<i64>,j:i64)->Map<i64,i64>{let m:Map<i64,i64>=Map::new();m.insert(j,a[j]);return m;}
+                   fn mk(a:Array<i64>,j:i64)->Array<i64>{[a[j]]}
+                   fn forward(a:Array<i64>,j:i64)->Array<i64>{build(a,j)}
+                   fn build(a:Array<i64>,j:i64)->Array<i64>{let x=[0];x[0]=a[j];return x;}";
+    for (prefix, count) in [
+        ("v.row[0]=mk(w.row,j)[0];", 1),
+        ("let z=mk(w.row,j);v.row[0]=z[0];", 1),
+        ("v.row[0]=mk(w.row,j).len();", 1),
+        ("let z=mk(w.row,j);v.row[0]=z.len();", 1),
+        ("v.row[0]=mk(w.row,j)[0]+1;", 1),
+        ("v.row[0]=build(w.row,j)[0];", 2),
+        ("v.row[0]=forward(w.row,j)[0];", 2),
+        ("v.row[0]=table(w.row,j).get(j).unwrap();", 3),
+        ("let z=table(w.row,j);v.row[0]=z.get(j).unwrap();", 3),
+    ] {
+        check_store_grid("producer", helpers, &[(prefix, prefix, count)]);
+    }
+}
+
+#[test]
+fn call_storage_specialized_array_construction() {
+    use super::replay::REPLAY_WRITES;
+    // The second pass sees a specialized class with no explicit type arguments.
+    for owner in ["Array<i64>", "Array"] {
+        for depth in [3, 5, 7] {
+            let prefix = format!("v.row[0]={owner}::with_len(1,w.row[j])[0];");
+            let defs = forwarding_layout(depth, 2, "j", "j", "", "", |_| (&prefix, ""));
+            let source = format!(
+                "import std::collections::Array;{defs}fn test(v:V,w:V,a:Array<i64>){{s{depth}(v,w,0);}}fn main(){{}}"
+            );
+            let map = crate::diagnostics::SourceMap::new("<array-construction>.wi", &source);
+            let root = std::path::Path::new(".");
+            let inputs = crate::compiler_db::inputs::CompilerInputs::native(
+                crate::CompilerOptions::debug(),
+                root.to_owned(),
+            );
+            REPLAY_WRITES.set(0);
+            crate::run_frontend_revision(
+                &source,
+                root,
+                &map,
+                inputs,
+                &mut crate::diagnostics::HumanEmitter,
+                None,
+                None,
+            )
+            .expect("repeated Array projection");
+            let writes = REPLAY_WRITES.get();
+            println!("specialized construction {owner} {depth} {writes}");
+            assert_eq!(writes, 2 * (depth + 2));
+        }
+    }
+}
+
+#[test]
+fn call_storage_construction_paths() {
+    let helpers = "class Boxed{pub n:i64;}class Holder{pub row:Array<i64>;}
+        fn mk(a:Array<i64>,j:i64)->Array<i64>{[a[j]]}
+        fn head(a:Array<i64>)->i64{a[0]}
+        fn read_box(b:Boxed)->i64{b.n}";
+    for expr in [
+        "(j==0?mk(w.row,j):mk(w.row,j))[0]",
+        "(j==0?[w.row[j]]:[w.row[j]])[0]",
+        "(match j{0=>mk(w.row,j),_=>mk(w.row,j)})[0]",
+        "head(j==0?mk(w.row,j):mk(w.row,j))",
+        "head(match j{0=>[w.row[j]],_=>[w.row[j]]})",
+        "new Boxed(w.row[j]).n",
+        "read_box(new Boxed(w.row[j]))",
+        "Array<i64>::with_len(1,w.row[j])[0]",
+        "head(Array<i64>::with_len(1,w.row[j]))",
+        "Array<i64>::new().len()",
+        "new Holder(Array<i64>::with_len(2,w.row[j])).row[0]",
+        "(j==0?new Boxed(j):new Boxed(j)).n",
+        "Array<i64>::with_len(2,w.row[j]).len()",
+        "(j==0?mk(w.row,j):mk(w.row,j)).len()",
+        "(match j{0=>[j],_=>[j]}).len()",
+        "new Holder(j==0?mk(w.row,j):mk(w.row,j)).row[0]",
+        "Array<Array<i64>>::with_len(2,j==0?[j]:[j])[0][0]",
+        "head(j==0?Array<i64>::with_len(1,j):Array<i64>::with_len(1,j))",
+    ] {
+        let prefix = format!("v.row[0]={expr};");
+        check_store_grid("construction", helpers, &[(&prefix, &prefix, 1)]);
+    }
+}
+
+#[test]
+fn call_storage_content_paths() {
+    let helpers = "fn mk(a:Array<i64>,j:i64)->Array<i64>{[a[j]]}
+        fn head(x:Array<i64>)->i64{x[0]}
+        fn wrap(a:Array<i64>,j:i64)->Array<Array<i64>>{[[a[j]]]}
+        fn foo(a:Array<i64>,j:i64)->i64{let f=|| a[j];return f();}
+        fn relay(a:Array<i64>,j:i64)->i64{foo(a,j)}
+        fn local(a:Array<i64>,j:i64)->i64{let f=|i:i64|a[i];return f(j);}
+        fn cap(a:Array<i64>,j:i64)->i64{let x=mk(a,j);let f=||head(x);let g=f;return g();}";
+    for expr in [
+        "wrap(w.row,j)[0][0]",
+        "head(mk(w.row,j))",
+        "[w.row[j]][0]",
+        "foo(w.row,j)",
+        "head(wrap(w.row,j)[0])",
+        "[[w.row[j]]][0][0]",
+        "head([w.row[j]])",
+        "local(w.row,j)",
+        "cap(w.row,j)",
+        "relay(w.row,j)",
+        "head(mk(mk(w.row,j),0))",
+        "[w.row[0],w.row[1]][j]",
+        "head([[w.row[j]]][0])",
+    ] {
+        let prefix = format!("v.row[0]={expr};");
+        check_store_grid("path", helpers, &[(&prefix, &prefix, 1)]);
+    }
+}
+
+#[test]
+fn call_storage_private_results_keep_aliases() {
+    let helpers = "import std::collections::Map;
+        fn make(a:Array<i64>)->Array<Array<i64>>{[[a[0]]]}
+        fn pack(a:Array<i64>)->Array<Array<i64>>{[a]}
+        fn fill(m:Map<i64,V>,b:W)->i64{m.insert(0,b.x);return m.len();}
+        class Box{pub items:Array<V>;}fn put(x:Box,b:W)->i64{x.items[0]=b.x;return x.items.len();}
+        fn install(w:W,b:W)->i64{let h=[w];h[0].x=b.x;return h.len();}
+        fn mutate(w:W)->i64{let f=||{w.x.row[0]=42;return 0;};return f();}
+        fn dynamic(f:fn()->i64)->i64{f()}
+        fn append(w:W)->i64{let h=[w.x.row];h[0].push(1);return h.len();}";
+    for (body, code) in [
+        (
+            "let x=make(a);let y=make(a);let r=x[0];x[0]=a;r[0]=1;y[0][0]=1;",
+            None,
+        ),
+        (
+            "let x=make(a);let y=x;x[0]=a;let r=y[0];r[0]=1;",
+            Some(ErrorCode::E0301),
+        ),
+        (
+            "let x=[a];let y=[a];x[0]=[1];y[0][0]=1;",
+            Some(ErrorCode::E0301),
+        ),
+        (
+            "w.x.row=a;let f=||{w.x.row[0]=42;return 0;};let n=f();",
+            Some(ErrorCode::E0301),
+        ),
+        ("let n=mutate(w);", None),
+        ("w.x.row=a;let n=mutate(w);", Some(ErrorCode::E0301)),
+        (
+            "w.x.row=a;let f=||{w.x.row[0]=42;return 0;};let n=dynamic(f);",
+            Some(ErrorCode::E0301),
+        ),
+        ("w.x.row=a;let f=||w.x.row[0];let n=dynamic(f);", None),
+        ("let x=make(a);let y=make(a);x[0]=a;y[0][0]=1;", None),
+        (
+            "let x=make(a);let y=x;x[0]=a;y[0][0]=1;",
+            Some(ErrorCode::E0301),
+        ),
+        ("let x=pack(a);x[0][0]=1;", Some(ErrorCode::E0301)),
+        (
+            "let x=new Box([w.x]);put(x,b);b.x.row=a;x.items[0].row[0]=1;",
+            Some(ErrorCode::E0301),
+        ),
+        (
+            "let m:Map<i64,V>=Map::new();fill(m,b);b.x.row=a;m.get(0).unwrap().row[0]=1;",
+            Some(ErrorCode::E0301),
+        ),
+        (
+            "b.x.row=a;install(w,b);w.x.row[0]=1;",
+            Some(ErrorCode::E0301),
+        ),
+        ("append(w);", None),
+        ("w.x.row=a;append(w);", Some(ErrorCode::E2408)),
+    ] {
+        check_capabilities(
+            &format!("{helpers}{FIELD_PAIR}fn test(a:Array<i64>){{{FIELD_ARGS}{body}}}"),
+            code,
+        );
+    }
+}
+
+#[test]
+fn call_storage_composed_reductions() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    let helpers =
+        "fn reduce(a:Array<i64>)->i64{let mut x=0;for i in 0..a.len(){x=x+a[i];}return x;}
+         fn wrap(a:Array<i64>)->i64{reduce(a)}
+         fn composed(x:V,y:V){x.row[0]=wrap(y.row);}";
+    let right = "v.row[0]=reduce(w.row);";
+    // Checking the writer declaration itself replays its reduction once.
+    let base = forwarding_layout(0, 2, "j", "j", "", "", |_| ("", ""));
+    REPLAY_WRITES.set(0);
+    check_capabilities(&format!("{base}{helpers}"), None);
+    let setup = REPLAY_WRITES.get();
+    println!("reduction setup {setup}");
+    for left in ["v.row[0]=wrap(w.row);", "composed(v,w);"] {
+        for depth in [3, 5, 7, 16] {
+            for calls in [1, 2] {
+                let defs = forwarding_layout(depth, 2, "j", "j", "", "", |i| {
+                    (if i == 0 { left } else { right }, "")
+                });
+                let body = format!("s{depth}(v,w,0);").repeat(calls);
+                REPLAY_WRITES.set(0);
+                REPLAY_NODES.set(0);
+                check_capabilities(
+                    &format!("{defs}{helpers}fn test(v:V,w:V,a:Array<V>){{{body}}}"),
+                    None,
+                );
+                let (w, n) = (REPLAY_WRITES.get(), REPLAY_NODES.get());
+                println!("reduction work {left} {depth} {calls} {w} {n}");
+                // Each arm can execute both the local assignment and the
+                // indexed write. The common suffix executes once per call.
+                assert!(
+                    (setup + (2 + 2 * depth) * calls..=setup + (2 + 4 * depth) * calls)
+                        .contains(&w)
+                );
+                assert!(n <= 96 * (1 + depth) * calls);
+            }
+        }
+    }
+}
+
+fn check_store_grid(name: &str, helpers: &str, cases: &[(&str, &str, usize)]) {
+    check_store_grid_with_setup(name, helpers, cases, 0);
+}
+
+fn check_store_grid_with_setup(
+    name: &str,
+    helpers: &str,
+    cases: &[(&str, &str, usize)],
+    setup: usize,
+) {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::INSTALLATION_VISITS;
+    for &(left, right, count) in cases {
+        for depth in [3, 5, 7, 16] {
+            for calls in [1, 2] {
+                let defs = forwarding_layout(depth, 2, "j", "j", "", "", |i| {
+                    (if i == 0 { left } else { right }, "")
+                });
+                let body = format!("s{depth}(v,w,0);").repeat(calls);
+                let src = format!("{helpers}{defs}fn test(v:V,w:V,a:Array<V>){{{body}}}");
+                REPLAY_WRITES.set(0);
+                REPLAY_NODES.set(0);
+                INSTALLATION_VISITS.set(0);
+                check_capabilities(&src, None);
+                let (w, n, v) = (
+                    REPLAY_WRITES.get(),
+                    REPLAY_NODES.get(),
+                    INSTALLATION_VISITS.get(),
+                );
+                println!("{name} store {left} {right} {depth} {calls} {w} {n} {v}");
+                assert_eq!(
+                    w,
+                    setup + (2 + count * depth) * calls,
+                    "{left} {right} {depth}"
+                );
+                assert!(n <= 64 * (1 + depth) * calls && v <= 32 * (1 + depth) * calls);
+            }
+        }
+    }
+}
+
+fn check_ordered_store_distinctions(cases: &[(&str, &str, usize, bool)]) {
+    use super::replay::REPLAY_WRITES;
+    let helpers = "class Boxed{pub n:i64;}class Pair{pub n:i64;pub other:i64;}
+        fn at(a:Array<i64>,i:i64)->i64{a[i]}
+        fn mk(a:Array<i64>,i:i64)->Array<i64>{[a[i]]}
+        fn wrap(a:Array<i64>,i:i64)->Array<Array<i64>>{[[a[i]]]}
+        fn read(a:Array<i64>,i:i64)->i64{let f=||a[i];return f();}
+        fn made(a:Array<i64>,i:i64)->i64{let x=mk(a,i);return x[0];}
+        fn saved_copy(a:Array<i64>,i:i64)->i64{let x=[0];x[0]=a[i];return x[0];}
+        fn zero(a:Array<i64>)->i64{at(a,0)}
+        fn second(a:Array<i64>)->i64{at(a,1)}
+        fn inc(a:Array<i64>)->i64{zero(a)+1}
+        fn alt(a:Array<i64>,i:i64)->i64{i==0?zero(a):second(a)}
+        fn edit(x:V,y:V){x.row=y.row;}
+        fn two(x:V,y:V){edit(x,y);edit(y,x);}
+        fn idx(x:V,y:V){x.row[0]=y.row[0];}
+        fn pair(x:V,y:V){x.row=y.row;y.row=x.row;}
+        fn store_at(x:V,y:V,i:i64){x.row[i]=y.row[i];}
+        fn saved(x:V,y:V){let old=x.row;x.row=y.row;y.row=old;}
+        fn size(a:Array<i64>)->i64{a.len()}
+        fn find(a:Array<i64>,j:i64)->i64{a.index_of(j).unwrap_or(j)}
+        fn single(j:i64)->i64{match j{n=>n}}
+        fn different(j:i64)->i64{match j{0=>1,1=>2,_=>1}}
+        fn guard(w:W,b:W)->bool{w.x=b.x;false}
+        fn guarded(w:W,b:W,i:i64)->i64{match i{0 if guard(w,b)=>1,_=>1}}
+        fn branch(a:Array<i64>,j:i64)->i64{if j==0{return a[0];}return a[1];}
+        fn opposite(a:Array<i64>,j:i64)->i64{if j!=0{return a[0];}return a[1];}
+        fn assign(i:i64)->i64{let mut x=1;if i==0{x=2;}return x;}
+        fn total(a:Array<i64>)->i64{let mut x=0;for i in 0..a.len(){x=x+a[i];}return x;}
+        fn loop_write(w:W,b:W)->i64{for i in 0..1{w.x=b.x;}return 1;}
+        fn touch(w:W){w.x.row[0]=42;}";
+    for &(left, right, writes, bad) in cases {
+        for row in ["a", "[1]"] {
+            let src = format!(
+                "{FIELD_PAIR}{helpers}fn act(w:W,b:W,c:W,i:i64){{w.x.row=[0,1];if i==0{{{left}touch(w);}}else{{{right}touch(w);}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(w,b,c,2);}}"
+            );
+            REPLAY_WRITES.set(0);
+            check_capabilities(&src, (bad && row == "a").then_some(ErrorCode::E0301));
+            assert_eq!(REPLAY_WRITES.get(), writes + 1, "{left} {right} {row}");
+        }
+    }
+}
+
+#[test]
+fn call_storage_construction_distinctions() {
+    check_ordered_store_distinctions(&[
+        (
+            "w.x.row[0]=(i==0?[1]:[1])[0];",
+            "w.x.row[0]=(i==0?[1]:[2])[0];",
+            4,
+            false,
+        ),
+        (
+            "w.x.row[0]=(match i{0=>mk(c.x.row,0),_=>mk(c.x.row,0)})[0];",
+            "w.x.row[0]=(match i{0=>mk(c.x.row,0),_=>mk(c.x.row,1)})[0];",
+            4,
+            false,
+        ),
+        (
+            "let x=i==0?[1]:[1];let y=x;y[0]=2;w.x.row[0]=x[0];",
+            "let x=i==0?[1]:[1];let y=[1];y[0]=2;w.x.row[0]=x[0];",
+            6,
+            false,
+        ),
+        (
+            "w.x.row[0]=new Boxed(i).n;",
+            "w.x.row[0]=new Boxed(1).n;",
+            4,
+            false,
+        ),
+        (
+            "w.x.row[0]=new Pair(i,1).n;",
+            "w.x.row[0]=new Pair(i,1).other;",
+            4,
+            false,
+        ),
+        (
+            "let x=new Boxed(i);let y=x;y.n=1;w.x.row[0]=x.n;",
+            "let x=new Boxed(i);let y=new Boxed(i);y.n=1;w.x.row[0]=x.n;",
+            6,
+            false,
+        ),
+        (
+            "w.x.row[0]=Array<i64>::with_len(1,i).len();",
+            "w.x.row[0]=Array<i64>::with_len(2,i).len();",
+            4,
+            false,
+        ),
+        (
+            "w.x.row[0]=Array<i64>::with_len(1,i)[0];",
+            "w.x.row[0]=Array<i64>::with_len(1,2)[0];",
+            4,
+            false,
+        ),
+        (
+            "let x=Array<i64>::with_len(1,i);let y=x;y[0]=1;w.x.row[0]=zero(x);",
+            "let x=Array<i64>::with_len(1,i);let y=[i];y[0]=1;w.x.row[0]=zero(x);",
+            6,
+            false,
+        ),
+    ]);
+}
+
+#[test]
+fn call_storage_construction_aliases() {
+    let helpers = "class Holder{pub row:Array<i64>;}";
+    for (body, bad) in [
+        (
+            "let x=new Holder(a);let y=new Holder([1]);y.row[0]=1;",
+            false,
+        ),
+        ("let x=new Holder(a);let y=x;y.row[0]=1;", true),
+        (
+            "let x=new Holder([1]);let y=new Holder([1]);x.row=a;y.row[0]=1;",
+            false,
+        ),
+        ("let x=new Holder([1]);let y=x;x.row=a;y.row[0]=1;", true),
+        ("let x=Array<Array<i64>>::with_len(2,a);x[1][0]=1;", true),
+        ("let x=Array::with_len(2,a);x[1][0]=1;", true),
+        ("let x=Array::with_len(2,[a[0]]);x[1][0]=1;", false),
+        (
+            "let x=Array<Array<i64>>::with_len(2,[a[0]]);x[1][0]=1;",
+            false,
+        ),
+        ("let x=true?[a]:[[1]];x[0][0]=1;", true),
+        ("let x=match i{0=>[[1]],_=>[a]};x[0][0]=1;", true),
+        ("let x=match i{0=>[[a[0]]],_=>[[a[0]]]};x[0][0]=1;", false),
+    ] {
+        check_capabilities(
+            &format!("{helpers}fn test(a:Array<i64>,i:i64){{{body}}}"),
+            bad.then_some(ErrorCode::E0301),
+        );
+    }
+}
+
+#[test]
+fn call_storage_content_distinctions() {
+    check_ordered_store_distinctions(&[
+        (
+            "w.x.row[0]=wrap(c.x.row,0)[0][0];",
+            "w.x.row[0]=wrap(c.x.row,1)[0][0];",
+            4,
+            false,
+        ),
+        (
+            "let x=wrap(c.x.row,i);let y=x[0];y[0]=1;w.x.row[0]=x[0][0];",
+            "let x=wrap(c.x.row,i);let y=wrap(c.x.row,i)[0];y[0]=1;w.x.row[0]=x[0][0];",
+            6,
+            false,
+        ),
+        (
+            "w.x.row[0]=at(mk(c.x.row,0),0);",
+            "w.x.row[0]=at(mk(c.x.row,1),0);",
+            4,
+            false,
+        ),
+        (
+            "let x=mk(c.x.row,i);let n=at(x,0);x[0]=1;w.x.row[0]=n;",
+            "let x=mk(c.x.row,i);x[0]=1;w.x.row[0]=at(x,0);",
+            6,
+            false,
+        ),
+        ("w.x.row[0]=[i,1][0];", "w.x.row[0]=[1,i][0];", 4, false),
+        ("w.x.row[0]=[i,1][0];", "w.x.row[0]=[i,1][1];", 4, false),
+        (
+            "w.x.row[0]=read(c.x.row,0);",
+            "w.x.row[0]=read(c.x.row,1);",
+            4,
+            false,
+        ),
+        (
+            "let n=read(c.x.row,i);c.x.row[0]=1;w.x.row[0]=n;",
+            "c.x.row[0]=1;w.x.row[0]=read(c.x.row,i);",
+            6,
+            false,
+        ),
+    ]);
+}
+
+#[test]
+fn call_storage_ordered_store_distinctions() {
+    check_ordered_store_distinctions(&[
+        (
+            "w.x.row[0]=mk(c.x.row,0)[0];",
+            "w.x.row[0]=mk(c.x.row,1)[0];",
+            4,
+            false,
+        ),
+        (
+            "let x=mk(c.x.row,i);let y=x;y[0]=1;w.x.row[0]=x[0];",
+            "let x=mk(c.x.row,i);let y=mk(c.x.row,i);y[0]=1;w.x.row[0]=x[0];",
+            6,
+            false,
+        ),
+        (
+            "let x=mk(c.x.row,i);let n=x[0];c.x.row[0]=1;w.x.row[0]=n;",
+            "c.x.row[0]=1;let x=mk(c.x.row,i);w.x.row[0]=x[0];",
+            6,
+            false,
+        ),
+        (
+            "w.x.row[0]=made(c.x.row,0);",
+            "w.x.row[0]=made(c.x.row,1);",
+            4,
+            false,
+        ),
+        (
+            "w.x.row[0]=saved_copy(b.x.row,i);",
+            "w.x.row[0]=saved_copy(c.x.row,i);",
+            6,
+            false,
+        ),
+        (
+            "let n=made(c.x.row,i);c.x.row[0]=1;w.x.row[0]=n;",
+            "c.x.row[0]=1;w.x.row[0]=made(c.x.row,i);",
+            6,
+            false,
+        ),
+        (
+            "let n=saved_copy(c.x.row,i);c.x.row[0]=1;w.x.row[0]=n;",
+            "c.x.row[0]=1;w.x.row[0]=saved_copy(c.x.row,i);",
+            8,
+            false,
+        ),
+        (
+            "w.x.row[0]=branch(c.x.row,i);",
+            "w.x.row[0]=opposite(c.x.row,i);",
+            4,
+            false,
+        ),
+        (
+            "w.x.row[0]=branch(c.x.row,0);",
+            "w.x.row[0]=branch(c.x.row,1);",
+            4,
+            false,
+        ),
+        ("w.x.row[0]=assign(0);", "w.x.row[0]=assign(1);", 4, false),
+        (
+            "let n=branch(c.x.row,i);c.x.row[0]=1;w.x.row[0]=n;",
+            "c.x.row[0]=1;w.x.row[0]=branch(c.x.row,i);",
+            6,
+            false,
+        ),
+        (
+            "let n=total(c.x.row);c.x.row[0]=1;w.x.row[0]=n;",
+            "c.x.row[0]=1;w.x.row[0]=total(c.x.row);",
+            8,
+            false,
+        ),
+        ("c.x.row[0]=loop_write(w,b);", "c.x.row[0]=1;", 5, true),
+        (
+            "w.x.row[0]=size(c.x.row);",
+            "w.x.row[0]=size(b.x.row);",
+            4,
+            false,
+        ),
+        (
+            "w.x.row[0]=find(c.x.row,0);",
+            "w.x.row[0]=find(c.x.row,1);",
+            4,
+            false,
+        ),
+        ("w.x.row[0]=single(0);", "w.x.row[0]=single(1);", 4, false),
+        ("w.x.row[0]=different(i);", "w.x.row[0]=1;", 4, false),
+        (
+            "let n=size(c.x.row);c.x.row.push(1);w.x.row[0]=n;",
+            "c.x.row.push(1);w.x.row[0]=size(c.x.row);",
+            6,
+            false,
+        ),
+        ("c.x.row[0]=guarded(w,b,i);", "c.x.row[0]=1;", 5, true),
+        (
+            "w.x.row[0]=zero(c.x.row);",
+            "w.x.row[0]=second(c.x.row);",
+            4,
+            false,
+        ),
+        (
+            "w.x.row[0]=inc(c.x.row);",
+            "w.x.row[0]=c.x.row[0]+2;",
+            4,
+            false,
+        ),
+        (
+            "w.x.row[0]=alt(c.x.row,i);",
+            "w.x.row[0]=c.x.row[0];",
+            4,
+            false,
+        ),
+        (
+            "let n=inc(c.x.row);c.x.row[0]=1;w.x.row[0]=n;",
+            "c.x.row[0]=1;w.x.row[0]=inc(c.x.row);",
+            6,
+            false,
+        ),
+        (
+            "two(w.x,c.x);",
+            "c.x.row=w.x.row;w.x.row=c.x.row;",
+            6,
+            false,
+        ),
+        ("two(w.x,c.x);", "two(w.x,b.x);", 6, true),
+        ("two(w.x,c.x);", "two(w.x,c.x);two(w.x,b.x);", 6, true),
+        (
+            "w.x.row[0]=at(c.x.row,0);",
+            "w.x.row[0]=at(c.x.row,1);",
+            4,
+            false,
+        ),
+        (
+            "w.x.row[0]=at(c.x.row,i);",
+            "w.x.row[0]=at(b.x.row,i);",
+            4,
+            false,
+        ),
+        (
+            "let n=at(c.x.row,0);c.x.row[0]=1;w.x.row[0]=n;",
+            "c.x.row[0]=1;w.x.row[0]=at(c.x.row,0);",
+            6,
+            false,
+        ),
+        ("store_at(w.x,c.x,0);", "store_at(w.x,c.x,0);", 2, false),
+        ("store_at(w.x,c.x,0);", "store_at(w.x,c.x,1);", 4, false),
+        ("idx(w.x,c.x);", "w.x.row[1]=c.x.row[0];", 4, false),
+        ("idx(w.x,c.x);", "b.x.row[0]=c.x.row[0];", 4, true),
+        (
+            "pair(w.x,c.x);",
+            "c.x.row=w.x.row;w.x.row=c.x.row;",
+            6,
+            false,
+        ),
+        (
+            "saved(w.x,c.x);",
+            "w.x.row=c.x.row;c.x.row=w.x.row;",
+            6,
+            false,
+        ),
+        (
+            "pair(w.x,c.x);",
+            "w.x.row=b.x.row;b.x.row=w.x.row;",
+            6,
+            true,
+        ),
+    ]);
+}
+
+#[test]
+fn call_storage_bounded_observations() {
+    let helpers = "fn mk(a:Array<i64>,j:i64)->Array<i64>{[a[j]]}";
+    for (k, prefix) in [
+        (1, "v.row[0]=(j==0?[1]:[2])[0];"),
+        (1, "v.row[0]=(match j{0=>[1],_=>[2]})[0];"),
+        (1, "v.row[0]=(j==0?mk(w.row,j):mk(w.row,0))[0];"),
+        (
+            1,
+            "let x:Option<Array<i64>>=Some([w.row[j]]);v.row[0]=x.unwrap()[0];",
+        ),
+        (
+            1,
+            "let x:Result<Array<i64>,String>=Ok([w.row[j]]);v.row[0]=x.unwrap()[0];",
+        ),
+        (
+            1,
+            "let x:Result<String,Array<i64>>=Err([w.row[j]]);v.row[0]=x.unwrap_err()[0];",
+        ),
+        (
+            1,
+            "let x:Option<Option<Array<i64>>>=Some(Some([w.row[j]]));v.row[0]=x.unwrap().unwrap()[0];",
+        ),
+        (
+            1,
+            "let x:Option<Array<i64>>=Some([w.row[j]]);v.row[0]=x.unwrap_or([1])[0];",
+        ),
+        (1, "let f=|| w.row[j];v.row[0]=f();"),
+        (1, "let f=|| w.row[j];let g=f;v.row[0]=g();"),
+        (2, "let x=[0];x[0]=w.row[j];v.row[0]=x[0];"),
+        (2, "let x=[0];let y=x;y[0]=w.row[j];v.row[0]=x[0];"),
+        (3, "let x=[0];x[0]=1;x[0]=w.row[j];v.row[0]=x[0];"),
+        (
+            2,
+            "let x:Option<Array<i64>>=Some(j==0?[1]:[2]);let y=x.unwrap();let z=y;z[0]=w.row[j];let f=|| y[0];v.row[0]=f();",
+        ),
+    ] {
+        check_store_grid("observed", helpers, &[(prefix, prefix, k)]);
+    }
+}
+
+#[test]
+fn call_storage_bounded_graph() {
+    use super::replay::{BINDINGS, PORT_PEAK, REPLAY_NODES, REPLAY_WRITES, ROWS, SUBSCRIPTIONS};
+    use crate::semantic::array_method_effects::storage::{PAIR_PROBES, WORK};
+    let mut series = std::collections::HashMap::<_, Vec<usize>>::new();
+    use crate::semantic::array_method_effects::{
+        INSTALLATION_VISITS,
+        returns::{LEXICAL_WRITES, WITHOUT_PROOFS},
+    };
+    for (d, b, c, k) in [
+        (3, 2, 1, 1),
+        (5, 2, 1, 1),
+        (7, 2, 1, 1),
+        (16, 2, 1, 1),
+        (32, 2, 1, 1),
+        (64, 2, 1, 1),
+        (3, 4, 1, 1),
+        (3, 8, 1, 1),
+        (3, 2, 2, 1),
+        (3, 2, 8, 1),
+        (3, 2, 1, 2),
+        (3, 2, 1, 3),
+        (7, 4, 2, 3),
+        (64, 8, 1, 1),
+    ] {
+        for (disabled, distinct) in [(true, false), (false, true), (false, false)] {
+            let prefixes: Vec<_> = (0..b)
+                .map(|arm| format!("v.row[0]={};", if distinct { arm } else { 0 }).repeat(k))
+                .collect();
+            let defs = forwarding_layout(d, b, "j", "j", "", "", |i| (&prefixes[i], ""));
+            let body = format!("s{d}(v,w,0);").repeat(c);
+            let src = format!("{defs}fn test(v:V,w:V,a:Array<V>){{{body}}}");
+            for x in [
+                &ROWS,
+                &SUBSCRIPTIONS,
+                &BINDINGS,
+                &REPLAY_NODES,
+                &REPLAY_WRITES,
+                &LEXICAL_WRITES,
+                &INSTALLATION_VISITS,
+            ] {
+                x.set(0);
+            }
+            WORK.set(Default::default());
+            PORT_PEAK.set(0);
+            PAIR_PROBES.set(0);
+            WITHOUT_PROOFS.set(disabled);
+            check_capabilities(&src, None);
+            WITHOUT_PROOFS.set(false);
+            let width = if disabled || distinct { b } else { 1 };
+            let edges = width * (1 + (d - 1) * width);
+            let counts = (
+                LEXICAL_WRITES.get(),
+                ROWS.get(),
+                SUBSCRIPTIONS.get(),
+                REPLAY_WRITES.get(),
+            );
+            println!(
+                "bounded {d} {b} {c} {k} {disabled} {distinct} {counts:?} nodes={} binds={} installs={}",
+                REPLAY_NODES.get(),
+                BINDINGS.get(),
+                INSTALLATION_VISITS.get()
+            );
+            assert_eq!(
+                counts,
+                (
+                    2 + k * b * d,
+                    c * (1 + d * width),
+                    c * edges,
+                    c * (2 * width + k * edges)
+                )
+            );
+            let m = WORK.get();
+            println!(
+                "incidence {d} {b} {c} {k} {disabled} {distinct} {m:?} ports={} pairs={}",
+                PORT_PEAK.get(),
+                PAIR_PROBES.get()
+            );
+            assert_eq!(BINDINGS.get(), 3 * c * edges);
+            assert_eq!(m.calls, d * b + c);
+            if (b, c, k) == (2, 1, 1) && [16, 32, 64].contains(&d) {
+                for (key, value) in [
+                    ("proof", m.proof_steps),
+                    ("calls", m.calls),
+                    ("keys", m.keys),
+                    ("nodes", REPLAY_NODES.get()),
+                    ("writes", REPLAY_WRITES.get()),
+                    ("bindings", BINDINGS.get()),
+                    ("installations", INSTALLATION_VISITS.get()),
+                    ("points", m.points),
+                    ("edges", m.edges),
+                    ("facts", m.facts),
+                    ("queued", m.queued),
+                    ("links", m.links),
+                    ("versions", m.versions),
+                ] {
+                    series
+                        .entry((disabled, distinct, key))
+                        .or_default()
+                        .push(value);
+                }
+            }
+        }
+    }
+    for (id, v) in series {
+        assert_eq!(v.len(), 3);
+        assert!(
+            v[2] - v[1] <= 2 * (v[1] - v[0]) + v[0].div_ceil(16),
+            "{id:?} {v:?}"
+        );
+    }
+}
+
+#[test]
+fn call_storage_bounded_output_receivers() {
+    for (second, same, overlap) in [
+        ("flag?x:y", false, true),
+        ("y", false, false),
+        ("x", true, true),
+    ] {
+        for (first, last) in [("x", "y"), ("y", "x")] {
+            for (actions, bad) in [
+                ("x.row=a;y.row[0]=9;", overlap),
+                ("x.row=[a[0]];y.row[0]=9;", false),
+                ("let z=y.row;x.row=a;z[0]=9;", false),
+                ("y.row=a;x.row=[5];y.row[0]=9;", !same),
+                ("x.row=a;y.row=[5];y.row[0]=9;", false),
+            ] {
+                check_capabilities(&format!("class V{{pub row:Array<i64>;}}class Pair{{pub x:V;pub y:V;}}
+                    fn make(flag:bool)->Pair{{let x=new V([1]);let y=new V([2]);return new Pair(x,{second});}}
+                    fn relay(flag:bool)->Pair{{make(flag)}}
+                    fn test(a:Array<i64>,flag:bool){{let p=relay(flag);let x=p.{first};let y=p.{last};{actions}}}"),bad.then_some(ErrorCode::E0301));
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_bounded_distinctions() {
+    check_ordered_store_distinctions(&[
+        (
+            "w.x.row[0]=(i==0?[1]:[2])[0];",
+            "w.x.row[0]=(i!=0?[1]:[2])[0];",
+            4,
+            false,
+        ),
+        (
+            "w.x.row[0]=(i==0?[1]:[2])[0];",
+            "w.x.row[0]=(i==0?[2]:[1])[0];",
+            4,
+            false,
+        ),
+        (
+            "w.x.row[0]=(match i{0=>[1],_=>[2]})[0];",
+            "w.x.row[0]=(match i{1=>[1],_=>[2]})[0];",
+            4,
+            false,
+        ),
+        (
+            "let f=|| c.x.row[i];w.x.row[0]=f();",
+            "let f=|| b.x.row[i];w.x.row[0]=f();",
+            4,
+            false,
+        ),
+        (
+            "let f=|| c.x.row[i];w.x.row[0]=f();",
+            "let f=|| c.x.row[0];w.x.row[0]=f();",
+            4,
+            false,
+        ),
+        (
+            "let x=[0];x[0]=1;x[0]=2;w.x.row[0]=x[0];",
+            "let x=[0];x[0]=2;x[0]=1;w.x.row[0]=x[0];",
+            8,
+            false,
+        ),
+        (
+            "let x=[0,0];x[0]=1;w.x.row[0]=x[0];",
+            "let x=[0,0];x[1]=1;w.x.row[0]=x[0];",
+            6,
+            false,
+        ),
+        (
+            "let x:Option<Array<i64>>=Some([i]);let y=x.unwrap();y[0]=1;w.x.row[0]=x.unwrap()[0];",
+            "let x:Option<Array<i64>>=Some([i]);let y=[i];y[0]=1;w.x.row[0]=x.unwrap()[0];",
+            6,
+            false,
+        ),
+        (
+            "let x=[0];let n=x[0];x[0]=1;w.x.row[0]=n;",
+            "let x=[0];x[0]=1;let n=x[0];w.x.row[0]=n;",
+            6,
+            false,
+        ),
+        (
+            "let f=||{w.x=b.x;};f();",
+            "let f=||{w.x=c.x;};f();",
+            4,
+            true,
+        ),
+    ]);
+}
+
+#[test]
+fn call_storage_bounded_snapshots_and_dispatch() {
+    use crate::semantic::array_method_effects::returns::WITHOUT_PROOFS;
+    for off in [false, true] {
+        WITHOUT_PROOFS.set(off);
+        for row in ["a", "[a[0]]"] {
+            for (actions, bad) in [
+                ("let z=y.row;y.row=[3];let f=||z;let b=f();b[0]=4;", true),
+                ("y.row=[3];let z=y.row;let f=||z;let b=f();b[0]=4;", false),
+                ("let z=y.row;let f=||{z[0]=4;};let g=f;y.row=[3];g();", true),
+                ("let f=||{y.row[0]=4;};let g=f;y.row=[3];g();", false),
+                ("let f=||{y.row[0]=4;};let g=f;g();y.row=[3];", true),
+                ("let f=||{y.row[0]=4;};y.row=[3];", false),
+            ] {
+                check_capabilities(
+                    &format!(
+                        "class V{{pub row:Array<i64>;}}fn test(a:Array<i64>){{let x:Option<V>=Some(new V({row}));let y=x.unwrap();{actions}}}"
+                    ),
+                    (row == "a" && bad).then_some(ErrorCode::E0301),
+                );
+            }
+        }
+        WITHOUT_PROOFS.set(false);
+    }
+}
+
+#[test]
+fn call_storage_bounded_cycle_ports() {
+    use super::replay::{REPLAY_WRITES, ROWS};
+    for mutual in [false, true] {
+        let next = if mutual { "g" } else { "f" };
+        for value in ["a", "[1]"] {
+            let src = format!(
+                "class V{{pub row:Array<i64>;}}
+                fn f(x:V,j:i64)->V{{if j==0{{return x;}}return {next}(x,j-1);}}
+                fn g(x:V,j:i64)->V{{f(x,j)}}
+                fn set(x:V,j:i64){{x.row[0]=9;if j>0{{set(x,j-1);}}}}
+                fn test(a:Array<i64>){{let x=new V({value});set(f(x,2),1);}}"
+            );
+            ROWS.set(0);
+            REPLAY_WRITES.set(0);
+            check_capabilities(&src, (value == "a").then_some(ErrorCode::E0301));
+            println!(
+                "cycle {mutual} {value} rows={} writes={}",
+                ROWS.get(),
+                REPLAY_WRITES.get()
+            );
+            assert!((1..=8).contains(&ROWS.get()));
+        }
+    }
+}
+
+#[test]
+fn call_storage_bounded_relative_pairs() {
+    for (ty, read, arg) in [("V", "s.row", ""), ("W", "s.v.row", ".wrap()")] {
+        for (first, last, bad) in [
+            ("x,p,x,q", "x", false),
+            ("x,q,x,p", "x", true),
+            ("x,p,x,x", "x", true),
+            ("x,q,x,x", "x", false),
+            ("x,p,y,q", "x", true),
+            ("y,q,x,p", "y", false),
+            ("x,p,y,q", "y", false),
+            ("y,q,x,p", "x", true),
+            ("y,p,x,q", "y", true),
+            ("y,p,x,q", "x", false),
+        ] {
+            let mut it = first.split(',');
+            let (a, b, c, d) = (
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+            );
+            let src=format!("class W{{pub v:V;}}class V{{pub row:Array<i64>;pub fn wrap(self)->W{{new W(self)}}}}
+                fn set(t:V,s:{ty}){{t.row={read};}}
+                fn inner(t:V,s:{ty}){{set(t,s);println(1);}}
+                fn outer(t:V,s:{ty}){{inner(t,s);println(2);}}
+                fn both(a:V,b:V,c:V,d:V){{outer(a,b{arg});outer(c,d{arg});}}
+                fn test(a:Array<i64>){{let x=new V([0]);let y=new V([1]);let p=new V(a);let q=new V([2]);both({a},{b},{c},{d});{last}.row[0]=42;}}");
+            check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+        }
+    }
+}
+
+#[test]
+fn call_storage_subscriber_local_projections() {
+    for (getter, inner, copy) in [
+        ("s.row", "let z=new V(s.row);set(t,z);", false),
+        ("return true?s.row:s.row;", "set(t,s);", false),
+        ("let z=[s.row];return z[0];", "set(t,s);", false),
+        ("let z=[s];return z[0].row;", "set(t,s);", false),
+        (
+            "let z:Option<Array<i64>>=Some(s.row);return z.unwrap();",
+            "set(t,s);",
+            false,
+        ),
+        ("return true?[0]:s.row;", "set(t,s);", false),
+        ("let z=[s.row,[0]];return z[0];", "set(t,s);", false),
+        (
+            "let z=new V([0]);let a=z;a.row=s.row;return z.row;",
+            "set(t,s);",
+            false,
+        ),
+        (
+            "let z=new V(s.row);let a=z;a.row=[0];return z.row;",
+            "set(t,s);",
+            true,
+        ),
+        ("let z=new V(s.row);return z.row;", "set(t,s);", false),
+        ("if true{return s.row;}return s.row;", "set(t,s);", false),
+        ("let z=[s.row];return true?z[0]:[0];", "set(t,s);", false),
+        (
+            "let z=[new V(s.row)];return z[0].row;",
+            "let z=new V(true?s.row:s.row);set(t,z);",
+            false,
+        ),
+        ("s.row", "let z=new V([0]);z.row=s.row;set(t,z);", false),
+        ("s.row", "let z=new V(s.row);z.row=[0];set(t,z);", true),
+    ] {
+        let rhs = if getter == "s.row" { "s.row" } else { "get(s)" };
+        for (args, borrowed) in [
+            ("x,q,y,p", false),
+            ("x,p,x,q", false),
+            ("x,q,x,p", true),
+            ("x,p,y,q", true),
+        ] {
+            let src = format!(
+                "class V{{pub row:Array<i64>;}}
+                fn get(s:V)->Array<i64>{{{getter}}}
+                fn set(t:V,s:V){{t.row={rhs};}}
+                fn inner(t:V,s:V){{{inner}println(1);}}
+                fn outer(t:V,s:V){{inner(t,s);println(2);}}
+                fn both(a:V,b:V,c:V,d:V){{outer(a,b);outer(c,d);}}
+                fn test(a:Array<i64>){{let x=new V([0]);let y=new V([1]);let p=new V(a);let q=new V([2]);both({args});x.row[0]=42;}}");
+            check_capabilities(&src, (borrowed && !copy).then_some(ErrorCode::E0301));
+        }
+    }
+}
+
+#[test]
+fn call_storage_subscriber_definition_sharing() {
+    use crate::semantic::array_method_effects::storage::SUBSCRIBER_EDGES;
+    for depth in [1, 4, 16] {
+        let mut chain = String::from("let z0=[s.row];");
+        for i in 1..depth {
+            let j = i - 1;
+            chain.push_str(&format!("let z{i}=[z{j}[0],z{j}[0]];"));
+        }
+        for calls in [2, 8, 32] {
+            let body = "outer(x,p);outer(x,q);".repeat(calls / 2);
+            let last = depth - 1;
+            let src=format!("class V{{pub row:Array<i64>;}}
+                fn get(s:V)->Array<i64>{{{chain}return z{last}[0];}}
+                fn set(t:V,s:V){{t.row=get(s);}}
+                fn inner(t:V,s:V){{set(t,s);println(1);}}
+                fn outer(t:V,s:V){{inner(t,s);println(2);}}
+                fn both(x:V,p:V,q:V){{{body}}}
+                fn test(a:Array<i64>){{let x=new V([0]);let p=new V(a);let q=new V([2]);both(x,p,q);x.row[0]=42;}}");
+            SUBSCRIBER_EDGES.set(0);
+            check_capabilities(&src, None);
+            let edges = SUBSCRIBER_EDGES.get();
+            println!("subscriber definitions {depth} {calls} {edges}");
+            // Each holder contributes one element slot. Each holder
+            // after the first also joins two independently evaluated reads.
+            assert_eq!(edges, (depth + 2 * (depth - 1)) * calls);
+        }
+    }
+}
+
+#[test]
+fn call_storage_subscriber_weak_collection_updates() {
+    for getter in [
+        "let z=Map<i64,Array<i64>>::new();z.insert(1,s.row);return z.get(1).unwrap();",
+        "let mut z=[[0]];z.push(s.row);return z[1];",
+        "let z=[[0]];z[0]=s.row;return z[0];",
+        "let z=[s.row];z.push([0]);return z[0];",
+        "let z=[s.row];let old=z[0];z.push([0]);return old;",
+        "let z=[[0]];let alias=z;alias.push(s.row);return z[1];",
+        "let z=[[0]];if true{z.push(s.row);}return z[1];",
+        "let z=[[0]];z.push(s.row);z.push([0]);return z[1];",
+        "let z=Map<i64,Array<i64>>::new();z.insert(1,s.row);z.insert(2,[0]);return z.get(1).unwrap();",
+    ] {
+        for (args, bad) in [
+            ("x,q,y,p", false),
+            ("x,p,x,q", false),
+            ("x,q,x,p", true),
+            ("x,p,y,q", true),
+        ] {
+            let src = format!(
+                "import std::collections::Map;class V{{pub row:Array<i64>;}}
+                fn get(s:V)->Array<i64>{{{getter}}}
+                fn set(t:V,s:V){{t.row=get(s);}}
+                fn inner(t:V,s:V){{set(t,s);println(1);}}
+                fn outer(t:V,s:V){{inner(t,s);println(2);}}
+                fn both(a:V,b:V,c:V,d:V){{outer(a,b);outer(c,d);}}
+                fn test(a:Array<i64>){{let x=new V([0]);let y=new V([1]);let p=new V(a);let q=new V([2]);both({args});x.row[0]=42;}}"
+            );
+            check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+        }
+    }
+}
+
+#[test]
+fn call_storage_subscriber_loop_updates() {
+    for (getter, borrowed) in [
+        (
+            "let z=[[0]];for i in 0..1 {let v=new V(s.row);z[i]=v.row;}return z[0];",
+            true,
+        ),
+        (
+            "let z=[[0]];for i in 0..1 {let v=[s.row];z[i]=v[0];}return z[0];",
+            true,
+        ),
+        (
+            "let z=new V([0]);for i in 0..1 {let v=new V(s.row);z.row=v.row;}return z.row;",
+            true,
+        ),
+        (
+            "let z=new V([0]);if true {z.row=s.row;return z.row;}return z.row;",
+            true,
+        ),
+        (
+            "let z=new V([0]);for i in 0..1 {z.row=s.row;return z.row;}return z.row;",
+            true,
+        ),
+        (
+            "let z=new V([0]);for i in 0..2 {let v=[[s.row]];if i==1 {z.row=v[0][0];return z.row;}}return z.row;",
+            true,
+        ),
+        (
+            "let m=Map<i64,Array<i64>>::new();for i in 0..2 {let v=new V(s.row);m.insert(i,v.row);if i==1 {return m.get(1).unwrap();}}return [1];",
+            true,
+        ),
+        (
+            "let z=new V([0]);if true {z.row=s.row;return [1];}return z.row;",
+            false,
+        ),
+        (
+            "let z=new V([0]);for i in 0..1 {z.row=s.row;return [1];}return z.row;",
+            false,
+        ),
+        (
+            "let z=new V([0]);for i in 0..2 {let v=new V(z.row);z.row=s.row;if i==1 {return v.row;}}return [1];",
+            true,
+        ),
+        (
+            "let m=Map<i64,Array<i64>>::new();for i in 0..2 {let v=[s.row];m.insert(i,v[0]);if i==1 {return m.get(i).unwrap();}}return [0];",
+            true,
+        ),
+        (
+            "let z=new V([0]);for i in 0..2 {let v=new V(s.row);if i==1 {z.row=v.row;break;}continue;}return z.row;",
+            true,
+        ),
+        (
+            "let z=[[0]];for i in 0..2 {let v=new V(s.row);z[i-i]=v.row;if i==1 {return z[0];}}return z[0];",
+            true,
+        ),
+        (
+            "let z=new V(s.row);if true {let saved=z.row;z.row=[1];return saved;}return [0];",
+            true,
+        ),
+        (
+            "let z=new V([0]);if true {let saved=z.row;z.row=s.row;return saved;}return z.row;",
+            false,
+        ),
+        (
+            "let z=new V([0]);for i in 0..2 {let v=[s.row];if i==0 {z.row=v[0];continue;}return z.row;}return [0];",
+            true,
+        ),
+        ("let z=[[0]];for i in 0..1 {z[i]=s.row;}return z[0];", true),
+        (
+            "let mut z=[[0]];for i in 0..1 {z.push(s.row);}return z[1];",
+            true,
+        ),
+        (
+            "let z=Map<i64,Array<i64>>::new();for i in 0..1 {z.insert(i,s.row);}return z.get(0).unwrap();",
+            true,
+        ),
+        (
+            "let z=new V([0]);for i in 0..1 {z.row=s.row;}return z.row;",
+            true,
+        ),
+        (
+            "let z=[[0]];for i in 0..1 {println(i);}z[0]=s.row;return z[0];",
+            true,
+        ),
+        (
+            "let x=new V([0]);let y=new V([0]);for i in 0..2 {x.row=y.row;y.row=s.row;}return x.row;",
+            true,
+        ),
+        (
+            "let x=new V([0]);let y=[[0]];for i in 0..2 {x.row=y[0];y[0]=s.row;}return x.row;",
+            true,
+        ),
+        (
+            "let x=new V([0]);for i in 0..2 {for j in 0..2 {x.row=s.row;}}return x.row;",
+            true,
+        ),
+        (
+            "let x=new V([0]);for i in 0..2 {x.row=s.row;if i==1 {break;}x.row=[0];}return x.row;",
+            true,
+        ),
+        (
+            "let x=new V([0]);for i in 0..2 {x.row=s.row;if i==1 {continue;}x.row=[0];}return x.row;",
+            true,
+        ),
+        (
+            "let x=new V(s.row);for i in 0..s.row.len() {x.row=[0];}return x.row;",
+            true,
+        ),
+        (
+            "let x=[[0]];for i in 0..2 {x[0]=s.row;x[0]=[1];}return x[0];",
+            true,
+        ),
+        (
+            "let x=new V([0]);let old=x.row;for i in 0..2 {x.row=s.row;}return old;",
+            false,
+        ),
+        (
+            "let x=new V([0]);for i in 0..2 {x.row=s.row;}x.row=[2];return x.row;",
+            false,
+        ),
+        (
+            "let x=new V([0]);for i in 0..2 {x.row=s.row;x.row=[1];}return x.row;",
+            false,
+        ),
+        (
+            "let x=new V([0]);for i in 0..1 {x.row=[s.row[i]];}return x.row;",
+            false,
+        ),
+        (
+            "let x=new V([0]);while s.row.len()>0 {x.row=s.row;break;}return x.row;",
+            true,
+        ),
+        (
+            "let x=new V(s.row);while true {x.row=[1];break;}return x.row;",
+            false,
+        ),
+    ] {
+        for (args, bad) in [
+            ("x,q,y,p", false),
+            ("x,p,x,q", false),
+            ("x,q,x,p", true),
+            ("x,p,y,q", true),
+        ] {
+            let src = format!(
+                "import std::collections::Map;class V{{pub row:Array<i64>;}}
+                fn get(s:V)->Array<i64>{{{getter}}}
+                fn set(t:V,s:V){{t.row=get(s);}}
+                fn inner(t:V,s:V){{set(t,s);println(1);}}
+                fn outer(t:V,s:V){{inner(t,s);println(2);}}
+                fn both(a:V,b:V,c:V,d:V){{outer(a,b);outer(c,d);}}
+                fn test(a:Array<i64>){{let x=new V([0]);let y=new V([1]);let p=new V(a);let q=new V([2]);both({args});x.row[0]=42;}}"
+            );
+            check_capabilities(&src, (bad && borrowed).then_some(ErrorCode::E0301));
+        }
+    }
+}
+
+#[test]
+fn call_storage_subscriber_nested_composition() {
+    use crate::semantic::array_method_effects::storage::{
+        COMPOSE_VISITS, OUTPUT_WRITES, TRANSFER_VISITS,
+    };
+    for depth in [4, 8, 16, 32, 64] {
+        let mut src = String::from("class V{pub row:Array<i64>;}fn set(t:V,s:V){t.row=s.row;}");
+        let mut prev = "set".to_string();
+        for i in 0..depth {
+            src.push_str(&format!(
+                "fn h{i}(t:V,s:V){{{prev}(t,s);t.row=s.row;println(1);}}"
+            ));
+            prev = format!("h{i}");
+        }
+        src.push_str("fn both(x:V,q:V){");
+        for i in (0..depth).rev() {
+            src.push_str(&format!("h{i}(x,q);"));
+        }
+        src.push_str(
+            "}fn test(a:Array<i64>){let x=new V(a);let q=new V([1]);both(x,q);x.row[0]=42;}",
+        );
+        for (case, program, bad) in [
+            ("distinct", src.clone(), false),
+            ("alias", src.replace("both(x,q);", "both(x,x);"), true),
+        ] {
+            COMPOSE_VISITS.set(0);
+            TRANSFER_VISITS.set(0);
+            OUTPUT_WRITES.set(0);
+            check_capabilities(&program, bad.then_some(ErrorCode::E0301));
+            let (compose, visits, writes) = (
+                COMPOSE_VISITS.get(),
+                TRANSFER_VISITS.get(),
+                OUTPUT_WRITES.get(),
+            );
+            println!("nested transfers {case} {depth} {compose} {visits} {writes}");
+            assert!((1..=8 * depth).contains(&compose));
+            assert!((1..=8 * depth).contains(&visits));
+            assert!((1..=4 * depth).contains(&writes));
+        }
+    }
+}
+
+#[test]
+fn call_storage_subscriber_projected_composition() {
+    use crate::semantic::array_method_effects::storage::{
+        COMPOSE_VISITS, OUTPUT_WRITES, TRANSFER_VISITS,
+    };
+    for (kind, statement) in [
+        (
+            "cycle",
+            "let z=new V(s.row);for i in 0..1 {z.row=s.row;}t.row=z.row;",
+        ),
+        (
+            "combined",
+            "let z=new V(s.row);for i in 0..2 {let v=[s.row];if i==0 {z.row=v[0];}else{z.row=s.row;}}t.row=z.row;",
+        ),
+        ("literal", "let z=[s.row];t.row=z[0];"),
+        ("updated", "let z=[[0]];z[0]=s.row;t.row=z[0];"),
+        ("nested", "let z=[[s.row]];t.row=z[0][0];"),
+        (
+            "map",
+            "let z=Map<i64,Array<i64>>::new();z.insert(1,s.row);t.row=z.get(1).unwrap();",
+        ),
+        (
+            "fields",
+            "let z=new V([0]);if true {z.row=s.row;}else{z.row=s.row;}t.row=z.row;",
+        ),
+    ] {
+        for depth in [4, 8, 16, 32, 64] {
+            let mut src = String::from(
+                "import std::collections::Map;class V{pub row:Array<i64>;}fn set(t:V,s:V){t.row=s.row;}",
+            );
+            let mut prev = "set".to_string();
+            for i in 0..depth {
+                src.push_str(&format!(
+                    "fn h{i}(t:V,s:V){{{prev}(t,s);{statement}println(1);}}"
+                ));
+                prev = format!("h{i}");
+            }
+            src.push_str("fn both(x:V,q:V){");
+            for i in (0..depth).rev() {
+                src.push_str(&format!("h{i}(x,q);"));
+            }
+            src.push_str(
+                "}fn test(a:Array<i64>){let x=new V(a);let q=new V([1]);both(x,q);x.row[0]=42;}",
+            );
+            for (case, program, bad) in [
+                ("distinct", src.clone(), false),
+                ("alias", src.replace("both(x,q);", "both(x,x);"), true),
+            ] {
+                COMPOSE_VISITS.set(0);
+                TRANSFER_VISITS.set(0);
+                OUTPUT_WRITES.set(0);
+                check_capabilities(&program, bad.then_some(ErrorCode::E0301));
+                let (compose, visits, writes) = (
+                    COMPOSE_VISITS.get(),
+                    TRANSFER_VISITS.get(),
+                    OUTPUT_WRITES.get(),
+                );
+                let (group, work, reads, stores) = match kind {
+                    "cycle" | "combined" => ("cyclic", 32, 16, 2),
+                    "nested" => ("local", 16, 8, 2),
+                    "map" => ("local", 26, 12, 2),
+                    "fields" => ("local", 40, 20, 6),
+                    _ => ("projected", 16, 8, 4),
+                };
+                println!("{group} transfers {kind} {case} {depth} {compose} {visits} {writes}");
+                assert!((1..=work * depth).contains(&compose));
+                assert!((1..=reads * depth).contains(&visits));
+                assert!((1..=stores * depth).contains(&writes));
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_subscriber_exit_fanout() {
+    use crate::semantic::array_method_effects::storage::{
+        COMPOSE_VISITS, DEPENDENCY_VISITS, OUTPUT_WRITES, SUBSCRIBER_EDGES, TRANSFER_VISITS,
+    };
+    for depth in [4, 8, 16, 32] {
+        let mut prefix = String::from("class V{pub row:Array<i64>;}
+            fn get(s:V)->Array<i64>{let z=new V(s.row);for i in 0..1 {let v=[s.row];z.row=v[0];return z.row;}return z.row;}
+            fn set(t:V,s:V){t.row=s.row;}");
+        let mut prev = "set".to_string();
+        for i in 0..depth {
+            prefix.push_str(&format!(
+                "fn h{i}(t:V,s:V){{{prev}(t,s);t.row=get(s);println(1);}}"
+            ));
+            prev = format!("h{i}");
+        }
+        let calls = (0..depth)
+            .rev()
+            .map(|i| format!("h{i}(x,q);"))
+            .collect::<String>();
+        let forward = (0..depth)
+            .map(|i| format!("h{i}(x,q);"))
+            .collect::<String>();
+        for order in [&calls, &forward] {
+            let paired = order.replace("(x,q)", "(a,b)") + &order.replace("(x,q)", "(c,d)");
+            for (args, bad) in [
+                ("x,q,y,p", false),
+                ("x,p,x,q", false),
+                ("x,q,x,p", true),
+                ("x,p,y,q", true),
+            ] {
+                let src = format!("{prefix}fn both(a:V,b:V,c:V,d:V){{{paired}}}
+                fn test(a:Array<i64>){{let x=new V([0]);let y=new V([1]);let p=new V(a);let q=new V([2]);both({args});x.row[0]=42;}}");
+                check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+            }
+        }
+        for fan in [1, 2, 4] {
+            let body = calls.repeat(fan);
+            for (arg, bad) in [("q", false), ("x", true)] {
+                let src = format!("{prefix}fn both(x:V,q:V){{{body}}}
+                    fn test(a:Array<i64>){{let x=new V(a);let q=new V([1]);both(x,{arg});x.row[0]=42;}}");
+                COMPOSE_VISITS.set(0);
+                DEPENDENCY_VISITS.set(0);
+                OUTPUT_WRITES.set(0);
+                SUBSCRIBER_EDGES.set(0);
+                TRANSFER_VISITS.set(0);
+                check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+                let (compose, dependencies, edges, visits, writes) = (
+                    COMPOSE_VISITS.get(),
+                    DEPENDENCY_VISITS.get(),
+                    SUBSCRIBER_EDGES.get(),
+                    TRANSFER_VISITS.get(),
+                    OUTPUT_WRITES.get(),
+                );
+                println!(
+                    "exit graph {arg} {depth} {fan} {compose} {dependencies} {edges} {visits} {writes}"
+                );
+                let size = depth * (fan + 1);
+                assert!((1..=32 * size).contains(&compose));
+                assert!((1..=128 * size).contains(&dependencies));
+                assert!((1..=32 * size).contains(&edges));
+                assert!((1..=8 * size).contains(&visits));
+                assert!((1..=size).contains(&writes));
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_subscriber_conditional_fields() {
+    for (inner, copy) in [
+        (
+            "let z=new V([0]);if true {z.row=s.row;}else{z.row=s.row;}set(t,z);",
+            false,
+        ),
+        ("let z=new V([0]);if true {z.row=s.row;}set(t,z);", false),
+        (
+            "let z=new V(s.row);if true {z.row=[0];}else{z.row=[1];}set(t,z);",
+            true,
+        ),
+        (
+            "let z=new V([0]);if true {z.row=s.row;}else{z.row=[1];}set(t,z);",
+            false,
+        ),
+        ("let z=new V(s.row);if true {z.row=[0];}set(t,z);", false),
+        (
+            "let z=new V([0]);if true {if true {z.row=s.row;}else{z.row=s.row;}}else{z.row=[0];}set(t,z);",
+            false,
+        ),
+    ] {
+        for (args, borrowed) in [
+            ("x,q,y,p", false),
+            ("x,p,x,q", false),
+            ("x,q,x,p", true),
+            ("x,p,y,q", true),
+        ] {
+            let src = format!(
+                "class V{{pub row:Array<i64>;}}
+                fn set(t:V,s:V){{t.row=s.row;}}
+                fn inner(t:V,s:V){{{inner}println(1);}}
+                fn outer(t:V,s:V){{inner(t,s);println(2);}}
+                fn both(a:V,b:V,c:V,d:V){{outer(a,b);outer(c,d);}}
+                fn test(a:Array<i64>){{let x=new V([0]);let y=new V([1]);let p=new V(a);let q=new V([2]);both({args});x.row[0]=42;}}");
+            check_capabilities(&src, (borrowed && !copy).then_some(ErrorCode::E0301));
+        }
+    }
+}
+
+#[test]
+fn call_storage_subscriber_nested_observations() {
+    for (body, bad) in [
+        ("let saved=t.row;t.row=[0];u.row=saved;", true),
+        (
+            "let z=new V(t.row);for i in 0..1 {z.row=t.row;}t.row=[0];u.row=z.row;",
+            true,
+        ),
+        (
+            "t.row=[0];let z=new V(t.row);for i in 0..1 {z.row=t.row;}u.row=z.row;",
+            false,
+        ),
+        ("let z=[t.row];t.row=[0];u.row=z[0];", true),
+        ("let z=[[t.row]];t.row=[0];u.row=z[0][0];", true),
+        (
+            "let z=Map<i64,Array<i64>>::new();z.insert(1,t.row);t.row=[0];u.row=z.get(1).unwrap();",
+            true,
+        ),
+        (
+            "let z=new V([0]);if true {z.row=t.row;}else{z.row=t.row;}t.row=[0];u.row=z.row;",
+            true,
+        ),
+        ("let z=[[0]];z[0]=t.row;t.row=[0];u.row=z[0];", true),
+        ("let z=[[0]];t.row=[0];z[0]=t.row;u.row=z[0];", false),
+        ("let z=[t.row,[0]];z[1]=[0];t.row=[0];u.row=z[0];", true),
+        (
+            "let z=[[0]];z[0]=[0];let a=z;a[0]=t.row;t.row=[0];u.row=z[0];",
+            true,
+        ),
+        (
+            "let z=[[0]];z[0]=[0];if true{z[0]=t.row;}t.row=[0];u.row=z[0];",
+            true,
+        ),
+        ("t.row=[0];let saved=t.row;u.row=saved;", false),
+        ("let saved=v.row;t.row=[0];u.row=saved;", true),
+        ("t.row=[0];let saved=v.row;u.row=saved;", false),
+    ] {
+        let src=format!("import std::collections::Map;class V{{pub row:Array<i64>;}}
+        fn leaf(t:V,s:V){{t.row=s.row;}}
+        fn base(t:V,s:V){{leaf(t,s);println(1);}}
+        fn mid(t:V,s:V,u:V,v:V){{base(t,s);{body}}}
+        fn top(t:V,s:V,u:V,v:V){{mid(t,s,u,v);println(2);}}
+        fn both(t:V,s:V,u:V){{top(t,s,u,t);top(t,s,u,t);base(t,s);}}
+        fn test(a:Array<i64>){{let x=new V([0]);let y=new V([1]);let p=new V(a);both(x,p,y);y.row[0]=42;}}");
+        check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+    }
+    for (body, before) in [
+        ("let n=[0][9];t.row=[0];", true),
+        ("t.row=[0];let n=[0][9];", false),
+    ] {
+        for (source, borrowed) in [("a", true), ("[a[0]]", false)] {
+            let src = format!(
+                "class V{{pub row:Array<i64>;}}
+                fn set(t:V,s:V){{t.row=s.row;}}
+                fn base(t:V,s:V){{t.row=[2];set(t,s);}}
+                fn mid(t:V,s:V){{base(t,s);{body}}}
+                fn top(t:V,s:V){{mid(t,s);println(2);}}
+                fn both(t:V,s:V){{top(t,s);top(t,s);base(t,s);t.row=[0];}}
+                fn test(a:Array<i64>){{let x=new V([0]);let p=new V({source});
+                    defer match recover(){{Some(info)=>{{x.row[0]=42;}},None=>{{}}}}
+                    both(x,p);}}"
+            );
+            check_capabilities(&src, (before && borrowed).then_some(ErrorCode::E0301));
+        }
+    }
+}
+
+#[test]
+fn call_storage_subscriber_return_versions() {
+    for (setter, inner, replaces) in [
+        ("", "t.row=get(s);", false),
+        ("", "t.row=[get(s)[0]];", true),
+        ("t.row=s.row;t.row=[get(t)[0]];", "set(t,s);", true),
+        ("t.row=get(s);", "set(t,s);", false),
+        ("t.row=[0];t.row=s.row;", "set(t,s);", false),
+        ("t.row=s.row;t.row=s.row;", "set(t,s);", false),
+        ("t.row=s.row;t.row=t.row;", "set(t,s);", false),
+        ("let old=get(s);t.row=[0];t.row=old;", "set(t,s);", false),
+        ("t.row=[0];t.row=get(s);", "set(t,s);", false),
+        ("t.row=s.row;t.row=[0];", "set(t,s);", true),
+    ] {
+        for (args, bad) in [
+            ("x,q,y,p", false),
+            ("x,p,x,q", false),
+            ("x,q,x,p", true),
+            ("x,p,y,q", true),
+        ] {
+            let src=format!("class V{{pub row:Array<i64>;}}
+                fn get(s:V)->Array<i64>{{s.row}}
+                fn set(t:V,s:V){{{setter}}}
+                fn inner(t:V,s:V){{{inner}println(1);}}
+                fn outer(t:V,s:V){{inner(t,s);println(2);}}
+                fn both(a:V,b:V,c:V,d:V){{outer(a,b);outer(c,d);}}
+                fn test(a:Array<i64>){{let x=new V([0]);let y=new V([1]);let p=new V(a);let q=new V([2]);both({args});x.row[0]=42;}}");
+            check_capabilities(&src, (bad && !replaces).then_some(ErrorCode::E0301));
+        }
+    }
+}
+
+#[test]
+fn call_storage_subscriber_aliased_load_time() {
+    for (body, bad) in [
+        ("let saved=get(s);t.row=[0];t.row=saved;", true),
+        ("t.row=[0];let saved=get(s);t.row=saved;", false),
+        ("let saved=s.row;t.row=[0];t.row=saved;", true),
+        ("t.row=[0];t.row=s.row;", false),
+    ] {
+        let src = format!(
+            "class V{{pub row:Array<i64>;}}
+            fn get(s:V)->Array<i64>{{s.row}}
+            fn set(t:V,s:V){{{body}}}
+            fn inner(t:V,s:V){{set(t,s);println(1);}}
+            fn outer(t:V,s:V){{inner(t,s);println(2);}}
+            fn both(x:V,p:V){{outer(x,p);outer(x,x);}}
+            fn test(a:Array<i64>){{let x=new V([0]);let p=new V(a);both(x,p);x.row[0]=42;}}"
+        );
+        check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+    }
+}
+
+#[test]
+fn call_storage_reassigned_callback_observes_invocation_version() {
+    for (body, bad) in [
+        ("cb=||{};run();", false),
+        ("run();cb=||{};", true),
+        ("cb=||{};run();cb=||{x[0]=1;};run();", true),
+        (
+            "cb=||{};let mut assign=||{cb=||{x[0]=1;};};assign();run();",
+            true,
+        ),
+        ("let mut assign=||{cb=||{};};assign();run();", false),
+    ] {
+        let src = format!(
+            "fn test(a:Array<i64>){{let x=a;let mut cb=||{{x[0]=42;}};let mut run=||{{cb();}};{body}}}"
+        );
+        check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+    }
+}
+
+#[test]
+fn call_storage_subscriber_partial_commits() {
+    for (body, bad) in [
+        (
+            "if true {t.row=s.row;let n=[0][9];}else{t.row=[0];}t.row=[0];",
+            true,
+        ),
+        ("defer {t.row=s.row;}let n=[0][9];", true),
+        ("t.row=s.row;let n=[0][9];t.row=[0];", true),
+        ("t.row=s.row;t.row=[0];let n=[0][9];", false),
+        (
+            "let z=new V(s.row);t.row=z.row;let n=[0][9];t.row=[0];",
+            true,
+        ),
+        (
+            "let z=new V(s.row);t.row=z.row;t.row=[0];let n=[0][9];",
+            false,
+        ),
+    ] {
+        let src = format!(
+            "class V{{pub row:Array<i64>;}}
+            fn set(t:V,s:V){{{body}}}
+            fn inner(t:V,s:V){{set(t,s);println(1);}}
+            fn outer(t:V,s:V){{inner(t,s);println(2);}}
+            fn both(t:V,s:V){{outer(t,s);outer(t,s);}}
+            fn test(a:Array<i64>){{let x=new V([0]);let p=new V(a);
+                defer match recover(){{Some(info)=>{{x.row[0]=42;}},None=>{{}}}}
+                both(x,p);}}"
+        );
+        check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+    }
+}
+
+#[test]
+fn call_storage_reactivated_callback_check() {
+    use super::replay::REACTIVATIONS;
+    for row in ["a", "[a[0]]"] {
+        for restore in ["", "inner();"] {
+            let src = format!(
+                "fn test(a:Array<i64>){{let x={row};let mut f=||{{x[0]=42;}};
+                let original=f;let mut inner=||{{f=original;}};
+                let keep=inner;inner=keep;
+                let mut outer=||{{f=||{{}};{restore}}};
+                let keep_outer=outer;outer=keep_outer;outer();f();}}"
+            );
+            REACTIVATIONS.set(0);
+            check_capabilities(
+                &src,
+                (row == "a" && !restore.is_empty()).then_some(ErrorCode::E0301),
+            );
+            assert_eq!(REACTIVATIONS.get(), usize::from(!restore.is_empty()));
+        }
+    }
+}
+
+#[test]
+fn call_storage_nested_callback_rows() {
+    use super::replay::{CALLBACK_PROBES, CALLBACK_ROWS};
+    for d in [2, 4, 8, 16] {
+        for row in ["a", "[a[0]]"] {
+            let mut src = format!("fn test(a:Array<i64>){{let x={row};let mut f0=||{{x[0]=42;}};");
+            for i in 1..=d {
+                let prev = i - 1;
+                src.push_str(&format!("let mut f{i}=||{{f{prev}();f{prev}();}};"));
+            }
+            src.push_str(&format!("f{d}();}}"));
+            CALLBACK_ROWS.set(0);
+            CALLBACK_PROBES.set(0);
+            check_capabilities(&src, (row == "a").then_some(ErrorCode::E0301));
+            let n = CALLBACK_ROWS.get();
+            let probes = CALLBACK_PROBES.get();
+            println!("callback rows {d} {row} {n} probes={probes}");
+            assert!(probes <= 4 * d + 1, "{d} {probes}");
+            assert!((1..=1 + 2 * d).contains(&n));
+        }
+    }
+}
+
+#[test]
+fn call_storage_conditional_callback_versions() {
+    // Keeping the captures uniform isolates field access from the
+    // independent restriction on sharing a task-local closure.
+    for (initial, left, right, bad) in [
+        ("x[0]=1;", "", "", false),
+        ("", "x[0]=2;", "", true),
+        ("", "", "x[0]=3;", true),
+    ] {
+        for row in ["a", "[a[0]]"] {
+            let src = format!(
+                "fn test(a:Array<i64>){{let x={row};let mut cb=||{{let saved=x[0];{initial}}};
+                let mut run=||{{cb();}};let mut invoke=||{{run();}};
+                if a.len()==1{{cb=||{{let saved=x[0];{left}}};}}else{{cb=||{{let saved=x[0];{right}}};}}
+                if a.len()==2{{invoke=||{{run();}};}}invoke();}}"
+            );
+            check_capabilities(&src, (bad && row == "a").then_some(ErrorCode::E0301));
+        }
+    }
+}
+
+#[test]
+fn call_storage_conditional_callback_keeps_capture_and_write_checks() {
+    let src = "fn test(a:Array<i64>){let x=a;let mut cb=||{};
+        let mut run=||{cb();};let mut invoke=||{run();};
+        if a.len()==1{cb=||{x[0]=2;};}else{cb=||{};}
+        if a.len()==2{invoke=||{run();};}invoke();}";
+    let codes: Vec<_> = errors(src).into_iter().map(|d| d.code).collect();
+    assert_eq!(codes, [ErrorCode::E2402, ErrorCode::E0301]);
+}
+
+#[test]
+fn call_storage_reassigned_callback_rows() {
+    use super::replay::{
+        CALLBACK_PROBES, CALLBACK_ROWS, TARGET_EVENTS, TARGET_LOOKUPS, TARGET_SOLVES,
+    };
+    for d in [2, 4, 8, 16, 32, 64] {
+        for row in ["a", "[a[0]]"] {
+            for mode in ["last", "all", "branch", "branches"] {
+                let mut src =
+                    format!("fn test(a:Array<i64>){{let x={row};let mut cb0=||{{x[0]=42;}};");
+                for i in 1..=d {
+                    let prev = i - 1;
+                    let binding = format!("cb{i}=||{{cb{prev}();cb{prev}();}};");
+                    src.push_str(&format!("let mut {binding}"));
+                    if matches!(mode, "all" | "branches") || i == d {
+                        if matches!(mode, "branch" | "branches") {
+                            src.push_str(&format!("if a.len()>0{{{binding}}}"));
+                        } else {
+                            src.push_str(&binding);
+                        }
+                    }
+                }
+                src.push_str(&format!("cb{d}();}}"));
+                CALLBACK_ROWS.set(0);
+                CALLBACK_PROBES.set(0);
+                TARGET_LOOKUPS.set(0);
+                TARGET_SOLVES.set(0);
+                TARGET_EVENTS.set(0);
+                check_capabilities(&src, (row == "a").then_some(ErrorCode::E0301));
+                let (n, p, l, s, e) = (
+                    CALLBACK_ROWS.get(),
+                    CALLBACK_PROBES.get(),
+                    TARGET_LOOKUPS.get(),
+                    TARGET_SOLVES.get(),
+                    TARGET_EVENTS.get(),
+                );
+                println!("reassigned {mode} {d} {row} {n} {p} {l} {s} {e}");
+                if mode == "branches" {
+                    assert!(
+                        n <= 8 * d && p <= 16 * d && l <= 32 * d && s == 1 && e <= 196 * d + 48,
+                        "{d} {n} {p} {l} {s} {e}"
+                    );
+                    continue;
+                }
+                if mode != "branch" {
+                    assert_eq!((n, p, l, s), (2 * d + 1, 4 * d - 1, 4 * d - 1, 0));
+                }
+                assert!(
+                    n <= 2 * d + 4
+                        && p <= 4 * d + 6
+                        && l <= 4 * d + 6
+                        && s <= 1
+                        && e <= 96 * d + 48,
+                    "{mode} {d} {n} {p} {l} {s} {e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_bounded_unproved_prefixes() {
+    use super::replay::{REPLAY_WRITES, ROWS};
+    for depth in [3, 5, 7, 16, 64] {
+        for (left, right) in [
+            ("v.row[0]=Global::i;", "v.row[0]=Global::i;"),
+            ("v.row=w.row;", "w.row=v.row;"),
+            ("v.row[0]=Global::i+j;", "v.row[0]=Global::i+1;"),
+        ] {
+            let defs = forwarding_layout(depth, 2, "j", "j", "", "", |arm| {
+                (if arm == 0 { left } else { right }, "")
+            });
+            ROWS.set(0);
+            REPLAY_WRITES.set(0);
+            check_capabilities(
+                &format!("{defs}fn test(v:V,w:V,a:Array<V>){{s{depth}(v,w,0);}}"),
+                None,
+            );
+            println!(
+                "unproved {depth} {left} {right} {} {}",
+                ROWS.get(),
+                REPLAY_WRITES.get()
+            );
+            assert_eq!(ROWS.get(), 1 + 2 * depth);
+            assert_eq!(REPLAY_WRITES.get(), 4 * depth + 2);
+        }
+    }
+}
+
+#[test]
+fn call_storage_tagged_cleanup_commits() {
+    use crate::semantic::array_method_effects::returns::WITHOUT_PROOFS;
+    for off in [false, true] {
+        WITHOUT_PROOFS.set(off);
+        for row in ["a", "[a[0]]"] {
+            for (body, bad) in [
+                ("w.x=y;let n=[0][9];w.x=c.x;", true),
+                ("w.x=y;w.x=c.x;let n=[0][9];", false),
+            ] {
+                let source = format!(
+                    "{FIELD_PAIR}fn test(a:Array<i64>,j:i64){{{FIELD_ARGS}b.x.row={row};
+                    let r:Result<V,String>=Ok(match j{{0=>b.x,_=>b.x}});
+                    let f=||{{let y=r.unwrap();{body}}};
+                    defer match recover(){{Some(info)=>{{w.x.row[0]=42;}},None=>{{}}}}
+                    defer {{f();}}}}"
+                );
+                check_capabilities(&source, (bad && row == "a").then_some(ErrorCode::E0301));
+            }
+        }
+        WITHOUT_PROOFS.set(false);
+    }
+}
+
+#[test]
+fn call_storage_entry_checks_keep_subscriber_identity() {
+    use super::replay::REPLAY_WRITES;
+    for width in [1, 4] {
+        for arms in [2, 4, 8] {
+            let mut src = String::from(
+                "fn take(a:Array<i64>,k:i64)->i64{a[k]+1}fn bind(a:Array<i64>)->i64{take(a,0)}fn put(x:V,y:V){x.row[0]=bind(y.row);}fn edit(x:V,y:V){x.row=y.row;}fn layer0(x:V,y:V){put(x,y);edit(y,x);}",
+            );
+            for i in 1..=width {
+                let call = format!("layer{}(x,y);", i - 1);
+                let mut body = call.clone();
+                for j in 0..arms - 1 {
+                    body = format!("if x.row[0]=={j}{{{call}}}else{{{body}}}");
+                }
+                src.push_str(&format!("fn layer{i}(x:V,y:V){{{body}}}"));
+            }
+            let call = format!("layer{width}(v,w);");
+            let defs = forwarding_layout(3, 2, "j", "j", "", "", |i| {
+                (
+                    if i == 0 {
+                        &call
+                    } else {
+                        "v.row[0]=w.row[0]+1;w.row=v.row;"
+                    },
+                    "",
+                )
+            });
+            REPLAY_WRITES.set(0);
+            check_capabilities(
+                &format!("{src}{defs}fn test(v:V,w:V,a:Array<V>){{s3(v,w,0);}}"),
+                None,
+            );
+            assert_eq!(REPLAY_WRITES.get(), 14, "{arms} {width}");
+        }
+    }
+}
+
+#[test]
+fn inferred_array_comparator_and_readiness() {
+    for ty in ["Array", "Array<i64>"] {
+        for body in [
+            "ch.send(xs[0])=>{}default=>{}",
+            "let a=ch.recv()=>{println(a);}sleep(xs[0])=>{}",
+        ] {
+            let test = format!("fn test(xs:{ty}){{let ch=Channel<i64>::new();select{{{body}}}}}");
+            check_capabilities(&test, None);
+            check_capabilities(
+                &format!("{test}fn main(){{test([true]);}}"),
+                Some(ErrorCode::E0201),
+            );
+        }
+        for (decl, cmp) in [
+            (
+                format!("fn less(x:{ty},y:{ty})->bool{{x.len()<y.len()}}"),
+                "less",
+            ),
+            (
+                format!("fn size(x:{ty})->i64{{x.len()}}"),
+                "|x,y|size(x)<size(y)",
+            ),
+        ] {
+            for (arg, body) in [
+                ("", "let v=[[2],[1]];v.sort_by(CMP);"),
+                ("v:Array", "let rows=[v];rows.sort_by(CMP);"),
+                ("a:Array", "a[0].sort_by(CMP);"),
+            ] {
+                let main = match arg {
+                    "" => "test();",
+                    "v:Array" => "test([2]);",
+                    _ => "test([[[1],[2]]]);",
+                };
+                let body = body.replace("CMP", cmp);
+                check_capabilities(
+                    &format!("{decl}fn test({arg}){{{body}}}fn main(){{{main}}}"),
+                    (arg == "a:Array").then_some(ErrorCode::E0301),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_factory_identity() {
+    for depth in [2, 5, 12] {
+        let mut src = String::from(
+            "class V{pub row:Array<i64>;}class Pair{pub x:V;pub y:V;}fn h0(s:V)->V{let z=new V([0]);z.row=s.row;return z;}",
+        );
+        for i in 1..=depth {
+            src.push_str(&format!(
+                "fn h{i}(s:V)->V{{let v=h{}(s);println(1);return v;}}",
+                i - 1
+            ));
+        }
+        for src in [
+            &src,
+            &src.replace("new V([0]);z.row=s.row;", "new V(s.row);"),
+        ] {
+            for (args, tail, bad) in [
+                ("p,q", "pair.x.row[0]=42;", true),
+                ("p,q", "pair.y.row[0]=42;", false),
+                ("q,p", "pair.y.row[0]=42;", true),
+                ("q,q", "pair.x.row=a;pair.y.row[0]=42;", false),
+                ("p,q", "pair.x.row=a;pair.y.row[0]=42;", false),
+                ("q,q", "let v=pair.x;v.row=a;pair.x.row[0]=42;", true),
+            ] {
+                let program=format!("{src}fn both(a:V,b:V)->Pair{{let x=h{depth}(a);let y=h{depth}(b);return new Pair(x,y);}}
+            fn test(a:Array<i64>){{let p=new V(a);let q=new V([0]);let pair=both({args});{tail}}}");
+                check_capabilities(&program, bad.then_some(ErrorCode::E0301));
+                if tail == "pair.x.row=a;pair.y.row[0]=42;" {
+                    check_capabilities(
+                        &program.replace("new Pair(x,y)", "new Pair(x,x)"),
+                        Some(ErrorCode::E0301),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_joined_setter_outputs() {
+    for body in [
+        "if s.row[0]==2 {t.row=s.row;return;} t.row=[5];",
+        "defer {t.row=s.row;} if s.row[0]==2 {return;}",
+        "if s.row[0]==2 {t.row=s.row;}else{t.row=[5];}",
+        "defer {t.row=s.row;}",
+        "defer {if s.row[0]==2 {t.row=s.row;}else{t.row=[5];}}",
+        "if true {t.row=[5];}else{t.row=s.row;}",
+    ] {
+        for (args, bad) in [("p,q", false), ("q,p", true)] {
+            let program = format!(
+                "class V{{pub row:Array<i64>;}}fn set(t:V,s:V){{{body}}}fn inner(t:V,s:V){{set(t,s);println(1);}}fn outer(t:V,s:V){{inner(t,s);println(2);}}fn both(x:V,p:V,q:V){{outer(x,p);outer(x,q);}}fn test(a:Array<i64>){{let x=new V([0]);let p=new V(a);let q=new V([2]);both(x,{args});x.row[0]=42;}}"
+            );
+            check_capabilities(&program, bad.then_some(ErrorCode::E0301));
+        }
+    }
+    // One path skips the replacement. Its entry value must still reach
+    // the caller even though another normal exit includes a commit.
+    check_capabilities(
+        "class V{pub row:Array<i64>;}fn set(t:V,s:V){if s.row[0]==2{return;}t.row=[5];}fn inner(t:V,s:V){set(t,s);println(1);}fn outer(t:V,s:V){inner(t,s);println(2);}fn both(x:V,q:V){outer(x,q);outer(x,q);}fn test(a:Array<i64>){let x=new V(a);both(x,new V([2]));x.row[0]=42;}",
+        Some(ErrorCode::E0301),
+    );
+}
+
+#[test]
+fn call_storage_projection_prefix_reuse() {
+    use crate::semantic::array_method_effects::storage::PROJECTION_VISITS;
+    for depth in [4, 8, 16, 32] {
+        for stores in [1, 4, 8, 16, 32] {
+            let src = format!(
+                "class V{{pub row:Array<i64>;pub kids:Array<V>;}}fn set(t:V,s:V){{let u=s{}.row;{}}}fn inner(t:V,s:V){{set(t,s);println(1);}}fn outer(t:V,s:V){{inner(t,s);println(2);}}fn both(x:V,p:V,q:V){{outer(x,p);outer(x,q);}}fn test(a:Array<i64>){{let x=new V([0],[]);let p=new V(a,[]);let q=new V([1],[]);p.kids.push(p);q.kids.push(q);both(x,p,q);x.row[0]=42;}}",
+                ".kids[0]".repeat(depth),
+                "t.row=u;".repeat(stores)
+            );
+            PROJECTION_VISITS.set(0);
+            check_capabilities(&src, None);
+            let work = PROJECTION_VISITS.get();
+            println!("projection prefixes {depth} {stores} {work}");
+            assert!((1..=4 * depth + 2).contains(&work));
+            check_capabilities(
+                &src.replace("both(x,p,q);", "both(x,q,p);"),
+                Some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_private_getter_graph() {
+    use crate::semantic::array_method_effects::storage::{SUBSCRIBER_EDGES, TRANSFER_VISITS};
+    for serial in [true, false] {
+        for depth in [3, 5, 7, 9, 16] {
+            let params = if serial { "s:V" } else { "s:V,q:V" };
+            let mut src = format!(
+                "class V{{pub row:Array<i64>;}}fn h0({params})->Array<i64>{{let z=new V([0]);z.row=s.row;return z.row;}}"
+            );
+            for i in 1..=depth {
+                let j = i - 1;
+                let body = if serial {
+                    format!("z.row=h{j}(s);z.row=h{j}(s);")
+                } else {
+                    format!("if s.row[0]=={i} {{z.row=h{j}(s,q);}}else{{z.row=h{j}(q,s);}}")
+                };
+                src.push_str(&format!(
+                    "fn h{i}({params})->Array<i64>{{let z=new V([0]);{body}return z.row;}}"
+                ));
+            }
+            let args = if serial { "x" } else { "x,new V([8])" };
+            src.push_str(&format!(
+                "fn test(a:Array<i64>){{let x=new V([7]);h{depth}({args})[0]=42;}}"
+            ));
+            TRANSFER_VISITS.set(0);
+            SUBSCRIBER_EDGES.set(0);
+            check_capabilities(&src, None);
+            let visits = TRANSFER_VISITS.get();
+            let edges = SUBSCRIBER_EDGES.get();
+            println!("getter graph {serial} {depth} {visits} {edges}");
+            assert!((1..=8 * depth).contains(&visits) && (1..=36 * depth).contains(&edges));
+            check_capabilities(
+                &src.replace("new V([7])", "new V(a)"),
+                Some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_selected_factory() {
+    for exit in [
+        "let m=Map<i64,V>::new();m.insert(1,z);return m.get(1).unwrap();",
+        "return [new V([0]),z][1];",
+        "let m=[new V([1])];m.push(z);return m[1];",
+        "let m=[new V([1])];m[0]=z;return m[0];",
+        "return [z][0];",
+        "let m=new Pair(z,z);return m.x;",
+        "let o:Option<V>=Some(z);return o.unwrap();",
+        "return Option::Some(z).unwrap();",
+        "return first([z]);",
+    ] {
+        for (tail, bad) in [
+            ("pair.x.row[0]=42;", true),
+            ("pair.y.row[0]=42;", false),
+            ("pair.x.row=a;pair.y.row[0]=42;", false),
+            ("pair.y.row=a;pair.y.row[0]=42;", true),
+        ] {
+            let src = format!(
+                "import std::collections::Map;class V{{pub row:Array<i64>;}}class Pair{{pub x:V;pub y:V;}}fn first(v:Array<V>)->V{{v[0]}}fn h0(s:V)->V{{let z=new V([0]);z.row=s.row;{exit}}}
+                fn h1(s:V)->V{{let v=h0(s);println(1);return v;}}fn h2(s:V)->V{{let v=h1(s);println(1);return v;}}
+                fn both(p:V,q:V)->Pair{{let x=h2(p);let y=h2(q);return new Pair(x,y);}}fn test(a:Array<i64>){{let p=new V(a);let q=new V([0]);let pair=both(p,q);{tail}}}"
+            );
+            if matches!(
+                exit,
+                "return [z][0];"
+                    | "return first([z]);"
+                    | "let m=new Pair(z,z);return m.x;"
+                    | "return Option::Some(z).unwrap();"
+                    | "let m=Map<i64,V>::new();m.insert(1,z);return m.get(1).unwrap();"
+            ) {
+                for init in [
+                    "set(z,s);",
+                    "defer{z.row=s.row;}",
+                    "[z][0].row=s.row;",
+                    "defer{set(z,s);}",
+                    "let old=z.row;z.row=s.row;println(old);",
+                ] {
+                    let variant = src
+                        .replace("z.row=s.row;", init)
+                        .replace("fn h0", "fn set(t:V,s:V){t.row=s.row;}fn h0");
+                    check_capabilities(&variant, bad.then_some(ErrorCode::E0301));
+                }
+            }
+            check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+            check_capabilities(
+                &src.replace("new V([0]);z.row=s.row;", "new V(s.row);"),
+                bad.then_some(ErrorCode::E0301),
+            );
+            if tail.starts_with("pair.x.row=a") {
+                check_capabilities(
+                    &src.replace("new Pair(x,y)", "new Pair(x,x)"),
+                    Some(ErrorCode::E0301),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_indirect_initialization() {
+    for init in [
+        "z.row=s.row;return z;",
+        "let m=[z];set(new Holder(m),s);return m[0];",
+        "let m=[z];let write=||{z.row=s.row;};write();return m[0];",
+    ] {
+        for exit in ["v", "[v][0]", "Option::Some(v).unwrap()", "new Pair(v,v).x"] {
+            for (tail, bad) in [
+                ("pair.x.row[0]=42;", true),
+                ("pair.y.row[0]=42;", false),
+                ("pair.x.row=a;pair.y.row[0]=42;", false),
+                ("pair.y.row=a;pair.y.row[0]=42;", true),
+            ] {
+                let src=format!("class V{{pub row:Array<i64>;}}class Pair{{pub x:V;pub y:V;}}class Holder{{pub values:Array<V>;}}
+                fn set(v:Holder,src:V){{v.values[0].row=src.row;}}fn h0(s:V)->V{{let z=new V([0]);{init}}}
+                fn h1(s:V)->V{{let v=h0(s);println(1);return {exit};}}fn h2(s:V)->V{{let v=h1(s);println(1);return {exit};}}
+                fn both(p:V,q:V)->Pair{{let x=h2(p);let y=h2(q);return new Pair(x,y);}}fn test(a:Array<i64>){{let p=new V(a);let q=new V([0]);let pair=both(p,q);{tail}}}");
+                check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_callback_factory_bindings() {
+    for action in [
+        "let g=||{f();};g();",
+        "invoke(f);",
+        "let g=||{relay(f);};invoke(g);",
+        "defer{relay(f);}",
+        "for i in 0..1{relay(f);}",
+        "if s.row[0]==7{f();}else{relay(f);}",
+        "let callbacks=[f];invoke(callbacks[0]);",
+        "z.row=[0];invoke(f);",
+        "invoke(f);z.row=[0];",
+    ] {
+        for exit in [
+            "return v;",
+            "let r=||v;return r();",
+            "let r=||[v];return r()[0];",
+            "let r=||v;return pass(r);",
+        ] {
+            for (tail, bad) in [
+                ("pair.x.row[0]=42;", !action.ends_with("z.row=[0];")),
+                ("pair.y.row[0]=42;", false),
+                ("pair.x.row=a;pair.y.row[0]=42;", false),
+                ("pair.y.row=a;pair.y.row[0]=42;", true),
+            ] {
+                let src=format!("class V{{pub row:Array<i64>;}}class Pair{{pub x:V;pub y:V;}}
+                    fn invoke(f:fn()->void){{f();}}fn relay(f:fn()->void){{invoke(f);println(1);}}
+                    fn pass(f:fn()->V)->V{{f()}}
+                    fn h0(s:V)->V{{let z=new V([0]);let m=[z];let f=||{{m[0].row=s.row;}};{action}return m[0];}}
+                    fn h1(s:V)->V{{let v=h0(s);println(1);{exit}}}fn h2(s:V)->V{{let v=h1(s);println(1);{exit}}}
+                    fn both(p:V,q:V)->Pair{{let x=h2(p);let y=h2(q);return new Pair(x,y);}}
+                    fn test(a:Array<i64>){{let p=new V(a);let q=new V([0]);let pair=both(p,q);{tail}}}");
+                check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+                let reverse = src
+                    .replace("both(p,q)", "both(q,p)")
+                    .replace("pair.x", "pair.other")
+                    .replace("pair.y", "pair.x")
+                    .replace("pair.other", "pair.y");
+                check_capabilities(&reverse, bad.then_some(ErrorCode::E0301));
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_array_nested_partial_constructors() {
+    for calls in [
+        r#"test([Some(Ok(1)),Some(Err("x"))]);test([Some(Ok(x))]);"#,
+        r#"test([Some(Ok(x))]);test([Some(Ok(1)),Some(Err("x"))]);"#,
+        r#"test([Some(Ok(1)),Some(Err("x")),Some(Ok(x))]);"#,
+        r#"test([Some(Ok(x)),Some(Err("x")),Some(Ok(1))]);"#,
+        r#"test([Some(Ok(1))]);test([Some(Err("x"))]);test([Some(Ok(x))]);"#,
+    ] {
+        for sig in ["Array", "Array<Option<Result<i32,String>>>"] {
+            let src =
+                format!("fn test(xs:{sig}){{println(xs.len());}}fn main(){{let x:i32=1;{calls}}}");
+            check_capabilities(&src, None);
+            check_capabilities(
+                &src.replace("i32", "i8").replace("Ok(1)", "Ok(256)"),
+                Some(ErrorCode::E0052),
+            );
+            check_capabilities(&src.replace("Ok(1)", "Ok(true)"), Some(ErrorCode::E0201));
+            let reversed = src
+                .replace("Ok(", "Temp(")
+                .replace("Err(", "Ok(")
+                .replace("Temp(", "Err(")
+                .replace("i32,String", "String,i32");
+            check_capabilities(&reversed, None);
+        }
+    }
+}
+
+#[test]
+fn call_storage_selected_diamonds() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::returns::{
+        BOUND_NODES, INSTANCE_NODES, PROJECTED_STORES, WRITER_VISITS,
+    };
+    use crate::semantic::array_method_effects::storage::{SUBSCRIBER_EDGES, TRANSFER_VISITS};
+    for key in [
+        "factory",
+        "branch_factory",
+        "callback_factory",
+        "callback_getter",
+        "branch_getter",
+        "kids",
+        "next",
+        "conditional",
+        "deferred",
+        "delegated",
+        "cleanup",
+        "setter",
+        "overwrite",
+        "multi",
+        "ambiguous",
+        "external",
+    ] {
+        for depth in [3, 5, 7, 9, 16] {
+            let factory = matches!(
+                key,
+                "callback_factory"
+                    | "branch_factory"
+                    | "factory"
+                    | "conditional"
+                    | "deferred"
+                    | "delegated"
+                    | "overwrite"
+            );
+            let field_name = if key == "kids" { "kids" } else { "next" };
+            let ty = if factory { "V" } else { "Array<i64>" };
+            let ret = if factory { "z" } else { "z.row" };
+            let mut src = format!(
+                "class V{{pub row:Array<i64>;pub kids:Array<V>;pub next:Array<V>;}}fn h0(s:V,q:V)->{ty}{{let z=new V([0],[],[]);z.row=s.row;return {ret};}}"
+            );
+            for i in 1..=depth {
+                let j = i - 1;
+                let body = if factory {
+                    format!("if s.row[0]=={i}{{return h{j}(s,q);}}return h{j}(q,s);")
+                } else {
+                    format!(
+                        "let z=new V([0],[],[]);if s.row[0]=={i}{{z.row=h{j}(s.kids[0],q.kids[0]);}}else{{z.row=h{j}(q.{field_name}[0],s.{field_name}[0]);}}return z.row;"
+                    )
+                };
+                src.push_str(&format!("fn h{i}(s:V,q:V)->{ty}{{{body}}}"));
+            }
+            let field = if factory { ".row" } else { "" };
+            src.push_str(&format!("fn test(a:Array<i64>){{let x=new V([7],[],[]);let y=new V([8],[],[]);x.kids.push(x);x.next.push(x);y.kids.push(y);y.next.push(y);h{depth}(x,y){field}[0]=42;}}"));
+            match key {
+                "conditional"=>src=src.replace("z.row=s.row;", "if s.row[0]==1 {z.row=s.row;}else{z.row=q.row;}"),
+                "callback_getter"|"branch_getter"|"ambiguous"|"cleanup"|"setter"|"multi"=>src=src.replace("x.kids.push(x);","x.kids.push(x);x.kids.push(y);y.next.push(x);"),
+                "external"=>src=src.replace("a:Array<i64>){let x=new V([7],[],[]);let y=new V([8],[],[]);x.kids.push(x);x.next.push(x);y.kids.push(y);y.next.push(y);","a:Array<i64>,x:V,y:V){"),
+                _=>{}
+            }
+            match key {
+                "callback_factory" | "callback_getter" => {
+                    src = src.replace("z.row=s.row;", "let f=||{set(z,s);};let g=||{f();};invoke(g);").replace(
+                        "fn h0",
+                        "fn invoke(f:fn()->void){f();}fn set(t:V,s:V){if s.row[0]==7{t.row=s.row;}else{t.row=[0];}}fn h0",
+                    )
+                }
+                "branch_factory" | "branch_getter" => {
+                    src = src.replace("z.row=s.row;", "set(z,s);").replace(
+                        "fn h0",
+                        "fn set(t:V,s:V){if s.row[0]==7{t.row=s.row;}else{t.row=[0];}}fn h0",
+                    )
+                }
+                "deferred" => src = src.replace("z.row=s.row;", "defer{z.row=s.row;}"),
+                "cleanup" => src = src.replace("z.row=s.row;", "defer{println(1);}z.row=s.row;"),
+                "multi" | "overwrite" => {
+                    src = src
+                        .replace("z.row=s.row;", "set(z,s);")
+                        .replace("fn h0", "fn set(t:V,s:V){t.row=[22];t.row=s.row;}fn h0")
+                }
+                "setter" | "delegated" => {
+                    src = src
+                        .replace("z.row=s.row;", "set(z,s);")
+                        .replace("fn h0", "fn set(t:V,s:V){t.row=s.row;}fn h0")
+                }
+                _ => {}
+            }
+            BOUND_NODES.set(0);
+            INSTANCE_NODES.set(0);
+            WRITER_VISITS.set(0);
+            PROJECTED_STORES.set(0);
+            REPLAY_WRITES.set(0);
+            REPLAY_NODES.set(0);
+            SUBSCRIBER_EDGES.set(0);
+            TRANSFER_VISITS.set(0);
+            check_capabilities(&src, None);
+            let (writes, nodes, edges, visits) = (
+                REPLAY_WRITES.get(),
+                REPLAY_NODES.get(),
+                SUBSCRIBER_EDGES.get(),
+                TRANSFER_VISITS.get(),
+            );
+            let projections = WRITER_VISITS.get();
+            let projected = PROJECTED_STORES.get();
+            let substituted = BOUND_NODES.get() + INSTANCE_NODES.get();
+            println!(
+                "selected diamond {key} {depth} {writes} {nodes} {edges} {visits} {projections} {projected} {substituted}"
+            );
+            assert!(substituted <= 16 * depth);
+            assert!(projections <= 4 * depth && projected <= 4 * depth);
+            if key == "overwrite" {
+                assert!(visits <= 14);
+            } else if matches!(key, "multi" | "branch_getter") {
+                assert_eq!(visits, 0);
+                assert_eq!(writes, 4 * depth + 2);
+            }
+            if factory {
+                assert_eq!(
+                    writes,
+                    match key {
+                        "conditional" => 4,
+                        "delegated" => 1,
+                        _ => 2,
+                    }
+                );
+            }
+            assert!(
+                writes
+                    <= 4 * depth
+                        + if matches!(key, "multi" | "branch_getter") {
+                            2
+                        } else {
+                            0
+                        }
+                    && nodes <= 128 * depth
+                    && edges <= 40 * depth
+                    && visits <= 40 * depth
+            );
+            if key == "external" {
+                continue;
+            }
+            for input in ["[7]", "[8]"] {
+                check_capabilities(&src.replace(input, "a"), Some(ErrorCode::E0301));
+            }
+            if key == "next" && depth == 3 {
+                check_capabilities(
+                    &src.replace("y.next.push(y)", "y.next.push(new V(a,[],[]))"),
+                    Some(ErrorCode::E0301),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_array_match_evidence() {
+    for ty in ["Array", "Array<i32>"] {
+        let src = format!(
+            "fn test(xs:{ty}){{println(match xs[0]{{1=>true,_=>false}});}}fn main(){{let x:i32=1;test([x]);}}"
+        );
+        check_capabilities(&src, None);
+        check_capabilities(
+            &src.replace("i32", "i8").replace("1=>", "256=>"),
+            Some(ErrorCode::E0201),
+        );
+    }
+    for ty in ["Array", "Array<Option<i64>>"] {
+        for input in ["[None]", "[]", "[Some(1)]", "[Some(true)]"] {
+            let src = format!(
+                "fn take(i:i64)->i64{{i}}fn test(xs:{ty}){{println(match xs[0]{{Option::Some(i)=>take(i),Option::None=>0}});}}fn main(){{test({input});}}"
+            );
+            check_capabilities(&src, input.contains("true").then_some(ErrorCode::E0201));
+        }
+    }
+    check_capabilities(
+        "enum Other{Ok(bool),Err(i64)}fn take(b:bool)->bool{b}fn test(xs:Array){println(match xs[0]{Ok(b)=>take(b),Other::Err(i)=>false});}fn main(){test([Other::Ok(true)]);}",
+        None,
+    );
+    check_capabilities(
+        "enum Other{Some(bool),None}fn take(b:bool)->bool{b}fn test(xs:Array){println(match xs[0]{Other::Some(b)=>take(b),Other::None=>false});}fn main(){test([Other::Some(true)]);}",
+        None,
+    );
+}
+
+#[test]
+fn call_storage_field_coverage() {
+    for body in [
+        "t.row=s.row;let u=[t];if s.row[0]==2{t.row=u[0].row;}",
+        "t.row=s.row;for i in 0..1{t.row=t.row;}",
+        "t.row=s.row;let r=t.row;if s.row[0]==2{t.row=r;}",
+        "t.row=s.row;if s.row[0]==2{t.row=[5];}let r=t.row;t.row=r;",
+        "t.row=s.row;if t.row[0]==2{t.row=s.row;}",
+        "if s.row[0]==2 {t.n=1;} t.row=s.row;",
+        "if s.row[0]==2 {t.n=1;t.row=s.row;return;}t.row=[5];",
+        "t.row=s.row;if s.row[0]==2 {t.n=1;}",
+    ] {
+        for (args, bad) in [("p,q", false), ("q,p", true)] {
+            let src = format!(
+                "class V{{pub row:Array<i64>;pub n:i64;}}fn set(t:V,s:V){{{body}}}fn inner(t:V,s:V){{set(t,s);println(1);}}fn outer(t:V,s:V){{inner(t,s);println(2);}}fn both(x:V,p:V,q:V){{outer(x,p);outer(x,q);}}fn test(a:Array<i64>){{let x=new V([0],0);let p=new V(a,0);let q=new V([2],0);both(x,{args});x.row[0]=42;}}"
+            );
+            if !bad && body.starts_with("t.row=s.row;let r=") {
+                for restore in [
+                    "let r=t.row;t.row=s.row;if s.row[0]==2{t.row=r;}",
+                    "let u=[t];let r=u[0].row;t.row=s.row;if s.row[0]==2{t.row=r;}",
+                    "let r=t.row;t.row=s.row;for i in 0..1{t.row=r;}",
+                ] {
+                    check_capabilities(&src.replace(body, restore), Some(ErrorCode::E0301));
+                }
+            }
+            check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+        }
+    }
+}
+
+#[test]
+fn inferred_array_wrapped_evidence() {
+    check_capabilities(
+        "fn test(xs:Array){println(xs.len());}fn main(){let x:i32=1;let y:i16=2;test([Ok(1),Err(y)]);test([Ok(x),Err(1)]);}",
+        None,
+    );
+    for (ty, first, second) in [
+        ("Option<Array<i32>>", "Some([1])", "a"),
+        ("Result<i32,String>", "Ok(1),Err(\"a\")", "Ok(x),Err(\"a\")"),
+        ("Result<String,i32>", "Err(1),Ok(\"a\")", "Err(x),Ok(\"a\")"),
+    ] {
+        for sig in ["Array".to_owned(), format!("Array<{ty}>")] {
+            let src = format!(
+                "fn test(xs:{sig}){{println(xs.len());}}fn main(){{let x:i32=1;let a:Option<Array<i32>>=Some([x]);test([{first}]);test([{second}]);}}"
+            );
+            check_capabilities(&src, None);
+            check_capabilities(
+                &src.replace("i32", "i8")
+                    .replace(first, &first.replace("1", "256")),
+                Some(ErrorCode::E0052),
+            );
+            check_capabilities(
+                &src.replace(first, &first.replace("1", "true")),
+                Some(ErrorCode::E0201),
+            );
+        }
+    }
+
+    for ty in ["Array", "Array<Option<i32>>"] {
+        let src = format!(
+            "fn test(xs:{ty}){{println(match xs[0]{{Option::Some(1)=>true,_=>false}});}}fn main(){{let x:i32=1;test([Option::Some(x)]);}}"
+        );
+        check_capabilities(&src, None);
+        check_capabilities(
+            &src.replace("i32", "i8").replace("Some(1)", "Some(256)"),
+            Some(ErrorCode::E0201),
+        );
+        for calls in [
+            "test([Some(1)]);test([Some(x)]);",
+            "test([Some(x)]);test([Some(1)]);",
+        ] {
+            let src =
+                format!("fn test(xs:{ty}){{println(xs.len());}}fn main(){{let x:i32=1;{calls}}}");
+            check_capabilities(&src, None);
+            check_capabilities(
+                &src.replace("i32", "i8").replace("Some(1)", "Some(256)"),
+                Some(ErrorCode::E0052),
+            );
+            check_capabilities(
+                &src.replace("Some(1)", "Some(true)"),
+                Some(ErrorCode::E0201),
+            );
+        }
+    }
+}
+#[test]
+fn inferred_array_partial_results() {
+    for calls in [
+        r#"test([Ok(1),Err("x")]);test([Ok(x)]);"#,
+        r#"test([Ok(x)]);test([Ok(1),Err("x")]);"#,
+        r#"test([Ok(1),Err("x"),Ok(x)]);"#,
+        r#"test([Ok(x),Ok(1),Err("x")]);"#,
+        r#"test([Ok(1)]);test([Err("x")]);test([Ok(x)]);"#,
+    ] {
+        for sig in ["Array", "Array<Result<i32,String>>"] {
+            let src =
+                format!("fn test(xs:{sig}){{println(xs.len());}}fn main(){{let x:i32=1;{calls}}}");
+            check_capabilities(&src, None);
+            check_capabilities(
+                &src.replace("i32", "i8").replace("Ok(1)", "Ok(256)"),
+                Some(ErrorCode::E0052),
+            );
+            check_capabilities(&src.replace("Ok(1)", "Ok(true)"), Some(ErrorCode::E0201));
+            let reversed = src
+                .replace("Ok(", "Temp(")
+                .replace("Err(", "Ok(")
+                .replace("Temp(", "Err(")
+                .replace("i32,String", "String,i32");
+            check_capabilities(&reversed, None);
+        }
+    }
+}
+
+#[test]
+fn inferred_array_reverse_patterns() {
+    for (ty, arms, inputs) in [
+        (
+            "Option<Result<i64,String>>",
+            "Some(Ok(i))=>take(i),Some(Err(s))=>msg(s),Option::None=>0",
+            [
+                r#"[Some(Result::Err("hi"))]"#,
+                r#"[Option::Some(Result::Err("hi"))]"#,
+                "[Some(Result::Ok(true))]",
+            ],
+        ),
+        (
+            "Option<Option<i64>>",
+            "Option::Some(Some(i))=>take(i),Option::Some(Option::None)=>0,Option::None=>0",
+            ["[]", "[None]", "[Some(Some(true))]"],
+        ),
+        (
+            "Result<Option<i64>,String>",
+            "Result::Ok(Some(i))=>take(i),Result::Ok(Option::None)=>0,Result::Err(s)=>msg(s)",
+            ["[]", r#"[Err("a")]"#, "[Ok(Some(true))]"],
+        ),
+        (
+            "Result<i64,String>",
+            "Ok(i)=>take(i),Err(s)=>msg(s)",
+            [
+                r#"[Result::Err("hi")]"#,
+                "[Result::Ok(1)]",
+                "[Result::Err(true)]",
+            ],
+        ),
+        (
+            "Option<Result<i64,String>>",
+            "Option::Some(Ok(i))=>take(i),Option::Some(Result::Err(s))=>msg(s),Option::None=>0",
+            ["[]", "[None]", "[Some(Err(true))]"],
+        ),
+        (
+            "Option<Result<i64,String>>",
+            "Option::Some(Err(s))=>msg(s),Option::Some(Result::Ok(i))=>take(i),Option::None=>0",
+            ["[]", "[None]", "[Some(Ok(true))]"],
+        ),
+        (
+            "Option<i64>",
+            "Some(i)=>take(i),None=>0",
+            ["[Option::None]", "[Some(1)]", "[Some(true)]"],
+        ),
+        (
+            "Option<Result<i64,String>>",
+            "Option::Some(Result::Ok(i))=>take(i),Option::Some(Result::Err(s))=>msg(s),Option::None=>0",
+            ["[]", "[None]", "[Some(Err(true))]"],
+        ),
+        (
+            "Option<i64>",
+            "Some(i)=>take(i),Option::None=>0",
+            ["[]", "[None]", "[Some(true)]"],
+        ),
+        (
+            "Result<i64,String>",
+            "Result::Ok(i)=>take(i),Result::Err(s)=>msg(s)",
+            ["[]", "[Ok(1)]", "[Err(true)]"],
+        ),
+        (
+            "Result<i64,String>",
+            "Err(s)=>msg(s),Result::Ok(i)=>take(i)",
+            ["[]", "[Ok(1)]", "[Err(true)]"],
+        ),
+    ] {
+        for sig in ["Array".to_owned(), format!("Array<{ty}>")] {
+            for input in inputs {
+                let src = format!(
+                    "fn take(i:i64)->i64{{i}}fn msg(s:String)->i64{{s.len()}}fn test(xs:{sig}){{println(match xs[0]{{{arms}}});}}fn main(){{test({input});}}"
+                );
+                check_capabilities(&src, input.contains("true").then_some(ErrorCode::E0201));
+            }
+        }
+    }
+    check_capabilities(
+        "enum Other{Ok(bool),Err(i64)}fn take(b:bool)->bool{b}fn test(xs:Array){println(match xs[0]{Ok(b)=>take(b),Other::Err(i)=>false});}fn main(){test([Other::Ok(true)]);}",
+        None,
+    );
+    check_capabilities(
+        "enum Other{Some(bool),None}fn take(b:bool)->bool{b}fn test(xs:Array){println(match xs[0]{Some(b)=>take(b),Other::None=>false});}fn main(){test([Other::Some(true)]);}",
+        None,
+    );
+}
+
+#[test]
+fn call_storage_journal_shared_bodies() {
+    for selections in [false, true] {
+        check_journal_table(selections);
+    }
+}
+
+fn check_journal_table(selections: bool) {
+    use crate::semantic::array_method_effects::returns::SUMMARY_VISITS;
+    use crate::semantic::array_method_effects::{returns::JOURNAL_BODIES, solve};
+    for depth in [4, 8, 16, 32] {
+        let mut src = String::from("class V{pub n:i64;}fn h0(x:V){x.n=0;}");
+        for i in 1..=depth {
+            src.push_str(&format!("fn h{i}(x:V){{x.n={i};h{}(x);}}", i - 1));
+        }
+        if selections {
+            src = String::from("class V{pub kids:Array<V>;}fn h0(x:V)->V{x}");
+            for i in 1..=depth {
+                src.push_str(&format!("fn h{i}(x:V)->V{{h{}(x).kids[0]}}", i - 1));
+            }
+        }
+        let (program, ds) =
+            crate::parser::Parser::new(crate::lexer::Lexer::new(&src).tokenize().unwrap()).parse();
+        assert!(ds.is_empty());
+        let facts = solve(&[("", &program)], &HashMap::new());
+        let mut spans = program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Function(f) => Some(f.span),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let journal = precheck_journal::JournalContext::default();
+        let record = |spans: &[Span]| {
+            let capture = journal.begin();
+            for &span in spans {
+                journal.read_method(span, facts.get(&span));
+            }
+            JOURNAL_BODIES.set(0);
+            SUMMARY_VISITS.set(0);
+            let observed = capture.finish();
+            let value = observed.reads.values().next().unwrap().clone();
+            assert_eq!(observed.reads.len(), 1);
+            if selections {
+                assert_eq!(SUMMARY_VISITS.get(), 2 * depth + 1);
+                assert_eq!(value[2].as_array().unwrap().len(), 2 * depth + 1);
+            }
+            let programs = if selections { 0 } else { depth + 1 };
+            assert_eq!(JOURNAL_BODIES.get(), programs);
+            assert_eq!(value[1].as_array().unwrap().len(), programs);
+            value
+        };
+        let one = record(&spans[depth..]);
+        let all = record(&spans);
+        spans.reverse();
+        assert_eq!(record(&spans), all);
+        assert_eq!(
+            one[1].as_array().unwrap().len(),
+            all[1].as_array().unwrap().len()
+        );
+        let bytes = serde_json::to_vec(&all).unwrap().len();
+        if selections {
+            println!("summary journal {depth} {} {bytes}", SUMMARY_VISITS.get());
+        } else {
+            println!("shared journal {depth} {} {bytes}", JOURNAL_BODIES.get());
+        }
+        assert!(bytes < 4096 * (depth + 1));
+    }
+}
+
+#[test]
+fn call_storage_conditional_callback_fanout() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES};
+    use crate::semantic::array_method_effects::storage::TRANSFER_VISITS;
+    for (name, body, invoke) in [
+        (
+            "full",
+            "if s.row[0]==7{t.row=s.row;}else{t.row=[0];}",
+            "f();",
+        ),
+        ("implicit", "if s.row[0]==7{t.row=s.row;}", "f();"),
+        ("empty", "if s.row[0]==7{t.row=s.row;}else{}", "f();"),
+        ("early", "if s.row[0]!=7{return;}t.row=s.row;", "f();"),
+        ("loop", "for i in 0..1{t.row=s.row;}", "f();"),
+        (
+            "mixed",
+            "for i in 0..1{if s.row[0]==7{t.row=s.row;break;}else{continue;}}",
+            "f();",
+        ),
+        (
+            "nested",
+            "if s.row[0]==7{if s.row[0]>0{t.row=s.row;}else{t.row=[0];}}",
+            "f();",
+        ),
+        (
+            "twice",
+            "if s.row[0]==7{t.row=s.row;}else{t.row=[0];}",
+            "f();f();",
+        ),
+        ("optional", "t.row=s.row;", "if true{f();}"),
+        (
+            "loop_arms",
+            "for i in 0..1{if s.row[0]==7{t.row=s.row;}else{t.row=[0];}}",
+            "f();",
+        ),
+    ] {
+        for factory in [false, true] {
+            for width in [2, 4, 8] {
+                for depth in [3, 5, 7, 9] {
+                    let (ty, exit, field) = if factory {
+                        ("V", "z", ".row")
+                    } else {
+                        ("Array<i64>", "z.row", "")
+                    };
+                    let mut src=format!("class V{{pub row:Array<i64>;pub kids:Array<V>;pub next:Array<V>;}}
+                    fn invoke(f:fn()->void){{{invoke}}}fn set(t:V,s:V){{{body}}}
+                    fn h0(s:V,q:V)->{ty}{{let z=new V([0],[],[]);let f=||{{set(z,s);}};let g=||{{f();}};invoke(g);return {exit};}}");
+                    for i in 1..=depth {
+                        let j = i - 1;
+                        src.push_str(&format!("fn h{i}(s:V,q:V)->{ty}{{"));
+                        if !factory {
+                            src.push_str("let z=new V([0],[],[]);");
+                        }
+                        for arm in 1..width {
+                            src.push_str(&format!("if s.row[0]=={arm}{{"));
+                            if factory {
+                                src.push_str(&format!("return h{j}(s,q);}}"));
+                            } else {
+                                src.push_str(&format!("z.row=h{j}(s.kids[0],q.kids[0]);}}else "));
+                            }
+                        }
+                        if factory {
+                            src.push_str(&format!("return h{j}(q,s);}}"));
+                        } else {
+                            src.push_str(&format!(
+                                "{{z.row=h{j}(q.next[0],s.next[0]);}}return z.row;}}"
+                            ));
+                        }
+                    }
+                    src.push_str(&format!("fn test(a:Array<i64>){{let x=new V([7],[],[]);let y=new V([8],[],[]);x.kids.push(x);x.kids.push(y);x.next.push(x);y.kids.push(y);y.next.push(y);y.next.push(x);h{depth}(x,y){field}[0]=42;}}"));
+                    REPLAY_NODES.set(0);
+                    REPLAY_WRITES.set(0);
+                    TRANSFER_VISITS.set(0);
+                    check_capabilities(&src, None);
+                    let (nodes, writes, visits) = (
+                        REPLAY_NODES.get(),
+                        REPLAY_WRITES.get(),
+                        TRANSFER_VISITS.get(),
+                    );
+                    println!(
+                        "callback fanout {name} {factory} {width} {depth} {writes} {nodes} {visits}"
+                    );
+                    // The second serial call executes both lexical stores
+                    // again. It adds no copies of the forwarding diamond.
+                    let serial = if name == "twice" { 2 } else { 0 };
+                    assert!(
+                        writes <= 2 * depth * width + serial
+                            && nodes <= 64 * depth * width
+                            && visits <= 16 * width
+                    );
+                    for row in ["[7]", "[8]"] {
+                        check_capabilities(&src.replace(row, "a"), Some(ErrorCode::E0301));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_sparse_normal_definitions() {
+    use crate::semantic::array_method_effects::storage::{DEFINITION_NODES, DEFINITION_VISITS};
+    for n in [4usize, 8, 16, 32, 64] {
+        for (name, store) in [
+            ("plain", "zI.row=s.row;"),
+            ("implicit", "if s.row[0]==1{zI.row=s.row;}"),
+            ("empty", "if s.row[0]==1{zI.row=s.row;}else{}"),
+            ("both", "if s.row[0]==1{zI.row=s.row;}else{zI.row=[0];}"),
+            ("loop", "for j in 0..1{if s.row[0]==1{zI.row=s.row;}}"),
+        ] {
+            let mut src = String::from("class V{pub row:Array<i64>;}fn h0(s:V)->Array<V>{");
+            let mut names = Vec::new();
+            for i in 0..n {
+                src.push_str(&format!("let z{i}=new V([0]);"));
+                names.push(format!("z{i}"));
+            }
+            for i in 0..n {
+                src.push_str(&store.replace("I", &i.to_string()));
+            }
+            src.push_str(&format!("return [{}];}}fn h1(s:V)->Array<V>{{h0(s)}}fn both(x:V)->Array<V>{{let y=h1(x);let z=h1(x);return z;}}fn test(a:Array<i64>){{let x=new V([7]);both(x)[0].row[0]=42;}}",names.join(",")));
+            DEFINITION_VISITS.set(0);
+            DEFINITION_NODES.set(0);
+            check_capabilities(&src, None);
+            let (visits, nodes) = (DEFINITION_VISITS.get(), DEFINITION_NODES.get());
+            println!("normal outputs {name} {n} {visits} {nodes}");
+            assert!(visits > 0 && visits <= 24 * n && nodes <= 48 * n);
+            check_capabilities(&src.replace("[7]", "a"), Some(ErrorCode::E0301));
+        }
+    }
+}
+
+#[test]
+fn call_storage_optional_installations_keep_previous_definitions() {
+    for body in [
+        "if s.row[0]==1{t.row=s.row;}",
+        "if s.row[0]==1{t.row=s.row;}else{}",
+        "if s.row[0]==1{t.row=s.row;return;}",
+        "for i in 0..1{if s.row[0]==1{t.row=s.row;}}",
+        "defer{if s.row[0]==1{t.row=s.row;}}",
+    ] {
+        for (before, after, bad) in [
+            ("", "", true),
+            ("z.row=[1];", "", false),
+            ("z.row=[1];", "z.row=p.row;", true),
+            ("", "z.row=[1];", false),
+        ] {
+            let src = format!(
+                "class V{{pub row:Array<i64>;}}fn set(t:V,s:V){{{body}}}fn relay(t:V,s:V){{set(t,s);}}fn make(p:V,q:V)->V{{let z=new V(p.row);{before}relay(z,q);{after}return z;}}fn both(p:V,q:V)->V{{let x=make(q,p);return make(p,q);}}fn test(a:Array<i64>){{let p=new V(a);let q=new V([0]);both(p,q).row[0]=42;}}"
+            );
+            check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+            check_capabilities(
+                &src.replace("both(p,q).", "both(q,p)."),
+                after.is_empty().then_some(ErrorCode::E0301),
+            );
+        }
+    }
+}
+
+#[test]
+fn inferred_array_nested_projection_contexts() {
+    for (ty, input, expr) in [
+        (
+            "Result<Option<i32>,String>",
+            r#"Ok(Option::None),Err("x")"#,
+            "xs[0].unwrap().unwrap_or(1)",
+        ),
+        (
+            "Result<Option<i32>,String>",
+            r#"Err("x"),Ok(None)"#,
+            "match xs[0]{Result::Ok(m)=>m.unwrap_or(1),Result::Err(s)=>0}",
+        ),
+        (
+            "Result<Option<i32>,String>",
+            r#"Err("x"),Ok(Some(1))"#,
+            "xs[0].unwrap().unwrap()",
+        ),
+        (
+            "Result<Array<Option<i32>>,String>",
+            r#"Ok([Option::None]),Err("x")"#,
+            "xs[0].unwrap()[0].unwrap_or(1)",
+        ),
+        (
+            "Option<Result<Option<i32>,String>>",
+            r#"Some(Ok(Option::None)),Some(Err("x"))"#,
+            "xs[0].unwrap().unwrap().unwrap_or(1)",
+        ),
+        (
+            "Result<String,Option<Array<Option<i32>>>>",
+            r#"Ok("x"),Err(Some([None]))"#,
+            "xs[0].unwrap_err().unwrap()[0].unwrap_or(1)",
+        ),
+    ] {
+        for sig in ["Array".to_owned(), format!("Array<{ty}>")] {
+            let src = format!(
+                "fn test(xs:{sig}){{let v:i32={expr};println(v);}}fn main(){{test([{input}]);}}"
+            );
+            check_capabilities(&src, None);
+            check_capabilities(&src.replace(input, &input.replace(",", "]);test([")), None);
+            if expr.contains("unwrap_or") {
+                check_capabilities(
+                    &src.replace("i32", "i8")
+                        .replace("unwrap_or(1)", "unwrap_or(256)"),
+                    Some(ErrorCode::E0052),
+                );
+                check_capabilities(
+                    &src.replace("unwrap_or(1)", "unwrap_or(true)"),
+                    Some(ErrorCode::E0201),
+                );
+            }
+        }
+    }
+    for arg in ["[]", "[Ok(Option::None)]", r#"[Err("x")]"#] {
+        let ds = errors(&format!(
+            "fn test(xs:Array){{println(xs.len());}}fn main(){{test({arg});}}"
+        ));
+        assert!(
+            ds.iter().any(|d| d.code == ErrorCode::E1001),
+            "{arg}: {ds:?}"
+        );
+    }
+}
+
+#[test]
+fn call_storage_error_conversion_effects() {
+    for (write, bad) in [("self.n=42;", true), ("", false)] {
+        let prefix = format!(
+            "class E implements Into<i64>{{pub n:i64;pub fn into(self)->i64{{{write}return self.n;}}}}"
+        );
+        for body in [
+            "fn test(a:Array<Result<i64,E>>)->Result<i64,i64>{let n=a[0]?;return Ok(n);}",
+            "fn test(a:Array<Result<i64,E>>){a[0].unwrap_err().into();}",
+            "fn test(a:Array<E>)->Result<i64,i64>{let r:Result<i64,E>=Err(a[0]);let n=r?;return Ok(n);}",
+            "fn cv(r:Result<i64,E>)->Result<i64,i64>{let v=r?;return Ok(v);}fn test(a:Array<Result<i64,E>>){cv(a[0]);}",
+            "fn test(a:Array<Result<i64,E>>){let f=||->Result<i64,i64>{let v=a[0]?;return Ok(v);};f();}",
+            "fn test(a:Array)->Result<i64,i64>{let n:i64=a[0]?;return Ok(n);}fn main(){test([Ok(1)]);test([Err(new E(1))]);}",
+        ] {
+            check_capabilities(&format!("{prefix}{body}"), bad.then_some(ErrorCode::E0301));
+        }
+        for body in [
+            "fn test(a:Array<Result<i64,E>>){let f=||->Result<i64,i64>{let v=a[0]?;return Ok(v);};}",
+            "fn test(a:Array<Result<i64,E>>)->Result<i64,E>{let n=a[0]?;return Ok(n);}",
+            "fn test(a:Array<E>)->Result<i64,i64>{let r:Result<i64,E>=Err(new E(a[0].n));let n=r?;return Ok(n);}",
+        ] {
+            check_capabilities(&format!("{prefix}{body}"), None);
+        }
+    }
+}
+
+#[test]
+fn call_storage_error_conversion_results_and_cleanup() {
+    for (value, bad) in [("self", true), ("new E(self.n)", false)] {
+        let prefix = format!(
+            "class W{{pub src:E;}}class E implements Into<W>{{pub n:i64;pub fn into(self)->W{{return new W({value});}}}}"
+        );
+        for body in [
+            "fn cv(a:Array<Result<i64,E>>)->Result<i64,W>{let n=a[0]?;return Ok(n);}fn test(a:Array<Result<i64,E>>){cv(a).unwrap_err().src.n=42;}",
+            "fn test(a:Array<Result<i64,E>>){let f=||->Result<i64,W>{let n=a[0]?;return Ok(n);};f().unwrap_err().src.n=42;}",
+            "fn cv(a:Array<Result<i64,E>>)->Result<i64,W>{let f=||->Result<i64,W>{let n=a[0]?;return Ok(n);};return f();}fn test(a:Array<Result<i64,E>>){cv(a).unwrap_err().src.n=42;}",
+        ] {
+            check_capabilities(&format!("{prefix}{body}"), bad.then_some(ErrorCode::E0301));
+        }
+    }
+    for (op, bad) in [("self.row=self.alt;", true), ("", false)] {
+        for code in ["let n=r?;return Ok(n);", "cv(r);return Ok(1);"] {
+            let src = format!(
+                r#"class E implements Into<i64>{{pub row:Array<i64>;pub alt:Array<i64>;pub fn into(self)->i64{{{op}panic("bad");}}}}
+            fn cv(r:Result<i64,E>)->Result<i64,i64>{{let v=r?;return Ok(v);}}
+            fn test(a:Array<i64>)->Result<i64,i64>{{let x=new E([0],a);let r:Result<i64,E>=Err(x);{{defer match recover(){{Some(info)=>{{x.row[0]=42;}},None=>{{}}}}{code}}}return Ok(0);}}"#
+            );
+            check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+        }
+    }
+}
+
+#[test]
+fn call_storage_field_version_fanout() {
+    use super::replay::{REPLAY_NODES, REPLAY_WRITES, ROWS};
+    use crate::semantic::array_method_effects::storage::TRANSFER_VISITS;
+    for (name, body, init) in [
+        (
+            "both",
+            "if s.row[0]==7{t.row=s.row;t.alt=s.alt;}",
+            "set(z,s);",
+        ),
+        (
+            "self",
+            "t.row=s.row;if s.row[0]==7{t.row=t.row;}",
+            "set(z,s);",
+        ),
+        (
+            "after",
+            "if s.row[0]==7{t.row=s.row;}",
+            "set(z,s);let v=z.row;z.row=v;",
+        ),
+        (
+            "saved",
+            "t.row=s.row;let v=t.row;t.row=[1];t.row=v;",
+            "set(z,s);",
+        ),
+        (
+            "delegated",
+            "if s.row[0]==7{t.row=s.row;t.alt=s.alt;}",
+            "relay(z,s);let v=z.row;z.row=v;",
+        ),
+        (
+            "loop",
+            "t.row=s.row;for i in 0..1{t.alt=t.row;t.row=t.alt;}",
+            "set(z,s);",
+        ),
+        // Indexed mutation requires the executable fallback even when
+        // the selected allocation has no independent output template.
+        ("indexed", "t.row=s.row;t.alt[0]=1;", "set(z,s);"),
+        ("projected", "let a=[t];a[0].row=s.row;", "set(z,s);"),
+    ] {
+        for width in [2, 4, 8] {
+            for depth in [3, 5, 7, 9] {
+                let mut src = format!(
+                    "class V{{pub row:Array<i64>;pub alt:Array<i64>;}}fn set(t:V,s:V){{{body}}}fn relay(t:V,s:V){{set(t,s);}}fn h0(s:V,q:V)->V{{let z=new V([0],[0]);{init}return z;}}"
+                );
+                for i in 1..=depth {
+                    let j = i - 1;
+                    src.push_str(&format!("fn h{i}(s:V,q:V)->V{{"));
+                    for arm in 1..width {
+                        src.push_str(&format!("if s.row[0]=={arm}{{return h{j}(s,q);}}"));
+                    }
+                    src.push_str(&format!("return h{j}(q,s);}}"));
+                }
+                src.push_str(&format!("fn test(a:Array<i64>){{let x=new V([7],[9]);let y=new V([8],[0]);h{depth}(x,y).row[0]=42;}}"));
+                REPLAY_WRITES.set(0);
+                REPLAY_NODES.set(0);
+                ROWS.set(0);
+                TRANSFER_VISITS.set(0);
+                check_capabilities(&src, None);
+                let (writes, nodes, rows, visits) = (
+                    REPLAY_WRITES.get(),
+                    REPLAY_NODES.get(),
+                    ROWS.get(),
+                    TRANSFER_VISITS.get(),
+                );
+                println!("field versions {name} {width} {depth} {writes} {nodes} {rows} {visits}");
+                assert!(
+                    writes <= 8 * width
+                        && nodes <= 96 * width * depth
+                        && rows <= 8 * width * depth
+                        && visits <= 64 * width * depth
+                );
+                for row in ["[7]", "[8]"] {
+                    check_capabilities(&src.replace(row, "a"), Some(ErrorCode::E0301));
+                }
+                if name == "both" {
+                    check_capabilities(&src.replace("[9]", "a"), None);
+                    check_capabilities(
+                        &src.replace("[9]", "a").replace("(x,y).row", "(x,y).alt"),
+                        Some(ErrorCode::E0301),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_field_version_independence() {
+    for (set, init, bad) in [
+        ("let v=t.row;t.row=s.row;t.alt=v;", "set(z,s);", false),
+        (
+            "t.row=s.row;let v=t.row;t.row=[0];t.alt=v;",
+            "set(z,s);",
+            true,
+        ),
+        ("t.row=s.row;", "let v=z.row;set(z,s);z.alt=v;", false),
+        (
+            "t.row=s.row;",
+            "set(z,s);let v=z.row;z.row=[0];z.alt=v;",
+            true,
+        ),
+        ("t.row=s.row;t.alt[0]=1;", "set(z,s);z.alt=z.row;", true),
+    ] {
+        let src=format!("class V{{pub row:Array<i64>;pub alt:Array<i64>;}}class Pair{{pub x:V;pub y:V;}}fn set(t:V,s:V){{{set}}}
+        fn make(s:V)->V{{let z=new V([0],[0]);{init}return z;}}fn one(s:V)->V{{if s.row[0]==1{{return make(s);}}return make(s);}}
+        fn both(p:V,q:V)->Pair{{let x=one(p);let y=one(q);return new Pair(x,y);}}
+        fn test(a:Array<i64>){{let p=new V(a,[0]);let q=new V([2],[0]);let pair=both(p,q);pair.x.alt[0]=42;}}");
+        check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+        check_capabilities(
+            &src.replace("pair.x.alt[0]", "pair.x.alt=a;pair.y.alt[0]"),
+            None,
+        );
+    }
+}
+
+#[test]
+fn inferred_array_callback_wrapper_evidence() {
+    for (ty, values, expr) in [
+        ("Option<i32>", "Some(1)", "xs[0].map(|v|v).unwrap_or(2)"),
+        (
+            "Option<i32>",
+            "Option::None",
+            "xs[0].map(|v|v).unwrap_or(2)",
+        ),
+        (
+            "Result<Option<i32>,String>",
+            r#"Ok(None),Err("x")"#,
+            "xs[0].unwrap().map(|v|v).unwrap_or(1)",
+        ),
+        (
+            "Result<Option<i32>,String>",
+            r#"Err("x"),Ok(Some(1))"#,
+            "xs[0].map(|v|v.map(|x|x)).unwrap().unwrap_or(1)",
+        ),
+        (
+            "Result<Option<i32>,String>",
+            r#"Ok(None),Err("x")"#,
+            "xs[0].map_err(|v|v).unwrap().map(|x|x).unwrap_or(1)",
+        ),
+    ] {
+        for sig in ["Array".to_owned(), format!("Array<{ty}>")] {
+            let src = format!(
+                "fn test(xs:{sig}){{let n:i32={expr};println(n);}}fn main(){{test([{values}]);}}"
+            );
+            check_capabilities(&src, None);
+            check_capabilities(
+                &src.replace("i32", "i8")
+                    .replace("unwrap_or(1)", "unwrap_or(256)")
+                    .replace("unwrap_or(2)", "unwrap_or(256)"),
+                Some(ErrorCode::E0052),
+            );
+        }
+    }
+}
+
+#[test]
+fn inferred_array_propagation_contracts() {
+    for (ty, input, ret, body) in [
+        (
+            "Option<i32>",
+            "[]",
+            "Option<i32>",
+            "if xs.len()==0{return None;}let v:i32=xs[0]?;return Some(v);",
+        ),
+        (
+            "Result<i32,String>",
+            "[Result::Ok(1)]",
+            "Result<i32,String>",
+            "let v:i32=xs[0]?;return Ok(v);",
+        ),
+        (
+            "Result<Option<i32>,String>",
+            "[Ok(None)]",
+            "Result<i32,String>",
+            "let v:i32=xs[0]?.unwrap_or(1);return Ok(v);",
+        ),
+        (
+            "Option<i32>",
+            "[]",
+            "Result<i32,String>",
+            "let f=||->Option<i32>{let v:i32=xs[0]?;return Some(v);};return Ok(1);",
+        ),
+        (
+            "Result<i32,String>",
+            "[]",
+            "Option<i32>",
+            "let f=||->Result<i32,String>{let v:i32=xs[0]?;return Ok(v);};return None;",
+        ),
+    ] {
+        for sig in ["Array".to_owned(), format!("Array<{ty}>")] {
+            check_capabilities(
+                &format!("fn test(xs:{sig})->{ret}{{{body}}}fn main(){{test({input});}}"),
+                None,
+            );
+        }
+    }
+}
+
+#[test]
+fn inferred_array_inherited_methods() {
+    for parents in ["Left,Right", "Right,Left", "Left,Middle", "Middle,Left"] {
+        for sig in ["Array", "Array<i64>"] {
+            let src = format!(
+                "interface Left{{fn l(self)->i64;}}interface Right{{fn r(self)->Array<i64>;}}interface Middle extends Right{{}}interface Both extends {parents}{{}}class C implements Both{{pub fn l(self)->i64{{1}}pub fn r(self)->Array<i64>{{[7]}}}}fn test(xs:{sig}){{println(xs.len());}}fn via(c:Both){{test(c.r());}}fn main(){{via(new C());}}"
+            );
+            let src = format!("import std::collections::Array;{src}");
+            let (mut program, ds) =
+                crate::parser::Parser::new(crate::lexer::Lexer::new(&src).tokenize().unwrap())
+                    .parse();
+            assert!(ds.is_empty(), "{ds:?}");
+            let pass = crate::desugar::DesugarPass::run(&mut program, &mut []);
+            assert!(pass.diagnostics.is_empty(), "{:?}", pass.diagnostics);
+            let mut checker = TypeChecker::new();
+            crate::register_prelude(&mut checker).unwrap();
+            checker.check_program(&program);
+            assert!(
+                checker.errors.iter().all(|d| d.severity != Severity::Error),
+                "{:?}",
+                checker.errors
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_exclusive_prefix_grid() {
+    use super::replay::{PORT_PEAK, REPLAY_NODES, REPLAY_WRITES, ROWS, SUBSCRIPTIONS};
+    use crate::semantic::array_method_effects::returns::{PROJECTED_STORES, WRITER_VISITS};
+    use crate::semantic::array_method_effects::storage::{TRANSFER_VISITS, WORK};
+    for (label, prefix) in [
+        ("base", ""),
+        ("read", "touch(s);"),
+        ("local", "let tmp=new V([1],[1]);tmp.alt=[2];"),
+        (
+            "both",
+            "touch(s);let tmp=new V([1],[1]);tmp.alt=[2];touch(tmp);",
+        ),
+        (
+            "cleanup",
+            "defer{touch(s);}let tmp=new V([1],[1]);tmp.alt=[2];",
+        ),
+    ] {
+        for width in [2, 4, 8] {
+            for depth in [3, 5, 7, 9] {
+                let mut src="class V{pub row:Array<i64>;pub alt:Array<i64>;}fn touch(x:V){println(x.row[0]);}fn set(t:V,s:V){t.row=s.row;t.alt[0]=1;}fn h0(s:V,q:V)->V{let z=new V([0],[0]);set(z,s);return z;}".to_string();
+                for i in 1..=depth {
+                    let j = i - 1;
+                    src.push_str(&format!("fn h{i}(s:V,q:V)->V{{{prefix}"));
+                    for arm in 1..width {
+                        src.push_str(&format!("if s.row[0]=={arm}{{return h{j}(s,q);}}"));
+                    }
+                    src.push_str(&format!("return h{j}(q,s);}}"));
+                }
+                src.push_str(&format!("fn test(a:Array<i64>){{let x=new V([7],[9]);let y=new V([8],[0]);h{depth}(x,y).row[0]=42;}}"));
+                for counter in [
+                    &REPLAY_NODES,
+                    &REPLAY_WRITES,
+                    &ROWS,
+                    &PORT_PEAK,
+                    &SUBSCRIPTIONS,
+                    &WRITER_VISITS,
+                    &PROJECTED_STORES,
+                    &TRANSFER_VISITS,
+                ] {
+                    counter.set(0);
+                }
+                WORK.set(Default::default());
+                check_capabilities(&src, None);
+                let (nodes, writes, rows, ports, edges) = (
+                    REPLAY_NODES.get(),
+                    REPLAY_WRITES.get(),
+                    ROWS.get(),
+                    PORT_PEAK.get(),
+                    SUBSCRIPTIONS.get(),
+                );
+                let (projections, stores, visits) = (
+                    WRITER_VISITS.get(),
+                    PROJECTED_STORES.get(),
+                    TRANSFER_VISITS.get(),
+                );
+                let work = WORK.get();
+                println!(
+                    "exclusive {label} {width} {depth} {nodes} {writes} {rows} {ports} {edges} {projections} {stores} {visits} {work:?}"
+                );
+                assert!(
+                    nodes <= 40 * width * depth && writes <= depth + 2 && rows <= 4 * depth + 2
+                );
+                assert!(edges <= (width + 3) * depth + 2 && ports <= 16 * depth + 16);
+                assert!(projections <= 4 * depth && stores <= 4 * depth && visits <= 16 * depth);
+                assert!(work.versions <= 16 + (width + 12) * depth);
+                assert!(work.peak <= 256 * width * depth && work.facts <= 128 * width * depth);
+                if label == "base" {
+                    // Demand the nested writer as a local destination
+                    // while proving the enclosing producer's effects.
+                    let used = src
+                        .replace("test(a:Array<i64>){", "test(a:Array<i64>)->V{")
+                        .replace(".row[0]=42;}", ".row[0]=42;return x;}");
+                    WRITER_VISITS.set(0);
+                    PROJECTED_STORES.set(0);
+                    check_capabilities(&used, None);
+                    let (walk, retained) = (WRITER_VISITS.get(), PROJECTED_STORES.get());
+                    println!("writer environments {width} {depth} {walk} {retained}");
+                    assert!(walk > 1 && walk <= 2 * width * depth + 4 && retained <= 6);
+                    check_capabilities(&used.replace("[7]", "a"), Some(ErrorCode::E0301));
+                }
+                for row in ["[7]", "[8]"] {
+                    check_capabilities(&src.replace(row, "a"), Some(ErrorCode::E0301));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_exclusive_prefix_bindings() {
+    for prefix in [
+        "touch(s);",
+        "let tmp=new V([1],[1]);tmp.alt=[2];",
+        "touch(s);let tmp=new V([1],[1]);tmp.alt=[2];defer{touch(tmp);}",
+    ] {
+        let src=format!("class V{{pub row:Array<i64>;pub alt:Array<i64>;}}class Pair{{pub x:V;pub y:V;}}
+        fn touch(s:V){{println(s.row[0]);}}
+        fn set(t:V,s:V){{t.row=s.row;t.alt[0]=1;}}
+        fn make(s:V)->V{{let z=new V([0],[0]);set(z,s);return z;}}
+        fn one(s:V)->V{{{prefix}if s.row[0]==1{{return make(s);}}return make(s);}}
+        fn both(p:V,q:V)->Pair{{let x=one(p);let y=one(q);return new Pair(x,y);}}
+        fn test(a:Array<i64>){{let p=new V(a,[0]);let q=new V([2],[0]);let pair=both(p,q);pair.x.row[0]=42;}}");
+        check_capabilities(&src, Some(ErrorCode::E0301));
+        check_capabilities(
+            &src.replace("pair.x.row[0]", "pair.x.row=a;pair.y.row[0]"),
+            None,
+        );
+        check_capabilities(&src.replace("both(p,q)", "both(q,p)"), None);
+    }
+}
+
+#[test]
+fn call_storage_exclusive_prefix_order() {
+    for (prefix, bad) in [
+        ("s.row=s.alt;", true),
+        ("s.row=s.alt;s.row=[0];", false),
+        ("s.row=s.alt;let saved=s.row;s.row=[0];s.row=saved;", true),
+        ("s.row=s.alt;defer{s.row=[0];}", true),
+    ] {
+        let src = format!(
+            "class V{{pub row:Array<i64>;pub alt:Array<i64>;}}
+        fn make(s:V)->V{{let z=new V([0],[0]);z.row=s.row;z.alt[0]=1;return z;}}
+        fn one(s:V)->V{{{prefix}if s.row[0]==1{{return make(s);}}return make(s);}}
+        fn test(a:Array<i64>){{let p=new V([1],a);one(p).row[0]=42;}}"
+        );
+        check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+    }
+}
+
+fn observed_callback_result(kind: &str, w: usize) -> String {
+    match kind {
+        "closure" => format!("(||v{w})()"),
+        "nested_callback" => {
+            format!("Option::Some(v{w}).map(|x| (||[x][0])()).unwrap()")
+        }
+        "mapped" => format!("Option::Some(v{w}).map(|x|x).unwrap()"),
+        "choice_callback" => format!("Option::Some(v{w}).map(true ? (|x:V|x) : (|x:V|x)).unwrap()"),
+        "array_callback" => {
+            format!("Option::Some(v{w}).map([|x:V|x][0]).unwrap()")
+        }
+        "transform_callback" => {
+            format!("Option::Some(v{w}).map(Option::Some(|x:V|x).map(|f|f).unwrap()).unwrap()")
+        }
+        "returned_callback" => {
+            format!("Option::Some(v{w}).map((|| (|x:V|x))()).unwrap()")
+        }
+        "wrapped_callback" => format!(
+            "Option::Some(v{w}).map(Option::Some(|x:V|x).and_then(|f|Option::Some(f)).unwrap()).unwrap()"
+        ),
+        "named_produced_callback" => {
+            format!("Option::Some(v{w}).map((|f:fn(V)->V| (|x:V|f(x)))((||ident)())).unwrap()")
+        }
+        "named_wrapped_callback" => format!(
+            "Option::Some(v{w}).map((|f:fn(V)->V| (|x:V|f(x)))(Option::Some(ident).and_then(|f|Option::Some(f)).unwrap())).unwrap()"
+        ),
+        "named_selected_callback" => {
+            format!("Option::Some(v{w}).map((|f:fn(V)->V| (|x:V|f(x)))([ident][0])).unwrap()")
+        }
+        "named_captured_callback" => {
+            format!("Option::Some(v{w}).map((|f:fn(V)->V| (|x:V|f(x)))(ident)).unwrap()")
+        }
+        "captured_callback" => {
+            format!("Option::Some(v{w}).map((|f:fn(V)->V| (|x:V|f(x)))(|x:V|x)).unwrap()")
+        }
+        "ident" => format!("ident(v{w})"),
+        "array" => format!("[v{w}][0]"),
+        "option" => format!("Option::Some(v{w}).unwrap()"),
+        "boxed" => format!("new Box(v{w}).x"),
+        "serial_combined_edit" => {
+            format!("ident([Option::Some(new Box(v{w})).unwrap().x][0])")
+        }
+        _ => format!("v{w}"),
+    }
+}
+
+#[test]
+fn call_storage_observed_results() {
+    use super::replay::{
+        PORT_PEAK, REPLAY_NODES, REPLAY_WRITES, ROWS, SERIAL_WRITES, SUBSCRIPTIONS,
+    };
+    use crate::semantic::array_method_effects::returns::{PROJECTED_STORES, WRITER_VISITS};
+    use crate::semantic::array_method_effects::storage::{TRANSFER_VISITS, WORK};
+    for kind in [
+        "print",
+        "read",
+        "serial",
+        "reader",
+        "serial_reader",
+        "edit",
+        "serial_edit",
+        "closure",
+        "mapped",
+        "nested_callback",
+        "choice_callback",
+        "array_callback",
+        "transform_callback",
+        "returned_callback",
+        "wrapped_callback",
+        "captured_callback",
+        "named_captured_callback",
+        "named_produced_callback",
+        "named_wrapped_callback",
+        "named_selected_callback",
+        "ident",
+        "array",
+        "option",
+        "boxed",
+        "serial_replace_edit",
+        "serial_combined_edit",
+    ] {
+        let serial_calls = kind.starts_with("serial");
+        let edit = kind.ends_with("edit");
+        let mut by_width = Vec::new();
+        for width in [2, 4, 8] {
+            let mut facts = Vec::new();
+            for depth in [3, 5, 7, 9] {
+                let mut src = "class V{pub row:Array<i64>;pub alt:Array<i64>;}
+                    fn touch(x:V){println(x.row[0]);}
+                    fn set(t:V,s:V){t.row=s.row;t.alt[0]=1;}
+                    fn h0(s:V,q:V)->V{let z=new V([0],[0]);set(z,s);return z;}"
+                    .to_string();
+                src.push_str("class Box{pub x:V;}fn ident(v:V)->V{v}");
+                for i in 1..=depth {
+                    let j = i - 1;
+                    src.push_str(&format!("fn h{i}(s:V,q:V)->V{{touch(s);"));
+                    for w in 1..=width {
+                        let args = if w == width { "q,s" } else { "s,q" };
+                        if w < width && !serial_calls {
+                            src.push_str(&format!("if s.row[0]=={w}{{"));
+                        }
+                        src.push_str(&format!("let v{w}=h{j}({args});"));
+                        src.push_str(&match kind {
+                            "read" => format!("let r{w}=v{w}.row;"),
+                            "reader" | "serial_reader" => format!("touch(v{w});"),
+                            "edit" => format!("v{w}.alt=[2];"),
+                            "serial_replace_edit" | "serial_combined_edit" if w < width => {
+                                format!("println(v{w}.row[0]);v{w}.alt=[2];")
+                            }
+                            "serial_edit" if w < width => format!("v{w}.alt[0]=5;"),
+                            _ => format!("println(v{w}.row[0]);"),
+                        });
+                        if w == width || !serial_calls {
+                            let out = observed_callback_result(kind, w);
+                            src.push_str(&format!("return {out};}}"));
+                        }
+                    }
+                }
+                src.push_str(&format!("fn test(a:Array<i64>)->V{{let x=new V([7],[9]);let y=new V([8],[0]);h{depth}(x,y).row[0]=42;return x;}}"));
+                for c in [
+                    &PORT_PEAK,
+                    &REPLAY_NODES,
+                    &REPLAY_WRITES,
+                    &ROWS,
+                    &SUBSCRIPTIONS,
+                    &SERIAL_WRITES,
+                    &WRITER_VISITS,
+                    &PROJECTED_STORES,
+                    &TRANSFER_VISITS,
+                ] {
+                    c.set(0);
+                }
+                WORK.set(Default::default());
+                super::replay::PORT_LAYOUT.set((0, 0, 0, 0));
+                check_capabilities(&src, None);
+                let (nodes, writes, rows, edges, ports, serial) = (
+                    REPLAY_NODES.get(),
+                    REPLAY_WRITES.get(),
+                    ROWS.get(),
+                    SUBSCRIPTIONS.get(),
+                    PORT_PEAK.get(),
+                    SERIAL_WRITES.get(),
+                );
+                let (visits, stores, transfers, work) = (
+                    WRITER_VISITS.get(),
+                    PROJECTED_STORES.get(),
+                    TRANSFER_VISITS.get(),
+                    WORK.get(),
+                );
+                println!(
+                    "observed {kind} {width} {depth} {nodes} {writes} {rows} {edges} {ports} {serial} {visits} {stores} {transfers} {work:?}"
+                );
+                println!(
+                    "port layout {kind} {width} {depth} {:?}",
+                    super::replay::PORT_LAYOUT.get()
+                );
+                facts.push(work.facts);
+                assert!(work.facts <= 256 * depth * width && work.peak <= 512 * depth * width);
+                assert!(nodes <= 100 * depth * width && rows <= 10 * depth * width);
+                assert!(
+                    visits <= 12 * depth * width
+                        && edges <= 6 * depth * width
+                        && ports
+                            <= 16 * depth
+                                + if kind.ends_with("reader") {
+                                    2 * width * depth
+                                } else {
+                                    0
+                                }
+                );
+                let mut expected = 2;
+                for _ in 0..depth {
+                    expected = width * expected
+                        + match kind {
+                            "edit" => width,
+                            "serial_edit" | "serial_replace_edit" | "serial_combined_edit" => {
+                                width - 1
+                            }
+                            _ => 0,
+                        };
+                }
+                assert_eq!(serial, expected);
+                if edit {
+                    assert!(visits <= 5 * width * depth && stores <= 6 * width * depth);
+                    assert!(writes <= 4 + 2 * width * depth);
+                } else {
+                    let store_bound = if matches!(
+                        kind,
+                        "closure"
+                            | "mapped"
+                            | "nested_callback"
+                            | "choice_callback"
+                            | "array_callback"
+                            | "transform_callback"
+                            | "returned_callback"
+                            | "wrapped_callback"
+                            | "captured_callback"
+                            | "named_captured_callback"
+                            | "named_produced_callback"
+                            | "named_wrapped_callback"
+                            | "named_selected_callback"
+                    ) {
+                        // Each lexical callback contributes its capture/result
+                        // ports; depth must not multiply these dependencies.
+                        2 + 2 * width
+                    } else {
+                        8
+                    };
+                    assert!(writes <= 4 && stores <= store_bound && edges <= 4 * depth * width);
+                }
+                for (row, borrow) in [
+                    ("[7]", !serial_calls || depth % 2 == 0),
+                    ("[8]", !serial_calls || depth % 2 == 1),
+                ] {
+                    check_capabilities(&src.replace(row, "a"), borrow.then_some(ErrorCode::E0301));
+                }
+            }
+            // The number of distinct storage facts must grow at most
+            // linearly even when each layer writes a new private field.
+            for window in facts.windows(3) {
+                assert!(
+                    window[2] + window[0] <= 2 * window[1],
+                    "{kind} {width}: {facts:?}"
+                );
+            }
+            by_width.push(facts);
+        }
+        // Doubling the extra arms can at most double the incremental
+        // facts. Transparent successor blocks share the incoming version.
+        for ((a, b), c) in by_width[0].iter().zip(&by_width[1]).zip(&by_width[2]) {
+            assert!(c + 2 * a <= 3 * b, "{kind} {by_width:?}");
+        }
+    }
+}
+
+#[test]
+fn call_storage_callback_conversion_receiver() {
+    for case in [
+        "eprintln(v);return v;",
+        "v.to_string();return v;",
+        "let n=v?;return Ok(n);",
+        "let n=v.unwrap_err().into();return Ok(n);",
+    ] {
+        let into = case.contains("return Ok");
+        for (input, bad) in [("new Item(x.n)", false), ("x", true)] {
+            let (ty, init, output) = if into {
+                (
+                    "Result<i64,Item>",
+                    format!("Err({input})"),
+                    "->Result<i64,i64>",
+                )
+            } else {
+                ("Item", input.to_owned(), "")
+            };
+            for param in ["v".to_owned(), format!("v:{ty}")] {
+                let src = format!(
+                    r#"class Item implements Into<i64>{{pub n:i64;pub fn to_string(self)->String{{self.n=2;return "item";}}pub fn into(self)->i64{{self.n=2;return self.n;}}}}
+fn show(x:Item){{let m:Option<{ty}>=Option::Some({init});m.map(|{param}|{output}{{{case}}});}}
+fn test(a:Array<Item>){{show(a[0]);}}"#
+                );
+                for chain in ["", "map(|b|b).", "map(|b|{return b;}).map(|c|c)."] {
+                    let chained = src.replace("m.map(", &format!("m.{chain}map("));
+                    check_capabilities(&chained, bad.then_some(ErrorCode::E0301));
+                    if !into {
+                        check_capabilities(
+                            &chained.replace(":Option<Item>", ""),
+                            bad.then_some(ErrorCode::E0301),
+                        );
+                        let local =
+                            chained.replace(&format!("map(|{param}|{{{case}}});"), "unwrap();");
+                        let display = case.replace("return v;", "");
+                        check_capabilities(
+                            &local
+                                .replace(";m.", ";let v=m.")
+                                .replace("unwrap();}", &format!("unwrap();{display}}}")),
+                            bad.then_some(ErrorCode::E0301),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_selected_receiver() {
+    for (order, selected, other) in [("x,y", "s", "q"), ("y,x", "q", "s")] {
+        for replace in [true, false] {
+            let assign = if replace {
+                format!("{selected}.row=[5];")
+            } else {
+                String::new()
+            };
+            for (producer, setup) in [
+                ("", ""),
+                ("make", "z.row=s.row;z.alt[0]=1;"),
+                ("make", "set(z,s);"),
+                ("make", "set(z,s);println(z.row[0]);"),
+            ] {
+                let make = if producer.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "fn set(t:V,s:V){{t.row=s.row;t.alt[0]=1;}}fn make(s:V)->V{{let z=new V([0],[0]);{setup}return z;}}"
+                    )
+                };
+                let src = format!(
+                    "class V{{pub row:Array<i64>;pub alt:Array<i64>;}}{make}
+                    fn h(s:V,q:V)->V{{if s.row[0]==1{{{assign}return {producer}({selected});}}return {producer}({other});}}
+                    fn test(a:Array<i64>){{let x=new V(a,[0]);let y=new V([2],[0]);h({order}).row[0]=42;}}"
+                );
+                check_capabilities(&src, (!replace).then_some(ErrorCode::E0301));
+                check_capabilities(&src.replace("[2],[0]", "a,[0]"), Some(ErrorCode::E0301));
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_array_deferred_collection_methods() {
+    for sig in ["Array", "Array<Option<Array<i32>>>"] {
+        for data in ["[1]", "[]"] {
+            check_capabilities(
+                &format!(
+                    "import std::collections::FrozenArray;fn test(xs:{sig}){{let f:FrozenArray<i32>=xs[0].unwrap().freeze();println(f.len());}}fn main(){{test([Some({data})]);}}"
+                ),
+                None,
+            );
+        }
+    }
+    for (ty, arg) in [
+        ("Option<Array<i32>>", "Some(DATA)"),
+        ("Result<Array<i32>,String>", r#"Ok(DATA),Err("x")"#),
+    ] {
+        for data in ["[1]", "[]"] {
+            for body in [
+                "let v:i32=xs[0].unwrap().slice(0,1)[0];",
+                "let v:i32=xs[0].unwrap().concat([0])[0];",
+                "let v:i32=xs[0].unwrap().freeze()[0];",
+                "let f=xs[0].unwrap().freeze();let g=true?f:f;let v:i32=g[0];",
+                "let f=xs[0].unwrap().freeze();let g=[f];let v:i32=g[0][0];",
+                "let f=xs[0].unwrap().freeze();let g=[[true?f:f]];let v:i32=g[0][0][0];",
+                "let n:i32=0;xs[0].unwrap().index_of(n);",
+                "let n:i32=0;xs[0].unwrap().contains(n);",
+                "let n:i32=0;xs[0].unwrap().content_equals([n]);",
+            ] {
+                for sig in ["Array".to_string(), format!("Array<{ty}>")] {
+                    let src = format!(
+                        "fn test(xs:{sig}){{{body}}}fn main(){{test([{}]);}}",
+                        arg.replace("DATA", data)
+                    );
+                    if data == "[1]" {
+                        let conflict = src.replace("[1]", "[true]");
+                        if sig == "Array" && body.contains("concat") {
+                            assert_eq!(
+                                errors(&conflict).iter().map(|d| d.code).collect::<Vec<_>>(),
+                                vec![ErrorCode::E0201, ErrorCode::E0201],
+                                "{conflict}"
+                            );
+                        } else {
+                            check_capabilities(&conflict, Some(ErrorCode::E0201));
+                        }
+                        check_capabilities(
+                            &src.replace("i32", "i8").replace("[1]", "[999]"),
+                            Some(ErrorCode::E0052),
+                        );
+                    }
+                    check_capabilities(&src, None);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_observed_order_and_aliases() {
+    for (body, bad) in [
+        ("let p=make(x);let q=make(y);p.row=a;q.row[0]=42;", false),
+        ("let p=make(x);let q=make(y);p.row=a;p.row[0]=42;", true),
+        (
+            "let p=make(x);let q=make(y);p.row=a;q.row=p.row;q.row[0]=42;",
+            true,
+        ),
+        ("let z=select_one(x,y);x.row=a;z.row[0]=42;", true),
+        ("let z=select_one(x,y);z.row=a;x.row[0]=42;", true),
+        (
+            "let z=select_one(x,y);z.row=a;z.row=[0];z.row[0]=42;",
+            false,
+        ),
+        (
+            "let z=select_one(x,y);let saved=z.row;z.row=a;saved[0]=42;",
+            false,
+        ),
+        ("x.row=a;let z=select_one(x,y);x.row[0]=42;", true),
+    ] {
+        let src = format!(
+            "class V{{pub row:Array<i64>;pub alt:Array<i64>;}}fn set(t:V,s:V){{t.row=s.row;t.alt[0]=1;}}fn make(s:V)->V{{let z=new V([0],[0]);set(z,s);return z;}}
+            fn select_one(s:V,q:V)->V{{if s.row[0]==1{{s.row=[5];return s;}}return q;}}
+            fn test(a:Array<i64>){{let x=new V([1],[0]);let y=new V([2],[0]);{body}}}"
+        );
+        check_capabilities(&src, bad.then_some(ErrorCode::E0301));
+    }
+}
+
+#[test]
+fn call_storage_callback_witness() {
+    for (owner, variant, method) in [
+        ("Option<Item>", "Some", "map"),
+        ("Result<Item,String>", "Ok", "map"),
+        ("Result<String,Item>", "Err", "map_err"),
+    ] {
+        for (value, bad) in [("new Item(x.n)", false), ("x", true)] {
+            let src = format!(
+                r#"class Item{{pub n:i64;pub fn to_string(self)->String{{self.n=2;return "item";}}}}
+fn show(x:Item){{let m:{owner}={variant}({value});m.{method}(|v|{{println(v);return v;}});}}
+fn test(a:Array<Item>){{show(a[0]);}}"#
+            );
+            let ds = errors(&src);
+            if bad {
+                assert_eq!(ds.len(), 1, "{src} {ds:?}");
+                assert_eq!(ds[0].code, ErrorCode::E0301);
+                assert!(
+                    ds[0]
+                        .labels
+                        .iter()
+                        .any(|l| l.message.contains("field `n` is written here")),
+                    "{ds:?}"
+                );
+            } else {
+                assert!(ds.is_empty(), "{src} {ds:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_array_deferred_join() {
+    for (ty, arg) in [
+        ("Option<Array<String>>", "Some(DATA)"),
+        ("Result<Array<String>,i64>", "Ok(DATA),Err(2)"),
+    ] {
+        for sig in ["Array".to_owned(), format!("Array<{ty}>")] {
+            for transform in ["", "slice(0,0).", "concat([]).", "slice(0,0).concat([])."] {
+                let src = format!(
+                    r#"fn test(xs:{sig}){{println(xs[0].unwrap().{transform}join(","));}}fn main(){{test([{}]);}}"#,
+                    arg.replace("DATA", "[]")
+                );
+                check_capabilities(&src, None);
+                check_capabilities(
+                    &src.replace(&arg.replace("DATA", "[]"), &arg.replace("DATA", "[1]")),
+                    Some(ErrorCode::E0201),
+                );
+            }
+        }
+    }
+}
+#[test]
+fn call_storage_composed_receiver() {
+    for (order, selected, other) in [("x,y", "s", "q"), ("y,x", "q", "s")] {
+        for tail in [
+            "h(ARGS)",
+            "[h(ARGS)][0]",
+            "Option::Some(h(ARGS)).unwrap()",
+            "new Box(h(ARGS)).x",
+            "[Option::Some(h(ARGS))][0].unwrap()",
+        ] {
+            for body in [
+                "if s.row[0]==1{WRITE return SEL;}return OTHER;",
+                "let mut r=OTHER;if s.row[0]==1{WRITE r=SEL;}return r;",
+                "let mut r=SEL;if s.row[0]==1{WRITE}else{r=OTHER;}return r;",
+                "let mut r=OTHER;if s.row[0]==1{r=SEL; WRITE}println(1);return r;",
+            ] {
+                let src=format!("class V{{pub row:Array<i64>;}}class Box{{pub x:V;}}fn h(s:V,q:V)->V{{{body}}}fn test(a:Array<i64>){{let x=new V(a);let y=new V([2]);{tail}.row[0]=42;}}").replace("SEL",selected).replace("OTHER",other).replace("ARGS",order);
+                check_capabilities(&src.replace("WRITE", &format!("{selected}.row=[5];")), None);
+                check_capabilities(&src.replace("WRITE", ""), Some(ErrorCode::E0301));
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_named_callback_result_types() {
+    for producer in ["copy", "identity"] {
+        for binding in [
+            "",
+            "let f=PRODUCER;",
+            "let f:fn(Item)->Item=PRODUCER;",
+            "let f:fn(Item)->Item=PRODUCER;let g=true ? f : PRODUCER;",
+            "let f=PRODUCER;let g=f;",
+            "let f=true ? PRODUCER : PRODUCER;",
+            "let f=[PRODUCER][0];",
+            "let f=(||PRODUCER)();",
+            "let f=Option::Some(PRODUCER).unwrap();",
+        ] {
+            let callback = if binding.contains("let g") {
+                "g"
+            } else if binding.is_empty() {
+                producer
+            } else {
+                "f"
+            };
+            for use_result in [
+                "m.map(CALLBACK).map(|v|{eprintln(v);return v;});",
+                "m.map(true ? CALLBACK : CALLBACK).map(|v|{eprintln(v);return v;});",
+                "m.map([CALLBACK][0]).map(|v|{eprintln(v);return v;});",
+                "m.map((||CALLBACK)()).map(|v|{eprintln(v);return v;});",
+                "m.map(Option::Some(CALLBACK).unwrap()).map(|v:Item|{eprintln(v);return v;});",
+                "let v=m.map(CALLBACK).unwrap();eprintln(v);",
+                "m.map(CALLBACK).map(|v:Item|{v.to_string();return v;});",
+            ] {
+                let src = String::from(
+                    r#"class Item{pub n:i64;pub fn to_string(self)->String{self.n=2;return "item";}}
+fn copy(x:Item)->Item{new Item(x.n)}fn identity(x:Item)->Item{x}
+fn show(x:Item){BINDING let m=Option::Some(x);USE}
+fn test(a:Array<Item>){show(a[0]);}"#,
+                )
+                .replace("BINDING", &binding.replace("PRODUCER", producer))
+                .replace("USE", &use_result.replace("CALLBACK", callback));
+                check_capabilities(&src, (producer == "identity").then_some(ErrorCode::E0301));
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_selected_callbacks_keep_distinct_origins() {
+    for (binding, callback) in [
+        ("", "true ? copy : identity"),
+        ("", "[copy,identity][1]"),
+        (
+            "let callbacks=[copy];callbacks[0]=identity;",
+            "callbacks[0]",
+        ),
+        (
+            "let callbacks=[copy];let alias=callbacks;alias[0]=identity;",
+            "callbacks[0]",
+        ),
+        ("", "Option::Some(identity).unwrap()"),
+        ("let f=|ignored:Item|x;", "f"),
+    ] {
+        let source = format!(
+            r#"
+class Item{{pub n:i64;pub fn to_string(self)->String{{self.n=2;return "item";}}}}
+fn copy(x:Item)->Item{{new Item(x.n)}}fn identity(x:Item)->Item{{x}}
+fn show(x:Item){{{binding} let m=Option::Some(x);m.map({callback}).map(|v:Item|{{eprintln(v);return v;}});}}
+fn test(a:Array<Item>){{show(a[0]);}}
+"#
+        );
+        check_capabilities(&source, Some(ErrorCode::E0301));
+    }
+}
+
+#[test]
+fn call_storage_selected_callback_capture_results() {
+    for callback in [
+        "true ? (|x:V|x) : (|x:V|q)",
+        "[|x:V|x,|x:V|q][1]",
+        "(|| (|x:V|q))()",
+        "Option::Some(|x:V|q).map(|f|f).unwrap()",
+        "Option::Some(|x:V|q).and_then(|f|Option::Some(f)).unwrap()",
+        "(|f:fn(V)->V| (|x:V|f(x)))(|x:V|q)",
+        "(|f:fn(V)->V| (|x:V|f(x)))(Option::Some(|x:V|q).and_then(|f|Option::Some(f)).unwrap())",
+    ] {
+        for (input, error) in [("[1]", None), ("a", Some(ErrorCode::E0301))] {
+            check_capabilities(
+                &format!(
+                    "class V{{pub row:Array<i64>;}}fn h(s:V,q:V)->V{{return Option::Some(s).map({callback}).unwrap();}}fn test(a:Array<i64>){{let s=new V([0]);let q=new V({input});h(s,q).row[0]=42;}}"
+                ),
+                error,
+            );
+        }
+    }
+}
+
+#[test]
+fn inferred_array_nested_reverse_integer_context() {
+    for depth in 2..=5 {
+        for method in ["", ".slice(0,1)"] {
+            let indexes = "[0]".repeat(depth - 1);
+            for data in ["1", "true", "999"] {
+                let input = format!("{}{}{}", "[".repeat(depth), data, "]".repeat(depth));
+                for declaration in [1, 2] {
+                    let signature = match declaration {
+                        1 => ":Array".into(),
+                        _ => format!(":{}i8{}", "Array<".repeat(depth), ">".repeat(depth)),
+                    };
+                    let source = format!(
+                        "fn test(xs{signature}){{let x:i8=xs{indexes}{method}[0];println(x);}}fn main(){{test({input});}}"
+                    );
+                    check_capabilities(
+                        &source,
+                        match data {
+                            "true" => Some(ErrorCode::E0201),
+                            "999" => Some(ErrorCode::E0052),
+                            _ => None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    check_capabilities(
+        "fn test(xs:Array){let x:i32=xs[0][0];println(x);}fn main(){test([[1]]);}",
+        None,
+    );
+    for operation in ["slice(0,1)", "freeze()"] {
+        for unrelated in ["", "let o=Option::Some(1);println(o.unwrap());"] {
+            check_capabilities(
+                &format!(
+                    "fn test(xs:Array){{if xs[0].len()>0{{let x:i32=xs[0].{operation}[0];println(x);}}}}fn main(){{{unrelated}test([[]]);}}"
+                ),
+                None,
+            );
+        }
+    }
+}
+
+#[test]
+fn call_storage_generic_receiver_results() {
+    for generic in [true, false] {
+        for writer in ["", "pub fn change(self){self.n=3;}"] {
+            for conversion in ["", "self.n=2;"] {
+                for copy in [false, true] {
+                    for consume in ["println(y.n);", "eprintln(y);"] {
+                        let helper = if generic {
+                            "fn id<T>(x:T)->T{x}"
+                        } else {
+                            "fn id(x:Item)->Item{x}"
+                        };
+                        let value = if copy { "new Item(x.n)" } else { "x" };
+                        let source = format!(
+                            "class Item{{pub n:i64;pub fn to_string(self)->String{{{conversion}return \"item\";}}{writer}}}{helper}fn show(x:Item){{let y=id({value});{consume}}}fn test(a:Array<Item>){{show(a[0]);}}"
+                        );
+                        check_capabilities(
+                            &source,
+                            (!copy && !conversion.is_empty() && consume == "eprintln(y);")
+                                .then_some(ErrorCode::E0301),
+                        );
+                        if !copy && !conversion.is_empty() && consume == "eprintln(y);" {
+                            assert!(
+                                errors(&source)
+                                    .iter()
+                                    .flat_map(|d| &d.labels)
+                                    .any(|l| l.message.contains("field `n` is written here"))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_nested_callback_dependencies() {
+    use crate::semantic::array_method_effects::returns::{
+        CLOSURE_NODES, FORWARD_BINDINGS, SUBSTITUTION_PEAK,
+    };
+    for form in ["CALL", "Option::Some(CALL).unwrap()", "[CALL][0]"] {
+        for width in [2, 3, 4] {
+            for depth in [3, 6, 9, 13] {
+                let mut source = String::from(
+                    "class V{pub row:Array<i64>;}fn test(a:Array<i64>){let f0=|v:V,q:V|v;",
+                );
+                for i in 1..=depth {
+                    source.push_str(&format!("let f{i}=|v:V,q:V|{{return "));
+                    for j in 1..width {
+                        let call = form.replace("CALL", &format!("f{}(v,q)", i - 1));
+                        source.push_str(&format!("v.row[0]=={j}?{call}:"));
+                    }
+                    let call = form.replace("CALL", &format!("f{}(q,v)", i - 1));
+                    source.push_str(&format!("{call};}};"));
+                }
+                source.push_str(&format!(
+                    "let x=new V([0]);let y=new V([1]);f{depth}(x,y).row[0]=42;}}"
+                ));
+                FORWARD_BINDINGS.set(0);
+                CLOSURE_NODES.set(0);
+                SUBSTITUTION_PEAK.set(0);
+                super::CLOSURE_COPIES.set(0);
+                check_capabilities(&source, None);
+                let work = FORWARD_BINDINGS.get();
+                let copies = super::CLOSURE_COPIES.get();
+                let weak = CLOSURE_NODES.get();
+                let retained = SUBSTITUTION_PEAK.get();
+                println!(
+                    "callback dependencies {form} {depth} {width} {work} copies={copies} weak={weak} retained={retained}"
+                );
+                assert!(weak <= 16 * depth * width);
+                assert!(retained <= 8 * width + 2);
+                assert!(work <= 2 * depth + 2);
+                assert_eq!(copies, 0);
+                for from in ["[0]", "[1]"] {
+                    // Replace only constructor arguments, preserving subscripts.
+                    check_capabilities(
+                        &source.replace(&format!("new V({from})"), "new V(a)"),
+                        Some(ErrorCode::E0301),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_forwarded_reader_unwind() {
+    check_capabilities(
+        "class V{pub row:Array<i64>;}fn test(a:Array<i64>){let w=new V([0]);w.row=a;let f=|v:V|{return v;let z=v.row[0];};defer{w.row[0]=42;}f(w);w.row=[0];}",
+        None,
+    );
+    for (read, expected) in [("v.row", None), ("v.row[0]", Some(ErrorCode::E0301))] {
+        check_capabilities(
+            &format!(
+                "class V{{pub row:Array<i64>;}}fn test(a:Array<i64>){{let w=new V([0]);w.row=a;let f=|v:V|{{let z={read};return v;}};defer{{w.row[0]=42;}}f(w);w.row=[0];}}"
+            ),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn call_storage_dispatched_callbacks_reuse_the_previous_solution() {
+    use super::replay::TARGET_SOLVES;
+    // The selected body's parameter is fed only by a copy from the old
+    // solution, so its call resolves without solving the graph again.
+    for (body, code) in [
+        ("x[0]=v;v", Some(ErrorCode::E0301)),
+        ("println(x[0]);v", None),
+    ] {
+        let src = format!(
+            "fn test(a:Array<i64>){{let x=a;let mut f=|g:fn(i64)->i64|g(1);
+            if a.len()>0{{f=|g:fn(i64)->i64|g(2);}}
+            f(|v:i64|{{{body}}});}}"
+        );
+        TARGET_SOLVES.set(0);
+        check_capabilities(&src, code);
+        assert_eq!(TARGET_SOLVES.get(), 1, "{src}");
+    }
+    // A callee read from a cell written by the dispatched body is never
+    // answered from the earlier solution.
+    for (write, code) in [("x[0]=2;", Some(ErrorCode::E0301)), ("", None)] {
+        let src = format!(
+            "fn test(a:Array<i64>){{let x=a;let mut cb=||{{}};let mut g=||{{}};
+            if a.len()>0{{g=||{{cb=||{{{write}}};cb();}};}}
+            g();}}"
+        );
+        TARGET_SOLVES.set(0);
+        // Mutable lambda captures also raise the unrelated task-sharing
+        // error; only the provenance verdict is under test here.
+        let ds = errors(&src);
+        let provenance = ds
+            .iter()
+            .map(|d| d.code)
+            .filter(|c| *c != ErrorCode::E2402)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            provenance,
+            code.into_iter().collect::<Vec<_>>(),
+            "{src}: {ds:?}"
+        );
+        assert!(TARGET_SOLVES.get() >= 2, "{src}");
     }
 }

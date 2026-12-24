@@ -299,3 +299,84 @@ fn array_aggregate_static_store_rejection_and_copy_execution() {
     assert!(ok, "{out}");
     assert_eq!(out, "1\n7\n9\n");
 }
+
+#[test]
+fn array_argument_access_local_task_select_preserves_copies() {
+    let (out, ok) = compile_and_run(
+        "import std::collections::Array;
+         fn cp(a:Array<i64>)->Array<i64>{[a[0]]}
+         fn test(a:Array<i64>){
+             local {
+                 let t=spawn cp(a);
+                 select{let y=t.join_result()=>{let row=y.unwrap();row[0]=42;println(row);}}
+             }
+         }
+         fn main(){let a=[1];test(a);println(a);}",
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "[42]\n[1]\n");
+}
+
+#[test]
+fn array_argument_access_generic_results_keep_receiver_types() {
+    let item = |name: &str, write: &str| {
+        format!(
+            "{name} Item{{pub n:i64;pub fn change(self){{self.n=3;}}pub fn to_string(self)->String{{{write}return self.n.to_string();}}}}"
+        )
+    };
+    // A local generic identity resolves to the caller's class, so a field
+    // read and a reading display are accepted.
+    let (out, ok) = compile_and_run(&format!(
+        "import std::collections::Array;{}fn id<T>(x:T)->T{{x}}fn show(x:Item){{let y=id(x);println(y.n);println(y);}}fn test(a:Array<Item>){{show(a[0]);}}fn main(){{let x=new Item(7);test([x]);println(x.n);}}",
+        item("class", "")
+    ));
+    assert!(ok, "{out}");
+    assert_eq!(out, "7\n7\n7\n");
+    let main = "import std::collections::Array;import util;import models;fn show(x:models::Item){let y=util::id(x);println(y.n);println(y);}fn test(a:Array<models::Item>){show(a[0]);}fn main(){let x=new models::Item(7);test([x]);println(x.n);}";
+    let util = format!(
+        "pub fn id<T>(x:T)->T{{x}}{}",
+        item("pub class", "self.n=5;")
+    );
+    // The provider's namesake writer must not be attributed to the caller's
+    // class, and the caller's writer must be reported through the identity.
+    for (write, accepted) in [("", true), ("self.n=2;", false)] {
+        let models = item("pub class", write);
+        let files = [
+            ("util.wi", util.as_str()),
+            ("models.wi", models.as_str()),
+            ("main.wi", main),
+        ];
+        if accepted {
+            let (out, ok) = compile_temp_project_and_run(&files, "main.wi");
+            assert!(ok, "{out}");
+            assert_eq!(out, "7\n7\n7\n");
+        } else {
+            let error = compile_temp_project_error_stderr(&files, "main.wi");
+            assert!(
+                error.contains("E0301") && error.contains("field `n`"),
+                "{error}"
+            );
+            assert!(error.contains("models.wi"), "{error}");
+        }
+    }
+    // A root-module class has a bare identity. It must not resolve to the
+    // provider's namesake declared in the generic function's own file.
+    for (write, accepted) in [("", true), ("self.n=2;", false)] {
+        let main = format!(
+            "import std::collections::Array;import util;{}fn show(x:Item){{let y=util::id(x);println(y.n);println(y);}}fn test(a:Array<Item>){{show(a[0]);}}fn main(){{let x=new Item(7);test([x]);println(x.n);}}",
+            item("class", write)
+        );
+        let files = [("util.wi", util.as_str()), ("main.wi", main.as_str())];
+        if accepted {
+            let (out, ok) = compile_temp_project_and_run(&files, "main.wi");
+            assert!(ok, "{out}");
+            assert_eq!(out, "7\n7\n7\n");
+        } else {
+            let error = compile_temp_project_error_stderr(&files, "main.wi");
+            assert!(
+                error.contains("E0301") && error.contains("main.wi"),
+                "{error}"
+            );
+        }
+    }
+}

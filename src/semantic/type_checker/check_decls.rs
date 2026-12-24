@@ -253,8 +253,9 @@ impl TypeChecker {
     }
 
     pub(super) fn check_collection_type_imported(&mut self, name: &str, span: Span) {
-        if (Builtin::from_name(name) == Some(Builtin::Array)
-            && self.array_abi_files.contains(&span.file_id))
+        // Bundled signatures contain substituted element types. Their
+        // collection imports are checked at the argument's source site.
+        if self.array_abi_files.contains(&span.file_id)
             || self.provider_template_files.contains(&span.file_id)
             || self.imported_collection_types.contains(name)
             || self.fully_qualified_collection_types.contains(name)
@@ -2062,11 +2063,47 @@ impl TypeChecker {
         if f.rust_bridge.is_some() {
             return;
         }
-        let return_type = self.normalize_type(
-            &f.return_type,
-            f.return_type_span.as_deref().copied().unwrap_or(f.span),
-        );
-        let param_types = self.normalize_param_types(&f.params);
+        // Registration already diagnosed an unresolved Array result. Keep
+        // its shape during body checking so an empty literal does not
+        // produce a second missing-type error or a spurious void mismatch.
+        let return_type = if let Type::Named(name) = &f.return_type
+            && self
+                .imported_collection_aliases
+                .get(name)
+                .is_some_and(|item| item == "Array")
+            && self.symbols.lookup_func(&f.name).is_some_and(|info| {
+                info.declaration_span == f.span && Self::is_error_type(&info.return_type)
+            }) {
+            Type::Array(Box::new(Type::Void))
+        } else {
+            self.normalize_type(
+                &f.return_type,
+                f.return_type_span.as_deref().copied().unwrap_or(f.span),
+            )
+        };
+        let param_types: Vec<_> = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                // Reuse registration's error marker. A synthetic Array<void>
+                // would report another missing element at each use.
+                if let Type::Named(name) = &p.ty
+                    && self
+                        .imported_collection_aliases
+                        .get(name)
+                        .is_some_and(|item| item == "Array")
+                    && self.symbols.lookup_func(&f.name).is_some_and(|info| {
+                        info.declaration_span == f.span
+                            && info.params.get(i).is_some_and(Self::is_error_type)
+                    })
+                {
+                    Self::error_type()
+                } else {
+                    self.normalize_type(&p.ty, p.type_span)
+                }
+            })
+            .collect();
         self.validate_type(
             &return_type,
             f.return_type_span.as_deref().copied().unwrap_or(f.span),
@@ -2096,6 +2133,7 @@ impl TypeChecker {
                 self.local.array_access.transferred(param.span);
             }
         }
+        self.bind_array_inputs(f);
         self.check_contracts(f, &return_type);
         let sending_params: Vec<String> = f
             .params

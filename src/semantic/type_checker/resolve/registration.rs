@@ -45,14 +45,8 @@ impl TypeChecker {
     pub(in crate::semantic::type_checker) fn register_builtin_functions(&mut self) {
         use crate::semantic::intrinsics::FreeBuiltin;
         for &builtin in FreeBuiltin::ALL {
-            if matches!(builtin, FreeBuiltin::Format | FreeBuiltin::Join) {
+            let Some(params) = builtin.fixed_parameters() else {
                 continue;
-            }
-            let params = match builtin {
-                FreeBuiltin::Pow | FreeBuiltin::Powf => vec![Type::F64, Type::F64],
-                FreeBuiltin::Panic => vec![Type::String],
-                FreeBuiltin::Sleep => vec![Type::I64],
-                _ => Vec::new(),
             };
             self.symbols.define_func(
                 builtin.name().to_string(),
@@ -61,8 +55,8 @@ impl TypeChecker {
                     native: None,
                     foreign: false,
                     sending: false,
-                    param_infos: value_param_infos(&params),
-                    params,
+                    param_infos: value_param_infos(params),
+                    params: params.to_vec(),
                     return_type: builtin.result(),
                     public: true,
                     declaration_span: Span::dummy(),

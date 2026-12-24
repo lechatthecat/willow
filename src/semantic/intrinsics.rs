@@ -348,6 +348,46 @@ pub(crate) enum IntrinsicWrite {
 }
 
 impl Intrinsic {
+    /// Argument expectations for the primitive receiver dispatch path.
+    /// Collection storage and callback contracts have their own parameters.
+    #[inline]
+    pub(crate) fn primitive_parameters(self, receiver: &Type) -> &[Type] {
+        static INDICES: [Type; 2] = [Type::I64, Type::I64];
+        static TEXT: [Type; 2] = [Type::String, Type::String];
+        use Intrinsic::*;
+        match self {
+            StringSubstring => &INDICES,
+            StringRepeat | StringByteAt => &INDICES[..1],
+            StringReplace => &TEXT,
+            StringSplit | StringContains | StringFind | StringStartsWith | StringEndsWith => {
+                &TEXT[..1]
+            }
+            I64WrappingAdd | I64WrappingSub | I64WrappingMul | I64CheckedAdd | I64CheckedSub
+            | I64CheckedMul => std::slice::from_ref(receiver),
+            _ => &[],
+        }
+    }
+
+    /// Borrow a resolved value parameter without constructing the result.
+    /// Task handles accept a family of types and cannot ground a slot.
+    pub(crate) fn input(self, receiver: &Type, index: usize) -> Option<&Type> {
+        use Intrinsic::*;
+        match self {
+            AtomicStore | AtomicSwap | AtomicCompareExchange | AtomicAdd | AtomicSub => {
+                static INT: Type = Type::I64;
+                static BOOL: Type = Type::Bool;
+                Some(if builtin_types::is(receiver, B::AtomicBool) {
+                    &BOOL
+                } else {
+                    &INT
+                })
+            }
+            CellSet | RwCellWrite | ChannelSend | MapInsert | MapGet | MapContains | MapRemove
+            | FrozenMapGet | FrozenMapContains => builtin_types::resolve(receiver)?.args.get(index),
+            _ => self.primitive_parameters(receiver).get(index),
+        }
+    }
+
     /// Every intrinsic, for exhaustiveness tests. A new variant that is not
     /// added here fails `all_variants_are_listed`.
     pub const ALL: &'static [Intrinsic] = &[
@@ -1153,7 +1193,119 @@ impl std::fmt::Display for AdtMethod {
         f.write_str(self.name())
     }
 }
+#[derive(Clone, Copy)]
+pub(crate) enum OptionAction {
+    Bool,
+    Payload,
+    ErrorPayload,
+    Message,
+    Default,
+    Transform {
+        error_input: bool,
+        no_input: bool,
+        result: TransformResult,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TransformResult {
+    Option,
+    ResultOk,
+    ResultErr,
+    Direct,
+}
+
+pub(crate) fn option_action(owner: B, method: AdtMethod) -> OptionAction {
+    use OptionAction::*;
+    match (owner, method) {
+        (B::Option, AdtMethod::IsSome | AdtMethod::IsNone)
+        | (B::Result, AdtMethod::IsOk | AdtMethod::IsErr) => Bool,
+        (B::Option | B::Result, AdtMethod::Unwrap) => Payload,
+        (B::Result, AdtMethod::UnwrapErr) => ErrorPayload,
+        (B::Option | B::Result, AdtMethod::Expect) => Message,
+        (B::Option | B::Result, AdtMethod::UnwrapOr) => Default,
+        (B::Option, AdtMethod::Map) => Transform {
+            error_input: false,
+            no_input: false,
+            result: TransformResult::Option,
+        },
+        (B::Result, AdtMethod::Map) => Transform {
+            error_input: false,
+            no_input: false,
+            result: TransformResult::ResultOk,
+        },
+        (B::Result, AdtMethod::MapErr) => Transform {
+            error_input: true,
+            no_input: false,
+            result: TransformResult::ResultErr,
+        },
+        (B::Option | B::Result, AdtMethod::AndThen) => Transform {
+            error_input: false,
+            no_input: false,
+            result: TransformResult::Direct,
+        },
+        (B::Option, AdtMethod::OrElse) => Transform {
+            error_input: false,
+            no_input: true,
+            result: TransformResult::Direct,
+        },
+        (B::Result, AdtMethod::OrElse) => Transform {
+            error_input: true,
+            no_input: false,
+            result: TransformResult::Direct,
+        },
+        _ => unreachable!("receiver-checked Option/Result method"),
+    }
+}
+
+// The callback sees one variant, and the other variant bypasses it.
+// Map wraps the result. Flat transformations already return an ADT.
+#[derive(Clone, Copy)]
+pub(crate) struct AdtTransform {
+    pub input: Option<&'static str>,
+    pub wrap: Option<&'static str>,
+    pub retained: Option<&'static str>,
+}
+
 impl AdtMethod {
+    pub(crate) fn transform(self, owner: B) -> Option<AdtTransform> {
+        if !self.accepts(owner) || !self.callback() {
+            return None;
+        }
+        let OptionAction::Transform {
+            error_input,
+            no_input,
+            result,
+        } = option_action(owner, self)
+        else {
+            return None;
+        };
+        let variant = if owner == B::Option {
+            "Some"
+        } else if error_input {
+            "Err"
+        } else {
+            "Ok"
+        };
+        Some(AdtTransform {
+            input: (!no_input).then_some(variant),
+            wrap: (!matches!(result, TransformResult::Direct)).then_some(variant),
+            retained: if no_input {
+                Some("Some")
+            } else if owner == B::Result {
+                Some(if error_input { "Ok" } else { "Err" })
+            } else {
+                None
+            },
+        })
+    }
+}
+impl AdtMethod {
+    // A diagnostic message is typed even before either payload is known.
+    pub(crate) fn message(self, owner: B) -> bool {
+        self.accepts(owner) && matches!(option_action(owner, self), OptionAction::Message)
+    }
+
     pub(crate) fn callback(self) -> bool {
         matches!(
             self,
@@ -1240,6 +1392,7 @@ impl<N> MethodLookup<N> {
 #[cfg(test)]
 thread_local! {
     pub(crate) static SCALAR_TARGET_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static RESULT_MATERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static RECEIVER_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static METHOD_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1311,6 +1464,8 @@ impl<N> ResultPattern<'_, N> {
     where
         N: Clone + From<&'static str>,
     {
+        #[cfg(test)]
+        RESULT_MATERIALIZATIONS.set(RESULT_MATERIALIZATIONS.get() + 1);
         match self {
             Self::Borrowed(ty) => (*ty).clone(),
             Self::Scalar(target) => target.ty(),
@@ -1656,10 +1811,10 @@ pub(crate) fn math_namespace_builtin(class: &str, method: &str) -> Option<Namesp
     None
 }
 
-pub(crate) fn namespace_builtin(class: &str, method: &str) -> Option<NamespaceBuiltin> {
+/// Primitive static calls precede module lookup. Both checking passes
+/// resolve their argument and result types here, including Result payloads.
+pub(crate) fn primitive_static(class: &str, method: &str) -> Option<NamespaceBuiltin> {
     use crate::semantic::ids::SemanticType as Type;
-    use crate::stdlib_schema::{self, StdItemKind};
-    let class = class.strip_prefix("std::").unwrap_or(class);
     if let Some(entry) = math_namespace_builtin(class, method) {
         return Some(entry);
     }
@@ -1705,6 +1860,15 @@ pub(crate) fn namespace_builtin(class: &str, method: &str) -> Option<NamespaceBu
             }),
             _ => None,
         };
+    }
+    None
+}
+
+pub(crate) fn namespace_builtin(class: &str, method: &str) -> Option<NamespaceBuiltin> {
+    use crate::stdlib_schema::{self, StdItemKind};
+    let class = class.strip_prefix("std::").unwrap_or(class);
+    if let Some(entry) = primitive_static(class, method) {
+        return Some(entry);
     }
     let runtime = match (class, method) {
         ("text", "from_scalar") => rt::willow_string_from_scalar,

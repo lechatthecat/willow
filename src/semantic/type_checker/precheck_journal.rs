@@ -1,4 +1,6 @@
 //! Observed generic-state maps. Journals own keys and fingerprints, never maps.
+use crate::diagnostics::Span;
+use crate::semantic::array_method_effects::{Effect, returns::method_fingerprint};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
@@ -54,6 +56,7 @@ impl<'de> Deserialize<'de> for Key {
 
 #[derive(Debug, Default)]
 pub(crate) struct Journal {
+    methods: std::collections::BTreeMap<Span, Option<Effect>>,
     pub reads: HashMap<Key, Value>,
     pub touched: HashSet<Key>,
     // Only overwritten entries are retained. A whole-map read can then recover
@@ -132,8 +135,19 @@ impl Capture {
         state.stack.remove(index).1
     }
     pub fn finish(mut self) -> Journal {
-        let journal = self.remove();
+        let mut journal = self.remove();
         self.finished = true;
+        let methods = std::mem::take(&mut journal.methods);
+        if !methods.is_empty() {
+            let spans = methods.keys().copied().collect::<Vec<_>>();
+            let key = Key::new(
+                "array_methods",
+                Some(crate::compiler_db::syntax::artifact(&spans).expect("method keys")),
+            );
+            journal
+                .reads
+                .insert(key, method_fingerprint(methods.into_values()));
+        }
         journal
     }
 }
@@ -154,6 +168,17 @@ fn own_write(journal: &Journal, key: &Key) -> bool {
     journal.touched.contains(key) || journal.touched.contains(&Key::new(&key.field, None))
 }
 impl JournalContext {
+    // Snapshot immutable declaration facts once. The plans still share
+    // their arenas until all roots of this capture have been observed.
+    pub(crate) fn read_method(&self, span: Span, effect: Option<&Effect>) {
+        for (_, journal) in &mut self.0.borrow_mut().stack {
+            journal
+                .methods
+                .entry(span)
+                .or_insert_with(|| effect.cloned());
+        }
+    }
+
     pub(crate) fn read(&self, key: Key, value: Value) {
         {
             for (_, journal) in self.0.borrow_mut().stack.iter_mut() {

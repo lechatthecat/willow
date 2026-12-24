@@ -199,7 +199,8 @@ struct OwnershipState {
     reference_inputs: Vec<usize>,
     /// Per-body checked containment proof, shared by all allocations of a type.
     constructor_contents: HashMap<String, bool>,
-    lock_bindings: HashMap<usize, usize>,
+    lock_starts: Vec<usize>,
+    protected_slots: HashSet<usize>,
     sync: super::send_sync::MarkerCache,
     select_sends: IdSet<ExprId>,
     select_receives: HashSet<usize>,
@@ -473,6 +474,7 @@ impl OwnershipState {
                 .push((value, declaration, assign.value.span()));
             if self.conditional == 0
                 && self.deferred == 0
+                && !self.protected_slots.contains(&target)
                 && !self.graph.external[target]
                 && !self.captured_bindings.contains(&target)
                 && !self.graph.scope_value[target]
@@ -616,6 +618,24 @@ impl Graph {
             .last_mut()
             .expect("binding occurs inside an active ownership scope")
             .push(name.into());
+    }
+
+    // Installing an independent value in protected storage does not
+    // export the protected receiver. Keep the alias for later escapes.
+    fn install(&mut self, object: &Expr, value: &Expr) {
+        let target = self.values.get(&object.id()).copied();
+        let lock = target
+            .map(|id| self.root(id))
+            .filter(|&id| self.locks[id].is_some());
+        if lock.is_none()
+            || self.values.get(&value.id()).copied().is_some_and(|id| {
+                let root = self.root(id);
+                self.locks[root].is_some() && Some(root) != lock
+            })
+        {
+            self.escape(value);
+        }
+        self.alias(target, value);
     }
 
     fn alias(&mut self, result: Option<usize>, value: &Expr) {
@@ -837,21 +857,19 @@ impl TypeChecker {
                         .pop()
                         .expect("loop exit matches an entered ownership loop");
                 }
-                AstEvent::Stmt(Stmt::Lock(lock)) => {
+                AstEvent::Stmt(Stmt::Lock(_)) => {
                     state.lock_depth += 1;
-                    let start = state.graph.ticks;
-                    state
-                        .lock_bindings
-                        .insert(lock.binding.as_ptr() as usize, start);
-                    for member in &lock.additional {
-                        state
-                            .lock_bindings
-                            .insert(member.binding.as_ptr() as usize, start);
-                    }
+                    state.lock_starts.push(state.graph.ticks);
                 }
-                AstEvent::ExitStmt(Stmt::Lock(lock)) => {
+                AstEvent::LockBinding(binding) => {
+                    let id = state.graph.lookup(binding.name);
+                    let start = *state.lock_starts.last().expect("entered lock");
+                    state.graph.locks[id] = Some((start, start));
+                    state.protected_slots.insert(id);
+                }
+                AstEvent::ExitStmt(Stmt::Lock(_)) => {
                     state.lock_depth -= 1;
-                    let start = state.lock_bindings[&(lock.binding.as_ptr() as usize)];
+                    let start = state.lock_starts.pop().expect("entered lock");
                     state.graph.lock_ends.insert(start, state.graph.ticks);
                 }
                 AstEvent::Stmt(Stmt::Let(binding)) => {
@@ -872,10 +890,6 @@ impl TypeChecker {
                         .and_then(|expr| state.graph.values.get(expr))
                         .copied()
                         .unwrap_or_else(|| state.graph.node(!received));
-                    if let Some(start) = state.lock_bindings.get(&(name.as_ptr() as usize)) {
-                        let root = state.graph.root(id);
-                        state.graph.locks[root] = Some((*start, *start));
-                    }
                     state.graph.declarations.insert(id, state.graph.ticks);
                     state.graph.bind(name, id);
                 }
@@ -891,15 +905,11 @@ impl TypeChecker {
                 AstEvent::ExitStmt(Stmt::Assign(assign)) => state.assign(assign),
                 AstEvent::ExitStmt(Stmt::FieldAssign(assign)) => {
                     state.graph.use_value(&assign.object);
-                    state.graph.escape(&assign.value);
-                    let target = state.graph.values.get(&assign.object.id()).copied();
-                    state.graph.alias(target, &assign.value);
+                    state.graph.install(&assign.object, &assign.value);
                 }
                 AstEvent::ExitStmt(Stmt::IndexAssign(assign)) => {
                     state.graph.use_value(&assign.array);
-                    state.graph.escape(&assign.value);
-                    let target = state.graph.values.get(&assign.array.id()).copied();
-                    state.graph.alias(target, &assign.value);
+                    state.graph.install(&assign.array, &assign.value);
                 }
                 AstEvent::ExitStmt(Stmt::StaticFieldAssign(assign)) => {
                     state.graph.escape(&assign.value)
@@ -1244,6 +1254,9 @@ impl TypeChecker {
         emitted.extend(lock_escapes.primaries(&mut reported));
         emitted.sort_by_key(|(span, _, _)| (span.start, span.end));
         for (span, reason, dependent) in emitted {
+            if reason == OwnershipReason::TransferBorrowed {
+                self.local.array_access.reported_transfers.insert(span);
+            }
             let help = if reason.is_protected_escape() {
                 "keep protected references inside the lock, or copy Sync data out of it"
             } else {
@@ -1308,6 +1321,14 @@ impl TypeChecker {
         state.pending_escapes[index].diagnostics.push(diagnostic);
     }
 
+    fn reads_output(&self, expr: &Expr, value: &Expr) -> bool {
+        expr.spawn_keyword().is_none()
+            && self.output_conversions.contains_key(&value.id())
+            && self.expr_types.get(&value.id()).is_some_and(|ty| {
+                super::super::array_method_effects::builtin_reader(ty, "to_string")
+            })
+    }
+
     fn transfer_static_call(
         &self,
         state: &mut OwnershipState,
@@ -1350,6 +1371,9 @@ impl TypeChecker {
         let callee = self.known_callee(state, expr);
         for arg in &call.args {
             if self.local.sending_args.contains(&arg.expr.id()) {
+                continue;
+            }
+            if self.reads_output(expr, &arg.expr) {
                 continue;
             }
             if sending {
@@ -2163,7 +2187,7 @@ impl TypeChecker {
                     if self.local.sending_args.contains(&arg.expr.id()) {
                         continue;
                     }
-                    if !variant {
+                    if !variant && !self.reads_output(expr, &arg.expr) {
                         state.graph.escape_via(&arg.expr, callee);
                     }
                     if !sending {

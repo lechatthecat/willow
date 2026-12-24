@@ -1487,6 +1487,23 @@ fn generic_parameter_method_diagnostics_specializations() {
 }
 
 #[test]
+fn inferred_array_provider_preserves_frozen_type_identity() {
+    for kind in ["FrozenMap", "FrozenArray"] {
+        for ty in ["Array", "Array<i64>"] {
+            runs(
+                &format!(
+                    "import std::collections::Array;
+                    class {kind}<T>{{pub value:T;pub fn get(self,i:i64)->T{{self.value}}}}
+                    fn test(xs:{ty}){{println(xs.len());}}
+                    fn main(){{let c=new {kind}(test);let f=c.get(0);f([1]);}}"
+                ),
+                "1\n",
+            );
+        }
+    }
+}
+
+#[test]
 fn imported_template_collection_spelling_follows_provider_imports() {
     let provider = "import std::collections::Array; pub class Bag<T> { pub xs: Array<T>; pub fn last(self) -> T { return self.xs.pop(); } }";
     for entry in [
@@ -1865,7 +1882,7 @@ fn imported_enum_stack_expression_diagnostics_use_source_types() {
         (
             "let n = !value;",
             "E0202",
-            "requires `bool` or `i64`, found",
+            "requires `bool` or an integer, found",
         ),
         ("let mut x = value; x = 1;", "E0201", "expected"),
         ("let x = true ? value : 1;", "E0201", "this branch has type"),

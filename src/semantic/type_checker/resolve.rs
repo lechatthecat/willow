@@ -518,17 +518,7 @@ impl TypeChecker {
         }
         if let Some((_, Some(sig))) = builtin {
             use Intrinsic::*;
-            let params: &[Type] = match sig.intrinsic {
-                StringSubstring => &[Type::I64, Type::I64],
-                StringRepeat | StringByteAt => &[Type::I64],
-                StringReplace => &[Type::String, Type::String],
-                StringSplit | StringContains | StringFind | StringStartsWith | StringEndsWith => {
-                    &[Type::String]
-                }
-                I64WrappingAdd | I64WrappingSub | I64WrappingMul | I64CheckedAdd
-                | I64CheckedSub | I64CheckedMul => std::slice::from_ref(obj_ty),
-                _ => &[],
-            };
+            let params = sig.intrinsic.primitive_parameters(obj_ty);
             // Scalar conversions and debug formatting do not check extra arguments.
             match sig.intrinsic {
                 I64ToString | F64ToString | BoolToString | StringToString | ScalarToString
@@ -1084,14 +1074,9 @@ impl TypeChecker {
             };
         }
 
-        if let Some(entry) =
-            crate::semantic::intrinsics::math_namespace_builtin(class_name, method_name)
+        if let Some(entry) = crate::semantic::intrinsics::primitive_static(class_name, method_name)
         {
-            return self.resolve_math_namespace_call(&call, entry);
-        }
-
-        if let Some(ty) = self.resolve_number_static_call(&call) {
-            return ty;
+            return self.resolve_primitive_static_call(&call, entry);
         }
 
         // Check if `class_name` refers to an imported module (e.g. `math::add`).
@@ -1530,7 +1515,7 @@ impl TypeChecker {
         }
     }
 
-    fn resolve_math_namespace_call(
+    fn resolve_primitive_static_call(
         &mut self,
         call: &StaticCall<'_>,
         entry: crate::semantic::intrinsics::NamespaceBuiltin,
@@ -1542,9 +1527,20 @@ impl TypeChecker {
             span,
             ..
         } = *call;
-        self.reject_static_call_type_args(call);
+        // Keep the historical type-argument and arity diagnostics.
+        if !matches!(method_name, "parse" | "to_string") {
+            self.reject_static_call_type_args(call);
+        }
+        let text = if matches!(
+            method_name,
+            "parse" | "to_string" | "from_i64" | "trunc_to_i64"
+        ) {
+            ArityText::Function
+        } else {
+            ArityText::FunctionPlural
+        };
         self.check_builtin_arity(
-            BuiltinArity::new(entry.params.len(), ArityText::FunctionPlural),
+            BuiltinArity::new(entry.params.len(), text),
             class_name,
             method_name,
             args.len(),
@@ -1553,45 +1549,6 @@ impl TypeChecker {
         let params: Vec<_> = entry.params.iter().map(|ty| ty.to_source()).collect();
         self.check_value_call_args(&params, args);
         entry.ret.to_source()
-    }
-
-    /// `f64::from_i64`, `f64::trunc_to_i64`, `f64::to_string` and
-    /// `f64::parse` / `i64::parse`; `None` for any other call.
-    fn resolve_number_static_call(&mut self, call: &StaticCall<'_>) -> Option<Type> {
-        let StaticCall {
-            class_name,
-            method_name,
-            args,
-            span,
-            ..
-        } = *call;
-        let (param, ret) = match (class_name, method_name) {
-            ("f64", "from_i64") => (Type::I64, Type::F64),
-            ("f64", "trunc_to_i64") => (Type::F64, Type::I64),
-            ("f64", "to_string") => (Type::F64, Type::String),
-            ("f64", "parse") => (
-                Type::String,
-                Builtin::Result.apply(vec![Type::F64, Type::Named("ParseFloatError".to_string())]),
-            ),
-            ("i64", "parse") => (
-                Type::String,
-                Builtin::Result.apply(vec![Type::I64, Type::Named("ParseIntError".to_string())]),
-            ),
-            _ => return None,
-        };
-        // Only the conversions have always rejected type arguments.
-        if matches!(method_name, "from_i64" | "trunc_to_i64") {
-            self.reject_static_call_type_args(call);
-        }
-        self.check_builtin_arity(
-            BuiltinArity::new(1, ArityText::Function),
-            class_name,
-            method_name,
-            args.len(),
-            span,
-        );
-        self.check_value_call_args(&[param], args);
-        Some(ret)
     }
 
     /// A module-qualified function call, e.g. `math::add(..)`.

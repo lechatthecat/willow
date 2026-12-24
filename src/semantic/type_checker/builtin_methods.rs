@@ -83,70 +83,7 @@ impl BuiltinArity {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum OptionAction {
-    Bool,
-    Payload,
-    ErrorPayload,
-    Message,
-    Default,
-    Transform {
-        error_input: bool,
-        no_input: bool,
-        result: TransformResult,
-    },
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum TransformResult {
-    Option,
-    ResultOk,
-    ResultErr,
-    Direct,
-}
-
-pub(super) fn option_action(owner: B, method: AdtMethod) -> OptionAction {
-    use OptionAction::*;
-    match (owner, method) {
-        (B::Option, AdtMethod::IsSome | AdtMethod::IsNone)
-        | (B::Result, AdtMethod::IsOk | AdtMethod::IsErr) => Bool,
-        (B::Option | B::Result, AdtMethod::Unwrap) => Payload,
-        (B::Result, AdtMethod::UnwrapErr) => ErrorPayload,
-        (B::Option | B::Result, AdtMethod::Expect) => Message,
-        (B::Option | B::Result, AdtMethod::UnwrapOr) => Default,
-        (B::Option, AdtMethod::Map) => Transform {
-            error_input: false,
-            no_input: false,
-            result: TransformResult::Option,
-        },
-        (B::Result, AdtMethod::Map) => Transform {
-            error_input: false,
-            no_input: false,
-            result: TransformResult::ResultOk,
-        },
-        (B::Result, AdtMethod::MapErr) => Transform {
-            error_input: true,
-            no_input: false,
-            result: TransformResult::ResultErr,
-        },
-        (B::Option | B::Result, AdtMethod::AndThen) => Transform {
-            error_input: false,
-            no_input: false,
-            result: TransformResult::Direct,
-        },
-        (B::Option, AdtMethod::OrElse) => Transform {
-            error_input: false,
-            no_input: true,
-            result: TransformResult::Direct,
-        },
-        (B::Result, AdtMethod::OrElse) => Transform {
-            error_input: true,
-            no_input: false,
-            result: TransformResult::Direct,
-        },
-        _ => unreachable!("receiver-checked Option/Result method"),
-    }
-}
+pub(super) use crate::semantic::intrinsics::{OptionAction, TransformResult, option_action};
 
 pub(super) fn adt_arity(method: AdtMethod) -> BuiltinArity {
     let count = method.arity();

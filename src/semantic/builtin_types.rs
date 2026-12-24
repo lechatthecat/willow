@@ -167,6 +167,11 @@ pub fn unary_arg<N: TypeName>(ty: &Type<N>, id: BuiltinTypeId) -> Option<&Type<N
     (resolved.id == id && resolved.args.len() == 1).then(|| &resolved.args[0])
 }
 
+/// Shared by the checker and symbolic binding resolution. Group is not a type.
+pub(crate) fn lock_class(mode: crate::parser::ast::LockMode) -> Option<BuiltinTypeId> {
+    BuiltinTypeId::from_name(mode.lock_type_name())
+}
+
 /// Joinable handles share a frame ABI, but retain distinct transfer rules.
 pub fn task_output<N: TypeName>(ty: &Type<N>) -> Option<&Type<N>> {
     let resolved = resolve(ty)?;

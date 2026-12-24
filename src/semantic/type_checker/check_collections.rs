@@ -139,7 +139,7 @@ impl TypeChecker {
         Type::Array(Box::new(first_ty))
     }
 
-    /// Mutable array storage must accept both shareable and local callables.
+    /// Mutable collection storage must accept both shareable and local callables.
     /// Move the existing signature; normalizing it does not copy parameter types.
     pub(super) fn array_element_storage_type(mut ty: Type) -> Type {
         if let Type::Fn(params, result) = &mut ty {
@@ -503,7 +503,9 @@ impl TypeChecker {
                 && value != Type::Void
                 && let Some(uses) = self.local.inferred_maps.remove(&declaration)
             {
-                let ty = B::Map.apply(vec![key, value]);
+                // As for an array literal, infer the writable value slot
+                // using the callable kind that an annotation can spell.
+                let ty = B::Map.apply(vec![key, Self::array_element_storage_type(value)]);
                 for id in uses {
                     self.local.pending_map_uses.remove(&id);
                     self.expr_types.insert(id, ty.clone());
