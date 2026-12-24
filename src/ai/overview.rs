@@ -33,6 +33,10 @@ pub struct Entry {
     pub is_async: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub type_params: Vec<String>,
+    /// Interface bounds of `type_params`, one `T: A + B` entry per bounded
+    /// parameter.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bounds: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extends: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -135,6 +139,7 @@ impl Entry {
             selector: self.selector.clone(),
             is_async: self.is_async,
             type_params: self.type_params.clone(),
+            bounds: self.bounds.clone(),
             extends: self.extends.clone(),
             implements: self.implements.clone(),
             type_display: self.type_display.clone(),
@@ -566,6 +571,15 @@ fn entry(session: &DirectSession, symbol: &Symbol) -> Entry {
         selector: session.selector(symbol),
         is_async: symbol.details.is_async,
         type_params: symbol.details.type_params.clone(),
+        bounds: symbol
+            .details
+            .bounds
+            .iter()
+            .map(|(parameter, interfaces)| {
+                let interfaces: Vec<String> = interfaces.iter().map(render).collect();
+                format!("{parameter}: {}", interfaces.join(" + "))
+            })
+            .collect(),
         extends: symbol.details.extends.iter().map(render).collect(),
         implements: symbol.details.implements.iter().map(render).collect(),
         type_display: symbol.ty.as_ref().map(|ty| {
@@ -585,7 +599,21 @@ fn human_entry(out: &mut impl Write, s: &Entry, indent: &str) -> io::Result<()> 
     }
     write!(out, "{} {}", s.kind, s.name)?;
     if !s.type_params.is_empty() {
-        write!(out, "<{}>", s.type_params.join(", "))?;
+        let params: Vec<&str> = s
+            .type_params
+            .iter()
+            .map(|param| {
+                s.bounds
+                    .iter()
+                    .find(|bound| {
+                        bound
+                            .strip_prefix(param.as_str())
+                            .is_some_and(|rest| rest.starts_with(": "))
+                    })
+                    .map_or(param.as_str(), String::as_str)
+            })
+            .collect();
+        write!(out, "<{}>", params.join(", "))?;
     }
     for (keyword, types) in [("extends", &s.extends), ("implements", &s.implements)] {
         if !types.is_empty() {

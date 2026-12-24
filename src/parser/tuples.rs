@@ -27,6 +27,7 @@ pub(super) fn declaration(arity: usize) -> Item {
             span,
         }],
         type_params,
+        bounds: Vec::new(),
         span,
     })
 }

@@ -95,6 +95,7 @@ mod tests {
             symbols.define_enum(
                 alias.into(),
                 EnumInfo {
+                    bounds: Vec::new(),
                     name: name.into(),
                     public: true,
                     type_params: vec![],

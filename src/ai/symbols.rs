@@ -221,6 +221,9 @@ pub struct DeclarationDetails {
     pub is_async: bool,
     pub is_const: bool,
     pub type_params: Vec<String>,
+    /// Interface bounds of `type_params`, `(parameter, interfaces)`, as
+    /// written; parameters without a bound are absent.
+    pub bounds: Vec<(String, Vec<Type>)>,
     /// Shared class binders for methods, avoiding a copy per member.
     pub owner_type_params: std::sync::Arc<[String]>,
     pub extends: Vec<Type>,
@@ -237,7 +240,7 @@ impl DeclarationDetails {
 
 /// Persisted form of [`DeclarationDetails`]: its own and its owner's binders.
 mod binders {
-    use super::DeclarationDetails;
+    use super::{DeclarationDetails, Type};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Serialize)]
@@ -246,6 +249,8 @@ mod binders {
         own: &'a [String],
         #[serde(skip_serializing_if = "<[String]>::is_empty")]
         owner: &'a [String],
+        #[serde(skip_serializing_if = "<[(String, Vec<Type>)]>::is_empty")]
+        bounds: &'a [(String, Vec<Type>)],
     }
 
     #[derive(Deserialize)]
@@ -255,6 +260,8 @@ mod binders {
         own: Vec<String>,
         #[serde(default)]
         owner: Vec<String>,
+        #[serde(default)]
+        bounds: Vec<(String, Vec<Type>)>,
     }
 
     pub(super) fn serialize<S: Serializer>(
@@ -264,6 +271,7 @@ mod binders {
         Borrowed {
             own: &details.type_params,
             owner: &details.owner_type_params,
+            bounds: &details.bounds,
         }
         .serialize(serializer)
     }
@@ -275,9 +283,17 @@ mod binders {
         Ok(DeclarationDetails {
             type_params: binders.own,
             owner_type_params: binders.owner.into(),
+            bounds: binders.bounds,
             ..Default::default()
         })
     }
+}
+
+fn written_bounds(bounds: &[crate::parser::ast::TypeBound]) -> Vec<(String, Vec<Type>)> {
+    bounds
+        .iter()
+        .map(|bound| (bound.parameter.clone(), bound.interfaces.clone()))
+        .collect()
 }
 
 pub(super) fn details(
@@ -322,6 +338,7 @@ pub(super) fn details_of<'a>(
                         parameter_modes: modes(&f.params),
                         constant_value: f.constant.clone(),
                         type_params: f.type_params.clone(),
+                        bounds: written_bounds(&f.bounds),
                         is_const: f.constant.is_some(),
                         ..Default::default()
                     },
@@ -335,6 +352,7 @@ pub(super) fn details_of<'a>(
                         is_public: c.public(),
                         is_open: c.is_open(),
                         type_params: c.type_params.clone(),
+                        bounds: written_bounds(&c.bounds),
                         extends: c
                             .base_class
                             .iter()
@@ -408,6 +426,8 @@ pub(super) fn details_of<'a>(
                                     .as_ref()
                                     .map(|c| c.alternatives.clone())
                                     .unwrap_or_default(),
+                                type_params: m.type_params.clone(),
+                                bounds: written_bounds(&m.bounds),
                                 owner_type_params: owner_params.clone(),
                                 ..Default::default()
                             },
@@ -422,6 +442,7 @@ pub(super) fn details_of<'a>(
                         public_api: i.public,
                         is_public: i.public,
                         type_params: i.type_params.clone(),
+                        bounds: written_bounds(&i.bounds),
                         extends: i.extends.iter().cloned().map(Type::Named).collect(),
                         ..Default::default()
                     },
@@ -440,6 +461,8 @@ pub(super) fn details_of<'a>(
                             is_public: true,
                             is_static: method.is_static,
                             parameter_modes: modes(&method.params),
+                            type_params: method.type_params.clone(),
+                            bounds: written_bounds(&method.bounds),
                             owner_type_params: owner_params.clone(),
                             ..Default::default()
                         },
@@ -453,6 +476,7 @@ pub(super) fn details_of<'a>(
                         public_api: e.public,
                         is_public: e.public,
                         type_params: e.type_params.clone(),
+                        bounds: written_bounds(&e.bounds),
                         ..Default::default()
                     },
                 );
@@ -1175,6 +1199,38 @@ pub(super) fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_binders_keep_type_parameter_bounds() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Wire {
+            #[serde(with = "super::binders")]
+            details: DeclarationDetails,
+        }
+        let bound = Type::Generic("Comparable".into(), vec![Type::Named("T".into())]);
+        let wire = Wire {
+            details: DeclarationDetails {
+                type_params: vec!["T".into(), "U".into()],
+                bounds: vec![("T".into(), vec![bound])],
+                ..Default::default()
+            },
+        };
+        let text = serde_json::to_string(&wire).unwrap();
+        let restored: Wire = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.details.type_params, wire.details.type_params);
+        assert_eq!(restored.details.bounds, wire.details.bounds);
+        // Declarations without bounds keep the previous wire form.
+        let plain = Wire {
+            details: DeclarationDetails {
+                type_params: vec!["T".into()],
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"details":{"own":["T"]}}"#
+        );
+    }
 
     #[test]
     fn symbol_origin_restores_legacy_snapshots_without_wire_changes() {

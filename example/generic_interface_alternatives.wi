@@ -1,5 +1,6 @@
-// Willow generics have no interface bounds: `fn f<T: Show>` is rejected and
-// a body cannot call `x.show()` on a plain `T`. Two forms express the need.
+// Generic code that calls an interface method. An interface bound
+// (`fn f<T: Show>`, see generic_bounds.wi) fixes one concrete type per call
+// and dispatches statically. Two other forms remain useful.
 import std::collections::Array;
 
 interface Show {

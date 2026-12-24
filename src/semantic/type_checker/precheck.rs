@@ -1810,7 +1810,10 @@ mod session_tests {
             let pending = |item: &Item| generics::Instantiation {
                 item: item.clone(),
                 classes: Default::default(),
-                method_only: false,
+                kind: match item {
+                    Item::Function(_) => generics::InstanceKind::Function,
+                    _ => generics::InstanceKind::Class,
+                },
             };
             checker
                 .generics

@@ -757,6 +757,24 @@ impl RetainedFrontend {
         }
     }
 
+    /// One shared name set of methods with their own type parameters for
+    /// every unit: O(declared methods) once per capture, then O(identifiers)
+    /// per reparsed body (see `SourceIndex::method_type_params`).
+    fn share_method_type_params(sources: &mut HashMap<UnitId, source::SourceIndex>) {
+        let names: std::collections::HashSet<String> = sources
+            .values()
+            .filter_map(|s| s.templates.as_ref())
+            .flat_map(|t| t.generic_methods.iter().cloned())
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        let shared = Rc::new(names);
+        for source in sources.values_mut() {
+            source.method_type_params = Some(Rc::clone(&shared));
+        }
+    }
+
     fn capture(mut frontend: Frontend, retry: Option<Retry>) -> Result<Self> {
         let mut environments = frontend.db.declarations.take_environments();
         let mut templates = frontend
@@ -804,6 +822,7 @@ impl RetainedFrontend {
                 ),
             );
         }
+        Self::share_method_type_params(&mut sources);
         let effects = &frontend.db.effects;
         let outputs = effects
             .proofs

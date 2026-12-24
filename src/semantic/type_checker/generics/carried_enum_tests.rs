@@ -8,6 +8,7 @@ fn carried_enum_identity_is_shared_without_exposing_bare_names() {
             let mut checker = TypeChecker::new();
             let before = checker.symbols.enums.len();
             let info = Rc::new(InstantiationType::Enum(EnumInfo {
+                bounds: Vec::new(),
                 name: identity.into(),
                 public: true,
                 type_params: Vec::new(),

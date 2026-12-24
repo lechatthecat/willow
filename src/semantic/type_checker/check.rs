@@ -326,6 +326,12 @@ impl TypeChecker {
                         self.generics.registry.borrow_mut().intern_class(c),
                     );
                 }
+                Item::Class(c) if c.has_generic_methods() => {
+                    self.generics
+                        .registry
+                        .borrow_mut()
+                        .intern_generic_method_owner(c);
+                }
                 _ => {}
             }
         }
@@ -493,7 +499,9 @@ impl TypeChecker {
         self.marker_roots = None;
         if let Some(file) = program.items.iter().find_map(|item| match item {
             Item::Function(f) if !f.type_params.is_empty() => Some(f.span.file_id),
-            Item::Class(c) if !c.type_params.is_empty() => Some(c.span.file_id),
+            Item::Class(c) if !c.type_params.is_empty() || c.has_generic_methods() => {
+                Some(c.span.file_id)
+            }
             Item::Interface(i)
                 if !i.type_params.is_empty()
                     && !i.template_checked
@@ -733,7 +741,7 @@ impl TypeChecker {
             let result = self.resolve_static_call(
                 owner,
                 &[],
-                &s.method,
+                (&s.method, &s.method_type_args),
                 &s.args,
                 (s.id, s.span, s.method_span),
                 context,
@@ -777,7 +785,7 @@ impl TypeChecker {
         let result = self.resolve_static_call(
             &s.class,
             &s.type_args,
-            &s.method,
+            (&s.method, &s.method_type_args),
             &s.args,
             (s.id, s.span, s.method_span),
             context,
@@ -1237,6 +1245,16 @@ impl TypeChecker {
         let Some(caller) = self.local.current_effect_callable else {
             return;
         };
+        // A bound method on an abstract type parameter has no implementation
+        // here. Every instance calls its concrete method statically and is
+        // solved with that edge, so the template records no unknown call.
+        if let ExprKind::MethodCall { data: call } = &expr.kind
+            && self.generics.abstract_check
+            && matches!(self.expr_types.get(&call.object.id()),
+                Some(Type::Named(name)) if self.generics.parameter_names.contains(name))
+        {
+            return;
+        }
         // Preserve the typed receiver for build-wide dispatch. Direct static
         // calls and constructors deliberately do not enter this set.
         let virtual_call = if let Expr {
@@ -2123,6 +2141,21 @@ impl TypeChecker {
         if let Some(ty) = self.check_generic_call(c, CallContext::default()) {
             return ty;
         }
+        // `Class::method<T>(..)` parses like a qualified generic function call.
+        if !c.type_args.is_empty()
+            && let Some((qualifier, method)) = QualifiedName::new(&c.callee).split_last()
+            && let Some(class) = self.resolve_static_call_class_quiet(qualifier)
+            && self.symbols.lookup_class(&class).is_some()
+        {
+            return self.resolve_static_call(
+                qualifier,
+                &[],
+                (method, &c.type_args),
+                &c.args,
+                (c.id, c.span, c.span),
+                CallContext::default(),
+            );
+        }
         if !c.type_args.is_empty() {
             self.generic_error(
                 c.span,
@@ -2261,7 +2294,7 @@ impl TypeChecker {
             let ty = self.resolve_static_call(
                 name,
                 &[],
-                &c.callee,
+                (&c.callee, &[]),
                 &c.args,
                 (c.id, c.span, c.span),
                 CallContext::default(),
@@ -2359,6 +2392,7 @@ impl TypeChecker {
                     },
                 },
                 method: "to_string".into(),
+                type_args: Vec::new(),
                 args: vec![],
                 spawn: None,
                 chain_start: None,
@@ -2661,9 +2695,9 @@ impl TypeChecker {
         result
     }
 
-    /// A type parameter has no bounds. Name an interface that declares the
-    /// method, which the parameter's values could be taken as, and the
-    /// function parameter that would carry the operation instead.
+    /// No bound of the type parameter declares the method. Name the bounds
+    /// it has, an interface that declares the method, and the function
+    /// parameter that would carry the operation instead.
     fn explain_parameter_method(
         &self,
         diagnostic: Diagnostic,
@@ -2675,17 +2709,38 @@ impl TypeChecker {
             .symbols
             .interfaces
             .values()
-            .filter(|info| info.type_params.is_empty())
             .filter_map(|info| {
                 let found = info.methods.get(method).filter(|m| !m.is_static)?;
-                Some((info.name.as_str(), found))
+                Some((info, found))
             })
-            .min_by_key(|(name, _)| *name);
-        let diagnostic = diagnostic.with_note(format!(
-            "a type parameter accepts every type and Willow has no interface bounds, so `{parameter}` only supports operations valid for all types"
-        ));
+            .min_by_key(|(info, _)| info.name.as_str());
+        let bounds = self
+            .generics
+            .parameter_bounds
+            .get(parameter)
+            .filter(|bounds| !bounds.is_empty())
+            .map(|bounds| {
+                bounds
+                    .iter()
+                    .map(|ty| format!("`{}`", self.diagnostic_type_name(ty)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+        let diagnostic = diagnostic.with_note(match &bounds {
+            Some(bounds) => format!(
+                "`{parameter}` supports the operations valid for every type, and the methods of its bounds {bounds}; none of them declares `{method}`"
+            ),
+            None => format!(
+                "`{parameter}` has no bounds, so it only supports operations valid for every type"
+            ),
+        });
         match owner {
             Some((interface, info)) => {
+                let bound = if interface.type_params.is_empty() {
+                    interface.name.clone()
+                } else {
+                    format!("{}<{}>", interface.name, vec![parameter; interface.type_params.len()].join(", "))
+                };
                 let params = info
                     .params
                     .iter()
@@ -2697,11 +2752,12 @@ impl TypeChecker {
                     .join(", ");
                 let result = self.diagnostic_type_name(&info.return_type);
                 diagnostic.with_help(format!(
-                    "take `{interface}` instead of `{parameter}`, as in `x: {interface}` or `FrozenArray<{interface}>`, so `{method}` dispatches through the interface; or keep `{parameter}` and pass the operation as a parameter, as in `{method}: fn({params}) -> {result}`"
+                    "add an interface bound, as in `<{parameter}: {bound}>`, so `{method}` resolves through `{}`; or pass the operation as a parameter, as in `{method}: fn({params}) -> {result}`",
+                    interface.name
                 ))
             }
             None => diagnostic.with_help(format!(
-                "pass the operation as a function parameter, as in `{method}: fn({parameter}) -> R` with `R` its result type, or take an interface that declares `{method}` instead of `{parameter}`"
+                "declare an interface with `{method}` and bound `{parameter}` by it, as in `<{parameter}: HasMethod>`, or pass the operation as a function parameter, as in `{method}: fn({parameter}) -> R`"
             )),
         }
     }
@@ -2720,6 +2776,46 @@ impl TypeChecker {
         if let Type::Named(name) = obj_ty
             && self.generics.parameter_names.contains(name)
         {
+            match self.bounded_parameter_method(name, m.method.as_str()) {
+                super::bounds::BoundMethod::Found(interface) => {
+                    // A bound's method, with the parameter as `Self`. The
+                    // reference names the interface declaration, so refs and
+                    // rename of the interface method reach this call; each
+                    // instance resolves the concrete method statically.
+                    return self.resolve_interface_method(
+                        &interface,
+                        m.id,
+                        (m.method.as_str(), &m.type_args),
+                        &m.args,
+                        m.span,
+                    );
+                }
+                super::bounds::BoundMethod::Ambiguous(owners)
+                    if self.generics.rejected_parameter_methods.insert(m.span) =>
+                {
+                    let diagnostic = Diagnostic::new(
+                        Severity::Error,
+                        ErrorCode::E0201,
+                        format!(
+                            "method `{}` on type parameter `{name}` is declared by more than one bound: {}",
+                            m.method,
+                            owners
+                                .iter()
+                                .map(|owner| format!("`{owner}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    )
+                    .with_label(Label::primary(m.span, "ambiguous bound method"))
+                    .with_help("keep one bound that declares this method; a type has one method of each name, so it cannot satisfy both");
+                    self.push(diagnostic);
+                    for arg in &m.args {
+                        self.check_expr(&arg.expr);
+                    }
+                    return Self::error_type();
+                }
+                _ => {}
+            }
             if self.generics.rejected_parameter_methods.insert(m.span) {
                 let mut diagnostic = Diagnostic::new(
                     Severity::Error,

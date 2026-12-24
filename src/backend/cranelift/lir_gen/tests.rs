@@ -5309,6 +5309,7 @@ fn m26_representation_follows_the_whole_enum_not_the_variant() {
     infos.insert(
         "Color".to_string(),
         EnumInfo {
+            bounds: Vec::new(),
             name: "Color".into(),
             public: true,
             type_params: vec![],
@@ -5319,6 +5320,7 @@ fn m26_representation_follows_the_whole_enum_not_the_variant() {
     infos.insert(
         "Shape".to_string(),
         EnumInfo {
+            bounds: Vec::new(),
             name: "Shape".into(),
             public: true,
             type_params: vec![],

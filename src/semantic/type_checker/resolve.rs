@@ -6,6 +6,7 @@ use crate::parser::ast::ExprKind;
 use crate::semantic::ids::is_self_type_name;
 mod registration;
 
+use super::generics::GenericMethodCall;
 use crate::qualified_name::QualifiedName;
 use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +24,8 @@ struct StaticCall<'a> {
     class_name: &'a str,
     type_args: &'a [Type],
     method_name: &'a str,
+    /// Explicit type arguments of a generic method.
+    method_type_args: &'a [Type],
     args: &'a [CallArg],
     span: Span,
     method_span: Span,
@@ -148,6 +151,7 @@ fn imported_enum_info(
         },
         public: decl.public,
         type_params: decl.type_params.clone(),
+        bounds: crate::semantic::symbols::qualify_bounds(&decl.bounds, &decl.type_params, qualify),
         variants: variant_infos,
         declaration_span: decl.span,
     }
@@ -252,6 +256,22 @@ impl TypeChecker {
                             &param_map,
                         ),
                         declaration_span: m.declaration_span,
+                        type_params: m.type_params.clone(),
+                        bounds: m
+                            .bounds
+                            .iter()
+                            .map(|(parameter, bounds)| {
+                                (
+                                    parameter.clone(),
+                                    bounds
+                                        .iter()
+                                        .map(|t| {
+                                            crate::semantic::symbols::substitute_type(t, &param_map)
+                                        })
+                                        .collect(),
+                                )
+                            })
+                            .collect(),
                     },
                 )
             })
@@ -604,7 +624,13 @@ impl TypeChecker {
             // `Self` in a method called through the interface is the full
             // receiver instantiation (`Box<i64>`), not bare `Box`.
             let instantiated = Self::instantiate_interface(&iface, type_args, obj_ty);
-            return self.resolve_interface_method(&instantiated, call.id, method_name, args, span);
+            return self.resolve_interface_method(
+                &instantiated,
+                call.id,
+                (method_name, &call.type_args),
+                args,
+                span,
+            );
         }
         // An interface default's opaque receiver reaches its interface's
         // methods, whose `Self` stays the receiver.
@@ -621,7 +647,13 @@ impl TypeChecker {
             } else {
                 Self::instantiate_interface(&iface, &type_args, obj_ty)
             };
-            return self.resolve_interface_method(&iface, call.id, method_name, args, span);
+            return self.resolve_interface_method(
+                &iface,
+                call.id,
+                (method_name, &call.type_args),
+                args,
+                span,
+            );
         }
         let class_name = match obj_ty {
             Type::Named(n) => n.clone(),
@@ -676,7 +708,13 @@ impl TypeChecker {
             {
                 method.return_type = obj_ty.clone();
             }
-            return self.resolve_interface_method(&iface, call.id, method_name, args, span);
+            return self.resolve_interface_method(
+                &iface,
+                call.id,
+                (method_name, &call.type_args),
+                args,
+                span,
+            );
         }
         if self.symbols.lookup_class(&class_name).is_none() {
             self.push(
@@ -749,7 +787,13 @@ impl TypeChecker {
                 Type::Void
             }
             Some((owner, mi)) => {
-                self.request_class_method(&owner, method_name);
+                let generic = !mi.type_params.is_empty();
+                if !generic {
+                    if self.reject_method_type_args(method_name, &call.type_args, span) {
+                        return Self::error_type();
+                    }
+                    self.request_class_method(&owner, method_name);
+                }
                 self.record_typed_method_use(
                     method_name,
                     "method",
@@ -814,6 +858,20 @@ impl TypeChecker {
                     Self::method_arity_error(method_name, mi.params.len(), args.len(), span)
                 {
                     self.push(arity);
+                    if generic {
+                        return Self::error_type();
+                    }
+                }
+                if generic {
+                    let expected = self.local.expected_method_results.remove(&call.id);
+                    let mut generic_call = GenericMethodCall::class(
+                        &owner,
+                        method_name,
+                        &mi,
+                        (&call.type_args, args, call.id, span),
+                    );
+                    generic_call.context.expected = expected.as_ref();
+                    return self.check_generic_class_method_call(generic_call);
                 }
                 let checked = self.local.inferred_array_calls.remove(&call.id);
                 self.check_call_args_against_param_infos(&mi.param_infos, args, checked);
@@ -847,10 +905,11 @@ impl TypeChecker {
         &mut self,
         iface: &InterfaceInfo,
         call: ExprId,
-        method_name: &str,
+        method: (&str, &[Type]),
         args: &[CallArg],
         span: Span,
     ) -> Type {
+        let (method_name, type_args) = method;
         let Some(m) = iface.methods.get(method_name) else {
             let mut diag = Diagnostic::new(
                 Severity::Error,
@@ -880,6 +939,32 @@ impl TypeChecker {
             Some((&m.param_infos, &m.return_type)),
         );
         let arity = Self::method_arity_error(method_name, m.params.len(), args.len(), span);
+        if !m.type_params.is_empty() {
+            let expected = self.local.expected_method_results.remove(&call);
+            if let Some(arity) = arity {
+                self.push(arity);
+                return Self::error_type();
+            }
+            return self.check_generic_interface_method_call(GenericMethodCall {
+                owner: &iface.name,
+                method: method_name,
+                type_params: &m.type_params,
+                bounds: &m.bounds,
+                param_infos: &m.param_infos,
+                return_type: &m.return_type,
+                type_args,
+                args,
+                id: call,
+                span,
+                context: CallContext {
+                    expected: expected.as_ref(),
+                    ..CallContext::default()
+                },
+            });
+        }
+        if self.reject_method_type_args(method_name, type_args, span) {
+            return Self::error_type();
+        }
         for (idx, arg) in args.iter().enumerate() {
             // A `&`/`&mut` parameter is passed as a pointer, so an interface
             // call has to obey the same argument-mode rules as a direct call:
@@ -938,11 +1023,12 @@ impl TypeChecker {
         &mut self,
         class_name: &str,
         type_args: &[Type],
-        method_name: &str,
+        method: (&str, &[Type]),
         args: &[CallArg],
         spans: (ExprId, Span, Span),
         context: CallContext<'_>,
     ) -> Type {
+        let (method_name, method_type_args) = method;
         let (id, span, method_span) = spans;
         let references = self.analysis_symbols.references.len();
         let errors = self.error_generation;
@@ -951,6 +1037,7 @@ impl TypeChecker {
             class_name,
             type_args,
             method_name,
+            method_type_args,
             args,
             span,
             method_span,
@@ -1281,6 +1368,16 @@ impl TypeChecker {
                 return Self::error_type();
             }
         };
+        if !enum_info.bounds.is_empty()
+            && !self.check_type_argument_bounds(
+                &format!("enum `{}`", enum_info.name),
+                &enum_info.bounds,
+                &bindings,
+                span,
+            )
+        {
+            return Self::error_type();
+        }
         let type_args = enum_info
             .type_params
             .iter()
@@ -1705,7 +1802,13 @@ impl TypeChecker {
             self.push_unknown_static_method(call, &class);
             return Type::Void;
         };
-        self.request_class_method(&owner, method_name);
+        let generic = !mi.type_params.is_empty();
+        if !generic {
+            if self.reject_method_type_args(method_name, call.method_type_args, span) {
+                return Self::error_type();
+            }
+            self.request_class_method(&owner, method_name);
+        }
         self.record_typed_method_use(
             method_name,
             "method",
@@ -1745,6 +1848,25 @@ impl TypeChecker {
                 ),
                 span,
             );
+            if generic {
+                return Self::error_type();
+            }
+        }
+        if generic {
+            let mut generic_call = GenericMethodCall::class(
+                &owner,
+                method_name,
+                &mi,
+                (call.method_type_args, args, call.id, span),
+            );
+            generic_call.context = call.context;
+            // A static call on a generic class template is checked without
+            // a call context; its expected result arrives keyed by the call.
+            let expected = self.local.expected_method_results.remove(&call.id);
+            if generic_call.context.expected.is_none() {
+                generic_call.context.expected = expected.as_ref();
+            }
+            return self.check_generic_class_method_call(generic_call);
         }
         self.check_call_args_against_param_infos(&mi.param_infos, args, call.context.checked);
         self.check_spawn_captures(call.id, &mi.param_infos, args);
@@ -2270,6 +2392,38 @@ impl TypeChecker {
         };
         let variant = concrete.variants.iter().find(|v| v.name == variant_name)?;
         Some(variant.payload_types.clone())
+    }
+
+    /// The generic method that makes interface `name` bound-only: declared
+    /// by it or by an interface it transitively extends. Registration marks
+    /// the declaring interface; the walk covers inherited ones, whose
+    /// declarations may register later or arrive from another unit.
+    pub(super) fn bound_only_method(&self, name: &str) -> Option<(String, Span)> {
+        let info = self.symbols.lookup_interface(name)?;
+        if !info.bound_only && info.extends.is_empty() {
+            return None;
+        }
+        let mut stack = vec![name.to_string()];
+        let mut seen = HashSet::new();
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let Some(info) = self.symbols.lookup_interface(&name) else {
+                continue;
+            };
+            if info.bound_only
+                && let Some(method) = info.method_order.iter().find_map(|m| {
+                    info.methods
+                        .get(m.as_str())
+                        .filter(|m| !m.type_params.is_empty())
+                })
+            {
+                return Some((method.name.clone(), method.declaration_span));
+            }
+            stack.extend(info.extends.iter().cloned());
+        }
+        None
     }
 
     /// True when `child` is an interface that transitively extends interface

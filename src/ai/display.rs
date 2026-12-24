@@ -273,7 +273,31 @@ impl TypeNames {
             &symbol.details.type_params
         };
         if !params.is_empty() {
-            let binder = format!("<{}>", params.join(", "));
+            let bounds: &[(String, Vec<Type>)] = if symbol.details.type_params.is_empty() {
+                &[]
+            } else {
+                &symbol.details.bounds
+            };
+            let binder = format!(
+                "<{}>",
+                params
+                    .iter()
+                    .map(
+                        |param| match bounds.iter().find(|(name, _)| name == param) {
+                            Some((_, interfaces)) => format!(
+                                "{param}: {}",
+                                interfaces
+                                    .iter()
+                                    .map(|ty| self.render(ty, module))
+                                    .collect::<Vec<_>>()
+                                    .join(" + ")
+                            ),
+                            None => param.clone(),
+                        }
+                    )
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
             // A function-valued field or local is a value of the owner's
             // instantiation, not a generic declaration of its own.
             if matches!(ty, Type::Fn(..))

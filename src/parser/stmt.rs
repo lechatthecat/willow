@@ -186,6 +186,7 @@ impl Parser {
                                 chain_start: None,
                                 object,
                                 method: "$use_close".into(),
+                                type_args: Vec::new(),
                                 args: vec![],
                             }),
                         },

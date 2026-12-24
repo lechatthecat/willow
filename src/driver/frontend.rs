@@ -547,7 +547,7 @@ fn expand_templates(
     let has_generics = |p: &parser::ast::Program| {
         p.items.iter().any(|i| match i {
             parser::ast::Item::Function(f) => !f.type_params.is_empty(),
-            parser::ast::Item::Class(c) => !c.type_params.is_empty(),
+            parser::ast::Item::Class(c) => !c.type_params.is_empty() || c.has_generic_methods(),
             _ => false,
         })
     };
@@ -663,6 +663,9 @@ fn expand_templates(
                     }
                     parser::ast::Item::Class(c) if !c.type_params.is_empty() => {
                         registry.borrow_mut().intern_class(c);
+                    }
+                    parser::ast::Item::Class(c) if c.has_generic_methods() => {
+                        registry.borrow_mut().intern_generic_method_owner(c);
                     }
                     _ => {}
                 }
@@ -790,18 +793,18 @@ fn expand_templates(
             released_entry = Some(expanded);
         }
         let mut seen = std::collections::HashSet::new();
-        let mut instance_count = 0;
+        let mut budget = crate::semantic::type_checker::generics::InstanceBudget::default();
         while let Some(item) = pending.pop_front() {
             let (file, name, kind) = match &item.item {
                 parser::ast::Item::Function(f) => (f.span.file_id, f.name.clone(), 0u8),
                 parser::ast::Item::Class(c) => (
                     c.span.file_id,
-                    if item.method_only {
+                    if item.kind.is_method_fragment() {
                         QualifiedName::join(&c.name, &c.methods[0].name)
                     } else {
                         c.name.clone()
                     },
-                    if item.method_only { 3u8 } else { 1u8 },
+                    item.kind.tag(),
                 ),
                 parser::ast::Item::Interface(i) => (i.span.file_id, i.name.clone(), 2u8),
                 parser::ast::Item::Enum(_) => unreachable!(),
@@ -809,9 +812,8 @@ fn expand_templates(
             if !seen.insert((file, name, kind)) {
                 continue;
             }
-            instance_count += usize::from(kind != 3);
             anyhow::ensure!(
-                instance_count <= 4096,
+                budget.admit(item.kind),
                 "generic instantiation limit exceeded (possible polymorphic recursion)"
             );
             let checker = &mut checkers[owners[&file]];
@@ -1418,15 +1420,38 @@ pub(super) fn expand_prechecked_unit(
     }
     // A body evaluator sees concrete declarations after expansion. Preserve
     // the source spellings (including aliases) that require that earlier phase.
+    // Templates of methods with their own type parameters are stripped by
+    // expansion, so the retained concrete declarations cannot resolve a
+    // re-checked call of one. The unit records their names and the resident
+    // producer recomputes a body that names one (see `Templates::generic_methods`).
+    let mut generic_methods = Vec::new();
+    for item in &source.items {
+        match item {
+            parser::ast::Item::Class(c) => generic_methods.extend(
+                c.methods
+                    .iter()
+                    .filter(|m| !m.type_params.is_empty())
+                    .map(|m| m.name.clone()),
+            ),
+            parser::ast::Item::Interface(i) => generic_methods.extend(
+                i.methods
+                    .iter()
+                    .filter(|m| !m.type_params.is_empty())
+                    .map(|m| m.name.clone()),
+            ),
+            _ => {}
+        }
+    }
     if let Some(units) = &mut storage.templates
-        && (checker.generics.template_facts.is_some()
+        && (!generic_methods.is_empty()
+            || checker.generics.template_facts.is_some()
             || !checker.generics.functions.raw().is_empty()
             || !checker.generics.classes.raw().is_empty())
     {
-        units.insert(
-            unit.file_id(),
-            compiler_db::resident::Templates::capture(checker, unit.file_id(), &source.imports),
-        );
+        let mut templates =
+            compiler_db::resident::Templates::capture(checker, unit.file_id(), &source.imports);
+        templates.generic_methods = generic_methods;
+        units.insert(unit.file_id(), templates);
     }
     checker.expand_generics(&mut source, fresh_ids);
     storage.retain_expanded(unit.file_id(), &mut source)?;

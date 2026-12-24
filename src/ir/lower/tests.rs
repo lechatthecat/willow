@@ -311,6 +311,7 @@ fn operator_lowering_uses_heap_frames_on_success_and_error() {
                     module: None,
                     imports: vec![],
                     items: vec![Item::Function(FunctionDecl {
+                        bounds: Vec::new(),
                         requires: Vec::new(),
                         ensures: Vec::new(),
                         effect_contracts: Vec::new(),

@@ -40,6 +40,7 @@ fn representation_matrix_all_types_and_builtins() {
         enums.insert(
             name,
             EnumInfo {
+                bounds: Vec::new(),
                 name: name.into(),
                 public: true,
                 type_params: vec![],

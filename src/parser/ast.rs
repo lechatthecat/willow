@@ -335,6 +335,24 @@ pub enum Item {
     Interface(InterfaceDecl),
 }
 
+/// `T: Show + Eq` on a type parameter, written inline (`<T: Show + Eq>`) or in
+/// a declaration's `where` clause. Each listed type names an interface the
+/// type argument must implement; the generic body may call its methods on `T`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TypeBound {
+    pub parameter: String,
+    pub interfaces: Vec<Type>,
+    pub span: Span,
+}
+
+/// The interfaces `parameter` is bounded by, in declaration order.
+pub fn bounds_of<'a>(bounds: &'a [TypeBound], parameter: &str) -> &'a [Type] {
+    bounds
+        .iter()
+        .find(|bound| bound.parameter == parameter)
+        .map_or(&[], |bound| bound.interfaces.as_slice())
+}
+
 /// `interface Animal { fn speak(self) -> String; }`
 ///
 /// An interface is a named set of required instance methods with no bodies,
@@ -354,6 +372,9 @@ pub struct InterfaceDecl {
     /// Generic type parameter names in declaration order (`interface Foo<T, U>`).
     /// Empty for non-generic interfaces.
     pub type_params: Vec<String>,
+    /// Interface bounds on `type_params` (`interface Holder<T: Show>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounds: Vec<TypeBound>,
     /// Super-interfaces this interface extends (`interface B extends A`),
     /// inheriting their required methods. Names may be `::`
     /// qualified. v1 supports a single super-interface.
@@ -436,6 +457,13 @@ pub struct InterfaceMethodDecl {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effect_contracts: Vec<EffectContract>,
     pub name: String,
+    /// The method's own type parameters (`fn apply<U>(self, ...)`). An
+    /// interface declaring one is usable only as a generic bound.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<String>,
+    /// Interface bounds on `type_params`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounds: Vec<TypeBound>,
     pub params: Vec<Param>,
     pub is_static: bool,
     pub return_type: Type,
@@ -478,6 +506,9 @@ declaration! {
         pub abi_storage: Option<Type>,
         #[serde(default)]
         pub type_params: Vec<String>,
+        /// Interface bounds on `type_params` (`class SortedList<T: Comparable<T>>`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub bounds: Vec<TypeBound>,
         pub name: String,
         modifiers { public => PUBLIC, is_open => OPEN }
         pub base_class: Option<TypePath>,
@@ -488,6 +519,10 @@ declaration! {
         /// Original source prefix; desugaring appends inherited contracts. Only
         /// the source entries require import visibility at this declaration site.
         pub source_implements_len: usize,
+        /// Source spans of the written `implements` entries, parallel to the
+        /// first `source_implements_len` entries; empty for synthesized classes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub implements_spans: Vec<Span>,
         pub fields: Vec<FieldDecl>,
         pub methods: Vec<MethodDecl>,
         /// `init(self, ...)` constructors. MVP allows at most one.
@@ -498,6 +533,11 @@ declaration! {
 }
 
 impl ClassDecl {
+    /// Whether any method declares its own type parameters.
+    pub(crate) fn has_generic_methods(&self) -> bool {
+        self.methods.iter().any(|m| !m.type_params.is_empty())
+    }
+
     /// The receiver in this declaration's type-parameter scope.
     /// Concrete monomorphizations have no parameters and use their own name.
     pub(crate) fn receiver_type(&self) -> Type {
@@ -585,6 +625,13 @@ declaration! {
         pub array_body_optimization: ArrayBodyOptimization,
         /// A finite, declaration-checked domain for this method.
         pub constraint: Option<Box<MethodConstraint>>,
+        /// The method's own type parameters (`fn map<U>(self, ...)`). A method
+        /// with type parameters is a template: every call site instantiates it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub type_params: Vec<String>,
+        /// Interface bounds on `type_params`, inline or from the `where` clause.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub bounds: Vec<TypeBound>,
         pub name: String,
         modifiers {
             public => PUBLIC,
@@ -624,6 +671,9 @@ declaration! {
         pub effect_contracts: Vec<EffectContract>,
         #[serde(default)]
         pub type_params: Vec<String>,
+        /// Interface bounds on `type_params` (`fn max<T: Comparable<T>>`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub bounds: Vec<TypeBound>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub rust_bridge: Option<Box<crate::rust_bridge_ir::RustBridgeSymbol>>,
         pub name: String,
@@ -1439,6 +1489,9 @@ impl std::fmt::Display for MethodSpelling {
 pub struct MethodCallExpr {
     pub object: Expr,
     pub method: MethodSpelling,
+    /// Explicit method type arguments (`x.map<String>(f)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_args: Vec<Type>,
     pub args: Vec<CallArg>,
     /// Span of a leading `spawn` keyword: the call starts its callee
     /// as a task (`spawn f(args)`). `None` for an ordinary call.
@@ -1456,6 +1509,10 @@ pub struct StaticCallExpr {
     pub class: String,
     pub type_args: Vec<Type>,
     pub method: String,
+    /// Explicit type arguments of a generic method (`Box<i64>::pair<i64, String>(..)`);
+    /// `type_args` are the class's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method_type_args: Vec<Type>,
     pub args: Vec<CallArg>,
     /// Exact member token, even when qualifier or arguments use the same name.
     pub method_span: Span,
@@ -1552,6 +1609,9 @@ pub struct EnumDecl {
     pub public: bool,
     /// Generic type parameter names, e.g. `["T"]` for `Option<T>`.
     pub type_params: Vec<String>,
+    /// Interface bounds on `type_params` (`enum Tree<T: Show>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounds: Vec<TypeBound>,
     pub variants: Vec<EnumVariant>,
     pub span: Span,
 }

@@ -104,6 +104,14 @@ pub enum Intrinsic {
     StringTrim,
     StringRepeat,
     StringStartsWith,
+    /// `x.compare_to(y)` on an integer, `char`, `bool` or `f64` receiver:
+    /// `-1`, `0` or `1`, computed inline with the operand's own ordering
+    /// (signed or unsigned integer compare; ordered float compare, so a NaN
+    /// operand answers `0`, matching `<` and `>` both being false).
+    ScalarCompareTo,
+    /// `String.compare_to(other)`: the byte-wise ordering `<` uses, through
+    /// `willow_string_cmp`.
+    StringCompareTo,
 
     /// `Task<T>::cancel()` / `JoinHandle<T>::cancel()`.
     TaskCancel,
@@ -359,9 +367,9 @@ impl Intrinsic {
             StringSubstring => &INDICES,
             StringRepeat | StringByteAt => &INDICES[..1],
             StringReplace => &TEXT,
-            StringSplit | StringContains | StringFind | StringStartsWith | StringEndsWith => {
-                &TEXT[..1]
-            }
+            StringSplit | StringContains | StringFind | StringStartsWith | StringEndsWith
+            | StringCompareTo => &TEXT[..1],
+            ScalarCompareTo => std::slice::from_ref(receiver),
             I64WrappingAdd | I64WrappingSub | I64WrappingMul | I64CheckedAdd | I64CheckedSub
             | I64CheckedMul => std::slice::from_ref(receiver),
             _ => &[],
@@ -415,6 +423,8 @@ impl Intrinsic {
         Intrinsic::StringContains,
         Intrinsic::StringFind,
         Intrinsic::StringEndsWith,
+        Intrinsic::ScalarCompareTo,
+        Intrinsic::StringCompareTo,
         Intrinsic::StringReplace,
         Intrinsic::StringTrimStart,
         Intrinsic::StringTrimEnd,
@@ -536,6 +546,7 @@ impl Intrinsic {
             StringContains | MapContains | FrozenMapContains => &["contains"],
             StringFind => &["find"],
             StringEndsWith => &["ends_with"],
+            ScalarCompareTo | StringCompareTo => &["compare_to"],
             StringReplace => &["replace"],
             StringTrimStart => &["trim_start"],
             StringTrimEnd => &["trim_end"],
@@ -653,6 +664,8 @@ impl Intrinsic {
             | StringByteAt
             | StringContains
             | StringEndsWith
+            | ScalarCompareTo
+            | StringCompareTo
             | StringReplace
             | StringTrimStart
             | StringTrimEnd
@@ -725,6 +738,8 @@ impl Intrinsic {
             StringContains => &[rt::willow_string_contains],
             StringFind => &[rt::willow_string_find],
             StringEndsWith => &[rt::willow_string_ends_with],
+            ScalarCompareTo => &[],
+            StringCompareTo => &[rt::willow_string_cmp],
             StringReplace => &[rt::willow_string_replace],
             StringTrimStart => &[rt::willow_string_trim_start],
             StringTrimEnd => &[rt::willow_string_trim_end],
@@ -1129,6 +1144,7 @@ method_names! {
         CheckedMul => "checked_mul",
         CheckedNeg => "checked_neg",
         CheckedSub => "checked_sub",
+        CompareTo => "compare_to",
         Child => "child",
         Close => "close",
         CompareExchange => "compare_exchange",
@@ -1592,7 +1608,17 @@ fn intrinsic_contract<N: builtin_types::TypeName, S>(
             MethodName::Trim => StringTrim: (0, P::String),
             MethodName::Repeat => StringRepeat: (1, P::String),
             MethodName::StartsWith => StringStartsWith: (1, P::Bool),
+            MethodName::CompareTo => StringCompareTo: (1, P::Scalar(ScalarTarget::I64)),
         );
+    }
+    if name == MethodName::CompareTo
+        && (recv.scalar_layout().is_some() || matches!(recv, Type::Bool | Type::F64))
+    {
+        return Some(select(
+            ScalarCompareTo,
+            1,
+            SignatureReturn::Fixed(P::Scalar(ScalarTarget::I64)),
+        ));
     }
     if matches!(recv, Type::Char | Type::U64)
         && matches!(name, MethodName::ToString | MethodName::AbiDebug)

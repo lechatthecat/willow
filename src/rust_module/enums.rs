@@ -175,6 +175,7 @@ impl RecordInterfaces {
             name,
             public: true,
             type_params: vec![],
+            bounds: Vec::new(),
             variants,
             span: d.span(e.span()),
         }));

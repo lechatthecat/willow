@@ -838,6 +838,24 @@ impl TypeChecker {
             self.finish_checked_expr(expr, ty, generation)
         } else if checked {
             self.reuse_checked_type(expr.id())
+        } else if let Expr {
+            kind: ExprKind::MethodCall { .. } | ExprKind::StaticCall { .. },
+            id: call_id,
+            ..
+        } = expr
+        {
+            // A generic method takes the expected result as its inference
+            // context, as a generic function call does; the entry is keyed
+            // by this call, so nested calls never see it. A static call
+            // reaches here only on a generic class template (`Box<i64>::of`),
+            // which `check_expr` instantiates before resolving the method.
+            let call_id = call_id.to_owned();
+            self.local
+                .expected_method_results
+                .insert(call_id, expected.clone());
+            let ty = self.check_expr(expr);
+            self.local.expected_method_results.remove(&call_id);
+            ty
         } else {
             self.check_expr(expr)
         };

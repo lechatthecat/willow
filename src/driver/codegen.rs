@@ -417,6 +417,8 @@ impl ForeignBatch {
                         effect_contracts: method.effect_contracts.clone(),
                         array_body_optimization: crate::parser::ast::ArrayBodyOptimization::None,
                         constraint: None,
+                        type_params: method.type_params.clone(),
+                        bounds: method.bounds.clone(),
                         name: method.name.clone(),
                         modifiers: Modifiers::PUBLIC,
                         params: method.params.clone(),

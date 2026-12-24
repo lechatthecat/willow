@@ -2573,6 +2573,7 @@ impl UnitCodegenContext<'_> {
                 effect_contracts: Vec::new(),
                 return_type_span: None,
                 type_params: Vec::new(),
+                bounds: Vec::new(),
                 name: initializer_name.clone(),
                 modifiers: Default::default(),
                 params: Vec::new(),

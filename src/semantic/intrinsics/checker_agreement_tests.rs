@@ -555,6 +555,10 @@ fn p51_every_intrinsic_is_cross_checked() {
         ),
         (INTEGERS, 8),
         (
+            "fn f(x: i64, y: f64, s: String) { x.compare_to(1); y.compare_to(2.0); s.compare_to(\"a\"); }",
+            3,
+        ),
+        (
             "fn f(x: u8, y: i64) { x.to_i64(); y.wrapping_to_u8(); y.checked_to_u8(); }",
             3,
         ),

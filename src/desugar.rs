@@ -550,11 +550,16 @@ fn build_module_iface_index_with_imports(
                     .collect();
                 let bound: std::collections::HashSet<&str> =
                     i.type_params.iter().map(String::as_str).collect();
-                let qualify = |ty: &parser::ast::Type| {
+                // A method's own type parameters shadow module types, as the
+                // interface's do.
+                let qualify = |ty: &parser::ast::Type, own: &[String]| {
                     ty.map_names(|name| {
                         #[cfg(test)]
                         PROVIDER_SIGNATURE_NAMES.with(|count| count.set(count.get() + 1));
-                        if is_self_type_name(name) || bound.contains(name.as_str()) {
+                        if is_self_type_name(name)
+                            || bound.contains(name.as_str())
+                            || own.contains(name)
+                        {
                             name.clone()
                         } else if local.contains(name.as_str()) && !parser::tuples::is_tuple(name) {
                             QualifiedName::join(m.registration_name(), name)
@@ -565,9 +570,15 @@ fn build_module_iface_index_with_imports(
                 };
                 let mut methods = i.methods.clone();
                 for method in &mut methods {
-                    method.return_type = qualify(&method.return_type);
+                    let own = method.type_params.clone();
+                    method.return_type = qualify(&method.return_type, &own);
                     for param in &mut method.params {
-                        param.ty = qualify(&param.ty);
+                        param.ty = qualify(&param.ty, &own);
+                    }
+                    for bound in &mut method.bounds {
+                        for ty in &mut bound.interfaces {
+                            *ty = qualify(ty, &own);
+                        }
                     }
                 }
                 index.insert(qualified, (supers, methods));
@@ -1036,6 +1047,80 @@ fn build_module_class_shapes_with_imports(
     out
 }
 
+/// The interfaces, own (bare) and imported (qualified), that declare a
+/// generic method.
+fn generic_method_interfaces(
+    program: &parser::ast::Program,
+    external_ifaces: &IfaceIndex,
+) -> std::collections::HashSet<String> {
+    let mut generic: std::collections::HashSet<String> = external_ifaces
+        .iter()
+        .filter(|(_, (_, methods))| methods.iter().any(|m| !m.type_params.is_empty()))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for item in &program.items {
+        if let parser::ast::Item::Interface(i) = item
+            && i.methods.iter().any(|m| !m.type_params.is_empty())
+        {
+            generic.insert(i.name.clone());
+        }
+    }
+    generic
+}
+
+/// Whether `name` declares or inherits a generic method. Memoized, so all
+/// queries together walk the interface graph once: O(interfaces + extends
+/// edges).
+fn bound_only_interface(
+    name: &str,
+    supers: &IfaceIndex,
+    generic: &std::collections::HashSet<String>,
+    memo: &mut std::collections::HashMap<String, bool>,
+) -> bool {
+    if let Some(&known) = memo.get(name) {
+        return known;
+    }
+    // Provisional `false` ends a walk around an `extends` cycle.
+    memo.insert(name.to_string(), false);
+    let result = generic.contains(name)
+        || supers.get(name).is_some_and(|(parents, _)| {
+            parents
+                .iter()
+                .any(|parent| bound_only_interface(parent, supers, generic, memo))
+        });
+    memo.insert(name.to_string(), result);
+    result
+}
+
+/// Whether an ancestor class of `class` implements an interface of the family
+/// of `iface` (the interface itself or one related to it by `extends`).
+fn ancestor_implements_family(
+    shapes: &std::collections::HashMap<String, ClassShape>,
+    class: &str,
+    iface: &str,
+    related: &dyn Fn(&str, &str) -> bool,
+) -> bool {
+    use parser::ast::Type;
+    let mut seen = std::collections::HashSet::new();
+    let mut current = shapes.get(class).and_then(|s| s.base.clone());
+    while let Some(name) = current {
+        if !seen.insert(name.clone()) {
+            return false;
+        }
+        let Some(shape) = shapes.get(&name) else {
+            return false;
+        };
+        if shape.implements.iter().any(|t| match t {
+            Type::Named(n) | Type::Generic(n, _) => related(n, iface),
+            _ => false,
+        }) {
+            return true;
+        }
+        current = shape.base.clone();
+    }
+    false
+}
+
 /// Inject default interface methods: for each
 /// class, for each interface it implements that defines a method with a default
 /// body, if the class does not already declare a method of that name, synthesize
@@ -1098,6 +1183,11 @@ fn inject_default_interface_methods(
             supers_index.insert(i.name.clone(), (i.extends.clone(), Vec::new()));
         }
     }
+    // Interfaces with a generic method, declared or inherited, are
+    // bound-only: their defaults are checked per receiving class.
+    let generic_ifaces = generic_method_interfaces(program, external_ifaces);
+    let mut bound_only_memo: HashMap<String, bool> = HashMap::new();
+
     let related = |a: &str, b: &str| -> bool {
         if a == b {
             return true;
@@ -1193,6 +1283,12 @@ fn inject_default_interface_methods(
                 subst.insert(p.clone(), a.clone());
             }
             subst.insert("Self".to_string(), class.receiver_type());
+            let iface_bound_only = bound_only_interface(
+                iface_name,
+                &supers_index,
+                &generic_ifaces,
+                &mut bound_only_memo,
+            );
             for dm in methods {
                 // The class explicitly overrides this default: nothing to inject.
                 if overridden.contains(&dm.name) {
@@ -1200,6 +1296,16 @@ fn inject_default_interface_methods(
                 }
                 // A base class already ends up with this method: inherit it.
                 if ancestor_provides(&class.name, iface_ty, &dm.name) {
+                    continue;
+                }
+                // A generic default is a statically dispatched, final method:
+                // a base that implements the same interface family already
+                // has it, and this class inherits it. Conformance checking
+                // reports an inherited copy that does not fit this class's
+                // instantiation.
+                if !dm.type_params.is_empty()
+                    && ancestor_implements_family(&shapes, &class.name, iface_name, &related)
+                {
                     continue;
                 }
                 let Some(body) = &dm.default_body else {
@@ -1244,6 +1350,19 @@ fn inject_default_interface_methods(
                         effect_contracts: dm.effect_contracts.clone(),
                         array_body_optimization: crate::parser::ast::ArrayBodyOptimization::None,
                         constraint: None,
+                        type_params: dm.type_params.clone(),
+                        bounds: dm
+                            .bounds
+                            .iter()
+                            .map(|bound| crate::parser::ast::TypeBound {
+                                interfaces: bound
+                                    .interfaces
+                                    .iter()
+                                    .map(|ty| subst_iface_type(ty, &subst))
+                                    .collect(),
+                                ..bound.clone()
+                            })
+                            .collect(),
                         name: dm.name.clone(),
                         modifiers: Modifiers::PUBLIC,
                         params,
@@ -1251,7 +1370,7 @@ fn inject_default_interface_methods(
                         return_type: subst_iface_type(&dm.return_type, &subst),
                         body: body.clone(),
                         span: dm.span,
-                        is_default_injected: type_params.is_empty(),
+                        is_default_injected: type_params.is_empty() && !iface_bound_only,
                         is_interface_default: true,
                     },
                 ));
@@ -1508,6 +1627,8 @@ mod tests {
                         vec![parser::ast::InterfaceMethodDecl {
                             effect_contracts: Vec::new(),
                             name: "answer".into(),
+                            type_params: Vec::new(),
+                            bounds: Vec::new(),
                             params: vec![],
                             is_static: false,
                             return_type: Type::I64,

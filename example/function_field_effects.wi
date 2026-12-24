@@ -1,4 +1,4 @@
-// Function fields keep their checked comparator bounds through generic methods.
+// Function fields keep their checked comparator bounds through methods of a generic class.
 // Query Heap::push and heap_sort with `willow effects ... --source`.
 // Expected output: 1, 2, 3 (one per line).
 import std::collections::Array;

@@ -1,0 +1,57 @@
+// Methods with their own type parameters. Each call compiles to a copy for
+// its concrete types, like a generic function.
+import std::collections::Array;
+
+class Box<T> {
+    pub value: T;
+    pub init(self, value: T) { self.value = value; }
+
+    // Combines the class parameter `T` with the method parameter `U`.
+    pub fn map<U>(self, f: fn(T) -> U) -> Box<U> { new Box(f(self.value)) }
+
+    pub fn label<U>(self, u: U) -> String where U: Display {
+        "<" + u.to_string() + ">"
+    }
+
+    pub static fn of<U>(u: U) -> Box<U> { new Box(u) }
+}
+
+open class Base {
+    pub init(self) {}
+    pub fn repeat<U>(self, u: U, n: i64) -> Array<U> {
+        let mut out = [u];
+        let mut i = 1;
+        while i < n { out.push(u); i += 1; }
+        out
+    }
+}
+class Derived extends Base {
+    pub init(self) { super.init(); }
+}
+
+// An interface whose method declares its own type parameters is used only as a bound.
+interface Mapper {
+    fn apply<U>(self, f: fn(i64) -> U) -> U;
+    fn twice<U>(self, f: fn(i64) -> U) -> Array<U> { [self.apply(f), self.apply(f)] }
+}
+class Cell implements Mapper {
+    pub v: i64;
+    pub init(self, v: i64) { self.v = v; }
+    pub fn apply<U>(self, f: fn(i64) -> U) -> U { f(self.v) }
+}
+fn total<M: Mapper>(m: M) -> i64 {
+    let parts = m.twice(|x| x * 10);
+    parts[0] + parts[1]
+}
+
+fn main() {
+    let b = new Box(21);
+    println(b.map(|x| x * 2).value);
+    println(b.map<f64>(|x| 0.5).value);
+    println(b.map(|x| "n" + x.to_string()).value);
+    println(b.label(true));
+    println(Box<i64>::of("static").value);
+    println(new Derived().repeat("ab", 3).len());
+    println(total(new Cell(4)));
+    println(new Cell(7).apply(|x| x > 5));
+}

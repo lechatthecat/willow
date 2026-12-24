@@ -42,6 +42,7 @@ impl TypeChecker {
                 self.validate_type(payload, variant.declaration_span);
             }
         }
+        self.validate_declared_bounds(&decl.bounds);
         self.local.declared_type_params = outer;
     }
 
@@ -64,15 +65,46 @@ impl TypeChecker {
                     .chain(std::iter::once("Self".into()))
                     .collect(),
             );
+            // Source declarations of generic methods, for their bounds.
+            let generic_sources: HashMap<&str, &crate::parser::ast::InterfaceMethodDecl> = decl
+                .methods
+                .iter()
+                .filter(|source| !source.type_params.is_empty())
+                .map(|source| (source.name.as_str(), source))
+                .collect();
             for name in &info.method_order {
                 let Some(m) = info.methods.get(name) else {
                     continue;
                 };
+                if !m.type_params.is_empty() {
+                    self.report_shadowing_method_type_params(
+                        name,
+                        &m.type_params,
+                        m.declaration_span,
+                    );
+                }
+                let method_scope = (!m.type_params.is_empty()).then(|| {
+                    let declared = self
+                        .local
+                        .declared_type_params
+                        .iter()
+                        .chain(&m.type_params)
+                        .cloned()
+                        .collect();
+                    self.enter_type_parameters(declared)
+                });
                 self.validate_type(&m.return_type, m.declaration_span);
                 for param in &m.param_infos {
                     self.validate_type(&param.ty, param.span);
                 }
+                if let Some(outer) = method_scope {
+                    if let Some(source) = generic_sources.get(name.as_str()) {
+                        self.validate_declared_bounds(&source.bounds);
+                    }
+                    self.local.declared_type_params = outer;
+                }
             }
+            self.validate_declared_bounds(&decl.bounds);
             self.local.declared_type_params = outer;
         }
         // Each super-interface must exist and be an interface.
@@ -163,7 +195,14 @@ impl TypeChecker {
     ) {
         if let Some(body) = &m.default_body {
             let start = self.errors.len();
+            // A generic default is a template: its own parameters stay
+            // opaque, and each receiving class checks its copy per call.
+            let template = (!m.type_params.is_empty())
+                .then(|| self.enter_method_template(&m.type_params, &m.bounds));
             self.query_body(body.id, m, |checker| checker.check_default_body(m, decl));
+            if let Some(scope) = template {
+                self.leave_method_template(scope);
+            }
             crate::diagnostics::checking::Stage::body(
                 &mut self.errors[start..],
                 m.span,
@@ -335,6 +374,15 @@ impl TypeChecker {
         instantiated: impl Fn(&str) -> bool,
     ) {
         for m in &c.methods {
+            // A generic method is a template: its body is checked abstractly
+            // with the class's template, or by the owner's template pass for
+            // a non-generic class, and per call as a concrete copy.
+            if !m.type_params.is_empty() {
+                if self.generics.abstract_check {
+                    self.check_generic_method_template(m, c, &receiver_ty);
+                }
+                continue;
+            }
             if self.generics.abstract_check && m.constraint.is_some() {
                 self.check_constrained_method(m, c);
                 continue;
@@ -1351,6 +1399,8 @@ impl TypeChecker {
     pub(super) fn check_class_implements(&mut self, c: &ClassDecl, receiver_ty: &Type) {
         let mut seen: HashSet<String> = HashSet::new();
         for (index, written) in c.implements.iter().enumerate() {
+            // Inherited contracts appended by desugaring keep the class span.
+            let written_span = c.implements_spans.get(index).copied().unwrap_or(c.span);
             if index < c.source_implements_len {
                 self.check_source_type_access(written, c.span);
             }
@@ -1394,6 +1444,7 @@ impl TypeChecker {
                 );
                 continue;
             }
+            self.check_declared_type_bounds(&iface_name, &type_args, written_span);
 
             // A class may implement a given interface instantiation at most once,
             // keyed by the FULL instantiated type (name + type arguments). Two
@@ -1493,7 +1544,7 @@ impl TypeChecker {
             if let Some((owner, _)) = &found {
                 self.request_class_method(owner, req_name);
             }
-            let Some((owner, method)) = found else {
+            let Some((owner, mut method)) = found else {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
@@ -1559,6 +1610,10 @@ impl TypeChecker {
                 );
             }
 
+            if !self.conform_generic_requirement(&mut method, req, &iface.name) {
+                continue;
+            }
+
             // Parameter count, types AND modes must match exactly (no variance
             // in MVP). The mode matters as much as the type: a `&mut i64`
             // parameter arrives as a POINTER, so a value-parameter method
@@ -1580,6 +1635,46 @@ impl TypeChecker {
                     .iter()
                     .zip(&req.param_infos)
                     .all(|(a, b)| param_modes_match(&a.mode, &b.mode));
+            // A proven shareable function result may satisfy an ordinary
+            // function result, but the converse cannot supply that guarantee.
+            let actual_return_type = method_call_return_type(&method);
+            let return_matches = self.same_return_contract(&req.return_type, &actual_return_type);
+            // An inherited generic method is final and statically dispatched:
+            // a subclass taking another instantiation of the interface cannot
+            // replace it, so the mismatch is reported as that, once.
+            if (!params_match || !return_matches)
+                && !method.type_params.is_empty()
+                && owner != c.name
+            {
+                let mut diagnostic = Diagnostic::new(
+                    Severity::Error,
+                    ErrorCode::E0701,
+                    format!(
+                        "class `{}` cannot implement interface `{}`: inherited method `{req_name}` (from `{owner}`) declares its own type parameters, does not match it and cannot be overridden",
+                        c.name, iface.name
+                    ),
+                )
+                .with_label(Label::primary(c.span, "implements the interface here"));
+                // An inherited interface default is declared at the requirement.
+                if method.declaration_span != req.declaration_span {
+                    diagnostic = diagnostic.with_label(Label::secondary(
+                        method.declaration_span,
+                        "inherited method with its own type parameters",
+                    ));
+                }
+                self.push(
+                    diagnostic
+                        .with_label(Label::secondary(
+                            req.declaration_span,
+                            "required by this interface method",
+                        ))
+                        .with_help(format!(
+                        "methods with their own type parameters are statically dispatched; implement `{}` on a class that does not inherit `{owner}`",
+                        iface.name
+                    )),
+                );
+                continue;
+            }
             if !params_match {
                 self.push(
                     Diagnostic::new(
@@ -1618,10 +1713,7 @@ impl TypeChecker {
                 );
             }
 
-            // A proven shareable function result may satisfy an ordinary
-            // function result, but the converse cannot supply that guarantee.
-            let actual_return_type = method_call_return_type(&method);
-            if !self.same_return_contract(&req.return_type, &actual_return_type) {
+            if !return_matches {
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
@@ -1645,6 +1737,115 @@ impl TypeChecker {
                 );
             }
         }
+    }
+
+    /// A generic requirement is met by a method with as many type
+    /// parameters: rename the method's binders positionally to the
+    /// requirement's, so the ordinary signature comparison that follows is
+    /// alpha-equivalence, and require every bound of the method to be
+    /// promised by the requirement's bounds on the same parameter (a weaker
+    /// or equal implementation conforms). `false` after reporting a
+    /// mismatch, which ends the check of this requirement.
+    fn conform_generic_requirement(
+        &mut self,
+        method: &mut MethodInfo,
+        req: &crate::semantic::symbols::InterfaceMethodInfo,
+        iface: &str,
+    ) -> bool {
+        if method.type_params.is_empty() && req.type_params.is_empty() {
+            return true;
+        }
+        if method.type_params.len() != req.type_params.len() {
+            self.push(
+                Diagnostic::new(
+                    Severity::Error,
+                    ErrorCode::E0201,
+                    format!(
+                        "method `{}` declares {} type parameter(s), but interface `{iface}` requires {}",
+                        req.name,
+                        method.type_params.len(),
+                        req.type_params.len()
+                    ),
+                )
+                .with_label(Label::primary(
+                    method.declaration_span,
+                    "type parameter count differs",
+                ))
+                .with_label(Label::secondary(
+                    req.declaration_span,
+                    "required by this interface method",
+                ))
+                .with_note(
+                    "a generic requirement is met only by a method with the same number of type parameters",
+                ),
+            );
+            return false;
+        }
+        let renaming: HashMap<String, Type> = method
+            .type_params
+            .iter()
+            .zip(&req.type_params)
+            .map(|(own, required)| (own.clone(), Type::Named(required.clone())))
+            .collect();
+        let rename = |ty: &Type| crate::semantic::generic_inference::substitute(ty, &renaming);
+        for ty in &mut method.params {
+            *ty = rename(ty);
+        }
+        for param in &mut method.param_infos {
+            param.ty = rename(&param.ty);
+        }
+        method.return_type = rename(&method.return_type);
+        let required_bounds = |parameter: &str| {
+            req.bounds
+                .iter()
+                .find(|(name, _)| name == parameter)
+                .map_or(&[][..], |(_, bounds)| bounds.as_slice())
+        };
+        for (own, bounds) in &method.bounds {
+            let Some(index) = method.type_params.iter().position(|p| p == own) else {
+                continue;
+            };
+            let parameter = &req.type_params[index];
+            let promised = required_bounds(parameter);
+            for bound in bounds {
+                let bound = rename(bound);
+                let met = promised.iter().any(|have| {
+                    self.same_type_identity(have, &bound)
+                        || match (have, &bound) {
+                            (Type::Named(child), Type::Named(parent)) => {
+                                self.interface_extends(child, parent)
+                            }
+                            _ => false,
+                        }
+                });
+                if !met {
+                    self.push(
+                        Diagnostic::new(
+                            Severity::Error,
+                            ErrorCode::E0201,
+                            format!(
+                                "method `{}` requires `{parameter}: {}`, which interface `{iface}` does not promise",
+                                req.name,
+                                self.diagnostic_type_name(&bound)
+                            ),
+                        )
+                        .with_label(Label::primary(
+                            method.declaration_span,
+                            "bound is stronger than the requirement's",
+                        ))
+                        .with_label(Label::secondary(
+                            req.declaration_span,
+                            "required by this interface method",
+                        ))
+                        .with_help(
+                            "an implementation may only drop bounds; add the bound to the interface method or remove it here",
+                        ),
+                    );
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// E0423 for the class `extends` cycle `cycle` found on `c`'s base chain.
@@ -1711,6 +1912,24 @@ impl TypeChecker {
     }
 
     pub(super) fn check_class_inheritance(&mut self, c: &ClassDecl) {
+        for method in &c.methods {
+            if !method.type_params.is_empty() && method.is_open() {
+                self.push(
+                    Diagnostic::new(
+                        Severity::Error,
+                        ErrorCode::E0701,
+                        format!(
+                            "method `{}` declares its own type parameters and cannot be `open`; such methods are statically dispatched",
+                            method.name
+                        ),
+                    )
+                    .with_label(Label::primary(method.span, "method with type parameters declared `open`"))
+                    .with_help(
+                        "make the method non-generic or move the varying type to the class",
+                    ),
+                );
+            }
+        }
         let Some(base_name) = c.base_class.as_ref().map(type_path_name) else {
             for method in &c.methods {
                 if method.is_override() {
@@ -1845,6 +2064,50 @@ impl TypeChecker {
                 continue;
             }
             let inherited = self.lookup_method_in_ancestors(&base_name, &method.name);
+            if !method.is_interface_default
+                && let Some((owner, base_method)) = &inherited
+                && !base_method.type_params.is_empty()
+            {
+                // An inherited generic method is final: statically dispatched,
+                // so no subclass method may take its name.
+                self.push(
+                    Diagnostic::new(
+                        Severity::Error,
+                        ErrorCode::E0701,
+                        format!(
+                            "method `{}` would hide method `{owner}::{}`, which declares its own type parameters",
+                            method.name, method.name
+                        ),
+                    )
+                    .with_label(Label::primary(
+                        method.span,
+                        "hides an inherited method with its own type parameters",
+                    ))
+                    .with_label(Label::secondary(
+                        base_method.declaration_span,
+                        "method with type parameters defined here",
+                    ))
+                    .with_help("methods with their own type parameters are statically dispatched; use a different name"),
+                );
+                continue;
+            }
+            if !method.type_params.is_empty() && method.is_override() {
+                self.push(
+                    Diagnostic::new(
+                        Severity::Error,
+                        ErrorCode::E0701,
+                        format!(
+                            "method `{}` declares its own type parameters and cannot override; such methods are statically dispatched",
+                            method.name
+                        ),
+                    )
+                    .with_label(Label::primary(method.span, "method with type parameters declared `override`"))
+                    .with_help(
+                        "make the method non-generic or move the varying type to the class",
+                    ),
+                );
+                continue;
+            }
             match (method.is_override(), inherited) {
                 (false, Some((owner, _))) => {
                     self.push(

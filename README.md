@@ -511,6 +511,17 @@ CPU-bound loop can't starve the others. More in the
 [language reference](guide/language.md) and the
 [runnable examples](example/README.md).
 
+Generic code names the interfaces it needs, and each call is checked and
+compiled for its concrete type:
+
+```willow
+fn max<T: Comparable<T>>(a: T, b: T) -> T {
+    if a.compare_to(b) >= 0 { return a; }
+    return b;
+}
+// max(3, 9), max("pear", "fig"), or a class that implements Comparable
+```
+
 ## Try Willow
 
 Download a [prebuilt release](https://github.com/lechatthecat/willow/releases/latest)

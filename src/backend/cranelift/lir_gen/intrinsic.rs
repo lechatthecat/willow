@@ -228,6 +228,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             | StringContains
             | StringStartsWith
             | StringEndsWith
+            | ScalarCompareTo
+            | StringCompareTo
             | F64ToString
             | BoolToString => {
                 self.emit_scalar_intrinsic(intrinsic, receiver, receiver_ty, args, result)
@@ -607,11 +609,48 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 let value = self.emit_value_runtime_call(symbol, &[receiver, args[0]]);
                 self.builder.ins().ireduce(types::I8, value)
             }
-
+            // Neither operand is retained across the call, and the runtime
+            // comparison does not allocate, like the predicates above.
+            StringCompareTo => {
+                self.emit_value_runtime_call(rt::willow_string_cmp, &[receiver, args[0]])
+            }
+            ScalarCompareTo => self.emit_scalar_compare_to(receiver, receiver_ty, args[0]),
             F64ToString => self.emit_value_runtime_call(rt::willow_f64_to_string, &[receiver]),
             BoolToString => self.emit_value_runtime_call(rt::willow_bool_to_string, &[receiver]),
             _ => unreachable!("scalar intrinsic dispatch"),
         }
+    }
+
+    /// `(a > b) - (a < b)` with the receiver type's own ordering: two
+    /// compares, two extends and a subtract, no branch and no call.
+    fn emit_scalar_compare_to(
+        &mut self,
+        lhs: cranelift_codegen::ir::Value,
+        receiver_ty: &Type,
+        rhs: cranelift_codegen::ir::Value,
+    ) -> cranelift_codegen::ir::Value {
+        let (greater, less) = if *receiver_ty == Type::F64 {
+            (
+                self.builder.ins().fcmp(FloatCC::GreaterThan, lhs, rhs),
+                self.builder.ins().fcmp(FloatCC::LessThan, lhs, rhs),
+            )
+        } else {
+            let signed = receiver_ty
+                .scalar_layout()
+                .is_some_and(|layout| layout.signed);
+            let (gt, lt) = if signed {
+                (IntCC::SignedGreaterThan, IntCC::SignedLessThan)
+            } else {
+                (IntCC::UnsignedGreaterThan, IntCC::UnsignedLessThan)
+            };
+            (
+                self.builder.ins().icmp(gt, lhs, rhs),
+                self.builder.ins().icmp(lt, lhs, rhs),
+            )
+        };
+        let greater = self.builder.ins().uextend(types::I64, greater);
+        let less = self.builder.ins().uextend(types::I64, less);
+        self.builder.ins().isub(greater, less)
     }
 
     /// Resolved enum combinators consume already-evaluated, typed operands.

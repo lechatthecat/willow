@@ -3,6 +3,9 @@
 use crate::parser::ast::ExprKind;
 mod calls;
 mod classes;
+mod methods;
+pub(super) use methods::GenericMethodCall;
+use methods::METHOD_RENAME;
 
 use super::precheck_journal::{JournalContext, Map, Set};
 use super::*;
@@ -28,6 +31,10 @@ struct DeferredClass {
     template: String,
     shell: ClassDecl,
     bindings: HashMap<String, Type>,
+    /// A non-generic class that owns generic methods: only those methods are
+    /// templates, and its ordinary methods are already in its program.
+    #[serde(default)]
+    generic_methods_only: bool,
 }
 
 /// One owned template per source declaration across every checker in a build.
@@ -174,6 +181,39 @@ impl TemplateRegistry {
             .or_insert_with(|| Rc::new(declaration.clone()));
     }
 
+    /// Retain the generic methods of a non-generic class, with the shell their
+    /// copies are checked in. A generic class retains them with
+    /// [`Self::intern_class`].
+    pub(crate) fn intern_generic_method_owner(&mut self, declaration: &ClassDecl) {
+        let key = (declaration.span.file_id, declaration.name.clone());
+        if self.deferred_classes.contains_key(&key) {
+            return;
+        }
+        for method in declaration
+            .methods
+            .iter()
+            .filter(|m| !m.type_params.is_empty())
+        {
+            self.method_templates.insert(
+                (
+                    declaration.span.file_id,
+                    declaration.name.clone(),
+                    method.name.clone(),
+                ),
+                Rc::new(method.clone()),
+            );
+        }
+        self.deferred_classes.insert(
+            key,
+            Rc::new(DeferredClass {
+                template: declaration.name.clone(),
+                shell: class_shell(declaration),
+                bindings: HashMap::new(),
+                generic_methods_only: true,
+            }),
+        );
+    }
+
     pub(crate) fn intern_class(&mut self, declaration: &ClassDecl) -> Rc<ClassDecl> {
         let key = (declaration.span.file_id, declaration.name.clone());
         if let Some(template) = self.classes.get(&key) {
@@ -199,6 +239,26 @@ impl TemplateRegistry {
                 Rc::new(declaration.clone())
             })
             .clone()
+    }
+}
+
+/// The receiver and owner identity of `class`, without fields, members or
+/// interfaces: what one queued method fragment is checked in.
+pub(super) fn class_shell(class: &ClassDecl) -> ClassDecl {
+    ClassDecl {
+        abi_storage: class.abi_storage.clone(),
+        type_params: Vec::new(),
+        bounds: Vec::new(),
+        name: class.name.clone(),
+        modifiers: class.modifiers,
+        base_class: None,
+        implements: Vec::new(),
+        source_implements_len: 0,
+        implements_spans: Vec::new(),
+        fields: Vec::new(),
+        methods: Vec::new(),
+        constructors: Vec::new(),
+        span: class.span,
     }
 }
 
@@ -319,9 +379,23 @@ pub(crate) struct Generics {
     pub abstract_check: bool,
     /// Opaque parameters of the template currently being validated.
     pub parameter_names: HashSet<String>,
+    /// A generic method's own type parameters while its signature is
+    /// normalized: a generic class applied to one of them (`Box<U>`) stays a
+    /// written type until a call binds `U`.
+    pub method_params: Vec<String>,
+    /// Interface bounds of those parameters (`T: Comparable<T>`), normalized
+    /// in the template's scope. A method call on a bounded parameter resolves
+    /// against these interfaces; a nested generic use is satisfied by them.
+    pub parameter_bounds: HashMap<String, Vec<Type>>,
     /// Source calls rejected on an opaque declaration parameter. Concrete
     /// checking reuses the rejection instead of exposing specialization types.
     pub rejected_parameter_methods: Set<Span>,
+    /// Bound obligations at sites of a template body, discharged once by its
+    /// abstract check: the parameter's own bounds imply them for every
+    /// instance, so concrete checking reuses the outcome at the same span.
+    pub abstract_bound_sites: Set<Span>,
+    /// The subset of `abstract_bound_sites` whose abstract check failed.
+    pub rejected_bound_sites: Set<Span>,
     pub source_symbols: crate::semantic::analysis_symbols::Facts,
     pub functions: Map<String, std::rc::Rc<FunctionDecl>>,
     pub classes: Map<String, std::rc::Rc<ClassDecl>>,
@@ -343,6 +417,11 @@ pub(crate) struct Generics {
     /// by the default at that method index of the instance checked in that
     /// unit.
     pub default_copies: Map<String, HashMap<String, (Rc<InterfaceDecl>, usize)>>,
+    /// Signatures of generic method instances by owner instance and copy
+    /// name: the declaring file, local class name, copy name and substituted
+    /// method, so expansion can add each copy to that class's nominal
+    /// snapshots.
+    pub method_copies: Map<String, (crate::diagnostics::FileId, String, String, MethodInfo)>,
 }
 impl Default for Generics {
     fn default() -> Self {
@@ -382,7 +461,11 @@ impl Generics {
             registry: Rc::new(RefCell::new(TemplateRegistry::new(context))),
             abstract_check: Default::default(),
             parameter_names: Default::default(),
+            method_params: Default::default(),
+            parameter_bounds: Default::default(),
             rejected_parameter_methods: Set::new("generic.rejected_parameter_methods", context),
+            abstract_bound_sites: Set::new("generic.abstract_bound_sites", context),
+            rejected_bound_sites: Set::new("generic.rejected_bound_sites", context),
             source_symbols: Default::default(),
             functions: Map::new("generic.functions", context),
             classes: Map::new("generic.classes", context),
@@ -398,6 +481,7 @@ impl Generics {
             class_paths: Map::new("generic.class_paths", context),
             objects: Map::new("generic.objects", context),
             default_copies: Map::new("generic.default_copies", context),
+            method_copies: Map::new("generic.method_copies", context),
         }
     }
 }
@@ -464,10 +548,62 @@ mod template_registry_tests;
 pub(crate) struct Instantiation {
     pub item: Item,
     pub classes: ImportedTypes,
-    /// A class item containing one requested method, without a declaration
-    /// header. Its class signature is registered by an earlier queue item.
     #[serde(default)]
-    pub method_only: bool,
+    pub kind: InstanceKind,
+}
+
+/// What a queued instantiation produces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum InstanceKind {
+    #[default]
+    Function,
+    /// A class signature, fields and constructors; its methods follow as
+    /// [`InstanceKind::MethodBody`] fragments when used.
+    Class,
+    Interface,
+    /// A class item containing one requested method of a class instance,
+    /// without a declaration header. Its class signature is registered by an
+    /// earlier queue item.
+    MethodBody,
+    /// One copy of a generic method for concrete method type arguments,
+    /// shaped like [`InstanceKind::MethodBody`]: the owner's shell plus the
+    /// method under its mangled name.
+    GenericMethod,
+}
+
+impl InstanceKind {
+    /// A shell class carrying exactly one method.
+    pub(crate) fn is_method_fragment(self) -> bool {
+        matches!(self, Self::MethodBody | Self::GenericMethod)
+    }
+
+    /// Deduplication tag shared by every build loop.
+    pub(crate) fn tag(self) -> u8 {
+        match self {
+            Self::Function => 0,
+            Self::Class => 1,
+            Self::Interface => 2,
+            Self::MethodBody | Self::GenericMethod => 3,
+        }
+    }
+}
+
+/// Bounds the distinct instantiations one build may create: a polymorphically
+/// recursive template would otherwise expand forever. A method body of an
+/// already counted class instance is not new code shape and is not counted;
+/// a generic method copy is.
+#[derive(Default)]
+pub(crate) struct InstanceBudget {
+    count: usize,
+}
+
+impl InstanceBudget {
+    pub(crate) const LIMIT: usize = 4096;
+
+    pub(crate) fn admit(&mut self, kind: InstanceKind) -> bool {
+        self.count += usize::from(kind != InstanceKind::MethodBody);
+        self.count <= Self::LIMIT
+    }
 }
 
 #[derive(Default)]
@@ -513,11 +649,13 @@ pub(crate) fn class_signature(class: &ClassDecl) -> ClassDecl {
     ClassDecl {
         abi_storage: class.abi_storage.clone(),
         type_params: class.type_params.clone(),
+        bounds: class.bounds.clone(),
         name: class.name.clone(),
         modifiers: class.modifiers,
         base_class: class.base_class.clone(),
         implements: class.implements.clone(),
         source_implements_len: class.source_implements_len,
+        implements_spans: class.implements_spans.clone(),
         span: class.span,
         fields: class
             .fields
@@ -538,6 +676,8 @@ pub(crate) fn class_signature(class: &ClassDecl) -> ClassDecl {
                 effect_contracts: m.effect_contracts.clone(),
                 array_body_optimization: m.array_body_optimization,
                 constraint: m.constraint.clone(),
+                type_params: m.type_params.clone(),
+                bounds: m.bounds.clone(),
                 name: m.name.clone(),
                 modifiers: m.modifiers,
                 params: m.params.clone(),
@@ -815,7 +955,9 @@ impl TypeChecker {
 
     pub(crate) fn register_instantiation_types(&mut self, types: &[(String, InstantiationType)]) {
         for (alias, info) in types {
-            if !self.generics.imported_types.contains_key(alias) {
+            if self.generics.imported_types.contains_key(alias) {
+                self.merge_instantiation_methods(alias, info);
+            } else {
                 self.register_instantiation_type(alias, Rc::new(info.clone()));
             }
         }
@@ -823,10 +965,46 @@ impl TypeChecker {
 
     fn register_shared_instantiation_types(&mut self, types: &ImportedTypes) {
         for (alias, info) in types {
-            if !self.generics.imported_types.contains_key(alias) {
+            if self.generics.imported_types.contains_key(alias) {
+                self.merge_instantiation_methods(alias, info);
+            } else {
                 self.register_instantiation_type(alias, Rc::clone(info));
             }
         }
+    }
+
+    /// Every unit snapshots the classes it instantiates with, and a snapshot
+    /// holds the generic method copies only of the checker that took it. One
+    /// alias seen from several units therefore keeps the union of their
+    /// methods: a copy requested in one unit stays callable through a
+    /// snapshot taken in another. Snapshots without copies merge nothing.
+    fn merge_instantiation_methods(&mut self, alias: &str, incoming: &InstantiationType) {
+        let InstantiationType::Class(incoming) = incoming else {
+            return;
+        };
+        let Some(InstantiationType::Class(current)) =
+            self.generics.imported_types.get(alias).map(Rc::as_ref)
+        else {
+            return;
+        };
+        if incoming
+            .methods
+            .keys()
+            .all(|name| current.methods.contains_key(name))
+        {
+            return;
+        }
+        let mut merged = current.clone();
+        for (name, method) in &incoming.methods {
+            merged
+                .methods
+                .entry(name.clone())
+                .or_insert_with(|| method.clone());
+        }
+        self.symbols.define_class(alias.to_string(), merged.clone());
+        self.generics
+            .imported_types
+            .insert(alias.to_string(), Rc::new(InstantiationType::Class(merged)));
     }
 
     fn register_instantiation_type(&mut self, alias: &str, info: Rc<InstantiationType>) {
@@ -1033,6 +1211,7 @@ impl TypeChecker {
         let mut signature = class_signature(template);
         signature.name = fragment.name.clone();
         signature.type_params.clear();
+        signature.bounds.clear();
         signature.methods.retain(|m| {
             m.constraint.as_ref().is_none_or(|bound| {
                 bindings
@@ -1060,6 +1239,7 @@ impl TypeChecker {
                 template: template.name.clone(),
                 shell,
                 bindings: bindings.clone(),
+                generic_methods_only: false,
             }),
         );
     }
@@ -1240,6 +1420,48 @@ impl TypeChecker {
         self.generics.template_facts = checker.generics.template_facts.take();
     }
 
+    /// The generic methods of a non-generic class are templates too: check
+    /// each abstractly, once per owning class.
+    fn validate_generic_method_templates(
+        checker: &mut TypeChecker,
+        file: crate::diagnostics::FileId,
+        program: &Program,
+        selected: Option<Span>,
+    ) {
+        for decl in program.items.iter().filter_map(|item| match item {
+            Item::Class(c)
+                if c.type_params.is_empty()
+                    && c.span.file_id == file
+                    && c.methods.iter().any(|m| {
+                        !m.type_params.is_empty() && selected.is_none_or(|s| s == m.span)
+                    }) =>
+            {
+                Some(c)
+            }
+            _ => None,
+        }) {
+            checker.generics.parameter_names.clear();
+            checker.local.declared_type_params = Default::default();
+            let receiver = decl.receiver_type();
+            checker.precheck_operation(
+                format!("abstract_method:{}:{}", file.0, decl.name),
+                BodyId::fresh(),
+                crate::compiler_db::syntax::input(decl),
+                |state| {
+                    if let Some(cache) = &state.prechecks {
+                        cache.templates.set(cache.templates.get() + 1);
+                    }
+                    for m in decl.methods.iter().filter(|m| {
+                        !m.type_params.is_empty() && selected.is_none_or(|span| span == m.span)
+                    }) {
+                        state.check_generic_method_template(m, decl, &receiver);
+                    }
+                    state.generics.pending.clear();
+                },
+            );
+        }
+    }
+
     pub(super) fn validate_template_owners(
         &mut self,
         file: crate::diagnostics::FileId,
@@ -1293,7 +1515,9 @@ impl TypeChecker {
                     );
                         }
                     }
+                    state.generics.parameter_bounds = state.validate_declared_bounds(&f.bounds);
                     state.check_function(&f);
+                    state.generics.parameter_bounds.clear();
                     state.generics.pending.clear();
                 },
             );
@@ -1339,6 +1563,7 @@ impl TypeChecker {
                     );
                         }
                     }
+                    state.generics.parameter_bounds = state.validate_declared_bounds(&c.bounds);
                     state.register_class(&c, None);
                     if contracts {
                         for m in &decl.methods {
@@ -1360,10 +1585,12 @@ impl TypeChecker {
                     } else {
                         state.check_class_with_imports(&c, contributions.as_deref_mut());
                     }
+                    state.generics.parameter_bounds.clear();
                     state.generics.pending.clear();
                 },
             );
         }
+        Self::validate_generic_method_templates(&mut checker, file, program, selected);
         // Annotated generic defaults need checking even without an instance.
         // Check their sibling defaults too, so self-helper edges retain evidence.
         for interface in program.items.iter().filter_map(|item| match item {
@@ -1383,6 +1610,20 @@ impl TypeChecker {
         }) {
             checker.generics.parameter_names = interface.type_params.iter().cloned().collect();
             checker.local.declared_type_params = interface.type_params.iter().cloned().collect();
+            // Declaration diagnostics belong to `check_interface_header`.
+            checker.generics.parameter_bounds = checker
+                .symbols
+                .lookup_interface(&interface.name)
+                .map(|info| {
+                    info.bounds.iter().cloned().fold(
+                        HashMap::<String, Vec<Type>>::new(),
+                        |mut map, (parameter, bounds)| {
+                            map.entry(parameter).or_default().extend(bounds);
+                            map
+                        },
+                    )
+                })
+                .unwrap_or_default();
             for method in &interface.methods {
                 if method.default_body.is_some() {
                     let id = interface_default_effect_id(&interface.name, &method.name);
@@ -1429,6 +1670,12 @@ impl TypeChecker {
         self.generics
             .rejected_parameter_methods
             .extend(checker.generics.rejected_parameter_methods);
+        self.generics
+            .abstract_bound_sites
+            .extend(checker.generics.abstract_bound_sites);
+        self.generics
+            .rejected_bound_sites
+            .extend(checker.generics.rejected_bound_sites);
         self.errors.extend(checker.errors);
     }
 
@@ -1456,6 +1703,7 @@ impl TypeChecker {
                 declaration_span: f.span,
                 module_path: None,
                 constant: None,
+                bounds: Vec::new(),
             },
         );
     }
@@ -1466,7 +1714,7 @@ impl TypeChecker {
             let (name, file, id) = match &instance.item {
                 Item::Function(f) => (f.name.clone(), f.span.file_id, f.body.id),
                 Item::Class(c) => (
-                    if instance.method_only {
+                    if instance.kind.is_method_fragment() {
                         QualifiedName::join(&c.name, &c.methods[0].name)
                     } else {
                         c.name.clone()
@@ -1497,7 +1745,7 @@ impl TypeChecker {
                 self.register_instance_signature(f);
                 self.check_function(f);
             }
-            Item::Class(c) if instance.method_only => {
+            Item::Class(c) if instance.kind.is_method_fragment() => {
                 let receiver = c.receiver_type();
                 let method = &c.methods[0];
                 let foreign_default = self
@@ -1530,12 +1778,39 @@ impl TypeChecker {
             Item::Enum(_) => unreachable!(),
         }
         let mut item = item;
-        if !instance.method_only
+        if !instance.kind.is_method_fragment()
             && let Item::Class(class) = &mut item
         {
             class.methods.clear();
         }
         self.generics.emitted.push(item);
+    }
+
+    /// Nominal snapshots of a class predate its generic method copies: add
+    /// each copy's signature to the snapshots of its class.
+    fn add_method_copies_to_snapshots(&self, program: &mut Program) {
+        if self.generics.method_copies.is_empty() {
+            return;
+        }
+        let mut copies: HashMap<(crate::diagnostics::FileId, &str), Vec<(&String, &MethodInfo)>> =
+            HashMap::new();
+        for (_, (file, local, name, info)) in self.generics.method_copies.iter() {
+            copies
+                .entry((*file, local.as_str()))
+                .or_default()
+                .push((name, info));
+        }
+        for (_, ty) in &mut program.instantiation_types {
+            let InstantiationType::Class(class) = ty else {
+                continue;
+            };
+            let local = QualifiedName::new(&class.name).last_segment().to_string();
+            if let Some(methods) = copies.get(&(class.declaration_span.file_id, local.as_str())) {
+                for (name, info) in methods {
+                    class.methods.insert((*name).clone(), (*info).clone());
+                }
+            }
+        }
     }
 
     pub(crate) fn expand_generics(&mut self, program: &mut Program, ids: &mut FreshIds) {
@@ -1571,6 +1846,22 @@ impl TypeChecker {
             Item::Class(c) => c.type_params.is_empty(),
             _ => true,
         });
+        // A generic method's copies are ordinary methods of its owner; the
+        // template itself was checked abstractly and is not lowered. An
+        // interface's generic requirement was checked against its
+        // implementations here and is satisfied by the copies' templates, so
+        // the monomorphic program keeps neither.
+        let mut classes = HashMap::new();
+        for (index, item) in program.items.iter_mut().enumerate() {
+            match item {
+                Item::Class(c) if c.has_generic_methods() => {
+                    c.methods.retain(|m| m.type_params.is_empty());
+                    classes.insert(c.name.clone(), index);
+                }
+                Item::Interface(i) => i.methods.retain(|m| m.type_params.is_empty()),
+                _ => {}
+            }
+        }
         // Generic interfaces stay as declarations, but the templates their
         // defaults call are gone: their abstract check already ran.
         for item in &mut program.items {
@@ -1582,7 +1873,6 @@ impl TypeChecker {
         }
         // A signature item precedes its body fragments in the work queue.
         // Merge once with an index, never scan all classes for each method.
-        let mut classes = HashMap::new();
         for item in std::mem::take(&mut self.generics.emitted) {
             if let Item::Class(mut class) = item {
                 if let Some(&index) = classes.get(&class.name) {
@@ -1625,6 +1915,7 @@ impl TypeChecker {
             .map(|(name, info)| (name.clone(), info.as_ref().clone()))
             .collect();
         program.instantiation_types.sort_by(|a, b| a.0.cmp(&b.0));
+        self.add_method_copies_to_snapshots(program);
         for item in &mut program.items {
             visit_item(
                 item,
@@ -1655,7 +1946,11 @@ impl TypeChecker {
                     normalized.map_names(|name| qualified.get(name).unwrap_or(name).clone())
                 },
                 &mut |expr| {
-                    if let Some(name) = self.generics.calls.get(&expr.id()) {
+                    if let Some(name) = self.generics.calls.get(&expr.id())
+                        && let Some(method) = name.strip_prefix(METHOD_RENAME)
+                    {
+                        rename_generic_method_call(expr, method);
+                    } else if let Some(name) = self.generics.calls.get(&expr.id()) {
                         if let Expr {
                             kind: ExprKind::Call { data: c },
                             span: _c_span,
@@ -1671,6 +1966,7 @@ impl TypeChecker {
                                             class: class.into(),
                                             method: method.into(),
                                             type_args: Vec::new(),
+                                            method_type_args: Vec::new(),
                                             args: std::mem::take(&mut c.args),
                                             method_span: _c_span.to_owned(),
                                         }),
@@ -1726,6 +2022,39 @@ impl TypeChecker {
                 ids,
             );
         }
+    }
+}
+
+/// Point a generic method call at its concrete copy `method`.
+fn rename_generic_method_call(expr: &mut Expr, method: &str) {
+    match &mut expr.kind {
+        ExprKind::MethodCall { data } => {
+            data.method = method.to_string().into();
+            data.type_args.clear();
+        }
+        ExprKind::StaticCall { data } => {
+            data.method = method.to_string();
+            data.method_type_args.clear();
+        }
+        ExprKind::Call { data } => {
+            let class = QualifiedName::new(&data.callee)
+                .qualifier()
+                .unwrap_or_default()
+                .to_string();
+            let call = StaticCallExpr {
+                spawn: data.spawn,
+                class,
+                method: method.to_string(),
+                type_args: Vec::new(),
+                method_type_args: Vec::new(),
+                args: std::mem::take(&mut data.args),
+                method_span: expr.span,
+            };
+            expr.kind = ExprKind::StaticCall {
+                data: Box::new(call),
+            };
+        }
+        _ => {}
     }
 }
 
@@ -1846,6 +2175,14 @@ fn visit_item(
                         {
                             c.class = receiver.to_string();
                         }
+                        for t in c.type_args.iter_mut().chain(&mut c.method_type_args) {
+                            *t = ty(t);
+                        }
+                    }
+                    Expr {
+                        kind: ExprKind::MethodCall { data: c },
+                        ..
+                    } => {
                         for t in &mut c.type_args {
                             *t = ty(t);
                         }
@@ -1975,190 +2312,47 @@ impl Generics {
         key: &super::precheck_journal::Key,
         raw: bool,
     ) -> serde_json::Value {
+        // Read through the journal, or its raw output for snapshots.
+        macro_rules! value {
+            ($map:expr) => {
+                if raw {
+                    $map.output_value(key)
+                } else {
+                    $map.read_value(key)
+                }
+            };
+        }
         let registry = self.registry.borrow();
         match key.field.as_str() {
-            "generic.rejected_parameter_methods" => {
-                if raw {
-                    self.rejected_parameter_methods.output_value(key)
-                } else {
-                    self.rejected_parameter_methods.read_value(key)
-                }
-            }
-            "registry.module_paths" => {
-                if raw {
-                    registry.module_paths.output_value(key)
-                } else {
-                    registry.module_paths.read_value(key)
-                }
-            }
-            "registry.requested" => {
-                if raw {
-                    registry.requested.output_value(key)
-                } else {
-                    registry.requested.read_value(key)
-                }
-            }
-            "registry.nominal_types" => {
-                if raw {
-                    registry.nominal_types.output_value(key)
-                } else {
-                    registry.nominal_types.read_value(key)
-                }
-            }
-            "registry.requested_methods" => {
-                if raw {
-                    registry.requested_methods.output_value(key)
-                } else {
-                    registry.requested_methods.read_value(key)
-                }
-            }
-            "registry.deferred_classes" => {
-                if raw {
-                    registry.deferred_classes.output_value(key)
-                } else {
-                    registry.deferred_classes.read_value(key)
-                }
-            }
-            "registry.method_templates" => {
-                if raw {
-                    registry.method_templates.output_value(key)
-                } else {
-                    registry.method_templates.read_value(key)
-                }
-            }
-            "registry.instantiated_classes" => {
-                if raw {
-                    registry.instantiated_classes.output_value(key)
-                } else {
-                    registry.instantiated_classes.read_value(key)
-                }
-            }
-            "registry.functions" => {
-                if raw {
-                    registry.functions.output_value(key)
-                } else {
-                    registry.functions.read_value(key)
-                }
-            }
-            "registry.classes" => {
-                if raw {
-                    registry.classes.output_value(key)
-                } else {
-                    registry.classes.read_value(key)
-                }
-            }
-            "registry.interfaces" => {
-                if raw {
-                    registry.interfaces.output_value(key)
-                } else {
-                    registry.interfaces.read_value(key)
-                }
-            }
-            "registry.interface_instances" => {
-                if raw {
-                    registry.interface_instances.output_value(key)
-                } else {
-                    registry.interface_instances.read_value(key)
-                }
-            }
-            "registry.runtime_names" => {
-                if raw {
-                    registry.runtime_names.output_value(key)
-                } else {
-                    registry.runtime_names.read_value(key)
-                }
-            }
-            "origins.bodies" => {
-                if raw {
-                    registry.origins.bodies.output_value(key)
-                } else {
-                    registry.origins.bodies.read_value(key)
-                }
-            }
-            "origins.initializers" => {
-                if raw {
-                    registry.origins.initializers.output_value(key)
-                } else {
-                    registry.origins.initializers.read_value(key)
-                }
-            }
-            "generic.functions" => {
-                if raw {
-                    self.functions.output_value(key)
-                } else {
-                    self.functions.read_value(key)
-                }
-            }
-            "generic.classes" => {
-                if raw {
-                    self.classes.output_value(key)
-                } else {
-                    self.classes.read_value(key)
-                }
-            }
-            "generic.instances" => {
-                if raw {
-                    self.instances.output_value(key)
-                } else {
-                    self.instances.read_value(key)
-                }
-            }
-            "generic.imported_types" => {
-                if raw {
-                    self.imported_types.output_value(key)
-                } else {
-                    self.imported_types.read_value(key)
-                }
-            }
-            "generic.logical_types" => {
-                if raw {
-                    self.logical_types.output_value(key)
-                } else {
-                    self.logical_types.read_value(key)
-                }
-            }
-            "generic.nominal_aliases" => {
-                if raw {
-                    self.nominal_aliases.output_value(key)
-                } else {
-                    self.nominal_aliases.read_value(key)
-                }
-            }
-            "generic.calls" => {
-                if raw {
-                    self.calls.output_value(key)
-                } else {
-                    self.calls.read_value(key)
-                }
-            }
-            "generic.function_paths" => {
-                if raw {
-                    self.function_paths.output_value(key)
-                } else {
-                    self.function_paths.read_value(key)
-                }
-            }
-            "generic.class_paths" => {
-                if raw {
-                    self.class_paths.output_value(key)
-                } else {
-                    self.class_paths.read_value(key)
-                }
-            }
-            "generic.objects" => {
-                if raw {
-                    self.objects.output_value(key)
-                } else {
-                    self.objects.read_value(key)
-                }
-            }
-            "generic.default_copies" => {
-                if raw {
-                    self.default_copies.output_value(key)
-                } else {
-                    self.default_copies.read_value(key)
-                }
-            }
+            "generic.rejected_parameter_methods" => value!(self.rejected_parameter_methods),
+            "generic.abstract_bound_sites" => value!(self.abstract_bound_sites),
+            "generic.rejected_bound_sites" => value!(self.rejected_bound_sites),
+            "registry.module_paths" => value!(registry.module_paths),
+            "registry.requested" => value!(registry.requested),
+            "registry.nominal_types" => value!(registry.nominal_types),
+            "registry.requested_methods" => value!(registry.requested_methods),
+            "registry.deferred_classes" => value!(registry.deferred_classes),
+            "registry.method_templates" => value!(registry.method_templates),
+            "registry.instantiated_classes" => value!(registry.instantiated_classes),
+            "registry.functions" => value!(registry.functions),
+            "registry.classes" => value!(registry.classes),
+            "registry.interfaces" => value!(registry.interfaces),
+            "registry.interface_instances" => value!(registry.interface_instances),
+            "registry.runtime_names" => value!(registry.runtime_names),
+            "origins.bodies" => value!(registry.origins.bodies),
+            "origins.initializers" => value!(registry.origins.initializers),
+            "generic.functions" => value!(self.functions),
+            "generic.classes" => value!(self.classes),
+            "generic.instances" => value!(self.instances),
+            "generic.imported_types" => value!(self.imported_types),
+            "generic.logical_types" => value!(self.logical_types),
+            "generic.nominal_aliases" => value!(self.nominal_aliases),
+            "generic.calls" => value!(self.calls),
+            "generic.function_paths" => value!(self.function_paths),
+            "generic.class_paths" => value!(self.class_paths),
+            "generic.objects" => value!(self.objects),
+            "generic.default_copies" => value!(self.default_copies),
+            "generic.method_copies" => value!(self.method_copies),
             _ => serde_json::Value::Null,
         }
     }
@@ -2171,6 +2365,8 @@ impl Generics {
             "generic.rejected_parameter_methods" => {
                 self.rejected_parameter_methods.validate_key(key)
             }
+            "generic.abstract_bound_sites" => self.abstract_bound_sites.validate_key(key),
+            "generic.rejected_bound_sites" => self.rejected_bound_sites.validate_key(key),
             "registry.module_paths" => registry.module_paths.validate_key(key),
             "registry.requested" => registry.requested.validate_key(key),
             "registry.nominal_types" => registry.nominal_types.validate_key(key),
@@ -2196,6 +2392,7 @@ impl Generics {
             "generic.class_paths" => self.class_paths.validate_key(key),
             "generic.objects" => self.objects.validate_key(key),
             "generic.default_copies" => self.default_copies.validate_key(key),
+            "generic.method_copies" => self.method_copies.validate_key(key),
             _ => anyhow::bail!("unknown generic dependency field"),
         }
     }
@@ -2230,6 +2427,12 @@ impl Generics {
             "generic.rejected_parameter_methods" => {
                 self.rejected_parameter_methods.restore_value(key, value)?
             }
+            "generic.abstract_bound_sites" => {
+                self.abstract_bound_sites.restore_value(key, value)?
+            }
+            "generic.rejected_bound_sites" => {
+                self.rejected_bound_sites.restore_value(key, value)?
+            }
             "registry.module_paths" => {
                 Rc::make_mut(&mut registry.module_paths).restore_value(key, value)?
             }
@@ -2263,6 +2466,7 @@ impl Generics {
             "generic.class_paths" => self.class_paths.restore_value(key, value)?,
             "generic.objects" => self.objects.restore_value(key, value)?,
             "generic.default_copies" => self.default_copies.restore_value(key, value)?,
+            "generic.method_copies" => self.method_copies.restore_value(key, value)?,
             _ => anyhow::bail!("unknown generic replay field"),
         }
         Ok(())

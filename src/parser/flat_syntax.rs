@@ -183,6 +183,9 @@ struct MethodCallWire {
     pub id: ExprId,
     pub object: Expr,
     pub method: MethodSpelling,
+    /// Explicit method type arguments: `xs.map<f64>(f)`.
+    #[serde(default)]
+    pub type_args: Vec<Type>,
     pub args: Vec<CallArg>,
     pub span: Span,
     /// Span of a leading `spawn` keyword: the call starts its callee
@@ -202,6 +205,7 @@ struct MethodCallWireRef<'a> {
     id: &'a ExprId,
     object: &'a Expr,
     method: &'a MethodSpelling,
+    type_args: &'a Vec<Type>,
     args: &'a Vec<CallArg>,
     span: &'a Span,
     /// Span of a leading `spawn` keyword: the call starts its callee
@@ -220,6 +224,9 @@ struct StaticCallWire {
     pub class: String,
     pub type_args: Vec<Type>,
     pub method: String,
+    /// Explicit method type arguments: `Box<i64>::of<bool>(x)`.
+    #[serde(default)]
+    pub method_type_args: Vec<Type>,
     pub args: Vec<CallArg>,
     pub span: Span,
     /// Exact member token, even when qualifier or arguments use the same name.
@@ -237,6 +244,7 @@ struct StaticCallWireRef<'a> {
     class: &'a String,
     type_args: &'a Vec<Type>,
     method: &'a String,
+    method_type_args: &'a Vec<Type>,
     args: &'a Vec<CallArg>,
     span: &'a Span,
     /// Exact member token, even when qualifier or arguments use the same name.
@@ -440,6 +448,7 @@ impl ExprWire {
                 id: &node.id,
                 object: &data.object,
                 method: &data.method,
+                type_args: &data.type_args,
                 args: &data.args,
                 span: &node.span,
                 spawn: &data.spawn,
@@ -450,6 +459,7 @@ impl ExprWire {
                 class: &data.class,
                 type_args: &data.type_args,
                 method: &data.method,
+                method_type_args: &data.method_type_args,
                 args: &data.args,
                 span: &node.span,
                 method_span: &data.method_span,
@@ -581,6 +591,7 @@ impl ExprWire {
                 id,
                 object,
                 method,
+                type_args,
                 args,
                 span,
                 spawn,
@@ -592,6 +603,7 @@ impl ExprWire {
                     data: Box::new(MethodCallExpr {
                         object,
                         method,
+                        type_args,
                         args,
                         spawn,
                         chain_start,
@@ -603,6 +615,7 @@ impl ExprWire {
                 class,
                 type_args,
                 method,
+                method_type_args,
                 args,
                 span,
                 method_span,
@@ -615,6 +628,7 @@ impl ExprWire {
                         class,
                         type_args,
                         method,
+                        method_type_args,
                         args,
                         method_span,
                         spawn,
@@ -1353,6 +1367,40 @@ mod tests {
                 other => panic!("wrong statement shape: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn flat_wire_roundtrips_method_type_arguments() {
+        use crate::lexer::Lexer;
+        use crate::parser::Parser;
+        let source =
+            "fn main() { let a = w.wrap<Array<String>>([]); let b = Box<i64>::of<bool>(true); }";
+        let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let Item::Function(function) = &program.items[0] else {
+            panic!("expected function")
+        };
+        let mut seen = Vec::new();
+        for original in &function.body.stmts {
+            let wire = serde_json::to_vec(original).unwrap();
+            let restored: Stmt = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(format!("{original:?}"), format!("{restored:?}"));
+            let Stmt::Let(binding) = &restored else {
+                panic!("expected let")
+            };
+            seen.push(match &binding.init.kind {
+                ExprKind::MethodCall { data } => data.type_args.clone(),
+                ExprKind::StaticCall { data } => data.method_type_args.clone(),
+                other => panic!("wrong call shape: {other:?}"),
+            });
+        }
+        assert_eq!(
+            seen,
+            [
+                vec![Type::Generic("Array".into(), vec![Type::String])],
+                vec![Type::Bool]
+            ]
+        );
     }
 
     #[test]

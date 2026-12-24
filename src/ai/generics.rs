@@ -154,8 +154,12 @@ impl Source {
             .iter()
             .filter(|item| match item {
                 Item::Function(f) => !f.type_params.is_empty(),
-                Item::Class(c) => !c.type_params.is_empty(),
-                Item::Interface(i) => !i.type_params.is_empty(),
+                // Expansion strips generic methods from their classes and
+                // interfaces, so their templates are captured too.
+                Item::Class(c) => !c.type_params.is_empty() || c.has_generic_methods(),
+                Item::Interface(i) => {
+                    !i.type_params.is_empty() || i.methods.iter().any(|m| !m.type_params.is_empty())
+                }
                 _ => false,
             })
             .collect();

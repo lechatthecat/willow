@@ -743,6 +743,7 @@ impl UnitCodegenContext<'_> {
             effect_contracts: Vec::new(),
             return_type_span: None,
             type_params: Vec::new(),
+            bounds: Vec::new(),
             name: QualifiedName::join(
                 QualifiedName::new(class_name)
                     .strip_qualifier(crate::semantic::ids::LOCAL_NAMESPACE)

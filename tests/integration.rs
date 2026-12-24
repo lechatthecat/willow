@@ -395,6 +395,8 @@ mod user_generics;
 #[path = "integration/assignable_representations.rs"]
 mod assignable_representations;
 
+#[path = "integration/generic_methods.rs"]
+mod generic_methods;
 #[path = "integration/module_generic_members.rs"]
 mod module_generic_members;
 

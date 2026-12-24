@@ -147,6 +147,7 @@ mod tests {
                     enum_aliases: vec![(
                         "Shade".into(),
                         EnumInfo {
+                            bounds: Vec::new(),
                             name: TypeId::from_source_name(&format!("package::{module}::Color")),
                             public: true,
                             type_params: vec![],

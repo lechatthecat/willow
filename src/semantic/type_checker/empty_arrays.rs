@@ -624,6 +624,7 @@ impl TypeChecker {
                             id: call.object.id(),
                         },
                         method: call.method.clone(),
+                        type_args: Vec::new(),
                         args: Vec::new(),
                         spawn: None,
                         chain_start: call.chain_start,

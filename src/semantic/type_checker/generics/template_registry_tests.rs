@@ -299,7 +299,7 @@ fn reachable_method_specialization_counts_ignore_unused_body_width() {
             checker.check_program(&parse(&source));
             let mut bodies = 0;
             while let Some(instance) = checker.generics.pending.pop_front() {
-                bodies += usize::from(instance.method_only);
+                bodies += usize::from(instance.kind.is_method_fragment());
                 checker.check_generic_instance(instance);
             }
             assert!(checker.errors.is_empty(), "{:?}", checker.errors);
@@ -692,5 +692,71 @@ fn repeated_nominal_bindings_copy_metadata_once() {
                 serde_json::json!({"case":"nominal_metadata", "fields":width, "uses":count, "metadata_copies":INSTANTIATION_METADATA_COPIES.with(|copies| copies.get())})
             );
         }
+    }
+}
+
+/// Generic method instances per shape: one copy for each distinct
+/// (owner instance, method, method type arguments), never one per call site.
+#[test]
+fn generic_method_instances_scale_with_distinct_type_arguments() {
+    fn measure(source: &str) -> (usize, usize, usize) {
+        let mut checker = TypeChecker::new();
+        checker.check_program(&parse(source));
+        let mut bodies = 0;
+        while let Some(instance) = checker.generics.pending.pop_front() {
+            bodies += usize::from(instance.kind == InstanceKind::GenericMethod);
+            checker.check_generic_instance(instance);
+        }
+        assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+        let copies = checker.generics.method_copies.len();
+        let specializations = checker.generics.registry.borrow().function_specializations;
+        assert_eq!(copies, bodies, "{source}");
+        (bodies, copies, specializations)
+    }
+    for n in [1usize, 8, 64] {
+        let calls = "println(u.id(1));".repeat(n);
+        let repeated = measure(&format!(
+            "class U {{ pub fn id<V>(self, v: V) -> V {{ return v; }} }} fn main() {{ let u = new U(); {calls} }}"
+        ));
+        assert_eq!(repeated, (1, 1, 1), "repeated n={n}");
+
+        let kinds: String = (0..n)
+            .map(|i| format!("class K{i} {{ pub v: i64; }}"))
+            .collect();
+        let calls: String = (0..n)
+            .map(|i| format!("u.id(new K{i}(1)); u.id(new K{i}(2));"))
+            .collect();
+        let distinct = measure(&format!(
+            "{kinds} class U {{ pub fn id<V>(self, v: V) -> V {{ return v; }} }} fn main() {{ let u = new U(); {calls} }}"
+        ));
+        assert_eq!(distinct, (n, n, n), "distinct n={n}");
+
+        let links: String = (0..n)
+            .map(|i| {
+                if i + 1 == n {
+                    format!("pub fn a{i}<V>(self, v: V) -> V {{ return v; }}")
+                } else {
+                    format!(
+                        "pub fn a{i}<V>(self, v: V) -> V {{ return self.a{}(v); }}",
+                        i + 1
+                    )
+                }
+            })
+            .collect();
+        let chain = measure(&format!(
+            "class C {{ {links} }} fn main() {{ let c = new C(); println(c.a0(1)); println(c.a0(2)); }}"
+        ));
+        assert_eq!(chain, (n, n, n), "chain n={n}");
+
+        let owners: String = (0..n)
+            .map(|i| format!("let b{i} = new Box(new K{i}(1)); b{i}.map(|x| 1); b{i}.map(|x| 2);"))
+            .collect();
+        let fanout = measure(&format!(
+            "{kinds} class Box<T> {{ pub value: T; pub fn map<V>(self, f: fn(T) -> V) -> V {{ return f(self.value); }} }} fn main() {{ {owners} }}"
+        ));
+        assert_eq!(fanout, (n, n, n), "fanout n={n}");
+        println!(
+            "generic methods n={n}: repeated={repeated:?} distinct={distinct:?} chain={chain:?} fanout={fanout:?}"
+        );
     }
 }

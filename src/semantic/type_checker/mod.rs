@@ -30,6 +30,7 @@ pub(crate) mod recovery_loans;
 use crate::semantic::intrinsics::{
     AdtMethod, Intrinsic, MethodLookup, MethodName, OutputBuiltin, ResolvedMethod,
 };
+mod bounds;
 mod builtin_methods;
 mod check;
 mod check_calls;
@@ -38,6 +39,7 @@ mod check_concurrency;
 mod empty_arrays;
 #[cfg(test)]
 mod empty_arrays_tests;
+mod generic_methods;
 use builtin_methods::{ArityText, BuiltinArgument, BuiltinArity, constructor_arity};
 mod callable_capture;
 mod capture_flow;
@@ -742,6 +744,20 @@ impl TypeChecker {
             }
         }
         if let Type::Generic(name, args) = ty
+            && !self.generics.method_params.is_empty()
+            && self.generics.classes.contains_key(name)
+            && args
+                .iter()
+                .any(|arg| generic_methods::mentions_params(arg, &self.generics.method_params))
+        {
+            // A generic method's signature: the class is instantiated per call.
+            let args = args
+                .iter()
+                .map(|arg| self.normalize_type(arg, span))
+                .collect();
+            return Type::Generic(name.clone(), args);
+        }
+        if let Type::Generic(name, args) = ty
             && let Some(concrete) = self.instantiate_class(name, args, span)
         {
             self.record_signature_normalized(ty, &concrete);
@@ -1108,6 +1124,8 @@ impl TypeChecker {
         for (index, method) in class.methods.iter().enumerate() {
             let outer_metadata = self.signature_metadata;
             self.signature_metadata |= method.is_interface_default;
+            let outer_params = (!method.type_params.is_empty())
+                .then(|| self.enter_method_type_params(&method.type_params));
             let params = method
                 .params
                 .iter()
@@ -1136,8 +1154,21 @@ impl TypeChecker {
                     is_open: method.is_open(),
                     is_override: method.is_override(),
                     declaration_span: method.span,
+                    type_params: method.type_params.clone(),
+                    bounds: if method.bounds.is_empty() || module_prefix.is_some() {
+                        crate::semantic::symbols::qualify_bounds(
+                            &method.bounds,
+                            &method.type_params,
+                            &|ty| qualify_type_for_module(ty, module_prefix),
+                        )
+                    } else {
+                        self.normalize_bounds(&method.bounds)
+                    },
                 },
             );
+            if let Some(outer) = outer_params {
+                self.leave_method_type_params(outer);
+            }
             self.signature_metadata = outer_metadata;
         }
 
@@ -1170,6 +1201,7 @@ impl TypeChecker {
             static_props,
             instance_field_order,
             constructor,
+            bounds: Vec::new(),
         }
     }
 
@@ -1744,7 +1776,9 @@ impl TypeChecker {
                 if builtin_types::is(ty, B::Map) {
                     self.check_collection_type_imported(B::Map.source_name(), span);
                 }
+                self.reject_bound_only_value_type(name, span);
                 self.check_type_argument_count(name, args.len(), span);
+                self.check_declared_type_bounds(name, args, span);
                 // A private generic is as private as a private plain type:
                 // `m::Hidden<i64>` answers to the same rule as `m::Hidden`.
                 self.check_type_visibility(name, span);
@@ -1829,6 +1863,7 @@ impl TypeChecker {
                     };
                     self.push(diag);
                 }
+                self.reject_bound_only_value_type(name, span);
                 // A generic enum or interface is a type family, not a type: the
                 // bare name supplies no type arguments, so nothing downstream can
                 // instantiate it.
@@ -1836,6 +1871,30 @@ impl TypeChecker {
                 self.check_type_visibility(name, span);
             }
         }
+    }
+
+    /// E0836 for a value use of a bound-only interface: one with a generic
+    /// method has no vtable, so it is usable only as a generic bound, in
+    /// `implements` and in `extends`, whose heads never reach here.
+    fn reject_bound_only_value_type(&mut self, name: &str, span: Span) {
+        let Some((method, method_span)) = self.bound_only_method(name) else {
+            return;
+        };
+        let shown = QualifiedName::new(name).last_segment().to_string();
+        self.push(
+            Diagnostic::new(
+                Severity::Error,
+                ErrorCode::E0836,
+                format!(
+                    "interface `{shown}` has method `{method}` with its own type parameters and can be used only as a generic bound"
+                ),
+            )
+            .with_label(Label::primary(span, "used as a value type"))
+            .with_label(Label::secondary(method_span, "method with type parameters declared here"))
+            .with_help(format!(
+                "write `fn f<M: {shown}>(x: M)` or `class C<M: {shown}>`"
+            )),
+        );
     }
 
     fn enter_type_parameters(
@@ -2696,6 +2755,27 @@ fn imported_class_info_from_decl(
         }
     });
     for method in &class.methods {
+        // A method's own type parameters are not provider declarations.
+        let own = |ty: &Type| {
+            if method.type_params.is_empty() {
+                qualify(ty)
+            } else {
+                qualify_except(ty, &method.type_params, qualify)
+            }
+        };
+        let qualify = &own;
+        let qualify_params = |params: &[Param]| -> Vec<ParamInfo> {
+            params
+                .iter()
+                .map(|param| ParamInfo {
+                    ty: qualify(&param.ty),
+                    mode: param.mode.clone(),
+                    sending: param.sending,
+                    span: param.span,
+                    type_span: param.type_span,
+                })
+                .collect()
+        };
         let params = method
             .params
             .iter()
@@ -2717,6 +2797,12 @@ fn imported_class_info_from_decl(
                 is_open: method.is_open(),
                 is_override: method.is_override(),
                 declaration_span: method.span,
+                type_params: method.type_params.clone(),
+                bounds: crate::semantic::symbols::qualify_bounds(
+                    &method.bounds,
+                    &method.type_params,
+                    qualify,
+                ),
             },
         );
     }
@@ -2745,6 +2831,11 @@ fn imported_class_info_from_decl(
         static_props,
         instance_field_order,
         constructor,
+        bounds: crate::semantic::symbols::qualify_bounds(
+            &class.bounds,
+            &class.type_params,
+            qualify,
+        ),
     }
 }
 
@@ -2848,6 +2939,9 @@ mod generic_new_inference_tests;
 mod type_parameter_bound_tests;
 
 #[cfg(test)]
+mod generic_method_tests;
+
+#[cfg(test)]
 mod defer_await_diagnostic_tests;
 #[cfg(test)]
 mod follow_on_hint_tests;
@@ -2885,3 +2979,37 @@ mod unconditional_recursion;
 
 #[cfg(test)]
 mod call_reference_markers_tests;
+
+/// Qualify a provider signature type, leaving `params` (a generic method's
+/// own type parameters) as written, even when nested in a type.
+pub(super) fn qualify_except(
+    ty: &Type,
+    params: &[String],
+    qualify: &dyn Fn(&Type) -> Type,
+) -> Type {
+    let mut own = false;
+    ty.map_names(|name| {
+        own |= params.contains(name);
+        name.clone()
+    });
+    if !own {
+        return qualify(ty);
+    }
+    // The whole type is qualified at once, so whole-type rewrites (the
+    // bundled storage spelling of `Array<U>`) still apply; the method's own
+    // parameters are hidden behind names no declaration can spell.
+    let hidden = |name: &String| {
+        params
+            .iter()
+            .position(|param| param == name)
+            .map(|index| format!("$method_param${index}"))
+    };
+    let qualified = qualify(&ty.map_names(|name| hidden(name).unwrap_or_else(|| name.clone())));
+    qualified.map_names(|name| {
+        name.strip_prefix("$method_param$")
+            .and_then(|index| index.parse::<usize>().ok())
+            .and_then(|index| params.get(index))
+            .cloned()
+            .unwrap_or_else(|| name.clone())
+    })
+}

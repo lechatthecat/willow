@@ -61,6 +61,7 @@ impl UnitCodegenContext<'_> {
                 ensures: Vec::new(),
                 effect_contracts: Vec::new(),
                 type_params: Vec::new(),
+                bounds: Vec::new(),
                 rust_bridge: None,
                 name: name.clone(),
                 modifiers: Default::default(),

@@ -27,7 +27,13 @@ impl TypeChecker {
         let Some(info) = self.symbols.lookup_class(owner) else {
             return;
         };
-        if !info.methods.contains_key(method) {
+        // A generic method's body is a template: only a call with concrete
+        // method type arguments requests a copy of it.
+        if info
+            .methods
+            .get(method)
+            .is_none_or(|m| !m.type_params.is_empty())
+        {
             return;
         }
         let local = QualifiedName::new(&info.name).last_segment().to_string();
@@ -39,7 +45,7 @@ impl TypeChecker {
             .deferred_classes
             .get(&(file, local.clone()))
             .cloned();
-        let Some(deferred) = deferred else {
+        let Some(deferred) = deferred.filter(|d| !d.generic_methods_only) else {
             return;
         };
         let key = (file, local.clone(), method.to_string());
@@ -81,7 +87,7 @@ impl TypeChecker {
             // The signature request precedes every method request and installs
             // nominal aliases once in the declaring checker.
             classes: Vec::new(),
-            method_only: true,
+            kind: InstanceKind::MethodBody,
         });
     }
 
@@ -194,6 +200,30 @@ impl TypeChecker {
         if template.abi_storage.is_none() {
             for ty in &args {
                 self.validate_type(ty, span);
+            }
+        }
+        if !template.bounds.is_empty() {
+            let bounds = match self.generics.class_paths.get(name) {
+                Some(path) => self
+                    .symbols
+                    .lookup_class(&QualifiedName::join(path, &template.name))
+                    .map(|info| info.bounds.clone())
+                    .unwrap_or_default(),
+                None => self.template_bounds(&template.type_params, &template.bounds),
+            };
+            let bindings: HashMap<String, Type> = template
+                .type_params
+                .iter()
+                .cloned()
+                .zip(args.iter().cloned())
+                .collect();
+            if !self.check_type_argument_bounds(
+                &format!("class `{name}`"),
+                &bounds,
+                &bindings,
+                span,
+            ) {
+                return Some(Self::error_type());
             }
         }
         if let Err(message) =
@@ -369,6 +399,7 @@ impl TypeChecker {
         }
         class.name = name.clone();
         class.type_params.clear();
+        class.bounds.clear();
         let (bindings, classes) = self.instantiation_bindings(span, &bindings);
         self.register_shared_instantiation_types(&classes);
         let mut item = Item::Class(class);
@@ -423,6 +454,7 @@ impl TypeChecker {
             }
             signature.name = name.clone();
             signature.type_params.clear();
+            signature.bounds.clear();
             // The template is spelled for its own module. Its imported class
             // info already names every declaration in this module's spelling;
             // carry those spellings into the specialized signature, the base
@@ -487,31 +519,20 @@ impl TypeChecker {
             // Method checking only needs the receiver and owner identity.
             // Do not copy fields, constructor bodies, interfaces or the entire
             // method-signature table into each queued method fragment.
-            let shell = ClassDecl {
-                abi_storage: class.abi_storage.clone(),
-                type_params: Vec::new(),
-                name: class.name.clone(),
-                modifiers: class.modifiers,
-                base_class: None,
-                implements: Vec::new(),
-                source_implements_len: 0,
-                fields: Vec::new(),
-                methods: Vec::new(),
-                constructors: Vec::new(),
-                span: class.span,
-            };
+            let shell = class_shell(&class);
             self.generics.registry.borrow_mut().deferred_classes.insert(
                 (class.span.file_id, local_name),
                 Rc::new(DeferredClass {
                     template: template.name.clone(),
                     shell,
                     bindings,
+                    generic_methods_only: false,
                 }),
             );
             self.generics.pending.push_back(Instantiation {
                 item: Item::Class(class),
                 classes,
-                method_only: false,
+                kind: InstanceKind::Class,
             });
         }
         Some(Type::Named(name))
@@ -662,6 +683,7 @@ impl TypeChecker {
             name: symbol(&template.name, &key.2),
             public: template.public,
             type_params: Vec::new(),
+            bounds: Vec::new(),
             extends: Vec::new(), // inherited methods are already composed
             methods: template.methods.clone(),
             // The opaque receiver keeps the written instantiation.
@@ -689,7 +711,7 @@ impl TypeChecker {
             .interface_instances
             .insert(key, Rc::clone(&instance));
         self.generics.pending.push_back(Instantiation {
-            method_only: false,
+            kind: InstanceKind::Interface,
             item: Item::Interface((*instance).clone()),
             classes,
         });
@@ -751,11 +773,13 @@ impl TypeChecker {
             let copy = ClassDecl {
                 abi_storage: None,
                 type_params: Vec::new(),
+                bounds: Vec::new(),
                 name: class.name.clone(),
                 modifiers: class.modifiers & Modifiers::PUBLIC,
                 base_class: None,
                 implements: Vec::new(),
                 source_implements_len: 0,
+                implements_spans: Vec::new(),
                 fields: Vec::new(),
                 methods: vec![method.clone()],
                 constructors: Vec::new(),

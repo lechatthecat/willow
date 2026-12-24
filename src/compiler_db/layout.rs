@@ -977,6 +977,8 @@ mod tests {
                     queries.interfaces.seed(
                         named,
                         crate::semantic::symbols::InterfaceInfo {
+                            bounds: Vec::new(),
+                            bound_only: false,
                             name: named,
                             public: false,
                             methods: HashMap::new(),

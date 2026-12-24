@@ -476,3 +476,61 @@ fn retained_body_environment_checks_only_changed_function() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn retained_check_recomputes_only_bodies_naming_methods_with_type_parameters() {
+    // Expansion strips the templates of methods with their own type
+    // parameters from the retained classes and interfaces. A reparsed body
+    // that names one is handed to the authoritative frontend (a recompute,
+    // never an accepted or rejected candidate); any other edit in the same
+    // project stays incremental. Covers a class method, a static method and
+    // a bound-only interface with a generic caller.
+    let symbols = crate::semantic::ids::SymbolInterner::new();
+    let _symbols = symbols.enter();
+    let project = Project::new();
+    for (declarations, call, edited_call) in [
+        (
+            "class U { pub init(self) {} pub fn id<T>(self, t: T) -> T { return t; } }\nfn main() { let u = new U(); println(u.id(1)); println(leaf()); }\n",
+            "u.id(1)",
+            "u.id(5)",
+        ),
+        (
+            "class U { pub static fn id<T>(t: T) -> T { return t; } }\nfn main() { println(U::id(1)); println(leaf()); }\n",
+            "U::id(1)",
+            "U::id(5)",
+        ),
+        (
+            "interface M { fn id<T>(self, t: T) -> T; }\nclass K implements M { pub init(self) {} pub fn id<T>(self, t: T) -> T { return t; } }\nfn twice<X: M>(x: X) -> i64 { return x.id(1) + x.id(1); }\nfn main() { println(twice(new K())); println(leaf()); }\n",
+            "x.id(1) + x.id(1)",
+            "x.id(5) + x.id(1)",
+        ),
+    ] {
+        let source = format!("fn leaf() -> i64 {{ return 1; }}\n{declarations}");
+        // An unrelated edit is accepted incrementally, twice in a row.
+        let mut retained = RetainedFrontend::new(project.frontend(&source)).unwrap();
+        let first = source.replacen("return 1;", "return 2;", 1);
+        assert!(
+            retained
+                .update_source(UnitId::ENTRY, first.clone())
+                .unwrap(),
+            "{declarations}"
+        );
+        assert!(retained.rejected.is_none(), "{declarations}");
+        let second = first.replacen("return 2;", "return 3;", 1);
+        assert!(
+            retained
+                .update_source(UnitId::ENTRY, second.clone())
+                .unwrap(),
+            "{declarations}"
+        );
+        // A body that names the method is recomputed, not re-checked
+        // against the stripped declarations.
+        assert!(
+            !retained
+                .update_source(UnitId::ENTRY, second.replacen(call, edited_call, 1))
+                .unwrap(),
+            "{declarations}"
+        );
+        assert!(retained.rejected.is_none(), "{declarations}");
+    }
+}

@@ -161,6 +161,25 @@ the next node is acquired before the previous node is released. A contested
 handover fails with a recoverable panic; it never parks while retaining the
 previous node. Each iteration has a fresh protected-value scope.
 
+## Interface bounds on type parameters
+
+[generic_bounds.wi](generic_bounds.wi) writes `fn max<T: Comparable<T>>` and
+calls `compare_to` on `T`. `max`, `sort` and `SortedList<T>` run over `i64`,
+`String` and a user class. Each call's type argument must implement the bound;
+builtin scalars and `String` meet the prelude's `Comparable<T>` and `Display`.
+Methods of `SortedList<T>` use the class's bounded `T`.
+[generic_interface_alternatives.wi](generic_interface_alternatives.wi) shows
+the two other forms: an interface-typed parameter and a function parameter.
+
+## Method type parameters
+
+[generic_methods.wi](generic_methods.wi) declares methods with their own type
+parameters: `Box<T>::map<U>`, a bounded `where U: Display` method, a static
+`of<U>` and an inherited method with its own type parameters. Type arguments are inferred or written
+(`b.map<f64>(...)`). An interface whose method declares its own type
+parameters is used only as a bound (`fn total<M: Mapper>(m: M)`); its default
+with method type parameters runs on each class that implements it.
+
 ## `if let`, `while let` and match guards
 
 [if_let_guards.wi](if_let_guards.wi) matches a single pattern without a full

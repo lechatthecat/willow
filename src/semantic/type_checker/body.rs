@@ -72,6 +72,9 @@ pub(super) struct BodyState {
     pub(super) inferred_array_values: IdMap<ExprId, super::empty_arrays::PendingArrayValue>,
     /// Push calls whose argument was already checked to infer the receiver.
     pub(super) inferred_array_calls: IdSet<ExprId>,
+    /// Expected result of a method call checked against a declared type, for
+    /// a generic method whose type arguments only the result can decide.
+    pub(super) expected_method_results: IdMap<ExprId, Type>,
     /// Element-independent calls awaiting their concrete source specialization.
     pub(super) pending_array_methods: IdSet<ExprId>,
     /// Unannotated map constructors and uses awaiting their first insertion.
@@ -161,6 +164,7 @@ impl Default for BodyState {
             contextual_array_values: Default::default(),
             inferred_array_values: Default::default(),
             inferred_array_calls: Default::default(),
+            expected_method_results: Default::default(),
             pending_array_methods: Default::default(),
             inferred_maps: HashMap::new(),
             pending_map_uses: Default::default(),

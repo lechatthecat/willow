@@ -149,13 +149,16 @@ fn generic_functions_accept_parameters_and_recover_malformed_lists() {
                 assert_eq!(&source[span.start..span.end], "async");
             }
             if parameters == "T: Bound" {
-                // The bound is reported and skipped; the function still parses.
-                assert_eq!(
-                    diagnostics.len(),
-                    1 + migrations,
-                    "{source}: {diagnostics:?}"
-                );
+                // An interface bound parses; whether `Bound` names an
+                // interface is the checker's question.
+                assert_eq!(diagnostics.len(), migrations, "{source}: {diagnostics:?}");
                 assert_eq!(program.items.len(), 2, "{source}");
+                let Item::Function(function) = &program.items[0] else {
+                    panic!("expected generic function: {source}");
+                };
+                assert_eq!(function.type_params, ["T"]);
+                assert_eq!(function.bounds.len(), 1, "{source}");
+                assert_eq!(function.bounds[0].parameter, "T");
             } else if parameters.is_empty() {
                 assert_eq!(
                     diagnostics.len(),
@@ -254,9 +257,15 @@ fn generic_classes_accept_parameters_and_recover_malformed_lists() {
             let (program, diagnostics) =
                 Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
             if header == "<T: Bound>" {
-                // The bound is reported and skipped; the class still parses.
-                assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+                // An interface bound parses and is kept on the class.
+                assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
                 assert_eq!(program.items.len(), 2);
+                let Item::Class(class) = &program.items[0] else {
+                    panic!("expected generic class: {source}");
+                };
+                assert_eq!(class.type_params, ["T"]);
+                assert_eq!(class.bounds.len(), 1, "{source}");
+                assert_eq!(class.bounds[0].parameter, "T");
             } else if header == "<>" {
                 assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
                 assert_eq!(program.items.len(), 1);

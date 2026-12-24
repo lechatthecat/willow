@@ -1601,6 +1601,14 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "example/generic_interface_alternatives.wi",
             "(1,2) willow \n(3,4) \n10 20 30 \n",
         ),
+        (
+            "example/generic_bounds.wi",
+            "9\npear\nv1.10\n1 4 5 \napple fig pear \nv1.9 v1.10 v2.0 \nc 3\nv0.7\n",
+        ),
+        (
+            "example/generic_methods.wi",
+            "42\n0.5\nn21\n<true>\nstatic\n3\n80\ntrue\n",
+        ),
         ("example/user_generics.wi", "42\nhello\n7\nwillow\n20\n"),
         (
             "tests/regressions/module_tuple_calls/main.wi",
@@ -2215,6 +2223,18 @@ fn recent_runnable_examples_preserve_output() {
         assert!(ok, "{path}: {out}");
         assert_eq!(out, *expected, "{path}");
     }
+}
+
+#[test]
+fn generic_methods_example_preserves_output() {
+    let path = "example/generic_methods.wi";
+    let (_, expected) = runnable_example_cases()
+        .iter()
+        .find(|(name, _)| *name == path)
+        .unwrap();
+    let (out, ok) = compile_file_and_run(path);
+    assert!(ok, "{path}: {out}");
+    assert_eq!(out, *expected, "{path}");
 }
 
 #[test]

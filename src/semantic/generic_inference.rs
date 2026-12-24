@@ -231,6 +231,7 @@ fn infer_inner(
 /// pair in order and then calling `finish(false)` is exactly `infer`; each
 /// formal and actual node is still visited once, so the total stays
 /// O(S + A + B) however the arguments are split.
+#[derive(Clone)]
 pub(crate) struct Inference<'a> {
     type_params: &'a [String],
     parameters: HashMap<&'a str, usize>,

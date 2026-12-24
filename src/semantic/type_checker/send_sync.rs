@@ -863,6 +863,30 @@ impl TypeChecker {
                     if matches!(marker, Marker::Send) { "Send` or `extends Sync" } else { "Sync" }));
             }
             holds
+        } else if self.generics.parameter_names.contains(name) {
+            // A type parameter under its template's abstract check holds
+            // exactly what its bounds promise; `Sync` also gives `Send`, as
+            // for interface values. Each instance is checked concretely.
+            let holds = self.generics.parameter_bounds.get(name).is_some_and(|own| {
+                own.iter().any(|bound| match bound {
+                    Type::Named(i) => {
+                        let promises = |m: &str| i == m || self.interface_extends(i, m);
+                        promises("Sync") || (matches!(marker, Marker::Send) && promises("Send"))
+                    }
+                    _ => false,
+                })
+            });
+            if !holds && let Some(reasons) = reasons {
+                reasons.notes.push(format!(
+                    "type parameter `{name}` has no `{}` bound",
+                    if matches!(marker, Marker::Send) {
+                        "Send"
+                    } else {
+                        "Sync"
+                    }
+                ));
+            }
+            holds
         } else {
             // Unknown type: conservative.
             false

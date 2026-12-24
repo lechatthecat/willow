@@ -50,4 +50,17 @@ pub interface Into<T> {
 // implementations (and thus its interface values) to be Send / Sync.
 pub interface Send {}
 pub interface Sync {}
+
+// Standard bound interfaces. Classes implement them by declaration; the
+// builtin scalars and `String` satisfy them through their builtin
+// `compare_to` and `to_string` methods, so `fn max<T: Comparable<T>>` serves
+// `i64`, `String` and a user class alike.
+// `a.compare_to(b)` is negative, zero or positive as `a` orders before, with
+// or after `b`.
+pub interface Comparable<T> {
+    fn compare_to(self, other: T) -> i64;
+}
+pub interface Display {
+    fn to_string(self) -> String;
+}
 "#;

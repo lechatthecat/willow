@@ -1,0 +1,92 @@
+// Interface bounds on type parameters. `T: Comparable<T>` lets the body call
+// `compare_to` on `T`; each call site's type argument must implement the
+// bound. Builtin scalars and `String` meet the prelude's `Comparable<T>` and
+// `Display` through their `compare_to` and `to_string` methods. Every
+// instantiation is compiled separately, so bound calls are static calls.
+import std::collections::Array;
+
+class Version implements Comparable<Version>, Display {
+    pub major: i64;
+    pub minor: i64;
+    pub init(self, major: i64, minor: i64) {
+        self.major = major;
+        self.minor = minor;
+    }
+    pub fn compare_to(self, other: Version) -> i64 {
+        if self.major != other.major {
+            return self.major - other.major;
+        }
+        return self.minor - other.minor;
+    }
+    pub fn to_string(self) -> String {
+        return "v" + self.major.to_string() + "." + self.minor.to_string();
+    }
+}
+
+fn max<T: Comparable<T>>(a: T, b: T) -> T {
+    if a.compare_to(b) >= 0 {
+        return a;
+    }
+    return b;
+}
+
+// Insertion sort into a new array of the same element type.
+fn sort<T: Comparable<T>>(items: Array<T>) -> Array<T> {
+    let out: Array<T> = [];
+    for x in items {
+        let mut i = 0;
+        while i < out.len() && out[i].compare_to(x) <= 0 {
+            i = i + 1;
+        }
+        out.insert(i, x);
+    }
+    return out;
+}
+
+// Several bounds, written in a `where` clause.
+fn join<T>(items: Array<T>) -> String where T: Comparable<T> + Display {
+    let mut out = "";
+    for x in sort(items) {
+        out = out + x.to_string() + " ";
+    }
+    return out;
+}
+
+// A class keeps its elements ordered on every insertion.
+class SortedList<T: Comparable<T>> {
+    pub items: Array<T>;
+    pub init(self) {
+        self.items = [];
+    }
+    pub fn add(self, x: T) {
+        let mut i = 0;
+        while i < self.items.len() && self.items[i].compare_to(x) <= 0 {
+            i = i + 1;
+        }
+        self.items.insert(i, x);
+    }
+    pub fn first(self) -> T {
+        return self.items[0];
+    }
+}
+
+fn main() {
+    println(max(3, 9));
+    println(max("pear", "fig"));
+    println(max(new Version(1, 4), new Version(1, 10)).to_string());
+
+    println(join([5, 1, 4]));
+    println(join(["pear", "fig", "apple"]));
+    println(join([new Version(2, 0), new Version(1, 9), new Version(1, 10)]));
+
+    let words = new SortedList<String>();
+    words.add("m");
+    words.add("c");
+    words.add("x");
+    println(words.first(), words.items.len());
+
+    let versions = new SortedList<Version>();
+    versions.add(new Version(3, 1));
+    versions.add(new Version(0, 7));
+    println(versions.first().to_string());
+}

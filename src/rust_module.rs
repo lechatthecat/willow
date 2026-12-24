@@ -599,6 +599,7 @@ impl Deriver<'_> {
             ensures: vec![],
             effect_contracts: vec![],
             type_params: vec![],
+            bounds: Vec::new(),
             rust_bridge: Some(Box::new(symbol)),
             name,
             modifiers,
@@ -1297,6 +1298,7 @@ impl RecordInterfaces {
             name: name.clone(),
             public: true,
             type_params: vec![],
+            bounds: Vec::new(),
             variants: vec![EnumVariant {
                 name: "$rust_handle".into(),
                 payload: vec![Type::I64],
@@ -1340,6 +1342,7 @@ impl RecordInterfaces {
             ensures: vec![],
             effect_contracts: vec![],
             type_params: vec![],
+            bounds: Vec::new(),
             name: format!("{name}_close"),
             modifiers: Modifiers::PUBLIC,
             params: vec![Param {
@@ -1495,11 +1498,13 @@ impl RecordInterfaces {
         program.items.push(Item::Class(ClassDecl {
             abi_storage: None,
             type_params: vec![],
+            bounds: Vec::new(),
             name,
             modifiers: Modifiers::PUBLIC,
             base_class: None,
             implements: vec![],
             source_implements_len: 0,
+            implements_spans: Vec::new(),
             fields,
             methods: vec![],
             constructors: vec![],

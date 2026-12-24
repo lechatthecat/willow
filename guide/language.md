@@ -123,6 +123,86 @@ Using `self` in a static method's parameters or body is an error. Interfaces
 declare instance methods; static interface members are unsupported. The
 explicit receiver is also required on constructors: `init(self, ...)`.
 
+## Generics and interface bounds
+
+Functions, classes, interfaces, enums and methods take type parameters. A
+parameter can be bounded by one or more interfaces, inline or in a `where`
+clause on functions, classes and methods:
+
+```willow
+fn max<T: Comparable<T>>(a: T, b: T) -> T {
+    if a.compare_to(b) >= 0 { return a; }
+    return b;
+}
+fn join<T>(items: Array<T>) -> String where T: Comparable<T> + Display { ... }
+class SortedList<T: Comparable<T>> { ... }
+```
+
+Inside the body only the bound interfaces' methods (and those of their
+super-interfaces) can be called on `T`; an unbounded `T` supports only
+operations valid for every type. Each use checks its type arguments, written
+or inferred: a function call, `new`, an enum variant, a written enum or
+interface type, and an `implements` clause. A class or interface meets a bound
+by declaration (`implements`, inherited from a base class, or `extends`).
+Builtin scalars and `String` meet it when they have every method with the same
+signature; the prelude's `Comparable<T>` (`compare_to`) and `Display`
+(`to_string`) are met that way. A subclass meets `Comparable<Base>`, not
+`Comparable<Sub>`; call `max<Base>(...)` to compare as the base type.
+`Send` and `Sync` keep their inferred meaning as bounds. An unsatisfied bound
+is E0201, naming the interface and the missing methods.
+
+Each instantiation is compiled separately: a call through a bound is a static
+call on the concrete type, with no boxing. Effect contracts, read-only array
+checks and `@verified` obligations are judged on each instance with its
+concrete methods. Effect and parallel queries on the generic template itself
+report the union over its instances.
+
+### Method type parameters
+
+Class, interface and static methods can declare their own type parameters. A
+method can use them together with its class's parameters. A method parameter
+cannot repeat a class parameter's name (E0351).
+
+```willow
+class Box<T> {
+    pub value: T;
+    pub fn map<U>(self, f: fn(T) -> U) -> Box<U> { new Box(f(self.value)) }
+    pub fn show<U>(self, u: U) -> String where U: Display { u.to_string() }
+    pub static fn of<U>(u: U) -> Box<U> { new Box(u) }
+}
+fn main() {
+    let b = new Box(3);
+    println(b.map(|x| x * 2).value);       // inferred: U = i64
+    println(b.map<f64>(|x| 0.5).value);    // written
+    println(Box<i64>::of<bool>(true).value);
+}
+```
+
+Type arguments are inferred from the arguments and the expected type, or
+written after the method name. A wrong count, or type arguments on a method
+without type parameters, is E0201. Each distinct set of method type arguments
+on each class instance compiles to its own copy, like a generic function.
+Equivalent calls share one copy.
+
+A method with its own type parameters is statically dispatched and final.
+It cannot be `open`, cannot override a method, and a subclass cannot declare
+a method with the same name (E0701). A subclass inherits and calls it unchanged.
+
+An interface method can declare its own type parameters. An implementation
+must declare the same number of type parameters. Its signature must match
+after renaming them in order. Its bounds may be weaker than the interface's, never stronger
+(E0201). A default body with method type parameters is copied per call, like any
+method with its own type parameters.
+A class cannot implement a second instantiation of an interface whose default
+with method type parameters it already inherits from a base (E0701).
+
+An interface whose method declares its own type parameters, or one that extends
+such an interface, is bound-only. It can appear only as a bound (`fn f<M: Mapper>(m: M)`,
+`class C<M: Mapper>`), in `implements` and in `extends`. Using it as a value
+type, for a parameter, local, field, return or array element, is E0836.
+Calls through the bound compile per concrete type, so no dynamic dispatch
+table is needed.
+
 ## Reference arguments and storage permissions
 
 The parameter signature determines the callee's access. An `&mut T` parameter

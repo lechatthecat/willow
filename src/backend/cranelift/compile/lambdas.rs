@@ -221,6 +221,7 @@ impl UnitCodegenContext<'_> {
             effect_contracts: Vec::new(),
             return_type_span: None,
             type_params: Vec::new(),
+            bounds: Vec::new(),
             name: name.to_string(),
             modifiers: Default::default(),
             params,

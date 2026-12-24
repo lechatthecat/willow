@@ -538,7 +538,7 @@ fn sentinel_diagnostics_static_call_argument_work() {
         let result = checker.resolve_static_call(
             name,
             &[],
-            "make",
+            ("make", &[]),
             &args,
             (ExprId::fresh(), Span::dummy(), Span::dummy()),
             super::CallContext::default(),

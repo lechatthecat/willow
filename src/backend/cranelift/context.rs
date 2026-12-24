@@ -314,6 +314,7 @@ mod tests {
 
     fn enum_info(name: &str) -> EnumInfo {
         EnumInfo {
+            bounds: Vec::new(),
             name: name.into(),
             public: true,
             type_params: vec![],
@@ -335,6 +336,7 @@ mod tests {
                     format!("$type$mono${i:064x}"),
                     crate::semantic::symbols::InstantiationType::Enum(
                         crate::semantic::symbols::EnumInfo {
+                            bounds: Vec::new(),
                             name: format!("origin::Kind{i}"),
                             public: true,
                             type_params: vec![],

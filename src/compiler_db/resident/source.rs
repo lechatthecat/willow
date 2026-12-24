@@ -173,6 +173,12 @@ pub(super) struct SourceIndex {
     imports: HashMap<String, Vec<ImportDecl>>,
     pub(super) templates: Option<Box<super::Templates>>,
     by_name: HashMap<crate::semantic::ids::FunctionId, usize>,
+    /// Project-wide names of methods with their own type parameters, shared
+    /// by every unit; `None` when the project declares none. Expansion strips
+    /// those templates from the retained declarations, so a reparsed body
+    /// that names one cannot be re-checked here: it is handed to the
+    /// authoritative frontend. Other bodies stay incremental.
+    pub(super) method_type_params: Option<std::rc::Rc<HashSet<String>>>,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Shift {
@@ -567,6 +573,7 @@ impl SourceIndex {
             imports,
             templates: templates.map(Box::new),
             by_name,
+            method_type_params: None,
         }
     }
 
@@ -956,6 +963,11 @@ impl SourceIndex {
                 t.span.col += start.column;
             }
             t.span.line += start.lines;
+        }
+        if let Some(methods) = &self.method_type_params
+            && names.iter().any(|name| methods.contains(name))
+        {
+            return None;
         }
         let generics = self
             .templates

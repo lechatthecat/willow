@@ -41,6 +41,11 @@ pub(crate) struct Templates {
     pub(super) storage: Option<Rc<StorageTemplate>>,
     functions: HashMap<String, Binding<FunctionDecl>>,
     instances: HashMap<String, HashMap<String, Type>>,
+    /// Names of the class and interface methods this unit declares with
+    /// their own type parameters. Expansion strips those templates from the
+    /// retained declarations, so a retained body that names one is recomputed
+    /// by the authoritative frontend (see `SourceIndex::method_type_params`).
+    pub(crate) generic_methods: Vec<String>,
 }
 
 fn template_with_body(signature: &ClassDecl, fragment: &ClassDecl) -> Result<ClassDecl> {
@@ -642,7 +647,7 @@ impl Templates {
                     }
                     Some(FunctionId::free(source_name(&f.name)))
                 }
-                Item::Class(_) if instance.method_only => {
+                Item::Class(_) if instance.kind.is_method_fragment() => {
                     let id = instance_key(&instance.item).0;
                     if matches!(&instance.item, Item::Class(c) if c.span.file_id==unit.file_id())
                         && self.method(id).is_some()

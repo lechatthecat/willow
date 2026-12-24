@@ -327,11 +327,22 @@ impl Parser {
         }
     }
 
-    fn parse_type_parameters(&mut self) -> Result<Vec<String>, Diagnostic> {
+    fn parse_type_parameters(&mut self) -> Result<(Vec<String>, Vec<TypeBound>), Diagnostic> {
+        self.parse_type_parameters_within(&[])
+    }
+
+    /// `<T, U: Show>`; `enclosing` holds the declaration's outer parameters
+    /// (a class's or interface's for a method's own list), which a name may
+    /// not repeat.
+    fn parse_type_parameters_within(
+        &mut self,
+        enclosing: &[String],
+    ) -> Result<(Vec<String>, Vec<TypeBound>), Diagnostic> {
         let mut params = Vec::new();
+        let mut bounds = Vec::new();
         let mut seen = std::collections::HashSet::new();
         if !self.eat(TokenKind::Lt) {
-            return Ok(params);
+            return Ok((params, bounds));
         }
         loop {
             let span = self.current_span();
@@ -349,9 +360,23 @@ impl Parser {
                     "already declared in this parameter list",
                 )));
             }
+            if enclosing.contains(&name) {
+                return Err(Diagnostic::new(
+                    Severity::Error,
+                    ErrorCode::E0351,
+                    format!(
+                        "type parameter `{name}` repeats a parameter of the enclosing declaration"
+                    ),
+                )
+                .with_label(Label::primary(
+                    span,
+                    "already declared on the class or interface",
+                ))
+                .with_help("give the method's type parameter a different name"));
+            }
             if self.check(TokenKind::Colon) {
-                let bound = self.unsupported_bound(&name, false);
-                self.recovered_errors.push(bound);
+                let bound = self.parse_type_bound(name.clone(), span)?;
+                bounds.push(bound);
             }
             params.push(name);
             if !self.eat(TokenKind::Comma) {
@@ -359,78 +384,85 @@ impl Parser {
             }
         }
         self.expect(TokenKind::Gt)?;
-        Ok(params)
+        Ok((params, bounds))
     }
 
-    /// A `where T: Show` clause on a function or class declaration. Only a
-    /// method's `where` restricts a class type parameter to listed types.
-    /// Each predicate is reported and skipped so the declaration still parses.
-    fn reject_where_clause(&mut self) -> Result<(), Diagnostic> {
+    /// `: Show + Comparable<T>` after a type parameter, with the parser at
+    /// the `:`. Bounds are types here; the checker requires each to name an
+    /// interface.
+    fn parse_type_bound(
+        &mut self,
+        parameter: String,
+        start: Span,
+    ) -> Result<TypeBound, Diagnostic> {
+        self.expect(TokenKind::Colon)?;
+        let mut interfaces = vec![self.parse_type()?];
+        while self.eat(TokenKind::Plus) {
+            interfaces.push(self.parse_type()?);
+        }
+        Ok(TypeBound {
+            parameter,
+            interfaces,
+            span: start.to(self.previous_span()),
+        })
+    }
+
+    /// A `where T: Show, U: Eq + Hash` clause on a function or class
+    /// declaration: the same bounds as `<T: Show>`, merged into `bounds`.
+    /// Only a method's `where` restricts a class type parameter to listed
+    /// scalar types instead.
+    fn parse_where_clause(
+        &mut self,
+        type_params: &[String],
+        bounds: &mut Vec<TypeBound>,
+    ) -> Result<(), Diagnostic> {
         if !matches!(self.peek_kind(), TokenKind::Ident(n) if n == "where") {
             return Ok(());
         }
-        let mut keyword = Some(self.current_span());
+        let keyword = self.current_span();
         self.advance();
         loop {
-            let start = keyword.take().unwrap_or_else(|| self.current_span());
+            let start = self.current_span();
             let TokenKind::Ident(parameter) = self.peek_kind().clone() else {
-                return Err(unsupported_where(start));
+                return Err(unsupported_where(keyword));
             };
             self.advance();
             if !self.check(TokenKind::Colon) {
-                return Err(unsupported_where(start));
+                return Err(unsupported_where(keyword));
             }
-            let mut diagnostic = self.unsupported_bound(&parameter, true);
-            if let Some(label) = diagnostic.labels.first_mut() {
-                label.span = start.to(label.span);
+            if !type_params.contains(&parameter) {
+                return Err(Diagnostic::new(
+                    Severity::Error,
+                    ErrorCode::E0350,
+                    format!("`where` names unknown type parameter `{parameter}`"),
+                )
+                .with_label(Label::primary(
+                    start,
+                    "not a type parameter of this declaration",
+                ))
+                .with_help(
+                    "a `where` bound must name one of the declaration's own type parameters",
+                ));
             }
-            self.recovered_errors.push(diagnostic);
+            let bound = self.parse_type_bound(parameter, start)?;
+            match bounds.iter_mut().find(|b| b.parameter == bound.parameter) {
+                Some(existing) => {
+                    existing.interfaces.extend(bound.interfaces);
+                    existing.span = existing.span.to(bound.span);
+                }
+                None => bounds.push(bound),
+            }
             if !self.eat(TokenKind::Comma) {
                 return Ok(());
             }
         }
     }
 
-    /// `<T: Show>` or `where T: Show`, with the parser at the `:`. Willow
-    /// generics take every type, so report the bound with the two forms that
-    /// express the requirement instead.
-    fn unsupported_bound(&mut self, parameter: &str, clause: bool) -> Diagnostic {
-        let start = self.current_span();
-        self.advance();
-        let mut bounds = Vec::new();
-        while let Ok(ty) = self.parse_type() {
-            bounds.push(bound_spelling(&ty));
-            if !self.eat(TokenKind::Plus) {
-                break;
-            }
-        }
-        let span = start.to(self.previous_span());
-        let bound = bounds.join(" + ");
-        let interface = bounds.first().map_or("Show", String::as_str);
-        let written = if clause {
-            format!("where {parameter}: {bound}")
-        } else {
-            format!("{parameter}: {bound}")
-        };
-        Diagnostic::new(
-            Severity::Error,
-            ErrorCode::E0102,
-            format!("type parameter bounds are not supported: `{written}`"),
-        )
-        .with_label(Label::primary(span, "bound on a type parameter"))
-        .with_note(format!(
-            "a type parameter accepts every type, so a generic body may only use operations valid for all of them; `{parameter}` cannot require an interface"
-        ))
-        .with_help(format!(
-            "take the interface itself instead of `{parameter}`, as in `x: {interface}` or `Array<{interface}>`, so method calls dispatch through it; or keep `{parameter}` and pass the operation as a function parameter, as in `op: fn({parameter}) -> String`"
-        ))
-    }
-
     pub(super) fn parse_enum_decl(&mut self, public: bool) -> Result<EnumDecl, Diagnostic> {
         let start = self.current_span();
         self.expect(TokenKind::Enum)?;
         let name = self.expect_ident()?;
-        let type_params = self.parse_type_parameters()?;
+        let (type_params, bounds) = self.parse_type_parameters()?;
         self.expect(TokenKind::LBrace)?;
         let mut variants = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
@@ -465,6 +497,7 @@ impl Parser {
             name,
             public,
             type_params,
+            bounds,
             variants,
             span,
         })
@@ -475,7 +508,7 @@ impl Parser {
         self.expect(TokenKind::Class)?;
         let name = self.expect_ident()?;
 
-        let type_params = match self.parse_type_parameters() {
+        let (type_params, mut bounds) = match self.parse_type_parameters() {
             Ok(params) => params,
             Err(diagnostic) => {
                 // Recover the entire malformed class, without interpreting its
@@ -504,14 +537,19 @@ impl Parser {
         // `implements I, J` — comes after `extends` if both are present. Parsed
         // as types so generic interfaces (`implements From<E>`) keep their args.
         let mut implements = Vec::new();
+        let mut implements_spans = Vec::new();
         if self.eat(TokenKind::Implements) {
-            implements.push(self.parse_type()?);
-            while self.eat(TokenKind::Comma) {
+            loop {
+                let start = self.current_span();
                 implements.push(self.parse_type()?);
+                implements_spans.push(start.to(self.previous_span()));
+                if !self.eat(TokenKind::Comma) {
+                    break;
+                }
             }
         }
 
-        self.reject_where_clause()?;
+        self.parse_where_clause(&type_params, &mut bounds)?;
         self.expect(TokenKind::LBrace)?;
 
         let mut fields = Vec::new();
@@ -537,7 +575,7 @@ impl Parser {
                     }
                 }
                 MemberHead::Method(modifiers) => {
-                    let mut method = self.parse_method(modifiers)?;
+                    let mut method = self.parse_method(modifiers, &type_params)?;
                     Self::reject_sending(&contracts, &method.params, "methods")?;
                     method.effect_contracts = contracts;
                     methods.push(method);
@@ -558,10 +596,12 @@ impl Parser {
         Ok(ClassDecl {
             abi_storage: None,
             type_params,
+            bounds,
             name,
             modifiers,
             base_class,
             source_implements_len: implements.len(),
+            implements_spans,
             implements,
             fields,
             methods,
@@ -576,12 +616,13 @@ impl Parser {
         let name = self.expect_ident()?;
         // Optional generic type parameters: `<T>` or `<T, U>`.
         let mut type_params = Vec::new();
+        let mut bounds = Vec::new();
         if self.eat(TokenKind::Lt) {
             while !matches!(self.peek_kind(), TokenKind::Gt | TokenKind::Eof) {
+                let span = self.current_span();
                 let parameter = self.expect_ident()?;
                 if self.check(TokenKind::Colon) {
-                    let bound = self.unsupported_bound(&parameter, false);
-                    self.recovered_errors.push(bound);
+                    bounds.push(self.parse_type_bound(parameter.clone(), span)?);
                 }
                 type_params.push(parameter);
                 if matches!(self.peek_kind(), TokenKind::Comma) {
@@ -667,7 +708,7 @@ impl Parser {
                     self.err_structural("expected an interface method (`fn name(...) -> Type;`)")
                 );
             }
-            let mut method = self.parse_interface_method()?;
+            let mut method = self.parse_interface_method(&type_params)?;
             Self::reject_sending(&contracts, &method.params, "interface methods")?;
             method.effect_contracts = contracts;
             methods.push(method);
@@ -682,6 +723,7 @@ impl Parser {
             name,
             public,
             type_params,
+            bounds,
             extends,
             methods,
             instance_of: None,
@@ -730,14 +772,20 @@ impl Parser {
         Ok(params)
     }
 
-    pub(super) fn parse_interface_method(&mut self) -> Result<InterfaceMethodDecl, Diagnostic> {
+    pub(super) fn parse_interface_method(
+        &mut self,
+        enclosing: &[String],
+    ) -> Result<InterfaceMethodDecl, Diagnostic> {
         let scope = self.default_import_usage.scope();
-        let result = self.parse_interface_method_inner().await;
+        let result = self.parse_interface_method_inner(enclosing).await;
         self.default_import_usage.restore(scope);
         result
     }
 
-    async fn parse_interface_method_inner(&mut self) -> Result<InterfaceMethodDecl, Diagnostic> {
+    async fn parse_interface_method_inner(
+        &mut self,
+        enclosing: &[String],
+    ) -> Result<InterfaceMethodDecl, Diagnostic> {
         let start = self.current_span();
         self.expect(TokenKind::Fn)?;
         let name_span = self.current_span();
@@ -751,6 +799,8 @@ impl Parser {
             .with_label(Label::primary(name_span, "`fn init` is not a method"))
             .with_help("choose a different method name; constructors are class-only `init(self, ...)` declarations"));
         }
+        let (type_params, mut bounds) = self.parse_type_parameters_within(enclosing)?;
+        self.default_import_usage.type_parameters(&type_params);
         let params = self.parse_method_params(false).await?;
 
         let return_type = if self.eat(TokenKind::Arrow) {
@@ -758,6 +808,7 @@ impl Parser {
         } else {
             Type::Void
         };
+        self.parse_method_where_clause(&type_params, enclosing, true, &mut bounds)?;
 
         // A method with a body (`{ ... }`) is a DEFAULT method;
         // a method ending in `;` is signature-only (required). Both declare
@@ -781,6 +832,8 @@ impl Parser {
         Ok(InterfaceMethodDecl {
             effect_contracts: Vec::new(),
             name,
+            type_params,
+            bounds,
             params,
             is_static: false,
             return_type,
@@ -841,7 +894,112 @@ impl Parser {
         })
     }
 
-    pub(super) fn parse_method(&mut self, modifiers: Modifiers) -> Result<MethodDecl, Diagnostic> {
+    /// A method's own `where` clause. An entry naming one of the method's
+    /// type parameters is an interface bound (`U: Show + Eq`), merged into
+    /// `bounds`. In a class method, any other entry is the method's single
+    /// finite domain for a class type parameter (`T: i64 | f64`); a second one
+    /// is rejected. An interface method cannot restrict its interface's
+    /// parameters.
+    fn parse_method_where_clause(
+        &mut self,
+        method_params: &[String],
+        enclosing: &[String],
+        interface: bool,
+        bounds: &mut Vec<TypeBound>,
+    ) -> Result<Option<Box<MethodConstraint>>, Diagnostic> {
+        if !matches!(self.peek_kind(), TokenKind::Ident(n) if n == "where") {
+            return Ok(None);
+        }
+        let keyword = self.current_span();
+        self.advance();
+        let mut constraint: Option<Box<MethodConstraint>> = None;
+        loop {
+            let start = self.current_span();
+            let TokenKind::Ident(parameter) = self.peek_kind().clone() else {
+                return Err(unsupported_where(keyword));
+            };
+            if method_params.contains(&parameter) {
+                self.advance();
+                if !self.check(TokenKind::Colon) {
+                    return Err(unsupported_where(keyword));
+                }
+                let bound = self.parse_type_bound(parameter, start)?;
+                if self.check(TokenKind::Pipe) {
+                    return Err(Diagnostic::new(
+                        Severity::Error,
+                        ErrorCode::E0102,
+                        format!(
+                            "method type parameter `{}` cannot be restricted to a list of types",
+                            bound.parameter
+                        ),
+                    )
+                    .with_label(Label::primary(self.current_span(), "`|` alternatives"))
+                    .with_help(
+                        "bound a method type parameter by interfaces (`U: Show + Eq`); a finite `|` domain applies only to a class type parameter",
+                    ));
+                }
+                match bounds.iter_mut().find(|b| b.parameter == bound.parameter) {
+                    Some(existing) => {
+                        existing.interfaces.extend(bound.interfaces);
+                        existing.span = existing.span.to(bound.span);
+                    }
+                    None => bounds.push(bound),
+                }
+            } else if interface {
+                let (code, message, help) = if enclosing.contains(&parameter) {
+                    (
+                        ErrorCode::E0102,
+                        format!(
+                            "an interface method cannot add a `where` restriction on interface parameter `{parameter}`"
+                        ),
+                        "bound the parameter on the interface itself (`interface I<T: Show>`)",
+                    )
+                } else {
+                    (
+                        ErrorCode::E0350,
+                        format!("`where` names unknown type parameter `{parameter}`"),
+                        "a method's `where` bound must name one of the method's own type parameters",
+                    )
+                };
+                return Err(Diagnostic::new(Severity::Error, code, message)
+                    .with_label(Label::primary(start, "not a type parameter of this method"))
+                    .with_help(help));
+            } else {
+                if constraint.is_some() {
+                    return Err(Diagnostic::new(
+                        Severity::Error,
+                        ErrorCode::E0102,
+                        "a method can restrict at most one class type parameter to a list of types",
+                    )
+                    .with_label(Label::primary(start, "second finite-domain restriction"))
+                    .with_help("split the method, or restrict the remaining parameter where the method is called"));
+                }
+                self.advance();
+                self.type_uses.push(TypeUse {
+                    name: parameter.clone(),
+                    span: start,
+                });
+                self.expect(TokenKind::Colon)?;
+                let mut alternatives = vec![self.parse_type()?];
+                while self.eat(TokenKind::Pipe) {
+                    alternatives.push(self.parse_type()?);
+                }
+                constraint = Some(Box::new(MethodConstraint {
+                    parameter,
+                    alternatives,
+                }));
+            }
+            if !self.eat(TokenKind::Comma) {
+                return Ok(constraint);
+            }
+        }
+    }
+
+    pub(super) fn parse_method(
+        &mut self,
+        modifiers: Modifiers,
+        enclosing: &[String],
+    ) -> Result<MethodDecl, Diagnostic> {
         let start = self.current_span();
         self.expect(TokenKind::Fn)?;
         let name_span = self.current_span();
@@ -857,6 +1015,7 @@ impl Parser {
                 "write `init(self, ...)` for a constructor, or choose a different method name",
             ));
         }
+        let (type_params, mut bounds) = self.parse_type_parameters_within(enclosing)?;
         let params = self
             .parse_method_params(modifiers.contains(Modifiers::STATIC))
             .await?;
@@ -865,26 +1024,8 @@ impl Parser {
         } else {
             Type::Void
         };
-        let constraint = if matches!(self.peek_kind(), TokenKind::Ident(n) if n == "where") {
-            self.advance();
-            let parameter_span = self.current_span();
-            let parameter = self.expect_ident()?;
-            self.type_uses.push(TypeUse {
-                name: parameter.clone(),
-                span: parameter_span,
-            });
-            self.expect(TokenKind::Colon)?;
-            let mut alternatives = vec![self.parse_type()?];
-            while self.eat(TokenKind::Pipe) {
-                alternatives.push(self.parse_type()?);
-            }
-            Some(Box::new(MethodConstraint {
-                parameter,
-                alternatives,
-            }))
-        } else {
-            None
-        };
+        let constraint =
+            self.parse_method_where_clause(&type_params, enclosing, false, &mut bounds)?;
         let body = self.parse_callable_block()?;
         let span = start.to(body.span);
 
@@ -892,6 +1033,8 @@ impl Parser {
             effect_contracts: Vec::new(),
             array_body_optimization: crate::parser::ast::ArrayBodyOptimization::None,
             constraint,
+            type_params,
+            bounds,
             name,
             modifiers,
             params,
@@ -964,7 +1107,7 @@ impl Parser {
         let start = self.current_span();
         self.expect(TokenKind::Fn)?;
         let name = self.expect_ident()?;
-        let type_params = self.parse_type_parameters()?;
+        let (type_params, mut bounds) = self.parse_type_parameters()?;
         self.expect(TokenKind::LParen)?;
 
         let mut params = Vec::new();
@@ -984,7 +1127,7 @@ impl Parser {
             (Type::Void, None)
         };
 
-        self.reject_where_clause()?;
+        self.parse_where_clause(&type_params, &mut bounds)?;
         let mut requires = Vec::new();
         let mut ensures = Vec::new();
         while let TokenKind::Ident(keyword) = self.peek_kind() {
@@ -1012,6 +1155,7 @@ impl Parser {
             ensures,
             effect_contracts: Vec::new(),
             type_params,
+            bounds,
             name,
             modifiers,
             params,
@@ -1069,6 +1213,7 @@ impl Parser {
             ensures: Vec::new(),
             effect_contracts: Vec::new(),
             type_params: Vec::new(),
+            bounds: Vec::new(),
             name,
             modifiers,
             params: Vec::new(),
@@ -1763,43 +1908,4 @@ fn unsupported_where(span: Span) -> Diagnostic {
         "`where` clauses are not supported here",
     )
     .with_label(Label::primary(span, "`where` clause"))
-}
-
-/// A bound as written, for diagnostics: an interface name with its arguments.
-fn bound_spelling(ty: &Type) -> String {
-    let list = |types: &[Type]| {
-        types
-            .iter()
-            .map(bound_spelling)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    match ty {
-        Type::I8 => "i8".to_string(),
-        Type::Reference(element, mutable) => format!(
-            "{}{}",
-            if *mutable { "&mut " } else { "&" },
-            bound_spelling(element)
-        ),
-        Type::I16 => "i16".to_string(),
-        Type::I32 => "i32".to_string(),
-        Type::I64 => "i64".to_string(),
-        Type::U8 => "u8".to_string(),
-        Type::U16 => "u16".to_string(),
-        Type::U32 => "u32".to_string(),
-        Type::U64 => "u64".to_string(),
-        Type::Char => "char".to_string(),
-        Type::F64 => "f64".to_string(),
-        Type::Bool => "bool".to_string(),
-        Type::String => "String".to_string(),
-        Type::Void => "void".to_string(),
-        Type::Never => "!".to_string(),
-        Type::Named(name) => name.clone(),
-        Type::Array(element) => format!("Array<{}>", bound_spelling(element)),
-        Type::FixedArray(element, n) => format!("[{}; {n}]", bound_spelling(element)),
-        Type::Generic(name, args) => format!("{name}<{}>", list(args)),
-        Type::Fn(params, ret) | Type::Closure(params, ret) => {
-            format!("fn({}) -> {}", list(params), bound_spelling(ret))
-        }
-    }
 }

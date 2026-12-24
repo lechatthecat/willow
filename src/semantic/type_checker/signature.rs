@@ -342,6 +342,7 @@ impl TypeChecker {
             declaration_span: f.span,
             module_path: None,
             constant: f.constant.clone(),
+            bounds: Vec::new(),
         };
         let symbols = capture.map(SymbolReadCapture::finish).unwrap_or_default();
         if let Some((mut reads, mut state)) = self.signatures.finish()

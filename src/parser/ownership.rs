@@ -549,11 +549,18 @@ clone_shell_struct!(CallExpr {
     syntax: [args]
 });
 clone_shell_struct!(MethodCallExpr {
-    metadata: [method, spawn, chain_start],
+    metadata: [method, type_args, spawn, chain_start],
     syntax: [object, args]
 });
 clone_shell_struct!(StaticCallExpr {
-    metadata: [class, type_args, method, method_span, spawn],
+    metadata: [
+        class,
+        type_args,
+        method,
+        method_type_args,
+        method_span,
+        spawn
+    ],
     syntax: [args]
 });
 clone_shell_struct!(NewExpr {

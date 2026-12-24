@@ -127,6 +127,7 @@ mod tests {
 
     fn class(name: &str, base: Option<&str>, methods: &[&str]) -> ClassInfo {
         ClassInfo {
+            bounds: Vec::new(),
             name: name.into(),
             public: true,
             is_open: true,
@@ -153,6 +154,8 @@ mod tests {
                             is_open: true,
                             is_override: false,
                             declaration_span: Span::dummy(),
+                            type_params: Vec::new(),
+                            bounds: Vec::new(),
                         },
                     )
                 })

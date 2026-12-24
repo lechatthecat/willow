@@ -233,6 +233,7 @@ fn closure_type_canonicalization_perspectives() {
     codegen.enum_infos.insert(
         "origin::Choice",
         EnumInfo {
+            bounds: Vec::new(),
             name: "origin::Choice".into(),
             public: true,
             type_params: vec![],
@@ -613,6 +614,7 @@ fn enum_infos_with(name: &str, variants: &[(&str, Vec<Type>)]) -> TypeMap<'stati
     map.insert(
         name.to_string(),
         EnumInfo {
+            bounds: Vec::new(),
             name: name.to_string().into(),
             public: true,
             type_params: vec![],

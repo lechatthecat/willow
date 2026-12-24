@@ -1,13 +1,20 @@
-//! Willow generics have no interface bounds. A written bound, a `where`
-//! clause, and a method call on a type parameter each explain the limit and
-//! name the interface-parameter and function-parameter alternatives.
+//! Interface bounds on type parameters (`fn max<T: Comparable<T>>`): the
+//! written forms, calls through a bound inside the template, and the use-site
+//! check of every bound against the type arguments.
 use crate::diagnostics::{Diagnostic, ErrorCode, Severity};
 
 const PRELUDE: &str = "import std::collections::{Array, FrozenArray};
 interface Show { fn show(self) -> String; }
 interface Scale { fn scale(self, by: i64, label: String) -> f64; }
 interface Wrap<T> { fn wrap(self) -> T; }
-class N implements Show { pub v: i64; pub fn show(self) -> String { return \"n\"; } }
+class N implements Show, Comparable<N> {
+    pub v: i64;
+    pub init(self, v: i64) { self.v = v; }
+    pub fn show(self) -> String { return \"n\"; }
+    pub fn compare_to(self, other: N) -> i64 { return self.v - other.v; }
+}
+class Plain { pub v: i64; pub init(self, v: i64) { self.v = v; } }
+fn max<T: Comparable<T>>(a: T, b: T) -> T { if a.compare_to(b) >= 0 { return a; } return b; }
 ";
 
 fn parse_errors(source: &str) -> Vec<Diagnostic> {
@@ -20,8 +27,11 @@ fn parse_errors(source: &str) -> Vec<Diagnostic> {
 fn check_errors(body: &str) -> Vec<Diagnostic> {
     let source = format!("{PRELUDE}\n{body}");
     let tokens = crate::lexer::Lexer::new(&source).tokenize().expect("lex");
-    let (program, parse_errors) = crate::parser::Parser::new(tokens).parse();
+    let (mut program, parse_errors) = crate::parser::Parser::new(tokens).parse();
     assert!(parse_errors.is_empty(), "{source}: {parse_errors:?}");
+    // Desugaring composes inherited interface methods and contracts, as the
+    // compiler pipeline does.
+    crate::desugar::DesugarPass::run(&mut program, &mut []);
     let mut checker = crate::semantic::TypeChecker::new();
     crate::register_prelude(&mut checker).expect("prelude");
     checker.check_program(&program);
@@ -32,236 +42,347 @@ fn check_errors(body: &str) -> Vec<Diagnostic> {
         .collect()
 }
 
-fn assert_bound_error(name: &str, errors: &[Diagnostic], written: &str, interface: &str) {
-    assert_eq!(errors.len(), 1, "{name}: {errors:?}");
-    let error = &errors[0];
-    assert_eq!(error.code, ErrorCode::E0102, "{name}: {error:?}");
-    assert_eq!(
-        error.message,
-        format!("type parameter bounds are not supported: `{written}`"),
-        "{name}"
-    );
-    assert!(
-        error
-            .notes
-            .iter()
-            .any(|n| n.contains("cannot require an interface")),
-        "{name}: {:?}",
-        error.notes
-    );
-    let help = error.helps.join("\n");
-    assert!(
-        help.contains(&format!("`x: {interface}`"))
-            && help.contains(&format!("`Array<{interface}>`")),
-        "{name}: {help}"
-    );
-    assert!(help.contains("op: fn("), "{name}: {help}");
+fn assert_clean(name: &str, body: &str) {
+    let errors = check_errors(body);
+    assert!(errors.is_empty(), "{name}: {body}\n{errors:#?}");
+}
+
+/// Exactly one error, with `code`, whose message contains `message`.
+fn assert_one(name: &str, body: &str, code: ErrorCode, message: &str) -> Diagnostic {
+    let errors = check_errors(body);
+    assert_eq!(errors.len(), 1, "{name}: {body}\n{errors:#?}");
+    let error = errors.into_iter().next().unwrap();
+    assert_eq!(error.code, code, "{name}: {error:#?}");
+    assert!(error.message.contains(message), "{name}: {}", error.message);
+    error
 }
 
 #[test]
-fn written_bounds_explain_the_limit_everywhere_type_parameters_appear() {
-    for (name, source, written, interface) in [
+fn bounds_parse_on_every_generic_declaration() {
+    for (name, source) in [
         (
             "function",
             "fn join<T: Show>(xs: Array<T>) -> String { return \"\"; }",
-            "T: Show",
-            "Show",
         ),
         (
             "second parameter",
             "fn pair<A, B: Show>(a: A, b: B) -> A { return a; }",
-            "B: Show",
-            "Show",
         ),
         (
             "several bounds",
             "fn both<T: Show + Scale>(x: T) -> T { return x; }",
-            "T: Show + Scale",
-            "Show",
         ),
         (
-            "generic interface bound",
+            "generic interface",
             "fn unwrap<T: Wrap<i64>>(x: T) -> T { return x; }",
-            "T: Wrap<i64>",
-            "Wrap<i64>",
         ),
         (
-            "class",
-            "class Shelf<T: Show> { pub items: Array<T>; }",
-            "T: Show",
-            "Show",
+            "self-referential",
+            "fn top<T: Comparable<T>>(x: T) -> T { return x; }",
         ),
-        (
-            "enum",
-            "enum Tree<T: Show> { Leaf(T), Empty }",
-            "T: Show",
-            "Show",
-        ),
+        ("class", "class Shelf<T: Show> { pub items: Array<T>; }"),
+        ("enum", "enum Tree<T: Show> { Leaf(T), Empty }"),
         (
             "interface",
             "interface Holder<T: Show> { fn get(self) -> T; }",
-            "T: Show",
-            "Show",
-        ),
-        (
-            "async function",
-            "fn later<T: Show>(x: T) -> T { return x; }",
-            "T: Show",
-            "Show",
         ),
         (
             "public function",
             "pub fn shown<T: Show>(x: T) -> T { return x; }",
-            "T: Show",
-            "Show",
         ),
         (
-            "class with methods",
-            "class Shelf<T: Show> { pub item: T; pub fn get(self) -> T { return self.item; } }",
-            "T: Show",
-            "Show",
-        ),
-        (
-            "array bound",
-            "fn f<T: Array<i64>>(x: T) -> T { return x; }",
-            "T: Array<i64>",
-            "Array<i64>",
-        ),
-        (
-            "function where clause",
+            "function where",
             "fn join<T>(xs: Array<T>) -> String where T: Show { return \"\"; }",
-            "where T: Show",
-            "Show",
         ),
         (
-            "function where clause without return type",
+            "where without return type",
             "fn each<T>(xs: Array<T>) where T: Show { }",
-            "where T: Show",
-            "Show",
         ),
         (
-            "class where clause",
+            "class where",
             "class Shelf<T> where T: Show { pub items: Array<T>; }",
-            "where T: Show",
-            "Show",
+        ),
+        (
+            "where predicates",
+            "fn pair<A, B>(a: A, b: B) -> A where A: Show, B: Scale + Show { return a; }",
+        ),
+        (
+            "method constraint",
+            "class Cell<T> { pub v: T; pub fn twice(self) -> T where T: i64 | f64 { return self.v; } }",
         ),
     ] {
         let errors = parse_errors(source);
-        assert_bound_error(name, &errors, written, interface);
+        assert!(errors.is_empty(), "{name}: {errors:?}");
     }
 }
 
 #[test]
-fn where_clause_reports_each_predicate() {
-    let errors =
-        parse_errors("fn pair<A, B>(a: A, b: B) -> A where A: Show, B: Scale { return a; }");
-    let messages: Vec<_> = errors.iter().map(|d| d.message.as_str()).collect();
-    assert_eq!(
-        messages,
-        [
-            "type parameter bounds are not supported: `where A: Show`",
-            "type parameter bounds are not supported: `where B: Scale`",
-        ],
-        "{errors:?}"
-    );
+fn where_clause_bounds_merge_with_inline_bounds() {
+    let tokens = crate::lexer::Lexer::new(
+        "interface A { fn a(self); } interface B { fn b(self); }
+fn f<T: A>(x: T) where T: B { }",
+    )
+    .tokenize()
+    .expect("lex");
+    let (program, errors) = crate::parser::Parser::new(tokens).parse();
+    assert!(errors.is_empty(), "{errors:?}");
+    let function = program
+        .items
+        .iter()
+        .find_map(|item| match item {
+            crate::parser::ast::Item::Function(f) if f.name == "f" => Some(f),
+            _ => None,
+        })
+        .expect("f");
+    assert_eq!(function.bounds.len(), 1, "{:?}", function.bounds);
+    assert_eq!(function.bounds[0].interfaces.len(), 2);
 }
 
 #[test]
-fn malformed_where_clause_is_rejected_once() {
-    for source in [
-        "fn f<T>(x: T) -> T where { return x; }",
-        "fn f<T>(x: T) -> T where T { return x; }",
+fn malformed_where_clauses_are_rejected_once() {
+    for (source, message) in [
+        (
+            "fn f<T>(x: T) -> T where { return x; }",
+            "`where` clauses are not supported here",
+        ),
+        (
+            "fn f<T>(x: T) -> T where T { return x; }",
+            "`where` clauses are not supported here",
+        ),
+        (
+            "fn f<T>(x: T) -> T where U: Show { return x; }",
+            "unknown type parameter `U`",
+        ),
     ] {
         let errors = parse_errors(source);
         assert_eq!(errors.len(), 1, "{source}: {errors:?}");
-        assert_eq!(
-            errors[0].message, "`where` clauses are not supported here",
-            "{source}"
+        assert!(
+            errors[0].message.contains(message),
+            "{source}: {}",
+            errors[0].message
         );
     }
 }
 
 #[test]
-fn bound_label_covers_the_bound_text() {
-    for (source, covered) in [
+fn bound_methods_are_callable_and_type_parameters_are_preserved() {
+    for (name, body) in [
+        ("compare and return", "fn main() { let n: N = max(new N(1), new N(2)); println(n.v); }"),
         (
-            "fn join<T: Show>(xs: Array<T>) -> String { return \"\"; }",
-            ": Show",
+            "store in Array<T>",
+            "fn keep<T: Show>(x: T) -> Array<T> { let mut xs: Array<T> = []; xs.push(x); return xs; }
+fn main() { println(keep(new N(1)).len()); }",
         ),
         (
-            "fn join<T>(xs: Array<T>) -> String where T: Show { return \"\"; }",
-            "where T: Show",
+            "compare two elements",
+            "fn sorted<T: Comparable<T>>(xs: Array<T>) -> bool {
+    let mut i = 1;
+    while i < xs.len() { if xs[i - 1].compare_to(xs[i]) > 0 { return false; } i = i + 1; }
+    return true;
+}
+fn main() { println(sorted([1, 2, 3])); println(sorted([new N(2), new N(1)])); }",
+        ),
+        (
+            "several bounds",
+            "fn label<T: Comparable<T> + Show>(a: T, b: T) -> String { return max(a, b).show(); }
+fn main() { println(label(new N(1), new N(2))); }",
+        ),
+        (
+            "where clause",
+            "fn label<T>(x: T) -> String where T: Show { return x.show(); }
+fn main() { println(label(new N(3))); }",
+        ),
+        (
+            "bounded parameter passed on",
+            "fn top<T: Comparable<T>>(a: T, b: T, c: T) -> T { return max(max(a, b), c); }
+fn main() { println(top(1, 3, 2)); }",
+        ),
+        (
+            "lambda inside the template",
+            "fn best<T: Comparable<T>>(a: T, b: T) -> T { let pick = |x: T, y: T| max(x, y); return pick(a, b); }
+fn main() { println(best(\"a\", \"b\")); }",
+        ),
+        (
+            "class bound",
+            "class Box<T: Show> { pub v: T; pub init(self, v: T) { self.v = v; } pub fn label(self) -> String { return self.v.show(); } }
+fn main() { println(new Box<N>(new N(1)).label()); }",
+        ),
+        (
+            "enum bound",
+            "enum Tagged<T: Display> { Item(T), Empty }
+fn text<T: Display>(t: Tagged<T>) -> String { return match t { Tagged::Item(x) => x.to_string(), Tagged::Empty => \"-\" }; }
+fn main() { println(text(Tagged::Item(5))); }",
+        ),
+        (
+            "read-only array element",
+            "fn first_is_max<T: Comparable<T>>(xs: FrozenArray<T>) -> bool { return xs[0].compare_to(xs[1]) >= 0; }
+fn main() { println(first_is_max([2, 1].freeze())); }",
         ),
     ] {
-        let errors = parse_errors(source);
-        let full = format!("{PRELUDE}\n{source}");
-        let start = PRELUDE.len() + 1 + source.find(covered).expect("covered text");
-        let span = errors[0].labels[0].span;
-        assert_eq!(
-            (span.start, span.end),
-            (start, start + covered.len()),
-            "{}",
-            &full[span.start..span.end]
+        assert_clean(name, body);
+    }
+}
+
+#[test]
+fn builtin_types_satisfy_comparable_and_display() {
+    for (ty, value) in [
+        ("i64", "1"),
+        ("f64", "1.5"),
+        ("String", "\"s\""),
+        ("bool", "true"),
+        ("char", "'c'"),
+        ("u8", "1"),
+        ("i32", "1"),
+        ("u64", "1"),
+    ] {
+        assert_clean(
+            ty,
+            &format!(
+                "fn text<T: Comparable<T> + Display>(a: T, b: T) -> String {{ return max(a, b).to_string(); }}
+fn main() {{ let v: {ty} = {value}; println(text(v, v)); }}"
+            ),
         );
     }
 }
 
 #[test]
-fn bound_errors_do_not_cascade_into_later_items() {
-    let errors = parse_errors(
-        "fn join<T: Show>(xs: Array<T>) -> String { let s = xs.len(); return \"\"; }
-fn main() { println(join([new N(1)])); }",
-    );
-    assert_eq!(errors.len(), 1, "{errors:?}");
+fn unsatisfied_bounds_name_the_interface_and_missing_method() {
+    for (name, call, argument, interface, method) in [
+        (
+            "class without implements",
+            "max(new Plain(1), new Plain(2))",
+            "Plain",
+            "Comparable<Plain>",
+            "fn compare_to(self, Plain) -> i64",
+        ),
+        (
+            "array argument",
+            "max([1], [2])",
+            "Array<i64>",
+            "Comparable<Array<i64>>",
+            "compare_to",
+        ),
+        (
+            "explicit type argument",
+            "max<Plain>(new Plain(1), new Plain(2))",
+            "Plain",
+            "Comparable<Plain>",
+            "compare_to",
+        ),
+    ] {
+        let error = assert_one(
+            name,
+            &format!("fn main() {{ let x = {call}; }}"),
+            ErrorCode::E0201,
+            &format!(
+                "`{argument}` does not implement `{interface}`, required by bound `T: Comparable<T>` of function `max`"
+            ),
+        );
+        assert!(
+            error.notes.iter().any(|n| n.contains(method)),
+            "{name}: {:?}",
+            error.notes
+        );
+        assert!(!error.helps.is_empty(), "{name}");
+    }
 }
 
 #[test]
-fn method_where_constraint_is_still_accepted() {
-    let errors = parse_errors(
-        "class Cell<T> { pub v: T; pub fn twice(self) -> T where T: i64 | f64 { return self.v; } }",
+fn class_with_matching_method_but_no_implements_is_rejected() {
+    let error = assert_one(
+        "structural class",
+        "class Shape { pub init(self) {} pub fn compare_to(self, o: Shape) -> i64 { return 0; } }
+fn main() { let s = max(new Shape(), new Shape()); }",
+        ErrorCode::E0201,
+        "`Shape` does not implement `Comparable<Shape>`",
     );
-    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        error
+            .helps
+            .join("\n")
+            .contains("class Shape implements Comparable<Shape>")
+    );
 }
 
 #[test]
-fn method_call_on_type_parameter_names_the_alternatives() {
+fn every_declaration_kind_checks_its_bounds_at_the_use() {
+    for (name, body, message) in [
+        (
+            "class instantiation",
+            "class Box<T: Show> { pub v: T; pub init(self, v: T) { self.v = v; } }
+fn main() { let b = new Box<Plain>(new Plain(1)); }",
+            "required by bound `T: Show` of class `Box`",
+        ),
+        (
+            "inferred enum variant",
+            "enum Tagged<T: Show> { Item(T), Empty }
+fn main() { let t = Tagged::Item(new Plain(1)); }",
+            "required by bound `T: Show` of enum `Tagged`",
+        ),
+        (
+            "written enum type",
+            "enum Tagged<T: Show> { Item(T), Empty }
+fn main() { let t: Tagged<Plain> = Tagged::Empty; }",
+            "required by bound `T: Show` of enum `Tagged`",
+        ),
+        (
+            "implements clause",
+            "interface Holder<T: Show> { fn get(self) -> T; }
+class Bad implements Holder<Plain> { pub init(self) {} pub fn get(self) -> Plain { return new Plain(1); } }",
+            "required by bound `T: Show` of interface `Holder`",
+        ),
+        (
+            "unbounded caller",
+            "fn wrap<U>(x: U, y: U) -> U { return max(x, y); }",
+            "`U` does not implement `Comparable<U>`",
+        ),
+    ] {
+        assert_one(name, body, ErrorCode::E0201, message);
+    }
+}
+
+#[test]
+fn unbounded_caller_is_told_to_add_the_bound() {
+    let error = assert_one(
+        "unbounded caller",
+        "fn wrap<U>(x: U, y: U) -> U { return max(x, y); }",
+        ErrorCode::E0201,
+        "`U` does not implement",
+    );
+    assert!(
+        error.helps.join("\n").contains("`<U: Comparable<U>>`"),
+        "{:?}",
+        error.helps
+    );
+}
+
+#[test]
+fn method_calls_on_unbounded_parameters_suggest_a_bound() {
     for (name, body, help) in [
         (
             "interface declares the method",
-            "fn join<T>(xs: Array<T>) -> String { let mut s = \"\"; for x in xs { s = s + x.show(); } return s; }",
-            "take `Show` instead of `T`, as in `x: Show` or `FrozenArray<Show>`, so `show` dispatches through the interface; or keep `T` and pass the operation as a parameter, as in `show: fn(T) -> String`",
+            "fn join<T>(x: T) -> String { return x.show(); }",
+            "add an interface bound, as in `<T: Show>`, so `show` resolves through `Show`",
         ),
         (
-            "method parameters carried into the function type",
-            "fn f<T>(x: T) -> f64 { return x.scale(2, \"k\"); }",
-            "`scale: fn(T, i64, String) -> f64`",
+            "generic interface",
+            "fn w<T>(x: T) -> i64 { return x.wrap(); }",
+            "`<T: Wrap<T>>`",
         ),
         (
             "no interface declares the method",
             "fn g<T>(x: T) -> i64 { return x.frob(1); }",
-            "`frob: fn(T) -> R` with `R` its result type",
-        ),
-        (
-            "generic interface is not an alternative",
-            "fn w<T>(x: T) -> i64 { return x.wrap(); }",
-            "`wrap: fn(T) -> R`",
+            "declare an interface with `frob` and bound `T` by it",
         ),
         (
             "class type parameter",
             "class Shelf<T> { pub item: T; pub fn label(self) -> String { return self.item.show(); } }",
-            "take `Show` instead of `T`",
+            "`<T: Show>`",
         ),
     ] {
-        let errors = check_errors(body);
-        let error = errors
-            .iter()
-            .find(|d| d.code == ErrorCode::E0350 && d.message.contains("has no method"))
-            .unwrap_or_else(|| panic!("{name}: {errors:?}"));
+        let error = assert_one(name, body, ErrorCode::E0350, "has no method");
         assert!(
-            error
-                .notes
-                .iter()
-                .any(|n| n.contains("no interface bounds")),
+            error.notes.iter().any(|n| n.contains("has no bounds")),
             "{name}: {:?}",
             error.notes
         );
@@ -271,27 +392,261 @@ fn method_call_on_type_parameter_names_the_alternatives() {
 }
 
 #[test]
-fn method_call_on_type_parameter_reports_once_per_call() {
-    let errors = check_errors(
-        "fn join<T>(xs: Array<T>) -> String { let mut s = \"\"; for x in xs { s = s + x.show() + x.show(); } return s; }",
+fn method_outside_the_bounds_names_them() {
+    let error = assert_one(
+        "outside bounds",
+        "fn f<T: Show>(x: T) -> f64 { return x.scale(1, \"k\"); }",
+        ErrorCode::E0350,
+        "has no method `scale`",
     );
-    let count = errors
-        .iter()
-        .filter(|d| d.message.contains("has no method `show`"))
-        .count();
-    assert_eq!(count, 2, "{errors:?}");
-    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        error.notes.iter().any(|n| n.contains("its bounds `Show`")),
+        "{:?}",
+        error.notes
+    );
 }
 
 #[test]
-fn suggested_alternatives_type_check() {
-    for body in [
-        "fn join(xs: FrozenArray<Show>) -> String { let mut s = \"\"; for x in xs { s = s + x.show(); } return s; }
-fn main() { println(join([new N(1), new N(2)].freeze())); }",
-        "fn join<T>(xs: Array<T>, show: fn(T) -> String) -> String { let mut s = \"\"; for x in xs { s = s + show(x); } return s; }
-fn main() { println(join([new N(1), new N(2)], |n| n.show())); }",
+fn ambiguous_bound_method_is_rejected() {
+    assert_one(
+        "ambiguous",
+        "interface Show2 { fn show(self) -> String; }
+fn f<T: Show + Show2>(x: T) -> String { return x.show(); }",
+        ErrorCode::E0201,
+        "show",
+    );
+}
+
+#[test]
+fn bound_must_name_an_interface() {
+    for (name, body, code, message) in [
+        (
+            "class",
+            "fn f<T: Plain>(x: T) {}",
+            ErrorCode::E0201,
+            "must name an interface, but `Plain` is a class",
+        ),
+        (
+            "scalar",
+            "fn f<T: i64>(x: T) {}",
+            ErrorCode::E0201,
+            "must name an interface",
+        ),
+        (
+            "unknown",
+            "fn f<T: Missing>(x: T) {}",
+            ErrorCode::E0350,
+            "Missing",
+        ),
     ] {
-        let errors = check_errors(body);
-        assert!(errors.is_empty(), "{body}: {errors:?}");
+        assert_one(name, body, code, message);
+    }
+}
+
+#[test]
+fn bound_with_wrong_argument_count_is_rejected() {
+    let errors = check_errors("fn h<T: Comparable>(x: T) {}");
+    assert!(
+        errors.iter().any(|d| d.message.contains("Comparable")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn interface_extends_and_inheritance_satisfy_bounds() {
+    assert_clean(
+        "interface extends",
+        "interface Named { fn name(self) -> String; }
+interface Titled extends Named { fn title(self) -> String; }
+class Book implements Titled { pub init(self) {} pub fn name(self) -> String { return \"n\"; } pub fn title(self) -> String { return \"t\"; } }
+fn both<T: Titled>(x: T) -> String { return x.name() + x.title(); }
+fn named<T: Named>(x: T) -> String { return x.name(); }
+fn pass<T: Titled>(x: T) -> String { return named(x); }
+fn main() { println(both(new Book())); println(pass(new Book())); }",
+    );
+    assert_clean(
+        "subclass via base implements",
+        "open class Animal implements Comparable<Animal> { pub w: i64; pub init(self, w: i64) { self.w = w; } pub fn compare_to(self, o: Animal) -> i64 { return self.w - o.w; } }
+class Dog extends Animal { pub init(self, w: i64) { super.init(w); } }
+fn main() { let a: Animal = max<Animal>(new Dog(1), new Dog(2)); println(a.w); }",
+    );
+}
+
+#[test]
+fn subclass_does_not_satisfy_a_bound_naming_itself() {
+    assert_one(
+        "subclass",
+        "open class Animal implements Comparable<Animal> { pub w: i64; pub init(self, w: i64) { self.w = w; } pub fn compare_to(self, o: Animal) -> i64 { return 0; } }
+class Dog extends Animal { pub init(self, w: i64) { super.init(w); } }
+fn main() { let d = max(new Dog(1), new Dog(2)); }",
+        ErrorCode::E0201,
+        "`Dog` does not implement `Comparable<Dog>`",
+    );
+}
+
+#[test]
+fn send_bound_keeps_marker_meaning() {
+    assert_clean(
+        "send",
+        "fn work<T: Send + Display>(x: T) -> String { return x.to_string(); }
+fn main() { let t = spawn work(5); println(t.join()); }",
+    );
+}
+
+#[test]
+fn bound_errors_report_once_per_use_and_do_not_cascade() {
+    let errors = check_errors(
+        "fn main() { let a = max(new Plain(1), new Plain(2)); println(a.v); let b = max(new Plain(3), new Plain(4)); }",
+    );
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert!(errors.iter().all(|d| d.code == ErrorCode::E0201));
+}
+
+#[test]
+fn bound_error_label_covers_the_call() {
+    let body = "fn main() { let a = max(new Plain(1), new Plain(2)); }";
+    let errors = check_errors(body);
+    let full = format!("{PRELUDE}\n{body}");
+    let span = errors[0].labels[0].span;
+    assert!(
+        full[span.start..span.end].starts_with("max"),
+        "{}",
+        &full[span.start..span.end]
+    );
+}
+
+#[test]
+fn inherited_method_reached_through_several_bounds_is_not_ambiguous() {
+    assert_clean(
+        "sub-interface and its parent",
+        "interface Named { fn name(self) -> String; }
+interface Titled extends Named { fn title(self) -> String; }
+class Book implements Titled { pub init(self) {} pub fn name(self) -> String { return \"n\"; } pub fn title(self) -> String { return \"t\"; } }
+fn both<T: Titled + Named>(x: T) -> String { return x.name() + x.title(); }
+fn main() { println(both(new Book())); }",
+    );
+    assert_clean(
+        "two siblings of one parent",
+        "interface Base { fn base(self) -> i64; }
+interface A extends Base { fn a(self) -> i64; }
+interface B extends Base { fn b(self) -> i64; }
+class Both implements A, B { pub init(self) {} pub fn base(self) -> i64 { return 1; } pub fn a(self) -> i64 { return 2; } pub fn b(self) -> i64 { return 3; } }
+fn sum<T: A + B>(x: T) -> i64 { return x.base() + x.a() + x.b(); }
+fn main() { println(sum(new Both())); }",
+    );
+    // Two instantiations of one generic interface declare different methods.
+    assert_one(
+        "distinct instantiations stay ambiguous",
+        "fn f<T: Wrap<i64> + Wrap<String>>(x: T) { x.wrap(); }",
+        ErrorCode::E0201,
+        "wrap",
+    );
+}
+
+#[test]
+fn send_and_sync_bounds_flow_through_enclosing_type_parameters() {
+    let send = "fn take<U: Send>(y: U) {}\nfn take_sync<U: Sync>(y: U) {}\n";
+    for (name, body) in [
+        (
+            "Send to Send",
+            "fn pass<T: Send>(x: T) { take(x); }\nfn main() { pass(1); }",
+        ),
+        (
+            "Sync gives Send",
+            "fn pass<T: Sync>(x: T) { take(x); }\nfn main() { pass(1); }",
+        ),
+        (
+            "Sync to Sync",
+            "fn pass<T: Sync>(x: T) { take_sync(x); }\nfn main() { pass(1); }",
+        ),
+        (
+            "nested in an array",
+            "fn pass<T: Send>(x: T) { let xs: Array<T> = [x]; take(xs); }\nfn main() { pass(1); }",
+        ),
+        (
+            "interface extending Sync",
+            "interface Shared extends Sync { fn id(self) -> i64; }\nfn pass<T: Shared>(x: T) { take(x); }",
+        ),
+    ] {
+        assert_clean(name, &format!("{send}{body}"));
+    }
+    for (name, body, missing) in [
+        ("unbounded", "fn pass<T>(x: T) { take(x); }", "`<T: Send>`"),
+        (
+            "Send does not give Sync",
+            "fn pass<T: Send>(x: T) { take_sync(x); }",
+            "`<T: Sync>`",
+        ),
+        (
+            "unrelated bound",
+            "fn pass<T: Show>(x: T) { take(x); }",
+            "`<T: Send>`",
+        ),
+    ] {
+        let error = assert_one(
+            name,
+            &format!("{send}{body}"),
+            ErrorCode::E0201,
+            "`T` does not implement",
+        );
+        let help = error.helps.join("\n");
+        assert!(help.contains(missing), "{name}: {help}");
+    }
+}
+
+#[test]
+fn implements_bound_error_labels_the_interface_type() {
+    let body = "interface Holder<T: Show> { fn get(self) -> T; }
+class Bad implements Show, Holder<Plain> { pub init(self) {} pub fn show(self) -> String { return \"b\"; } pub fn get(self) -> Plain { return new Plain(1); } }";
+    let error = assert_one(
+        "implements clause",
+        body,
+        ErrorCode::E0201,
+        "of interface `Holder`",
+    );
+    let full = format!("{PRELUDE}\n{body}");
+    let span = error.labels[0].span;
+    assert_eq!(&full[span.start..span.end], "Holder<Plain>");
+}
+
+#[test]
+fn methods_use_their_declarations_bounded_parameters() {
+    assert_clean(
+        "class method",
+        "class Shelf<T: Show + Comparable<T>> {
+    pub items: Array<T>;
+    pub init(self, items: Array<T>) { self.items = items; }
+    pub fn best(self) -> String { let mut b = self.items[0]; for x in self.items { b = max(b, x); } return b.show(); }
+    pub static fn of(x: T) -> Shelf<T> { return new Shelf<T>([x]); }
+}
+fn main() { println(new Shelf<N>([new N(1), new N(2)]).best()); println(Shelf<N>::of(new N(3)).best()); }",
+    );
+    assert_clean(
+        "interface default method",
+        "interface Holder<T: Show> { fn get(self) -> T; fn label(self) -> String { return self.get().show(); } }
+class H implements Holder<N> { pub init(self) {} pub fn get(self) -> N { return new N(1); } }
+fn main() { println(new H().label()); }",
+    );
+}
+
+#[test]
+fn methods_declare_their_own_bounded_type_parameters() {
+    for (name, source) in [
+        (
+            "class method",
+            "class C { pub init(self) {} pub fn m<T: Show>(self, x: T) -> String { return x.show(); } }",
+        ),
+        (
+            "static method",
+            "class C { pub static fn make<T>(x: T) -> T { return x; } }",
+        ),
+        (
+            "interface method",
+            "interface I { fn m<T>(self, x: T) -> T; }",
+        ),
+    ] {
+        assert!(parse_errors(source).is_empty(), "{name}");
+        let errors = check_errors(source);
+        assert!(errors.is_empty(), "{name}: {errors:#?}");
     }
 }

@@ -98,6 +98,10 @@ pub struct EnumVariantInfo<N = String> {
     pub declaration_span: Span,
 }
 
+/// Interface bounds of declaration type parameters: each parameter with the
+/// interfaces its type arguments must implement (`<T: Show + Eq>`).
+pub type TypeParamBounds<N = String> = Vec<(N, Vec<Type<N>>)>;
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnumInfo<N = String> {
     pub name: N,
@@ -105,6 +109,10 @@ pub struct EnumInfo<N = String> {
     /// Generic type parameter names in declaration order.
     /// Empty for non-generic enums.
     pub type_params: Vec<N>,
+    /// Interface bounds of the type parameters, `(parameter, interfaces)`,
+    /// spelled as this checker's type identities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounds: TypeParamBounds<N>,
     pub variants: Vec<EnumVariantInfo<N>>,
     pub declaration_span: Span,
 }
@@ -126,6 +134,7 @@ impl<N: Clone + Eq + std::hash::Hash> EnumInfo<N> {
             name: self.name.clone(),
             public: self.public,
             type_params: vec![],
+            bounds: Vec::new(),
             declaration_span: self.declaration_span,
             variants: self
                 .variants
@@ -207,6 +216,10 @@ pub struct FuncInfo {
     /// callable function. A constant's name is a value of `return_type`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constant: Option<crate::parser::ast::ConstValue>,
+    /// Interface bounds of a generic template's type parameters, spelled as
+    /// this checker's type identities. Empty for non-generic declarations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounds: TypeParamBounds,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -298,6 +311,13 @@ pub struct MethodInfo {
     )]
     pub is_override: bool,
     pub declaration_span: Span,
+    /// The method's own type parameters. A generic method is a template:
+    /// its signature still names them, and each call instantiates it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<String>,
+    /// Interface bounds of `type_params`, spelled as this checker's identities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounds: TypeParamBounds,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -321,6 +341,10 @@ pub struct ClassInfo {
     /// The explicit `init(...)` constructor, if the class declares one. `None` means the
     /// implicit memberwise constructor applies.
     pub constructor: Option<ConstructorInfo>,
+    /// Interface bounds of a generic template's type parameters, spelled as
+    /// this checker's type identities. Empty for non-generic declarations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounds: TypeParamBounds,
 }
 
 /// Nominal declarations carried with cross-module generic instantiations.
@@ -365,6 +389,12 @@ pub struct InterfaceMethodInfo<N = String> {
     pub is_static: bool,
     pub return_type: Type<N>,
     pub declaration_span: Span,
+    /// The method's own type parameters (`fn apply<U>(self, ...)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<String>,
+    /// Interface bounds of `type_params`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounds: TypeParamBounds<N>,
 }
 
 /// A registered `interface` declaration: a named set of required methods.
@@ -393,6 +423,15 @@ pub struct InterfaceInfo<N = String> {
     /// interface-to-interface subtyping; the inherited
     /// methods themselves are composed into `method_order` during desugaring.
     pub extends: Vec<N>,
+    /// Interface bounds of the type parameters, `(parameter, interfaces)`,
+    /// spelled as this checker's type identities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounds: TypeParamBounds<N>,
+    /// Some method (declared or inherited) has its own type parameters. Such
+    /// an interface has no vtable: it is usable only as a generic bound, in
+    /// `implements` and in `extends`, never as a value type.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bound_only: bool,
     #[allow(
         dead_code,
         reason = "Retain declaration metadata in serialized symbol records"
@@ -992,6 +1031,50 @@ impl SymbolTable {
     }
 }
 
+/// Bounds in semantic identities: parameters are local names, interfaces
+/// resolve like every other signature type.
+fn semantic_bounds(bounds: &TypeParamBounds) -> TypeParamBounds<TypeId> {
+    bounds
+        .iter()
+        .map(|(parameter, interfaces)| {
+            (
+                TypeId::local(parameter),
+                interfaces.iter().map(Into::into).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Qualify bounds written in a provider module for an importing checker.
+/// The declaration's own type parameters keep their spelling.
+pub(crate) fn qualify_bounds(
+    bounds: &[crate::parser::ast::TypeBound],
+    type_params: &[String],
+    qualify: &dyn Fn(&Type) -> Type,
+) -> TypeParamBounds {
+    bounds
+        .iter()
+        .map(|bound| {
+            let interfaces = bound
+                .interfaces
+                .iter()
+                .map(|ty| {
+                    ty.map_names(|name| {
+                        if type_params.contains(name) || name == "Self" {
+                            return name.clone();
+                        }
+                        match &qualify(&Type::Named(name.clone())) {
+                            Type::Named(qualified) => qualified.clone(),
+                            _ => name.clone(),
+                        }
+                    })
+                })
+                .collect();
+            (bound.parameter.clone(), interfaces)
+        })
+        .collect()
+}
+
 impl EnumInfo {
     pub fn to_semantic(&self) -> EnumInfo<TypeId> {
         self.to_semantic_with(|ty| ty.into())
@@ -1005,6 +1088,7 @@ impl EnumInfo {
             name: TypeId::from_source_name(&self.name),
             public: self.public,
             type_params: self.type_params.iter().map(TypeId::local).collect(),
+            bounds: semantic_bounds(&self.bounds),
             declaration_span: self.declaration_span,
             variants: self
                 .variants
@@ -1030,6 +1114,8 @@ impl InterfaceInfo {
                 .iter()
                 .map(|name| TypeId::from_source_name(name))
                 .collect(),
+            bounds: semantic_bounds(&self.bounds),
+            bound_only: self.bound_only,
             method_order: self.method_order.clone(),
             declaration_span: self.declaration_span,
             module_path: self.module_path.clone(),
@@ -1057,6 +1143,8 @@ impl InterfaceInfo {
                             is_static: m.is_static,
                             return_type: (&m.return_type).into(),
                             declaration_span: m.declaration_span,
+                            type_params: m.type_params.clone(),
+                            bounds: semantic_bounds(&m.bounds),
                         },
                     )
                 })
@@ -1253,6 +1341,7 @@ mod tests {
     }
     fn function_info(ty: Type) -> FuncInfo {
         FuncInfo {
+            bounds: Vec::new(),
             pure: false,
             native: None,
             foreign: false,

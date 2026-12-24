@@ -669,6 +669,7 @@ fn every_intrinsic_is_reachable_from_resolve() {
         "checked_sub",
         "checked_mul",
         "checked_neg",
+        "compare_to",
     ];
     let mut seen = std::collections::HashSet::new();
     for recv in &receivers {
@@ -709,7 +710,7 @@ fn all_variants_are_listed() {
     assert_eq!(unique.len(), Intrinsic::ALL.len(), "duplicate in ALL");
     assert_eq!(
         Intrinsic::ALL.len(),
-        81,
+        83,
         "Intrinsic::ALL must list every variant; update the count when adding one"
     );
 }

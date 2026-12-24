@@ -746,6 +746,7 @@ impl Parser {
             if self.eat(TokenKind::Dot) {
                 let span = self.current_span();
                 let member = self.expect_ident()?;
+                let type_args = self.try_parse_method_type_args();
                 if self.eat(TokenKind::LParen) {
                     let args = self.parse_call_args_after_lparen()?;
                     let member = MethodSpelling::from(member);
@@ -759,6 +760,7 @@ impl Parser {
                                 chain_start: Some(chain_start),
                                 object: lhs,
                                 method: member,
+                                type_args,
                                 args,
                             }),
                         },
@@ -1094,6 +1096,7 @@ impl Parser {
                         let method_span = self.current_span();
                         let method = self.expect_ident()?;
                         let class = format!("{name}::{member}");
+                        let method_type_args = self.try_parse_method_type_args();
                         if super::is_type_constructor_name(&method)
                             && !matches!(self.peek_kind(), TokenKind::LParen)
                         {
@@ -1106,6 +1109,7 @@ impl Parser {
                                         class,
                                         type_args: vec![],
                                         method,
+                                        method_type_args: Vec::new(),
                                         args: vec![],
                                         method_span,
                                     }),
@@ -1135,6 +1139,7 @@ impl Parser {
                                         class,
                                         type_args: vec![],
                                         method,
+                                        method_type_args,
                                         args,
                                         method_span,
                                     }),
@@ -1159,6 +1164,7 @@ impl Parser {
                                     class: name,
                                     type_args: vec![],
                                     method: member,
+                                    method_type_args: Vec::new(),
                                     args: vec![],
                                     method_span: member_span,
                                 }),
@@ -1188,6 +1194,7 @@ impl Parser {
                                     class: name,
                                     type_args: vec![],
                                     method: member,
+                                    method_type_args: Vec::new(),
                                     args,
                                     method_span: member_span,
                                 }),
@@ -1257,6 +1264,7 @@ impl Parser {
                             class: super::tuples::name(args.len()),
                             type_args: vec![],
                             method: super::tuples::VARIANT.into(),
+                            method_type_args: Vec::new(),
                             args,
                             method_span: span,
                         }),
@@ -1292,6 +1300,7 @@ impl Parser {
                     class,
                     type_args: vec![],
                     method,
+                    method_type_args: Vec::new(),
                     args,
                     method_span,
                 }),
@@ -1325,6 +1334,7 @@ impl Parser {
                         class: parts.join("::"),
                         type_args: vec![],
                         method,
+                        method_type_args: Vec::new(),
                         args,
                         method_span,
                     }),
@@ -1345,6 +1355,7 @@ impl Parser {
                         class: parts.join("::"),
                         type_args: vec![],
                         method,
+                        method_type_args: Vec::new(),
                         args: vec![],
                         method_span,
                     }),
@@ -1449,6 +1460,7 @@ impl Parser {
             .reference(&class, ReferenceKind::Type);
         let method_span = self.current_span();
         let method = self.expect_ident()?;
+        let method_type_args = self.try_parse_method_type_args();
         self.expect(TokenKind::LParen)?;
         let args = self.parse_call_args_after_lparen()?;
         Ok(Some(Expr {
@@ -1458,6 +1470,7 @@ impl Parser {
                     class,
                     type_args,
                     method,
+                    method_type_args,
                     args,
                     method_span,
                 }),
@@ -1465,6 +1478,48 @@ impl Parser {
             span: span.to(self.previous_span()),
             id: ExprId::fresh(),
         }))
+    }
+
+    /// Explicit method type arguments: `<T, U>` directly followed by `(`.
+    /// Anything else (`a.len < b`) restores the position and yields no
+    /// arguments, so the `<` is read as a comparison.
+    fn try_parse_method_type_args(&mut self) -> Vec<Type> {
+        if !self.check(TokenKind::Lt) {
+            return Vec::new();
+        }
+        let saved = self.pos;
+        let saved_brace_depth = self.brace_depth;
+        let saved_pending_type_eq = self.pending_type_eq;
+        let saved_last_span = self.last_span;
+        let saved_type_uses = self.type_uses.len();
+        self.advance();
+        let mut type_args = Vec::new();
+        let mut parsed = true;
+        while !self.check(TokenKind::Gt) && !self.at_eof() {
+            match self.parse_type() {
+                Ok(ty) => type_args.push(ty),
+                Err(_) => {
+                    parsed = false;
+                    break;
+                }
+            }
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        if parsed
+            && !type_args.is_empty()
+            && self.eat(TokenKind::Gt)
+            && self.check(TokenKind::LParen)
+        {
+            return type_args;
+        }
+        self.pos = saved;
+        self.brace_depth = saved_brace_depth;
+        self.pending_type_eq = saved_pending_type_eq;
+        self.last_span = saved_last_span;
+        self.type_uses.truncate(saved_type_uses);
+        Vec::new()
     }
 
     pub(super) fn parse_call_args_after_lparen(&mut self) -> Result<Vec<CallArg>, Diagnostic> {

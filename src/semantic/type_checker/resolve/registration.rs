@@ -38,6 +38,7 @@ impl TypeChecker {
                 // `check_new`; `None` must not be interpreted as a public
                 // memberwise constructor for this compiler-known type.
                 constructor: None,
+                bounds: Vec::new(),
             },
         );
     }
@@ -62,6 +63,7 @@ impl TypeChecker {
                     declaration_span: Span::dummy(),
                     module_path: None,
                     constant: None,
+                    bounds: Vec::new(),
                 },
             );
         }
@@ -115,6 +117,7 @@ impl TypeChecker {
                         declaration_span: Span::dummy(),
                         module_path: None,
                         constant: None,
+                        bounds: Vec::new(),
                     },
                 ))
             });
@@ -576,6 +579,11 @@ impl TypeChecker {
                             declaration_span: f.span,
                             module_path: Some(path.to_string()),
                             constant: f.constant.clone(),
+                            bounds: crate::semantic::symbols::qualify_bounds(
+                                &f.bounds,
+                                &f.type_params,
+                                &qualify,
+                            ),
                         },
                     );
                 }
@@ -585,6 +593,11 @@ impl TypeChecker {
                         let template = self.generics.registry.borrow_mut().intern_class(c);
                         self.generics.classes.insert(key.clone(), template);
                         self.generics.class_paths.insert(key, name.to_string());
+                    } else if c.has_generic_methods() {
+                        self.generics
+                            .registry
+                            .borrow_mut()
+                            .intern_generic_method_owner(c);
                     }
                     let class_name = QualifiedName::join(name, &c.name);
                     let storage = c.abi_storage.as_ref().map(&qualify);
@@ -619,9 +632,14 @@ impl TypeChecker {
                     // Register imported interfaces under `module::Interface` so
                     // `animals::Animal` resolves as a type and in `implements`.
                     let mut declaration = i.clone();
-                    let qualify_bound = |ty: &Type| {
+                    // A method's own type parameters shadow module types, as
+                    // the interface's do.
+                    let qualify_bound = |ty: &Type, method_params: &[String]| {
                         let ty = ty.map_names(|n| {
-                            if is_self_type_name(n) || i.type_params.contains(n) {
+                            if is_self_type_name(n)
+                                || i.type_params.contains(n)
+                                || method_params.contains(n)
+                            {
                                 return n.clone();
                             }
                             let Type::Named(ref result) = qualify(&Type::Named(n.clone())) else {
@@ -631,10 +649,21 @@ impl TypeChecker {
                         });
                         super::bundled_storage_spelling(&storage_templates, &ty)
                     };
+                    for bound in &mut declaration.bounds {
+                        for ty in &mut bound.interfaces {
+                            *ty = qualify_bound(ty, &[]);
+                        }
+                    }
                     for method in &mut declaration.methods {
-                        method.return_type = qualify_bound(&method.return_type);
+                        let own = &method.type_params;
+                        method.return_type = qualify_bound(&method.return_type, own);
                         for param in &mut method.params {
-                            param.ty = qualify_bound(&param.ty);
+                            param.ty = qualify_bound(&param.ty, own);
+                        }
+                        for bound in &mut method.bounds {
+                            for ty in &mut bound.interfaces {
+                                *ty = qualify_bound(ty, own);
+                            }
                         }
                     }
                     declaration.extends = i
@@ -933,10 +962,15 @@ impl TypeChecker {
                 declaration_span: variant.span,
             });
         }
+        let bounds = if tuple {
+            Vec::new()
+        } else {
+            self.normalize_bounds(&decl.bounds)
+        };
         if let Some(outer) = outer {
             self.local.declared_type_params = outer;
         }
-        self.define_declared_enum(decl, variant_infos);
+        self.define_declared_enum(decl, variant_infos, bounds);
     }
 
     /// Register an enum's IDENTITY ahead of every declaration's types. `normalize_type`
@@ -947,10 +981,15 @@ impl TypeChecker {
     /// `module::Enum` value. [`Self::register_enum`] replaces this entry with
     /// the full declaration, payloads included.
     pub(in crate::semantic::type_checker) fn predeclare_enum(&mut self, decl: &EnumDecl) {
-        self.define_declared_enum(decl, Vec::new());
+        self.define_declared_enum(decl, Vec::new(), Vec::new());
     }
 
-    pub(super) fn define_declared_enum(&mut self, decl: &EnumDecl, variants: Vec<EnumVariantInfo>) {
+    pub(super) fn define_declared_enum(
+        &mut self,
+        decl: &EnumDecl,
+        variants: Vec<EnumVariantInfo>,
+        bounds: crate::semantic::symbols::TypeParamBounds,
+    ) {
         let canonical = match self.module_path.as_deref() {
             Some(module) if !crate::parser::tuples::is_tuple(&decl.name) => {
                 QualifiedName::join(module, &decl.name)
@@ -961,6 +1000,7 @@ impl TypeChecker {
             name: canonical.clone(),
             public: decl.public,
             type_params: decl.type_params.clone(),
+            bounds,
             variants,
             declaration_span: decl.span,
         };
@@ -1022,6 +1062,8 @@ impl TypeChecker {
         for m in &decl.methods {
             let outer_metadata = self.signature_metadata;
             self.signature_metadata |= m.span.file_id != decl.span.file_id;
+            let method_scope = (module_path.is_none() && !m.type_params.is_empty())
+                .then(|| self.enter_method_type_params(&m.type_params));
             // Signature types are normalized here and VALIDATED in
             // `check_interface`, once every declaration is registered: a
             // method may name a type declared later in the file, and a
@@ -1042,6 +1084,17 @@ impl TypeChecker {
             } else {
                 m.params.iter().map(|p| p.ty.clone()).collect()
             };
+            let method_bounds = if module_path.is_none() {
+                self.normalize_bounds(&m.bounds)
+            } else {
+                m.bounds
+                    .iter()
+                    .map(|bound| (bound.parameter.clone(), bound.interfaces.clone()))
+                    .collect()
+            };
+            if let Some(scope) = method_scope {
+                self.leave_method_type_params(scope);
+            }
             self.signature_metadata = outer_metadata;
             if methods.contains_key(&m.name) {
                 self.push(
@@ -1080,6 +1133,8 @@ impl TypeChecker {
                 InterfaceMethodInfo {
                     effect_contracts: m.effect_contracts.clone(),
                     name: m.name.clone(),
+                    type_params: m.type_params.clone(),
+                    bounds: method_bounds,
                     params,
                     param_infos,
                     is_static: m.is_static,
@@ -1088,12 +1143,24 @@ impl TypeChecker {
                 },
             );
         }
+        let bounds = if module_path.is_none() {
+            self.normalize_bounds(&decl.bounds)
+        } else {
+            decl.bounds
+                .iter()
+                .map(|bound| (bound.parameter.clone(), bound.interfaces.clone()))
+                .collect()
+        };
         if let Some(outer) = outer_params {
             self.local.declared_type_params = outer;
         }
+        // A generic method has no single vtable entry: such an interface is
+        // usable only as a bound, in `implements` and in `extends`.
+        let bound_only = decl.methods.iter().any(|m| !m.type_params.is_empty());
         self.symbols.define_interface(
             registered_name.clone(),
             InterfaceInfo {
+                bound_only,
                 name: registered_name,
                 public: decl.public,
                 methods,
@@ -1102,6 +1169,7 @@ impl TypeChecker {
                 // Imported bounds were already qualified in register_module_impl.
                 // In particular, compiler markers Send/Sync remain global.
                 extends: decl.extends.clone(),
+                bounds,
                 declaration_span: decl.span,
                 module_path: module_path.map(|s| s.to_string()),
             },

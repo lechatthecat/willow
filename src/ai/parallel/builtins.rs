@@ -63,6 +63,8 @@ fn describe(intrinsic: Intrinsic) -> Option<Summary> {
         | StringContains
         | StringFind
         | StringEndsWith
+        | ScalarCompareTo
+        | StringCompareTo
         | StringReplace
         | StringTrimStart
         | StringTrimEnd

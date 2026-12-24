@@ -13,12 +13,12 @@ struct GenericCallArguments {
     actual: Vec<Option<Type>>,
 }
 
-struct GenericCallSite<'a> {
-    callee: &'a str,
-    type_args: &'a [Type],
-    call_args: &'a [CallArg],
-    span: Span,
-    context: CallContext<'a>,
+pub(in crate::semantic::type_checker) struct GenericCallSite<'a> {
+    pub callee: &'a str,
+    pub type_args: &'a [Type],
+    pub call_args: &'a [CallArg],
+    pub span: Span,
+    pub context: CallContext<'a>,
 }
 
 struct CheckedGenericArguments {
@@ -27,6 +27,29 @@ struct CheckedGenericArguments {
     bindings: HashMap<String, Type>,
     reference_places: Vec<Option<ReferencePlaceInfo>>,
     actual: Vec<Type>,
+}
+
+/// What the signature-level part of a generic call decided.
+pub(in crate::semantic::type_checker) enum GenericSignatureCall {
+    /// The call was already checked against the same expected type.
+    Cached(Type),
+    /// Arguments checked and every type parameter bound.
+    Bound {
+        result: Type,
+        bindings: HashMap<String, Type>,
+        imported: Option<Box<FuncInfo>>,
+    },
+    /// Reported; the call's type is the recovery type.
+    Failed,
+}
+
+/// What a generic call's inference resolves: a call whose result may be
+/// fixed by an expected type, or a constructor that names the class whose
+/// type parameters stay open.
+#[derive(Clone, Copy)]
+enum InferenceTarget<'a> {
+    Call { expected: Option<&'a Type> },
+    Constructor(&'a str),
 }
 
 struct LambdaInferenceContext<'a, 't> {
@@ -487,6 +510,34 @@ impl TypeChecker {
         hints
     }
 
+    /// Constrain the declared result against the expected type on a copy of
+    /// `inference`, keeping the copy only when the match succeeds. One walk
+    /// over the declared and expected types; reached only when a parameter is
+    /// still open after the arguments.
+    fn bind_open_parameters_from_expected<'p>(
+        &mut self,
+        inference: crate::semantic::generic_inference::Inference<'p>,
+        declared: &Type,
+        expected: &Type,
+        spellings: &mut HashMap<String, String>,
+    ) -> crate::semantic::generic_inference::Inference<'p> {
+        if Self::contains_error_type(expected) {
+            return inference;
+        }
+        let expected =
+            expected.substitute_names(|name| self.generics.logical_types.get(name).cloned());
+        let formal = self.canonical_generic_type(declared, &mut HashMap::new());
+        // Extra spellings are harmless when the match fails: they are only
+        // read back for identities that a binding contains.
+        let expected = self.canonical_generic_type(&expected, spellings);
+        let mut widened = inference.clone();
+        if widened.constrain(&formal, &expected).is_ok() {
+            widened
+        } else {
+            inference
+        }
+    }
+
     pub(in crate::semantic::type_checker) fn check_generic_call(
         &mut self,
         c: Expr<&CallExpr>,
@@ -508,31 +559,6 @@ impl TypeChecker {
         context: CallContext<'_>,
     ) -> Option<Type> {
         let template = self.generics.functions.get(callee)?.clone();
-        let spawned = self.local.spawned_calls.contains(&id);
-        let result_context = if spawned {
-            context.expected.and_then(|expected| {
-                crate::semantic::builtin_types::unary_arg(
-                    expected,
-                    crate::semantic::builtin_types::BuiltinTypeId::Task,
-                )
-            })
-        } else {
-            context.expected
-        };
-        if context.checked
-            && let Some(expected) = context.expected
-            && self.checked_as(id, expected)
-        {
-            // The cached expression includes the task wrapper. This layer
-            // returns the callee result; record_checked_expr adds one wrapper.
-            return Some(result_context.unwrap_or(expected).clone());
-        }
-        let context = CallContext {
-            expected: result_context,
-            checked: context.checked,
-        };
-        #[cfg(test)]
-        GENERIC_CALL_CHECKS.with(|count| count.set(count.get() + 1));
         if !template.public() && template.span.file_id != span.file_id {
             self.generic_error_with_code(
                 ErrorCode::E0402,
@@ -541,10 +567,8 @@ impl TypeChecker {
             );
             return Some(Self::error_type());
         }
-        let parameter_names: HashSet<_> = template.type_params.iter().map(String::as_str).collect();
-        let arguments = self.prepare_generic_call_arguments(
+        let (result, bindings, imported) = match self.check_generic_signature_call(
             &template,
-            &parameter_names,
             GenericCallSite {
                 callee,
                 type_args,
@@ -552,98 +576,32 @@ impl TypeChecker {
                 span,
                 context,
             },
-        );
-        let Some(CheckedGenericArguments {
-            params,
-            imported,
-            bindings,
-            reference_places,
-            actual,
-        }) = self.infer_generic_call_arguments(
-            &template,
-            call_args,
-            span,
-            &parameter_names,
-            arguments,
-            None,
-        )
-        else {
-            return Some(Self::error_type());
+            id,
+        ) {
+            GenericSignatureCall::Cached(ty) => return Some(ty),
+            GenericSignatureCall::Failed => return Some(Self::error_type()),
+            GenericSignatureCall::Bound {
+                result,
+                bindings,
+                imported,
+            } => (result, bindings, imported),
         };
-        let actual: Vec<_> = actual
-            .into_iter()
-            .zip(call_args)
-            .zip(&params)
-            .map(|((actual, arg), formal)| {
-                let expected = formal.substitute_names(|name| bindings.get(name).cloned());
-                let expected = self.normalize_type(&expected, arg.span);
-                if matches!((&actual, &expected), (Type::Array(_), Type::Array(_))) {
-                    self.resolve_empty_array_expressions(&[&arg.expr], &expected);
-                    self.expr_types
-                        .get(&arg.expr.id())
-                        .cloned()
-                        .unwrap_or(actual)
-                } else if self.is_inferred_enum_constructor(&arg.expr)
-                    || matches!(
-                        arg.expr,
-                        Expr {
-                            kind: ExprKind::Ternary { .. },
-                            ..
-                        } | Expr {
-                            kind: ExprKind::Match { .. },
-                            ..
-                        }
-                    )
-                {
-                    self.resolve_generic_argument(&arg.expr, &expected);
-                    expected
-                } else if is_empty_array_literal(&arg.expr) || self.pending_empty_array(&arg.expr) {
-                    self.check_argument_expecting(&arg.expr, &expected, true)
-                } else {
-                    actual
-                }
-            })
-            .collect();
-        let param_infos: Vec<_> = template
-            .params
-            .iter()
-            .zip(&actual)
-            .map(|(param, ty)| ParamInfo {
-                ty: self.normalize_type(ty, param.type_span),
-                mode: param.mode.clone(),
-                sending: param.sending,
-                span: param.span,
-                type_span: param.type_span,
-            })
-            .collect();
-        for (((param, arg), actual), place) in param_infos
-            .iter()
-            .zip(call_args)
-            .zip(&actual)
-            .zip(reference_places)
-        {
-            match (&param.mode, &arg.mode) {
-                (ParamMode::Value, CallArgMode::Reference { .. }) => {
-                    self.push_unexpected_reference_arg(&param.ty, actual, arg.span)
-                }
-                (ParamMode::Reference { .. }, CallArgMode::Value) => {
-                    self.push_missing_reference_arg(param, arg)
-                }
-                (ParamMode::Reference { mutable, .. }, CallArgMode::Reference { .. }) => {
-                    if let Some(place) = place {
-                        self.check_reference_argument_place(param, arg, *mutable, place);
-                    }
-                }
-                (ParamMode::Value, CallArgMode::Value) => {}
+        if !template.bounds.is_empty() {
+            // An imported template's bounds arrive qualified in its signature;
+            // a local one is normalized in this scope.
+            let bounds = match &imported {
+                Some(info) => info.bounds.clone(),
+                None => self.template_bounds(&template.type_params, &template.bounds),
+            };
+            if !self.check_type_argument_bounds(
+                &format!("function `{callee}`"),
+                &bounds,
+                &bindings,
+                span,
+            ) {
+                return Some(Self::error_type());
             }
         }
-        self.check_mut_reference_aliases(&param_infos, call_args);
-        self.check_spawn_captures(id, &param_infos, call_args);
-        let result = imported
-            .as_ref()
-            .map_or(&template.return_type, |info| &info.return_type)
-            .substitute_names(|n| bindings.get(n).cloned());
-        let result = self.normalize_type(&result, span);
         if self.generics.abstract_check {
             if self.capture_call_sites {
                 self.analysis_symbols.reference(
@@ -695,6 +653,7 @@ impl TypeChecker {
                 let mut f = (*template).clone();
                 f.name = name.clone();
                 f.type_params.clear();
+                f.bounds.clear();
                 let (bindings, classes) = self.instantiation_bindings(span, &bindings);
                 let mut item = Item::Function(f);
                 substitute_item(&mut item, &bindings)
@@ -707,7 +666,7 @@ impl TypeChecker {
                 self.generics.pending.push_back(Instantiation {
                     item,
                     classes,
-                    method_only: false,
+                    kind: InstanceKind::Function,
                 });
             }
             name
@@ -725,6 +684,163 @@ impl TypeChecker {
         Some(result)
     }
 
+    /// The part of a generic call shared by generic functions and generic
+    /// methods: check the arguments, bind every type parameter (explicitly or
+    /// by inference), check argument modes, aliasing and spawn captures, and
+    /// substitute the result. `template` is the callee's signature; a generic
+    /// method passes its signature as a function of its value parameters.
+    pub(in crate::semantic::type_checker) fn check_generic_signature_call(
+        &mut self,
+        template: &FunctionDecl,
+        site: GenericCallSite<'_>,
+        id: ExprId,
+    ) -> GenericSignatureCall {
+        let GenericCallSite {
+            callee,
+            type_args,
+            call_args,
+            span,
+            context,
+        } = site;
+        let spawned = self.local.spawned_calls.contains(&id);
+        let result_context = if spawned {
+            context.expected.and_then(|expected| {
+                crate::semantic::builtin_types::unary_arg(
+                    expected,
+                    crate::semantic::builtin_types::BuiltinTypeId::Task,
+                )
+            })
+        } else {
+            context.expected
+        };
+        if context.checked
+            && let Some(expected) = context.expected
+            && self.checked_as(id, expected)
+        {
+            // The cached expression includes the task wrapper. This layer
+            // returns the callee result; record_checked_expr adds one wrapper.
+            return GenericSignatureCall::Cached(result_context.unwrap_or(expected).clone());
+        }
+        let context = CallContext {
+            expected: result_context,
+            checked: context.checked,
+        };
+        #[cfg(test)]
+        GENERIC_CALL_CHECKS.with(|count| count.set(count.get() + 1));
+        let parameter_names: HashSet<_> = template.type_params.iter().map(String::as_str).collect();
+        let arguments = self.prepare_generic_call_arguments(
+            template,
+            &parameter_names,
+            GenericCallSite {
+                callee,
+                type_args,
+                call_args,
+                span,
+                context,
+            },
+        );
+        let Some(CheckedGenericArguments {
+            params,
+            imported,
+            bindings,
+            reference_places,
+            actual,
+        }) = self.infer_generic_call_arguments(
+            template,
+            call_args,
+            span,
+            &parameter_names,
+            arguments,
+            InferenceTarget::Call {
+                expected: context.expected,
+            },
+        )
+        else {
+            return GenericSignatureCall::Failed;
+        };
+        let actual: Vec<_> = actual
+            .into_iter()
+            .zip(call_args)
+            .zip(&params)
+            .map(|((actual, arg), formal)| {
+                let expected = formal.substitute_names(|name| bindings.get(name).cloned());
+                let expected = self.normalize_type(&expected, arg.span);
+                if matches!((&actual, &expected), (Type::Array(_), Type::Array(_))) {
+                    self.resolve_empty_array_expressions(&[&arg.expr], &expected);
+                    self.expr_types
+                        .get(&arg.expr.id())
+                        .cloned()
+                        .unwrap_or(actual)
+                } else if self.is_inferred_enum_constructor(&arg.expr)
+                    || matches!(
+                        arg.expr,
+                        Expr {
+                            kind: ExprKind::Ternary { .. },
+                            ..
+                        } | Expr {
+                            kind: ExprKind::Match { .. },
+                            ..
+                        }
+                    )
+                {
+                    self.resolve_generic_argument(&arg.expr, &expected);
+                    expected
+                } else if is_empty_array_literal(&arg.expr) || self.pending_empty_array(&arg.expr) {
+                    self.check_argument_expecting(&arg.expr, &expected, true)
+                } else {
+                    actual
+                }
+            })
+            .collect();
+        let param_infos: Vec<_> = template
+            .params
+            .iter()
+            .zip(actual.iter().zip(call_args))
+            // The actual type is the caller's: resolve it where it was
+            // written, so a caller-private class stays visible.
+            .map(|(param, (ty, arg))| ParamInfo {
+                ty: self.normalize_type(ty, arg.span),
+                mode: param.mode.clone(),
+                sending: param.sending,
+                span: param.span,
+                type_span: param.type_span,
+            })
+            .collect();
+        for (((param, arg), actual), place) in param_infos
+            .iter()
+            .zip(call_args)
+            .zip(&actual)
+            .zip(reference_places)
+        {
+            match (&param.mode, &arg.mode) {
+                (ParamMode::Value, CallArgMode::Reference { .. }) => {
+                    self.push_unexpected_reference_arg(&param.ty, actual, arg.span)
+                }
+                (ParamMode::Reference { .. }, CallArgMode::Value) => {
+                    self.push_missing_reference_arg(param, arg)
+                }
+                (ParamMode::Reference { mutable, .. }, CallArgMode::Reference { .. }) => {
+                    if let Some(place) = place {
+                        self.check_reference_argument_place(param, arg, *mutable, place);
+                    }
+                }
+                (ParamMode::Value, CallArgMode::Value) => {}
+            }
+        }
+        self.check_mut_reference_aliases(&param_infos, call_args);
+        self.check_spawn_captures(id, &param_infos, call_args);
+        let result = imported
+            .as_ref()
+            .map_or(&template.return_type, |info| &info.return_type)
+            .substitute_names(|n| bindings.get(n).cloned());
+        let result = self.normalize_type(&result, span);
+        GenericSignatureCall::Bound {
+            result,
+            bindings,
+            imported: imported.map(Box::new),
+        }
+    }
+
     fn prepare_generic_call_arguments(
         &mut self,
         template: &FunctionDecl,
@@ -738,16 +854,17 @@ impl TypeChecker {
             span,
             context,
         } = site;
+        // Validate the normalized spelling: a generic class argument is a
+        // registered instance there, while its logical form (`G<bool>`)
+        // names a template that is not a class symbol.
         let explicit: Vec<_> = type_args
             .iter()
             .map(|t| {
                 let ty = self.normalize_type(t, span);
+                self.validate_type(&ty, span);
                 ty.substitute_names(|n| self.generics.logical_types.get(n).cloned())
             })
             .collect();
-        for ty in &explicit {
-            self.validate_type(ty, span);
-        }
         let imported = self
             .generics
             .function_paths
@@ -878,8 +995,12 @@ impl TypeChecker {
         span: Span,
         parameter_names: &HashSet<&str>,
         arguments: GenericCallArguments,
-        constructed: Option<&str>,
+        target: InferenceTarget<'_>,
     ) -> Option<CheckedGenericArguments> {
+        let (constructed, expected) = match target {
+            InferenceTarget::Call { expected } => (None, expected),
+            InferenceTarget::Constructor(class) => (Some(class), None),
+        };
         let GenericCallArguments {
             params,
             imported,
@@ -1114,6 +1235,22 @@ impl TypeChecker {
             self.push_uninferred_constructor(class, template, &shown, call_args, span, unbound);
             return None;
         }
+        // A parameter the arguments leave open (`let a: Array<i64> = make()`,
+        // `let s: Box<String> = b.empty()`) is bound from the expected result.
+        // Argument bindings always win: the expected type only fills what they
+        // left open, and a result that does not match it keeps the E1001.
+        if let Some(expected) = expected
+            && template.type_params.iter().any(|name| unbound(name))
+        {
+            inference = self.bind_open_parameters_from_expected(
+                inference,
+                imported
+                    .as_ref()
+                    .map_or(&template.return_type, |info| &info.return_type),
+                expected,
+                &mut spellings,
+            );
+        }
         let bindings = match inference.finish(false) {
             Ok(bindings) => bindings
                 .into_iter()
@@ -1191,6 +1328,7 @@ impl TypeChecker {
             ensures: Vec::new(),
             effect_contracts: Vec::new(),
             type_params: template.type_params.clone(),
+            bounds: template.bounds.clone(),
             rust_bridge: None,
             name: n.class_name.clone(),
             modifiers: Modifiers::PUBLIC,
@@ -1237,7 +1375,7 @@ impl TypeChecker {
             n.span,
             &parameter_names,
             arguments,
-            Some(&n.class_name),
+            InferenceTarget::Constructor(&n.class_name),
         ) else {
             return Some(Self::error_type());
         };

@@ -644,7 +644,7 @@ fn param_mode_name(mode: &ParamMode) -> &'static str {
     }
 }
 
-fn type_name(ty: &Type) -> String {
+pub(crate) fn type_name(ty: &Type) -> String {
     match ty {
         Type::I8 => "i8".to_string(),
         Type::Reference(element, mutable) => format!(

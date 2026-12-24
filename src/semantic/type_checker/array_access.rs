@@ -2716,6 +2716,18 @@ impl TypeChecker {
         inputs: &mut Vec<ExprId>,
     ) {
         let receiver = self.expr_types.get(&data.object.id());
+        // A bound method on a type parameter has no implementation at
+        // declaration time. Like a callback call taking abstract arguments,
+        // every instantiation checks the concrete method in its own body.
+        if receiver.is_some_and(
+            |ty| matches!(ty, Type::Named(n) if self.local.declared_type_params.contains(n)),
+        ) {
+            if aliases {
+                inputs.extend(data.args.iter().map(|a| a.expr.id()));
+                inputs.push(data.object.id());
+            }
+            return;
+        }
         let array = receiver.and_then(array_element);
         // Method checking recovers a retired builtin spelling to its current
         // signature. Reuse that identity here too; a rejected spelling is not

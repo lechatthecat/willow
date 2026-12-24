@@ -256,6 +256,8 @@ pub(crate) fn constructor_to_method(ctor: &ConstructorDecl) -> MethodDecl {
         effect_contracts: Vec::new(),
         array_body_optimization: crate::parser::ast::ArrayBodyOptimization::None,
         constraint: None,
+        type_params: Vec::new(),
+        bounds: Vec::new(),
         name: "init".to_string(),
         modifiers: ctor.modifiers,
         params: ctor.params.clone(),
