@@ -1629,6 +1629,13 @@ impl Access {
         for binding in &program.closures {
             let value = values[binding.value];
             let captures: Vec<_> = binding.captures.iter().map(|&id| values[id]).collect();
+            // An eta-expanded closure is the captured callable itself. A
+            // recursive argument `|y| f(y)` then adds no target that
+            // captures its own formal.
+            if let Some(k) = plan.bodies[binding.body].forwarded_capture(captures.len()) {
+                self.alias(captures[k], value);
+                continue;
+            }
             for &capture in &captures {
                 self.store_role(capture, value, Role::Any);
             }
@@ -1659,12 +1666,13 @@ impl Access {
         if let (Role::Field(name), Some(at)) = (role, at) {
             self.require_access(base, span, AccessReason::MethodWrite(name.clone(), *at));
         }
-        if !matches!(role, Role::Field(_)) && at.is_some() {
-            // Aggregate operations such as sort/swap require
-            // a writable receiver without identifying a
-            // particular written element.
+        if let Some(at) = at
+            && !matches!(role, Role::Field(_))
+        {
+            // Aggregate operations such as sort/swap certainly write the
+            // receiver without identifying a particular written element.
             let reason = if *role == Role::Any {
-                AccessReason::UnprovenCall
+                AccessReason::AggregateWrite(*at)
             } else {
                 AccessReason::ElementWrite
             };

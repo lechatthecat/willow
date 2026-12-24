@@ -1737,7 +1737,13 @@ impl<'a> ReceiverResolver<'a, '_> {
                         }
                     }
                 }
-                Type::Array(part) | Type::FixedArray(part, _) => {
+                // A callable formal binds the parameters its result
+                // mentions, as `U` in `fn(T) -> U`. Child 0 of a callable
+                // view is its result, for a declared or a lambda value.
+                Type::Array(part)
+                | Type::FixedArray(part, _)
+                | Type::Fn(_, part)
+                | Type::Closure(_, part) => {
                     if let Some(child) = view.child(0) {
                         pending.push((part, child));
                     }
@@ -2239,6 +2245,38 @@ fn declarations<'a>(
         function_names,
     }
 }
+/// Whether an unqualified `recover()` in `file` resolves to the builtin.
+/// Effects are solved before bodies are checked, so the checker's
+/// per-call `BuiltinCalls` record does not exist yet; this applies the rule
+/// it records them by. A real declaration visible under the name wins: a
+/// function or constant of the file itself (generic ones included), or an
+/// item import that names a source function or a std function. A module
+/// import or a non-function item leaves the builtin visible. Lexical
+/// bindings and formals are resolved separately.
+fn builtin_recover(names: &DeclNames<'_>, file: FileId) -> bool {
+    const NAME: &str = "recover";
+    if names.local(file, NAME).is_some() {
+        return false;
+    }
+    let Some(path) = names.import_path(file, NAME) else {
+        return true;
+    };
+    let Some((module, item)) = crate::qualified_name::QualifiedName::new(path).split_last() else {
+        return true;
+    };
+    match module.strip_prefix("std::") {
+        Some(module) => {
+            !(crate::stdlib_schema::is_function_module(module)
+                && matches!(
+                    crate::stdlib_schema::item(module, item).map(|item| &item.kind),
+                    Some(crate::stdlib_schema::StdItemKind::Function { .. })
+                ))
+        }
+        // The import branch of the lookup resolves exactly `path`.
+        None => names.lookup(file, NAME).is_none(),
+    }
+}
+
 fn output_call(names: &DeclNames<'_>, file: FileId, name: &str) -> bool {
     let method = if let Some((owner, method)) = name.rsplit_once("::") {
         if owner != "std::io" && names.import_path(file, owner) != Some("std::io") {
@@ -2768,6 +2806,9 @@ fn solve_counted<'a>(
                 .unwrap_or_else(|| Raw::collect(body))
         })
         .collect();
+    for ((span, ..), raw) in entries.iter().zip(&mut raws) {
+        raw.payloads.qualify_module_calls(&decls, span.file_id);
+    }
     returns.private_inputs(&decls, &raws);
     let sources = returns::formal_sources(&decls, &raws);
     let self_types: Vec<_> = decls
@@ -2783,6 +2824,11 @@ fn solve_counted<'a>(
     {
         let mut effect = declaration_effect(raw, &decls, caller, params);
         types.scope = caller;
+        if !builtin_recover(&decls.function_names, span.file_id)
+            || params.iter().any(|p| p.name == "recover")
+        {
+            raw.payloads.shadow_recover();
+        }
         let mut resolver = ReceiverResolver {
             params: params
                 .iter()
@@ -3705,9 +3751,6 @@ fn family_node(
             }
             for child in hierarchy.children.get(owner).into_iter().flatten() {
                 dependencies.push((child.clone(), name.clone(), false));
-            }
-            if dependencies.is_empty() {
-                facts[node].unknown = true;
             }
         }
         for dependency in dependencies {

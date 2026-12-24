@@ -1015,6 +1015,8 @@ struct Entry {
     watches: Vec<(Role, usize, bool)>,
 }
 
+type LiveVersions = std::cell::RefCell<HashMap<(usize, usize), std::rc::Rc<[usize]>>>;
+
 #[derive(Default)]
 pub(crate) struct Storage {
     entries: Vec<Entry>,
@@ -1042,6 +1044,11 @@ pub(crate) struct Storage {
     // different caller wrote them in the same lexical row.
     normal_inputs: HashMap<usize, usize>,
     history: HashMap<(usize, usize), Vec<(usize, usize)>>,
+    // Versions that reach the entry of a block without a definition of
+    // the slot inside it, keyed by (slot, block). Repeated exports and
+    // origin queries from the same block share one predecessor walk.
+    // Any change to history, flow, normal inputs or ranks clears it.
+    live: LiveVersions,
     pub flow: Flow,
     bypass: HashMap<usize, Vec<Bypass>>,
     uncertain: HashSet<usize>,
@@ -1277,7 +1284,8 @@ pub(super) fn measure(add: impl FnOnce(&mut Work)) {
 #[cfg(test)]
 thread_local! {
 pub(crate) static WORK:std::cell::Cell<Work>=std::cell::Cell::new(Work::default());
-pub(crate) static SITE_VISITS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+pub(crate) static SITE_VISITS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+pub(crate) static LIVE_VISITS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
 
 // Control boundaries are shared by resolved call summaries and direct
 // checker edges. Each arm starts from the same incoming field versions.
@@ -2162,6 +2170,7 @@ impl Storage {
     // component before its earliest definition. Keep the whole component
     // live at equality, including all loop-carried and recursive edges.
     fn index_write_order(&mut self) {
+        self.invalidate_live();
         if self.history.is_empty()
             || (self.flow.extra.is_empty()
                 && self.normal_inputs.is_empty()
@@ -2433,19 +2442,52 @@ impl Storage {
             visit(slot);
             return;
         }
-        let mut todo = self.predecessors(b).to_vec();
-        let mut seen = HashSet::new();
-        while let Some(pred) = todo.pop() {
-            if !seen.insert(pred) {
-                continue;
+        let cached = self.live.borrow().get(&(slot, b)).cloned();
+        let versions = cached.unwrap_or_else(|| {
+            let mut found = Vec::new();
+            let mut todo = self.predecessors(b).to_vec();
+            let mut seen = HashSet::new();
+            while let Some(pred) = todo.pop() {
+                if !seen.insert(pred) {
+                    continue;
+                }
+                #[cfg(test)]
+                LIVE_VISITS.set(LIVE_VISITS.get() + 1);
+                if let Some(v) = self.last(slot, pred, usize::MAX) {
+                    found.push(v);
+                } else if self.initial_block(slot, pred) {
+                    found.push(slot);
+                } else {
+                    todo.extend_from_slice(self.predecessors(pred));
+                }
             }
-            if let Some(v) = self.last(slot, pred, usize::MAX) {
-                visit(v);
-            } else if self.initial_block(slot, pred) {
-                visit(slot);
-            } else {
-                todo.extend_from_slice(self.predecessors(pred));
-            }
+            let found: std::rc::Rc<[usize]> = found.into();
+            self.live
+                .borrow_mut()
+                .insert((slot, b), std::rc::Rc::clone(&found));
+            found
+        });
+        for &v in versions.iter() {
+            visit(v);
+        }
+    }
+    // Record an ordered definition of `slot` at `point`. Additional
+    // contexts can precede an earlier lexical point (e.g. a break or
+    // return).
+    fn define(&mut self, slot: usize, point: usize, version: usize) {
+        self.invalidate_live();
+        self.first_write
+            .entry(slot)
+            .or_insert(if self.flow.extra.is_empty() { point } else { 0 });
+        self.history
+            .entry((slot, self.flow.at[point]))
+            .or_default()
+            .push((point + 1, version));
+    }
+    fn invalidate_live(&mut self) {
+        let live = self.live.get_mut();
+        if !live.is_empty() {
+            live.clear();
         }
     }
     // Use only ordinary, fully grounded definitions to close a private
@@ -2567,6 +2609,7 @@ impl Storage {
     // actual reachability in the refined solution, including late copies.
     pub fn control(&mut self, events: &[Action]) {
         if self.flow.at.is_empty() {
+            self.invalidate_live();
             self.flow = Flow::build(events.iter().map(|a| match a {
                 Action::Control(b) => Some(*b),
                 _ => None,
@@ -2649,6 +2692,7 @@ impl Storage {
             {
                 continue;
             }
+            self.invalidate_live();
             self.normal_inputs
                 .insert(self.flow.at[end], self.flow.at[start]);
             let mut last = HashMap::new();
@@ -3170,15 +3214,7 @@ impl Storage {
                         {
                             self.replacements.insert(next, (tags[*base], source));
                         }
-                        // Additional contexts can precede an earlier
-                        // lexical point (e.g. a break or return).
-                        self.first_write
-                            .entry(slot)
-                            .or_insert(if self.flow.extra.is_empty() { i } else { 0 });
-                        self.history
-                            .entry((slot, self.flow.at[i]))
-                            .or_default()
-                            .push((i + 1, next));
+                        self.define(slot, i, next);
                         self.guarded
                             .entry((*base, site))
                             .or_default()

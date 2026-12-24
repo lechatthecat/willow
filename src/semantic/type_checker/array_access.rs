@@ -28,6 +28,9 @@ pub(super) enum AccessReason {
     ElementWrite,
     FieldWrite,
     MutatingMethod(&'static str),
+    /// A callee's aggregate operation (such as sort or swap) at this span
+    /// mutates the array without naming one written element.
+    AggregateWrite(Span),
     MutableReference,
     UnprovenCall,
     InterfaceDispatch(String),
@@ -37,6 +40,22 @@ pub(super) enum AccessReason {
 
 impl AccessReason {
     fn diagnostic(&self, span: Span, origin: Span) -> Diagnostic {
+        if let Self::MethodWrite(field, write) = self
+            && let Some(method) = field.strip_prefix("Array::")
+        {
+            // A callee's builtin mutating method is the same certain write
+            // as a direct call; keep the callee's operation as the witness.
+            return TypeChecker::error_at(ErrorCode::E0301, "cannot mutate a read-only array argument", span, format!("this call mutates the array with `{method}`"))
+                .with_label(Label::secondary(*write, format!("`{method}` is a mutating array method")))
+                .with_label(Label::secondary(origin, "array parameter is read-only"))
+                .with_help("use an independent array copy, or, if modifying the caller's array is intended, declare the parameter as `&mut` and pass a mutable place with `&mut`");
+        }
+        if let Self::AggregateWrite(write) = self {
+            return TypeChecker::error_at(ErrorCode::E0301, "cannot mutate a read-only array argument", span, "this call mutates the array")
+                .with_label(Label::secondary(*write, "the array is mutated here"))
+                .with_label(Label::secondary(origin, "array parameter is read-only"))
+                .with_help("use an independent array copy, or, if modifying the caller's array is intended, declare the parameter as `&mut` and pass a mutable place with `&mut`");
+        }
         if let Self::MethodWrite(field, write) = self {
             return TypeChecker::error_at(ErrorCode::E0301, "cannot mutate an element of a read-only array argument", span, format!("this call writes field `{field}`"))
                 .with_label(Label::secondary(*write, format!("field `{field}` is written here")))
@@ -44,7 +63,7 @@ impl AccessReason {
                 .with_help("if modifying the caller's data is intended, declare the array parameter as `&mut` and pass `&mut`; for read-only use, copy the affected objects or use FrozenArray with read-only methods");
         }
         let (message, label, help) = match self {
-            Self::MethodWrite(..) => unreachable!(),
+            Self::MethodWrite(..) | Self::AggregateWrite(_) => unreachable!(),
             Self::ElementWrite => (
                 "cannot write through a read-only array argument",
                 "this assignment writes an array element".to_owned(),
@@ -140,6 +159,10 @@ struct LambdaStart {
 #[derive(Default)]
 pub(super) struct Access {
     active: bool,
+    // Callable inputs of the checked declaration, bound only once the
+    // check activates. An inactive body never reads array method evidence,
+    // so editing it cannot invalidate retained array effect inputs.
+    pending_inputs: Option<(Span, Vec<(Span, bool)>)>,
     repeats: usize,
     lambda_starts: Vec<LambdaStart>,
     events: Vec<Action>,
@@ -1082,12 +1105,6 @@ impl Access {
             let witnesses = e.path_witnesses.get(&index);
             let mut apply = |path: &Path, reason: AccessReason| {
                 let target = self.selected(value, path);
-                let reason = if matches!(&reason,AccessReason::MethodWrite(name,_) if name.starts_with("Array::"))
-                {
-                    AccessReason::UnprovenCall
-                } else {
-                    reason.clone()
-                };
                 self.require_access(target, span, reason);
             };
             if let Some(ws) = witnesses.filter(|ws| ws.len() == paths.len())
@@ -1133,6 +1150,7 @@ impl Access {
             .map(|(_, _, m)| m)
             .unwrap_or_default();
         let mut work = vec![(summary.root, false)];
+        let mut complete = true;
         while let Some((index, exit)) = work.pop() {
             if actuals.contains_key(&(group, index)) {
                 continue;
@@ -1149,7 +1167,8 @@ impl Access {
             match term {
                 Term::Parameter(i) => {
                     let Some(v) = input(*i) else {
-                        return false;
+                        complete = false;
+                        break;
                     };
                     actuals.insert((group, index), v);
                     continue;
@@ -1174,13 +1193,21 @@ impl Access {
                 }
                 Term::Named(span) => self.target(id, Callback::Named(*span)),
                 Term::Plain | Term::Diverge => {}
-                Term::Unknown | Term::Call(..) => return false,
+                Term::Unknown | Term::Call(..) => {
+                    complete = false;
+                    break;
+                }
             }
             actuals.insert((group, index), id);
         }
-        self.alias(actuals[&(group, summary.root)], result);
+        if complete {
+            self.alias(actuals[&(group, summary.root)], result);
+        }
+        // Keep the call's namespace even after a failed term: later
+        // installations and the return value must still share every node
+        // already instantiated for this call.
         self.instance = Some((call, arena, actuals));
-        true
+        complete
     }
     pub(super) fn store(&mut self, value: ExprId, target: ExprId) {
         if self.active {
@@ -1403,6 +1430,7 @@ impl Access {
                             | AccessReason::FieldWrite
                             | AccessReason::MethodWrite(..)
                             | AccessReason::MutatingMethod(_)
+                            | AccessReason::AggregateWrite(_)
                     ) && let Some(origin) = self.nodes[*v].origin
                     {
                         writes.insert(origin);
@@ -1635,9 +1663,9 @@ impl Access {
 
 impl TypeChecker {
     pub(super) fn bind_array_inputs(&mut self, f: &FunctionDecl) {
-        use crate::semantic::array_method_effects::CallableInput;
         // An Array parameter of a nested lambda can activate the check
-        // after this declaration. Index its enclosing callback inputs now.
+        // after this declaration. Record its callable inputs now and bind
+        // them when the check activates.
         if !f.params.iter().any(|p| {
             matches!(
                 p.ty,
@@ -1646,16 +1674,30 @@ impl TypeChecker {
         }) {
             return;
         }
-        let Some(inputs) = self.array_call_effect(f.span).map(|e| e.callbacks.clone()) else {
+        let params = f
+            .params
+            .iter()
+            .map(|p| (p.span, matches!(p.ty, Type::FixedArray(..))))
+            .collect();
+        self.local.array_access.pending_inputs = Some((f.span, params));
+        if self.local.array_access.active {
+            self.bind_pending_inputs();
+        }
+    }
+    fn bind_pending_inputs(&mut self) {
+        use crate::semantic::array_method_effects::CallableInput;
+        let Some((span, params)) = self.local.array_access.pending_inputs.take() else {
+            return;
+        };
+        let Some(inputs) = self.array_call_effect(span).map(|e| e.callbacks.clone()) else {
             return;
         };
         let access = &mut self.local.array_access;
         for (slot, targets) in inputs {
-            let param = f.params[slot].span;
+            let (param, elements) = params[slot];
             let id = access.node(Key::Binding(param));
             // Closed elements constrain dispatch only. The array retains
             // its read-only origin and external storage for access checks.
-            let elements = matches!(f.params[slot].ty, Type::FixedArray(..));
             access.nodes[id].closed_targets = true;
             if elements {
                 access.nodes[id].site = true;
@@ -1692,6 +1734,7 @@ impl TypeChecker {
         }
         if name != "self" && info.is_param && !info.mutable && array_element(&info.ty).is_some() {
             self.local.array_access.active = true;
+            self.bind_pending_inputs();
             let id = self
                 .local
                 .array_access
@@ -2065,15 +2108,12 @@ impl TypeChecker {
                 let Some(values) = e.replacements.get(&i) else {
                     continue;
                 };
-                // A replacement is itself a writable output. Keep the
-                // obligation on its shared contents as well as checking
-                // the incoming value at the argument evaluation point.
+                // The place now holds the summarized value. A later store
+                // into it is checked like any other store into that value:
+                // the place itself belongs to the caller, so its contents
+                // carry no separate writable obligation (which would report
+                // the same write witness a second time).
                 let replacement = ExprId::fresh();
-                let id = access.node(Key::Value(replacement));
-                let writable = ExprId::fresh();
-                let out = access.node(Key::Value(writable));
-                access.deep.push((id, out));
-                access.require_access(writable, arg.span, AccessReason::MutableReference);
                 access.alias(replacement, arg.expr.id());
                 for summary in values {
                     if !access.instantiate_output(summary, &actuals, result, replacement) {
@@ -2083,6 +2123,12 @@ impl TypeChecker {
                     }
                 }
             } else {
+                // An unsummarized callee may also retain the new value, for
+                // example in static storage, so it outlives this call.
+                let replacement = ExprId::fresh();
+                let id = access.node(Key::Value(replacement));
+                access.nodes[id].external = true;
+                access.alias(replacement, arg.expr.id());
                 access.edge(Key::CallInputs(span), Key::Value(arg.expr.id()));
             }
             match &arg.expr.kind {
@@ -2511,6 +2557,15 @@ impl TypeChecker {
         // binding even before a nested parameter enables access checks.
         // Reuse the node so declaration checks and invocation remapping
         // see the same targets, without copying a set for every alias.
+        // Aliasing a declared callable input needs its targets now.
+        if let ExprKind::Var { name } = &s.init.kind
+            && let Some(var) = self.symbols.lookup_var(name)
+            && var.is_param
+            && let Some((_, params)) = &self.local.array_access.pending_inputs
+            && params.iter().any(|&(span, _)| span == var.declaration_span)
+        {
+            self.bind_pending_inputs();
+        }
         let access = &mut self.local.array_access;
         if !s.mutable
             && let ExprKind::Var { name } = &s.init.kind
@@ -2619,6 +2674,39 @@ impl TypeChecker {
         false
     }
 
+    // A blocking cell is a replaceable slot, like a lock's protected value:
+    // reading hands out the current value and replacing it publishes the
+    // argument into the cell. Neither is an opaque call.
+    fn record_cell_access(
+        &self,
+        access: &mut Access,
+        expr: &Expr,
+        data: &MethodCallExpr,
+        aliases: bool,
+    ) -> bool {
+        use crate::semantic::intrinsics::Intrinsic;
+        match self.builtin_calls.candidate(&expr.id()) {
+            Some(Intrinsic::CellGet | Intrinsic::RwCellRead) => {
+                if aliases {
+                    access.select(data.object.id(), expr.id(), Role::cell());
+                }
+                true
+            }
+            Some(Intrinsic::CellSet | Intrinsic::RwCellWrite) => {
+                if let [arg] = data.args.as_slice() {
+                    access.checked_store(
+                        arg.expr.id(),
+                        data.object.id(),
+                        expr.span(),
+                        Role::cell(),
+                    );
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn record_array_method(
         &self,
         access: &mut Access,
@@ -2640,6 +2728,9 @@ impl TypeChecker {
             data.method.as_str()
         };
         if Self::record_map_mutation(access, expr, data, aliases, receiver, name) {
+            return;
+        }
+        if self.record_cell_access(access, expr, data, aliases) {
             return;
         }
         if array.is_some()

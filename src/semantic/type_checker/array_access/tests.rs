@@ -248,7 +248,7 @@ fn array_argument_access_fresh_constructor_edges_scale() {
 #[test]
 fn array_argument_access_reason_diagnostics_and_output() {
     use crate::diagnostics::{SourceMap, reporter};
-    let definitions = "class Holder { pub a: Array<i64>; pub fn inspect(self) -> i64 { self.a[0] } pub fn push(self) {} pub static fn inspect_static(h: Holder) { h.a.push(1); } } class Sink { pub init(self, h: Holder) {} } class Copier { pub fn extend(self, values: Array<i64>) {} } class Globals { pub static mut a: Array<i64> = []; } fn inspect(h: Holder) { h.a.push(1); } fn callback(f: fn() -> Array<i64>) { f(); } fn forward(a: &mut Array<i64>) {} fn scalar(x: &mut i64) {}";
+    let definitions = "class Holder { pub a: Array<i64>; pub fn inspect(self) -> i64 { self.a[0] } pub fn push(self) {} pub static fn inspect_static(h: Holder) { callback(|| h.a); } } class Sink { pub init(self, h: Holder) {} } class Copier { pub fn extend(self, values: Array<i64>) {} } class Globals { pub static mut a: Array<i64> = []; } fn inspect(h: Holder) { callback(|| h.a); } fn callback(f: fn() -> Array<i64>) { f(); } fn forward(a: &mut Array<i64>) {} fn scalar(x: &mut i64) {}";
     let mut cases = vec![
         ("a[0] = 2;", "a[0] = 2", AccessReason::ElementWrite),
         (
@@ -3057,13 +3057,37 @@ fn storage_contract_local_and_external_effects() {
             None,
         );
     }
-    for stmt in ["println(a[0]);", "show(a[0]);"] {
-        check_capabilities(
-            &format!(
-                "interface I{{fn to_string(self)->String;}}fn show(x:I){{println(x);}}fn test(a:Array<I>){{{stmt}}}"
-            ),
+    // A closed interface dispatch family is the union of its implementers:
+    // no implementer is a vacuous read, a reading implementer stays a read,
+    // and one writing implementer makes the dispatch a possible write. A
+    // direct dispatch names the implementation; a summarized helper carries
+    // the implementer's write witness.
+    for (implementer, code) in [
+        ("", None),
+        (
+            "class R implements I{pub n:i64;pub fn to_string(self)->String{\"r\"}}",
+            None,
+        ),
+        (
+            "class R implements I{pub n:i64;pub fn to_string(self)->String{\"r\"}}class W implements I{pub n:i64;pub fn to_string(self)->String{self.n=1;\"w\"}}",
             Some(ErrorCode::E2408),
-        );
+        ),
+    ] {
+        for stmt in ["println(a[0]);", "show(a[0]);", "a[0].to_string();"] {
+            let code = code.map(|c| {
+                if stmt.starts_with("show") {
+                    ErrorCode::E0301
+                } else {
+                    c
+                }
+            });
+            check_capabilities(
+                &format!(
+                    "interface I{{fn to_string(self)->String;}}{implementer}fn show(x:I){{println(x);}}fn test(a:Array<I>){{{stmt}}}"
+                ),
+                code,
+            );
+        }
     }
 }
 
@@ -3470,8 +3494,6 @@ fn constructor_and_closure_shared_children() {
         let ds = errors(&template.replace("ROW", "a"));
         let expected = if template.contains("Global") {
             vec![ErrorCode::E2408]
-        } else if template.contains("&mut") {
-            vec![ErrorCode::E0301, ErrorCode::E0301]
         } else {
             vec![ErrorCode::E0301]
         };
@@ -3554,7 +3576,7 @@ fn projected_callee_effects_and_witnesses() {
                 &format!(
                     "class W{{pub x:Array<i64>;pub y:Array<i64>;}}fn cmp(a:i64,b:i64)->bool{{a<b}}fn edit(w:W){{w.{field}.{op};}}fn test(a:Array<i64>){{edit(new W(a,[1]));}}"
                 ),
-                code,
+                (field == "x").then_some(ErrorCode::E0301),
             );
         }
     }
@@ -3736,7 +3758,7 @@ fn call_storage_distinct_invocations_and_outputs() {
     }
     for (body, count) in [
         ("l=make();return make();", 0),
-        ("let v=make();l=v;return v;", 2),
+        ("let v=make();l=v;return v;", 1),
     ] {
         let ds = errors(&format!(
             "fn make()->Array<Array<i64>>{{[[0]]}}fn both(l:&mut Array<Array<i64>>)->Array<Array<i64>>{{{body}}}fn test(a:Array<i64>){{let mut l=[[0]];let r=both(&mut l);r[0]=a;l[0][0]=42;}}"
@@ -5293,13 +5315,27 @@ fn call_storage_saved_static_elements_keep_their_value() {
 
 #[test]
 fn call_storage_generic_indirect_checks_concrete_elements() {
-    for (body, error) in [("println(x.n);", None), ("x.n=42;", Some(ErrorCode::E0301))] {
-        check_capabilities(
-            &format!(
-                "class V{{pub n:i64;}}fn apply<T>(xs:Array<T>,f:fn(T)->void){{for x in xs{{f(x);}}}}fn test(a:Array<V>){{apply(a,|x|{{{body}}});}}"
-            ),
-            error,
-        );
+    // The private generic `apply` has a closed callback set, like its
+    // monomorphic twin: the writer is reported at the lambda and at the
+    // invocation inside `apply`, whose own Array parameter is read-only.
+    for (body, errors_expected) in [
+        ("println(x.n);", vec![]),
+        ("x.n=42;", vec![ErrorCode::E0301; 2]),
+    ] {
+        for signature in [
+            "<T>(xs:Array<T>,f:fn(T)->void)",
+            "(xs:Array<V>,f:fn(V)->void)",
+        ] {
+            let source = format!(
+                "class V{{pub n:i64;}}fn apply{signature}{{for x in xs{{f(x);}}}}fn test(a:Array<V>){{apply(a,|x|{{{body}}});}}"
+            );
+            let ds = errors(&source);
+            assert_eq!(
+                ds.iter().map(|d| d.code).collect::<Vec<_>>(),
+                errors_expected,
+                "{source}: {ds:?}"
+            );
+        }
     }
 }
 
@@ -5582,6 +5618,83 @@ fn call_storage_recovered_frames_rejoin_after_cleanup() {
             ),
             None,
         );
+    }
+}
+
+#[test]
+fn call_storage_shadowed_recover_does_not_rejoin() {
+    // Only the builtin recovers. A declared function, formal or local named
+    // `recover` leaves the panicking frame unwinding past the caller's write.
+    const RECOVER: &str = "defer match recover(){Some(info)=>{},None=>{}}";
+    let deferred = |prefix: &str, formal: &str, local: &str, defer: &str, op: &str| {
+        format!(
+            "{FIELD_PAIR}{prefix}fn run(w:W,b:W{formal}){{{local}{defer}w.x=b.x;{op}w.x.row=[0];}}"
+        )
+    };
+    let run = |prefix: &str, formal: &str, local: &str, op: &str| {
+        deferred(prefix, formal, local, RECOVER, op)
+    };
+    let none = "let o:Option<i64>=None;return o;";
+    let call = |args: &str| {
+        format!("fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row=a;run(w,b{args});w.x.row[0]=42;}}")
+    };
+    for (op, panics) in [(r#"panic("stop");"#, true), ("", false)] {
+        // The builtin control: a recovered frame rejoins with the alias.
+        check_capabilities(
+            &(run("", "", "", op) + &call("")),
+            panics.then_some(ErrorCode::E0301),
+        );
+        for (prefix, formal, local, args) in [
+            (
+                format!("fn recover()->Option<i64>{{{none}}}"),
+                "",
+                String::new(),
+                "",
+            ),
+            (
+                String::new(),
+                ",recover:fn()->Option<i64>",
+                String::new(),
+                ",||->Option<i64>{let o:Option<i64>=None;return o;}",
+            ),
+            (
+                String::new(),
+                "",
+                format!("let recover=||->Option<i64>{{{none}}};"),
+                "",
+            ),
+        ] {
+            check_capabilities(&(run(&prefix, formal, &local, op) + &call(args)), None);
+        }
+        // A `recover()` in a nested defer makes every enclosing defer of the
+        // same frame a recovery point, as lowering does; one in a lambda
+        // body runs only when the lambda is called.
+        for (defer, recovers) in [
+            (format!("defer{{{RECOVER}}}"), true),
+            (format!("defer{{defer{{{RECOVER}}}}}"), true),
+            (format!("defer{{println(1);{RECOVER}println(2);}}"), true),
+            ("defer{let f=||{let r=recover();};}".to_owned(), false),
+            (
+                "defer{let f=||{defer{let r=recover();}};}".to_owned(),
+                false,
+            ),
+        ] {
+            check_capabilities(
+                &(deferred("", "", "", &defer, op) + &call("")),
+                (panics && recovers).then_some(ErrorCode::E0301),
+            );
+            // A shadowing declaration reaches nested defers too.
+            check_capabilities(
+                &(deferred(
+                    &format!("fn recover()->Option<i64>{{{none}}}"),
+                    "",
+                    "",
+                    &defer,
+                    op,
+                ) + &call("")),
+                None,
+            );
+        }
     }
 }
 
@@ -7392,6 +7505,86 @@ fn call_storage_captured_callback_aliases() {
                 check_capabilities(&relay, Some(ErrorCode::E2408));
             }
         }
+    }
+}
+
+// A private generic function has the same closed callback set as a
+// monomorphic one, and a recursive call that forwards the same formal adds
+// no target, also through an eta-expanded relay `|y| f(y)`. Readers are
+// accepted; writers, swapped formals and relays with own effects keep their
+// diagnostics.
+#[test]
+fn call_storage_generic_and_recursive_callback_inputs() {
+    let map = "fn map_cl<T,U>(xs:Array<T>,f:fn(T)->U)->Array<U>{let out:Array<U>=[];for x in xs{out.push(f(x));}return out;}";
+    let read = "fn rd(r:Array<i64>)->i64{return r.len();}";
+    let write = "fn wr(r:Array<i64>)->i64{r.push(1);return 0;}";
+    for (source, code) in [
+        // Generic caller of a generic helper.
+        (
+            format!("{map}fn d<T>(xs:Array<T>,f:fn(T)->T)->i64{{let t=map_cl(xs,f);return t.len();}}fn main(){{println(d([1],|v|v+1));}}"),
+            vec![],
+        ),
+        (
+            format!("{map}fn id<T>(xs:Array<T>)->Array<T>{{return xs;}}fn d<T>(xs:Array<T>,n:i64,f:fn(T)->T)->Array<T>{{if n==0{{return xs;}}return id(map_cl(xs,f));}}fn main(){{let ys:Array<i64>=d([1],2,|v|v+1);println(ys);}}"),
+            vec![],
+        ),
+        // Recursive forwarding of the same formal, monomorphic and generic.
+        (
+            format!("{map}fn drain(xs:Array<i64>,n:i64,f:fn(i64)->i64)->Array<i64>{{if n==0{{return xs;}}return drain(map_cl(xs,f),n-1,f);}}fn main(){{println(drain([1],2,|v|v+1));}}"),
+            vec![],
+        ),
+        (
+            format!("{map}fn drain<T>(xs:Array<T>,n:i64,f:fn(T)->T)->Array<T>{{if n==0{{return xs;}}let t=map_cl(xs,f);return drain(t,n-1,f);}}fn main(){{let ys:Array<i64>=drain([1],2,|v|v+1);println(ys);}}"),
+            vec![],
+        ),
+        (
+            format!("{read}fn rec<T>(xs:Array<Array<T>>,n:i64,f:fn(Array<T>)->i64)->i64{{if n==0{{return f(xs[0]);}}return rec(xs,n-1,f);}}fn main(){{println(rec([[1]],2,rd));}}"),
+            vec![],
+        ),
+        // Writers stay rejected through the generic and recursive inputs.
+        (
+            format!("{write}fn rec<T>(xs:Array<Array<T>>,n:i64,f:fn(Array<T>)->i64)->i64{{if n==0{{return f(xs[0]);}}return rec(xs,n-1,f);}}fn main(){{println(rec([[1]],2,wr));}}"),
+            vec![ErrorCode::E0301; 3],
+        ),
+        (
+            format!("{read}{write}fn rec(xs:Array<Array<i64>>,n:i64,f:fn(Array<i64>)->i64)->i64{{if n==0{{return f(xs[0]);}}return rec(xs,n-1,wr);}}fn main(){{println(rec([[1]],2,rd));}}"),
+            vec![ErrorCode::E0301; 3],
+        ),
+        (
+            "fn apply<T>(xs:Array<Array<T>>,f:fn(Array<T>)->i64)->i64{return f(xs[0]);}fn main(){println(apply([[1]],|r|{r.push(2);return 0;}));}".to_owned(),
+            vec![ErrorCode::E0301, ErrorCode::E2408],
+        ),
+        // A swapped formal is not the same input; it stays open.
+        (
+            "fn rec(xs:Array<Array<i64>>,n:i64,f:fn(Array<i64>)->i64,g:fn(Array<i64>)->i64)->i64{if n==0{return f(xs[0]);}return rec(xs,n-1,g,f);}fn main(){println(rec([[1]],2,|r|r.len(),|r|{r.push(2);return 0;}));}".to_owned(),
+            vec![ErrorCode::E2408, ErrorCode::E2408, ErrorCode::E0301],
+        ),
+        // An eta-expanded relay `|y| f(y)` is the same input as `f`.
+        (
+            format!("{map}fn drain<T>(xs:Array<T>,n:i64,f:fn(T)->T)->Array<T>{{if n==0{{return xs;}}return drain(map_cl(xs,|x|f(x)),n-1,|y|f(y));}}fn main(){{let ys:Array<i64>=drain([1],2,|v|v+1);println(ys);}}"),
+            vec![],
+        ),
+        (
+            format!("{read}fn rec(xs:Array<Array<i64>>,n:i64,f:fn(Array<i64>)->i64)->i64{{if n==0{{return f(xs[0]);}}return rec(xs,n-1,|r|f(r));}}fn main(){{println(rec([[1]],2,rd));}}"),
+            vec![],
+        ),
+        (
+            format!("{write}fn rec(xs:Array<Array<i64>>,n:i64,f:fn(Array<i64>)->i64)->i64{{if n==0{{return f(xs[0]);}}return rec(xs,n-1,|r|f(r));}}fn main(){{println(rec([[1]],2,wr));}}"),
+            vec![ErrorCode::E0301; 3],
+        ),
+        // A relay of the other formal, or one with its own effect, is open.
+        (
+            "fn rec(xs:Array<Array<i64>>,n:i64,f:fn(Array<i64>)->i64,g:fn(Array<i64>)->i64)->i64{if n==0{return f(xs[0]);}return rec(xs,n-1,|r|g(r),|r|f(r));}fn main(){println(rec([[1]],2,|r|r.len(),|r|{r.push(2);return 0;}));}".to_owned(),
+            // The open formal call and each relay's call of an open formal.
+            vec![ErrorCode::E2408, ErrorCode::E2408, ErrorCode::E2408, ErrorCode::E0301],
+        ),
+        (
+            format!("{read}fn rec(xs:Array<Array<i64>>,n:i64,f:fn(Array<i64>)->i64)->i64{{if n==0{{return f(xs[0]);}}return rec(xs,n-1,|r|{{r.push(3);return f(r);}});}}fn main(){{println(rec([[1]],2,rd));}}"),
+            vec![ErrorCode::E0301, ErrorCode::E2408, ErrorCode::E2408],
+        ),
+    ] {
+        let ds = errors(&source);
+        assert_eq!(ds.iter().map(|d| d.code).collect::<Vec<_>>(), code, "{source}: {ds:?}");
     }
 }
 
@@ -10430,7 +10623,7 @@ fn call_storage_private_results_keep_aliases() {
             Some(ErrorCode::E0301),
         ),
         ("append(w);", None),
-        ("w.x.row=a;append(w);", Some(ErrorCode::E2408)),
+        ("w.x.row=a;append(w);", Some(ErrorCode::E0301)),
     ] {
         check_capabilities(
             &format!("{helpers}{FIELD_PAIR}fn test(a:Array<i64>){{{FIELD_ARGS}{body}}}"),
@@ -14262,5 +14455,203 @@ fn call_storage_dispatched_callbacks_reuse_the_previous_solution() {
             "{src}: {ds:?}"
         );
         assert!(TARGET_SOLVES.get() >= 2, "{src}");
+    }
+}
+
+// A named function declared after the enclosing function returns a lambda
+// whose body is numbered after the nested closure invoking it.
+#[test]
+fn call_storage_nested_closure_invokes_later_named_lambda() {
+    for call in [
+        "let m=[make];let h=m[0](p);h();",
+        "let m=if p.x.row.len()>0 {make} else {make};let h=m(p);h();",
+    ] {
+        for (op, code) in [
+            ("println(w.x.row[0]);", None),
+            ("w.x.row[0]=42;", Some(ErrorCode::E0301)),
+        ] {
+            check_capabilities(
+                &format!(
+                    "{FIELD_PAIR}fn test(a:Array<i64>){{{FIELD_ARGS}let g=|p:W|{{let k=||{{}};k();{call}}};let z=make;z(w);w.x.row=a;g(w);}}fn make(w:W)->fn()->void{{||{{{op}}}}}"
+                ),
+                code,
+            );
+        }
+    }
+}
+
+// A failed installation keeps the call's instantiated nodes, so the return
+// value and the remaining installations still name the same allocation.
+#[test]
+fn failed_installation_keeps_call_namespace() {
+    let nodes = std::sync::Arc::new(vec![
+        Term::Site(false, vec![]),
+        Term::Unknown,
+        Term::Join(vec![1, 0]),
+    ]);
+    let failing = Summary {
+        root: 2,
+        nodes: nodes.clone(),
+    };
+    let site = Summary { root: 0, nodes };
+    let mut access = Access {
+        active: true,
+        ..Default::default()
+    };
+    let call = ExprId::fresh();
+    INSTANTIATED_NODES.set(0);
+    assert!(!access.instantiate_bound(&failing, |_| None, call, ExprId::fresh(), 0));
+    assert_eq!(INSTANTIATED_NODES.get(), 2);
+    let (stored, result) = (ExprId::fresh(), ExprId::fresh());
+    assert!(access.instantiate_bound(&site, |_| None, call, stored, 0));
+    assert!(access.instantiate_output(&site, &[], call, result));
+    // Both reuse the site created before the failure.
+    assert_eq!(INSTANTIATED_NODES.get(), 2);
+    // Another call gets its own allocation.
+    assert!(access.instantiate_output(&site, &[], ExprId::fresh(), ExprId::fresh()));
+    assert_eq!(INSTANTIATED_NODES.get(), 3);
+}
+
+// Blocking cells keep a replaceable slot whose value is handed out by
+// reference, like a lock. A channel transfers owned values, so a received
+// value shares nothing with the read-only array holding the channel.
+#[test]
+fn storage_cells_and_sync_interfaces_keep_aliases() {
+    let decl = "interface S extends Sync{fn rows(self)->Mutex<Array<i64>>;fn n(self)->i64;}class C implements S{pub l:Mutex<Array<i64>>;pub fn rows(self)->Mutex<Array<i64>>{self.l}pub fn n(self)->i64{1}}";
+    for (src, codes) in [
+        ("fn f(cs:Array<BlockingCell<Array<i64>>>){let c=cs[0];let v=c.get();v[0]=1;}".to_owned(), vec![ErrorCode::E0301]),
+        ("fn f(cs:Array<BlockingCell<Array<i64>>>){let v=cs[0].get();println(v);}".to_owned(), vec![]),
+        ("fn f(cs:Array<BlockingCell<Array<i64>>>){let c=cs[0];c.set([9]);}".to_owned(), vec![]),
+        ("fn f(cs:Array<BlockingCell<Array<i64>>>){let c=cs[0];c.set([9]);let v=c.get();v[0]=1;}".to_owned(), vec![ErrorCode::E0301]),
+        ("fn f(cs:Array<BlockingRwCell<Array<i64>>>){let c=cs[0];let v=c.read();v[0]=1;}".to_owned(), vec![ErrorCode::E0301]),
+        ("fn f(cs:Array<BlockingRwCell<Array<i64>>>){let c=cs[0];c.write([9]);}".to_owned(), vec![]),
+        ("fn f(cs:Array<BlockingCell<i64>>){let c=cs[0];c.set(c.get()+1);}".to_owned(), vec![]),
+        ("fn f(cs:Array<Channel<Array<i64>>>){let c=cs[0];let v=c.recv();v[0]=1;}".to_owned(), vec![]),
+        ("fn f(cs:Array<Channel<Array<i64>>>){let c=cs[0];c.send([1]);}".to_owned(), vec![]),
+        (format!("{decl}fn f(xs:Array<S>){{let s=xs[0];let l=s.rows();lock l as mut x{{x[0]=1;}}}}"), vec![ErrorCode::E2408, ErrorCode::E0301]),
+        (format!("{decl}fn f(xs:Array<C>){{let s=xs[0];let l=s.rows();lock l as mut x{{x[0]=1;}}}}"), vec![ErrorCode::E0301]),
+        (format!("{decl}fn f(xs:Array<S>){{let s=xs[0];println(s.n());}}"), vec![]),
+    ] {
+        let ds = errors(&src);
+        assert_eq!(ds.iter().map(|d| d.code).collect::<Vec<_>>(), codes, "{src}: {ds:?}");
+    }
+}
+#[test]
+fn replaced_mutable_place_reports_each_write_once() {
+    const G: &str = "class G{pub static mut g:Array<Array<i64>>=[[0]];}";
+    for (src, expected) in [
+        // The caller's own place: storing into it is not a write.
+        (
+            "fn put(out:&mut Array<Array<i64>>){let v=[[0]];out=v;}fn test(a:Array<i64>){let mut l=[[0]];put(&mut l);l[0]=a;}".to_owned(),
+            vec![],
+        ),
+        (
+            "fn make(out:&mut Array<Array<i64>>)->Array<Array<i64>>{let v=[[0]];out=v;return v;}fn test(a:Array<i64>,l:&mut Array<Array<i64>>){let r=make(&mut l);r[0]=a;}".to_owned(),
+            vec![],
+        ),
+        ("fn test(a:Array<i64>,l:&mut Array<Array<i64>>){l=[a];}".to_owned(), vec![]),
+        // One write witness, one diagnostic, through either alias.
+        (
+            "fn make(out:&mut Array<Array<i64>>)->Array<Array<i64>>{let v=[[0]];out=v;return v;}fn test(a:Array<i64>){let mut l=[[0]];let r=make(&mut l);r[0]=a;r[0][0]=42;}".to_owned(),
+            vec![ErrorCode::E0301],
+        ),
+        (
+            "fn put(out:&mut Array<Array<i64>>){let v=[[0]];out=v;}fn test(a:Array<i64>){let mut l=[[0]];put(&mut l);l[0]=a;l[0][0]=42;}".to_owned(),
+            vec![ErrorCode::E0301],
+        ),
+        // The callee also retains the new value in static storage.
+        (
+            format!("{G}fn put(out:&mut Array<Array<i64>>){{let v=[[0]];out=v;G::g=v;}}fn test(a:Array<i64>){{let mut l=[[0]];put(&mut l);l[0]=a;}}"),
+            vec![ErrorCode::E2408],
+        ),
+        (
+            format!("{G}fn put(out:&mut Array<Array<i64>>){{let v=[[0]];out=v;G::g=v;}}fn test(a:Array<i64>){{let mut l=[[0]];put(&mut l);l[0]=[a[0]];}}"),
+            vec![],
+        ),
+    ] {
+        let ds = errors(&src);
+        assert_eq!(ds.iter().map(|d| d.code).collect::<Vec<_>>(), expected, "{src}: {ds:?}");
+    }
+}
+#[test]
+fn callee_builtin_mutation_keeps_its_witness() {
+    // Each certain write in a helper reports E0301 at the call, with the
+    // helper's own operation as the secondary witness.
+    for (op, label) in [
+        ("push(1)", "`push` is a mutating array method"),
+        ("sort()", "`sort` is a mutating array method"),
+        ("pop()", "`pop` is a mutating array method"),
+        ("sort_by(cmp)", "the array is mutated here"),
+    ] {
+        let src = format!(
+            "class W{{pub x:Array<i64>;}}fn cmp(a:i64,b:i64)->bool{{a<b}}fn edit(w:W){{w.x.{op};}}fn test(a:Array<i64>){{edit(new W(a));}}"
+        );
+        let ds = errors(&src);
+        assert_eq!(
+            ds.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec![ErrorCode::E0301],
+            "{src}: {ds:?}"
+        );
+        let at = "import std::collections::Array; ".len()
+            + src.find(op.split('(').next().unwrap()).unwrap();
+        assert!(
+            ds[0]
+                .labels
+                .iter()
+                .any(|l| l.message == label && l.span.start == at),
+            "{src}: {ds:?}"
+        );
+    }
+}
+// Exports and origin queries after a long write-free region share one
+// predecessor walk per (slot, block). Grow the region and the store count
+// separately: block visits scale with the region only. A write between
+// the stores still separates exposed stores from earlier clean ones.
+#[test]
+fn storage_live_versions_share_predecessor_walks() {
+    use crate::semantic::array_method_effects::storage::LIVE_VISITS;
+    let source = |first: &str, blocks: usize, stores: usize, middle: &str| {
+        let mut src = String::from(
+            "class V{pub row:Array<i64>;}class W{pub x:V;}class G{pub static mut s:V=new V([0]);}fn test(a:Array<i64>,cond:bool,out:W){let v=new V([0]);",
+        );
+        src.push_str(first);
+        for _ in 0..blocks {
+            src.push_str("if cond{println(1);}");
+        }
+        for i in 0..stores {
+            if i == stores / 2 {
+                src.push_str(middle);
+            }
+            src.push_str("out.x=v;G::s=v;");
+        }
+        src.push('}');
+        src
+    };
+    for first in ["v.row=[1];", "v.row=a;"] {
+        let exposed = usize::from(first.contains('a'));
+        let mut by_blocks = Vec::new();
+        for blocks in [8, 32, 128] {
+            for stores in [4, 16, 64] {
+                LIVE_VISITS.set(0);
+                let ds = errors(&source(first, blocks, stores, ""));
+                assert_eq!(ds.len(), 2 * stores * exposed, "{ds:?}");
+                assert!(ds.iter().all(|d| d.code == ErrorCode::E2408));
+                let visits = LIVE_VISITS.get();
+                println!("first={first} blocks={blocks} stores={stores} visits={visits}");
+                assert!(visits <= 3 * blocks + 8, "blocks={blocks} visits={visits}");
+                by_blocks.push((blocks, visits));
+            }
+        }
+        for pair in by_blocks.chunks(3) {
+            assert!(pair.iter().all(|&(_, v)| v == pair[0].1), "{by_blocks:?}");
+        }
+    }
+    for stores in [4, 16] {
+        let ds = errors(&source("v.row=[1];", 8, stores, "v.row=a;"));
+        // The late write itself exposes through `out.x`, which already
+        // aliases `v`; every later store exposes too.
+        assert_eq!(ds.len(), 2 * (stores - stores / 2) + 1, "{ds:?}");
+        let ds = errors(&source("v.row=a;", 8, stores, "v.row=[1];"));
+        assert_eq!(ds.len(), 2 * (stores / 2), "{ds:?}");
     }
 }

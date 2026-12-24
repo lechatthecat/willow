@@ -329,14 +329,6 @@ fn potential_failure(expr: &Expr, types: Option<&IdMap<ExprId, Type>>) -> bool {
     }
 }
 
-pub(crate) fn potential_recovery(body: &crate::parser::ast::DeferBody) -> bool {
-    let mut found = false;
-    super::check::walk_defer_body(body, &mut |_| {}, &mut |e| {
-        found |= matches!(&e.kind, ExprKind::Call {data} if data.callee=="recover");
-    });
-    found
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

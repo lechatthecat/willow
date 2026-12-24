@@ -600,9 +600,16 @@ fn expand_templates(
             && !inputs.incremental_check
             && !inputs.resident_check
             && reuse.prechecks().is_none()
+            && !graph
+                .artifacts
+                .as_ref()
+                .expect("source artifacts")
+                .revision_enabled
         {
             // This read-only frontend is consumed by its snapshot and dropped.
             // Source/expanded phase facts are required; replay records are not.
+            // A revision-enabled frontend (an analysis revision) is retained
+            // as the next revision's previous state and replays these records.
             semantic::type_checker::precheck::Cache::one_shot()
         } else {
             semantic::type_checker::precheck::Cache::revision(

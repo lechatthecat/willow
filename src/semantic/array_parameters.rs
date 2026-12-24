@@ -393,7 +393,13 @@ impl CollectionNames {
                 work.extend(m.bases.iter().map(|b| (b.as_str(), false)));
             }
         }
-        self.members.get(cache.get(&lookup(name))?.as_ref()?)
+        let owner = cache.get(&lookup(name))?.as_ref()?;
+        let members = self.members.get(owner)?;
+        // `Members::bases` records each base by name only, without the type
+        // arguments a base clause may write. The receiver's arguments are
+        // positions of the derived declaration, so an inherited member of a
+        // generic owner has no known substitution and gives no inference.
+        (owner == name || members.params.is_empty()).then_some(members)
     }
 }
 struct Members {
@@ -4872,5 +4878,30 @@ fn inferred_array_structural_components_scale_with_depth_and_inputs() {
             println!("structural witnesses {depth} {count} {visits}");
             assert!((depth..=8 * (depth + 1) * (count + 1)).contains(&visits));
         }
+    }
+}
+
+// `Members::bases` records each base by name only, so an inherited member of
+// a generic owner has no known substitution: it must not be instantiated with
+// the derived receiver's arguments and gives no inference.
+#[test]
+fn inherited_member_of_generic_owner_is_not_inferred() {
+    use crate::{lexer::Lexer, parser::Parser};
+    for body in [
+        "open class B<T>{pub v:T;pub fn get(self)->T{self.v}}class C<U> extends B{}fn main(){let b=new C<i64>();test([b.get()]);}",
+        "open class B<T>{pub v:T;}class C<U,V> extends B{}fn main(){let b=new C<i64,String>();test([b.v]);}",
+        "interface I<T>{fn get(self)->T;}interface J<U> extends I{}fn go(j:J<i64>){test([j.get()]);}",
+    ] {
+        let src = format!("import std::collections::Array;fn test(a:Array){{}}{body}");
+        let (program, errors) = Parser::new(Lexer::new(&src).tokenize().unwrap()).parse();
+        assert!(errors.is_empty(), "{src} {errors:?}");
+        let Item::Function(test) = &program.items[0] else {
+            panic!()
+        };
+        assert!(
+            matches!(&test.params[0].ty, Type::Named(n) if n == "Array"),
+            "{src}: {:?}",
+            test.params[0].ty
+        );
     }
 }

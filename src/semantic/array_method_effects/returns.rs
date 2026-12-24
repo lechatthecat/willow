@@ -500,6 +500,41 @@ impl Payloads {
     pub(super) fn has_calls(&self) -> bool {
         !self.call_sites.is_empty()
     }
+    /// A module-qualified function call (`util::f()`) parses as a static
+    /// call. Resolve it to the function call an unqualified import makes, so
+    /// every consumer of calls (result substitution, formal sources, closed
+    /// callback inputs, storage replay) sees one form. Owners that name a
+    /// class, interface or enum keep their static or variant meaning.
+    /// O(pending calls) per body.
+    pub(super) fn qualify_module_calls(&mut self, decls: &Declarations<'_>, file: FileId) {
+        for dep in &mut self.pending {
+            if let Pending::Variant(owner, name, id, args) = dep
+                && decls.class_names.lookup(file, owner).is_none()
+                && decls.interface_names.lookup(file, owner).is_none()
+                && decls.enum_names.lookup(file, owner).is_none()
+            {
+                let qualified = crate::qualified_name::QualifiedName::join(owner, name);
+                if decls.function_names.lookup(file, &qualified).is_some() {
+                    *dep = Pending::Call(qualified, *id, std::mem::take(args));
+                }
+            }
+        }
+    }
+    /// A visible declaration, import or formal named `recover` shadows the
+    /// builtin in the whole body, so no deferred operation of it can recover.
+    pub(super) fn shadow_recover(&mut self) {
+        let lambdas = self.lambda_steps.values_mut().map(|(_, steps)| steps);
+        for steps in std::iter::once(&mut self.steps)
+            .chain(lambdas)
+            .chain(self.callbacks.values_mut())
+        {
+            for step in steps {
+                if let Step::Control(b @ storage::Boundary::RegisterRecovery) = step {
+                    *b = storage::Boundary::Register;
+                }
+            }
+        }
+    }
     pub(super) fn has_actions(&self) -> bool {
         if !self.mutations.is_empty() || !self.actuals.is_empty() {
             return true;
@@ -2003,6 +2038,11 @@ struct Controls {
     scope_marks: Vec<usize>,
     deferred: Vec<Vec<Step>>,
     registration: Vec<(Option<ExprId>, usize)>,
+    // Per open defer: its closure depth and whether its body, including
+    // nested defers but not lambdas, calls a `recover` that no local binding
+    // shadows (as `defer_body_contains_recover` lowers it). Declarations,
+    // imports and formals named `recover` are resolved per body later.
+    recovering: Vec<(usize, bool)>,
     arms: HashMap<PatternId, (usize, usize)>,
     guards: HashSet<ExprId>,
     cases: HashMap<BodyId, (usize, usize)>,
@@ -2011,6 +2051,37 @@ struct Controls {
     branches: HashMap<ExprId, storage::Boundary>,
 }
 impl Controls {
+    // Mark every open defer of the current closure depth when its body calls
+    // the builtin: a nested defer's `recover()` also makes each enclosing
+    // defer a recovery point, while a lambda body runs only when called.
+    // Open defers of one depth are the top of the stack, and marking stops at
+    // the first marked one (everything below it is already marked), so each
+    // defer is marked at most once.
+    fn direct_recover(
+        &mut self,
+        event: &AstEvent<'_>,
+        depth: usize,
+        unshadowed: impl FnOnce() -> bool,
+    ) {
+        if let AstEvent::Expr(Expr {
+            kind: ExprKind::Call { data },
+            ..
+        }) = event
+            && data.callee == "recover"
+            && self
+                .recovering
+                .last()
+                .is_some_and(|(open, _)| *open == depth)
+            && unshadowed()
+        {
+            for (open, recovers) in self.recovering.iter_mut().rev() {
+                if *open != depth || *recovers {
+                    break;
+                }
+                *recovers = true;
+            }
+        }
+    }
     fn record(&mut self, event: &AstEvent<'_>, flow: &mut Origins, raw: &mut Raw) {
         use storage::Boundary as B;
         let before = raw.payloads.steps.len();
@@ -2025,15 +2096,14 @@ impl Controls {
             AstEvent::Stmt(Stmt::Defer(d)) => {
                 self.registration
                     .push((recovery_loans::captured_call(&d.body), before));
+                self.recovering.push((flow.starts.len(), false));
                 flow.field_version += 1;
             }
-            AstEvent::ExitStmt(Stmt::Defer(d)) => {
+            AstEvent::ExitStmt(Stmt::Defer(_)) => {
                 let (_, mark) = self.registration.pop().expect("deferred operation");
-                self.deferred.push(Step::register(
-                    &mut raw.payloads.steps,
-                    mark,
-                    recovery_loans::potential_recovery(&d.body),
-                ));
+                let (_, recovers) = self.recovering.pop().expect("deferred operation");
+                self.deferred
+                    .push(Step::register(&mut raw.payloads.steps, mark, recovers));
                 flow.field_version += 1;
             }
             AstEvent::Stmt(Stmt::If(s)) => {
@@ -2288,6 +2358,9 @@ pub(super) fn collect(
         #[cfg(test)]
         FRESH_RETURN_EVENTS.set(FRESH_RETURN_EVENTS.get() + 1);
         controls.record(&event, &mut flow, raw);
+        controls.direct_recover(&event, flow.starts.len(), || {
+            scopes.get("recover").is_none()
+        });
         if let AstEvent::Expr(e) = event {
             plan_operands(e, &mut walk, &display_sites, &mut display_args, &mut joins);
         }
@@ -3010,7 +3083,6 @@ impl Proofs {
         for (i, f) in decls.functions.iter().enumerate() {
             self.named.insert(f.span, i);
             if f.public()
-                || !f.type_params.is_empty()
                 || !f.params.iter().any(|p| {
                     matches!(
                         p.ty,

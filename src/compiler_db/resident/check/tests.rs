@@ -798,7 +798,7 @@ fn retained_safety_combined_proof_rejection_recovers() {
             }
         }
     }
-    assert!(counts[0].0 > 0 && counts[0].0 <= 9);
+    assert!(counts[0].0 > 0 && counts[0].0 <= 9, "{counts:?}");
     assert!(
         counts.windows(2).all(|pair| pair[0] == pair[1]),
         "{counts:?}"
@@ -4697,14 +4697,14 @@ fn array_interface_dispatch_new_module_implementation_invalidates_readers() {
     let mut revision = CheckingRevision::default();
     let reader = "pub class Good implements R {pub fn read(self)->i64 {3}}";
     for (body, valid) in [
-        ("", false),
+        ("", true),
         (reader, true),
         (
             "pub class Bad implements R {pub n:i64;pub fn read(self)->i64 {self.n=2;2}}",
             false,
         ),
         (reader, true),
-        ("", false),
+        ("", true),
     ] {
         std::fs::write(&provider, format!("import api::R;{body}")).unwrap();
         compare_edit(&mut revision, &path, source, valid);
@@ -4981,17 +4981,37 @@ fn call_storage_control_and_callable_edits_match_cold_checks() {
     let project = super::super::tests::Project::new();
     let path = project.0.join("main.wi");
     let mut revision = CheckingRevision::default();
-    let observe = |revision: &CheckingRevision| {
+    // Every edit touches one statement or declaration of a program with
+    // about ten bodies, so retained checking must re-evaluate only the
+    // edited body and its few dependents. Resubmitting the accepted source
+    // must keep the accepted effect database; a rejected
+    // edit in between makes the next submission a real change again.
+    let mut last: Option<(String, Rc<crate::compiler_db::effects::EffectQueries>)> = None;
+    let mut observe = |revision: &CheckingRevision, src: &str, ok: bool| {
+        if !ok {
+            last = None;
+            return;
+        }
         let state = &revision
             .accepted
             .as_ref()
             .expect("initial good edit")
             .frontend;
         let work = &state.work;
-        println!(
-            "storage revision bodies={} compared={} recomputed={}",
-            work.bodies, work.compared, work.recomputed
+        let effects = &state.frontend.db.effects;
+        assert!(
+            work.bodies <= 3 && work.compared <= 8 && work.recomputed <= 3,
+            "bodies={} compared={} recomputed={} for {src}",
+            work.bodies,
+            work.compared,
+            work.recomputed
         );
+        if let Some((previous, first)) = &last
+            && previous == src
+        {
+            assert!(Rc::ptr_eq(first, effects), "reuse for {src}");
+        }
+        last = Some((src.to_owned(), Rc::clone(effects)));
     };
     let defs = "import std::collections::Array;class V{pub row:Array<i64>;}class W{pub x:V;}fn none(w:W,b:W){}fn set(w:W,b:W){w.x=b.x;}";
     let before = "fn test(a:Array<i64>,out:W,cond:bool){let w=new W(new V([0]));let b=new W(new V([0]));let x=new V([0]);";
@@ -5055,9 +5075,7 @@ fn call_storage_control_and_callable_edits_match_cold_checks() {
         for (edit, ok) in [(good, true), (bad, false), (good, true), (good, true)] {
             let src = format!("{defs}{decl}{before}{body}}}fn main(){{}}").replace("EDIT", edit);
             compare_edit(&mut revision, &path, &src, ok);
-            if ok {
-                observe(&revision);
-            }
+            observe(&revision, &src, ok);
         }
     }
     for (defs, expr) in [
@@ -5078,9 +5096,7 @@ fn call_storage_control_and_callable_edits_match_cold_checks() {
             )
             .replace("EDIT", edit);
             compare_edit(&mut revision, &path, &src, ok);
-            if ok {
-                observe(&revision);
-            }
+            observe(&revision, &src, ok);
         }
     }
     for (calls, ok) in [
@@ -5091,15 +5107,10 @@ fn call_storage_control_and_callable_edits_match_cold_checks() {
         ("let i:i8=1;test([300]);test([i]);", false),
         ("let i:i32=1;test([1]);test([i]);", true),
     ] {
-        compare_edit(
-            &mut revision,
-            &path,
-            &format!("import std::collections::Array;fn test(a:Array){{}}fn main(){{{calls}}}"),
-            ok,
-        );
-        if ok {
-            observe(&revision);
-        }
+        let src =
+            format!("import std::collections::Array;fn test(a:Array){{}}fn main(){{{calls}}}");
+        compare_edit(&mut revision, &path, &src, ok);
+        observe(&revision, &src, ok);
     }
 }
 

@@ -638,7 +638,17 @@ impl TypeChecker {
             Type::Closure(_, _) | Type::Reference(_, _) => false,
 
             Type::Generic(name, args) => match Builtin::from_name(name) {
-                Some(Builtin::Mutex | Builtin::RwLock) if visiting.storage => false,
+                // Locks and blocking cells keep a replaceable slot whose
+                // current value is handed out by reference. A channel is
+                // different: `send` requires a transferable (owned) value and
+                // `recv` removes it, so no payload stays shared with the
+                // channel's holder.
+                Some(
+                    Builtin::Mutex
+                    | Builtin::RwLock
+                    | Builtin::BlockingCell
+                    | Builtin::BlockingRwCell,
+                ) if visiting.storage => false,
                 Some(Builtin::LocalTask) => false,
                 // Immutable: Send iff args Send, Sync iff args Sync (the frozen
                 // collections that may be shared across tasks — shared collection tracing).
@@ -834,6 +844,10 @@ impl TypeChecker {
                     }
                     ok
                 })
+        } else if self.symbols.lookup_interface(name).is_some() && visiting.storage {
+            // `extends Sync` is a sharing contract, not a storage proof: an
+            // implementation may hold a lock or cell with mutable payload.
+            false
         } else if self.symbols.lookup_interface(name).is_some() {
             // An interface value follows its declared contract. `extends Sync`
             // is sufficient for Send as well: a Sync interface promises safe

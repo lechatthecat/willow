@@ -374,9 +374,142 @@ fn array_argument_access_generic_results_keep_receiver_types() {
         } else {
             let error = compile_temp_project_error_stderr(&files, "main.wi");
             assert!(
-                error.contains("E0301") && error.contains("main.wi"),
+                error.contains("E0301") && error.contains("field `n`"),
                 "{error}"
             );
+            // The primary location is the call in `main.wi`; the witness is
+            // the caller's own `self.n=2`, never util's `self.n=5`.
+            assert!(!error.contains("util.wi"), "{error}");
+            let call = main.find("show(a[0])").unwrap() + 1;
+            assert!(error.contains(&format!("main.wi:1:{call}")), "{error}");
+            let lines: Vec<&str> = error.lines().collect();
+            let gutter = lines
+                .iter()
+                .find_map(|l| l.strip_suffix(main.as_str()).filter(|g| g.ends_with("| ")))
+                .unwrap_or_else(|| panic!("{error}"))
+                .len();
+            let witness = lines
+                .iter()
+                .find(|l| l.ends_with("field `n` is written here"))
+                .unwrap_or_else(|| panic!("{error}"));
+            let marker = witness[gutter..].trim_end_matches("field `n` is written here");
+            let start = marker.find('-').unwrap_or_else(|| panic!("{error}"));
+            assert_eq!(start, main.find("self.n=2").unwrap(), "{error}");
+            assert_eq!(marker.trim().len(), "self.n=2".len() + 1, "{error}");
         }
     }
+}
+
+#[test]
+fn array_argument_access_recover_resolution_across_modules() {
+    // A frame whose deferred `recover()` is the builtin rejoins the caller
+    // after the panic with the alias made before it, so the caller's later
+    // write reaches the read-only argument. Without recovery, the reset after
+    // the panic is the only exit. A declaration or import named `recover` in
+    // the same file replaces the builtin; one in another module does not.
+    let worker = |imports: &str, defer: &str| {
+        format!(
+            "import std::collections::Array; {imports} class V {{ pub row: Array<i64>; }} class W {{ pub x: V; }} \
+             fn run(w: W, b: W) {{ {defer} w.x = b.x; panic(\"stop\"); w.x.row = [0]; }} \
+             pub fn test(a: Array<i64>) {{ let w = new W(new V([0])); let b = new W(new V([0])); b.x.row = a; run(w, b); w.x.row[0] = 42; }}"
+        )
+    };
+    let builtin = "defer { let r = recover(); }";
+    let util = "pub fn recover() -> i64 { return 1; } pub fn f() -> i64 { return 1; }";
+    let rejected = |files: &[(&str, &str)]| {
+        let error = compile_temp_project_error_stderr(files, "main.wi");
+        assert!(error.contains("E0301"), "{error}");
+    };
+    let accepted = |files: &[(&str, &str)]| {
+        let (out, ok) = compile_temp_project_and_run(files, "main.wi");
+        assert!(
+            !ok && !out.contains("E0301") && out.contains("stop"),
+            "{out}"
+        );
+    };
+    let main = "import worker; fn main() { worker::test([1]); }";
+    // The builtin, also when the entry module declares its own `recover`.
+    rejected(&[("worker.wi", &worker("", builtin)), ("main.wi", main)]);
+    rejected(&[
+        ("worker.wi", &worker("", builtin)),
+        (
+            "main.wi",
+            "import worker; fn recover() -> i64 { return 1; } fn main() { println(recover()); worker::test([1]); }",
+        ),
+    ]);
+    // A nested defer's builtin call makes the enclosing defer recover.
+    rejected(&[
+        (
+            "worker.wi",
+            &worker("", "defer { defer { let r = recover(); } }"),
+        ),
+        ("main.wi", main),
+    ]);
+    // An imported module named `recover` leaves the builtin visible.
+    rejected(&[
+        ("recover.wi", util),
+        ("worker.wi", &worker("import recover;", builtin)),
+        ("main.wi", main),
+    ]);
+    // Imported functions, source or std, and a module-qualified call replace it.
+    for (imports, defer) in [
+        ("import util::recover;", builtin),
+        ("import util::f as recover;", builtin),
+        ("import std::env::args as recover;", builtin),
+        ("import util;", "defer { let r = util::recover(); }"),
+        ("import util;", "defer { let r = util::f(); }"),
+    ] {
+        accepted(&[
+            ("util.wi", util),
+            ("worker.wi", &worker(imports, defer)),
+            ("main.wi", main),
+        ]);
+    }
+}
+
+#[test]
+fn array_argument_access_module_qualified_calls_keep_summaries() {
+    // A module-qualified call is the same function call as an imported one:
+    // it does not make the calling body opaque. Readers are accepted and
+    // writers keep their diagnostic.
+    let util = "import std::collections::Array; pub fn f() -> i64 { return 1; } pub fn rd(a: Array<i64>) -> i64 { return a[0]; } pub fn keep(a: Array<i64>) -> Array<i64> { return a; }";
+    let program = |body: &str| {
+        format!(
+            "import std::collections::Array; import util; class V {{ pub row: Array<i64>; }} class W {{ pub x: V; }} \
+             fn run(w: W, b: W) {{ {body} }} \
+             fn helper(a: Array<i64>) -> i64 {{ return util::f() + util::rd(a) + util::keep(a)[0]; }} \
+             pub fn test(a: Array<i64>) {{ let w = new W(new V([0])); let b = new W(new V([0])); b.x.row = a; run(w, b); w.x.row[0] = 42; println(helper(a)); }} \
+             fn main() {{ test([1]); }}"
+        )
+    };
+    for body in [
+        "let r = util::f(); w.x = b.x; w.x.row = [0];",
+        "w.x = b.x; let r = util::f(); w.x.row = [0];",
+    ] {
+        let (out, ok) = compile_temp_project_and_run(
+            &[("util.wi", util), ("main.wi", &program(body))],
+            "main.wi",
+        );
+        assert!(ok, "{body}: {out}");
+        assert_eq!(out, "3\n", "{body}");
+    }
+    let error = compile_temp_project_error_stderr(
+        &[
+            ("util.wi", util),
+            ("main.wi", &program("let r = util::f(); w.x = b.x;")),
+        ],
+        "main.wi",
+    );
+    assert!(error.contains("E0301"), "{error}");
+    let error = compile_temp_project_error_stderr(
+        &[
+            ("util.wi", util),
+            (
+                "main.wi",
+                "import std::collections::Array; import util; fn helper(a: Array<i64>) -> i64 { let k = util::keep(a); k.push(2); return util::f(); } fn main() { println(helper([1])); }",
+            ),
+        ],
+        "main.wi",
+    );
+    assert!(error.contains("E0301"), "{error}");
 }

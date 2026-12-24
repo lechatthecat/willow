@@ -4492,15 +4492,18 @@ impl Program {
         while let Some((id, exit)) = pending.pop() {
             if exit {
                 // Extraction numbers nested bodies before their enclosing
-                // body, so all referenced child programs lie in this prefix.
-                let (children, rest) = bodies.split_at_mut(id);
-                rest[0].closure_results(children, start, frames, arena, named);
+                // body, but a named proof can return a lambda declared in any
+                // later function. Resolve against the whole table; the body
+                // being resolved is withheld and treated as unknown.
+                let mut body = std::mem::take(&mut bodies[id]);
+                body.closure_results(bodies, Some(id), start, frames, arena, named);
+                bodies[id] = body;
             } else if seen.insert(id) {
                 pending.push((id, true));
                 pending.extend(bodies[id].closures.iter().map(|c| (c.body - start, false)));
             }
         }
-        self.closure_results(bodies, start, frames, arena, named);
+        self.closure_results(bodies, None, start, frames, arena, named);
     }
 
     // Selectors and invocation results share one fact worklist. Unknown leaves
@@ -4658,6 +4661,7 @@ impl Program {
     fn closure_results(
         &mut self,
         bodies: &[Program],
+        withheld: Option<usize>,
         start: usize,
         frames: &[FrameEffects],
         arena: &Arena,
@@ -4705,13 +4709,17 @@ impl Program {
                 proofs.insert(*body, Some(proof.clone()));
             }
         }
+        // Bodies below `start` are named functions with precomputed proofs.
+        let program = |body: Id| {
+            body.checked_sub(start)
+                .filter(|&i| Some(i) != withheld)
+                .and_then(|i| bodies.get(i))
+        };
         for (body, _) in bindings.values() {
             if *body >= start {
-                proofs.entry(*body).or_insert_with(|| {
-                    bodies[*body - start]
-                        .normal_results(frames, arena)
-                        .map(Arc::new)
-                });
+                proofs
+                    .entry(*body)
+                    .or_insert_with(|| program(*body)?.normal_results(frames, arena).map(Arc::new));
             }
         }
         // Resolve lexical/capture facts before subscribing invocation results.
@@ -4732,9 +4740,7 @@ impl Program {
                 let binding = bindings.get(&site).cloned();
                 if let Some((body, _)) = &binding {
                     proofs.entry(*body).or_insert_with(|| {
-                        bodies[*body - start]
-                            .normal_results(frames, arena)
-                            .map(Arc::new)
+                        program(*body)?.normal_results(frames, arena).map(Arc::new)
                     });
                 }
                 let proof = binding.as_ref().and_then(|(body, _)| {
@@ -6250,6 +6256,53 @@ fn bind_closures(g: &mut Payloads, start: usize, extra: &mut Vec<Program>) -> Ve
     bindings.into_iter().map(|(_, binding)| binding).collect()
 }
 
+impl Program {
+    /// The capture a closure body only forwards to: one invocation of that
+    /// capture with all lambda parameters in order, whose result is the
+    /// closure's result, and no other effect. Such a body has at most the
+    /// callee load or panic point, its call edge and the invocation, so larger bodies are
+    /// rejected before any node is scanned.
+    pub(crate) fn forwarded_capture(&self, captures: usize) -> Option<usize> {
+        if captures == 0 || self.steps.len() > 3 {
+            return None;
+        }
+        let parameters = self
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                Node::Parameter(p) => Some(*p + 1),
+                _ => None,
+            })
+            .max()?;
+        let arity = parameters.checked_sub(captures)?;
+        let mut invoke = None;
+        for step in &self.steps {
+            match step {
+                Step::Invoke(target, args, out) if invoke.is_none() => {
+                    invoke = Some((*target, args, *out));
+                }
+                // The invocation's own panic point, as at the forwarding call.
+                Step::Control(Boundary::Panic) => {}
+                Step::Eval(id) | Step::CallEdge(id) if matches!(self.nodes[*id], Node::Plain) => {}
+                _ => return None,
+            }
+        }
+        let (target, args, out) = invoke?;
+        let Node::Parameter(p) = self.nodes[target] else {
+            return None;
+        };
+        let k = p.checked_sub(arity).filter(|&k| k < captures)?;
+        let in_order = args.len() == arity
+            && args
+                .iter()
+                .enumerate()
+                .all(|(i, &a)| matches!(self.nodes[a], Node::Parameter(p) if p == i));
+        let returns = matches!(self.exits.as_slice(), [e] if *e == out
+            || matches!(&self.nodes[*e], Node::Join(v) if v.as_slice() == [out]));
+        (in_order && returns).then_some(k)
+    }
+}
+
 impl CallbackSlot {
     fn index(&self) -> usize {
         match *self {
@@ -6293,19 +6346,31 @@ impl Proofs {
     fn closed_inputs(
         &self,
         programs: &[Program],
+        extra: &[Program],
+        start: usize,
         references: HashMap<Id, Vec<(Id, Id)>>,
     ) -> Vec<ClosedInput> {
         // Recursive and opaque components keep the conservative weak summary.
         // Save actual identities before normalizing equivalent calls.
         // Capturing lambdas require their creating frame and remain open
         // here. At an invocation the bound plan carries that environment.
+        // An eta-expanded closure `|a, b| f(a, b)` behaves exactly like the
+        // captured callable `f`: classify that captured value instead.
         let mut inputs = Vec::new();
         let mut independent = HashMap::new();
+        let mut forwarders = HashMap::new();
         if !references.is_empty() {
             for (caller, p) in programs.iter().enumerate() {
                 for c in &p.closures {
                     if c.captures.iter().all(|&v| v == PLAIN) {
                         independent.insert((caller, c.value), c.body);
+                    } else if let Some(k) = c
+                        .body
+                        .checked_sub(start)
+                        .and_then(|i| extra.get(i))
+                        .and_then(|body| body.forwarded_capture(c.captures.len()))
+                    {
+                        forwarders.insert((caller, c.value), c.captures[k]);
                     }
                 }
             }
@@ -6324,6 +6389,18 @@ impl Proofs {
                         continue 'slot;
                     };
                     for &v in values {
+                        let mut v = v;
+                        while let Some(&captured) = forwarders.get(&(caller, v)) {
+                            v = captured;
+                        }
+                        // A recursive call that forwards this same formal
+                        // unchanged adds no target beyond the other callers.
+                        if caller == callee
+                            && matches!(input, CallbackSlot::Direct(_))
+                            && matches!(body.nodes[v], Node::Parameter(i) if i == input.index())
+                        {
+                            continue;
+                        }
                         if let Node::Named(span) = body.nodes[v] {
                             if named.insert(span) {
                                 actuals.push((caller, Ok(span)));
@@ -6539,7 +6616,7 @@ impl Proofs {
                 ..Default::default()
             });
         }
-        let inputs = self.closed_inputs(&programs, references);
+        let inputs = self.closed_inputs(&programs, &extra, n, references);
         let mut ready: Vec<_> = (0..n).filter(|&i| missing[i] == 0).collect();
         let mut canonical: Vec<_> = (0..n).collect();
         let mut entry = vec![false; n];
