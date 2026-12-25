@@ -941,6 +941,13 @@ impl EffectQueries {
         self.relocation_visits.get()
     }
 
+    /// Whether `unit` belongs to a dependency package of this session.
+    pub(crate) fn in_dependency_package(&self, unit: UnitId) -> bool {
+        self.dependencies
+            .as_ref()
+            .is_some_and(|dependencies| dependencies.in_dependency_package(unit))
+    }
+
     pub(crate) fn new(
         modules: &[crate::module::ResolvedModule],
         dependencies: std::rc::Rc<super::dependencies::ModuleDependencies>,

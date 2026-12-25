@@ -105,6 +105,14 @@ impl ModuleDependencies {
         }
     }
 
+    /// Whether `unit` belongs to a dependency package rather than the root
+    /// package. Consumers outside this workspace can extend its open types.
+    pub(crate) fn in_dependency_package(&self, unit: module::UnitId) -> bool {
+        self.package_by_unit
+            .get(&unit)
+            .is_some_and(|package| *package != self.root_package)
+    }
+
     pub(crate) fn unit_for_path(
         &self,
         consumer: module::UnitId,

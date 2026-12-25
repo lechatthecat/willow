@@ -899,7 +899,7 @@ impl TypeChecker {
         contributions: Option<&mut crate::compiler_db::resident::ImportUses>,
     ) -> Analysis {
         let mut graph = self.declared_call_graph(program);
-        let mut capture_graph = graph.clone();
+        let mut capture_graph = self.capture_call_graph(&graph);
         self.refine_function_flow(program, &mut graph);
         capture_graph.flow_sensitive = graph.flow_sensitive;
         if self.effect_graph_only.is_some() {

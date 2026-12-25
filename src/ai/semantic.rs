@@ -2061,7 +2061,7 @@ impl QuerySession {
                 unknown_causes: Some(unknown_causes), bounds: Some(EffectBounds { runtime: f.runtime_effects, compiler: self.snapshot.semantic.compiler_effects.get(&f.id).copied() }),
                 effect_evidence: Some(evidence), builtin_path_count, no_panic: Some(self.snapshot.semantic.panic_evidence.get(&f.id).cloned()),
                 witness: Some(witness), compiler_witnesses: Some(compiler_witnesses),
-                meaning: Some("compiler facts and conservative runtime capability bounds; indirect-call bounds cover checked function values in this workspace, not arbitrary values supplied by future callers; external business effects and predicate feasibility are not implied"),
+                meaning: Some("compiler facts and conservative runtime capability bounds; resolved indirect calls are bounded by the checked function values in this workspace, and calls function flow cannot resolve keep every effect as an unwitnessed bound; external business effects and predicate feasibility are not implied"),
                 flow_fallbacks: self.snapshot.semantic.effect_calls.get(&f.id).into_iter().flatten().filter(|site| !site.fallback.is_empty()).cloned().collect(),
             }),
         }

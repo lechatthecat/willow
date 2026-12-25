@@ -630,6 +630,9 @@ impl Capture {
         // Compiler waiting summaries apply async transmission masks. Legacy
         // graph aggregation is intentionally unchanged; use those summaries
         // here so merely creating a Task does not introduce a wait.
+        // Candidate sets sharing a stable key keep the union of their effects,
+        // as the baseline and the retained update do, whatever their order.
+        let mut shared_sets: HashMap<&str, (u8, bool)> = HashMap::new();
         for f in &snapshot.functions {
             if let Some(fact) = baseline.facts.get_mut(&ids[&f.id]).map(Arc::make_mut) {
                 let waiting = RuntimeEffects::MAY_BLOCK
@@ -652,9 +655,16 @@ impl Capture {
                         .union(RuntimeEffects::MAY_CHECKED_PANIC)
                         .bits();
                 }
+                let mut unknown = f.unknown;
+                if state::is_candidate_set(f) {
+                    let union = shared_sets.entry(&ids[&f.id]).or_insert((0, false));
+                    union.0 |= bits;
+                    union.1 |= f.unknown;
+                    (bits, unknown) = *union;
+                }
                 let effects = Some(EffectState {
                     may: bits,
-                    unknown: if f.unknown {
+                    unknown: if unknown {
                         RuntimeEffects::ALL.bits() & !bits
                     } else {
                         0

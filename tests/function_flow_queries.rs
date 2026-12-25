@@ -103,6 +103,75 @@ fn function_flow_query_explains_depth_limit() {
     );
 }
 #[test]
+fn function_flow_query_unresolved_values_report_unknown_io() {
+    // When the flow cannot name the callee (escaped public storage, the depth
+    // limit, an open dependency root), check treats the call as an unknown
+    // callee. The effects report must agree: I/O is unknown, with the
+    // indirect call and the flow fallback as the reason, whether or not an
+    // I/O function is used as a value elsewhere in the program. A call the
+    // flow resolves to pure targets stays none.
+    let noisy = "fn noisy(x:i64)->i64 { println(x); return x; }";
+    let mut deep = "fn deep(x:i64)->i64 { let cb0=safe;".to_owned();
+    for i in 1..100 {
+        deep.push_str(&format!("let cb{i}=cb{};", i - 1));
+    }
+    deep.push_str("let h=new Box(cb99); let g=h.f; return g(x); }");
+    let shapes = [
+        (
+            "storage",
+            Some("function-flow-unknown-storage"),
+            "other",
+            "fn apply(f:fn(i64)->i64, x:i64)->i64 { return f(x); } pub class Holder { pub f:fn(i64)->i64; } fn other(h:Holder, x:i64)->i64 { return apply(h.f, x); }".to_owned(),
+            "other(new Holder(|v:i64| v), 1)",
+        ),
+        (
+            "depth",
+            Some("function-flow-depth-limit"),
+            "deep",
+            format!("fn safe(x:i64)->i64 {{ return x; }} class Box {{ pub f:fn(i64)->i64; }} {deep}"),
+            "deep(1)",
+        ),
+        (
+            "public-root",
+            Some("function-flow-external-escape"),
+            "relay",
+            "pub fn relay(f:fn(i64)->i64, x:i64)->i64 { return f(x); }".to_owned(),
+            "relay(|v:i64| v + 1, 1)",
+        ),
+        (
+            "resolved-control",
+            None,
+            "relay",
+            "fn relay(f:fn(i64)->i64, x:i64)->i64 { return f(x); }".to_owned(),
+            "relay(|v:i64| v + 1, 1)",
+        ),
+    ];
+    for (label, reason, subject, items, call) in shapes {
+        for (valued, io) in [("", false), ("let z=noisy; println(z(2));", true)] {
+            let source = format!("{noisy} {items} fn main() {{ {valued} println({call}); }}");
+            let result = effects(&source, &format!("{label}-{io}"), subject);
+            let effect = result["effects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|effect| effect["effect"] == 64)
+                .cloned();
+            let state = effect
+                .as_ref()
+                .map_or("none", |effect| effect["state"].as_str().unwrap());
+            match reason {
+                Some(reason) => {
+                    assert_eq!(state, "unknown", "{label}-{io}: {result}");
+                    let reasons = effect.unwrap()["unknown_reasons"].to_string();
+                    assert!(reasons.contains("indirect-call"), "{label}-{io}: {result}");
+                    assert!(reasons.contains(reason), "{label}-{io}: {result}");
+                }
+                None => assert_eq!(state, "none", "{label}-{io}: {result}"),
+            }
+        }
+    }
+}
+#[test]
 fn function_flow_query_explains_storage_fallback() {
     let source = "pub class Holder { pub f:fn(i64)->i64; } fn safe(x:i64)->i64 { return x; } fn main() { let h=new Holder(safe); let f=h.f; f(1); }";
     let result = effects(source, "storage", "main");

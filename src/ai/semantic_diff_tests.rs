@@ -397,6 +397,73 @@ fn semantic_diff_indirect_targets_change() {
     );
 }
 
+/// A full capture whose body-level indirect calls could not be matched to
+/// the unit's flowed calls must not leave a delta that replays guessed
+/// shapes: the next edit retries with a full capture (leaving the accepted
+/// state unpublished), and the warm report equals the cold one.
+#[test]
+fn semantic_diff_unmatched_flowed_calls_retry_full_capture_and_match_cold() {
+    use crate::ai::{SnapshotOutcome, SnapshotRetry};
+    let scratch = tree::Scratch::new().unwrap();
+    let options = Options {
+        root: scratch.0.clone(),
+        entry: Some("main.wi".into()),
+        project: false,
+        base: String::new(),
+        fail_on_growth: false,
+    };
+    let path = scratch.0.join("main.wi");
+    let compiler_options = crate::CompilerOptions::debug();
+    let session =
+        || crate::CompilerSession::new(path.to_str().unwrap(), "", &compiler_options, None);
+    // Owner-local function values: flow resolves the calls inside each
+    // owner, so the program stays on the delta path.
+    let a = "fn helper() -> i64 { let g = |v: i64| v + 1; return g(1); } \
+             fn other() -> i64 { let h = |v: i64| v * 2; return h(2); } \
+             fn main() { println(helper() + other()); }";
+    let b = a.replace("v + 1", "{ println(v); return v; }");
+    let c = b.replace("v * 2", "v * 3");
+    let mut revision = crate::compiler_db::revision::AnalysisRevision::default();
+    fs::write(&path, a).unwrap();
+    let before = analyze(&options, &scratch, &mut revision, Path::new("main.wi")).unwrap();
+    assert!(!revision.snapshot_state.indirect_unmatched());
+    revision.snapshot_state.mark_indirect_unmatched();
+    let accepted = wire(&revision.snapshot_state.materialize().unwrap());
+    fs::write(&path, &b).unwrap();
+    let attempt = revision
+        .analyze_verification_delta(session(), &mut Diagnostics::default())
+        .unwrap();
+    assert!(matches!(
+        attempt,
+        SnapshotOutcome::Retry(SnapshotRetry::FullCapture)
+    ));
+    assert!(revision.snapshot_state.indirect_unmatched());
+    assert_eq!(
+        wire(&revision.snapshot_state.materialize().unwrap()),
+        accepted
+    );
+    let warm = analyze(&options, &scratch, &mut revision, Path::new("main.wi")).unwrap();
+    // The full capture rebuilt the state; this program's calls all match.
+    assert!(!revision.snapshot_state.indirect_unmatched());
+    let mut fresh = crate::compiler_db::revision::AnalysisRevision::default();
+    let cold = analyze(&options, &scratch, &mut fresh, Path::new("main.wi")).unwrap();
+    assert_eq!(
+        wire(&compare(&before, &warm, false).unwrap()),
+        wire(&compare(&before, &cold, false).unwrap())
+    );
+    // The flag is gone, so a later edit is not forced to a full capture,
+    // and it still agrees with cold.
+    fs::write(&path, &c).unwrap();
+    let warm = analyze(&options, &scratch, &mut revision, Path::new("main.wi")).unwrap();
+    assert!(!revision.snapshot_state.indirect_unmatched());
+    let mut fresh = crate::compiler_db::revision::AnalysisRevision::default();
+    let cold = analyze(&options, &scratch, &mut fresh, Path::new("main.wi")).unwrap();
+    assert_eq!(
+        wire(&compare(&before, &warm, false).unwrap()),
+        wire(&compare(&before, &cold, false).unwrap())
+    );
+}
+
 #[test]
 fn semantic_diff_ambiguous_symbols_are_not_paired() {
     let (mut a, mut b) = captures("fn main() {}", "fn main() {}");
@@ -3037,4 +3104,537 @@ fn semantic_diff_short_output_budget_and_linear_change_counts() {
             .contains("Incomplete: missing source")
     );
     assert_eq!(incomplete.exit_code(), 3);
+}
+
+/// Programs where distinct function-value candidate sets of one call type share
+/// a stable key, so the key graph has a cycle that function routes do not.
+fn shared_candidate_key_sources() -> Vec<(&'static str, String)> {
+    let io = "|v: i64| { println(v); return v; }";
+    let mut nested = String::new();
+    let depth = 4;
+    for k in 0..depth {
+        nested.push_str(&format!(
+            "fn wrap{k}(f: fn(i64) -> i64) -> fn(i64) -> i64 {{ return |v: i64| f(v); }}\n"
+        ));
+    }
+    let mut value = io.to_owned();
+    for k in 0..depth {
+        value = format!("wrap{k}({value})");
+    }
+    nested.push_str(&format!(
+        "fn other(x: i64) -> i64 {{ let g = {value}; return g(x); }}\nfn main() {{ println(other(1)); }}\n"
+    ));
+    vec![
+        (
+            "escaped field",
+            format!(
+                "class Holder {{ pub cb: fn(i64) -> i64; }}
+fn install(h: Holder, f: fn(i64) -> i64) {{ h.cb = |v: i64| f(v); }}
+fn other(x: i64) -> i64 {{
+    let h = new Holder(|v: i64| v);
+    install(h, {io});
+    let g = h.cb; return g(x);
+}}
+fn main() {{ println(other(1)); }}
+"
+            ),
+        ),
+        (
+            "returned closure",
+            format!(
+                "fn wrap(f: fn(i64) -> i64) -> fn(i64) -> i64 {{ return |v: i64| f(v); }}
+fn other(x: i64) -> i64 {{ let g = wrap({io}); return g(x); }}
+fn main() {{ println(other(1)); }}
+"
+            ),
+        ),
+        (
+            "parameter call",
+            format!(
+                "fn apply(f: fn(i64) -> i64, x: i64) -> i64 {{ return f(x); }}
+fn relay(f: fn(i64) -> i64, x: i64) -> i64 {{ return apply(|v: i64| f(v), x); }}
+fn other(x: i64) -> i64 {{ return relay({io}, x); }}
+fn main() {{ println(other(1)); }}
+"
+            ),
+        ),
+        (
+            "local closures",
+            format!(
+                "fn other(x: i64) -> i64 {{
+    let inner = {io};
+    let outer = |v: i64| {{ let f = inner; return f(v); }};
+    let g = outer; return g(x);
+}}
+fn main() {{ println(other(1)); }}
+"
+            ),
+        ),
+        ("nested wrappers", nested),
+    ]
+}
+/// Every cause link walks to a key without a next hop, never revisiting a key.
+fn assert_cause_links_terminate(capture: &Capture, case: &str) {
+    let links = &capture.causes.next;
+    for ((start, bit), _) in links.iter() {
+        let mut seen = BTreeSet::from([start.clone()]);
+        let mut cursor = start;
+        while let Some(target) = links.get(&(cursor.clone(), *bit)) {
+            assert!(
+                seen.insert(target.clone()),
+                "{case}: cause cycle through {target} from {start} bit {bit}"
+            );
+            cursor = target;
+        }
+    }
+}
+fn shared_key_count(capture: &Capture) -> usize {
+    let mut members: BTreeMap<&String, usize> = BTreeMap::new();
+    for (id, key) in capture.retained.ids.iter() {
+        if capture.retained.functions.contains_key(id) {
+            *members.entry(key).or_default() += 1;
+        }
+    }
+    members.values().filter(|n| **n > 1).count()
+}
+const IO_BIT: u8 = RuntimeEffects::MAY_IO.bits();
+#[test]
+fn semantic_diff_shared_candidate_keys_never_form_cause_cycles() {
+    for (case, source) in shared_candidate_key_sources() {
+        for retained in [true, false] {
+            let (before, after) = captures_mode("fn main() {}", &source, retained);
+            assert!(shared_key_count(&after) > 0, "{case}: precondition");
+            assert_cause_links_terminate(&after, case);
+            let cause = wire(&after.causes.render("main.wi::function::other#0", IO_BIT));
+            let chain = cause["chain"].as_array().unwrap();
+            assert!(chain.len() >= 2, "{case}: {cause}");
+            assert!(
+                chain
+                    .last()
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .contains("<lambda other@"),
+                "{case}: {cause}"
+            );
+            assert_eq!(cause["location"]["path"], "main.wi", "{case}: {cause}");
+            let report = compare(&before, &after, false).unwrap();
+            assert!(
+                report
+                    .changes
+                    .iter()
+                    .map(wire)
+                    .any(|change| change["symbol"] == "main.wi::function::other#0"
+                        && change["cause"].as_array().is_some_and(|causes| causes
+                            .iter()
+                            .any(|c| c["effect"] == json!(["may-io"])))),
+                "{case}: {report:?}"
+            );
+        }
+    }
+}
+#[test]
+fn semantic_diff_shared_candidate_key_edits_match_cold_analysis() {
+    for (case, source) in shared_candidate_key_sources() {
+        let pure = source.replace("{ println(v); return v; }", "v");
+        assert_ne!(pure, source, "{case}");
+        // The other member of the escaped-field key changes alone here.
+        let other_member = source.replace(
+            "new Holder(|v: i64| v)",
+            "new Holder(|v: i64| { println(v); return v; })",
+        );
+        for (before, after) in [
+            (source.as_str(), pure.as_str()),
+            (pure.as_str(), source.as_str()),
+            (source.as_str(), other_member.as_str()),
+            (other_member.as_str(), source.as_str()),
+        ] {
+            let (cold_base, clean) = captures_mode(before, after, false);
+            let (warm_base, warm) = captures(before, after);
+            assert_cause_links_terminate(&warm, case);
+            assert_eq!(
+                warm.causes.next, clean.causes.next,
+                "{case}: retained cause links\n{after}"
+            );
+            assert_eq!(
+                serde_json::to_value(compare(&warm_base, &warm, false).unwrap()).unwrap(),
+                serde_json::to_value(compare(&cold_base, &clean, false).unwrap()).unwrap(),
+                "{case}\n{after}"
+            );
+        }
+        let (_, clean) = captures_mode(&source, &pure, false);
+        assert!(
+            !clean
+                .causes
+                .next
+                .contains_key(&("main.wi::function::other#0".to_owned(), IO_BIT)),
+            "{case}: pure candidates keep an IO cause"
+        );
+    }
+}
+#[test]
+fn semantic_diff_distinct_candidate_types_keep_separate_cause_paths() {
+    let source = "fn wrap_i(f: fn(i64) -> i64) -> fn(i64) -> i64 { return |v: i64| f(v); }
+fn wrap_b(f: fn(bool) -> bool) -> fn(bool) -> bool { return |v: bool| f(v); }
+fn other(x: i64) -> i64 {
+    let g = wrap_i(|v: i64| { println(v); return v; });
+    let h = wrap_b(|v: bool| v);
+    if h(true) { return g(x); }
+    return x;
+}
+fn main() { println(other(1)); }";
+    let (_, capture) = captures("fn main() {}", source);
+    assert_cause_links_terminate(&capture, "distinct types");
+    let cause = wire(&capture.causes.render("main.wi::function::other#0", IO_BIT));
+    let chain = cause["chain"].as_array().unwrap();
+    assert!(
+        chain[1].as_str().unwrap().contains("type (i,)->i"),
+        "{cause}"
+    );
+    assert!(
+        chain
+            .last()
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("<lambda other@"),
+        "{cause}"
+    );
+}
+#[test]
+fn semantic_diff_shared_candidate_key_routes_scale_with_depth() {
+    let mut per_member = Vec::new();
+    for depth in [4, 16, 64] {
+        let mut source = String::new();
+        let mut value = "|v: i64| { println(v); return v; }".to_owned();
+        for k in 0..depth {
+            source.push_str(&format!(
+                "fn wrap{k}(f: fn(i64) -> i64) -> fn(i64) -> i64 {{ return |v: i64| f(v); }}\n"
+            ));
+            value = format!("wrap{k}({value})");
+        }
+        source.push_str(&format!(
+            "fn other(x: i64) -> i64 {{ let g = {value}; return g(x); }}\nfn main() {{ println(other(1)); }}\n"
+        ));
+        let (_, capture) = captures("fn main() {}", &source);
+        assert!(shared_key_count(&capture) > 0, "{depth}");
+        assert_cause_links_terminate(&capture, "depth");
+        let functions = capture.retained.functions.len();
+        let chain = wire(&capture.causes.render("main.wi::function::other#0", IO_BIT));
+        assert!(
+            chain["chain"].as_array().unwrap().len() <= depth + 3,
+            "{depth}: {chain}"
+        );
+        let work = capture.witness_queue + capture.witness_edges;
+        eprintln!(
+            "shared-key depth={depth} functions={functions} queue={} edges={}",
+            capture.witness_queue, capture.witness_edges
+        );
+        per_member.push(work as f64 / functions as f64);
+    }
+    // Deterministic route work grows with functions, not with depth squared.
+    assert!(
+        per_member[2] <= per_member[0] * 2.0,
+        "route work per function grew: {per_member:?}"
+    );
+}
+#[test]
+fn semantic_diff_unresolved_call_edits_match_cold_analysis() {
+    // Retained analysis replays each caller's indirect calls per signature
+    // as function flow left them: a resolved call keeps its precise targets,
+    // a call past the depth limit keeps its unknown reasons (open bound).
+    // One caller makes both kinds with the same signature here, and edits
+    // flip a call between them, add and remove either one, and change only
+    // a lambda body; every warm report must match a cold analysis.
+    let program = |depth: usize, lambda: &str, call: &str| {
+        let mut chain = "let cb0=safe;".to_owned();
+        for i in 1..depth {
+            chain.push_str(&format!("let cb{i}=cb{};", i - 1));
+        }
+        format!(
+            "fn safe(x:i64)->i64 {{ return x; }} fn f() -> i64 {{ let l=|v:i64| {lambda}; {chain} let g=cb{}; return {call}; }} fn main() {{ println(f()); }}",
+            depth - 1
+        )
+    };
+    let sources = [
+        program(100, "v", "g(1) + l(1)"),
+        program(100, "v + 1", "g(1) + l(1)"),
+        program(2, "v + 1", "g(1) + l(1)"),
+        program(100, "v + 1", "g(1) + l(1)"),
+        program(100, "v + 1", "l(1)"),
+        program(100, "v + 1", "g(1)"),
+        program(2, "v + 1", "g(1)"),
+        program(2, "v", "l(1) + g(1)"),
+        program(100, "v", "l(1) + g(1) + g(2)"),
+        program(100, "v", "l(1)"),
+    ];
+    let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+    incremental_oracle(&sources);
+}
+#[test]
+fn semantic_diff_unresolved_callees_report_io_bound() {
+    // Escaped public storage, the depth limit and an open public root leave
+    // the callee unnamed. check treats such a call as an unknown callee, so an
+    // edit that introduces one must add may-io as a conservative bound, and
+    // the report stays complete (the bound is not a missing source). A call
+    // the flow resolves to pure targets adds no may-io.
+    let mut deep = "fn deep(x:i64)->i64 { let cb0=safe;".to_owned();
+    for i in 1..100 {
+        deep.push_str(&format!("let cb{i}=cb{};", i - 1));
+    }
+    deep.push_str("let h=new Box(cb99); let g=h.f; return g(x); }");
+    let shapes = [
+        (
+            "other",
+            true,
+            "fn apply(f:fn(i64)->i64, x:i64)->i64 { return f(x); } pub class Holder { pub f:fn(i64)->i64; }",
+            "fn other(h:Holder, x:i64)->i64 { return x; }".to_owned(),
+            "fn other(h:Holder, x:i64)->i64 { return apply(h.f, x); }".to_owned(),
+            "other(new Holder(|v:i64| v), 1)",
+        ),
+        (
+            "deep",
+            true,
+            "fn safe(x:i64)->i64 { return x; } class Box { pub f:fn(i64)->i64; }",
+            "fn deep(x:i64)->i64 { return safe(x); }".to_owned(),
+            deep,
+            "deep(1)",
+        ),
+        (
+            "relay",
+            true,
+            "",
+            "pub fn relay(f:fn(i64)->i64, x:i64)->i64 { return x; }".to_owned(),
+            "pub fn relay(f:fn(i64)->i64, x:i64)->i64 { return f(x); }".to_owned(),
+            "relay(|v:i64| v + 1, 1)",
+        ),
+        (
+            "relay",
+            false,
+            "",
+            "fn relay(f:fn(i64)->i64, x:i64)->i64 { return x; }".to_owned(),
+            "fn relay(f:fn(i64)->i64, x:i64)->i64 { return f(x); }".to_owned(),
+            "relay(|v:i64| v + 1, 1)",
+        ),
+    ];
+    for (subject, open, items, before_fn, after_fn, call) in shapes {
+        let base = format!("{items} {before_fn} fn main() {{ println({call}); }}");
+        let target = format!("{items} {after_fn} fn main() {{ println({call}); }}");
+        let symbol = format!("main.wi::function::{subject}#0");
+        for retained in [true, false] {
+            let (before, after) = captures_mode(&base, &target, retained);
+            let report = compare(&before, &after, false).unwrap();
+            assert_eq!(
+                report.status,
+                ReportStatus::Complete,
+                "{subject}: {report:?}"
+            );
+            let change = report
+                .changes
+                .iter()
+                .map(wire)
+                .find(|change| change["symbol"] == symbol.as_str());
+            let io = change.as_ref().is_some_and(|change| {
+                change["effects"]["target"]
+                    .as_array()
+                    .is_some_and(|bits| bits.contains(&json!("may-io")))
+            });
+            assert_eq!(io, open, "{subject} open={open}: {report:?}");
+            if open {
+                let change = change.unwrap();
+                assert!(
+                    change["cause"]
+                        .as_array()
+                        .is_some_and(|causes| causes.iter().any(|c| {
+                            c["effect"] == json!(["may-io"])
+                                && c.to_string().contains("conservative-bound")
+                        })),
+                    "{subject}: {change}"
+                );
+            }
+        }
+    }
+}
+/// A changed body that only names an unchanged function as a value keeps the
+/// reference edge a cold capture records, through value, lambda, relay and
+/// removal edits, with and without an unrelated call before and after.
+#[test]
+fn semantic_diff_value_references_to_unchanged_functions_match_cold_analysis() {
+    let program = |body: &str| {
+        format!(
+            "fn safe(x:i64)->i64 {{ return x; }} fn loud(x:i64)->i64 {{ println(x); return x; }} \
+             fn f() -> i64 {{ {body} }} fn main() {{ println(f()); }}"
+        )
+    };
+    let sources = [
+        program("let cb0=safe; return 1;"),
+        program("let cb0=safe; return 2;"),
+        program("let cb0=safe; let cb1=cb0; return 2;"),
+        program("let l=|v:i64| v; let cb0=safe; return l(1);"),
+        program("let cb0=loud; return 2;"),
+        program("let cb0=loud; let cb1=safe; return safe(3);"),
+        program("return safe(3);"),
+        program("let cb0=safe; return cb0(4);"),
+        program("return 5;"),
+    ];
+    let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+    incremental_oracle(&sources);
+}
+
+/// Resolved candidate sets of one call type share a stable key. Editing one
+/// set while another stays retained keeps the key's union, as cold capture
+/// does, including removal of a member and a key left with one member.
+#[test]
+fn semantic_diff_resolved_candidate_sets_of_one_type_match_cold_union() {
+    let program = |first: &str, second: &str, call: &str| {
+        format!(
+            "fn safe(x:i64)->i64 {{ return x; }} fn loud(x:i64)->i64 {{ println(x); return x; }} \
+             fn other(x:i64)->i64 {{ return x + 1; }} \
+             fn f() -> i64 {{ let a={first}; let b={second}; return {call}; }} \
+             fn main() {{ println(f()); }}"
+        )
+    };
+    let sources = [
+        program("safe", "other", "a(1) + b(1)"),
+        program("loud", "other", "a(1) + b(1)"),
+        program("safe", "other", "a(1) + b(1)"),
+        program("safe", "loud", "a(1) + b(1)"),
+        program("safe", "loud", "a(1)"),
+        program("safe", "loud", "a(1) + b(1)"),
+        program("loud", "loud", "a(1) + b(1)"),
+        program("safe", "other", "b(1) + a(1)"),
+    ];
+    let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+    incremental_oracle(&sources);
+    // Retained update path: the lambda `m` keeps its span and candidate set
+    // while `l` is edited, so one member of the shared key stays retained.
+    let lambdas = |first: &str, second: &str, call: &str| {
+        let mut chain = "let cb0=safe;".to_owned();
+        for i in 1..100 {
+            chain.push_str(&format!("let cb{i}=cb{};", i - 1));
+        }
+        format!(
+            "fn safe(x:i64)->i64 {{ return x; }} fn f() -> i64 {{ let m=|v:i64| {second}; \
+             let l=|v:i64| {first}; {chain} let g=cb99; return {call}; }} \
+             fn main() {{ println(f()); }}"
+        )
+    };
+    let sources = [
+        lambdas("v", "v * 2", "m(1) + l(1) + g(1)"),
+        lambdas("v + 1", "v * 2", "m(1) + l(1) + g(1)"),
+        lambdas("v + 1", "v * 2", "m(1) + l(1)"),
+        lambdas("v", "v * 2", "m(1) + l(1)"),
+        lambdas("v", "v * 2", "l(1)"),
+        lambdas("v + 1", "v * 2", "m(1) + l(1) + g(1)"),
+        lambdas("v", "v * 2", "m(1) + g(1)"),
+    ];
+    let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+    incremental_oracle(&sources);
+}
+
+/// Candidate sets sharing a stable key summarize their union whatever order
+/// the snapshot lists them in: the cold capture must not keep the effects of
+/// whichever set came last, and the retained update must agree with it.
+#[test]
+fn semantic_diff_shared_candidate_set_effects_ignore_snapshot_order() {
+    let scratch = tree::Scratch::new().unwrap();
+    let path = scratch.0.join("main.wi");
+    let program = |second: &str| {
+        format!(
+            "fn f() -> i64 {{ let m=|v:i64| v * 2; let l=|v:i64| {second}; return m(1) + l(1); }} \
+             fn main() {{ println(f()); }}"
+        )
+    };
+    let capture = |source: &str| {
+        fs::write(&path, source).unwrap();
+        crate::compiler_db::revision::AnalysisRevision::default()
+            .analyze_verification(
+                crate::CompilerSession::new(
+                    path.to_str().unwrap(),
+                    "",
+                    &crate::CompilerOptions::debug(),
+                    None,
+                ),
+                &mut Diagnostics::default(),
+            )
+            .unwrap()
+    };
+    let (before_source, after_source) = (program("v + 1"), program("v"));
+    let mut before = capture(&before_source);
+    let mut after = capture(&after_source);
+    let key = "::function::<function-value candidates: arity 1, type (i,)->i>";
+    let panic = RuntimeEffects::MAY_PANIC.bits();
+    // Second round: the sets also differ in `unknown`, as an opaque typed
+    // bucket and a resolved one do. Before the edit both sets panic, so the
+    // set with the smaller id is marked; after it the pure one is. The key
+    // is unknown in every capture, whichever member comes last.
+    for unknown_member in [false, true] {
+        if unknown_member {
+            for snapshot in [&mut before, &mut after] {
+                let mut sets: Vec<_> = snapshot
+                    .functions
+                    .iter_mut()
+                    .filter(|f| state::is_candidate_set(f))
+                    .collect();
+                sets.sort_by_key(|f| (f.runtime_effects & panic != 0, f.id.clone()));
+                sets[0].unknown = true;
+            }
+        }
+        let mut expected = None;
+        // Force both orders of the two resolved sets (one panics, one does not)
+        // instead of depending on randomized map iteration.
+        for panicking_last in [false, true] {
+            for snapshot in [&mut before, &mut after] {
+                let sets = snapshot
+                    .functions
+                    .iter()
+                    .filter(|f| state::is_candidate_set(f))
+                    .count();
+                assert_eq!(sets, 2, "two resolved sets share the key");
+                // With unknown members the order puts the unknown one last
+                // or first instead.
+                snapshot.functions.sort_by_key(|f| {
+                    let marked = if unknown_member {
+                        f.unknown
+                    } else {
+                        f.runtime_effects & panic != 0
+                    };
+                    (
+                        state::is_candidate_set(f) && marked == panicking_last,
+                        f.id.clone(),
+                    )
+                });
+            }
+            fs::write(&path, &before_source).unwrap();
+            let base = Capture::from_snapshot(&before, vec![]).unwrap();
+            fs::write(&path, &after_source).unwrap();
+            let cold = Capture::from_snapshot(&after, vec![]).unwrap();
+            // The edit moves `l`'s span, so its old id leaves the snapshot.
+            let kept: BTreeSet<&str> = after.functions.iter().map(|f| f.id.as_str()).collect();
+            let removed: Vec<String> = before
+                .functions
+                .iter()
+                .filter(|f| !kept.contains(f.id.as_str()))
+                .map(|f| f.id.clone())
+                .collect();
+            assert!(!removed.is_empty());
+            let retained = base.update(&after, &removed, &[], &[], vec![]).unwrap();
+            for (name, capture) in [("base", &base), ("cold", &cold), ("retained", &retained)] {
+                let effects = capture.baseline.facts[key].effects.clone().unwrap();
+                assert_eq!(effects.may & panic, panic, "{panicking_last}");
+                assert_eq!(
+                    capture.causes.unknown.contains(key),
+                    unknown_member,
+                    "{name} {unknown_member} {panicking_last}"
+                );
+            }
+            for target in [&cold, &retained] {
+                let actual = wire(&compare(&base, target, false).unwrap());
+                if let Some(expected) = &expected {
+                    assert_eq!(&actual, expected, "{unknown_member} {panicking_last}");
+                }
+                expected = Some(actual);
+            }
+        }
+    }
 }

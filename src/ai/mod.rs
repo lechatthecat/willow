@@ -810,9 +810,17 @@ fn snapshot_with_boundary(
     };
     let (aliases, item_imports) =
         import_aliases(frontend, &programs, &mut captured, retained.is_none());
+    // Function values written in the captured bodies keep their retained
+    // nodes even when no unresolved call requests them: their references
+    // must resolve to the same function identities as a full capture.
+    let mut own_values = Vec::new();
     if let Some(inputs) = retained_indirect {
         for (&unit, capture) in &mut captured {
-            capture.indirect = inputs.get(&unit).cloned().unwrap_or_default();
+            let own = std::mem::replace(
+                &mut capture.indirect,
+                inputs.get(&unit).cloned().unwrap_or_default(),
+            );
+            own_values.extend(own.values.into_iter().filter_map(|v| Some((unit, v.0?))));
         }
     }
     let resolver = CallResolver {
@@ -851,7 +859,7 @@ fn snapshot_with_boundary(
             })
     };
     if let Some(retained) = retained {
-        retain_indirect_targets(&captured, &resolve, &mut nodes, retained);
+        retain_indirect_targets(&captured, &own_values, &resolve, &mut nodes, retained);
     }
     if let Some(origins) = flow_origins {
         let mut out = origins.borrow_mut();
@@ -1792,13 +1800,23 @@ fn retain_direct_targets(
     }
 }
 
-/// A patch keeps retained nodes for function values reaching indirect calls.
+/// A patch keeps retained nodes for function values written in its bodies
+/// and for those reaching indirect calls.
 fn retain_indirect_targets(
     captured: &HashMap<UnitId, CapturedUnit>,
+    own_values: &[(UnitId, FunctionId)],
     resolve: &impl Fn(UnitId, FunctionId) -> CallKey,
     nodes: &mut HashMap<CallKey, Function>,
     retained: &dyn Fn(UnitId, FunctionId) -> Option<Function>,
 ) {
+    for &(unit, target) in own_values {
+        let key = resolve(unit, target);
+        if !nodes.contains_key(&key)
+            && let Some(function) = retained(key.0, key.1)
+        {
+            nodes.insert(key, function);
+        }
+    }
     for (&unit, capture) in captured {
         // Parameter flow can bring a precise target from a different
         // body even when this fragment creates no function values itself.

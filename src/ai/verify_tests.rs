@@ -2333,8 +2333,10 @@ fn semantic_verify_import_topology_retains_unrelated_modules() {
             );
             assert_eq!(
                 retained.incremental_stats["effects_recomputed"],
-                // New module: its function plus inherited Into, in two effect lattices.
-                if case == "add" { 4 } else { 0 },
+                // New module: its function plus the inherited prelude interface
+                // defaults (Into, Comparable, Display), in two effect lattices.
+                // Independent of the unrelated module's size.
+                if case == "add" { 8 } else { 0 },
                 "{case} {count}: {}",
                 retained.incremental_stats
             );

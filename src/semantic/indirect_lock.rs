@@ -169,6 +169,13 @@ pub(crate) struct IndirectCall {
 }
 
 impl IndirectCall {
+    /// Function flow ran and could not name the callee: the call keeps its
+    /// unknown reasons and no targets. A call without targets and without
+    /// reasons is a projection of a call flow resolved (or was never asked
+    /// to resolve) and keeps the typed address-taken bound.
+    pub(crate) fn unresolved(&self) -> bool {
+        self.targets.is_none() && !self.unknown_reasons.is_empty()
+    }
     pub(crate) fn bound(&self) -> FunctionId {
         FunctionId::synthetic_free(
             format!("$value-bound:{}:{:?}", self.bit.trailing_zeros(), self.key),

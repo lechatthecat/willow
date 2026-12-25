@@ -62,13 +62,16 @@ impl VerificationSnapshotState {
         let removed_ids: HashSet<_> = removed_functions.into_iter().collect();
         let mut affected = HashSet::new();
         let mut queue = VecDeque::new();
-        let indirect_callers = self.replace_indirect_inputs(
+        let Some(indirect_callers) = self.replace_indirect_inputs(
             frontend,
             plan,
             retired_bodies,
             &mut affected,
             &mut queue,
-        )?;
+        )?
+        else {
+            return Ok(SnapshotOutcome::Retry(SnapshotRetry::FullCapture));
+        };
         for key in plan.changed.iter().chain(&plan.removed) {
             let Some(id) = self.keys.get(key).cloned() else {
                 return Ok(SnapshotOutcome::Retry(SnapshotRetry::FullCapture));
@@ -107,7 +110,9 @@ impl VerificationSnapshotState {
 
     /// Replaces the indirect-call inputs of retired, re-projected, changed and
     /// removed bodies. Seeds the descendants of changed and removed bodies and
-    /// the callers whose indirect targets changed; returns those callers.
+    /// the callers whose indirect targets changed; returns those callers, or
+    /// `None` when a body's calls do not match the unit's flowed calls (see
+    /// `FlowIndex::apply`), so the caller takes the full capture.
     pub(super) fn replace_indirect_inputs(
         &mut self,
         frontend: &crate::Frontend,
@@ -115,8 +120,24 @@ impl VerificationSnapshotState {
         retired_bodies: &HashSet<BodyId>,
         affected: &mut HashSet<String>,
         queue: &mut VecDeque<String>,
-    ) -> Result<HashSet<Key>> {
+    ) -> Result<Option<HashSet<Key>>> {
         let mut indirect_callers = HashSet::new();
+        // Only the units whose bodies get new inputs below are indexed, so the
+        // overlay costs the indirect calls of those units, not of the program.
+        let units: HashSet<_> = plan
+            .projected_bodies
+            .iter()
+            .filter_map(|body| plan.current_roots.get(body).map(|root| root.key.0))
+            .chain(plan.changed.iter().map(|key| key.0))
+            .collect();
+        let mut flow = super::super::incremental_indirect::FlowIndex::default();
+        if let Some(captures) = frontend.db.effects.analysis.borrow().as_ref() {
+            for unit in units {
+                if let Some(capture) = captures.get(&unit) {
+                    flow.add(unit, &capture.indirect.calls);
+                }
+            }
+        }
         for body in retired_bodies {
             if let Some(root) = self.roots.get(body) {
                 indirect_callers.extend(self.indirect.replace(root.key.0, *body, None));
@@ -129,7 +150,15 @@ impl VerificationSnapshotState {
                 indirect_callers.extend(self.indirect.replace(
                     root.key.0,
                     *body,
-                    Some(indirect_inputs_tree(&frontend.db.typed_bodies, *body)?),
+                    Some(
+                        match flow.apply(
+                            root.key.0,
+                            indirect_inputs_tree(&frontend.db.typed_bodies, *body)?,
+                        ) {
+                            Some(inputs) => inputs,
+                            None => return Ok(None),
+                        },
+                    ),
                 ));
             }
         }
@@ -144,15 +173,17 @@ impl VerificationSnapshotState {
                 let inputs = if plan.removed.contains(key) {
                     None
                 } else {
-                    Some(
-                        match indirect_inputs_tree(&frontend.db.typed_bodies, body) {
-                            Ok(inputs) => inputs,
-                            Err(_) if frontend.db.bodies().source_body(body) != body => {
-                                Default::default()
-                            }
-                            Err(error) => return Err(error),
-                        },
-                    )
+                    let inputs = match indirect_inputs_tree(&frontend.db.typed_bodies, body) {
+                        Ok(inputs) => inputs,
+                        Err(_) if frontend.db.bodies().source_body(body) != body => {
+                            Default::default()
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    match flow.apply(key.0, inputs) {
+                        Some(inputs) => Some(inputs),
+                        None => return Ok(None),
+                    }
                 };
                 indirect_callers.extend(self.indirect.replace(key.0, body, inputs));
                 if let Some(ids) = self.descendants.get(&body) {
@@ -171,7 +202,7 @@ impl VerificationSnapshotState {
                 queue.push_back(id.clone());
             }
         }
-        Ok(indirect_callers)
+        Ok(Some(indirect_callers))
     }
 
     /// Moves root and declaration anchors to their current spans and returns
@@ -310,12 +341,24 @@ impl VerificationSnapshotState {
     }
 
     /// Removes indirect-arity buckets reachable from changed or removed owners
-    /// that no longer have an active indirect call.
+    /// that no longer have an active indirect call. A flow bucket is named by
+    /// its resolved callees, not by a signature: it stays while a patched
+    /// function calls it or a caller outside the patch still does. The caller
+    /// scan stops at the first such caller, so it visits at most the patched
+    /// and removed functions plus one.
     pub(super) fn retire_indirect_buckets(
         &self,
+        patch: &Snapshot,
         changed_ids: &HashSet<String>,
         removed_ids: &mut HashSet<String>,
     ) {
+        let patched: HashSet<&str> = patch.functions.iter().map(|f| f.id.as_str()).collect();
+        let called: HashSet<&str> = patch
+            .functions
+            .iter()
+            .flat_map(|f| f.callees.iter().map(String::as_str))
+            .filter(|id| super::super::indirect::is_flow_id(id))
+            .collect();
         let mut bucket_queue: Vec<_> = changed_ids
             .iter()
             .chain(removed_ids.iter())
@@ -334,10 +377,20 @@ impl VerificationSnapshotState {
             if !seen_buckets.insert(id.clone()) {
                 continue;
             }
-            if !self.indirect.active(
-                &id,
-                self.indirect_kinds.get(&id).copied().unwrap_or_default(),
-            ) {
+            let active = if super::super::indirect::is_flow_id(&id) {
+                called.contains(id.as_str())
+                    || self.reverse.get(&id).is_some_and(|callers| {
+                        callers.iter().any(|caller| {
+                            !patched.contains(caller.as_str()) && !removed_ids.contains(caller)
+                        })
+                    })
+            } else {
+                self.indirect.active(
+                    &id,
+                    self.indirect_kinds.get(&id).copied().unwrap_or_default(),
+                )
+            };
+            if !active {
                 removed_ids.insert(id.clone());
             }
             if let Some(record) = self.records.get(&id) {

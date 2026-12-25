@@ -45,8 +45,10 @@ pub(super) fn infer(
     let mut calls: Calls = HashMap::new();
     let mut precise = HashMap::new();
     let mut sites = Sites::new();
-    let mut untyped_calls = [false; 64];
-    let mut typed_calls: [BTreeSet<&str>; 64] = std::array::from_fn(|_| BTreeSet::new());
+    // Per arity, which bucket variants are called: index 0 serves calls with
+    // the typed address-taken bound, index 1 calls flow could not resolve.
+    let mut untyped_calls = [[false; 2]; 64];
+    let mut typed_calls: [BTreeMap<&str, [bool; 2]>; 64] = std::array::from_fn(|_| BTreeMap::new());
     let local = captures.iter().flat_map(|(&unit, capture)| {
         capture
             .indirect
@@ -97,21 +99,27 @@ pub(super) fn infer(
                             .collect(),
                     ),
                 );
-                precise
-                    .entry(id.clone())
-                    .or_insert_with(|| bucket(id, slot, call.key.as_deref(), callees, opaque));
+                precise.entry(id.clone()).or_insert_with(|| {
+                    bucket(id, slot, call.key.as_deref(), callees, opaque, false)
+                });
                 continue;
             }
             let slot = call.bit.trailing_zeros() as usize;
-            let bucket = match &call.key {
+            let open = call.unresolved();
+            let closed = match &call.key {
                 Some(key) => {
-                    typed_calls[slot].insert(key);
+                    typed_calls[slot].entry(key).or_default()[usize::from(open)] = true;
                     typed_bucket_id(slot, key)
                 }
                 None => {
-                    untyped_calls[slot] = true;
+                    untyped_calls[slot][usize::from(open)] = true;
                     bucket_id(slot)
                 }
+            };
+            let bucket = if open {
+                open_bucket_id(&closed)
+            } else {
+                closed
             };
             sites.insert(
                 (unit, call.caller, call.span),
@@ -132,11 +140,13 @@ pub(super) fn infer(
     let mut functions: Vec<_> = precise.into_values().collect();
     for slot in 0..64 {
         let has_wild = !wild[slot].targets.is_empty() || wild[slot].opaque;
-        if untyped_calls[slot] {
+        if untyped_calls[slot].contains(&true) {
             let all = typed[slot].values().chain([&wild[slot]]);
             let opaque = all.clone().any(|c| c.opaque);
-            let callees = all.flat_map(|c| c.targets.iter().cloned()).collect();
-            functions.push(bucket(bucket_id(slot), slot, None, callees, opaque));
+            let callees: Vec<_> = all.flat_map(|c| c.targets.iter().cloned()).collect();
+            variants(untyped_calls[slot], bucket_id(slot), |id, open| {
+                functions.push(bucket(id, slot, None, callees.clone(), opaque, open));
+            });
         }
         if typed_calls[slot].is_empty() {
             continue;
@@ -149,21 +159,19 @@ pub(super) fn infer(
                 Some("*"),
                 callees,
                 wild[slot].opaque,
+                false,
             ));
         }
-        for &key in &typed_calls[slot] {
+        for (&key, &called) in &typed_calls[slot] {
             let own = typed[slot].remove(key).unwrap_or_default();
             let mut callees: Vec<_> = own.targets.into_iter().collect();
             if has_wild {
                 callees.push(wild_bucket_id(slot));
             }
-            functions.push(bucket(
-                typed_bucket_id(slot, key),
-                slot,
-                Some(key),
-                callees,
-                own.opaque || wild[slot].opaque,
-            ));
+            let opaque = own.opaque || wild[slot].opaque;
+            variants(called, typed_bucket_id(slot, key), |id, open| {
+                functions.push(bucket(id, slot, Some(key), callees.clone(), opaque, open));
+            });
         }
     }
     Inferred {
@@ -173,12 +181,32 @@ pub(super) fn infer(
     }
 }
 
+/// Emits the called variants of one candidate set: the closed bucket under
+/// `closed` and the open one under its `open_bucket_id`.
+fn variants(called: [bool; 2], closed: String, mut emit: impl FnMut(String, bool)) {
+    if called[1] {
+        emit(open_bucket_id(&closed), true);
+    }
+    if called[0] {
+        emit(closed, false);
+    }
+}
+
+/// `open`: the bucket serves calls precise function flow could not resolve
+/// (`IndirectCall::unresolved`): a value supplied by a future caller, an
+/// escaped store or a flow beyond the depth limit. Its candidates still
+/// contribute their witnessed effects, but such a call can add any effect, so
+/// every bit is an unwitnessed bound, like the contract checker's unknown
+/// callee. The bucket stays complete in the snapshot sense (`unknown` means an
+/// absent value or body, which makes reports incomplete). A closed bucket with
+/// the same candidates serves calls that keep the typed address-taken bound.
 fn bucket(
     id: String,
     slot: usize,
     key: Option<&str>,
     mut callees: Vec<String>,
     opaque: bool,
+    open: bool,
 ) -> Function {
     let unknown = opaque || callees.is_empty();
     callees.sort_unstable();
@@ -192,9 +220,10 @@ fn bucket(
         id,
         module: String::new(),
         name: format!(
-            "<function-value candidates: arity {slot}{}{}>",
+            "<function-value candidates: arity {slot}{}{}{}>",
             if slot == 63 { "+" } else { "" },
             key.map_or_else(String::new, |key| format!(", type {key}")),
+            if open { ", unresolved call" } else { "" },
         ),
         locations: vec![],
         synthetic: true,
@@ -205,7 +234,7 @@ fn bucket(
         fingerprint: String::new(),
         body_fingerprint: String::new(),
         callees,
-        runtime_effects: if unknown {
+        runtime_effects: if unknown || open {
             RuntimeEffects::ALL.bits()
         } else {
             0
@@ -226,12 +255,23 @@ pub(super) fn flow_id(slot: usize, opaque: bool, callees: &[String]) -> String {
     )
 }
 
+pub(super) fn is_flow_id(id: &str) -> bool {
+    id.starts_with("$indirect-arity:") && id.contains(":flow:")
+}
+
 pub(super) fn bucket_id(slot: usize) -> String {
     format!("$indirect-arity:{slot}")
 }
 
 pub(super) fn wild_bucket_id(slot: usize) -> String {
     format!("$indirect-arity:{slot}:*")
+}
+
+/// The open variant of an arity or typed bucket (never of a wildcard or a
+/// precise flow bucket). Typed ids end in a hex digest, so the suffix cannot
+/// collide with another id.
+pub(super) fn open_bucket_id(closed: &str) -> String {
+    format!("{closed}:open")
 }
 
 pub(super) fn typed_bucket_id(slot: usize, key: &str) -> String {

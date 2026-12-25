@@ -127,7 +127,15 @@ pub(super) struct ReportState {
     types: Arc<display::TypeNames>,
     reverse: im::OrdMap<String, im::OrdSet<String>>,
     asynchronous: im::OrdSet<String>,
-    routes: im::OrdMap<(String, u8), Route>,
+    /// Best route of each function, with the stable key it was indexed under.
+    routes: im::OrdMap<(String, u8), (Route, String)>,
+    /// Routes of all functions sharing one stable key. Synthetic candidate sets
+    /// of one call type share a key, so the key graph can contain a cycle even
+    /// though function routes do not; a key's cause link follows its best member.
+    key_routes: im::OrdMap<(String, u8), im::OrdSet<(Route, String)>>,
+    /// Members of each stable key held by indirect candidate sets. Cold capture
+    /// summarizes a shared key as the union of its members; edits keep it so.
+    shared: im::OrdMap<String, im::OrdSet<String>>,
 }
 impl ReportState {
     pub(super) fn new(
@@ -136,7 +144,16 @@ impl ReportState {
         types: Arc<display::TypeNames>,
     ) -> Self {
         let mut reverse: im::OrdMap<String, im::OrdSet<String>> = im::OrdMap::new();
+        let mut shared: im::OrdMap<String, im::OrdSet<String>> = im::OrdMap::new();
         for function in &snapshot.functions {
+            if is_candidate_set(function)
+                && let Some(key) = ids.get(&function.id)
+            {
+                shared
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(function.id.clone());
+            }
             for callee in &function.callees {
                 reverse
                     .entry(callee.clone())
@@ -155,6 +172,8 @@ impl ReportState {
             reverse,
             asynchronous: snapshot.semantic.async_functions.iter().cloned().collect(),
             routes: im::OrdMap::new(),
+            key_routes: im::OrdMap::new(),
+            shared,
         }
     }
     fn closure(&self, seeds: impl IntoIterator<Item = String>) -> (BTreeSet<String>, usize) {
@@ -172,22 +191,26 @@ impl ReportState {
         (affected, edges)
     }
     pub(super) fn replace_leaves(&self, patch: &Snapshot, causes: &mut CausePaths) {
+        // Candidate sets can share one stable key, which summarizes their
+        // union: the key is unknown when a member is, and a bit's leaf is the
+        // best witness of any member, whatever the snapshot order.
+        let mut keys: HashMap<&str, Vec<&Function>> = HashMap::new();
         for f in &patch.functions {
-            let key = &self.ids[&f.id];
-            if f.unknown && super::super::super::bundled_source(&f.module).is_none() {
-                causes.unknown.insert(key.clone());
+            keys.entry(self.ids[&f.id].as_str()).or_default().push(f);
+        }
+        for (key, members) in keys {
+            if members.iter().any(|f| reports_unknown(f)) {
+                causes.unknown.insert(key.to_owned());
             } else {
                 causes.unknown.remove(key);
             }
             for i in 0..RuntimeEffects::BIT_COUNT {
                 let bit = RuntimeEffects::from_bit(i).bits();
-                let address = (key.clone(), bit);
+                let address = (key.to_owned(), bit);
                 causes.remove_leaf(&address);
-                let witness = patch
-                    .semantic
-                    .witnesses
-                    .get(&f.id)
-                    .into_iter()
+                let witness = members
+                    .iter()
+                    .filter_map(|f| patch.semantic.witnesses.get(&f.id))
                     .flatten()
                     .filter(|fact| fact.effect == bit && fact.witness.location().is_some())
                     // Preserve the historical lexical wire-order tie break. This
@@ -242,7 +265,10 @@ impl ReportState {
                 && self.asynchronous.contains(callee))
     }
     /// Nearest source witness, then stable source identity and next-hop identity.
-    /// Distance strictly decreases along next hops, including within cycles.
+    /// Distance strictly decreases along function next hops, including within
+    /// cycles. A key links through its nearest member, so the key's distance
+    /// strictly decreases too: a member at distance `d` reaches a function at
+    /// `d - 1`, whose key therefore differs and is at most `d - 1`.
     pub(super) fn repair_causes(
         &mut self,
         affected: &BTreeSet<String>,
@@ -253,10 +279,14 @@ impl ReportState {
         let mut queue_operations = 0;
         for i in 0..RuntimeEffects::BIT_COUNT {
             let bit = RuntimeEffects::from_bit(i).bits();
+            let mut touched = BTreeSet::new();
             for id in affected {
-                self.routes.remove(&(id.clone(), bit));
+                if let Some((route, key)) = self.routes.remove(&(id.clone(), bit)) {
+                    self.remove_key_route(&key, bit, route, id);
+                    touched.insert(key);
+                }
                 if let Some(key) = self.ids.get(id) {
-                    causes.next.remove(&(key.clone(), bit));
+                    touched.insert(key.clone());
                 }
             }
             let mut queue = BinaryHeap::new();
@@ -274,14 +304,13 @@ impl ReportState {
                             next: self.ids[id].clone(),
                         },
                         id.clone(),
-                        id.clone(),
                     )));
                 }
                 for callee in &f.callees {
                     edge_visits += 1;
                     if !affected.contains(callee)
                         && self.transmits(id, callee, bit)
-                        && let Some(route) = self.routes.get(&(callee.clone(), bit))
+                        && let Some((route, _)) = self.routes.get(&(callee.clone(), bit))
                     {
                         queue_operations += 1;
                         queue.push(Reverse((
@@ -291,23 +320,30 @@ impl ReportState {
                                 next: self.ids[callee].clone(),
                             },
                             id.clone(),
-                            callee.clone(),
                         )));
                     }
                 }
             }
-            while let Some(Reverse((route, id, next))) = queue.pop() {
+            while let Some(Reverse((route, id))) = queue.pop() {
                 queue_operations += 1;
                 let address = (id.clone(), bit);
-                if self.routes.get(&address).is_some_and(|old| old <= &route) {
+                if self
+                    .routes
+                    .get(&address)
+                    .is_some_and(|(old, _)| old <= &route)
+                {
                     continue;
                 }
-                self.routes.insert(address, route.clone());
-                if id != next {
-                    causes
-                        .next
-                        .insert((self.ids[&id].clone(), bit), self.ids[&next].clone());
+                let key = self.ids[&id].clone();
+                if let Some((old, old_key)) =
+                    self.routes.insert(address, (route.clone(), key.clone()))
+                {
+                    self.remove_key_route(&old_key, bit, old, &id);
                 }
+                self.key_routes
+                    .entry((key, bit))
+                    .or_default()
+                    .insert((route.clone(), id.clone()));
                 for caller in self.reverse.get(&id).into_iter().flatten() {
                     edge_visits += 1;
                     if affected.contains(caller) && self.transmits(caller, &id, bit) {
@@ -319,13 +355,32 @@ impl ReportState {
                                 next: self.ids[&id].clone(),
                             },
                             caller.clone(),
-                            id.clone(),
                         )));
+                    }
+                }
+            }
+            for key in touched {
+                let address = (key, bit);
+                match self.key_routes.get(&address).and_then(im::OrdSet::get_min) {
+                    Some((route, _)) if route.distance > 0 => {
+                        causes.next.insert(address, route.next.clone());
+                    }
+                    _ => {
+                        causes.next.remove(&address);
                     }
                 }
             }
         }
         (visits, edge_visits, queue_operations)
+    }
+    fn remove_key_route(&mut self, key: &str, bit: u8, route: Route, id: &str) {
+        let address = (key.to_owned(), bit);
+        if let Some(members) = self.key_routes.get_mut(&address) {
+            members.remove(&(route, id.to_owned()));
+            if members.is_empty() {
+                self.key_routes.remove(&address);
+            }
+        }
     }
 }
 
@@ -348,10 +403,15 @@ impl Capture {
             .map(|f| f.id.clone())
             .chain(removed_functions.iter().cloned());
         let (mut affected, mut graph_edges) = next.retained.closure(seeds);
-        graph_edges +=
-            next.remove_previous_declarations(patch, removed_functions, removed_symbols)?;
+        let mut shared = BTreeSet::new();
+        graph_edges += next.remove_previous_declarations(
+            patch,
+            removed_functions,
+            removed_symbols,
+            &mut shared,
+        )?;
         next.update_symbol_declarations(patch)?;
-        graph_edges += next.update_retained_functions(patch)?;
+        graph_edges += next.update_retained_functions(patch, &mut shared)?;
         let (new_affected, new_edges) = next.retained.closure(affected.iter().cloned());
         affected.extend(new_affected);
         graph_edges += new_edges;
@@ -360,6 +420,7 @@ impl Capture {
         graph_edges += next.update_function_facts(patch, extra, removed_functions.len())?;
         next.graph_edges = graph_edges;
         next.retained.replace_leaves(patch, &mut next.causes);
+        next.graph_edges += next.merge_shared_keys(&shared)?;
         (next.witness_updates, next.witness_edges, next.witness_queue) =
             next.retained.repair_causes(&affected, &mut next.causes);
         for id in removed_symbols.iter().chain(removed_functions) {
@@ -391,6 +452,7 @@ impl Capture {
         patch: &Snapshot,
         removed_functions: &[String],
         removed_symbols: &[String],
+        shared: &mut BTreeSet<String>,
     ) -> Result<usize> {
         let mut graph_edges = 0;
         for id in patch
@@ -409,12 +471,25 @@ impl Capture {
             }
         }
         for id in removed_functions {
+            if let Some(key) = self.retained.ids.get(id)
+                && let Some(members) = self.retained.shared.get_mut(key)
+            {
+                members.remove(id);
+                if members.is_empty() {
+                    self.retained.shared.remove(key);
+                } else {
+                    // Other candidate sets still summarize under this key.
+                    shared.insert(key.clone());
+                }
+            }
             self.retained.functions.remove(id);
             self.retained.asynchronous.remove(id);
             self.retained.reverse.remove(id);
         }
         for id in removed_symbols.iter().chain(removed_functions) {
-            if let Some(key) = self.retained.ids.get(id) {
+            if let Some(key) = self.retained.ids.get(id)
+                && !self.retained.shared.contains_key(key)
+            {
                 self.shapes.remove(key);
                 self.kinds.remove(key);
                 self.display_names.remove(key);
@@ -528,7 +603,11 @@ impl Capture {
         Ok(())
     }
 
-    fn update_retained_functions(&mut self, patch: &Snapshot) -> Result<usize> {
+    fn update_retained_functions(
+        &mut self,
+        patch: &Snapshot,
+        shared: &mut BTreeSet<String>,
+    ) -> Result<usize> {
         let mut graph_edges = 0;
         // Establish all new function identities before resolving their edges.
         for f in &patch.functions {
@@ -551,6 +630,13 @@ impl Capture {
                 );
             }
             let key = &self.retained.ids[&f.id];
+            if is_candidate_set(f) {
+                let members = self.retained.shared.entry(key.clone()).or_default();
+                members.insert(f.id.clone());
+                if members.len() > 1 {
+                    shared.insert(key.clone());
+                }
+            }
             self.kinds
                 .entry(key.clone())
                 .or_insert_with(|| SymbolKind::Function.into())
@@ -738,6 +824,74 @@ impl Capture {
         Ok(graph_edges)
     }
 
+    /// Re-summarize stable keys shared by indirect candidate sets as the union
+    /// of their members, as cold capture does. A candidate set has no source
+    /// span, compiler effect, panic evidence or contract, so its contribution
+    /// is a function of its retained record alone. Work is linear in the members
+    /// and edges of the touched keys only.
+    fn merge_shared_keys(&mut self, keys: &BTreeSet<String>) -> Result<usize> {
+        let mut graph_edges = 0;
+        for key in keys {
+            let Some(members) = self.retained.shared.get(key) else {
+                continue;
+            };
+            let mut callees = Vec::new();
+            let mut bits = 0;
+            let mut unknown = false;
+            let mut reported = false;
+            let mut body = String::new();
+            for id in members {
+                let f = &self.retained.functions[id];
+                callees.extend(f.callees.iter().map(|id| self.retained.ids[id].clone()));
+                bits |= f.runtime_effects;
+                unknown |= f.unknown;
+                reported |= reports_unknown(f);
+                body.clone_from(&f.body_fingerprint);
+            }
+            callees.sort();
+            callees.dedup();
+            let old = self
+                .baseline
+                .facts
+                .get(key)
+                .context("shared function fact")?
+                .clone();
+            let mut fact = (*old).clone();
+            fact.body = body;
+            fact.callees = callees;
+            fact.effects = Some(EffectState {
+                may: bits,
+                unknown: if unknown {
+                    RuntimeEffects::ALL.bits() & !bits
+                } else {
+                    0
+                },
+            });
+            graph_edges += old.callees.len() + fact.callees.len();
+            for callee in &old.callees {
+                if let Some(callers) = self.baseline.callers.get_mut(callee) {
+                    callers.remove(key);
+                }
+            }
+            for callee in &fact.callees {
+                self.baseline
+                    .callers
+                    .entry(callee.clone())
+                    .or_default()
+                    .insert(key.clone());
+            }
+            self.baseline.facts.insert(key.clone(), Arc::new(fact));
+            self.baseline.refresh_effect_fact_index(key)?;
+            self.fact_updates += 1;
+            if reported {
+                self.causes.unknown.insert(key.clone());
+            } else {
+                self.causes.unknown.remove(key);
+            }
+        }
+        Ok(graph_edges)
+    }
+
     fn update_diagnostics(
         &mut self,
         previous_diagnostics: &[DiagnosticFact],
@@ -821,6 +975,21 @@ impl Capture {
         self.baseline.reindex_diagnostics()?;
         Ok(())
     }
+}
+
+/// A function whose effect causes are reported as missing source: unknown,
+/// and not bundled library source.
+fn reports_unknown(function: &Function) -> bool {
+    function.unknown && super::super::bundled_source(&function.module).is_none()
+}
+
+/// Synthetic candidate sets: several of them can share one stable key, which
+/// then summarizes their union.
+pub(super) fn is_candidate_set(function: &Function) -> bool {
+    matches!(
+        function.synthetic_kind,
+        crate::qualified_name::SyntheticKind::Indirect { .. }
+    )
 }
 
 type OwnerRanges<'a> = BTreeMap<&'a str, Vec<(usize, usize, &'a str)>>;

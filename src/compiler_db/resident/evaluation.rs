@@ -770,6 +770,15 @@ impl RetainedFrontend {
                 candidate.extend_witness_paths(unit, &mut functions);
             }
             // Lexical bodies are reconstructed with the enclosing callable.
+            // A path can enter a lambda owned by a callable outside the
+            // group, such as one returned from another body: load that owner.
+            for id in &mut functions {
+                if id.is_lambda() {
+                    *id = candidate.reader_owner(unit, *id, &self.frontend.db.bodies);
+                }
+            }
+            functions.sort_unstable();
+            functions.dedup();
             functions.retain(|id| {
                 !id.is_lambda()
                     && candidate.reader_owner(unit, *id, &self.frontend.db.bodies) == *id

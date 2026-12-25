@@ -2525,6 +2525,76 @@ fn retained_callback_arguments_revalidate_contracts_and_shared_readers() {
 }
 
 #[test]
+fn retained_callback_invoked_through_new_result_level_matches_cold_contract() {
+    // The edited body starts calling a lambda that another body returns from
+    // its own lambda. The captured callback is supplied by the edited body,
+    // so only the retained summary of that foreign lambda carries its calls.
+    let maker =
+        "fn mk(f:fn(i64)->i64)->fn(i64)->fn(i64)->i64{return |a:i64|{return |x:i64| f(x+a);};}";
+    let loud = "|v:i64|{println(v);return v;}";
+    let quiet = "|v:i64| v*2";
+    let violates = [("x", true), ("q(x)", false), ("x", true)];
+    for (frame, edits) in [
+        (
+            format!(
+                "{maker} @effects(no_io) fn user(x:i64)->i64{{let r=mk({loud});let q=r(1);return BODY;}} fn main(){{println(user(1));}}"
+            ),
+            violates,
+        ),
+        // The same call written without the intermediate binding.
+        (
+            format!(
+                "{maker} @effects(no_io) fn user(x:i64)->i64{{let r=mk({loud});let q=1;return BODY;}} fn main(){{println(user(1));}}"
+            ),
+            [("x", true), ("r(1)(x)", false), ("x", true)],
+        ),
+        // The returned lambda passes through another retained body.
+        (
+            format!(
+                "{maker} fn feed()->fn(i64)->i64{{let r=mk({loud});return r(1);}} @effects(no_io) fn user(x:i64)->i64{{let q=feed();return BODY;}} fn main(){{println(user(1));}}"
+            ),
+            violates,
+        ),
+        // A different bit: the foreign lambda's own checked addition.
+        (
+            format!(
+                "{maker} @effects(no_panic) fn user(x:i64)->i64{{let r=mk({quiet});let q=r(1);return BODY;}} fn main(){{println(user(1));}}"
+            ),
+            violates,
+        ),
+        // Valid control: the reached lambda and its callback perform no I/O.
+        (
+            format!(
+                "{maker} @effects(no_io) fn user(x:i64)->i64{{let r=mk({quiet});let q=r(1);return BODY;}} fn main(){{println(user(1));}}"
+            ),
+            [("x", true), ("q(x)", true), ("x", true)],
+        ),
+        // The call stays; the edit swaps the callback captured by the
+        // foreign lambda, so its retained summary must follow the argument.
+        (
+            format!(
+                "{maker} @effects(no_io) fn user(x:i64)->i64{{let r=mk(BODY);let q=r(1);return q(x);}} fn main(){{println(user(1));}}"
+            ),
+            [(quiet, true), (loud, false), (quiet, true)],
+        ),
+        // The same swap in the relaying body, with the contract on its caller.
+        (
+            format!(
+                "{maker} fn feed()->fn(i64)->i64{{let r=mk(BODY);return r(1);}} @effects(no_io) fn user(x:i64)->i64{{let q=feed();return q(x);}} fn main(){{println(user(1));}}"
+            ),
+            [(quiet, true), (loud, false), (quiet, true)],
+        ),
+    ] {
+        let project = super::super::tests::Project::new();
+        let path = project.0.join("main.wi");
+        let mut revision = CheckingRevision::default();
+        for (body, valid) in edits {
+            compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
+        }
+    }
+}
+
+#[test]
 fn retained_callback_arguments_update_all_safety_proofs() {
     let functions = "fn apply(f:fn(i64)->i64)->i64{return f(1);} fn pure(x:i64)->i64{return x;}";
     let array = "import std::collections::Array; class G{pub static data:Array<i64> = [1];}";

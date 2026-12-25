@@ -354,3 +354,77 @@ fn scoped_symbol_identities_distinguish_owners_and_shadowed_bindings() {
         roundtrip.validate().unwrap();
     }
 }
+
+/// Open dispatch in a dependency is not a closed set: a consumer may add an
+/// override. The analysis answers it the way contract checking does (an
+/// unknown callee that keeps the known targets), with and without a function
+/// argument and through an interface. Final dispatch, a final method of an
+/// open class and the same open class in the root package stay precise.
+#[test]
+fn dependency_open_dispatch_is_an_unknown_callee_like_contract_checking() {
+    const IO: u8 = 64;
+    let library_open = "module util; pub open class Base { pub n: i64; pub open fn run(self, x: i64) -> i64 { return x + self.n; } } pub fn drive(b: Base, x: i64) -> i64 { return b.run(x); }";
+    let library_open_callback = "module util; pub open class Base { pub n: i64; pub open fn run(self, f: fn(i64) -> i64, x: i64) -> i64 { return f(x) + self.n; } } pub fn drive(b: Base, x: i64) -> i64 { return b.run(|v: i64| v + 1, x); }";
+    // The body also makes a resolved function-value call: its inferred
+    // candidate bound must not hide the open dispatch.
+    let library_open_and_value_call = "module util; pub open class Base { pub n: i64; pub open fn run(self, x: i64) -> i64 { return x + self.n; } } pub fn drive(b: Base, x: i64) -> i64 { let g = |v: i64| v + 1; return b.run(g(x)); }";
+    let library_interface = "module util; pub interface Runner { fn run(self, x: i64) -> i64; } pub class Base implements Runner { pub n: i64; pub fn run(self, x: i64) -> i64 { return x + self.n; } } pub fn drive(r: Runner, x: i64) -> i64 { return r.run(x); }";
+    let library_final = "module util; pub class Base { pub n: i64; pub fn run(self, x: i64) -> i64 { return x + self.n; } } pub fn drive(b: Base, x: i64) -> i64 { return b.run(x); }";
+    let library_final_method = "module util; pub open class Base { pub n: i64; pub fn run(self, x: i64) -> i64 { return x + self.n; } } pub fn drive(b: Base, x: i64) -> i64 { return b.run(x); }";
+    let consumer = "import dep::util::Base; import dep::util::drive; fn main() { let b = new Base(1); println(drive(b, 1)); }";
+    for (library, open) in [
+        (library_open, true),
+        (library_open_callback, true),
+        (library_open_and_value_call, true),
+        (library_interface, true),
+        (library_final, false),
+        (library_final_method, false),
+    ] {
+        let fixture = Fixture::new();
+        fixture.manifest("dep", "1.0.0");
+        fixture.write("app/src/main.wi", consumer);
+        fixture.write("dep/src/util.wi", library);
+        let root = fixture.0.join("app");
+        let entry = root.join("src/main.wi");
+        let snapshot = CompilerSession::new(
+            entry.to_str().unwrap(),
+            "",
+            &CompilerOptions::debug(),
+            Some(root),
+        )
+        .analysis_with_emitter(&mut HumanEmitter)
+        .unwrap();
+        let drive = snapshot
+            .functions
+            .iter()
+            .find(|f| f.name == "drive")
+            .unwrap();
+        assert_eq!(drive.unknown, open, "{library}");
+        assert_eq!(drive.runtime_effects & IO != 0, open, "{library}");
+    }
+    // The same open class in the root package is a closed set.
+    let fixture = Fixture::new();
+    fixture.manifest("dep", "1.0.0");
+    fixture.write("dep/src/util.wi", library_final);
+    fixture.write(
+        "app/src/main.wi",
+        "open class Local { pub n: i64; pub open fn run(self, x: i64) -> i64 { return x + self.n; } } fn drive(b: Local, x: i64) -> i64 { return b.run(x); } fn main() { let b = new Local(1); println(drive(b, 1)); }",
+    );
+    let root = fixture.0.join("app");
+    let entry = root.join("src/main.wi");
+    let snapshot = CompilerSession::new(
+        entry.to_str().unwrap(),
+        "",
+        &CompilerOptions::debug(),
+        Some(root),
+    )
+    .analysis_with_emitter(&mut HumanEmitter)
+    .unwrap();
+    let drive = snapshot
+        .functions
+        .iter()
+        .find(|f| f.name == "drive")
+        .unwrap();
+    assert!(!drive.unknown);
+    assert_eq!(drive.runtime_effects & IO, 0);
+}

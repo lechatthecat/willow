@@ -283,6 +283,74 @@ fn preserves_contract(declared: &[EffectContract], inherited: EffectContractKind
 }
 
 impl TypeChecker {
+    /// A dependency is checked before its consumers. Open dispatch in that
+    /// dependency is not a closed set: a consumer may introduce a new
+    /// override. Contract checking and the analysis capture both treat such a
+    /// body as reaching an unknown callee, so neither exports a proof (or a
+    /// pure answer) based on today's subset of overrides.
+    pub(super) fn reaches_open_dependency_dispatch(
+        &self,
+        sites: &crate::semantic::call_graph::CallSites,
+    ) -> bool {
+        self.effect_queries
+            .as_ref()
+            .is_some_and(|(_, unit)| *unit != crate::module::UnitId::ENTRY)
+            && sites.virtual_calls.iter().any(|target| {
+                let Some(owner) = target.owner_type().map(|ty| ty.to_string()) else {
+                    return true;
+                };
+                if self.symbols.lookup_interface(&owner).is_some() {
+                    return true;
+                }
+                self.symbols.lookup_class(&owner).is_none_or(|class| {
+                    class.is_open
+                        && self
+                            .resolved_method_class(&owner, &target.name())
+                            .and_then(|declaring| self.symbols.lookup_class(&declaring))
+                            .and_then(|class| class.methods.get(target.name().as_ref()))
+                            .is_none_or(|method| method.is_open)
+                })
+            })
+    }
+
+    /// The call graph the analysis capture reads. A body of a dependency
+    /// package reaching open dispatch reaches an unknown callee (the contract
+    /// checker's boundary), and keeps its known targets. Root-package modules
+    /// stay closed: the analysis answers for the whole workspace, which
+    /// includes every consumer of the root package.
+    pub(super) fn capture_call_graph(&self, graph: &CallGraph) -> CallGraph {
+        let mut capture = graph.clone();
+        if !self
+            .effect_queries
+            .as_ref()
+            .is_some_and(|(queries, unit)| queries.in_dependency_package(*unit))
+        {
+            return capture;
+        }
+        let open: Vec<_> = graph
+            .iter()
+            .filter(|(_, sites)| self.reaches_open_dependency_dispatch(sites))
+            .map(|(&id, _)| id)
+            .collect();
+        // The reason marks the unknown as dispatch, not a function-value
+        // call, so an inferred candidate bound for the body's other calls
+        // does not absorb it.
+        for id in open {
+            capture.merge(
+                id,
+                crate::semantic::call_graph::CallSites {
+                    has_unknown: true,
+                    unsupported_initialization: [
+                        crate::semantic::call_graph::UnsupportedInitialization::UnresolvedVirtualCall,
+                    ]
+                    .into(),
+                    ..Default::default()
+                },
+            );
+        }
+        capture
+    }
+
     /// Whether evaluating the lambda builds a fresh function-value object.
     pub(super) fn lambda_allocates_environment(&self, lambda: ExprId) -> bool {
         self.lambda_captures
@@ -424,14 +492,17 @@ impl TypeChecker {
 
     /// Literal construction has no ABI call edge. Scan each body once, keeping
     /// one allocation witness per callable; lambda bodies belong to their own nodes.
+    /// Also returns the lambdas whose bodies belong to `program`. A partial
+    /// (resident) solve can reach a lambda owned by a body outside it.
     fn contract_allocations(
         &self,
         program: &Program,
         graph: &mut CallGraph,
-    ) -> HashMap<FunctionId, Span> {
+    ) -> (HashMap<FunctionId, Span>, HashSet<FunctionId>) {
         use crate::parser::iter::{AstEvent, AstWalk};
         let mut pending = contract_body_roots(program);
         let mut allocations = HashMap::new();
+        let mut lambdas = HashSet::new();
         let mut inline_ranges = HashSet::new();
         let mut heaps = HashMap::new();
         let mut conversions = HashSet::new();
@@ -445,6 +516,9 @@ impl TypeChecker {
             root,
         }) = pending.pop()
         {
+            if owner.is_lambda() {
+                lambdas.insert(owner);
+            }
             let mut walk = AstWalk::new(root);
             while let Some(event) = walk.next() {
                 #[cfg(test)]
@@ -612,7 +686,7 @@ impl TypeChecker {
                 }
             }
         }
-        allocations
+        (allocations, lambdas)
     }
 
     /// Contract proofs are deliberately separate from the runtime/lock lattice:
@@ -627,7 +701,7 @@ impl TypeChecker {
     ) -> (CallGraph, EffectFacts<EffectWitness>) {
         use crate::semantic::{call_graph::CallSites, effects::EffectProblem};
         let mut graph = graph.clone();
-        let allocations = self.contract_allocations(program, &mut graph);
+        let (allocations, lambdas) = self.contract_allocations(program, &mut graph);
         for call in &self.indirect_lock.calls {
             if call.targets.is_none() {
                 // A fallback is a workspace bound, never a proof about values
@@ -670,30 +744,7 @@ impl TypeChecker {
             {
                 sites.has_unknown = false;
             }
-            // A dependency is checked before its consumers. Open dispatch in
-            // that dependency is not a closed set: a consumer may introduce a
-            // new override. Do not export a proof based on today's subset.
-            if self
-                .effect_queries
-                .as_ref()
-                .is_some_and(|(_, unit)| *unit != crate::module::UnitId::ENTRY)
-                && sites.virtual_calls.iter().any(|target| {
-                    let Some(owner) = target.owner_type().map(|ty| ty.to_string()) else {
-                        return true;
-                    };
-                    if self.symbols.lookup_interface(&owner).is_some() {
-                        return true;
-                    }
-                    self.symbols.lookup_class(&owner).is_none_or(|class| {
-                        class.is_open
-                            && self
-                                .resolved_method_class(&owner, &target.name())
-                                .and_then(|declaring| self.symbols.lookup_class(&declaring))
-                                .and_then(|class| class.methods.get(target.name().as_ref()))
-                                .is_none_or(|method| method.is_open)
-                    })
-                })
-            {
+            if self.reaches_open_dependency_dispatch(&sites) {
                 sites.has_unknown = true;
             }
             normalized.merge(id, sites);
@@ -710,7 +761,7 @@ impl TypeChecker {
             )
         });
         let (mut problem, abi_effects) =
-            self.seed_contract_bodies(program, &graph, facts, nodes, problem);
+            self.seed_contract_bodies(program, &graph, facts, nodes, &lambdas, problem);
         problem = self.seed_contract_calls(&normalized, &abi_effects, problem);
         for (owner, span) in allocations {
             problem = problem.seed(
@@ -732,6 +783,7 @@ impl TypeChecker {
         graph: &CallGraph,
         facts: &EffectFacts<EffectWitness>,
         nodes: HashSet<FunctionId>,
+        lambdas: &HashSet<FunctionId>,
         mut problem: EffectProblem<EffectWitness>,
     ) -> (
         EffectProblem<EffectWitness>,
@@ -777,8 +829,20 @@ impl TypeChecker {
                 problem = problem.seed(id, effects.intersection(CONTRACT_EFFECTS), None);
                 continue;
             }
+            // A lambda owned by a body outside this program has neither its
+            // call edges nor its full summary here: its local seeds alone
+            // would drop everything it calls. Use its solved summary.
+            let foreign_lambda =
+                id.is_lambda() && graph.get(&id).is_none() && !lambdas.contains(&id);
+            let retained_lambda = foreign_lambda
+                .then(|| {
+                    self.effect_queries
+                        .as_ref()
+                        .and_then(|(queries, unit)| queries.contract_summary(*unit, id))
+                })
+                .flatten();
             let local = graph.get(&id).is_some()
-                || id.is_lambda()
+                || (id.is_lambda() && retained_lambda.is_none())
                 || (id.name().as_ref() == "init"
                     && id.owner().is_some_and(|owner| {
                         self.symbols.lookup_class(&owner).is_some_and(|info| {
@@ -805,6 +869,8 @@ impl TypeChecker {
             let retained_slot = self.retained_slot(graph, id);
             let summary = if local {
                 facts.get(&id).cloned()
+            } else if retained_lambda.is_some() {
+                retained_lambda
             } else if retained_slot {
                 self.effect_queries
                     .as_ref()

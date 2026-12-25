@@ -331,6 +331,16 @@ impl std::fmt::Debug for CaptureScope {
     }
 }
 impl VerificationSnapshotState {
+    /// Test hook: the state a full capture leaves when a body's calls did not
+    /// match its unit's flowed calls.
+    #[cfg(test)]
+    pub(crate) fn mark_indirect_unmatched(&mut self) {
+        self.indirect.mark_unmatched();
+    }
+    #[cfg(test)]
+    pub(crate) fn indirect_unmatched(&self) -> bool {
+        self.indirect.unmatched()
+    }
     pub(crate) fn for_cache() -> Self {
         Self {
             cache_storage: true,
@@ -1340,6 +1350,11 @@ fn select_capture(
             .collect();
         selected.imports.sort_by_key(|import| import.span.start);
     }
+    let mut flow = super::incremental_indirect::FlowIndex::default();
+    flow.add(unit, &inputs.indirect.calls);
+    let selected_indirect = flow
+        .apply(unit, selected_indirect)
+        .ok_or(SnapshotRetry::FullCapture)?;
     Ok(CaptureSelection {
         selected,
         selected_graph,
@@ -2023,8 +2038,12 @@ fn full_snapshot(
         .flat_map(|(&unit, capture)| capture.graph.ids().map(move |id| (unit, *id)))
         .collect();
     let mut indirect = super::incremental_indirect::State::default();
+    let mut flow = super::incremental_indirect::FlowIndex::default();
     if let Some(captures) = frontend.db.effects.analysis.borrow().as_ref() {
         indirect.seed(captures);
+        for (&unit, capture) in captures {
+            flow.add(unit, &capture.indirect.calls);
+        }
     }
     let dispatch = RefCell::new(None);
     let instances = RefCell::new(Vec::new());
@@ -2069,7 +2088,10 @@ fn full_snapshot(
     state.register_retained_keys(graph_keys)?;
     for (body, root) in &state.roots {
         if let Ok(inputs) = indirect_inputs_tree(&frontend.db.typed_bodies, *body) {
-            state.indirect.remember(root.key.0, *body, inputs);
+            match flow.apply(root.key.0, inputs) {
+                Some(inputs) => state.indirect.remember(root.key.0, *body, inputs),
+                None => state.indirect.mark_unmatched(),
+            }
         }
     }
     state.enforce_size()?;
@@ -2102,6 +2124,9 @@ fn delta_snapshot(
     plan: &Plan,
 ) -> Result<SnapshotOutcome<VerificationSnapshotUpdate>> {
     let frontend = inputs.frontend;
+    if state.indirect.unmatched() {
+        return Ok(SnapshotOutcome::Retry(SnapshotRetry::FullCapture));
+    }
     snapshot_done!(state.begin_delta(frontend, plan));
     let retired_bodies: HashSet<_> = state
         .units
@@ -2141,7 +2166,7 @@ fn delta_snapshot(
         &mut changed_ids,
         &mut removed_ids,
     );
-    state.retire_indirect_buckets(&changed_ids, &mut removed_ids);
+    state.retire_indirect_buckets(&patch, &changed_ids, &mut removed_ids);
     state.replace_instances(projection.instances, &removed_ids);
     let mut removed_functions: Vec<_> = removed_ids.iter().cloned().collect();
     removed_functions.sort();
