@@ -52,6 +52,92 @@ impl Drop for Fixture {
     }
 }
 const PURE: &str = "fn id(x:i64)->i64{return x;} fn test(){let a=id(1);let b=id(2);} fn main(){}";
+
+#[test]
+fn parallel_prepared_three_child_panics_observe_source_order() {
+    for order in [["first", "second", "third"], ["third", "second", "first"]] {
+        let source = format!(
+            "fn first()->i64{{panic(\"first failure\");}} fn second()->i64{{panic(\"second failure\");}} fn third()->i64{{panic(\"third failure\");}} fn subject(){{let a={}();let b={}();let c={}();println(a);println(b);println(c);}} fn main(){{subject();}}",
+            order[0], order[1], order[2]
+        );
+        let fixture = Fixture::new(&source);
+        let output = fixture.run(&[
+            "suggest", "parallel", "subject", "--source", "main.wi", "--format", "json", "--all",
+        ]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let report = &value["result"];
+        let candidate = report["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| {
+                c["kind"] == "overlap_call_group" && c["spans"].as_array().unwrap().len() == 3
+            })
+            .unwrap();
+        for rewritten in [false, true] {
+            if rewritten {
+                let prepared = fixture.run(&[
+                    "suggest",
+                    "parallel",
+                    "--source",
+                    "main.wi",
+                    "--format",
+                    "json",
+                    "--revision",
+                    report["revision"].as_str().unwrap(),
+                    "--prepare",
+                    candidate["id"].as_str().unwrap(),
+                ]);
+                assert!(
+                    prepared.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&prepared.stderr)
+                );
+                let prepared: Value = serde_json::from_slice(&prepared.stdout).unwrap();
+                let transaction = prepared["result"]["transaction"].as_str().unwrap();
+                for action in ["validate", "apply"] {
+                    let result = fixture.run(&["edit", action, "--transaction", transaction]);
+                    assert!(
+                        result.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                }
+            }
+            let built = fixture.run(&["build", "main.wi", "-o", "program"]);
+            assert!(
+                built.status.success(),
+                "{}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+            for workers in ["1", "4"] {
+                let result = Command::new(fixture.0.join("program"))
+                    .current_dir(&fixture.0)
+                    .env("WILLOW_WORKERS", workers)
+                    .test_output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                assert!(!result.status.success());
+                assert!(result.stdout.is_empty());
+                assert!(
+                    stderr.contains(&format!("runtime panic: {} failure", order[0])),
+                    "rewritten={rewritten} workers={workers}: {stderr}"
+                );
+                for later in &order[1..] {
+                    assert!(
+                        !stderr.contains(&format!("runtime panic: {later} failure")),
+                        "{stderr}"
+                    );
+                }
+            }
+        }
+    }
+}
 fn groups(v: &Value) -> Vec<&Value> {
     v["result"]["segments"]
         .as_array()

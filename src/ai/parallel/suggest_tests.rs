@@ -24,10 +24,10 @@ fn suggestions_reuse_inputs_and_refuse_cross_revision() {
             serde_json::to_value(&cold).unwrap(),
             serde_json::to_value(&warm).unwrap()
         );
-        assert_eq!(cold.total, n - 1);
-        assert_eq!(cold.eligible, n - 1);
-        assert_eq!(cold.work.call_resolutions, n);
-        assert_eq!(cold.work.access_visits, 2 * (n - 1));
+        assert_eq!(cold.total, n);
+        assert_eq!(cold.eligible, n);
+        assert_eq!(cold.work.call_resolutions, 2 * n);
+        assert_eq!(cold.work.access_visits, 3 * n - 2);
         eprintln!(
             "suggest statements={n} pairs={} call_resolutions={} access_visits={}",
             cold.total, cold.work.call_resolutions, cold.work.access_visits
@@ -35,6 +35,7 @@ fn suggestions_reuse_inputs_and_refuse_cross_revision() {
         let ids: Vec<_> = cold
             .candidates
             .iter()
+            .filter(|c| c.spans.len() == 2)
             .step_by(2)
             .map(|c| c.id.clone())
             .collect();
@@ -358,13 +359,14 @@ fn suggestions_callable_capture_reads_and_output_scale_linearly() {
             "one compiler-resolved environment read per lambda"
         );
         let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
-        assert_eq!(report.total, n - 1);
-        assert_eq!(report.eligible, n - 1);
+        assert_eq!(report.total, n);
+        assert_eq!(report.eligible, n);
         assert!(report.work.expressions <= 12 * n + 20);
         assert!(report.work.summary_edges <= 20 * n + 40);
         let ids: Vec<_> = report
             .candidates
             .iter()
+            .filter(|c| c.spans.len() == 2)
             .step_by(2)
             .map(|c| c.id.clone())
             .collect();
@@ -1232,7 +1234,7 @@ fn parallel_benefit_scaling_reuses_specializations() {
                 .suggest_parallel_with_emitter(&mut HumanEmitter)
                 .unwrap();
         let report = suggest::query(&snapshot, &mut inputs, None).unwrap();
-        assert_eq!(report.total, n - 1);
+        assert_eq!(report.total, n);
         assert!(
             report
                 .candidates

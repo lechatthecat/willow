@@ -45,6 +45,10 @@ fn describe(intrinsic: Intrinsic) -> Option<Summary> {
         | IntegerCheckedConvert
         | ScalarParse
         | StringParseF64
+        | MapInsert
+        | MapGet
+        | MapContains
+        | MapLen
         | MapGetOr
         | MapIncrement
         | MapIsEmpty
@@ -120,7 +124,6 @@ mod tests {
             Intrinsic::TaskJoin,
             Intrinsic::TokenCancel,
             Intrinsic::CellGet,
-            Intrinsic::MapInsert,
         ] {
             assert!(summary(intrinsic).is_none());
         }

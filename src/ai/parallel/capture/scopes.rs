@@ -195,6 +195,7 @@ impl Builder<'_, '_> {
                     break;
                 }
             }
+            self.finalize_private_roots(&mut operations);
             self.budget_exhausted |= item.block.stmts.len() > OP_LIMIT;
             if item.kind != "function" {
                 let mut maps = self.map_sites(item.block);
@@ -210,11 +211,10 @@ impl Builder<'_, '_> {
                     body: Body {
                         maps,
                         operations,
-                        read_array_parameters: !self.read_array_parameters.is_empty(),
                         nonretaining: false,
                         location: location(self.path, item.block.span),
                         scalar_result: false,
-                        exhausted: false,
+                        exhausted: self.budget_exhausted,
                         total_statements: item.block.stmts.len(),
                         selectable: true,
                         effects: vec![],

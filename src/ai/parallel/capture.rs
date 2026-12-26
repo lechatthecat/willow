@@ -55,6 +55,7 @@ impl<'a> Invocation<'a> {
 }
 #[cfg(test)]
 thread_local! {
+    pub(super) static PRIVATE_ROOT_FINALIZATIONS: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(super) static ARGUMENT_SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Invalidations and discarded logical entries (persistent nodes may be shared).
     pub(super) static ROOT_INVALIDATIONS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
@@ -96,7 +97,6 @@ pub(super) struct Body {
     pub maps: Vec<MapSite>,
     pub operations: Vec<RawOperation>,
     pub nonretaining: bool,
-    pub read_array_parameters: bool,
     pub location: Location,
     pub scalar_result: bool,
     pub exhausted: bool,
@@ -393,6 +393,7 @@ pub(super) fn capture_mode(
                 .chain(receiver.then_some(("self", 0)))
                 .collect();
             let mut operations = builder.block_operations(block);
+            builder.finalize_private_roots(&mut operations);
             let maps = builder.map_sites(block);
             let exhausted = block.stmts.len() > OP_LIMIT
                 || builder.expressions >= EXPR_LIMIT
@@ -420,7 +421,6 @@ pub(super) fn capture_mode(
                 Body {
                     maps,
                     nonretaining: builder.checked.is_some_and(|f| f.nonretaining),
-                    read_array_parameters: !builder.read_array_parameters.is_empty(),
                     operations,
                     location: location(&function.module, block.span),
                     scalar_result: builder
@@ -465,6 +465,7 @@ pub(super) fn capture_mode(
                 };
                 let mut builder = Builder::new(&index, function, Some(fact), &mut work);
                 let (mut operations, span, total) = builder.lambda_operations(lambda.kind);
+                builder.finalize_private_roots(&mut operations);
                 let mut effects = effect_reasons(snapshot, function);
                 attach_effect_reasons(&mut operations, &mut effects, &function.module, true);
                 let exhausted = total > OP_LIMIT
@@ -476,7 +477,6 @@ pub(super) fn capture_mode(
                     Body {
                         maps: Vec::new(),
                         nonretaining: fact.nonretaining,
-                        read_array_parameters: !builder.read_array_parameters.is_empty(),
                         operations,
                         location: location(&function.module, span),
                         scalar_result: fact.immutable_result,
@@ -560,7 +560,6 @@ fn union_body(snapshot: &Snapshot, f: &crate::ai::Function, at: Location) -> Bod
     Body {
         maps: Vec::new(),
         nonretaining: false,
-        read_array_parameters: false,
         operations: vec![RawOperation {
             joined_handle: None,
             value,
@@ -1118,7 +1117,85 @@ impl Builder<'_, '_> {
             self.reason(op, "effect.panic", Certainty::MayConflict, span);
         }
     }
+    fn value_map(&self, ty: &Type) -> bool {
+        let Type::Generic(name, args) = ty else {
+            return false;
+        };
+        crate::semantic::builtin_types::resolve_name(name)
+            == Some(crate::semantic::builtin_types::BuiltinTypeId::Map)
+            && args.len() == 2
+            && args.iter().all(|ty| self.immutable(ty))
+    }
+    fn finalize_private_roots(&mut self, operations: &mut [RawOperation]) {
+        #[cfg(test)]
+        PRIVATE_ROOT_FINALIZATIONS.with(|counts| {
+            counts.borrow_mut().push((
+                self.roots.len(),
+                self.escaped_roots.len(),
+                operations
+                    .iter()
+                    .map(|op| {
+                        op.regions.reads.len()
+                            + op.regions.writes.len()
+                            + op.calls
+                                .iter()
+                                .map(|call| call.arguments.len())
+                                .sum::<usize>()
+                    })
+                    .sum(),
+            ))
+        });
+        // Escape is a whole-body property: earlier accesses must not disappear
+        // when a later alias escapes. Bound the retained provenance frontier.
+        let overflow = self.roots.len() > 256 || self.escaped_roots.len() > 256;
+        if !overflow && self.escaped_roots.is_empty() {
+            return;
+        }
+        for op in operations {
+            let mut escaped = overflow;
+            for accesses in [&mut op.regions.reads, &mut op.regions.writes] {
+                let old = std::mem::take(accesses);
+                for (root, at) in old {
+                    self.work.region_access_visits += 1;
+                    let external =
+                        root.private() && (overflow || self.escaped_roots.contains(root.owner()));
+                    escaped |= external;
+                    accesses
+                        .entry(if external { Root::Unknown } else { root })
+                        .or_insert(at);
+                }
+            }
+            for call in &mut op.calls {
+                for root in &mut call.arguments {
+                    self.work.region_access_visits += 1;
+                    if root.private() && (overflow || self.escaped_roots.contains(root.owner())) {
+                        *root = Root::Unknown;
+                        escaped = true;
+                    }
+                }
+            }
+            if escaped {
+                op.value.footprint.complete = false;
+                op.value.reasons.push(Reason::new(
+                    if overflow {
+                        "analysis.budget"
+                    } else {
+                        "ownership.capture"
+                    },
+                    Certainty::Unknown,
+                    op.value.location.clone(),
+                ));
+            }
+        }
+        self.budget_exhausted |= overflow;
+    }
     fn fresh(&self, expression: &Expr) -> bool {
+        if self
+            .checked
+            .is_some_and(|facts| facts.fresh_storage_calls.contains(&expression.id()))
+        {
+            return true;
+        }
         if let ExprKind::MethodCall { data: method } = &expression.kind
             && let Some(intrinsic) = self
                 .checked
@@ -1536,7 +1613,7 @@ impl Builder<'_, '_> {
         if scalar_expression {
             op.value.kind = "scalar_binding";
         }
-        if op.value.call || scalar_expression {
+        if (op.value.call && immutable_result) || scalar_expression {
             op.value.execution = Some(CallExecution {
                 model: if immediate.is_some() {
                     "immediate_join"
@@ -1552,7 +1629,7 @@ impl Builder<'_, '_> {
                 join_location: location(self.path, expression.span()),
             });
         }
-        if self.checked.is_some() && invocation(computation) {
+        if self.checked.is_some() && invocation(computation) && immutable_result {
             op.rewrite = Some(super::suggest::CallSite {
                 expression: location(self.path, expression.span()),
                 call: location(self.path, computation.span()),
@@ -1630,6 +1707,32 @@ impl Builder<'_, '_> {
                 }
             }
         }
+        if self
+            .checked
+            .is_some_and(|facts| facts.fresh_storage_calls.contains(&expr.id()))
+        {
+            // Checked empty GC storage construction has no observable cleanup.
+            op.typed_no_panic_sites.push(location(self.path, span));
+            return;
+        }
+        if let Some(&may_panic) = self
+            .checked
+            .and_then(|facts| facts.adt_calls.get(&expr.id()))
+            && receiver
+                .and_then(|e| self.ty(e))
+                .is_some_and(|ty| self.immutable(ty))
+            && self.ty(expr).is_some_and(|ty| self.immutable(ty))
+            && args
+                .iter()
+                .all(|a| self.ty(&a.expr).is_some_and(|ty| self.immutable(ty)))
+        {
+            if may_panic {
+                self.reason(op, "effect.panic", Certainty::MayConflict, span);
+            } else {
+                op.typed_no_panic_sites.push(location(self.path, span));
+            }
+            return;
+        }
         // Resolved unary panic has no mutable footprint. Its argument has
         // already been visited in the parent expression's evaluation order.
         if self.checked.is_some()
@@ -1655,6 +1758,15 @@ impl Builder<'_, '_> {
             .and_then(|fact| fact.builtin_calls.get(&expr.id()))
             .copied()
             && let Some(summary) = super::builtins::summary(intrinsic)
+            && (!matches!(
+                intrinsic,
+                crate::semantic::intrinsics::Intrinsic::MapInsert
+                    | crate::semantic::intrinsics::Intrinsic::MapGet
+                    | crate::semantic::intrinsics::Intrinsic::MapContains
+                    | crate::semantic::intrinsics::Intrinsic::MapLen
+            ) || receiver
+                .and_then(|e| self.ty(e))
+                .is_some_and(|ty| self.value_map(ty)))
         {
             // Children have already been evaluated in source order. Record the
             // storage touched by this intrinsic using those captured identities.
@@ -1909,7 +2021,10 @@ impl Builder<'_, '_> {
                         .entry(root)
                         .or_insert_with(|| location(self.path, argument.span()));
                 }
-                Some(ty) if self.checked.is_some_and(|f| f.loan_types.contains(ty)) => {
+                Some(ty)
+                    if self.checked.is_some_and(|f| f.loan_types.contains(ty))
+                        || self.value_map(ty) =>
+                {
                     if self.read_array(ty) && retain_arguments {
                         // This is a task-rewrite restriction, not an effect of
                         // executing an ordinary callee's internal array reads.

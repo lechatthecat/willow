@@ -1372,15 +1372,15 @@ fn parallel_human_output_scaling_and_json_preservation() {
         let r = report(&source);
         let before = serde_json::to_value(&r).unwrap();
         let lines = r.human(false, false);
-        // n-1 adjacent-call candidates and one whole-region graph group.
-        assert_eq!(lines.len(), n);
+        // Adjacent candidates, one prepared group, and one diagnostic graph group.
+        assert_eq!(lines.len(), n + 1);
         assert!(lines.iter().all(|line| !line.contains('\n')));
         assert_eq!(
             lines
                 .iter()
                 .filter(|line| line.contains("ELIGIBLE ["))
                 .count(),
-            n - 1
+            n
         );
         let graph_rows: Vec<_> = lines
             .iter()
@@ -1390,7 +1390,7 @@ fn parallel_human_output_scaling_and_json_preservation() {
         assert!(graph_rows[0].contains("analysis only; no prepared edit"));
         assert!(!graph_rows[0].contains("ELIGIBLE"));
         let explained = r.human(true, false);
-        assert_eq!(explained.len(), n);
+        assert_eq!(explained.len(), n + 1);
         assert!(
             explained
                 .iter()
@@ -1401,7 +1401,7 @@ fn parallel_human_output_scaling_and_json_preservation() {
         assert!(explained_bytes < 8192 * n);
         assert_eq!(before, serde_json::to_value(&r).unwrap());
         let identified = r.human(true, true);
-        assert_eq!(identified.len(), n);
+        assert_eq!(identified.len(), n + 1);
         assert!(identified.iter().all(|line| line.contains('[')));
         let bytes: usize = lines.iter().map(String::len).sum();
         assert!(bytes < 1024 * n);
@@ -1444,7 +1444,7 @@ fn parallel_query_joined_panics_scale_on_chains_and_pairs() {
         source.push_str("}fn main(){}");
         let report = Fixture::new(&source).report("test");
         let opportunities = &report.extended.as_ref().unwrap().opportunities;
-        assert_eq!(opportunities.len(), n - 1);
+        assert_eq!(opportunities.len(), n);
         assert!(
             opportunities
                 .iter()
@@ -1477,7 +1477,7 @@ fn parallel_std_builtin_summary_scaling() {
         source.push_str("}fn main(){}");
         let report = Fixture::new(&source).report("test");
         let opportunities = &report.extended.as_ref().unwrap().opportunities;
-        assert_eq!(opportunities.len(), n - 1);
+        assert_eq!(opportunities.len(), n);
         assert!(
             opportunities
                 .iter()
@@ -1523,6 +1523,392 @@ fn parallel_std_builtin_array_footprints_are_parameter_relative() {
         assert!(!summary.reasons.contains_key("native.boundary"), "{name}");
         if writes {
             assert!(summary.reasons.contains_key("effect.panic"));
+        }
+    }
+}
+
+#[test]
+fn parallel_private_storage_log_repro() {
+    let report =
+        Fixture::new(include_str!("../../../example/parallel_log_aggregation.wi")).report("report");
+    let opportunities = &report.extended.as_ref().unwrap().opportunities;
+    assert!(
+        opportunities
+            .iter()
+            .filter(|p| p.rewrite_safety == Proof::Proven)
+            .count()
+            >= 2,
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn parallel_private_storage_depth_and_fanout_retention() {
+    for shape in ["depth", "fanout"] {
+        for n in [8, 32, 128] {
+            let mut source = String::from(
+                "import std::collections::Map; fn leaf()->i64{let m=Map<String,i64>::new();m.insert(\"key\",1);return m.len();}",
+            );
+            let worker = if shape == "depth" {
+                for i in 0..n {
+                    let callee = if i == 0 {
+                        "leaf".to_owned()
+                    } else {
+                        format!("layer{}", i - 1)
+                    };
+                    source.push_str(&format!("fn layer{i}()->i64{{return {callee}();}}"));
+                }
+                format!("layer{}", n - 1)
+            } else {
+                "leaf".to_owned()
+            };
+            source.push_str("fn subject(){");
+            for i in 0..if shape == "depth" { 3 } else { n } {
+                source.push_str(&format!("let v{i}={worker}();"));
+            }
+            source.push_str("}fn main(){}");
+            let fixture = Fixture::new(&source);
+            let mut session = fixture.session();
+            let snapshot = session.snapshot().clone();
+            let inputs = session.parallel.as_mut().unwrap();
+            let retained: usize = inputs
+                .bodies
+                .values()
+                .flat_map(|b| &b.operations)
+                .map(|op| {
+                    op.regions.reads.len()
+                        + op.regions.writes.len()
+                        + op.calls.iter().map(|c| c.arguments.len()).sum::<usize>()
+                })
+                .sum();
+            let summary_roots: usize = inputs
+                .summaries
+                .values()
+                .map(|s| s.regions.reads.len() + s.regions.writes.len())
+                .sum();
+            let result = suggest::query(&snapshot, inputs, None).unwrap();
+            assert!(result.eligible >= if shape == "depth" { 3 } else { n });
+            assert!(
+                retained + summary_roots <= 32 * n + 512,
+                "{shape} {n}: retained={retained} summary={summary_roots}"
+            );
+            assert!(result.work.footprint_instantiations <= 64 * n + 512);
+            assert!(result.work.region_access_visits <= 64 * n + 512);
+            println!(
+                "storage shape={shape} n={n} retained_entries={retained} summary_roots={summary_roots} transfers={} visits={} event_edges={}",
+                result.work.footprint_instantiations,
+                result.work.region_access_visits,
+                result.work.event_edges
+            );
+        }
+    }
+}
+
+#[test]
+fn parallel_private_storage_safety_controls() {
+    for (label, worker, expected) in [
+        (
+            "empty",
+            "let m=Map<String,i64>::new(); return m.len();",
+            true,
+        ),
+        (
+            "insert",
+            "let m=Map<String,i64>::new(); m.insert(\"a\",1); return m.len();",
+            true,
+        ),
+        (
+            "alias",
+            "let m=Map<String,i64>::new(); let a=m; a.insert(\"a\",1); return m.len();",
+            true,
+        ),
+        ("split", "let a=\"a b\".split(\" \"); return a.len();", true),
+        (
+            "split_index",
+            "let a=\"a b\".split(\" \"); return a[0].len();",
+            true,
+        ),
+        ("io", "println(1); return 1;", false),
+        ("defer", "defer { println(1); } return 1;", false),
+        (
+            "map_io",
+            "let m=Map<String,i64>::new(); m.insert(\"a\",1); println(m.len()); return 1;",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "import std::collections::Map; fn worker()->i64{{{worker}}} fn subject(){{let a=worker(); let b=worker(); let c=worker();}} fn main(){{}}"
+        );
+        let report = Fixture::new(&source).report("subject");
+        let pairs: Vec<_> = report
+            .extended
+            .as_ref()
+            .unwrap()
+            .opportunities
+            .iter()
+            .filter(|p| p.spans.len() == 2)
+            .collect();
+        assert_eq!(pairs.len(), 2, "{label}: {report:#?}");
+        assert!(
+            pairs
+                .iter()
+                .all(|p| (p.rewrite_safety == Proof::Proven) == expected),
+            "{label}: {report:#?}"
+        );
+    }
+}
+
+#[test]
+fn parallel_private_storage_shared_and_escape_controls() {
+    for (label, source) in [
+        (
+            "shared_map",
+            "fn work(m:Map<String,i64>)->i64{m.insert(\"a\",1);return m.len();} fn subject(m:Map<String,i64>){let a=work(m);let b=work(m);let c=work(m);}",
+        ),
+        (
+            "returned_map",
+            "fn work()->Map<String,i64>{return Map<String,i64>::new();} fn subject(){let a=work();let b=work();let c=work();}",
+        ),
+        (
+            "shared_array",
+            "fn work(a:&mut Array<i64>)->i64{a[0]=1;return a[0];} fn subject(){let mut a:Array<i64>=[0];let x=work(&mut a);let y=work(&mut a);let z=work(&mut a);}",
+        ),
+        (
+            "nested_array",
+            "fn work(m:Map<String,Array<i64>>)->i64{m.get(\"a\").unwrap()[0]=1;return m.len();} fn subject(m:Map<String,Array<i64>>){let a=work(m);let b=work(m);let c=work(m);}",
+        ),
+        (
+            "parent_io",
+            "fn work(x:i64)->i64{return x+1;} fn subject(){let a=work(1);println(1);let b=work(2);println(2);let c=work(3);}",
+        ),
+        (
+            "argument_panic",
+            "fn work(x:i64)->i64{return x;} fn subject(x:i64){let a=work(x+1);let b=work(x+2);let c=work(x+3);}",
+        ),
+    ] {
+        let source = format!(
+            "import std::collections::Map; import std::collections::Array; {source} fn main(){{}}"
+        );
+        let report = Fixture::new(&source).report("subject");
+        assert!(
+            report
+                .extended
+                .as_ref()
+                .unwrap()
+                .opportunities
+                .iter()
+                .all(|p| p.rewrite_safety != Proof::Proven),
+            "{label}: {report:#?}"
+        );
+        assert!(
+            groups(&report)
+                .iter()
+                .all(|g| g.rewrite_safety != Proof::Proven),
+            "{label}: {report:#?}"
+        );
+    }
+}
+
+#[test]
+fn parallel_ordered_frozen_group_repro() {
+    let report =
+        Fixture::new(include_str!("../../../example/parallel_frozen_counts.wi")).report("report");
+    assert!(
+        groups(&report)
+            .iter()
+            .any(|g| g.operations.len() == 3 && g.rewrite_safety == Proof::Proven),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn parallel_ordered_group_prepares_source_order_joins() {
+    let fixture = Fixture::new(include_str!("../../../example/parallel_frozen_counts.wi"));
+    let mut session = fixture.session();
+    let snapshot = session.snapshot().clone();
+    let inputs = session.parallel.as_mut().unwrap();
+    let suggestions = suggest::query(&snapshot, inputs, None).unwrap();
+    let candidate = suggestions
+        .candidates
+        .iter()
+        .find(|c| c.kind == "overlap_call_group" && c.spans.len() == 3)
+        .expect("three-call edit");
+    let request = suggest::prepare_request(
+        &snapshot,
+        inputs,
+        std::slice::from_ref(&candidate.id),
+        &snapshot.revision,
+    )
+    .unwrap();
+    assert_eq!(request.operations.len(), 1);
+    let crate::ai::edit::Operation::ReplaceBody { body, .. } = &request.operations[0] else {
+        panic!("body replacement");
+    };
+    assert_eq!(body.matches(" = spawn ").count(), 3);
+    assert_eq!(body.matches(".join()").count(), 3);
+    assert!(body.rfind(" = spawn ").unwrap() < body.find(".join()").unwrap());
+    let handles: Vec<_> = body
+        .lines()
+        .filter_map(|line| {
+            let (binding, _) = line.split_once(" = spawn ")?;
+            Some(binding.trim().strip_prefix("let ").unwrap().to_owned())
+        })
+        .collect();
+    let join_positions: Vec<_> = handles
+        .iter()
+        .map(|handle| body.find(&format!("{handle}.join()")).unwrap())
+        .collect();
+    assert!(
+        join_positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "{body}"
+    );
+}
+
+#[test]
+fn parallel_private_storage_late_escape_invalidates_earlier_accesses() {
+    for scoped in [false, true] {
+        for alias in [false, true] {
+            for helper in [false, true] {
+                let access = if helper { "read(m)" } else { "m.len()" };
+                let escaped = if alias {
+                    "let alias=m; let capture=|| alias.len();"
+                } else {
+                    "let capture=|| m.len();"
+                };
+                let body = format!(
+                    "let m=Map<String,i64>::new();let a={access};let b={access};let c={access};{escaped}"
+                );
+                let body = if scoped {
+                    format!("if true {{{body}}}")
+                } else {
+                    body
+                };
+                let source = format!(
+                    "import std::collections::Map; fn read(m:Map<String,i64>)->i64{{return m.len();}} fn subject(){{{body}}} fn main(){{}}"
+                );
+                capture::PRIVATE_ROOT_FINALIZATIONS.with(|v| v.borrow_mut().clear());
+                let fixture = Fixture::new(&source);
+                let session = fixture.session();
+                let inputs = session.parallel.as_ref().unwrap();
+                let starts: Vec<_> = ["let a=", "let b=", "let c="]
+                    .iter()
+                    .map(|text| source.find(text).unwrap())
+                    .collect();
+                let mut invalidated = std::collections::HashSet::new();
+                for op in inputs
+                    .bodies
+                    .values()
+                    .flat_map(|body| &body.operations)
+                    .chain(
+                        inputs
+                            .scopes
+                            .values()
+                            .flatten()
+                            .flat_map(|scope| &scope.body.operations),
+                    )
+                {
+                    if starts.contains(&op.value.location.start) {
+                        assert!(
+                            op.value
+                                .reasons
+                                .iter()
+                                .any(|r| r.code == "ownership.capture")
+                        );
+                        if helper {
+                            assert!(
+                                op.calls
+                                    .iter()
+                                    .any(|call| call.arguments.contains(&regions::Root::Unknown))
+                            );
+                        } else {
+                            assert!(op.regions.reads.contains_key(&regions::Root::Unknown));
+                        }
+                        invalidated.insert(op.value.location.start);
+                    }
+                }
+                assert_eq!(
+                    invalidated.len(),
+                    3,
+                    "scoped={scoped} alias={alias} helper={helper}"
+                );
+                let report = fixture.report("subject");
+                assert!(capture::PRIVATE_ROOT_FINALIZATIONS.with(|v| {
+                    v.borrow()
+                        .iter()
+                        .any(|(_, escaped, entries)| *escaped > 0 && *entries >= 3)
+                }));
+                assert!(
+                    report
+                        .extended
+                        .as_ref()
+                        .unwrap()
+                        .opportunities
+                        .iter()
+                        .all(|p| p.rewrite_safety != Proof::Proven),
+                    "scoped={scoped} alias={alias} helper={helper}: {report:#?}"
+                );
+                assert!(
+                    groups(&report)
+                        .iter()
+                        .all(|g| g.rewrite_safety != Proof::Proven)
+                );
+                for scope in &report.extended.as_ref().unwrap().scopes {
+                    for segment in &scope.segments {
+                        if let Segment::Region { groups, .. } = segment {
+                            assert!(groups.iter().all(|g| g.rewrite_safety != Proof::Proven));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn parallel_private_storage_root_count_boundary() {
+    for escape in [false, true] {
+        for n in [8, 32, 128, 254, 255, 256, 257] {
+            let roots = (0..n)
+                .map(|i| format!("let m{i}=Map<String,i64>::new();let v{i}=m{i}.len();"))
+                .collect::<String>();
+            let captured = if escape {
+                format!(
+                    "let capture=|| {};",
+                    (0..n)
+                        .map(|i| format!("m{i}.len()"))
+                        .collect::<Vec<_>>()
+                        .join("+")
+                )
+            } else {
+                String::new()
+            };
+            let source = format!(
+                "import std::collections::Map; fn subject(){{{roots}let a=m0.len();let b=m0.len();let c=m0.len();{captured}}} fn main(){{}}"
+            );
+            capture::PRIVATE_ROOT_FINALIZATIONS.with(|v| v.borrow_mut().clear());
+            let report = Fixture::new(&source).report("subject");
+            let counts = capture::PRIVATE_ROOT_FINALIZATIONS
+                .with(|v| *v.borrow().iter().max_by_key(|x| x.0).unwrap());
+            assert!(counts.0 >= n && counts.0 <= n + 1, "{counts:?}");
+            assert_eq!(counts.1, if escape { n } else { 0 });
+            assert!(counts.2 >= n + 3 && counts.2 <= 4 * n + 16, "{counts:?}");
+            let expected = !escape && n <= 256;
+            assert_eq!(
+                report
+                    .extended
+                    .as_ref()
+                    .unwrap()
+                    .opportunities
+                    .iter()
+                    .any(|p| p.rewrite_safety == Proof::Proven),
+                expected,
+                "n={n} escape={escape}: {report:#?}"
+            );
+            assert!(report.budget.work.region_access_visits <= 16 * n + 64);
+            println!(
+                "private roots n={n} escape={escape} retained={} escaped={} entries={} visits={}",
+                counts.0, counts.1, counts.2, report.budget.work.region_access_visits
+            );
         }
     }
 }

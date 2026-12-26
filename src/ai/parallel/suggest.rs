@@ -281,10 +281,8 @@ pub fn query(
     let mut complete = true;
     let mut work = inputs.work.clone();
     let names = &inputs.names;
-    let functions = selected_bodies(inputs, selected);
-    for (function, body) in functions {
-        let module = module_identity(&body.location.path, snapshot, inputs)?;
-        let body_identity = crate::ai::hash_serialized(&(&identity, module, body.location.start))?;
+    for (function, body) in selected_bodies(inputs, selected) {
+        let body_identity = body_identity(&identity, body, snapshot, inputs)?;
         complete &= !body.exhausted;
         let region_footprints: Vec<_> = body
             .operations
@@ -292,6 +290,7 @@ pub fn query(
             .map(|op| regions::resolve(op, &inputs.summaries, &mut work))
             .collect();
         let operations = resolve_operations(body, &inputs.summaries, &mut work);
+        let candidate_start = candidates.len();
         let mut cleanup = None;
         let mut escaped = HashSet::new();
         for (index, pair) in body.operations.windows(2).enumerate() {
@@ -398,7 +397,7 @@ pub fn query(
             let external_io = external_review(&mut reasons, &ops[0].location);
             let independence = dependency_proof(&reasons);
             let (eligibility, obligations) = obligations(reasons, ops);
-            let (estimated_work, profitability) = estimate_pair(inputs, function, pair);
+            let (estimated_work, profitability) = estimate_work(inputs, function, pair.iter());
             candidates.push(Candidate {
                 id: crate::ai::hash(format!(
                     "{body_identity}:calls:{}:{}",
@@ -427,6 +426,15 @@ pub fn query(
                 profile: None,
             });
         }
+        group_candidates(
+            &body_identity,
+            inputs,
+            function,
+            body,
+            &mut candidates,
+            candidate_start,
+            &mut work,
+        );
         for site in &body.maps {
             candidates.push(map_candidate(
                 &body_identity,
@@ -473,35 +481,126 @@ pub fn query(
     })
 }
 
-fn estimate_pair(
+fn body_identity(
+    identity: &str,
+    body: &capture::Body,
+    snapshot: &Snapshot,
+    inputs: &Inputs,
+) -> Result<String> {
+    let module = module_identity(&body.location.path, snapshot, inputs)?;
+    crate::ai::hash_serialized(&(identity, module, body.location.start))
+}
+
+fn group_candidates(
+    body_identity: &str,
     inputs: &Inputs,
     function: &str,
-    pair: &[capture::RawOperation],
-) -> (Option<usize>, &'static str) {
-    let task_costs = [&pair[0], &pair[1]].map(|op| {
-        // Literal/immutable argument specialization is shared by both
-        // commands. Unknown specialized control must stay unknown.
-        inputs
-            .costs
-            .sites
-            .get(function)
-            .and_then(|sites| sites.get(&op.value.location.start))
-            .copied()
-            .unwrap_or_else(|| {
-                op.calls
+    body: &capture::Body,
+    candidates: &mut Vec<Candidate>,
+    candidate_start: usize,
+    work: &mut Work,
+) {
+    let names = &inputs.names;
+    let proven: HashSet<_> = candidates[candidate_start..]
+        .iter()
+        .filter(|c| c.edit_available && c.spans.len() == 2)
+        .map(|c| (c.spans[0].start, c.spans[1].start))
+        .collect();
+    if proven.len() >= 2 {
+        let mut report = graph::report(body, &inputs.summaries, work.clone());
+        *work = report.budget.work.clone();
+        contracts::apply(&mut report, inputs.restrictions.get(function));
+        graph::project_joined_groups(report.segments.iter_mut(), &proven);
+        let raw: HashMap<_, _> = body
+            .operations
+            .iter()
+            .map(|op| (op.value.id.as_str(), op))
+            .collect();
+        for segment in &report.segments {
+            let Segment::Region { groups, .. } = segment else {
+                continue;
+            };
+            for group in groups
+                .iter()
+                .filter(|g| g.operations.len() > 2 && g.rewrite_safety == Proof::Proven)
+            {
+                let members: Vec<_> = group.operations.iter().map(|id| raw[id.as_str()]).collect();
+                let Some(sites) = members
                     .iter()
-                    .filter(|c| c.task_body)
-                    .try_fold(0usize, |n, call| {
-                        Some(n.saturating_add(inputs.summaries.get(&call.target)?.cost?))
-                    })
-            })
-    });
+                    .map(|op| op.rewrite.clone())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                // Only groups proved by every adjacent boundary use this edit.
+                if !members.windows(2).all(|p| {
+                    proven.contains(&(p[0].value.location.start, p[1].value.location.start))
+                }) {
+                    continue;
+                }
+                let (estimated_work, profitability) =
+                    estimate_work(inputs, function, members.iter().copied());
+                candidates.push(Candidate {
+                    id: crate::ai::hash(format!(
+                        "{body_identity}:group:{}:{}",
+                        sites[0].expression.start,
+                        sites.last().expect("nonempty checked group").expression.end
+                    )),
+                    function: function.to_owned(),
+                    selector: names
+                        .get(function)
+                        .map_or(function, String::as_str)
+                        .to_owned(),
+                    kind: "overlap_call_group",
+                    eligibility: Eligibility::Eligible,
+                    independence: Proof::Proven,
+                    estimated_work,
+                    profitability,
+                    spans: members.iter().map(|op| op.value.location.clone()).collect(),
+                    obligations: Vec::new(),
+                    edit_available: true,
+                    sites,
+                    map: None,
+                    profile: None,
+                });
+            }
+        }
+    }
+}
+
+fn estimate_work<'a>(
+    inputs: &Inputs,
+    function: &str,
+    operations: impl Iterator<Item = &'a capture::RawOperation>,
+) -> (Option<usize>, &'static str) {
+    let task_costs: Vec<_> = operations
+        .map(|op| {
+            // Literal/immutable argument specialization is shared by both
+            // commands. Unknown specialized control must stay unknown.
+            inputs
+                .costs
+                .sites
+                .get(function)
+                .and_then(|sites| sites.get(&op.value.location.start))
+                .copied()
+                .unwrap_or_else(|| {
+                    op.calls
+                        .iter()
+                        .filter(|c| c.task_body)
+                        .try_fold(0usize, |n, call| {
+                            Some(n.saturating_add(inputs.summaries.get(&call.target)?.cost?))
+                        })
+                })
+        })
+        .collect();
     let estimated_work = task_costs
         .iter()
         .try_fold(0usize, |n, cost| Some(n.saturating_add((*cost)?)));
     // Only work actually moved into BOTH tasks can hide scheduling cost.
     // Large argument evaluation or one heavy child cannot justify overlap.
-    let overlap_work = task_costs[0].zip(task_costs[1]).map(|(a, b)| a.min(b));
+    let overlap_work = task_costs
+        .iter()
+        .try_fold(usize::MAX, |n, cost| Some(n.min((*cost)?)));
     let profitability = match estimated_work {
         Some(0..=32) => "LIKELY_NOT_BENEFICIAL",
         Some(256..) if overlap_work.is_some_and(|n| n >= 128) => "LIKELY_BENEFICIAL",

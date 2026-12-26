@@ -1,0 +1,28 @@
+import std::collections::Array;
+import std::collections::Map;
+fn bump(m: Map<String, i64>, k: String) {
+    if m.contains(k) { m.insert(k, m.get(k).unwrap() + 1); }
+    else { m.insert(k, 1); }
+}
+fn by_status(lines: Array<String>) -> i64 {
+    let mut m = Map<String, i64>::new();
+    for i in 0..lines.len() { let parts = lines[i].split(" "); bump(m, parts[1]); }
+    return m.len();
+}
+fn by_path(lines: Array<String>) -> i64 {
+    let mut m = Map<String, i64>::new();
+    for i in 0..lines.len() { let parts = lines[i].split(" "); bump(m, parts[0]); }
+    return m.len();
+}
+fn total_ms(lines: Array<String>) -> i64 {
+    let mut t = 0;
+    for i in 0..lines.len() { let parts = lines[i].split(" "); t = t + parts[2].len(); }
+    return t;
+}
+fn report(lines: Array<String>) {
+    let s = by_status(lines);
+    let p = by_path(lines);
+    let t = total_ms(lines);
+    println(s); println(p); println(t);
+}
+fn main() { let lines = ["/ 200 3", "/a 404 5"]; report(lines); }

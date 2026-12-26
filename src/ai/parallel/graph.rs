@@ -352,8 +352,7 @@ fn finish_regions(
         // Read-only array capabilities admit the same ordered-panic observation
         // as pure values. Caller-region checks still reject mutable provenance;
         // generated shared-loan cleanup discharges readers on every exit.
-        summary.pure |= bodies[name].read_array_parameters
-            && summary.complete
+        summary.pure |= summary.complete
             && summary.nonretaining
             && footprint.writes.is_empty()
             && footprint.reads.keys().all(|root| {
@@ -964,8 +963,8 @@ pub(super) fn report(body: &Body, summaries: &HashMap<String, Summary>, mut work
     }
 }
 
-/// Project concrete adjacent-pair proofs into matching graph groups. Larger
-/// groups retain their original schedule obligations. Each group and edge is
+/// Project concrete adjacent-pair proofs into contiguous graph groups.
+/// Noncontiguous groups retain their schedule obligations. Each group and edge is
 /// visited once; candidate lookup does not rescan the function.
 pub(super) fn apply_joined_opportunities(report: &mut Report, extended: &mut extended::Extended) {
     let proven: HashSet<_> = extended
@@ -977,12 +976,22 @@ pub(super) fn apply_joined_opportunities(report: &mut Report, extended: &mut ext
     if proven.is_empty() {
         return;
     }
-    for segment in report.segments.iter_mut().chain(
-        extended
-            .scopes
-            .iter_mut()
-            .flat_map(|scope| &mut scope.segments),
-    ) {
+    project_joined_groups(
+        report.segments.iter_mut().chain(
+            extended
+                .scopes
+                .iter_mut()
+                .flat_map(|scope| &mut scope.segments),
+        ),
+        &proven,
+    );
+}
+
+pub(super) fn project_joined_groups<'a>(
+    segments: impl Iterator<Item = &'a mut Segment>,
+    proven: &HashSet<(usize, usize)>,
+) {
+    for segment in segments {
         let Segment::Region {
             operations,
             groups,
@@ -992,28 +1001,43 @@ pub(super) fn apply_joined_opportunities(report: &mut Report, extended: &mut ext
         else {
             continue;
         };
-        let by_id: HashMap<_, _> = operations.iter().map(|op| (op.id.as_str(), op)).collect();
+        let by_id: HashMap<_, _> = operations
+            .iter()
+            .enumerate()
+            .map(|(index, op)| (op.id.as_str(), (index, op)))
+            .collect();
         let mut joins = HashMap::new();
         for group in groups {
-            if group.operations.len() != 2 {
+            if group.operations.len() < 2 {
                 continue;
             }
-            let left = by_id[group.operations[0].as_str()];
-            let right = by_id[group.operations[1].as_str()];
-            if !proven.contains(&(left.location.start, right.location.start)) {
+            // A contiguous run uses the same checked pair policy at every
+            // boundary. The graph independently proves all-member data
+            // independence; no intervening parent operation may be crossed.
+            let members: Vec<_> = group
+                .operations
+                .iter()
+                .map(|id| by_id[id.as_str()])
+                .collect();
+            if !members.windows(2).all(|pair| {
+                pair[0].0 + 1 == pair[1].0
+                    && proven.contains(&(pair[0].1.location.start, pair[1].1.location.start))
+                    && pair[0].1.execution.is_some()
+                    && pair[1].1.execution.is_some()
+            }) {
                 continue;
             }
-            let (Some(a), Some(b)) = (&left.execution, &right.execution) else {
-                continue;
-            };
             group.rewrite_safety = Proof::Proven;
             group.recommendation = "consider_spawn_join";
             group.reasons.clear();
             group.complete = true;
-            group
-                .requires
-                .retain(|id| id != &left.id && id != &right.id);
-            joins.insert((a.join.as_str(), b.arguments.as_str()), b.join.as_str());
+            let member_ids: HashSet<_> = group.operations.iter().collect();
+            group.requires.retain(|id| !member_ids.contains(id));
+            for pair in members.windows(2) {
+                let a = pair[0].1.execution.as_ref().expect("checked execution");
+                let b = pair[1].1.execution.as_ref().expect("checked execution");
+                joins.insert((a.join.as_str(), b.arguments.as_str()), b.join.as_str());
+            }
         }
         for edge in event_dependencies {
             if edge.reason.code == "evaluation.order"

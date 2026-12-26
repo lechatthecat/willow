@@ -43,6 +43,8 @@ pub(super) fn immutable_value(ty: &Type, types: &HashMap<Type, bool>) -> bool {
 #[derive(Debug, Clone)]
 pub(super) struct Checked {
     pub pure: bool,
+    pub adt_calls: Arc<crate::id_collections::IdMap<ExprId, bool>>,
+    pub fresh_storage_calls: Arc<crate::id_collections::IdSet<ExprId>>,
     pub nonretaining: bool,
     pub loan_types: Arc<HashSet<Type>>,
     /// Proven fresh allocation types; the value records an explicit initializer.
@@ -408,6 +410,64 @@ fn io_calls(
         .collect()
 }
 
+fn checked_adt_calls(
+    declarations: &crate::compiler_db::CheckedUnit,
+) -> Arc<crate::id_collections::IdMap<ExprId, bool>> {
+    Arc::new(
+        declarations
+            .expr_types
+            .keys()
+            .filter_map(|id| match declarations.builtin_calls.checked(id) {
+                Some(crate::semantic::intrinsics::BuiltinMethod::Adt(method)) => {
+                    Some((*id, method.can_panic()))
+                }
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+fn checked_fresh_storage_calls(
+    declarations: &crate::compiler_db::CheckedUnit,
+    immutable: &purity::Immutable,
+) -> Arc<crate::id_collections::IdSet<ExprId>> {
+    Arc::new(
+        declarations
+            .analysis_calls
+            .iter()
+            .filter_map(|(id, target)| {
+                let target = target.as_ref()?;
+                let owner = target.owner().filter(|_| target.namespace().is_none())?;
+                if declarations.symbols.lookup_class(owner.as_ref()).is_some() {
+                    return None;
+                }
+                let constructor =
+                    crate::semantic::builtin_constructors::BuiltinConstructor::resolve(
+                        &owner.to_string(),
+                        target.name().as_ref(),
+                    )?;
+                if constructor != crate::semantic::builtin_constructors::BuiltinConstructor::Map {
+                    return None;
+                }
+                let Type::Generic(_, args) = declarations.expr_types.get(id)? else {
+                    return None;
+                };
+                (args.len() == 2 && args.iter().all(|ty| immutable_value(ty, &immutable.values)))
+                    .then_some(*id)
+            })
+            .collect(),
+    )
+}
+
+fn snapshot_bodies(snapshot: &Snapshot) -> HashMap<BodyId, &crate::ai::Function> {
+    let bodies: HashMap<_, _> = snapshot
+        .functions
+        .iter()
+        .filter_map(|f| Some((f.body_id?, f)))
+        .collect();
+    bodies
+}
+
 pub(super) fn capture(
     frontend: &Frontend,
     snapshot: &Snapshot,
@@ -418,11 +478,7 @@ pub(super) fn capture(
         .artifacts
         .as_ref()
         .context("checked query artifacts unavailable")?;
-    let bodies: HashMap<_, _> = snapshot
-        .functions
-        .iter()
-        .filter_map(|f| Some((f.body_id?, f)))
-        .collect();
+    let bodies = snapshot_bodies(snapshot);
     let result_types = result_types(snapshot);
     let purity = frontend.db.effects.purity_facts.borrow();
     let proofs = frontend.db.effects.proofs.borrow();
@@ -492,6 +548,7 @@ pub(super) fn capture(
             &mut finite_intrinsics,
         );
         let io_calls = Arc::new(io_calls(&declarations));
+        let adt_calls = checked_adt_calls(&declarations);
         visit_return_types(&program, |ty| {
             purity::immutable_type(&declarations.symbols, ty, &mut immutable);
         });
@@ -499,6 +556,7 @@ pub(super) fn capture(
             region_types(&declarations.symbols, &mut immutable, |name| {
                 constructor_nonretaining(frontend, &retention, unit, name)
             });
+        let fresh_storage_calls = checked_fresh_storage_calls(&declarations, &immutable);
         let immutable = Arc::new(immutable.values);
         let mut add = |id: FunctionId,
                        body_id: BodyId,
@@ -543,6 +601,8 @@ pub(super) fn capture(
                 function.id.clone(),
                 Checked {
                     pure,
+                    adt_calls: Arc::clone(&adt_calls),
+                    fresh_storage_calls: Arc::clone(&fresh_storage_calls),
                     nonretaining: retention
                         .get(&unit)
                         .and_then(|m| m.get(&id))
@@ -685,6 +745,8 @@ fn finish_facts(
                 function.id.clone(),
                 Checked {
                     pure: false,
+                    adt_calls: Default::default(),
+                    fresh_storage_calls: Default::default(),
                     nonretaining: false,
                     loan_types: Default::default(),
                     fresh_types: Default::default(),

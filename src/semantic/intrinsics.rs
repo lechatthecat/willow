@@ -1363,7 +1363,7 @@ impl AdtMethod {
             Self::Map | Self::MapErr | Self::AndThen | Self::OrElse
         )
     }
-    fn can_panic(self) -> bool {
+    pub(crate) fn can_panic(self) -> bool {
         matches!(self, Self::Expect | Self::Unwrap | Self::UnwrapErr)
     }
     pub(crate) fn target(self) -> Option<FunctionId> {
