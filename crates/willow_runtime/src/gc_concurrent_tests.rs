@@ -7505,3 +7505,132 @@ fn reference_array_growth_during_marking_preserves_copied_edges() {
     // or subsequent access relies on the discarded heap.
     unsafe { reset_internal_for_test() };
 }
+
+#[test]
+fn bulk_array_copy_active_marking_retains_children_and_counts_once() {
+    use crate::array::{
+        willow_array_copy, willow_array_get, willow_array_new, willow_array_push, willow_array_set,
+    };
+    let _guard = isolated_runtime();
+    for len in [1, 65, 800, 4096] {
+        // SAFETY: Isolated heap with no live allocations crossing reset.
+        unsafe { reset_internal_for_test() };
+        // SAFETY: Scalar leaf allocation has no traced words.
+        let child = unsafe { willow_alloc_with_layout(GcObjectKind::Enum, 0, 8, 0) };
+        let mut retained = None;
+        assert_satb_mutation_retains(child, || {
+            // SAFETY: Rooted arrays and valid child references; no raw pointer crosses a safepoint.
+            unsafe {
+                let source = GcRootHandle::new(willow_array_new(0, 1));
+                for _ in 0..len {
+                    willow_array_push(source.load(), child as i64);
+                }
+                let before = runtime().write_barrier_calls.load(Ordering::Relaxed);
+                let copy = GcRootHandle::new(willow_array_copy(source.load()));
+                let calls = runtime().write_barrier_calls.load(Ordering::Relaxed) - before;
+                // Handle publication, bulk recording and temporary-root retirement are constant.
+                assert_eq!(calls, 4);
+                willow_array_set(source.load(), 0, 0);
+                for index in 0..len {
+                    assert_eq!(willow_array_get(copy.load(), index), child as i64);
+                }
+                drop(source);
+                assert_eq!(willow_array_get(copy.load(), len - 1), child as i64);
+                retained = Some(copy);
+            }
+        });
+        let copy = retained.expect("copy retained through marking");
+        // SAFETY: Retained handle owns the copied live reference buffer.
+        assert_eq!(
+            // SAFETY: The retained copy contains this initialized slot.
+            unsafe { willow_array_get(copy.load(), len - 1) },
+            child as i64
+        );
+    }
+}
+
+#[test]
+fn bulk_array_copy_graph_scaling() {
+    use crate::array::{willow_array_copy, willow_array_get, willow_array_set};
+    let _guard = isolated_runtime();
+    for shape in ["depth", "fanout"] {
+        for size in [1usize, 16, 256, 4096] {
+            if let Ok(selected) = std::env::var("WILLOW_COPY_GRAPH_CASE")
+                && selected != format!("{shape}:{size}")
+            {
+                continue;
+            }
+            // SAFETY: This isolated fixture retains no objects across resets.
+            unsafe { reset_internal_for_test() };
+            let width = if shape == "depth" { 1 } else { size };
+            let source = GcRootHandle::new(crate::array::new_old_array(width as i64, 1));
+            let mut previous = std::ptr::null_mut();
+            for index in 0..size {
+                // SAFETY: One initialized word, traced only for chain nodes.
+                let node = unsafe {
+                    willow_alloc_with_layout(GcObjectKind::Enum, 0, 8, u64::from(shape == "depth"))
+                };
+                // SAFETY: Fresh word is null; barrier precedes reference publication.
+                unsafe {
+                    if shape == "depth" {
+                        write_barrier_object_owner(
+                            node,
+                            std::ptr::null_mut(),
+                            previous,
+                            GcStoreDestination::ContainerInternal as i64,
+                        );
+                        store_gc_reference(node.cast(), previous);
+                        willow_array_set(source.load(), 0, node as i64);
+                    } else {
+                        node.cast::<usize>().write(index);
+                        willow_array_set(source.load(), index as i64, node as i64);
+                    }
+                }
+                previous = node;
+            }
+            let before_bytes = willow_gc_allocated_bytes();
+            let before_calls = runtime().write_barrier_calls.load(Ordering::Relaxed);
+            let before_owners = runtime().heap.lock().unwrap().remembered_set.len();
+            // SAFETY: Rooted immutable source with initialized slots.
+            let copy = GcRootHandle::new(unsafe { willow_array_copy(source.load()) });
+            let calls = runtime().write_barrier_calls.load(Ordering::Relaxed) - before_calls;
+            let owners = runtime().heap.lock().unwrap().remembered_set.len() - before_owners;
+            let copy_bytes = willow_gc_allocated_bytes() - before_bytes;
+            assert_eq!(calls, 1);
+            assert_eq!(owners, 1);
+            assert!(copy_bytes > 0 && copy_bytes <= (width * 8 + 256) as i64);
+            drop(source);
+            willow_gc_minor_collect();
+            willow_gc_collect();
+            let retained = willow_gc_allocated_bytes();
+            assert!(retained > 0 && retained <= (size * 128 + width * 8 + 256) as i64);
+            let mut visits = 0;
+            // SAFETY: The copy roots every reachable node; traversal performs no allocation.
+            unsafe {
+                if shape == "depth" {
+                    let mut node = willow_array_get(copy.load(), 0) as *mut u8;
+                    while !node.is_null() {
+                        visits += 1;
+                        assert!(visits <= size);
+                        node = load_gc_reference(node.cast());
+                    }
+                } else {
+                    let mut distinct = std::collections::HashSet::new();
+                    for index in 0..size {
+                        let node = willow_array_get(copy.load(), index as i64) as *mut usize;
+                        assert!(distinct.insert(node as usize));
+                        assert_eq!(node.read(), index);
+                        visits += 1;
+                    }
+                }
+            }
+            assert_eq!(visits, size);
+            drop(copy);
+            willow_gc_collect();
+            assert_eq!(willow_gc_allocated_bytes(), 0);
+            println!(
+                "graph shape={shape} size={size} slots={width} visits={visits} barriers={calls} owners={owners} copy_bytes={copy_bytes} retained_bytes={retained} released_bytes=0"
+            );
+        }
+    }
+}

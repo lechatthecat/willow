@@ -385,6 +385,10 @@ fn raise_negative_length(len: i64) -> *mut u8 {
 /// Allocate an array in the old generation. Runtime-internal callers use this:
 /// it never moves root-slot referents, so their raw managed pointers stay valid.
 pub(crate) fn new_old_array(len: i64, elem_is_ref: i64) -> *mut u8 {
+    new_old_array_with_prefix(len, elem_is_ref, len)
+}
+
+fn new_old_array_with_prefix(len: i64, elem_is_ref: i64, prefix: i64) -> *mut u8 {
     if len < 0 {
         return raise_negative_length(len);
     }
@@ -412,7 +416,7 @@ pub(crate) fn new_old_array(len: i64, elem_is_ref: i64) -> *mut u8 {
     let handle = handle_root.load();
     // SAFETY: Both fresh allocations are word-aligned and sized for the handle and the requested
     // buffer capacity.
-    unsafe { init_array(handle, buffer, len, elem_is_ref) };
+    unsafe { init_array_with_prefix(handle, buffer, len, elem_is_ref, prefix) };
     handle
 }
 
@@ -465,10 +469,21 @@ pub(crate) fn from_native_bytes(bytes: &[u8]) -> *mut u8 {
 /// # Safety
 /// `handle` and `buffer` are fresh allocations with `len` buffer slots.
 unsafe fn init_array(handle: *mut u8, buffer: *mut u8, len: i64, elem_is_ref: i64) {
+    // SAFETY: Forward the fresh allocation contract and fully initialized zero prefix.
+    unsafe { init_array_with_prefix(handle, buffer, len, elem_is_ref, len) };
+}
+
+unsafe fn init_array_with_prefix(
+    handle: *mut u8,
+    buffer: *mut u8,
+    len: i64,
+    elem_is_ref: i64,
+    prefix: i64,
+) {
     // SAFETY: Both fresh allocations are word-aligned and sized for the handle and the requested
     // buffer capacity.
     unsafe {
-        set_buffer_len(buffer, len);
+        set_buffer_len(buffer, prefix);
         set_handle_word(handle, H_LEN, len);
         set_handle_word(handle, H_CAP, len);
         set_handle_word(handle, H_IS_REF, elem_is_ref & !PAIR_STORAGE_EXPOSED);
@@ -503,19 +518,26 @@ pub unsafe extern "C" fn willow_array_copy(arr: *mut u8) -> *mut u8 {
     // SAFETY: The live handle owns its buffer and the ABI fixes these word offsets.
     let is_ref = unsafe { handle_word(arr, H_IS_REF) };
     let arr = crate::gc::GcRootHandle::new(arr);
-    let copy = new_old_array(len, is_ref);
+    let copy = new_old_array_with_prefix(len, is_ref, 0);
     if copy.is_null() {
         return copy;
     }
-    let copy = crate::gc::GcRootHandle::new(copy);
-    let mut i = 0;
-    while i < len {
-        // SAFETY: Both handles come from the source contract and the fresh copy of the same
-        // layout; each root is reloaded for this in-bounds transfer.
-        unsafe { willow_array_set(copy.load(), i, willow_array_get(arr.load(), i)) };
-        i += 1;
+    // SAFETY: Allocation is complete; no operation below safepoints. The source remains
+    // rooted and immutable, and the destination prefix has never exposed its slots.
+    unsafe {
+        let source = handle_buffer(arr.load());
+        let destination = handle_buffer(copy);
+        std::ptr::copy_nonoverlapping(
+            element_slot(source, 0, is_ref),
+            element_slot(destination, 0, is_ref),
+            len as usize * element_width(is_ref),
+        );
+        set_buffer_len(destination, len);
+        if is_reference(is_ref) && len != 0 {
+            crate::gc::record_array_copy(destination, source);
+        }
     }
-    copy.load()
+    copy
 }
 
 /// Freeze an array whose element words point to scalar or interface pair boxes. Copy the boxes too: mutable element references must not
@@ -1273,6 +1295,79 @@ mod tests {
         isolated_runtime, willow_gc_collect, willow_gc_init, willow_pop_roots, willow_push_root,
     };
     use crate::string::{willow_string_as_str, willow_string_from_str};
+
+    #[test]
+    fn bulk_copy_reference_matrix_survives_source_removal() {
+        let _guard = isolated_runtime();
+        // SAFETY: Isolated heap; handles retain managed values across allocation and GC.
+        unsafe {
+            willow_gc_init();
+            for len in [0, 1, 63, 64, 65, 800, 4096] {
+                let source = crate::gc::GcRootHandle::new(willow_array_new(len, 1));
+                let leaf = crate::gc::GcRootHandle::new(willow_array_new(1, 0));
+                willow_array_set(leaf.load(), 0, 42);
+                for index in 0..len {
+                    willow_array_set(
+                        source.load(),
+                        index,
+                        if index % 2 == 0 {
+                            leaf.load() as i64
+                        } else {
+                            0
+                        },
+                    );
+                }
+                let copy = crate::gc::GcRootHandle::new(willow_array_copy(source.load()));
+                drop(source);
+                drop(leaf);
+                crate::gc::willow_gc_minor_collect();
+                willow_gc_collect();
+                assert_eq!(array_len(copy.load()), len);
+                for index in 0..len {
+                    let value = willow_array_get(copy.load(), index);
+                    if index % 2 == 0 {
+                        assert_eq!(willow_array_get(value as *mut u8, 0), 42);
+                    } else {
+                        assert_eq!(value, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_copy_width_length_and_independence_matrix() {
+        let _guard = isolated_runtime();
+        // SAFETY: Isolated heap; roots retain all arrays across allocation and collection.
+        unsafe {
+            willow_gc_init();
+            for width in [1, 2, 4, 8] {
+                for len in [0, 1, 63, 64, 65, 800, 4096] {
+                    let flags = willow_abi::array_layout::storage_flags(width, false);
+                    let source = crate::gc::GcRootHandle::new(willow_array_new(len, flags));
+                    for i in 0..len {
+                        willow_array_set(source.load(), i, i.wrapping_mul(173) ^ -1);
+                    }
+                    let copy = crate::gc::GcRootHandle::new(willow_array_copy(source.load()));
+                    assert_ne!(handle_buffer(source.load()), handle_buffer(copy.load()));
+                    assert_eq!(array_len(copy.load()), len);
+                    for i in 0..len {
+                        assert_eq!(
+                            willow_array_get(copy.load(), i),
+                            willow_array_get(source.load(), i)
+                        );
+                    }
+                    if len != 0 {
+                        let saved = willow_array_get(copy.load(), 0);
+                        willow_array_set(source.load(), 0, 0);
+                        assert_eq!(willow_array_get(copy.load(), 0), saved);
+                    }
+                    willow_gc_collect();
+                    assert_eq!(array_len(copy.load()), len);
+                }
+            }
+        }
+    }
 
     #[test]
     fn array_width_collection_display_and_snapshot_layout() {

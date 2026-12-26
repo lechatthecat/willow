@@ -1468,3 +1468,22 @@ mod barrier_call_counter_tests {
         assert!(recorded_card_cache_hit(owner, 10).is_none());
     }
 }
+
+/// Record initialization of a fresh old reference buffer in one operation.
+///
+/// # Safety
+/// Both arguments are live reference buffers. The destination's initialized prefix
+/// was Release-published after a non-safepoint copy from the immutable source.
+/// Source construction and mutation must use the normal insertion/SATB barriers.
+/// Neither buffer may become unreachable or move before this call returns.
+pub(crate) unsafe fn record_array_copy(destination: *mut u8, source: *mut u8) {
+    let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
+    count_barrier_call(runtime());
+    remember_owner(&mut state, destination as usize);
+    if let Some(cycle) = &state.concurrent_cycle {
+        // Normal enqueue handles late/unindexed sources. An already marked source's
+        // children are protected by its original scan and subsequent insertion barriers;
+        // growth retains inherited edges through the old-buffer SATB barrier.
+        cycle.enqueue(source);
+    }
+}
