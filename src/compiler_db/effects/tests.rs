@@ -2155,3 +2155,64 @@ fn proven_wait_witness_precedes_conservative_owner_without_losing_bound() {
         assert_eq!(summary.witness(RuntimeEffects::MAY_BLOCK), Some(&proven));
     }
 }
+
+#[test]
+fn parameterized_mixed_import_revisions_match_cold_and_isolate_candidates() {
+    use crate::diagnostics::ErrorCode;
+    use crate::semantic::param_effects::EDIT_BODY_VISITS;
+    use std::rc::Rc;
+    let dependency = crate::module::ModuleId(7);
+    let pure = "pub fn choose(f: fn(i64) -> i64) -> fn(i64) -> i64 { return f; } pub fn noisy(x: i64) -> i64 { println(x); return x; }";
+    let noisy = pure.replace("return f;", "return noisy;");
+    let consumer = program(
+        "import dependency as alias; fn pure(x: i64) -> i64 { return x; } @effects(no_io) fn clean(x: i64) -> i64 { let f = alias::choose(pure); return f(x); } fn unrelated(x: i64) -> i64 { return pure(x); } fn main() { println(clean(1) + unrelated(1)); }",
+    );
+    let run = |previous: Option<&EffectQueries>, source: &str| {
+        let worker = program(source);
+        let mut queries = EffectQueries::default();
+        queries.names.insert("dependency".into(), dependency);
+        if let Some(previous) = previous {
+            queries.reuse_from(previous);
+        }
+        let queries = Rc::new(queries);
+        let mut provider = crate::semantic::TypeChecker::new();
+        provider.set_effect_queries(Rc::clone(&queries), dependency);
+        provider.check_program(&worker);
+        assert!(provider.errors.is_empty(), "{:?}", provider.errors);
+        let mut checker = crate::semantic::TypeChecker::new();
+        checker.register_module("alias", "dependency", "dependency", &worker);
+        checker.set_effect_queries(Rc::clone(&queries), UnitId::ENTRY);
+        EDIT_BODY_VISITS.with(|v| v.borrow_mut().clear());
+        checker.check_program(&consumer);
+        let visits = EDIT_BODY_VISITS.with(|v| v.borrow().clone());
+        (
+            queries,
+            checker
+                .errors
+                .into_iter()
+                .map(|error| error.code)
+                .collect::<Vec<_>>(),
+            visits,
+        )
+    };
+    let (accepted, errors, _) = run(None, pure);
+    assert!(errors.is_empty(), "{errors:?}");
+    let cache = accepted.param_evaluation(UnitId::ENTRY).unwrap();
+    let mut previous = Rc::clone(&accepted);
+    for source in [&noisy[..], pure, &noisy, pure] {
+        let (_, cold, _) = run(None, source);
+        let (candidate, errors, visits) = run(Some(&previous), source);
+        assert_eq!(errors, cold);
+        assert_eq!(errors.contains(&ErrorCode::E2610), source == noisy);
+        assert!(
+            !visits.is_empty(),
+            "import revision must use mixed scheduling"
+        );
+        assert!(!visits.contains_key("unrelated"), "{visits:?}");
+        assert!(std::sync::Arc::ptr_eq(
+            &cache,
+            &accepted.param_evaluation(UnitId::ENTRY).unwrap()
+        ));
+        previous = candidate;
+    }
+}

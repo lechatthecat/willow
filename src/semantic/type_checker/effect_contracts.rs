@@ -57,6 +57,130 @@ pub struct PanicEvidence {
     pub status: PanicStatus,
 }
 
+use crate::compiler_db::effects::LOCK_EFFECT_WAIT;
+use crate::semantic::param_effects::Certainty;
+
+/// Contract solutions at each certainty level, strongest first. Without a
+/// parameterized judgment there is one open-world level whose certainty
+/// comes from its witness.
+struct ContractLevels {
+    levels: Vec<(CallGraph, EffectFacts<EffectWitness>)>,
+    /// Facts published to callers in other units and to evidence capture.
+    exported: EffectFacts<EffectWitness>,
+    /// Parameterized summaries published to callers in other units.
+    params: crate::compiler_db::effects::ParamContracts,
+}
+
+impl ContractLevels {
+    fn single(graph: CallGraph, facts: EffectFacts<EffectWitness>) -> Self {
+        Self {
+            exported: facts.clone(),
+            levels: vec![(graph, facts)],
+            params: Default::default(),
+        }
+    }
+
+    fn level(&self, level: usize) -> (&CallGraph, &EffectFacts<EffectWitness>) {
+        let (graph, facts) = &self.levels[level];
+        (graph, facts)
+    }
+
+    fn open(&self) -> (&CallGraph, &EffectFacts<EffectWitness>) {
+        self.level(self.levels.len() - 1)
+    }
+
+    /// The forbidden bit to report for `id` and the level that explains it:
+    /// a proven cause first, then a closed-world bound, then the open world.
+    fn choose(
+        &self,
+        id: &FunctionId,
+        bits: &[RuntimeEffects],
+        forbidden: RuntimeEffects,
+    ) -> Option<(usize, usize, Certainty)> {
+        let has = |level: usize, bit: RuntimeEffects| {
+            forbidden.intersects(bit) && self.levels[level].1.intersects(id, bit)
+        };
+        let proven = |level: usize, bit: RuntimeEffects| {
+            has(level, bit)
+                && self.levels[level]
+                    .1
+                    .get(id)
+                    .and_then(|s| s.witness(bit))
+                    .and_then(contract_cause)
+                    .is_some()
+        };
+        let last = self.levels.len() - 1;
+        if let Some(index) = bits.iter().position(|&bit| proven(0, bit)) {
+            return Some((0, index, Certainty::Proven));
+        }
+        if last == 0 {
+            return bits
+                .iter()
+                .position(|&bit| has(0, bit))
+                .map(|index| (0, index, Certainty::Bound));
+        }
+        // A closed-world bound needs a concrete operation; a bit that only
+        // an unknown callee (a Rust bridge, a missing body) contributes stays
+        // unknown.
+        if let Some(index) = bits.iter().position(|&bit| proven(1, bit)) {
+            if std::env::var_os("JDBG").is_some() {
+                eprintln!(
+                    "JDBG {id} bit {:?} w {:?}",
+                    bits[index],
+                    self.levels[1]
+                        .1
+                        .get(id)
+                        .and_then(|s| s.witness(bits[index]))
+                );
+            }
+            return Some((1, index, Certainty::Bound));
+        }
+        bits.iter()
+            .position(|&bit| has(last, bit))
+            .map(|index| (last, index, Certainty::Unknown))
+    }
+
+    /// Whether `id` may exhibit any of `bits`, and how certain that is.
+    fn judge(&self, id: &FunctionId, bits: RuntimeEffects) -> Option<Certainty> {
+        self.choose(id, &CONTRACT_BITS, bits)
+            .map(|(_, _, certainty)| certainty)
+    }
+
+    /// Every judged bit of `id` with its certainty, as a contract on that
+    /// single bit would report it.
+    fn judged(&self, id: &FunctionId) -> crate::semantic::param_effects::Judged {
+        let mut judged = crate::semantic::param_effects::Judged::default();
+        for bit in CONTRACT_BITS {
+            if bit.bits() & crate::semantic::param_effects::Judged::BITS != 0
+                && let Some((_, _, certainty)) = self.choose(id, &[bit], bit)
+            {
+                judged.insert(bit.bits(), certainty);
+            }
+        }
+        judged
+    }
+}
+
+/// Contract inputs shared by every graph of one judgment.
+struct ContractExtras<'a> {
+    graph: &'a CallGraph,
+    allocations: &'a HashMap<FunctionId, Span>,
+    lambdas: &'a HashSet<FunctionId>,
+    /// Set when the graph comes from a parameterized judgment: its edges to
+    /// a callee of another unit instantiate that callee's parameters or
+    /// close them, so the callee contributes its own body only. Maps each
+    /// function value such a callee returns to that callee.
+    params: Option<&'a HashMap<FunctionId, FunctionId>>,
+}
+
+/// Whether a contract solve adds unresolved calls as unknown callees.
+#[derive(Clone, Copy)]
+enum ContractWorld<'a> {
+    /// Open world; calls at `covered` spans are judged by their graph edges.
+    Open(Option<&'a HashSet<Span>>),
+    Closed,
+}
+
 const CONTRACT_BITS: [RuntimeEffects; 6] = [
     RuntimeEffects::MAY_BLOCK,
     RuntimeEffects::MAY_SUSPEND,
@@ -75,13 +199,16 @@ thread_local! {
     static PATH_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Each function's next hop toward a witness, with the call span.
+type WitnessPaths = HashMap<FunctionId, (FunctionId, Option<Span>)>;
+
 /// A shared next-hop forest per forbidden bit. Each edge is examined once;
 /// rendering a diagnostic then costs only the length of its emitted chain.
 fn witness_paths(
     graph: &CallGraph,
     facts: &EffectFacts<EffectWitness>,
     bit: RuntimeEffects,
-) -> HashMap<FunctionId, (FunctionId, Option<Span>)> {
+) -> WitnessPaths {
     let mut owners = HashMap::new();
     let mut queue = VecDeque::new();
     let mut visited = HashSet::new();
@@ -699,21 +826,132 @@ impl TypeChecker {
         facts: &EffectFacts<EffectWitness>,
         roots: impl Iterator<Item = FunctionId>,
     ) -> (CallGraph, EffectFacts<EffectWitness>) {
+        let mut extra = CallGraph::default();
+        let (allocations, lambdas) = self.contract_allocations(program, &mut extra);
+        self.solve_contract_graph(
+            program,
+            graph,
+            &ContractExtras {
+                graph: &extra,
+                allocations: &allocations,
+                lambdas: &lambdas,
+                params: None,
+            },
+            facts,
+            roots,
+            ContractWorld::Open(None),
+        )
+    }
+
+    /// Solve the three graphs of a parameterized judgment. Each declaration
+    /// that invokes its parameters is judged at its synthetic root, which
+    /// closes those parameters over their closed-world buckets.
+    fn solve_judgment(
+        &self,
+        program: &Program,
+        judgment: &crate::semantic::param_effects::Judgment,
+        facts: &EffectFacts<EffectWitness>,
+        declarations: &[(FunctionId, EffectContract)],
+    ) -> ContractLevels {
+        let mut extra = CallGraph::default();
+        let (allocations, lambdas) = self.contract_allocations(program, &mut extra);
+        let extras = ContractExtras {
+            graph: &extra,
+            allocations: &allocations,
+            lambdas: &lambdas,
+            params: Some(&judgment.foreign_rets),
+        };
+        let roots: Vec<_> = declarations
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(judgment.roots.values().copied())
+            .chain(judgment.locks.values().copied())
+            .collect();
+        let solve = |graph, world| {
+            self.solve_contract_graph(program, graph, &extras, facts, roots.iter().copied(), world)
+        };
+        let proven = solve(&judgment.proven, ContractWorld::Closed);
+        let bound = solve(&judgment.bound, ContractWorld::Closed);
+        let open = solve(&judgment.open, ContractWorld::Open(Some(&judgment.covered)));
+        // Callers in other units that pass their own arguments instantiate
+        // the callable's open-parameter summary; every other caller reads it
+        // with its parameters closed.
+        let params = judgment
+            .params
+            .iter()
+            .filter_map(|(&callable, shape)| {
+                let own = open.1.get(&callable)?.clone();
+                let returned = shape
+                    .symbolic_targets()
+                    .filter_map(|target| Some((target, open.1.get(&target)?.clone())))
+                    .collect();
+                let shape = std::sync::Arc::clone(shape);
+                Some((
+                    callable,
+                    std::sync::Arc::new(crate::compiler_db::effects::ParamContract {
+                        own,
+                        shape,
+                        returned,
+                    }),
+                ))
+            })
+            .collect();
+        let mut exported = open.1.clone();
+        for (&callable, root) in &judgment.roots {
+            if let Some(summary) = open.1.get(root) {
+                exported.replace(callable, summary.clone());
+            }
+        }
+        let judgment_nodes: Vec<_> = exported
+            .iter()
+            .filter(|(id, _)| crate::semantic::param_effects::Judgment::is_judgment_node(id))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in judgment_nodes {
+            exported.retire(id);
+        }
+        ContractLevels {
+            levels: vec![proven, bound, open],
+            exported,
+            params,
+        }
+    }
+
+    /// Solve contract effects over one call graph. `Open` adds every
+    /// unresolved call as an unknown callee; `Closed` judges only the
+    /// closed-world edges the graph states.
+    fn solve_contract_graph(
+        &self,
+        program: &Program,
+        graph: &CallGraph,
+        extras: &ContractExtras<'_>,
+        facts: &EffectFacts<EffectWitness>,
+        roots: impl Iterator<Item = FunctionId>,
+        world: ContractWorld<'_>,
+    ) -> (CallGraph, EffectFacts<EffectWitness>) {
         use crate::semantic::{call_graph::CallSites, effects::EffectProblem};
         let mut graph = graph.clone();
-        let (allocations, lambdas) = self.contract_allocations(program, &mut graph);
-        for call in &self.indirect_lock.calls {
-            if call.targets.is_none() {
-                // A fallback is a workspace bound, never a proof about values
-                // supplied by future callers. Reuse its full-signature graph.
-                graph.merge(
-                    call.caller,
-                    CallSites {
-                        has_unknown: true,
-                        unknown_span: Some(call.span),
-                        ..Default::default()
-                    },
-                );
+        for (&id, sites) in extras.graph.iter() {
+            graph.merge(id, sites.clone());
+        }
+        let open = match world {
+            ContractWorld::Open(covered) => Some(covered),
+            ContractWorld::Closed => None,
+        };
+        if let Some(covered) = open {
+            for call in &self.indirect_lock.calls {
+                if call.targets.is_none() && covered.is_none_or(|c| !c.contains(&call.span)) {
+                    // A fallback is a workspace bound, never a proof about values
+                    // supplied by future callers. Reuse its full-signature graph.
+                    graph.merge(
+                        call.caller,
+                        CallSites {
+                            has_unknown: true,
+                            unknown_span: Some(call.span),
+                            ..Default::default()
+                        },
+                    );
+                }
             }
         }
         let problem = EffectProblem::new()
@@ -735,16 +973,17 @@ impl TypeChecker {
         let mut normalized = CallGraph::default();
         for (&id, sites) in graph.iter() {
             let mut sites = sites.clone();
-            if sites.has_unknown
-                && !sites.targets.is_empty()
-                && sites.unsupported_initialization.len() == 1
-                && sites.unsupported_initialization.contains(
-                    &crate::semantic::call_graph::UnsupportedInitialization::InjectedDefault,
-                )
+            if open.is_none()
+                || (sites.has_unknown
+                    && !sites.targets.is_empty()
+                    && sites.unsupported_initialization.len() == 1
+                    && sites.unsupported_initialization.contains(
+                        &crate::semantic::call_graph::UnsupportedInitialization::InjectedDefault,
+                    ))
             {
                 sites.has_unknown = false;
             }
-            if self.reaches_open_dependency_dispatch(&sites) {
+            if open.is_some() && self.reaches_open_dependency_dispatch(&sites) {
                 sites.has_unknown = true;
             }
             normalized.merge(id, sites);
@@ -760,10 +999,16 @@ impl TypeChecker {
                         .sum::<usize>(),
             )
         });
-        let (mut problem, abi_effects) =
-            self.seed_contract_bodies(program, &graph, facts, nodes, &lambdas, problem);
-        problem = self.seed_contract_calls(&normalized, &abi_effects, problem);
-        for (owner, span) in allocations {
+        let (mut problem, abi_effects) = self.seed_contract_bodies(
+            program,
+            &graph,
+            facts,
+            nodes,
+            (extras.lambdas, extras.params),
+            problem,
+        );
+        problem = self.seed_contract_calls(&normalized, &abi_effects, problem, open.is_some());
+        for (&owner, &span) in extras.allocations {
             problem = problem.seed(
                 owner,
                 RuntimeEffects::MAY_ALLOCATE,
@@ -783,7 +1028,10 @@ impl TypeChecker {
         graph: &CallGraph,
         facts: &EffectFacts<EffectWitness>,
         nodes: HashSet<FunctionId>,
-        lambdas: &HashSet<FunctionId>,
+        (lambdas, params): (
+            &HashSet<FunctionId>,
+            Option<&HashMap<FunctionId, FunctionId>>,
+        ),
         mut problem: EffectProblem<EffectWitness>,
     ) -> (
         EffectProblem<EffectWitness>,
@@ -820,6 +1068,11 @@ impl TypeChecker {
             })
             .collect();
         for id in nodes {
+            if crate::semantic::param_effects::Judgment::is_judgment_node(&id) {
+                // Judgment nodes only forward to the callables they name.
+                problem = problem.body(id);
+                continue;
+            }
             if let Some(&effects) = foreign.get(&id) {
                 // Rust code may panic or allocate; no declaration can rule it out.
                 let effects = effects
@@ -829,6 +1082,25 @@ impl TypeChecker {
                 problem = problem.seed(id, effects.intersection(CONTRACT_EFFECTS), None);
                 continue;
             }
+            // A function value a callee of another unit returned: that unit
+            // published its own body's summary; the judgment instantiated the
+            // parameters it invokes at each edge.
+            let returned = graph
+                .get(&id)
+                .is_none()
+                .then(|| params?.get(&id))
+                .flatten()
+                .and_then(|callee| {
+                    let (queries, unit) = self.effect_queries.as_ref()?;
+                    let (owner, target) =
+                        queries.external_target(*unit, callee, &self.effect_index.imports)?;
+                    let contract = queries.contract_params(owner, target)?;
+                    contract
+                        .returned
+                        .iter()
+                        .find(|(r, _)| *r == id)
+                        .map(|(_, summary)| summary.clone())
+                });
             // A lambda owned by a body outside this program has neither its
             // call edges nor its full summary here: its local seeds alone
             // would drop everything it calls. Use its solved summary.
@@ -836,9 +1108,11 @@ impl TypeChecker {
                 id.is_lambda() && graph.get(&id).is_none() && !lambdas.contains(&id);
             let retained_lambda = foreign_lambda
                 .then(|| {
-                    self.effect_queries
-                        .as_ref()
-                        .and_then(|(queries, unit)| queries.contract_summary(*unit, id))
+                    returned.clone().or_else(|| {
+                        self.effect_queries
+                            .as_ref()
+                            .and_then(|(queries, unit)| queries.contract_summary(*unit, id))
+                    })
                 })
                 .flatten();
             let local = graph.get(&id).is_some()
@@ -871,6 +1145,8 @@ impl TypeChecker {
                 facts.get(&id).cloned()
             } else if retained_lambda.is_some() {
                 retained_lambda
+            } else if returned.is_some() {
+                returned
             } else if retained_slot {
                 self.effect_queries
                     .as_ref()
@@ -879,7 +1155,12 @@ impl TypeChecker {
                 self.effect_queries.as_ref().and_then(|(queries, unit)| {
                     let (owner, target) =
                         queries.external_target(*unit, &id, &self.effect_index.imports)?;
-                    queries.contract_summary(owner, target)
+                    // The judgment instantiated this callee's parameters at
+                    // each edge: only its own body remains.
+                    params
+                        .and_then(|_| queries.contract_params(owner, target))
+                        .map(|p| p.own.clone())
+                        .or_else(|| queries.contract_summary(owner, target))
                 })
             };
             if !local
@@ -894,9 +1175,14 @@ impl TypeChecker {
                 problem = problem.seed(id, RuntimeEffects::NONE, None);
                 for bit in CONTRACT_BITS {
                     if summary.intersects(bit) {
+                        // A local seed is the callable's own evidence. A
+                        // witness owned by a callee was propagated along an
+                        // edge the solve below follows again, so seeding it
+                        // here would bypass the parameterized call edges.
                         let witness = summary.witness(bit).cloned().filter(|w| {
                             !local
                                 || (contract_cause(w).is_some()
+                                    && w.contract_owner() == Some(id)
                                     && w.lock().is_none_or(|c| c.operation != "extern rust"))
                         });
                         // A solved runtime bound may include unavailable imported
@@ -962,11 +1248,15 @@ impl TypeChecker {
         normalized: &CallGraph,
         abi_effects: &HashMap<FunctionId, RuntimeEffects>,
         mut problem: EffectProblem<EffectWitness>,
+        open: bool,
     ) -> EffectProblem<EffectWitness> {
         // ABI effects are proved at each actual source call, not at a shared
         // synthetic leaf whose representative span might belong to another caller.
         for (&caller, sites) in normalized.iter() {
-            let unknown = sites.unknown_span.filter(|_| sites.has_unknown).or_else(|| {
+            let unknown = sites.unknown_span.filter(|_| open && sites.has_unknown).or_else(|| {
+                if !open {
+                    return None;
+                }
                 sites.virtual_spans.iter().filter_map(|(target, span)| {
                     let owner = target.owner_type()?.to_string();
                     (self.symbols.lookup_interface(&owner).is_some()
@@ -1557,6 +1847,51 @@ impl TypeChecker {
         }
     }
 
+    /// Publish one unit's solved contract summaries: closed facts and
+    /// parameterized summaries to other units, the judged per-function
+    /// summaries to the AI capture, and each lock body's wait judgment.
+    fn publish_solved(
+        &mut self,
+        solved: &mut ContractLevels,
+        judgment: Option<&crate::semantic::param_effects::Judgment>,
+        templates: bool,
+    ) {
+        let contract_facts = std::sync::Arc::new(solved.exported.clone());
+        if !templates && let Some((queries, unit)) = &self.effect_queries {
+            queries
+                .contract_facts
+                .borrow_mut()
+                .insert(*unit, std::sync::Arc::clone(&contract_facts));
+            queries.contract_params.borrow_mut().insert(
+                *unit,
+                std::sync::Arc::new(std::mem::take(&mut solved.params)),
+            );
+        }
+        if !templates
+            && let Some((queries, _)) = &self.effect_queries
+            && queries.analysis.borrow().is_some()
+        {
+            // The AI snapshot displays these closed summaries unchanged, so
+            // `willow effects` and `verify-edit` read what the contracts read.
+            let roots = judgment.map(|j| &j.roots);
+            self.judged_effects = solved
+                .exported
+                .iter()
+                .map(|(&id, _)| {
+                    let node = roots.and_then(|r| r.get(&id)).unwrap_or(&id);
+                    (id, solved.judged(node))
+                })
+                .collect();
+        }
+        if let Some(judgment) = judgment {
+            self.judged_locks = judgment
+                .locks
+                .iter()
+                .map(|(&span, node)| (span, solved.judge(node, LOCK_EFFECT_WAIT)))
+                .collect();
+        }
+    }
+
     pub(super) fn report_effect_contracts(
         &mut self,
         program: &Program,
@@ -1575,28 +1910,27 @@ impl TypeChecker {
         }
 
         self.retain_runtime_obligations(&mut declarations);
-        let (graph, contract_facts) = self.solve_contracts(
-            program,
-            graph,
-            facts,
-            declarations.iter().map(|(id, _)| *id),
-        );
-        self.capture_source_bounds(&contract_facts, templates);
-        let proven = self.proofs.record_panic_evidence(&contract_facts);
+        let judgment = self.param_judgment.take();
+        let mut solved = match &judgment {
+            None => {
+                let (graph, facts) = self.solve_contracts(
+                    program,
+                    graph,
+                    facts,
+                    declarations.iter().map(|(id, _)| *id),
+                );
+                ContractLevels::single(graph, facts)
+            }
+            Some(judgment) => self.solve_judgment(program, judgment, facts, &declarations),
+        };
+        self.capture_source_bounds(&solved.exported, templates);
+        let proven = self.proofs.record_panic_evidence(&solved.exported);
         let infrastructure_failures = self.proofs.infrastructure_blocked_proofs();
-        let contract_facts = std::sync::Arc::new(contract_facts);
-        let facts = &contract_facts;
-        let graph = &graph;
-        if !templates && let Some((queries, unit)) = &self.effect_queries {
-            queries
-                .contract_facts
-                .borrow_mut()
-                .insert(*unit, std::sync::Arc::clone(&contract_facts));
-        }
+        self.publish_solved(&mut solved, judgment.as_ref(), templates);
+        self.param_judgment = judgment;
         if declarations.is_empty() {
             return;
         }
-        let summaries: HashMap<_, _> = facts.iter().map(|(&id, summary)| (id, summary)).collect();
         let forbidden = declarations
             .iter()
             .fold(RuntimeEffects::NONE, |bits, (_, c)| {
@@ -1606,48 +1940,46 @@ impl TypeChecker {
             .into_iter()
             .filter(|bit| forbidden.intersects(*bit))
             .collect();
-        let paths: Vec<_> = bits
-            .iter()
-            .map(|&bit| witness_paths(graph, facts, bit))
-            .collect();
+        let mut paths: HashMap<(usize, usize), WitnessPaths> = HashMap::new();
         let mut span_index = None;
         for (id, contract) in declarations {
-            let Some(summary) = summaries.get(&id) else {
+            let judged = self
+                .param_judgment
+                .as_ref()
+                .and_then(|j| j.roots.get(&id).copied())
+                .unwrap_or(id);
+            let Some(summary) = solved.open().1.get(&judged) else {
                 self.push(Diagnostic::new(Severity::Error, ErrorCode::E2610,
                         format!("effect contract `{}` cannot be proven for `{id}`: missing verified summary", contract.kind.name()))
                         .with_label(Label::primary(contract.span, "effect contract declared here"))
                         .with_contract_owner(id).with_undetermined(true));
                 continue;
             };
-            // Prefer a proven violation over uncertainty in another bit.
-            let matching = |bit: &RuntimeEffects| {
-                contract.kind.forbidden().intersects(*bit) && summary.intersects(*bit)
-            };
+            let forbidden = contract.kind.forbidden().intersection(summary.effects());
             if contract.kind == EffectContractKind::NoPanic && proven.contains(&id) {
                 continue;
             }
-            let Some(index) = bits
-                .iter()
-                .position(|bit| {
-                    matching(bit) && summary.witness(*bit).and_then(contract_cause).is_some()
-                })
-                .or_else(|| bits.iter().position(matching))
-            else {
+            // Prefer a proven violation over uncertainty in another bit.
+            let Some((level, index, certainty)) = solved.choose(&judged, &bits, forbidden) else {
                 continue;
             };
             if templates && let Some(records) = &mut self.generics.template_facts {
                 // A boundary can hide a proven cause for another forbidden
                 // bit. Resolve all competing bits of this obligation only.
-                records.witnesses.push((
-                    id,
-                    super::generics::Witness::Effect(
-                        contract.kind.forbidden().intersection(summary.effects()),
-                    ),
-                ));
+                records
+                    .witnesses
+                    .push((id, super::generics::Witness::Effect(forbidden)));
             }
             let bit = bits[index];
-            let cause = summary.witness(bit).and_then(contract_cause);
-            let proven = cause.is_some();
+            let (level_graph, level_facts) = solved.level(level);
+            let summary = level_facts
+                .get(&judged)
+                .expect("a chosen level has the judged summary");
+            let cause = summary
+                .witness(bit)
+                .and_then(contract_cause)
+                .filter(|_| certainty == Certainty::Proven);
+            let proven = certainty == Certainty::Proven;
             let mut diagnostic = Diagnostic::new(
                 Severity::Error,
                 ErrorCode::E2610,
@@ -1680,13 +2012,18 @@ impl TypeChecker {
             {
                 diagnostic.cause = infrastructure_failures.get(&id).copied();
             }
+            let path = paths
+                .entry((level, index))
+                .or_insert_with(|| witness_paths(level_graph, level_facts, bit));
             let mut chain = vec![id.to_string()];
-            let mut cursor = id;
+            let mut cursor = judged;
             let mut conversion_span = None;
-            while let Some(&(callee, span)) = paths[index].get(&cursor) {
+            while let Some(&(callee, span)) = path.get(&cursor) {
                 if callee.synthetic_kind() == crate::qualified_name::SyntheticKind::ContractInto {
                     conversion_span = span;
-                } else {
+                } else if !(crate::semantic::param_effects::Judgment::is_judgment_node(&callee)
+                    || (cursor == judged && callee == id))
+                {
                     let name = self.contract_callee_name(callee);
                     if let Some(span) = conversion_span.take().or(span) {
                         let message = format!(
@@ -1703,7 +2040,7 @@ impl TypeChecker {
                 }
                 cursor = callee;
             }
-            let certainty = match cause {
+            match cause {
                 Some((span, operation)) => {
                     let span = if span.line == 0 {
                         span_index
@@ -1719,7 +2056,6 @@ impl TypeChecker {
                         format!("root operation `{operation}`"),
                     ));
                     chain.push(operation.to_owned());
-                    "compiler-proven"
                 }
                 None => {
                     // A conservative wait/IO bound still locates the operation
@@ -1736,9 +2072,9 @@ impl TypeChecker {
                             "effect has no available source witness",
                         ));
                     }
-                    "conservative-bound"
                 }
-            };
+            }
+            let certainty = certainty.label();
             if let Some(evidence) = self.proofs.panic_evidence().get(&id) {
                 diagnostic = diagnostic.with_note(format!(
                     "no_panic evidence: {} ({})",

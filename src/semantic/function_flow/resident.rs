@@ -71,6 +71,8 @@ pub(crate) fn replay(
             &root.builtin_calls,
             &mut inputs,
             Some((queries, unit)),
+            None,
+            unit.role() == crate::module::UnitRole::Entry,
         );
     } else {
         let mut types = root.expr_types.clone();
@@ -89,6 +91,8 @@ pub(crate) fn replay(
             &builtins,
             &mut inputs,
             Some((queries, unit)),
+            None,
+            unit.role() == crate::module::UnitRole::Entry,
         );
     }
     inputs.calls

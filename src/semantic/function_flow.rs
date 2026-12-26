@@ -78,6 +78,11 @@ struct Builder<'a> {
     builtin_calls: &'a BuiltinCalls,
     super_calls: HashMap<Span, FunctionId>,
     escape: usize,
+    /// The entry unit is a closed world: no caller outside it can pass
+    /// values to a `pub` callable or receive one it returns. A `pub` class's
+    /// storage still escapes, since its fields stay reachable to readers the
+    /// flow does not model.
+    closed_world: bool,
 }
 impl Builder<'_> {
     fn collect_constraints(
@@ -106,7 +111,7 @@ impl Builder<'_> {
                     id: FunctionId::free_from_source_name(&f.name),
                     params: f.params.as_slice(),
                     event: AstEvent::Block(&f.body),
-                    public: f.public(),
+                    public: f.public() && !b.closed_world,
                 }),
                 Item::Interface(i) if i.type_params.is_empty() => {
                     for m in &i.methods {
@@ -134,7 +139,7 @@ impl Builder<'_> {
                             id: FunctionId::method(TypeId::local(&c.name), &m.name),
                             params: m.params.as_slice(),
                             event: AstEvent::Block(&m.body),
-                            public: m.public() || c.is_open() || m.is_open(),
+                            public: (m.public() && !b.closed_world) || c.is_open() || m.is_open(),
                         });
                     }
                     for m in &c.constructors {
@@ -244,6 +249,28 @@ impl Builder<'_> {
             self.solver.edge(slot, node);
         }
         node
+    }
+    /// The checked type of `e` is a scalar: its values carry no function
+    /// value or storage that could reach one.
+    fn scalar(&self, e: &Expr) -> bool {
+        matches!(
+            self.types.get(&e.id()),
+            Some(
+                Type::I64
+                    | Type::I8
+                    | Type::I16
+                    | Type::I32
+                    | Type::U16
+                    | Type::U32
+                    | Type::U64
+                    | Type::Char
+                    | Type::U8
+                    | Type::F64
+                    | Type::Bool
+                    | Type::String
+                    | Type::Void
+            )
+        )
     }
     fn storage_type(&self, ty: &Type) -> bool {
         let mut work = vec![ty];
@@ -454,6 +481,7 @@ impl Builder<'_> {
                                         let source = self.expr(value);
                                         self.solver.edge(source, out);
                                     }
+                                    MatchBody::Block(_) if self.scalar(e) => {}
                                     MatchBody::Block(_) => self.solver.unknown(out, STORAGE),
                                 }
                             }
@@ -560,6 +588,9 @@ impl Builder<'_> {
                             kind: ExprKind::String { .. },
                             ..
                         } => {}
+                        // An operator or other expression of a scalar type
+                        // never holds a function value.
+                        _ if self.scalar(e) => {}
                         _ => self.solver.unknown(out, STORAGE),
                     }
                 }
@@ -782,6 +813,10 @@ impl Builder<'_> {
 /// Resolves indirect-call targets. Returns whether any call's resolution can
 /// depend on syntax outside the root body containing it; only then can an edit
 /// elsewhere change an unchanged caller's targets.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Flow resolution borrows checked inputs and optional resident and summary outputs"
+)]
 pub(crate) fn resolve(
     program: &Program,
     types: &IdMap<ExprId, Type>,
@@ -789,6 +824,8 @@ pub(crate) fn resolve(
     builtin_calls: &BuiltinCalls,
     inputs: &mut IndirectInputs,
     retained: Option<(&EffectQueries, UnitId)>,
+    buckets: Option<&mut super::param_effects::ParamBuckets>,
+    closed_world: bool,
 ) -> bool {
     if inputs.calls.is_empty()
         && (retained.is_none()
@@ -814,6 +851,7 @@ pub(crate) fn resolve(
         builtin_calls,
         super_calls: Default::default(),
         escape: 0,
+        closed_world,
     };
     b.solver.storage_sources = retained.map(|_| HashSet::new());
     b.solver.owner = SHARED;
@@ -842,6 +880,18 @@ pub(crate) fn resolve(
         queries.flow.borrow_mut().capture(unit, &b, &ports);
     } else {
         b.solver.solve();
+    }
+    if let Some(buckets) = buckets {
+        // Closed-world values of every parameter, for parameterized effect
+        // summaries whose parameter no caller instantiates.
+        for (&id, sig) in &b.solver.signatures {
+            for (j, &param) in (0u32..).zip(&sig.params) {
+                let node = &b.solver.nodes[param];
+                let mut targets: Vec<_> = node.targets.keys().copied().collect();
+                targets.sort();
+                buckets.insert((id, j), (targets, node.unknown != 0));
+            }
+        }
     }
     let foreign = b.solver.foreign_nodes();
     let mut cross_owner = false;

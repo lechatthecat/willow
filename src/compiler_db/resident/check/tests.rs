@@ -2525,6 +2525,21 @@ fn retained_callback_arguments_revalidate_contracts_and_shared_readers() {
 }
 
 #[test]
+fn retained_return_recursion_removal_preserves_imported_stage_owners() {
+    let frame = "fn base(f:fn(i64)->i64,g:fn(i64)->i64,n:i64)->fn(i64)->i64{return |x:i64| f(x);} fn b(f:fn(i64)->i64,g:fn(i64)->i64,n:i64)->fn(i64)->i64{if n==0{return |x:i64| f(x);} return BODY;} @effects(no_io) fn user(x:i64)->i64{let r=b(|v:i64|v+1,|v:i64|{println(v);return v;},3);return r(x);} fn main(){println(user(1));}";
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    for (body, valid) in [
+        ("b(g,f,n-1)", false),
+        ("base(f,g,n-1)", true),
+        ("b(g,f,n-1)", false),
+    ] {
+        compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
+    }
+}
+
+#[test]
 fn retained_callback_invoked_through_new_result_level_matches_cold_contract() {
     // The edited body starts calling a lambda that another body returns from
     // its own lambda. The captured callback is supplied by the edited body,

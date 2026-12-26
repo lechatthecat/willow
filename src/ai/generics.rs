@@ -730,6 +730,25 @@ fn restore_callable_identities(
 
 /// Merge instantiations into their source functions. Returns each original
 /// id's merged id, or nothing when no function was renamed.
+/// Rename every key to its source declaration, joining the values of keys
+/// that meet. Linear in the entries, with one ordered insert each.
+fn fold_keys<V>(
+    map: &mut BTreeMap<String, V>,
+    remap: &impl Fn(&mut String),
+    join: impl Fn(V, V) -> V,
+) {
+    let mut folded = BTreeMap::new();
+    for (mut id, value) in std::mem::take(map) {
+        remap(&mut id);
+        let value = match folded.remove(&id) {
+            Some(old) => join(old, value),
+            None => value,
+        };
+        folded.insert(id, value);
+    }
+    *map = folded;
+}
+
 pub(super) fn aggregate(
     sources: &HashMap<UnitId, Source>,
     paths: &HashMap<UnitId, String>,
@@ -757,7 +776,6 @@ pub(super) fn aggregate(
         }
     };
     let mut merged = BTreeMap::<String, Function>::new();
-    super::higher_order::remap(&mut semantic.higher_order, &remap);
     for mut f in functions.drain(..) {
         for id in &mut f.callees {
             remap(id);
@@ -809,12 +827,14 @@ pub(super) fn aggregate(
     for f in &mut semantic.flows {
         remap(&mut f.function);
     }
-    let mut effects = BTreeMap::new();
-    for (mut id, bits) in std::mem::take(&mut semantic.compiler_effects) {
-        remap(&mut id);
-        *effects.entry(id).or_default() |= bits;
-    }
-    semantic.compiler_effects = effects;
+    // Every specialization of one source declaration shares its name; the
+    // source declaration may exhibit whatever any of them does.
+    fold_keys(&mut semantic.compiler_effects, &remap, |a, b| a | b);
+    fold_keys(
+        &mut semantic.judged,
+        &remap,
+        crate::semantic::param_effects::Judged::join,
+    );
     let mut panic_evidence = BTreeMap::new();
     for (mut id, evidence) in std::mem::take(&mut semantic.panic_evidence) {
         remap(&mut id);

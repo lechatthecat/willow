@@ -1281,6 +1281,7 @@ impl TypeChecker {
         program: &Program,
         lookup: &dyn Fn(FunctionId) -> Option<SourceSummary>,
     ) -> Box<TemplateFacts> {
+        self.closed_world = Some(self.closed_world_unit());
         self.effect_queries = None;
         self.template_precheck = true;
         let hierarchy = self.effect_index.hierarchy.clone();
@@ -1334,6 +1335,7 @@ impl TypeChecker {
             checker.resolved_calls = self.resolved_calls.clone();
             checker.effect_inputs.direct = self.effect_inputs.direct.clone();
             checker.effect_inputs.edges = self.effect_inputs.edges.clone();
+            checker.closed_world = Some(self.closed_world_unit());
         }
         (checker, contracts)
     }
@@ -1361,6 +1363,9 @@ impl TypeChecker {
                 },
             );
         }
+        // Abstract template bodies are judged by the same parameterized
+        // summary as concrete bodies, without recording resident flow state.
+        checker.refine_function_flow(program, &mut graph, false);
         let capture = matches!(pass, TemplatePass::Region(_))
             || self.generics.registry.borrow().retained_bindings.is_some();
         if let TemplatePass::Region(lookup) = pass {

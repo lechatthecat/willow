@@ -287,7 +287,7 @@ these same rules and native manifest changes invalidate the review.
 
 Bridge schema 2 reports declared `assumptions`, `review_current`, effective
 `effects`, `evidence_kind`, and `assumption_location`. A declared but inactive
-claim is `unknown`, never proof. Effects schema `willow.effects.v3` reports
+claim is `unknown`, never proof. Effects schema `willow.effects.v4` reports
 `evidence_kind: "assumption"` and a source location for absence dependent on a
 reviewed boundary; the `assumptions` map also covers `no_wait` and `no_suspend`. Contract
 warnings use W2613 and point to the assumption. `verify-edit` schema v3 (v4

@@ -16,10 +16,6 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticFacts {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) higher_order: BTreeMap<String, higher_order::Body>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) effect_bases: BTreeMap<String, higher_order::Base>,
     #[serde(default)]
     pub interop: interop::InteropGraph,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -43,6 +39,10 @@ pub struct SemanticFacts {
     pub compiler_effects: BTreeMap<String, u8>,
     #[serde(default)]
     pub panic_evidence: BTreeMap<String, crate::semantic::type_checker::PanicEvidence>,
+    /// The contract judgment's closed summary of each owned callable: the
+    /// bits and certainties `effects` and `verify-edit` display.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub judged: BTreeMap<String, crate::semantic::param_effects::Judged>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effect_calls: BTreeMap<String, Vec<EffectCall>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -159,7 +159,6 @@ pub(super) struct CapturedCallSite {
 
 #[derive(Default)]
 pub(super) struct Captured {
-    pub higher_order: HashMap<FunctionId, higher_order::capture::Body>,
     pub rename_relations: super::rename::Relations,
     pub async_functions: std::collections::HashSet<FunctionId>,
     bodies: Vec<Body>,
@@ -173,6 +172,7 @@ pub(super) struct Captured {
     pub witnesses: HashMap<FunctionId, Vec<EffectFact>>,
     pub compiler_effects: HashMap<FunctionId, u8>,
     pub panic_evidence: HashMap<FunctionId, crate::semantic::type_checker::PanicEvidence>,
+    pub judged: HashMap<FunctionId, crate::semantic::param_effects::Judged>,
     // Keep operation sites separate so capability replacement scans stay bounded.
     suspension_sites: HashMap<FunctionId, Vec<EffectFact>>,
     builtin_sites: HashMap<FunctionId, Vec<EffectFact>>,
@@ -449,8 +449,6 @@ pub(super) fn finish(
         async_functions,
         ..SemanticFacts::default()
     };
-    result.higher_order =
-        higher_order::finish(captures, functions, resolve, &location, call_sites.indirect)?;
     let mut units: Vec<_> = captures.keys().copied().collect();
     units.sort();
     for &unit in &units {
@@ -566,6 +564,14 @@ pub(super) fn finish(
                 result
                     .panic_evidence
                     .insert(function.id.clone(), evidence.clone());
+            }
+        }
+        for (&id, &judged) in &captures[&unit].semantic.judged {
+            let owner = resolve(unit, id);
+            if owner.0 == unit
+                && let Some(function) = functions.get(&owner)
+            {
+                result.judged.insert(function.id.clone(), judged);
             }
         }
         for (&id, &effects) in &captures[&unit].semantic.compiler_effects {
@@ -942,7 +948,6 @@ pub struct QuerySession {
     // Selected effects can override source_revision; impact still identifies
     // the immutable snapshot whose graph it walks.
     impact_revision: String,
-    contextual_effects: Option<Box<QuerySession>>,
     effect_states: Option<effect_states::Analysis>,
     packages: packages::PackageIndex,
     pub(super) names: display::TypeNames,
@@ -1219,7 +1224,6 @@ impl QuerySession {
             impact_revision,
             spawn_only_edges: spawn_only_edges(&snapshot),
             effect_states: None,
-            contextual_effects: None,
             packages,
             names,
             snapshot,
@@ -1964,23 +1968,6 @@ impl QuerySession {
         function: &str,
         paths: Option<BuiltinPathOptions>,
     ) -> QueryResult {
-        if !self.snapshot.semantic.higher_order.is_empty() {
-            if self.contextual_effects.is_none() {
-                let projected = higher_order::project(&self.snapshot);
-                self.contextual_effects = Some(Box::new(
-                    Self::new(projected)
-                        .expect("contextual effects preserve snapshot source facts"),
-                ));
-            }
-            let contextual = self.contextual_effects.as_mut().expect("initialized above");
-            let before = contextual.builtin_chain_entries;
-            let visits_before = contextual.effect_edge_visits;
-            let mut result = contextual.effects_with_builtin_paths(function, paths);
-            self.builtin_chain_entries += contextual.builtin_chain_entries - before;
-            self.effect_edge_visits += contextual.effect_edge_visits - visits_before;
-            higher_order::canonicalize(&mut result);
-            return result;
-        }
         let Some(&i) = self.functions.get(function) else {
             return QueryResult {
                 status: if self.symbols.contains_key(function) { Status::Unanalyzed } else { Status::Unknown },
@@ -2026,6 +2013,16 @@ impl QuerySession {
         evidence.extend(child_suspension_sites);
         evidence.extend(builtin_sites);
         deduplicate_evidence(&mut evidence);
+        let judged = self.snapshot.semantic.judged.get(&f.id).copied();
+        if let Some(judged) = judged {
+            // Evidence for a bit the judged summary excludes would contradict
+            // the states above: the summary decides those bits. Evidence of a
+            // spawned or child task describes that task, not this function.
+            let absent = crate::semantic::param_effects::Judged::BITS & !judged.may();
+            evidence.retain(|item| {
+                item.effect == 0 || item.effect & !absent != 0 || item.task_relationship.is_some()
+            });
+        }
         let builtin_path_count = paths.and_then(|options| options.retain(&mut evidence));
         self.present_lock_types(&mut evidence);
         self.builtin_chain_entries += self.attach_call_chains(&witness, &mut evidence);
@@ -2058,7 +2055,7 @@ impl QuerySession {
             data: QueryData::Effects(EffectResult {
                 schema: effect_states::SCHEMA, effects: states, assumptions: Some(assumptions),
                 reason: f.unknown_reason().or(if unresolved { Some("Effect facts remain unknown: see the named callee, source location, and unknown reasons below.") } else { None }).or(if missing { Some("Effect evidence is incomplete: see the named capability and unknown reasons below.") } else { None }).map(str::to_owned),
-                unknown_causes: Some(unknown_causes), bounds: Some(EffectBounds { runtime: f.runtime_effects, compiler: self.snapshot.semantic.compiler_effects.get(&f.id).copied() }),
+                unknown_causes: Some(unknown_causes), bounds: Some(EffectBounds { runtime: f.runtime_effects, compiler: self.snapshot.semantic.compiler_effects.get(&f.id).copied(), judged }),
                 effect_evidence: Some(evidence), builtin_path_count, no_panic: Some(self.snapshot.semantic.panic_evidence.get(&f.id).cloned()),
                 witness: Some(witness), compiler_witnesses: Some(compiler_witnesses),
                 meaning: Some("compiler facts and conservative runtime capability bounds; resolved indirect calls are bounded by the checked function values in this workspace, and calls function flow cannot resolve keep every effect as an unwitnessed bound; external business effects and predicate feasibility are not implied"),

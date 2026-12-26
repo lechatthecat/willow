@@ -3024,7 +3024,7 @@ mod tests {
     }
     fn fixture_effects(value: &Value) -> EffectResult {
         EffectResult {
-            schema: "willow.effects.v3",
+            schema: "willow.effects.v4",
             effects: Vec::new(),
             reason: None,
             assumptions: None,
@@ -3051,6 +3051,7 @@ mod tests {
             bounds: value.get("bounds").map(|bounds| EffectBounds {
                 runtime: bounds["runtime"].as_u64().unwrap() as u8,
                 compiler: bounds["compiler"].as_u64().map(|bits| bits as u8),
+                judged: None,
             }),
             effect_evidence: value["effect_evidence"]
                 .as_array()

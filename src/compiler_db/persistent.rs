@@ -27,7 +27,7 @@ use std::{
 use willow_abi::environment::Setting;
 
 // Version 11 retains shared query payloads in their compact encoded form.
-const FORMAT: u32 = 14;
+const FORMAT: u32 = 15;
 
 pub(crate) mod completed;
 mod packed_fields;

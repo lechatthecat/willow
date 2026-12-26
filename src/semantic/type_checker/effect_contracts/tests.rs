@@ -413,6 +413,10 @@ fn panic_allocation_contract_work_bounds() {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Keep the positive and negative contract matrix together"
+)]
 fn panic_allocation_contract_matrix() {
     for (label, source, expected) in [
         (
@@ -502,13 +506,23 @@ fn panic_allocation_contract_matrix() {
         ),
         (
             "unknown panic",
-            "@effects(no_panic) fn f(g:fn()) { g(); }",
+            "fn boom() { panic(\"bad\"); } @effects(no_panic) fn f(g:fn()) { g(); } fn use_f() { f(boom); }",
             Some(ErrorCode::E2610),
         ),
         (
             "unknown allocation",
-            "@effects(no_alloc) fn f(g:fn()) { g(); }",
+            "fn grow() { let a=[1]; } @effects(no_alloc) fn f(g:fn()) { g(); } fn use_f() { f(grow); }",
             Some(ErrorCode::E2610),
+        ),
+        (
+            "uncalled callback parameter panic",
+            "@effects(no_panic) fn f(g:fn()) { g(); }",
+            None,
+        ),
+        (
+            "uncalled callback parameter allocation",
+            "@effects(no_alloc) fn f(g:fn()) { g(); }",
+            None,
         ),
         (
             "foreign panic",
@@ -782,8 +796,18 @@ fn io_contract_permission_matrix() {
         ),
         (
             "callback unknown",
-            "@effects(no_io) fn f(cb:fn()) { cb(); }",
+            "fn loud() { println(1); } @effects(no_io) fn f(cb:fn()) { cb(); } fn use_f() { f(loud); }",
             Some(ErrorCode::E2610),
+        ),
+        (
+            "uncalled callback parameter",
+            "@effects(no_io) fn f(cb:fn()) { cb(); }",
+            None,
+        ),
+        (
+            "callback parameter with quiet argument",
+            "fn quiet() {} @effects(no_io) fn f(cb:fn()) { cb(); } fn use_f() { f(quiet); }",
+            None,
         ),
         (
             "constructor",
@@ -930,7 +954,9 @@ fn effect_contract_obligation_and_arity_work_bounds() {
             "{errors:?}"
         );
         let work = CONTRACT_GRAPH_WORK.with(|v| v.get());
-        assert!(work <= 5 * n + 10, "{n}: {work}");
+        // One node and one edge per relay in each of the proven, bound and
+        // open certainty graphs.
+        assert!(work <= 6 * n + 10, "{n}: {work}");
         println!("contract-arity callers={n} values={n} visits={work}");
     }
 }
@@ -1025,13 +1051,23 @@ fn effect_contract_polymorphic_perspectives() {
         ),
         (
             "unknown function parameter",
-            "@effects(no_wait) fn guard(f: fn()) { f(); }",
+            "fn wait() { let ch=Channel<i64>::new(); ch.recv(); } @effects(no_wait) fn guard(f: fn()) { f(); } fn use_guard() { guard(wait); }",
             Some(ErrorCode::E2610),
         ),
         (
+            "uncalled function parameter",
+            "@effects(no_wait) fn guard(f: fn()) { f(); }",
+            None,
+        ),
+        (
             "unknown helper callback",
-            "fn relay(f: fn()) { f(); } @effects(no_wait) fn guard(f: fn()) { relay(f); }",
+            "fn wait() { let ch=Channel<i64>::new(); ch.recv(); } fn relay(f: fn()) { f(); } @effects(no_wait) fn guard(f: fn()) { relay(f); } fn use_guard() { guard(wait); }",
             Some(ErrorCode::E2610),
+        ),
+        (
+            "uncalled helper callback",
+            "fn wait() { let ch=Channel<i64>::new(); ch.recv(); } fn relay(f: fn()) { f(); } @effects(no_wait) fn guard(f: fn()) { relay(f); } fn elsewhere() { relay(wait); }",
+            None,
         ),
         (
             "waiting named function value",
@@ -1555,6 +1591,811 @@ fn effect_contract_path_work_scales_with_nodes_and_edges() {
             println!(
                 "effect-path-work shape={shape} nodes={n} edges={edges} visits={work} next_hops={}",
                 paths.len()
+            );
+        }
+    }
+}
+
+/// The parameterized summary is built once per body and instantiated once
+/// per call: evaluation work grows linearly with the number of callers of
+/// one higher-order function and with the depth of a forwarding chain.
+#[test]
+fn higher_order_summary_work_scales_linearly() {
+    fn fanout(n: usize) -> String {
+        let mut s = String::from("fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }\n");
+        let mut calls = String::new();
+        for i in 0..n {
+            s.push_str(&format!(
+                "@effects(no_io) fn c{i}(x: i64) -> i64 {{ return apply(|v: i64| v + {i}, x); }}\n"
+            ));
+            calls.push_str(&format!("println(c{i}(1)); "));
+        }
+        s.push_str(&format!(
+            "fn loud(x: i64) -> i64 {{ return apply(|v: i64| {{ println(v); return v; }}, x); }}\n\
+             fn main() {{ {calls}println(loud(1)); }}\n"
+        ));
+        s
+    }
+    fn depth(n: usize, io: bool, reversed: bool) -> String {
+        let mut s = String::from("fn h0(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }\n");
+        let indices: Vec<_> = if reversed {
+            (1..n).rev().collect()
+        } else {
+            (1..n).collect()
+        };
+        for i in indices {
+            s.push_str(&format!(
+                "fn h{i}(f: fn(i64) -> i64, x: i64) -> i64 {{ return h{}(f, x); }}\n",
+                i - 1
+            ));
+        }
+        let lambda = if io {
+            "|v: i64| { println(v); return v; }"
+        } else {
+            "|v: i64| v + 1"
+        };
+        s.push_str(&format!(
+            "@effects(no_io) fn root(x: i64) -> i64 {{ return h{}({lambda}, x); }}\n\
+             fn main() {{ println(root(1)); }}\n",
+            n - 1
+        ));
+        s
+    }
+    let work = |source: &str| {
+        crate::semantic::param_effects::JUDGE_WORK.with(|w| w.set(0));
+        crate::semantic::param_effects::JUDGE_STATE.with(|w| w.set(0));
+        crate::semantic::param_effects::JUDGE_STAGE_WORK.with(|w| w.set(0));
+        crate::semantic::param_effects::JUDGE_STAGE_STATE.with(|w| w.set(0));
+        let errors: Vec<_> = super::super::check::check_source(source)
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        let stage_work = crate::semantic::param_effects::JUDGE_STAGE_WORK.with(|w| w.get());
+        let stage_state = crate::semantic::param_effects::JUDGE_STAGE_STATE.with(|w| w.get());
+        let state = crate::semantic::param_effects::JUDGE_STATE.with(|w| w.get()) + stage_state;
+        println!("higher-order-owner-stages work={stage_work} entries={stage_state}");
+        assert!(
+            state <= source.len(),
+            "retained entries {state} exceed source bytes {}",
+            source.len()
+        );
+        println!(
+            "higher-order-summary-state entries={state} source_bytes={}",
+            source.len()
+        );
+        (
+            crate::semantic::param_effects::JUDGE_WORK.with(|w| w.get()) + stage_work,
+            errors,
+        )
+    };
+    for shape in [
+        "fanout",
+        "depth",
+        "depth-io",
+        "depth-reversed",
+        "depth-reversed-io",
+    ] {
+        let mut previous: Option<(usize, usize)> = None;
+        for n in [8usize, 32, 128, 512] {
+            let source = match shape {
+                "fanout" => fanout(n),
+                "depth" => depth(n, false, false),
+                "depth-io" => depth(n, true, false),
+                "depth-reversed" => depth(n, false, true),
+                _ => depth(n, true, true),
+            };
+            let (w, errors) = work(&source);
+            if shape.ends_with("-io") {
+                assert_eq!(errors.len(), 1, "{shape} {n}: {errors:?}");
+                assert!(
+                    errors[0].message.contains("violated by `root`"),
+                    "{errors:?}"
+                );
+            } else {
+                assert!(errors.is_empty(), "{shape} {n}: {errors:?}");
+            }
+            assert!(w > 0, "{shape} {n}");
+            if let Some((pn, pw)) = previous {
+                // 4x the input may cost at most 4x the work plus a constant.
+                assert!(w <= pw * (n / pn) + 256, "{shape}: {pn}->{pw} {n}->{w}");
+            }
+            println!("higher-order-summary-work shape={shape} n={n} work={w}");
+            previous = Some((n, w));
+        }
+    }
+}
+
+fn captured_return_scaling(n: usize) {
+    use crate::semantic::param_effects::{
+        JUDGE_CACHE_STATE, JUDGE_STAGE_STATE, JUDGE_STAGE_WORK, JUDGE_WORK,
+    };
+    let parameters = (0..n)
+        .map(|i| format!("q{i}: fn(i64) -> i64"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let arguments = (0..n)
+        .map(|i| format!("q{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pures = vec!["pure"; n].join(", ");
+    let mut source = format!(
+        "fn pure(x: i64) -> i64 {{ return x + 1; }}\nfn pick({parameters}, i: i64) -> fn(i64) -> i64 {{\n"
+    );
+    for i in 0..n - 1 {
+        source.push_str(&format!("if i == {i} {{ return q{i}; }}\n"));
+    }
+    source.push_str(&format!(
+        "return q{}; }}\nfn capture({parameters}) -> fn(i64) -> i64 {{\n",
+        n - 1
+    ));
+    for i in 0..n {
+        source.push_str(&format!("let m{i} = pick({arguments}, {i});\n"));
+    }
+    let calls = (0..n)
+        .map(|i| format!("m{i}(x)"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    source.push_str(&format!("return |x: i64| {calls}; }}\n"));
+    for i in 0..n {
+        source.push_str(&format!("@effects(no_io) fn caller{i}(x: i64) -> i64 {{ let r = capture({pures}); return r(x); }}\n"));
+    }
+    let mut negative_arguments = vec!["pure"; n];
+    negative_arguments[n - 1] = "loud";
+    source.push_str(&format!("fn loud(x: i64) -> i64 {{ println(x); return x; }}\n@effects(no_io) fn bad(x: i64) -> i64 {{ let r = capture({}); return r(x); }}\n", negative_arguments.join(", ")));
+    source.push_str("fn main() { println(caller0(1) + bad(1)); }\n");
+    JUDGE_WORK.with(|c| c.set(0));
+    JUDGE_STAGE_WORK.with(|c| c.set(0));
+    JUDGE_STAGE_STATE.with(|c| c.set(0));
+    JUDGE_CACHE_STATE.with(|c| c.set(0));
+    let errors: Vec<_> = super::super::check::check_source(&source)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert_eq!(errors.len(), 1, "n={n}: {errors:?}");
+    assert!(
+        errors[0].message.contains("cannot be proven"),
+        "n={n}: {errors:?}"
+    );
+    let body_work = JUDGE_WORK.with(|c| c.get());
+    let stage_work = JUDGE_STAGE_WORK.with(|c| c.get());
+    let state = JUDGE_STAGE_STATE.with(|c| c.get());
+    let cache_state = JUDGE_CACHE_STATE.get();
+    println!(
+        "production-capcompose n={n} body_work={body_work} stage_work={stage_work} stage_entries={state} cache_entries={cache_state} source_bytes={}",
+        source.len()
+    );
+    // N captured unions and N call sites each contain N input arguments.
+    // Shared residual tables must not instantiate N captures at every site.
+    assert!(
+        stage_work <= 64 * n * n + 256,
+        "n={n}: stage_work={stage_work}"
+    );
+    assert!(state <= 64 * n * n + 256, "n={n}: stage_entries={state}");
+    assert!(
+        state + cache_state <= 64 * n * n + 256,
+        "n={n}: stage_entries={state} cache_entries={cache_state}"
+    );
+}
+
+#[test]
+fn higher_order_return_capture_scaling_8() {
+    captured_return_scaling(8);
+}
+#[test]
+fn higher_order_return_capture_scaling_32() {
+    captured_return_scaling(32);
+}
+#[test]
+fn higher_order_return_capture_scaling_128() {
+    captured_return_scaling(128);
+}
+#[test]
+fn higher_order_return_capture_scaling_512() {
+    captured_return_scaling(512);
+}
+
+#[test]
+fn higher_order_recursive_return_controls() {
+    let mut previous: Option<(usize, usize, usize)> = None;
+    for n in [8, 32, 128, 512] {
+        let mut source = String::new();
+        for i in 0..n {
+            source.push_str(&format!("fn b{i}(f: fn(i64) -> i64, g: fn(i64) -> i64, n: i64) -> fn(i64) -> i64 {{ if n == 0 {{ return |x: i64| f(x) + {i}; }} return b{}(g, f, n - 1); }}\n", (i + 1) % n));
+        }
+        source.push_str("fn pure(x: i64) -> i64 { return x + 1; }\nfn io(x: i64) -> i64 { println(x); return x; }\n@effects(no_io) fn clean(x: i64) -> i64 { let r = b0(pure, pure, 3); return r(x); }\n@effects(no_io) fn bad(x: i64) -> i64 { let r = b0(pure, io, 3); return r(x); }\nfn main() { println(clean(1) + bad(1)); }\n");
+        crate::semantic::param_effects::JUDGE_STAGE_WORK.with(|c| c.set(0));
+        crate::semantic::param_effects::JUDGE_STAGE_STATE.with(|c| c.set(0));
+        let errors: Vec<_> = super::super::check::check_source(&source)
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "n={n}: {errors:?}");
+        assert!(
+            errors[0].message.contains("cannot be proven"),
+            "n={n}: {errors:?}"
+        );
+        let work = crate::semantic::param_effects::JUDGE_STAGE_WORK.with(|c| c.get());
+        let state = crate::semantic::param_effects::JUDGE_STAGE_STATE.with(|c| c.get());
+        println!("production-recret n={n} stage_work={work} stage_entries={state}");
+        if let Some((size, old_work, old_state)) = previous {
+            assert!(
+                work <= old_work * (n / size) + 256,
+                "recursive stage work: {size}->{old_work}, {n}->{work}"
+            );
+            assert!(
+                state <= old_state * (n / size) + 256,
+                "recursive stage entries: {size}->{old_state}, {n}->{state}"
+            );
+        }
+        previous = Some((n, work, state));
+    }
+}
+
+#[test]
+fn parameterized_evaluation_cache_reuses_and_isolates_revisions() {
+    use crate::compiler_db::effects::EffectQueries;
+    use crate::semantic::param_effects::JUDGE_WORK;
+    use std::rc::Rc;
+    let unit = crate::module::ModuleId(0);
+    let parse = |source: &str| {
+        let tokens = crate::lexer::Lexer::new(source).tokenize().unwrap();
+        let (program, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        program
+    };
+    let run = |queries: Rc<EffectQueries>, program: &crate::parser::ast::Program| {
+        let mut checker = TypeChecker::new();
+        checker.set_effect_queries(queries, unit);
+        JUDGE_WORK.set(0);
+        checker.check_program(program);
+        (checker.errors, JUDGE_WORK.get())
+    };
+    let clean = "fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) } @effects(no_io) fn clean(x: i64) -> i64 { apply(|v| { v + 1 }, x) } fn main() { println(clean(1)); }";
+    let loud = clean.replace("|v| { v + 1 }", "|v| { println(v); v + 1 }");
+    let clean = parse(clean);
+    let loud = parse(&loud);
+    let accepted = Rc::new(EffectQueries::default());
+    let (errors, cold) = run(Rc::clone(&accepted), &clean);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(accepted.param_evaluation(unit).is_some());
+    let accepted_cache = accepted.param_evaluation(unit).unwrap();
+    let candidate = Rc::new(EffectQueries::region(&accepted));
+    let (errors, warm) = run(Rc::clone(&candidate), &clean);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(warm < cold, "warm={warm} cold={cold}");
+    let edited = Rc::new(EffectQueries::default());
+    edited.reuse_from(&candidate);
+    assert!(edited.param_evaluation(unit).is_some());
+    let (errors, _) = run(Rc::clone(&edited), &loud);
+    assert!(
+        errors.iter().any(|error| error.code == ErrorCode::E2610),
+        "{errors:?}"
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        &accepted_cache,
+        &accepted.param_evaluation(unit).unwrap()
+    ));
+    let restored = Rc::new(EffectQueries::default());
+    restored.reuse_from(&edited);
+    assert!(restored.param_evaluation(unit).is_some());
+    let (errors, _) = run(Rc::clone(&restored), &clean);
+    assert!(errors.is_empty(), "{errors:?}");
+    let isolated = accepted.source_precheck();
+    assert!(isolated.param_evaluation(unit).is_none());
+    restored.retain_units(&std::collections::HashSet::new());
+    assert!(restored.param_evaluations.borrow().is_empty());
+}
+
+#[test]
+fn parameterized_evaluation_cache_reuses_indexed_expression_lambdas() {
+    use crate::compiler_db::{body::BodyQueries, effects::EffectQueries, ids::BodyIndex};
+    use crate::semantic::param_effects::{JUDGE_CACHE_STATE, JUDGE_STAGE_WORK, JUDGE_WORK};
+    use std::rc::Rc;
+    let source = "fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) } @effects(no_io) fn clean(x: i64) -> i64 { apply(|v| v + 1, x) } fn main() { println(clean(1)); }";
+    let tokens = crate::lexer::Lexer::new(source).tokenize().unwrap();
+    let (mut program, errors) = crate::parser::Parser::new(tokens).parse();
+    assert!(errors.is_empty(), "{errors:?}");
+    let unit = crate::module::UnitId::ENTRY;
+    let artifacts = crate::module::artifacts::UnitArtifacts::new().unwrap();
+    let mut index = BodyIndex::default();
+    index.register_program(&program);
+    index.register_unit(&mut program, unit);
+    let bodies = Rc::new(BodyQueries::new(
+        Rc::clone(&artifacts.store),
+        Rc::new(index),
+    ));
+    let run = |effects: Rc<EffectQueries>| {
+        let mut checker = TypeChecker::new();
+        checker.set_effect_queries(effects, unit);
+        checker.set_body_queries(Rc::clone(&bodies));
+        JUDGE_WORK.set(0);
+        JUDGE_STAGE_WORK.set(0);
+        JUDGE_CACHE_STATE.set(0);
+        checker.check_program(&program);
+        checker.finish_body_queries().unwrap();
+        assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+        (
+            JUDGE_WORK.get(),
+            JUDGE_STAGE_WORK.get(),
+            JUDGE_CACHE_STATE.get(),
+        )
+    };
+    let accepted = Rc::new(EffectQueries::default());
+    let cold = run(Rc::clone(&accepted));
+    let previous = accepted.param_evaluation(unit).expect("cold evaluation");
+    let candidate = Rc::new(EffectQueries::region(&accepted));
+    let warm = run(Rc::clone(&candidate));
+    assert!(warm.0 < cold.0, "warm={warm:?} cold={cold:?}");
+    assert!(
+        warm.1 < cold.1,
+        "warm stage work includes earlier evaluations: warm={warm:?} cold={cold:?}"
+    );
+    assert!(cold.2 > 0);
+    assert_eq!(warm.2, cold.2, "unchanged cache retains the same payloads");
+    assert_eq!(
+        run(Rc::clone(&candidate)),
+        warm,
+        "warm work must not accumulate across queries"
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        &previous,
+        &candidate.param_evaluation(unit).unwrap()
+    ));
+    assert!(std::sync::Arc::ptr_eq(
+        &previous,
+        &accepted.param_evaluation(unit).unwrap()
+    ));
+}
+
+#[test]
+fn parameterized_evaluation_cache_reuses_relocated_named_bodies() {
+    use crate::compiler_db::effects::EffectQueries;
+    use crate::semantic::param_effects::JUDGE_WORK;
+    use std::rc::Rc;
+    let source = "fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) } fn pure(x: i64) -> i64 { x + 1 } @effects(no_io) fn clean(x: i64) -> i64 { apply(pure, x) } fn main() { println(clean(1)); }";
+    let run = |queries: Rc<EffectQueries>, source: &str| {
+        let tokens = crate::lexer::Lexer::new(source).tokenize().expect("tokens");
+        let (program, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut checker = TypeChecker::new();
+        checker.set_effect_queries(queries, crate::module::UnitId::ENTRY);
+        JUDGE_WORK.set(0);
+        checker.check_program(&program);
+        assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+        JUDGE_WORK.get()
+    };
+    let accepted = Rc::new(EffectQueries::default());
+    let cold = run(Rc::clone(&accepted), source);
+    let cache = accepted
+        .param_evaluation(crate::module::UnitId::ENTRY)
+        .expect("cache");
+    let candidate = Rc::new(EffectQueries::region(&accepted));
+    let warm = run(Rc::clone(&candidate), &format!("\n\n{source}"));
+    assert!(warm < cold, "warm={warm} cold={cold}");
+    assert!(std::sync::Arc::ptr_eq(
+        &cache,
+        &candidate
+            .param_evaluation(crate::module::UnitId::ENTRY)
+            .expect("reused cache")
+    ));
+}
+
+#[test]
+fn parameterized_recursive_return_cache_removes_and_restores_io() {
+    use crate::compiler_db::effects::EffectQueries;
+    use std::rc::Rc;
+    let unit = crate::module::ModuleId(0);
+    let source = "fn leaf(x: i64) -> i64 { println(x); return x; } fn left(f: fn(i64) -> i64, n: i64) -> fn(i64) -> i64 { if n == 0 { return |x: i64| f(x); } return right(f, n - 1); } fn right(f: fn(i64) -> i64, n: i64) -> fn(i64) -> i64 { return left(f, n); } @effects(no_io) fn clean(x: i64) -> i64 { let r = left(leaf, 2); return r(x); } fn main() { println(clean(1)); }";
+    let quiet = source.replace("println(x);", "");
+    let run = |queries: Rc<EffectQueries>, text: &str| {
+        let tokens = crate::lexer::Lexer::new(text).tokenize().unwrap();
+        let (program, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut checker = TypeChecker::new();
+        checker.set_effect_queries(queries, unit);
+        checker.check_program(&program);
+        checker.errors
+    };
+    let cold_quiet = run(Rc::new(EffectQueries::default()), &quiet);
+    assert!(cold_quiet.is_empty(), "cold quiet: {cold_quiet:?}");
+    let accepted = Rc::new(EffectQueries::default());
+    let errors = run(Rc::clone(&accepted), source);
+    assert!(
+        errors.iter().any(|e| e.code == ErrorCode::E2610),
+        "{errors:?}"
+    );
+    let original = accepted.param_evaluation(unit).unwrap();
+    let mut previous = Rc::clone(&accepted);
+    for text in [&quiet[..], source, &quiet[..]] {
+        let candidate = Rc::new(EffectQueries::default());
+        candidate.reuse_from(&previous);
+        assert!(candidate.param_evaluation(unit).is_some());
+        let errors = run(Rc::clone(&candidate), text);
+        if text == source {
+            assert!(
+                errors.iter().any(|e| e.code == ErrorCode::E2610),
+                "{errors:?}"
+            );
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        previous = candidate;
+        assert!(std::sync::Arc::ptr_eq(
+            &original,
+            &accepted.param_evaluation(unit).unwrap()
+        ));
+    }
+}
+
+#[test]
+fn parameterized_mixed_edit_stops_at_unchanged_answers() {
+    use crate::compiler_db::effects::EffectQueries;
+    use crate::semantic::param_effects::EDIT_BODY_VISITS;
+    use std::rc::Rc;
+    let unit = crate::module::UnitId::ENTRY;
+    let source = "fn pure(x: i64) -> i64 { x } fn noisy(x: i64) -> i64 { println(x); x } fn choose(f: fn(i64) -> i64) -> fn(i64) -> i64 { return f; } fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) } @effects(no_io) fn clean(x: i64) -> i64 { apply(choose(pure), x) } fn unrelated(x: i64) -> i64 { apply(pure, x) } fn main() { println(clean(1) + unrelated(1)); }";
+    let run = |queries: Rc<EffectQueries>, source: &str| {
+        let tokens = crate::lexer::Lexer::new(source).tokenize().unwrap();
+        let (program, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut checker = TypeChecker::new();
+        checker.set_effect_queries(queries, unit);
+        EDIT_BODY_VISITS.with(|v| v.borrow_mut().clear());
+        checker.check_program(&program);
+        (
+            checker.errors,
+            EDIT_BODY_VISITS.with(|v| v.borrow().clone()),
+        )
+    };
+    let accepted = Rc::new(EffectQueries::default());
+    assert!(run(Rc::clone(&accepted), source).0.is_empty());
+    let changed = source.replace("return f;", "pure(1); return f;");
+    let candidate = Rc::new(EffectQueries::default());
+    candidate.reuse_from(&accepted);
+    let (errors, visits) = run(candidate, &changed);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        !visits.is_empty(),
+        "edited body must use the incremental solver"
+    );
+    assert!(!visits.contains_key("unrelated"), "{visits:?}");
+    let candidate = Rc::new(EffectQueries::default());
+    candidate.reuse_from(&accepted);
+    let changed = source.replace("return f;", "return noisy;");
+    assert!(
+        run(Rc::new(EffectQueries::default()), &changed)
+            .0
+            .iter()
+            .any(|e| e.code == ErrorCode::E2610),
+        "cold IO control"
+    );
+    let (errors, visits) = run(candidate, &changed);
+    assert!(
+        errors.iter().any(|e| e.code == ErrorCode::E2610),
+        "{errors:?}; visits={visits:?}"
+    );
+    assert!(!visits.is_empty());
+    assert!(!visits.contains_key("unrelated"), "{visits:?}");
+}
+
+#[test]
+fn parameterized_mixed_revision_cycles_match_cold_evaluation() {
+    use crate::compiler_db::effects::EffectQueries;
+    use crate::semantic::param_effects::{EDIT_BODY_VISITS, EDIT_NODE_RESETS};
+    use std::rc::Rc;
+    let unit = crate::module::UnitId::ENTRY;
+    let base = "fn pure(x: i64) -> i64 { x } fn noisy(x: i64) -> i64 { println(x); x } fn left(f: fn(i64) -> i64, n: i64) -> fn(i64) -> i64 { if n == 0 { return f; } return right(f, n - 1); } fn right(f: fn(i64) -> i64, n: i64) -> fn(i64) -> i64 { return left(f, n); } fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) } @effects(no_io) fn clean(x: i64) -> i64 { let r = left(pure, 2); return apply(r, x); } fn unrelated(x: i64) -> i64 { return apply(pure, x); } fn main() { println(clean(1) + unrelated(1)); }";
+    let run = |queries: Rc<EffectQueries>, source: &str| {
+        let (program, errors) =
+            crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap())
+                .parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut checker = TypeChecker::new();
+        checker.set_effect_queries(queries, unit);
+        EDIT_BODY_VISITS.with(|v| v.borrow_mut().clear());
+        EDIT_NODE_RESETS.with(|v| v.borrow_mut().clear());
+        checker.check_program(&program);
+        let visits = EDIT_BODY_VISITS.with(|v| v.borrow().clone());
+        EDIT_NODE_RESETS.with(|counts| {
+            assert!(
+                counts.borrow().values().all(|&count| count == 1),
+                "{:?}",
+                counts.borrow()
+            );
+        });
+        (
+            checker
+                .errors
+                .into_iter()
+                .map(|error| error.code)
+                .collect::<Vec<_>>(),
+            visits,
+        )
+    };
+    let accepted = Rc::new(EffectQueries::default());
+    assert!(run(Rc::clone(&accepted), base).0.is_empty());
+    let cache = accepted.param_evaluation(unit).unwrap();
+    let noisy = base.replace("return f;", "return noisy;");
+    let split = noisy.replace("return left(f, n);", "return pure;");
+    let self_edge = base.replace("return right(f, n - 1);", "return left(f, n - 1);");
+    let mut previous = Rc::clone(&accepted);
+    for text in [&noisy[..], &split, base, &self_edge, &noisy, base] {
+        let cold = run(Rc::new(EffectQueries::default()), text).0;
+        let candidate = Rc::new(EffectQueries::default());
+        candidate.reuse_from(&previous);
+        let (errors, visits) = run(Rc::clone(&candidate), text);
+        assert_eq!(errors, cold, "source={text}; visits={visits:?}");
+        assert!(
+            !visits.is_empty(),
+            "semantic revision uses the mixed solver"
+        );
+        assert!(!visits.contains_key("unrelated"), "{visits:?}");
+        assert!(std::sync::Arc::ptr_eq(
+            &cache,
+            &accepted.param_evaluation(unit).unwrap()
+        ));
+        previous = candidate;
+    }
+}
+
+#[test]
+fn parameterized_mixed_inventory_edits_match_cold_evaluation() {
+    use crate::compiler_db::effects::EffectQueries;
+    use crate::semantic::param_effects::{EDIT_BODY_VISITS, JUDGE_CACHE_STATE};
+    use std::rc::Rc;
+    let unit = crate::module::UnitId::ENTRY;
+    let base = "fn pure(x: i64) -> i64 { x } fn choose() -> fn(i64) -> i64 { return pure; } @effects(no_io) fn clean(x: i64) -> i64 { let f = choose(); return f(x); } fn unrelated(x: i64) -> i64 { return pure(x); } fn main() { println(clean(1) + unrelated(1)); }";
+    let named = format!(
+        "{} fn fresh(x: i64) -> i64 {{ println(x); return x; }}",
+        base.replace("return pure;", "return fresh;")
+    );
+    let closure = base.replace("return pure;", "return |x: i64| { println(x); return x; };");
+    let run = |queries: Rc<EffectQueries>, source: &str| {
+        let (program, errors) =
+            crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap())
+                .parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut checker = TypeChecker::new();
+        checker.set_effect_queries(queries, unit);
+        EDIT_BODY_VISITS.with(|v| v.borrow_mut().clear());
+        JUDGE_CACHE_STATE.set(0);
+        checker.check_program(&program);
+        (
+            checker
+                .errors
+                .into_iter()
+                .map(|error| error.code)
+                .collect::<Vec<_>>(),
+            EDIT_BODY_VISITS.with(|v| v.borrow().clone()),
+            JUDGE_CACHE_STATE.get(),
+        )
+    };
+    let mut previous = Rc::new(EffectQueries::default());
+    assert!(run(Rc::clone(&previous), base).0.is_empty());
+    for text in [&named[..], base, &closure, base, &named, &closure, base] {
+        let (cold, _, cold_state) = run(Rc::new(EffectQueries::default()), text);
+        let candidate = Rc::new(EffectQueries::default());
+        candidate.reuse_from(&previous);
+        let (errors, visits, state) = run(Rc::clone(&candidate), text);
+        assert_eq!(errors, cold, "source={text}");
+        assert!(!visits.is_empty(), "inventory edit used a cold solve");
+        assert!(!visits.contains_key("unrelated"), "{visits:?}");
+        assert!(
+            state <= 3 * cold_state,
+            "retained={state} cold={cold_state}"
+        );
+        previous = candidate;
+    }
+}
+
+#[test]
+fn parameterized_mixed_edit_work_tracks_affected_bodies() {
+    use crate::compiler_db::effects::EffectQueries;
+    use crate::semantic::param_effects::{EDIT_BODY_VISITS, JUDGE_CACHE_STATE, JUDGE_STAGE_WORK};
+    use std::rc::Rc;
+    let unit = crate::module::UnitId::ENTRY;
+    let run = |queries: Rc<EffectQueries>, source: &str| {
+        let (program, errors) =
+            crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap())
+                .parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut checker = TypeChecker::new();
+        checker.set_effect_queries(queries, unit);
+        EDIT_BODY_VISITS.with(|v| v.borrow_mut().clear());
+        JUDGE_STAGE_WORK.set(0);
+        JUDGE_CACHE_STATE.set(0);
+        checker.check_program(&program);
+        assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+        (
+            EDIT_BODY_VISITS.with(|v| v.borrow().clone()),
+            JUDGE_STAGE_WORK.get(),
+            JUDGE_CACHE_STATE.get(),
+        )
+    };
+    for shape in ["depth", "fanout", "unrelated"] {
+        let mut previous_work = None;
+        for size in [8, 32, 128, 512] {
+            let mut source = String::from(
+                "fn pure(x: i64) -> i64 { return x; } fn noisy(x: i64) -> i64 { println(x); return x; } fn choose(f: fn(i64) -> i64) -> fn(i64) -> i64 { return f; } fn main() {} ",
+            );
+            for i in 0..size {
+                let callee = if shape == "depth" && i > 0 {
+                    format!("wrapper_{}", i - 1)
+                } else if shape == "unrelated" {
+                    "pure".into()
+                } else {
+                    "choose".into()
+                };
+                if shape == "unrelated" {
+                    source.push_str(&format!(
+                        "fn wrapper_{i}(x: i64) -> i64 {{ return {callee}(x); }} "
+                    ));
+                } else {
+                    source.push_str(&format!("fn wrapper_{i}(f: fn(i64) -> i64) -> fn(i64) -> i64 {{ return {callee}(f); }} "));
+                }
+            }
+            let accepted = Rc::new(EffectQueries::default());
+            let (_, _, cold_state) = run(Rc::clone(&accepted), &source);
+            let candidate = Rc::new(EffectQueries::default());
+            candidate.reuse_from(&accepted);
+            let unchanged = source.replace("return f;", "pure(1); return f;");
+            let (visits, _, _) = run(candidate, &unchanged);
+            assert!(
+                visits.len() == 1 && visits.values().sum::<usize>() <= 4,
+                "{shape} {size}: {visits:?}"
+            );
+            let candidate = Rc::new(EffectQueries::default());
+            candidate.reuse_from(&accepted);
+            let edited = source.replace("return f;", "return noisy;");
+            let (visits, work, state) = run(candidate, &edited);
+            let bodies: usize = visits.values().sum();
+            assert!(bodies <= 8 * size + 64, "{shape} {size}: bodies={bodies}");
+            if shape == "unrelated" {
+                assert_eq!(visits.len(), 1);
+            }
+            assert!(
+                state <= 3 * cold_state,
+                "{shape} {size}: state={state} cold={cold_state}"
+            );
+            if let Some(previous) = previous_work {
+                assert!(
+                    work <= 5 * previous + 256,
+                    "{shape} {size}: work={work} previous={previous}"
+                );
+            }
+            previous_work = Some(work);
+            eprintln!(
+                "mixed edit shape={shape} size={size} body_visits={bodies} stage_work={work} retained={state}"
+            );
+        }
+    }
+}
+
+#[test]
+fn parameterized_mixed_return_stage_edits_match_cold() {
+    use crate::compiler_db::effects::EffectQueries;
+    use std::rc::Rc;
+    let unit = crate::module::UnitId::ENTRY;
+    let run = |queries: Rc<EffectQueries>, source: &str| {
+        let (program, errors) =
+            crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap())
+                .parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut checker = TypeChecker::new();
+        checker.set_effect_queries(queries, unit);
+        checker.check_program(&program);
+        checker
+            .errors
+            .into_iter()
+            .map(|e| e.code)
+            .collect::<Vec<_>>()
+    };
+    for (before, after) in [
+        (
+            r#"fn base(f: fn(i64) -> i64, g: fn(i64) -> i64, n: i64) -> fn(i64) -> i64 { return |x: i64| f(x); }
+fn b(f: fn(i64) -> i64, g: fn(i64) -> i64, n: i64) -> fn(i64) -> i64 { if n == 0 { return |x: i64| f(x); } return b(g, f, n - 1); }
+@effects(no_io)
+fn user(x: i64) -> i64 { let r = b(|v: i64| v + 1, |v: i64| { println(v); return v; }, 3); return r(x); }
+fn main() { println(user(1)); }
+"#,
+            r#"fn base(f: fn(i64) -> i64, g: fn(i64) -> i64, n: i64) -> fn(i64) -> i64 { return |x: i64| f(x); }
+fn b(f: fn(i64) -> i64, g: fn(i64) -> i64, n: i64) -> fn(i64) -> i64 { if n == 0 { return |x: i64| f(x); } return base(f, g, n - 1); }
+@effects(no_io)
+fn user(x: i64) -> i64 { let r = b(|v: i64| v + 1, |v: i64| { println(v); return v; }, 3); return r(x); }
+fn main() { println(user(1)); }
+"#,
+        ),
+        (
+            r#"fn mk(f: fn(i64) -> i64) -> fn(i64) -> fn(i64) -> i64 { return |a: i64| { return |x: i64| f(x + a); }; }
+@effects(no_io)
+fn user(x: i64) -> i64 { let r = mk(|v: i64| { println(v); return v; }); let q = r(1); return x; }
+fn main() { println(user(1)); }
+"#,
+            r#"fn mk(f: fn(i64) -> i64) -> fn(i64) -> fn(i64) -> i64 { return |a: i64| { return |x: i64| f(x + a); }; }
+@effects(no_io)
+fn user(x: i64) -> i64 { let r = mk(|v: i64| { println(v); return v; }); let q = r(1); return q(x); }
+fn main() { println(user(1)); }
+"#,
+        ),
+    ] {
+        let accepted = Rc::new(EffectQueries::default());
+        run(Rc::clone(&accepted), before);
+        let cold = run(Rc::new(EffectQueries::default()), after);
+        let candidate = Rc::new(EffectQueries::default());
+        candidate.reuse_from(&accepted);
+        assert_eq!(run(candidate, after), cold);
+    }
+}
+
+#[test]
+fn immutable_callback_alias_depth_preserves_identity() {
+    for depth in [8, 32, 64, 65, 128, 512] {
+        for noisy in [false, true] {
+            let mut source = String::from(
+                "fn apply(f:fn(i64)->i64,x:i64)->i64 { f(x) } @effects(no_io) fn clean(x:i64)->i64 {",
+            );
+            source.push_str(if noisy {
+                "let a0 = |v:i64| {println(v); v+1};"
+            } else {
+                "let a0 = |v:i64| v+1;"
+            });
+            for n in 1..depth {
+                source.push_str(&format!("let a{n}=a{};", n - 1));
+            }
+            source.push_str(&format!("apply(a{},x) }} fn other(x:i64)->i64 {{ apply(|v:i64| {{println(v); v+2}},x) }} fn main() {{println(clean(1)+other(1));}}",depth-1));
+            let (program, errors) =
+                crate::parser::Parser::new(crate::lexer::Lexer::new(&source).tokenize().unwrap())
+                    .parse();
+            assert!(errors.is_empty());
+            let mut checker = TypeChecker::new();
+            checker.check_program(&program);
+            let violations: Vec<_> = checker
+                .errors
+                .iter()
+                .filter(|e| e.code == ErrorCode::E2610)
+                .collect();
+            assert_eq!(
+                violations.len(),
+                usize::from(noisy),
+                "depth={depth} noisy={noisy}: {:?}",
+                checker.errors
+            );
+        }
+    }
+}
+
+#[test]
+fn branching_callback_alias_depth_preserves_identity() {
+    for depth in [8, 32, 64, 65, 128, 512] {
+        for noisy in [false, true] {
+            let mut source = String::from(
+                "fn apply(f:fn(i64)->i64,x:i64)->i64 { f(x) } @effects(no_io) fn clean(x:i64)->i64 {",
+            );
+            source.push_str(if noisy {
+                "let a0 = |v:i64| {println(v); v+1};"
+            } else {
+                "let a0 = |v:i64| v+1;"
+            });
+            for n in 1..depth {
+                source.push_str(&format!("let a{n}=x > 0 ? a{} : a{};", n - 1, n - 1));
+            }
+            source.push_str(&format!("apply(a{},x) }} fn other(x:i64)->i64 {{ apply(|v:i64| {{println(v); v+2}},x) }} fn main() {{println(clean(1)+other(1));}}",depth-1));
+            let (program, errors) =
+                crate::parser::Parser::new(crate::lexer::Lexer::new(&source).tokenize().unwrap())
+                    .parse();
+            assert!(errors.is_empty());
+            let mut checker = TypeChecker::new();
+            checker.check_program(&program);
+            let violations: Vec<_> = checker
+                .errors
+                .iter()
+                .filter(|e| e.code == ErrorCode::E2610)
+                .collect();
+            assert_eq!(
+                violations.len(),
+                usize::from(noisy),
+                "depth={depth} noisy={noisy}: {:?}",
+                checker.errors
             );
         }
     }

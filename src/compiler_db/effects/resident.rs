@@ -515,6 +515,7 @@ struct UnitState {
     >,
     loans: crate::semantic::effects::FactMap<FunctionId, Option<Span>>,
     contracts: Arc<EffectFacts<EffectWitness>>,
+    params: Arc<super::ParamContracts>,
 }
 
 impl EffectQueries {
@@ -732,6 +733,12 @@ impl EffectQueries {
                 .unwrap_or_default(),
             loans: self.loan_retention_facts.borrow().get(&unit)?.clone(),
             contracts: self.contract_facts.borrow().get(&unit)?.clone(),
+            params: self
+                .contract_params
+                .borrow()
+                .get(&unit)
+                .cloned()
+                .unwrap_or_default(),
         })
     }
 
@@ -759,6 +766,9 @@ impl EffectQueries {
         self.contract_facts
             .borrow_mut()
             .insert(unit, previous.contracts);
+        self.contract_params
+            .borrow_mut()
+            .insert(unit, previous.params);
         self.resident_helpers
             .borrow_mut()
             .get_or_insert_with(HashMap::new)
@@ -803,11 +813,21 @@ impl EffectQueries {
             let contract = region
                 .contract_summary(unit, id)
                 .context("changed contract summary")?;
+            let params = region.contract_params(unit, id);
             if self.purity(unit, id) != purity
                 || self.loan_retention(unit, id) != loan
                 || self.contract_summary(unit, id).as_ref() != Some(&contract)
+                || self.contract_params(unit, id) != params
             {
                 changed.insert(id);
+            }
+            {
+                let mut all = self.contract_params.borrow_mut();
+                let all = Arc::make_mut(all.entry(unit).or_default());
+                match params {
+                    Some(params) => all.insert(id, params),
+                    None => all.remove(&id),
+                };
             }
             if id == source
                 && let Some(seed) = region.default_purity(unit, source)
@@ -947,6 +967,9 @@ impl EffectQueries {
         self.contract_facts
             .borrow_mut()
             .extend(candidate.contract_facts.borrow_mut().drain());
+        self.contract_params
+            .borrow_mut()
+            .extend(candidate.contract_params.borrow_mut().drain());
         self.affected
             .borrow_mut()
             .extend(candidate.affected.borrow_mut().drain());

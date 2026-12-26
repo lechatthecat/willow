@@ -1506,7 +1506,7 @@ fn decode_tokens(bytes: &Bytes) -> Result<Rc<TokenInventory>> {
 // Canonical spans preserve optional-marker presence (including spawn).
 // Ordered field operations and invocation identity are part of derived effects.
 // Exit ordinals associate returned receivers with reaching field definitions.
-const DERIVED_WIRE_VERSION: u8 = 20;
+const DERIVED_WIRE_VERSION: u8 = 21;
 
 #[cfg(test)]
 thread_local! {

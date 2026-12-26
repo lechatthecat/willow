@@ -317,6 +317,17 @@ pub struct TypeChecker {
     /// Function values and indirect calls for E2604.
     indirect_lock: crate::semantic::indirect_lock::IndirectInputs,
     effect_graph_only: Option<crate::semantic::call_graph::CallGraph>,
+    /// Shared parameterized-effect judgment of the current effect region.
+    param_judgment: Option<crate::semantic::param_effects::Judgment>,
+    /// Whether the checked unit is the entry program, fixed by an abstract
+    /// template checker that has no effect owner of its own.
+    closed_world: Option<bool>,
+    /// Closed per-bit summaries of this unit's callables, captured for the
+    /// AI snapshot when one is being built.
+    judged_effects: HashMap<FunctionId, crate::semantic::param_effects::Judged>,
+    /// Lock-held call sites judged with their arguments: `None` when the
+    /// call cannot wait, otherwise the certainty that it may.
+    judged_locks: HashMap<Span, Option<crate::semantic::param_effects::Certainty>>,
 }
 
 /// Internal callable identity for a non-generic interface default body. The
@@ -538,6 +549,10 @@ impl TypeChecker {
             effect_inputs: Default::default(),
             indirect_lock: Default::default(),
             effect_graph_only: None,
+            param_judgment: None,
+            closed_world: None,
+            judged_effects: HashMap::new(),
+            judged_locks: HashMap::new(),
         }
     }
 

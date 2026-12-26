@@ -185,7 +185,11 @@ publication by this command.
 JSON uses `schema: "willow.semantic-diff.v3"` with `status`, `base`, `target`,
 `changes`, and `summary`. Each change identifies its symbol and match result,
 added/removed effects, witness causes and certainty, impacted callers, contracts,
-public API changes, and call-target changes. Symbol matching uses module-relative
+public API changes, and call-target changes. For allocation, blocking,
+suspension, panic and I/O, the effects and cause `certainty` (`compiler-proven`,
+`conservative-bound` or `unknown`) come from the compiler summary that
+`willow check` uses for `@effects` contracts. Other labels, such as
+`missing-source`, can also appear. Symbol matching uses module-relative
 declaration names and kinds, then pairs unique unmatched declarations within the
 same scope by signature and identifier-independent body structure. Such changes
 use `match: "renamed"` and `renamed_to`; exported renames use `public_api: "renamed"`.
@@ -210,7 +214,7 @@ Call-target comparison follows the correspondence while retaining the original
 the target set actually changed. Text output presents source names for dispatch,
 lambda and function-value summaries. Paths use workspace-relative `/` separators.
 The legacy `edit verify` envelope remains unchanged. Effects use
-`willow.effects.v3`; this report uses v3 (v4 with contract approval policy).
+`willow.effects.v4`; this report uses v3 (v4 with contract approval policy).
 `summary.assumptions.base/target` locates reviewed dependencies of declared
 contracts, including unchanged contracts. Clients must reject unknown versions.
 

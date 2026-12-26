@@ -170,7 +170,7 @@ Successful query envelopes carry `revision` and `result`; an invalid revision
 returns top-level `status: stale` before lookup. Unknown positions/identities,
 ambiguous source positions and incomplete evidence remain distinct.
 
-Effect responses and impact objects carry `schema: "willow.effects.v3"`.
+Effect responses and impact objects carry `schema: "willow.effects.v4"`.
 Effect responses have `effects`; each impact node has the same `effects` array.
 Every array contains all seven runtime capability bits, including absent effects:
 
@@ -183,6 +183,15 @@ Every array contains all seven runtime capability bits, including absent effects
 witness nor uncertainty remains in the analyzed graph. Evidence wins over
 uncertainty for `state`, but `unknown_reasons` remains populated. Indirect-call
 candidate bodies alone cannot establish `may` for the indirect caller.
+
+For allocation, blocking, suspension, panic and I/O, the state comes from the
+compiler's summary of the function, the same one `willow check` uses for
+`@effects` contracts and lock checks. That summary follows the function values
+each caller actually passes. `bounds.judged` holds it as three bit masks:
+`proven` bits are `may` with `evidence_kind: "compiler-proven"`, `bound` bits
+are `may` with `evidence_kind: "conservative-bound"` (no witness reaches the
+bit, but a function value the compiler could not narrow might reach it), and
+`unknown` bits are `unknown`. A bit in none of the masks is `none`.
 Reasons include `indirect-call`, `unresolved-callee`, `incomplete-flow`,
 `missing-body`, `external-interop`, `missing-witness` and `missing-source`.
 One representative location per reason category is retained; null means no

@@ -474,8 +474,7 @@ impl Domain {
             shard.function.runtime_effects = RuntimeEffects::ALL.bits();
             shard.function.unresolved = vec![generics::UNINSTANTIATED.into()];
             shard.requires_context = false;
-            shard.higher_order = None;
-            shard.base = None;
+            shard.judged = None;
             shard.complete = None;
             shard.witnesses = None;
             shard.compiler = None;

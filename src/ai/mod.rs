@@ -12,7 +12,6 @@ mod effect_states;
 pub mod evidence;
 pub(crate) mod generics;
 mod graph;
-mod higher_order;
 mod indirect;
 mod interfaces;
 pub mod interop;
@@ -211,6 +210,13 @@ pub(crate) fn capture_panic_evidence(
     unit.semantic.panic_evidence = evidence;
 }
 
+pub(crate) fn capture_judged_effects(
+    unit: &mut CapturedUnit,
+    judged: HashMap<FunctionId, crate::semantic::param_effects::Judged>,
+) {
+    unit.semantic.judged = judged;
+}
+
 pub(crate) struct CapturedUnit {
     graph: CallGraph,
     indirect: indirect::Inputs,
@@ -266,7 +272,6 @@ pub(crate) fn capture(
         symbols: symbol_facts,
     } = inputs;
     let mut result = capture_unit_declarations(program, graph, indirect, symbol_facts, symbols);
-    result.semantic.higher_order = higher_order::capture::capture(program, calls, indirect, types);
     let mut pending = capture_body_roots(program, index);
     // The complete program contains injected method copies. A body fragment
     // has only their source, so project those same receiver identities from
@@ -1249,7 +1254,6 @@ fn snapshot_with_boundary(
         functions,
         semantic,
     };
-    higher_order::save_bases(&mut snapshot);
     let spawn_only_edges = semantic::spawn_only_edges(&snapshot);
     if let Some(reuse) = effect_reuse {
         reuse.propagate_boundary(
@@ -2388,6 +2392,12 @@ fn attach_item_imports(
     }
 }
 
+/// The stored semantic-facts layout. Snapshots and effect-cache shards carry
+/// it in their compatibility key, so a layout change never reads an old one.
+/// Format 2 stores the compiler's judged summaries instead of the
+/// higher-order projection inputs.
+const SEMANTIC_FORMAT: &str = "semantic-format-2";
+
 /// Entry, compiler options, target and project manifests that a snapshot is
 /// only compatible with.
 fn compatibility_config(
@@ -2397,7 +2407,7 @@ fn compatibility_config(
 ) -> Result<String> {
     let inputs = frontend.db.inputs();
     let mut config = format!(
-        "{}|{:?}|{:?}|{}",
+        "{SEMANTIC_FORMAT}|{}|{:?}|{:?}|{}",
         entry.display(),
         inputs.options,
         inputs.target,

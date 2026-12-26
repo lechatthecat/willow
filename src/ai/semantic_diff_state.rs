@@ -204,6 +204,18 @@ impl ReportState {
             } else {
                 causes.unknown.remove(key);
             }
+            match members
+                .iter()
+                .filter_map(|f| patch.semantic.judged.get(&f.id).copied())
+                .reduce(Judged::join)
+            {
+                Some(judged) => {
+                    causes.judged.insert(key.to_owned(), judged);
+                }
+                None => {
+                    causes.judged.remove(key);
+                }
+            }
             for i in 0..RuntimeEffects::BIT_COUNT {
                 let bit = RuntimeEffects::from_bit(i).bits();
                 let address = (key.to_owned(), bit);
@@ -759,33 +771,12 @@ impl Capture {
                 .collect();
             fact.callees.sort();
             fact.callees.dedup();
-            let waiting = RuntimeEffects::MAY_BLOCK
-                .union(RuntimeEffects::MAY_SUSPEND)
-                .bits();
-            let mut bits = patch
-                .semantic
-                .compiler_effects
-                .get(&f.id)
-                .map_or(f.runtime_effects, |checked| {
-                    (f.runtime_effects & !waiting) | (checked & waiting)
-                });
+            let (bits, decided) = summary_bits(&patch.semantic, f);
             self.panic_evidence.remove(key);
             if let Some(evidence) = patch.semantic.panic_evidence.get(&f.id) {
-                if evidence.status == crate::semantic::type_checker::PanicStatus::Proven {
-                    bits &= !RuntimeEffects::MAY_PANIC
-                        .union(RuntimeEffects::MAY_CHECKED_PANIC)
-                        .bits();
-                }
                 self.panic_evidence.insert(key.clone(), evidence.clone());
             }
-            fact.effects = Some(EffectState {
-                may: bits,
-                unknown: if f.unknown {
-                    RuntimeEffects::ALL.bits() & !bits
-                } else {
-                    0
-                },
-            });
+            fact.effects = Some(effect_state(bits, decided, f.unknown));
             graph_edges += old.callees.len() + fact.callees.len();
             for callee in &old.callees {
                 if let Some(callers) = self.baseline.callers.get_mut(callee) {
@@ -813,7 +804,7 @@ impl Capture {
                     hash_serialized(&(contract, self.panic_evidence.get(key)))?,
                 );
                 if bits & contract_bits(contract) != 0
-                    || (f.unknown && contract_bits(contract) != 0)
+                    || (f.unknown && contract_bits(contract) & !decided != 0)
                 {
                     self.violations.insert(key.clone());
                 } else {

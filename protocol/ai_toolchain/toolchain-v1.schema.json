@@ -240,7 +240,7 @@
           }
         },
         "schema": {
-          "const": "willow.effects.v3"
+          "const": "willow.effects.v4"
         }
       }
     },
@@ -414,6 +414,7 @@
           "evidence_kind": {
             "enum": [
               "compiler-proven",
+              "conservative-bound",
               "runtime-checked",
               "assumption",
               "unknown"
@@ -436,7 +437,7 @@
       ],
       "properties": {
         "schema": {
-          "const": "willow.effects.v3"
+          "const": "willow.effects.v4"
         },
         "effects": {
           "$ref": "#/$defs/effectStates"
@@ -460,6 +461,31 @@
               ],
               "minimum": 0,
               "maximum": 127
+            },
+            "judged": {
+              "type": "object",
+              "required": [
+                "proven",
+                "bound",
+                "unknown"
+              ],
+              "properties": {
+                "proven": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 127
+                },
+                "bound": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 127
+                },
+                "unknown": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 127
+                }
+              }
             }
           }
         },

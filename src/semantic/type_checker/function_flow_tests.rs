@@ -237,11 +237,14 @@ fn function_flow_full_type_fallback() {
 
 #[test]
 fn function_flow_public_return_escapes_callback_parameters() {
-    reject(
-        "pub fn exported()->fn(fn(i64)->i64)->i64 { return apply; } fn apply(f:fn(i64)->i64)->i64 { return f(1); }",
-        "",
-        "apply(safe);",
-    );
+    let extra = "pub fn exported()->fn(fn(i64)->i64)->i64 { return apply; } fn apply(f:fn(i64)->i64)->i64 { return f(1); }";
+    // The lock site judges its own argument: the escaped address of
+    // `apply` does not widen a direct call with `safe`.
+    accept(extra, "", "apply(safe);");
+    // The escaped value reaches the waiting argument through `exported`.
+    reject(extra, "", "apply(safe); let g=exported(); g(slow);");
+    // A waiting argument outside the lock does not leak into the lock site.
+    accept(extra, "let g=exported(); g(slow);", "apply(safe);");
 }
 #[test]
 fn function_flow_private_method_parameter_safe() {

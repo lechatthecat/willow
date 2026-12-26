@@ -39,6 +39,9 @@ pub enum SyntheticKind {
     LocalNamespace,
     ForeignReceiver,
     StdNamespace,
+    /// Effect-judgment node: a closed parameter bucket, a callable judged
+    /// with its own parameters closed, or a lock-held call site.
+    Judgment,
 }
 
 impl SyntheticKind {

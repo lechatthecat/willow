@@ -1077,7 +1077,7 @@ fn main() {{ println(exercise()); }}
         }
         for function in ["helper", "exercise"] {
             let evidence = unified_assumption_effects(&f, function);
-            assert_eq!(evidence["schema"], "willow.effects.v3");
+            assert_eq!(evidence["schema"], "willow.effects.v4");
             assert_eq!(evidence["assumptions"]["no_io"]["kind"], "assumption");
             assert_eq!(!evidence["assumptions"]["no_wait"].is_null(), no_block);
             assert_eq!(!evidence["assumptions"]["no_suspend"].is_null(), no_block);

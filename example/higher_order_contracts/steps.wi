@@ -1,0 +1,6 @@
+// Higher-order helpers. Their effects depend on the callbacks they get.
+module steps;
+pub fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }
+pub fn twice(f: fn(i64) -> i64, x: i64) -> i64 { return apply(f, apply(f, x)); }
+pub fn adder(n: i64) -> fn(i64) -> i64 { return |v: i64| v + n; }
+pub fn then_inc(f: fn(i64) -> i64) -> fn(i64) -> i64 { return |v: i64| f(v) + 1; }

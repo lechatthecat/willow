@@ -17,11 +17,30 @@ use crate::semantic::indirect_lock::{
 use super::TypeChecker;
 
 impl TypeChecker {
+    /// Whether this unit is the entry program: its callers are all in it,
+    /// so a `pub` callable's parameters only receive values the unit passes.
+    /// An imported module's `pub` callables have callers it cannot see.
+    pub(super) fn closed_world_unit(&self) -> bool {
+        self.closed_world.unwrap_or_else(|| {
+            self.effect_queries
+                .as_ref()
+                .map_or(self.module_path.is_none(), |(_, unit)| {
+                    unit.role() == crate::module::UnitRole::Entry
+                })
+        })
+    }
+
+    /// Resolve function values and judge parameterized effects. `retain`
+    /// records the flow in the unit's resident queries; an abstract template
+    /// checker judges its bodies without touching that shared state.
     pub(super) fn refine_function_flow(
         &mut self,
         program: &crate::parser::ast::Program,
         graph: &mut CallGraph,
+        retain: bool,
     ) {
+        let mut buckets = crate::semantic::param_effects::ParamBuckets::new();
+        let closed_world = self.closed_world_unit();
         let cross_owner = crate::semantic::function_flow::resolve(
             program,
             &self.expr_types,
@@ -30,12 +49,15 @@ impl TypeChecker {
             &mut self.indirect_lock,
             self.effect_queries
                 .as_ref()
-                .filter(|(q, _)| q.observes_fields())
+                .filter(|(q, _)| retain && q.observes_fields())
                 .map(|(q, u)| (q.as_ref(), *u)),
+            Some(&mut buckets),
+            closed_world,
         );
-        if let Some((queries, unit)) = &self.effect_queries {
+        if retain && let Some((queries, unit)) = &self.effect_queries {
             queries.bind_values(*unit, graph, &mut self.indirect_lock);
         }
+        let declared = graph.clone();
         let mut complete: HashMap<FunctionId, bool> = HashMap::new();
         for call in &self.indirect_lock.calls {
             *complete.entry(call.caller).or_insert(true) &= call.targets.is_some();
@@ -82,7 +104,82 @@ impl TypeChecker {
                 },
             );
         }
+        self.judged_locks.clear();
+        self.param_judgment = self.judge_param_effects(program, &declared, &refined, &buckets);
         *graph = refined;
+    }
+
+    /// Lock-held calls judged with their actual arguments state how certain
+    /// the wait is.
+    pub(super) fn with_lock_certainty(&self, diagnostic: Diagnostic, span: Span) -> Diagnostic {
+        match self.judged_locks.get(&span) {
+            Some(Some(certainty)) => {
+                diagnostic.with_note(format!("certainty: {}", certainty.label()))
+            }
+            _ => diagnostic,
+        }
+    }
+
+    /// Build the shared parameterized-effect judgment from the checked call
+    /// identities, the function values and their closed-world buckets.
+    fn judge_param_effects(
+        &self,
+        program: &crate::parser::ast::Program,
+        declared: &CallGraph,
+        refined: &CallGraph,
+        buckets: &crate::semantic::param_effects::ParamBuckets,
+    ) -> Option<crate::semantic::param_effects::Judgment> {
+        let inputs = &self.indirect_lock;
+        let index = &self.effect_index;
+        let local_target = |id| index.local_target(id);
+        // Callables of other units this session already checked.
+        let foreign = |id: FunctionId| {
+            let (queries, unit) = self.effect_queries.as_ref()?;
+            let (owner, target) = queries.external_target(*unit, &id, &index.imports)?;
+            queries
+                .contract_params(owner, target)
+                .map(|params| std::sync::Arc::clone(&params.shape))
+        };
+        let judged = crate::semantic::param_effects::Inputs {
+            program,
+            calls: &self.analysis_calls,
+            types: &self.expr_types,
+            origins: inputs.values.iter().map(|v| (v.span, v.target)).collect(),
+            super_calls: inputs.super_calls.iter().copied().collect(),
+            indirect: inputs.calls.iter().map(|c| c.span).collect(),
+            local_target: &local_target,
+            hierarchy: &index.hierarchy,
+            foreign: &foreign,
+        };
+        let locks = self
+            .effect_inputs
+            .sites
+            .iter()
+            .map(|s| s.span)
+            .chain(inputs.lock_sites.iter().map(|s| s.0))
+            .collect();
+        let mut cache = self
+            .effect_queries
+            .as_ref()
+            .and_then(|(queries, unit)| queries.param_evaluation(*unit));
+        let result = crate::semantic::param_effects::judge(
+            &judged,
+            declared,
+            refined,
+            &inputs.calls,
+            buckets,
+            &locks,
+            &mut cache,
+        );
+        if let Some((queries, unit)) = &self.effect_queries {
+            let mut evaluations = queries.param_evaluations.borrow_mut();
+            if let Some(cache) = cache {
+                evaluations.insert(*unit, cache);
+            } else {
+                evaluations.remove(unit);
+            }
+        }
+        result
     }
     /// A named function or a lambda of type `ty` became a value that
     /// indirect calls can reach.
@@ -267,7 +364,7 @@ impl TypeChecker {
             if call.targets.is_some() {
                 exact.insert(call.span);
             }
-            if !locks.contains(&call.span) {
+            if !locks.contains(&call.span) || self.judged_locks.get(&call.span) == Some(&None) {
                 continue;
             }
             for target in targets {
@@ -277,11 +374,13 @@ impl TypeChecker {
                 let (witness, owner) = witnesses
                     .get(target)
                     .map_or((cause.span, owner), |&span| (span, None));
-                self.push(Diagnostic::new(Severity::Error,ErrorCode::E2604,
+                let diagnostic = Diagnostic::new(Severity::Error,ErrorCode::E2604,
                     "cannot call a waiting function value while holding a Willow lock")
                     .with_label(Label::primary(call.span,"this function value can suspend the task or block the scheduler worker before returning"))
                     .with_wait_cause(Label::secondary(witness,"this function value may wait and has a matching parameter count"), owner)
-                    .with_help("call the function value outside the critical section"));
+                    .with_help("call the function value outside the critical section");
+                let diagnostic = self.with_lock_certainty(diagnostic, call.span);
+                self.push(diagnostic);
                 break;
             }
         }
@@ -476,6 +575,7 @@ impl TypeChecker {
         for (span, bits) in lock_sites {
             let hit = bits & waiting;
             if hit == 0
+                || self.judged_locks.get(&span) == Some(&None)
                 || !lock_types
                     .get(&span)
                     .is_some_and(|keys| keys.intersects(&value_types, hit))
@@ -510,6 +610,7 @@ impl TypeChecker {
                     "this function value may wait and has a matching parameter count",
                 ));
             }
+            let diagnostic = self.with_lock_certainty(diagnostic, span);
             self.push(diagnostic);
         }
 

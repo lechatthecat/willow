@@ -1,13 +1,14 @@
 //! Witness-backed effects, independent of conservative safety capability bits.
 use super::evidence::{CapabilityOperation, WitnessKind};
 use super::*;
+use crate::semantic::param_effects::{Certainty, Judged};
 #[cfg(test)]
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 use std::collections::VecDeque;
 
-pub const SCHEMA: &str = "willow.effects.v3";
+pub const SCHEMA: &str = "willow.effects.v4";
 const COUNT: usize = RuntimeEffects::BIT_COUNT as usize;
 const MISSING_WITNESS: usize = 5;
 const REASONS: [UnknownReasonCode; 12] = [
@@ -221,6 +222,9 @@ pub enum State {
 #[serde(rename_all = "kebab-case")]
 pub enum EvidenceKind {
     CompilerProven,
+    /// The judged summary keeps the bit only as a sound bound: no concrete
+    /// witness reaches it, but no unresolved world is involved either.
+    ConservativeBound,
     Unknown,
     Assumption,
 }
@@ -279,22 +283,15 @@ pub(super) struct Analysis {
     witnesses: Vec<WitnessEvidence>,
     reasons: Vec<UnknownReason>,
     spawn_only_edges: std::collections::HashSet<(usize, usize)>,
+    /// The compiler's closed parameterized summary per function, when the
+    /// contract judgment produced one. It decides `Judged::BITS` for output.
+    judged: Vec<Option<Judged>>,
+    /// The reason an open-world judged bit cites when no local reason does.
+    judged_unknown: UnknownReason,
     pub edge_visits: usize,
 }
 impl Analysis {
     pub fn new(snapshot: &Snapshot) -> Self {
-        if !snapshot.semantic.higher_order.is_empty() {
-            let projected = super::higher_order::project(snapshot);
-            let mut result = Self::from_projected(&projected);
-            for witness in &mut result.witnesses {
-                super::higher_order::canonical_id(&mut witness.function);
-            }
-            return result;
-        }
-        Self::from_projected(snapshot)
-    }
-
-    fn from_projected(snapshot: &Snapshot) -> Self {
         let index = graph::Index::new(&snapshot.functions);
         let mut result = Self {
             assumptions: super::assumptions::Analysis::new(snapshot),
@@ -304,24 +301,20 @@ impl Analysis {
             witnesses: Vec::new(),
             reasons: Vec::new(),
             spawn_only_edges: super::semantic::spawn_only_edges(snapshot),
+            judged: snapshot
+                .functions
+                .iter()
+                .map(|f| snapshot.semantic.judged.get(&f.id).copied())
+                .collect(),
+            judged_unknown: UnknownReason {
+                code: UnknownReasonCode::UnresolvedCallee,
+                callee: None,
+                fallback: Vec::new(),
+                location: None,
+            },
             edge_visits: 0,
         };
-        let mut declared_absent = vec![RuntimeEffects::NONE; snapshot.functions.len()];
-        for bridge in &snapshot.semantic.interop.bridges {
-            if let Some(&i) = index.by_id.get(bridge.function.as_str()) {
-                // Unreviewed task calls park on the pool. Reviewed direct calls
-                // exclude worker blocking through their explicit assumption.
-                declared_absent[i] = declared_absent[i].union(RuntimeEffects::MAY_BLOCK);
-                if bridge.symbol.assumes_no_io() {
-                    declared_absent[i] = declared_absent[i].union(RuntimeEffects::MAY_IO);
-                }
-                if bridge.symbol.assumes_no_block() {
-                    declared_absent[i] = declared_absent[i].union(RuntimeEffects::MAY_SUSPEND);
-                }
-                let unknown = RuntimeEffects::ALL.difference(declared_absent[i]);
-                result.reason(i, unknown.bits(), 4, None);
-            }
-        }
+        let declared_absent = result.interop_reasons(snapshot, &index);
         let mut bodies = vec![false; snapshot.functions.len()];
         for flow in &snapshot.semantic.flows {
             if let Some(&i) = index.by_id.get(flow.function.as_str()) {
@@ -512,6 +505,31 @@ impl Analysis {
         // bounds, including a cycle beside an independently witnessed path.
         result.propagate(snapshot, &index, missing);
         result
+    }
+    /// Seed external-interop reasons for Rust bridges and return the effects
+    /// each bridged function declares absent.
+    fn interop_reasons(
+        &mut self,
+        snapshot: &Snapshot,
+        index: &graph::Index<'_>,
+    ) -> Vec<RuntimeEffects> {
+        let mut declared_absent = vec![RuntimeEffects::NONE; snapshot.functions.len()];
+        for bridge in &snapshot.semantic.interop.bridges {
+            if let Some(&i) = index.by_id.get(bridge.function.as_str()) {
+                // Unreviewed task calls park on the pool. Reviewed direct calls
+                // exclude worker blocking through their explicit assumption.
+                declared_absent[i] = declared_absent[i].union(RuntimeEffects::MAY_BLOCK);
+                if bridge.symbol.assumes_no_io() {
+                    declared_absent[i] = declared_absent[i].union(RuntimeEffects::MAY_IO);
+                }
+                if bridge.symbol.assumes_no_block() {
+                    declared_absent[i] = declared_absent[i].union(RuntimeEffects::MAY_SUSPEND);
+                }
+                let unknown = RuntimeEffects::ALL.difference(declared_absent[i]);
+                self.reason(i, unknown.bits(), 4, None);
+            }
+        }
+        declared_absent
     }
     fn seed_terminal_unknowns(&mut self, snapshot: &Snapshot, index: &graph::Index<'_>) {
         // The aggregate unknown flag records reachability, not a new local
@@ -771,12 +789,45 @@ impl Analysis {
                 } else {
                     None
                 };
-                let reasons: Vec<_> = fact
+                let mut reasons: Vec<_> = fact
                     .reasons
                     .iter()
                     .flatten()
                     .map(|&i| reason(&self.reasons[i]))
                     .collect();
+                let mask = 1u8 << bit;
+                if let Some(judged) = self.judged[function].filter(|_| Judged::BITS & mask != 0) {
+                    // The judged summary is the one every consumer reads: it
+                    // replaces the monomorphic bound for the bits it decides.
+                    let (state, evidence_kind) = match judged.certainty(mask) {
+                        Some(Certainty::Proven) => (State::May, EvidenceKind::CompilerProven),
+                        Some(Certainty::Bound) => (State::May, EvidenceKind::ConservativeBound),
+                        Some(Certainty::Unknown) => (State::Unknown, EvidenceKind::Unknown),
+                        None => {
+                            reasons.clear();
+                            let kind = if assumed.is_some() {
+                                EvidenceKind::Assumption
+                            } else {
+                                EvidenceKind::CompilerProven
+                            };
+                            (State::None, kind)
+                        }
+                    };
+                    if state == State::Unknown && reasons.is_empty() {
+                        reasons.push(reason(&self.judged_unknown));
+                    }
+                    return EffectState {
+                        effect: mask,
+                        state,
+                        evidence_kind,
+                        assumption: assumed.map(&assumption),
+                        witness: fact
+                            .witness
+                            .filter(|_| state == State::May)
+                            .map(|i| witness(&self.witnesses[i])),
+                        unknown_reasons: reasons,
+                    };
+                }
                 EffectState {
                     effect: 1u8 << bit,
                     state: if fact.witness.is_some() {

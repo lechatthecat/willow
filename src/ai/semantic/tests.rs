@@ -511,12 +511,20 @@ fn dispatch_effects_workspace_union_scales_with_sites_and_implementations() {
         let revision = snapshot.revision.clone();
         let mut session = QuerySession::new(snapshot).unwrap();
         let value = session.query(QueryRequest::Effects { revision, function });
+        // `api` is checked before the modules that implement `Worker`, so the
+        // contract judgment bounds the dispatch conservatively; effects
+        // reports the same judgment as `check`.
+        let judged = u64::from(crate::semantic::param_effects::Judged::BITS);
         assert!(
             value["result"]["effects"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|e| e["state"] == "none"),
+                .all(|e| if e["effect"].as_u64().unwrap() & judged != 0 {
+                    e["state"] == "may" && e["evidence_kind"] == "conservative-bound"
+                } else {
+                    e["state"] == "none"
+                }),
             "{value}"
         );
         assert_eq!(edges, n + 1);
@@ -1088,7 +1096,7 @@ fn builtin_allocation_paths_direct_policy_reaches_contextual_queries() {
     )
     .analysis_with_emitter(&mut crate::diagnostics::HumanEmitter)
     .unwrap();
-    assert!(!snapshot.semantic.higher_order.is_empty());
+    assert!(!snapshot.semantic.judged.is_empty());
     let id = snapshot
         .functions
         .iter()

@@ -176,6 +176,9 @@ pub struct UnknownCause {
 pub struct EffectBounds {
     pub runtime: u8,
     pub compiler: Option<u8>,
+    /// The closed parameterized summary the contract judgment produced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judged: Option<crate::semantic::param_effects::Judged>,
 }
 
 /// Counts after filtering and source-site deduplication in the direct CLI.

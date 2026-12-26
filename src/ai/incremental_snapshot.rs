@@ -556,11 +556,6 @@ impl VerificationSnapshotState {
                 + semantic.witnesses.values().map(Vec::len).sum::<usize>()
                 + semantic.effect_calls.values().map(Vec::len).sum::<usize>()
                 + semantic
-                    .higher_order
-                    .values()
-                    .map(|b| b.calls.len())
-                    .sum::<usize>()
-                + semantic
                     .unresolved_calls
                     .values()
                     .map(Vec::len)
@@ -1449,8 +1444,7 @@ fn merge_semantic(target: &mut SemanticFacts, mut source: SemanticFacts) {
     target.compiler_effects.extend(source.compiler_effects);
     target.panic_evidence.extend(source.panic_evidence);
     target.effect_calls.extend(source.effect_calls);
-    target.higher_order.extend(source.higher_order);
-    target.effect_bases.extend(source.effect_bases);
+    target.judged.extend(source.judged);
     target.async_functions.extend(source.async_functions);
     target.unresolved_calls.extend(source.unresolved_calls);
 }
@@ -1631,11 +1625,8 @@ fn split(snapshot: &Snapshot) -> (Snapshot, HashMap<String, Projection>) {
         if let Some(value) = metadata.semantic.effect_calls.remove(id) {
             record.semantic.effect_calls.insert(id.clone(), value);
         }
-        if let Some(value) = metadata.semantic.higher_order.remove(id) {
-            record.semantic.higher_order.insert(id.clone(), value);
-        }
-        if let Some(value) = metadata.semantic.effect_bases.remove(id) {
-            record.semantic.effect_bases.insert(id.clone(), value);
+        if let Some(value) = metadata.semantic.judged.remove(id) {
+            record.semantic.judged.insert(id.clone(), value);
         }
         if let Some(value) = metadata.semantic.unresolved_calls.remove(id) {
             record.semantic.unresolved_calls.insert(id.clone(), value);
@@ -1693,12 +1684,6 @@ fn external_metadata_slack(value: &serde_json::Value) -> usize {
 fn semantic_slack(semantic: &SemanticFacts) -> usize {
     use super::evidence::{CauseSource, SourcePoint};
     let mut slack = 0;
-    slack += semantic
-        .higher_order
-        .values()
-        .flat_map(|b| &b.calls)
-        .map(|c| location_slack(&c.location))
-        .sum::<usize>();
     for symbol in &semantic.symbols {
         slack += symbol.location.as_ref().map_or(0, location_slack);
     }
@@ -1840,11 +1825,6 @@ fn relocate_projection(record: &mut Projection, maps: &RelocationBatch) {
             if let Some(site) = &mut c.task_site {
                 maps.location(site);
             }
-        }
-    }
-    for body in record.semantic.higher_order.values_mut() {
-        for call in &mut body.calls {
-            maps.location(&mut call.location);
         }
     }
     for cs in record.semantic.unresolved_calls.values_mut() {

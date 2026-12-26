@@ -233,9 +233,7 @@ struct Shard {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     requires_context: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    higher_order: Option<higher_order::Body>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    base: Option<higher_order::Base>,
+    judged: Option<crate::semantic::param_effects::Judged>,
     function: Function,
     symbol: Option<symbols::Symbol>,
     // Source spelling and the receiver form are live selector metadata.
@@ -455,8 +453,7 @@ impl Resident {
                     }
                 })
                 .collect(),
-            higher_order: std::mem::take(&mut old.higher_order),
-            effect_bases: std::mem::take(&mut old.effect_bases),
+            judged: std::mem::take(&mut old.judged),
             flows: std::mem::take(&mut old.flows),
             witnesses: std::mem::take(&mut old.witnesses),
             compiler_effects: std::mem::take(&mut old.compiler_effects),
@@ -636,8 +633,7 @@ impl Resident {
                                 | crate::qualified_name::SyntheticKind::Lambda
                                 | crate::qualified_name::SyntheticKind::Indirect { .. }
                         )),
-                higher_order: snapshot.semantic.higher_order.remove(&id),
-                base: snapshot.semantic.effect_bases.remove(&id),
+                judged: snapshot.semantic.judged.remove(&id),
                 method: symbols
                     .get(&id)
                     .filter(|s| s.kind == SymbolKind::Method)
@@ -853,11 +849,8 @@ fn assemble(
             shard.function.runtime_effects = 0;
             shard.function.unknown = false;
         }
-        if let Some(body) = shard.higher_order {
-            snapshot.semantic.higher_order.insert(id.clone(), body);
-        }
-        if let Some(base) = shard.base {
-            snapshot.semantic.effect_bases.insert(id.clone(), base);
+        if let Some(judged) = shard.judged {
+            snapshot.semantic.judged.insert(id.clone(), judged);
         }
         if let Some(mut symbol) = shard.symbol {
             if let Some((name, is_static)) = shard.method {
@@ -1226,29 +1219,9 @@ impl Shard {
                 rename(key);
             }
         }
-        if let Some(body) = &mut self.higher_order {
-            for call in &mut body.calls {
-                call.forwarded.iter_mut().for_each(rename);
-                for operand in std::iter::once(&mut call.target).chain(&mut call.args) {
-                    if let higher_order::Value::Known(id) = operand {
-                        rename(id);
-                    }
-                }
-            }
-        }
     }
     fn dependencies(&self, pending: &mut Vec<String>) {
         pending.extend(self.function.callees.iter().cloned());
-        if let Some(body) = &self.higher_order {
-            for call in &body.calls {
-                pending.extend(call.forwarded.iter().cloned());
-                for operand in std::iter::once(&call.target).chain(&call.args) {
-                    if let higher_order::Value::Known(id) = operand {
-                        pending.push(id.clone());
-                    }
-                }
-            }
-        }
     }
     fn relocate(&mut self, old: &Location, new: &Location) {
         let location = |location: &mut Location| {
@@ -1299,11 +1272,6 @@ impl Shard {
                 .and_then(Option::as_mut)
             {
                 location(value);
-            }
-        }
-        if let Some(body) = &mut self.higher_order {
-            for call in &mut body.calls {
-                location(&mut call.location);
             }
         }
         for call in &mut self.calls {

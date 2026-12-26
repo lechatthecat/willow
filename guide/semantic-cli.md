@@ -51,7 +51,11 @@ decided about safety:
   caused them, and fix suggestions.
 - `effects`: what a function may do (wait, allocate, panic, ...) and the
   first source witness. Human defaults list only `may` or `unknown` states;
-  `unknown` never means absence. JSON retains `may`, `none` and `unknown`.
+  `unknown` never means absence. JSON retains `may`, `none` and `unknown`,
+  and `evidence_kind` tells a witnessed `may` (`compiler-proven`) from a
+  bound-only one (`conservative-bound`). The states match what `willow check`
+  uses for `@effects` contracts, including effects that depend on the
+  function values a caller passes.
   `--explain` shows full evidence; `--verbose` alone shows the former compact
   evidence view plus non-allocating builtins. Both detail modes include absent
   states, `no_panic` and unknown-cause details; add `--all` to remove caps.
@@ -211,9 +215,12 @@ even when the change list is empty.
   `(recursive)`.
 - Treat `symbol` and caller identities as opaque: they can carry a `#N`
   suffix in JSON.
-- `certainty` is `conservative-bound` when the analysis assumes the effect
-  is possible, and `missing-source` when a declaration's source wasn't
-  available.
+- `certainty` is `compiler-proven` when a witness reaches the effect,
+  `conservative-bound` when the analysis assumes the effect is possible,
+  `unknown` when it depends on code the compiler can't see (for example an
+  unresolved function value), and `missing-source` when a declaration's
+  source wasn't available. For allocation, blocking, suspension, panic and
+  I/O these match the certainty `willow check` prints for the same function.
 
 The command reads local Git objects and doesn't check out the base, fetch
 dependencies, build executables, run tests or modify the working tree. The

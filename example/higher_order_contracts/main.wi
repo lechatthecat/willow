@@ -1,0 +1,28 @@
+// An effect contract on a caller checks the callbacks that caller passes.
+// `pure_total` passes only pure callbacks, so `no_io` holds even though
+// `report` passes a printing callback to the same helpers.
+// Expected output: 6, 5, 12, 5.
+import steps::apply;
+import steps::twice;
+import steps::adder;
+import steps::then_inc;
+
+fn local_twice(f: fn(i64) -> i64, x: i64) -> i64 { return f(f(x)); }
+
+@effects(no_io)
+fn pure_total(x: i64) -> i64 {
+    let add = adder(2);
+    let double = then_inc(|v: i64| v * 2);
+    return twice(|v: i64| v + 1, x) + apply(double, x) + local_twice(add, 0) - 4;
+}
+
+fn report(x: i64) -> i64 {
+    return apply(|v: i64| { println(v); return v; }, x);
+}
+
+fn main() {
+    println(pure_total(1));
+    let shown = report(5);
+    println(local_twice(then_inc(|v: i64| v), 10));
+    println(shown);
+}

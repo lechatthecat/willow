@@ -900,7 +900,7 @@ impl TypeChecker {
     ) -> Analysis {
         let mut graph = self.declared_call_graph(program);
         let mut capture_graph = self.capture_call_graph(&graph);
-        self.refine_function_flow(program, &mut graph);
+        self.refine_function_flow(program, &mut graph, true);
         capture_graph.flow_sensitive = graph.flow_sensitive;
         if self.effect_graph_only.is_some() {
             self.effect_graph_only = Some(graph);
@@ -1088,6 +1088,7 @@ impl TypeChecker {
             && let Some(capture) = captured.get_mut(unit)
         {
             crate::ai::capture_panic_evidence(capture, self.proofs.panic_evidence().clone());
+            crate::ai::capture_judged_effects(capture, std::mem::take(&mut self.judged_effects));
         }
         Stage::Contract.stamp(&mut self.errors[contracts..], None);
         if capture_source {
@@ -1360,6 +1361,10 @@ impl TypeChecker {
             // A callable that waits on its own is explained by its own
             // operation; only a purely transitive effect needs the propagated
             // witness.
+            if self.judged_locks.get(&site.span) == Some(&None) {
+                // Judged with its actual arguments, this call cannot wait.
+                continue;
+            }
             let Some((cause, owner)) = self.lock_wait_cause(&site.callee, site.span, facts) else {
                 continue;
             };
@@ -1372,7 +1377,7 @@ impl TypeChecker {
                 LockEffectKind::Block => "block the scheduler worker",
                 LockEffectKind::SuspendOrBlock => "suspend the task or block the scheduler worker",
             };
-            self.push(
+            let diagnostic = self.with_lock_certainty(
                 Diagnostic::new(
                     Severity::Error,
                     ErrorCode::E2604,
@@ -1387,7 +1392,9 @@ impl TypeChecker {
                     format!("`{}` causes this transitive effect", cause.operation),
                 ), owner)
                 .with_help("move the helper call outside the critical section; Rust calls here require a current reviewed nonblocking declaration"),
+                site.span,
             );
+            self.push(diagnostic);
         }
     }
 }

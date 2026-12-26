@@ -41,6 +41,21 @@ pub(crate) const ANY_PANIC: RuntimeEffects = PANIC.union(CHECKED_PANIC);
 use crate::semantic::concurrency::{NonpreemptibleHelper, NonpreemptibleReason};
 const NO_PREEMPT: RuntimeEffects = RuntimeEffects::NO_PREEMPT_REGION;
 
+/// A callable's contract with its parameters left open: callers in other
+/// units substitute their own arguments, as callers in its unit do.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ParamContract {
+    /// Effects of the callable's own body, without its parameters.
+    pub(crate) own: EffectSummary<EffectWitness>,
+    /// Parameter positions the body invokes and function values it returns.
+    pub(crate) shape: Arc<crate::semantic::param_effects::ForeignSummary>,
+    /// Effects of each returned function value's own body, without the
+    /// parameters of the returning call it invokes.
+    pub(crate) returned: Box<[(FunctionId, EffectSummary<EffectWitness>)]>,
+}
+
+pub(crate) type ParamContracts = HashMap<FunctionId, Arc<ParamContract>>;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) enum EffectWitness {
     /// An explicit panic remains a violation when an unrelated proof blocker
@@ -332,6 +347,8 @@ impl MethodDeclarations {
     }
 }
 pub(crate) struct EffectQueries {
+    pub(crate) param_evaluations:
+        std::cell::RefCell<HashMap<UnitId, Arc<crate::semantic::param_effects::EvaluationCache>>>,
     pub(crate) methods: std::cell::RefCell<MethodDeclarations>,
     unavailable: std::cell::RefCell<Option<String>>,
     pub(crate) flow: std::cell::RefCell<crate::semantic::function_flow::resident::Index>,
@@ -382,6 +399,9 @@ pub(crate) struct EffectQueries {
     /// Verified contract proofs for this checking session only. Never restored
     /// from persistent runtime summaries or copied across source revisions.
     pub(crate) contract_facts: std::cell::RefCell<HashMap<UnitId, Arc<EffectFacts<EffectWitness>>>>,
+    /// Parameterized contract summaries of each unit's callables that invoke
+    /// their parameters, for the same session as `contract_facts`.
+    pub(crate) contract_params: std::cell::RefCell<HashMap<UnitId, Arc<ParamContracts>>>,
     pub(crate) static_initializers: super::static_init::StaticInitQueries,
     lock_globals:
         std::cell::RefCell<HashMap<UnitId, crate::semantic::type_checker::lock_order::Globals>>,
@@ -446,6 +466,8 @@ impl Default for EffectQueries {
             purity_defaults: Default::default(),
             loan_retention_facts: Default::default(),
             contract_facts: Default::default(),
+            contract_params: Default::default(),
+            param_evaluations: Default::default(),
             methods: Default::default(),
             static_initializers: Default::default(),
             lock_aliases: Default::default(),
@@ -688,6 +710,16 @@ impl StoredEffectUnit {
 }
 
 impl EffectQueries {
+    pub(crate) fn param_evaluation(
+        &self,
+        unit: UnitId,
+    ) -> Option<Arc<crate::semantic::param_effects::EvaluationCache>> {
+        self.param_evaluations
+            .borrow()
+            .get(&unit)
+            .cloned()
+            .or_else(|| self.fallback.as_ref()?.param_evaluation(unit))
+    }
     pub(crate) fn region(previous: &std::rc::Rc<Self>) -> Self {
         Self {
             proofs: std::cell::RefCell::new(previous.proofs.borrow().fork()),
@@ -782,6 +814,9 @@ impl EffectQueries {
         }
     }
     pub(crate) fn reuse_solutions(&self, previous: &Self) {
+        self.param_evaluations
+            .borrow_mut()
+            .clone_from(&previous.param_evaluations.borrow());
         self.previous
             .borrow_mut()
             .clone_from(&previous.previous.borrow());
@@ -793,6 +828,9 @@ impl EffectQueries {
             .clone_from(&previous.io_solutions.borrow());
     }
     pub(crate) fn retain_units(&self, units: &HashSet<UnitId>) {
+        self.param_evaluations
+            .borrow_mut()
+            .retain(|unit, _| units.contains(unit));
         self.previous
             .borrow_mut()
             .retain(|unit, _| units.contains(unit));
@@ -977,6 +1015,13 @@ impl EffectQueries {
     }
     pub(crate) fn reuse_from(&self, previous: &Self) {
         let completed = previous.completed.borrow();
+        *self.param_evaluations.borrow_mut() = previous
+            .param_evaluations
+            .borrow()
+            .iter()
+            .filter(|(unit, _)| completed.contains_key(unit))
+            .map(|(&unit, cache)| (unit, Arc::clone(cache)))
+            .collect();
         *self.previous.borrow_mut() = completed.clone();
         *self.solutions.borrow_mut() = previous
             .solutions
@@ -1314,6 +1359,18 @@ impl EffectQueries {
                 .get(&unit)
                 .is_some_and(|facts| facts.get(&id).is_some())
         })
+    }
+    /// The parameterized summary of `id` when its body invokes parameters.
+    /// A unit present in this revision owns its whole map, removals included.
+    pub(crate) fn contract_params(
+        &self,
+        unit: UnitId,
+        id: FunctionId,
+    ) -> Option<Arc<ParamContract>> {
+        match self.contract_params.borrow().get(&unit) {
+            Some(params) => params.get(&id).cloned(),
+            None => self.fallback.as_ref()?.contract_params(unit, id),
+        }
     }
     pub(crate) fn contract_summary(
         &self,

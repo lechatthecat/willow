@@ -1,5 +1,6 @@
 //! Git revision semantic verification, independent of legacy edit JSON.
 use super::*;
+use crate::semantic::param_effects::{Certainty as JudgedCertainty, Judged};
 #[path = "semantic_diff_contracts.rs"]
 pub mod contracts;
 #[path = "semantic_diff_tree.rs"]
@@ -58,6 +59,8 @@ pub enum CauseCertainty {
     MissingSource,
     ConservativeBound,
     CompilerProven,
+    /// The judged summary keeps the bit only through an unresolved world.
+    Unknown,
     Other(String),
 }
 impl CauseCertainty {
@@ -66,6 +69,7 @@ impl CauseCertainty {
             Self::MissingSource => "missing-source",
             Self::ConservativeBound => "conservative-bound",
             Self::CompilerProven => "compiler-proven",
+            Self::Unknown => "unknown",
             Self::Other(value) => value,
         }
     }
@@ -76,6 +80,7 @@ impl From<&str> for CauseCertainty {
             "missing-source" => Self::MissingSource,
             "conservative-bound" => Self::ConservativeBound,
             "compiler-proven" => Self::CompilerProven,
+            "unknown" => Self::Unknown,
             _ => Self::Other(value.to_owned()),
         }
     }
@@ -520,6 +525,9 @@ struct CausePaths {
     leaves: im::OrdMap<(String, u8), CauseLeaf>,
     unknown: im::OrdSet<String>,
     locations: im::OrdMap<(String, usize, String, u8), usize>,
+    /// The compiler's judged summary per stable key: it decides the certainty
+    /// of every bit it covers, as `check` and `willow effects` report it.
+    judged: im::OrdMap<String, Judged>,
 }
 impl CausePaths {
     fn render(&self, key: &str, bit: u8) -> Cause {
@@ -531,11 +539,28 @@ impl CausePaths {
         }
         let address = (cursor.to_owned(), bit);
         let leaf = self.leaves.get(&address);
+        let judged = self
+            .judged
+            .get(key)
+            .and_then(|judged| judged.certainty(bit));
         Cause {
             effect: effect_names(bit),
             chain,
             location: leaf.and_then(|leaf| leaf.location.clone()),
-            certainty: leaf.map_or_else(
+            certainty: judged.map_or_else(
+                || self.leaf_certainty(key, leaf),
+                |certainty| match certainty {
+                    JudgedCertainty::Proven => CauseCertainty::CompilerProven,
+                    JudgedCertainty::Bound => CauseCertainty::ConservativeBound,
+                    JudgedCertainty::Unknown => CauseCertainty::Unknown,
+                },
+            ),
+            side: None,
+        }
+    }
+    fn leaf_certainty(&self, key: &str, leaf: Option<&CauseLeaf>) -> CauseCertainty {
+        {
+            leaf.map_or_else(
                 || {
                     if self.unknown.contains(key) {
                         CauseCertainty::MissingSource
@@ -544,9 +569,50 @@ impl CausePaths {
                     }
                 },
                 |leaf| leaf.certainty.clone(),
-            ),
-            side: None,
+            )
         }
+    }
+}
+/// The effect bits one function contributes to verify-edit, and the bits its
+/// judged summary decides. Cold capture and retained updates both read this,
+/// so the comparison sees the same summary `check` and `willow effects` do.
+pub(super) fn summary_bits(
+    semantic: &super::super::semantic::SemanticFacts,
+    f: &Function,
+) -> (u8, u8) {
+    let waiting = RuntimeEffects::MAY_BLOCK
+        .union(RuntimeEffects::MAY_SUSPEND)
+        .bits();
+    let mut bits = semantic
+        .compiler_effects
+        .get(&f.id)
+        .map_or(f.runtime_effects, |checked| {
+            (f.runtime_effects & !waiting) | (checked & waiting)
+        });
+    if semantic
+        .panic_evidence
+        .get(&f.id)
+        .is_some_and(|e| e.status == crate::semantic::type_checker::PanicStatus::Proven)
+    {
+        bits &= !RuntimeEffects::MAY_PANIC
+            .union(RuntimeEffects::MAY_CHECKED_PANIC)
+            .bits();
+    }
+    match semantic.judged.get(&f.id) {
+        Some(judged) => ((bits & !Judged::BITS) | judged.may(), Judged::BITS),
+        None => (bits, 0),
+    }
+}
+/// A function's effect state: a bit its judged summary decides is never an
+/// unknown bound, whatever the monomorphic graph reached.
+pub(super) fn effect_state(may: u8, decided: u8, unknown: bool) -> EffectState {
+    EffectState {
+        may,
+        unknown: if unknown {
+            RuntimeEffects::ALL.bits() & !may & !decided
+        } else {
+            0
+        },
     }
 }
 fn effect_names(bits: u8) -> Vec<String> {
@@ -632,44 +698,21 @@ impl Capture {
         // here so merely creating a Task does not introduce a wait.
         // Candidate sets sharing a stable key keep the union of their effects,
         // as the baseline and the retained update do, whatever their order.
-        let mut shared_sets: HashMap<&str, (u8, bool)> = HashMap::new();
+        let mut shared_sets: HashMap<&str, (u8, bool, u8)> = HashMap::new();
         for f in &snapshot.functions {
             if let Some(fact) = baseline.facts.get_mut(&ids[&f.id]).map(Arc::make_mut) {
-                let waiting = RuntimeEffects::MAY_BLOCK
-                    .union(RuntimeEffects::MAY_SUSPEND)
-                    .bits();
-                let mut bits = snapshot
-                    .semantic
-                    .compiler_effects
-                    .get(&f.id)
-                    .map_or(f.runtime_effects, |checked| {
-                        (f.runtime_effects & !waiting) | (checked & waiting)
-                    });
-                if snapshot
-                    .semantic
-                    .panic_evidence
-                    .get(&f.id)
-                    .is_some_and(|e| e.status == crate::semantic::type_checker::PanicStatus::Proven)
-                {
-                    bits &= !RuntimeEffects::MAY_PANIC
-                        .union(RuntimeEffects::MAY_CHECKED_PANIC)
-                        .bits();
-                }
+                let (mut bits, mut decided) = summary_bits(&snapshot.semantic, f);
                 let mut unknown = f.unknown;
                 if state::is_candidate_set(f) {
-                    let union = shared_sets.entry(&ids[&f.id]).or_insert((0, false));
+                    let union = shared_sets
+                        .entry(&ids[&f.id])
+                        .or_insert((0, false, Judged::BITS));
                     union.0 |= bits;
                     union.1 |= f.unknown;
-                    (bits, unknown) = *union;
+                    union.2 &= decided;
+                    (bits, unknown, decided) = *union;
                 }
-                let effects = Some(EffectState {
-                    may: bits,
-                    unknown: if unknown {
-                        RuntimeEffects::ALL.bits() & !bits
-                    } else {
-                        0
-                    },
-                });
+                let effects = Some(effect_state(bits, decided, unknown));
                 if fact.effects != effects {
                     fact.effects = effects;
                     baseline.refresh_effect_fact_index(&ids[&f.id])?;

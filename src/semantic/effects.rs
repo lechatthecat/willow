@@ -1591,6 +1591,8 @@ pub fn cycle_members<'a>(
 /// Iterative on purpose: one caller of this exists to catch unbounded
 /// recursion, so it must not itself recurse once per call-graph edge and
 /// overflow the compiler's own stack on a deeply chained program.
+/// Component IDs are contiguous and dependency-first: every edge between
+/// distinct components points from a larger ID to a smaller ID.
 pub fn strongly_connected_components(adjacency: &[Vec<usize>]) -> Vec<usize> {
     const UNVISITED: usize = usize::MAX;
     let node_count = adjacency.len();
@@ -2786,6 +2788,31 @@ mod frozen_proof_tests {
                     .sum::<usize>();
                 assert!(visits <= 4 * edges, "{shape} {n}: {visits} > {}", 4 * edges);
                 println!("contract-solver shape={shape} nodes={n} edges={edges} visits={visits}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod component_order_tests {
+    #[test]
+    fn component_ids_are_dependency_first_for_all_three_node_graphs() {
+        for mask in 0..512_u16 {
+            let adjacency: Vec<Vec<usize>> = (0..3)
+                .map(|source| {
+                    (0..3)
+                        .filter(|target| mask & (1 << (source * 3 + target)) != 0)
+                        .collect()
+                })
+                .collect();
+            let ids = super::strongly_connected_components(&adjacency);
+            for (source, targets) in adjacency.iter().enumerate() {
+                for &target in targets {
+                    assert!(
+                        ids[source] >= ids[target],
+                        "mask={mask}, edge={source}->{target}"
+                    );
+                }
             }
         }
     }
