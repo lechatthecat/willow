@@ -272,7 +272,11 @@ willow check main.wi --format ndjson
 `willow verify-edit --base BASE --format json` against the commit it started
 from. Effects that grew, contracts that changed and guarantees that were lost
 are reported per function. `--fail-on effect-growth` turns growth into a
-failure. Default text is a short summary; `--explain` restores full human
+failure. `--fail-on contract-removal` fails when an `@effects` guarantee is
+removed or weakened (including replacement by an unrelated guarantee), in v3
+and v4. Additions, strengthening and equivalent annotations do not fail this
+policy. In v4, loss relative to `--protected-base` also requires approval even
+without `--fail-on`. Default text is a short summary; `--explain` restores full human
 detail (the complete pretty-printed report for `--schema v4`).
 
 **Set your agent up.** `willow agent instructions claude` (or `codex`) prints

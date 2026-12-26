@@ -1,0 +1,11 @@
+// Effect guarantees can be strengthened without losing an existing guarantee.
+// Compare revisions with: willow verify-edit --base HEAD --entry main.wi --fail-on contract-removal
+@effects(no_io, no_alloc, no_panic)
+fn identity(value: i64) -> i64 { value }
+
+@pure
+fn compute(value: i64) -> i64 { identity(value) }
+
+fn main() {
+    println(compute(1));
+}

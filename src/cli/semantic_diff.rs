@@ -19,6 +19,7 @@ pub(super) fn parse(args: Args<'_, '_>) -> Result<VerifyEdit> {
         project: false,
         base: String::new(),
         fail_on_growth: false,
+        fail_on_contract_removal: false,
     };
     let mut json = false;
     let mut explain = false;
@@ -71,10 +72,11 @@ pub(super) fn parse(args: Args<'_, '_>) -> Result<VerifyEdit> {
                 );
                 json = value == "json";
             }
-            "--fail-on" => {
-                anyhow::ensure!(value == "effect-growth", "fail-on must be effect-growth");
-                options.fail_on_growth = true;
-            }
+            "--fail-on" => match value.as_str() {
+                "effect-growth" => options.fail_on_growth = true,
+                "contract-removal" => options.fail_on_contract_removal = true,
+                _ => anyhow::bail!("fail-on must be effect-growth or contract-removal"),
+            },
             _ => anyhow::bail!("unknown option: {key}"),
         }
     }
@@ -104,7 +106,7 @@ pub(super) fn parse(args: Args<'_, '_>) -> Result<VerifyEdit> {
         policy: v2.then_some(policy),
     })
 }
-pub(super) const HELP: &str = "Usage: willow verify-edit --base REV [--root DIR] [--entry FILE] [--project] [--format json|text] [--explain] [--fail-on effect-growth] [--schema v3|v4] [--protected-base COMMIT] [--approval-evidence FILE --approval-verifier EXTERNAL_EXECUTABLE] [--write-contracts-lock]\nDefault text summarizes changes and violations. --explain restores full detail; --format json keeps the structured report.";
+pub(super) const HELP: &str = "Usage: willow verify-edit --base REV [--root DIR] [--entry FILE] [--project] [--format json|text] [--explain] [--fail-on effect-growth|contract-removal] [--schema v3|v4] [--protected-base COMMIT] [--approval-evidence FILE --approval-verifier EXTERNAL_EXECUTABLE] [--write-contracts-lock]\nDefault text summarizes changes and violations. --explain restores full detail; --format json keeps the structured report.";
 
 pub(super) fn run(parsed: Result<VerifyEdit>) -> Result<i32> {
     let VerifyEdit {
@@ -167,6 +169,17 @@ pub(super) fn run(parsed: Result<VerifyEdit>) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn semantic_diff_contract_removal_cli_option() {
+        for schema in ["v3", "v4"] {
+            let input = format!("--base HEAD --schema {schema} --fail-on contract-removal");
+            let args: Vec<_> = input.split_whitespace().map(String::from).collect();
+            let parsed = parse(&mut args.iter()).unwrap();
+            assert!(parsed.options.fail_on_contract_removal);
+            assert!(!parsed.options.fail_on_growth);
+        }
+    }
+
     #[test]
     fn semantic_diff_invalid_cli_arguments() {
         for input in [

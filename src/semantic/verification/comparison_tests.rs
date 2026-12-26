@@ -504,3 +504,113 @@ fn contract_proof_cache_cannot_cross_invocations() {
         assert!(result.smt.contains("(check-sat)"));
     }
 }
+
+#[test]
+fn approval_projection_preserves_evidence_and_dependencies() {
+    let base = "fn helper(x:i64)->i64 {x} @pure fn f(x:i64)->i64 {helper(x)}";
+    let gain =
+        "@effects(no_panic,no_io) fn helper(x:i64)->i64 {x} @pure fn f(x:i64)->i64 {helper(x)}";
+    let a = snapshot(base);
+    let b = snapshot(gain);
+    assert!(a.errors.is_empty(), "{:?}", a.errors);
+    assert!(b.errors.is_empty(), "{:?}", b.errors);
+    assert_eq!(a.approval_lock, b.approval_lock);
+    assert_ne!(a.lock, b.lock);
+    assert_ne!(a.lock.digest(), b.lock.digest());
+    let body = snapshot(&gain.replace("{x}", "{0}"));
+    assert_ne!(a.approval_lock, body.approval_lock);
+    let proof = snapshot(&gain.replace("@pure fn f", "@pure @verified fn f"));
+    assert_ne!(b.approval_lock, proof.approval_lock);
+}
+
+#[test]
+fn approval_projection_scaling() {
+    for n in [16, 32, 64, 128] {
+        for shape in ["chain", "star", "diamond", "fanout"] {
+            let root_body = if shape == "fanout" {
+                (1..n)
+                    .map(|i| format!("let y{i} = g{i}(x); "))
+                    .collect::<String>()
+                    + "x"
+            } else {
+                "x".into()
+            };
+            let mut source = format!("@pure fn g0(x:i64)->i64 {{{root_body}}}");
+            for i in 1..n {
+                let body = match shape {
+                    "chain" => format!("g{}(x)", i - 1),
+                    "star" => "g0(x)".into(),
+                    "fanout" => "x".into(),
+                    _ if i > 1 => format!("let y = g{}(x); g0(y)", i - 1),
+                    _ => "g0(x)".into(),
+                };
+                source += &format!("@effects(no_panic) fn g{i}(x:i64)->i64 {{{body}}}");
+            }
+            let a = snapshot(&source);
+            assert!(a.errors.is_empty(), "{:?}", a.errors);
+            assert!(a.dependency_edges <= 2 * n);
+            assert_eq!(a.approval_nodes_visited, n);
+            assert_eq!(a.approval_edges_visited, a.dependency_edges);
+            assert!(a.approval_canonical_bytes <= a.canonical_bytes);
+            assert!(a.approval_canonical_bytes < 4000 * n);
+            assert_eq!(a.semantic_identities.len(), n);
+            eprintln!(
+                "projection shape={shape} n={n} edges={} bytes={} identities={}",
+                a.dependency_edges,
+                a.approval_canonical_bytes,
+                a.semantic_identities.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn approval_projection_data_scaling_and_methods() {
+    for n in [16, 32, 64, 128] {
+        for nested in [false, true] {
+            let mut source = String::from("class Leaf {pub value:i64;} ");
+            for i in 0..n {
+                let ty = if nested && i > 0 {
+                    format!("Node{}", i - 1)
+                } else {
+                    "Leaf".into()
+                };
+                source += &format!("class Node{i} {{pub child:{ty};}} ");
+            }
+            source += "@pure fn f(x:i64)->i64 {x}";
+            let a = snapshot(&source);
+            assert!(a.errors.is_empty(), "{:?}", a.errors);
+            assert!(a.approval_canonical_bytes < 4000 * n);
+            eprintln!(
+                "projection data n={n} nested={nested} bytes={} nodes={} edges={}",
+                a.approval_canonical_bytes, a.approval_nodes_visited, a.approval_edges_visited
+            );
+        }
+    }
+    let base = "class C {pub x:i64; pub fn len(self)->i64 {self.x}} @pure fn f(x:i64)->i64 {x}";
+    let a = snapshot(base);
+    let b = snapshot(&base.replace("pub fn len", "@effects(no_panic,no_io) pub fn len"));
+    assert!(a.errors.is_empty(), "{:?}", a.errors);
+    assert!(b.errors.is_empty(), "{:?}", b.errors);
+    assert_eq!(a.approval_lock, b.approval_lock);
+    assert_ne!(a.lock, b.lock);
+}
+
+#[test]
+fn approval_projection_uncertainty_and_mixed_proof_controls() {
+    let recursive = snapshot("fn f(x:i64)->i64 {f(x)}");
+    assert!(recursive.errors.iter().any(|e| e.contains("recursive")));
+    let unresolved = snapshot("@pure fn f(x:i64)->i64 {missing(x)}");
+    assert!(!unresolved.errors.is_empty());
+    let base = "@pure fn f(x:i64)->i64 requires x>=0 ensures result>=0 {x}";
+    let a = snapshot(base);
+    for changed in [
+        base.replace("x>=0", "x>0"),
+        base.replace("result>=0", "result==x"),
+        base.replace("@pure ", ""),
+        base.replace("x>=0", "0<=x"),
+    ] {
+        let b = snapshot(&format!("@effects(no_panic,no_io) {changed}"));
+        assert_ne!(a.approval_lock, b.approval_lock);
+    }
+}

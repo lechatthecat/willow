@@ -47,6 +47,48 @@ pub(super) fn canonical(v: impl Serialize) -> Json {
     normalize(&mut v);
     v
 }
+// Policy identities omit ordinary effect attributes structurally at every nesting level.
+// Evidence serialization and proof-cache identities continue to use `canonical`.
+fn approval_canonical(v: impl Serialize) -> Json {
+    fn project(v: &mut Json) {
+        match v {
+            Json::Object(m) => {
+                for key in ["effect_contracts", "attributes"] {
+                    if let Some(Json::Array(attributes)) = m.get_mut(key) {
+                        attributes.retain(|a| {
+                            !matches!(
+                                a.get("kind").and_then(Json::as_str),
+                                Some(
+                                    "NoBlock"
+                                        | "NoSuspend"
+                                        | "NoWait"
+                                        | "NoIo"
+                                        | "NoAlloc"
+                                        | "NoPanic"
+                                )
+                            )
+                        });
+                        if attributes.is_empty() {
+                            m.remove(key);
+                        }
+                    }
+                }
+                for value in m.values_mut() {
+                    project(value);
+                }
+            }
+            Json::Array(values) => {
+                for value in values {
+                    project(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut value = canonical(v);
+    project(&mut value);
+    value
+}
 pub(super) fn signature(f: &FunctionDecl) -> Json {
     canonical(
         json!({"name":f.name,"params":f.params,"return":f.return_type,"type_params":f.type_params,"public":f.public(),"bridge":f.rust_bridge}),
@@ -81,7 +123,7 @@ pub(super) fn contract_digest(f: &FunctionDecl) -> String {
 }
 // Serialize declarations once per snapshot, not once for every function using them.
 // Their complete canonical definitions include constructor/method bodies and defaults.
-fn data_identity(program: &Program) -> (Option<String>, usize) {
+fn data_identity(program: &Program, approval: bool) -> (Option<String>, usize) {
     let mut declarations: Vec<_> = program
         .items
         .iter()
@@ -95,7 +137,12 @@ fn data_identity(program: &Program) -> (Option<String>, usize) {
         return (None, 0);
     }
     declarations.sort_by(|a, b| a.0.cmp(b.0));
-    let serialized = canonical(declarations).to_string();
+    let serialized = if approval {
+        approval_canonical(declarations)
+    } else {
+        canonical(declarations)
+    }
+    .to_string();
     (Some(digest(&serialized)), serialized.len())
 }
 
@@ -107,12 +154,14 @@ fn with_data_identity(identity: String, data: Option<&str>) -> String {
     }
 }
 
-fn relevant(f: &FunctionDecl) -> bool {
-    has(f, EffectContractKind::NoPanic)
-        || !f.requires.is_empty()
+fn proof_relevant(f: &FunctionDecl) -> bool {
+    !f.requires.is_empty()
         || !f.ensures.is_empty()
         || has(f, EffectContractKind::Pure)
         || has(f, EffectContractKind::Verified)
+}
+fn relevant(f: &FunctionDecl) -> bool {
+    has(f, EffectContractKind::NoPanic) || proof_relevant(f)
 }
 pub struct Snapshot {
     service: service::Receipt,
@@ -120,12 +169,16 @@ pub struct Snapshot {
     pub(crate) targets: IdMap<ExprId, String>,
     pub program: Program,
     pub lock: Lock,
+    pub approval_lock: Lock,
     pub verification: Verification,
     pub errors: Vec<String>,
     pub purity_losses: BTreeSet<String>,
     pub semantic_identities: BTreeMap<String, String>,
     pub dependency_edges: usize,
     pub canonical_bytes: usize,
+    pub approval_canonical_bytes: usize,
+    pub approval_nodes_visited: usize,
+    pub approval_edges_visited: usize,
     data_digest: Option<String>,
 }
 // Proven contract violations are comparison evidence, not invalid input.
@@ -244,11 +297,18 @@ pub(crate) fn from_checked(
     let mut local = Vec::new();
     let mut contracts = Vec::new();
     let mut edges = Vec::new();
-    let (data_digest, mut bytes) = data_identity(&program);
+    let (data_digest, mut bytes) = data_identity(&program, false);
+    let (approval_data, mut approval_bytes) = data_identity(&program, true);
+    let mut approval_local = Vec::new();
+    let mut approval_contracts = Vec::new();
     for f in &fs {
         let body = canonical(f).to_string();
         bytes += body.len();
         local.push(digest(&body));
+        let approval_body = approval_canonical(f).to_string();
+        approval_bytes += approval_body.len();
+        approval_local.push(digest(&approval_body));
+        approval_contracts.push(with_data_identity(digest(&approval_canonical(json!({"signature":signature(f),"attributes":f.effect_contracts,"requires":f.requires,"ensures":f.ensures})).to_string()), approval_data.as_deref()));
         contracts.push(with_data_identity(
             contract_digest(f),
             data_digest.as_deref(),
@@ -277,6 +337,10 @@ pub(crate) fn from_checked(
     let mut colors = vec![0; fs.len()];
     let mut semantic = vec![String::new(); fs.len()];
     let mut dependency_digests = vec![String::new(); fs.len()];
+    let mut approval_nodes_visited = 0;
+    let mut approval_edges_visited = 0;
+    let mut approval_semantic = vec![String::new(); fs.len()];
+    let mut approval_dependencies = vec![String::new(); fs.len()];
     for root in 0..fs.len() {
         if colors[root] != 0 {
             continue;
@@ -284,6 +348,8 @@ pub(crate) fn from_checked(
         let mut stack = vec![(root, false)];
         while let Some((id, exit)) = stack.pop() {
             if exit {
+                approval_nodes_visited += 1;
+                approval_edges_visited += edges[id].len();
                 let mut deps: Vec<_> = edges[id]
                     .iter()
                     .map(|&d| (&fs[d].name, &semantic[d]))
@@ -294,6 +360,19 @@ pub(crate) fn from_checked(
                     with_data_identity(digest(&json!(deps).to_string()), data_digest.as_deref());
                 semantic[id] = digest(
                     &json!({"local":local[id],"dependencies":dependency_digests[id]}).to_string(),
+                );
+                let mut projected_deps: Vec<_> = edges[id]
+                    .iter()
+                    .map(|&d| (&fs[d].name, &approval_semantic[d]))
+                    .collect();
+                projected_deps.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                approval_dependencies[id] = with_data_identity(
+                    digest(&json!(projected_deps).to_string()),
+                    approval_data.as_deref(),
+                );
+                approval_semantic[id] = digest(
+                    &json!({"local":approval_local[id],"dependencies":approval_dependencies[id]})
+                        .to_string(),
                 );
                 colors[id] = 2;
                 continue;
@@ -335,6 +414,25 @@ pub(crate) fn from_checked(
             )
         })
         .collect();
+    let approval_lock = Lock {
+        schema: "invocation-local-approval".into(),
+        normalization: "effect-projection".into(),
+        functions: fs
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.constant.is_none() && proof_relevant(f))
+            .map(|(i, f)| {
+                (
+                    f.name.clone(),
+                    Digests {
+                        contract: approval_contracts[i].clone(),
+                        semantics: approval_dependencies[i].clone(),
+                        no_panic: None,
+                    },
+                )
+            })
+            .collect(),
+    };
     let semantic_identities = fs
         .iter()
         .enumerate()
@@ -355,6 +453,7 @@ pub(crate) fn from_checked(
         service: service::Scope::current()
             .map_or_else(service::Receipt::unavailable, |s| s.receipt()),
         targets,
+        approval_lock,
         semantic_identities,
         program,
         purity_losses,
@@ -367,6 +466,9 @@ pub(crate) fn from_checked(
         errors,
         dependency_edges: edges.iter().map(BTreeSet::len).sum(),
         canonical_bytes: bytes,
+        approval_canonical_bytes: approval_bytes,
+        approval_nodes_visited,
+        approval_edges_visited,
         data_digest,
     }
 }

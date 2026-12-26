@@ -23,6 +23,7 @@ pub struct Options {
     pub project: bool,
     pub base: String,
     pub fail_on_growth: bool,
+    pub fail_on_contract_removal: bool,
 }
 macro_rules! wire_enum {
     ($name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
@@ -634,6 +635,18 @@ fn effect_names(bits: u8) -> Vec<String> {
         })
         .collect()
 }
+fn lost_effect_contracts(report: &SemanticDiff) -> usize {
+    report
+        .changes
+        .iter()
+        .filter(|change| {
+            change.contract.as_ref().is_some_and(|contract| {
+                contract_bits(&contract.base) & !contract_bits(&contract.target) != 0
+            })
+        })
+        .count()
+}
+
 fn contract_bits(contracts: &BTreeSet<String>) -> u8 {
     contracts.iter().fold(0, |bits, c| {
         bits | match c.as_str() {
@@ -1462,6 +1475,10 @@ fn verify_effects_in(
         revision: "working-tree".into(),
         digest: target_digest.clone(),
     });
+    if options.fail_on_contract_removal {
+        report.summary.policy_violations =
+            Some(report.summary.policy_violations() + lost_effect_contracts(&report));
+    }
     report.human_locations = locations::HumanLocations::new(&report, before, target);
 
     Ok(report)

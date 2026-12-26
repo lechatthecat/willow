@@ -476,6 +476,7 @@ fn semantic_diff_generic_default_shared_copies_scale() {
             project: false,
             base: String::new(),
             fail_on_growth: false,
+            fail_on_contract_removal: false,
         };
         let mut source = "interface I<T> { fn eval(self,n:i64) {} } fn main() {}".to_owned();
         for i in 0..size {

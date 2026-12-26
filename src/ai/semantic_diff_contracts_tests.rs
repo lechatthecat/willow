@@ -30,6 +30,7 @@ fn fixture() -> (tree::Scratch, Options, Policy) {
         base: resolve_base(&dir.0, "HEAD").unwrap(),
         project: false,
         fail_on_growth: false,
+        fail_on_contract_removal: false,
     };
     let policy = Policy {
         protected_base: Some(commit),
@@ -885,4 +886,151 @@ fn contract_policy_discards_report_on_approval_input_race() {
         fs::read_to_string(evidence.with_extension("sh.count")).unwrap(),
         "x"
     );
+}
+
+#[test]
+fn effect_contract_removal_policy_matrix() {
+    let (dir, mut options, mut policy) = fixture();
+    let source = |contract: &str| {
+        format!(
+            "{} fn f(x:i64)->i64 {{ x }} fn main() {{ println(f(1)); }}",
+            if contract.is_empty() {
+                String::new()
+            } else {
+                format!("@effects({contract})")
+            }
+        )
+    };
+    let mut cases = Vec::new();
+    for contract in [
+        "no_block",
+        "no_suspend",
+        "no_wait",
+        "no_io",
+        "no_alloc",
+        "no_panic",
+    ] {
+        cases.extend([
+            (contract, "", true),
+            ("", contract, false),
+            (contract, contract, false),
+        ]);
+    }
+    cases.extend([
+        ("no_wait", "no_block", true),
+        ("no_wait", "no_suspend", true),
+        ("no_block", "no_wait", false),
+        ("no_suspend", "no_wait", false),
+        ("no_wait", "no_block,no_suspend", false),
+        ("no_block,no_suspend", "no_wait", false),
+        ("no_io,no_alloc", "no_io", true),
+        ("no_io", "no_io,no_alloc", false),
+        ("no_io", "no_alloc", true),
+        ("no_io,no_alloc", "no_alloc,no_io", false),
+    ]);
+    for (base, target, lost) in cases {
+        fs::write(dir.0.join("main.wi"), source(base)).unwrap();
+        git(&dir.0, &["add", "main.wi"]);
+        git(
+            &dir.0,
+            &["commit", "--allow-empty", "-qm", "Effect baseline"],
+        );
+        options.base = git(&dir.0, &["rev-parse", "HEAD"]);
+        policy.protected_base = Some(options.base.clone());
+        fs::write(dir.0.join("main.wi"), source(target)).unwrap();
+        options.fail_on_contract_removal = true;
+        let v3 = super::super::verify(&options).unwrap();
+        assert_eq!(
+            v3.exit_code(),
+            i32::from(lost),
+            "{base} -> {target}: {v3:?}"
+        );
+        let v4 = verify(&options, &policy).unwrap();
+        assert_eq!(
+            v4.exit_code(),
+            i32::from(lost),
+            "{base} -> {target}: {v4:?}"
+        );
+        options.fail_on_contract_removal = false;
+        let default = verify(&options, &policy).unwrap();
+        assert_eq!(
+            default.exit_code(),
+            i32::from(lost),
+            "{base} -> {target}: {default:?}"
+        );
+        assert_eq!(
+            wire(&default.summary)["approval"]["approval_status"],
+            if lost {
+                "approval_required"
+            } else {
+                "not_required"
+            }
+        );
+    }
+}
+
+#[test]
+fn effect_contract_removal_protected_baseline_cannot_be_bypassed() {
+    let (dir, mut options, mut policy) = fixture();
+    fs::write(
+        dir.0.join("main.wi"),
+        "@effects(no_io) fn f() {} fn main() {}",
+    )
+    .unwrap();
+    git(&dir.0, &["add", "main.wi"]);
+    git(&dir.0, &["commit", "-qm", "Protected effects"]);
+    policy.protected_base = Some(git(&dir.0, &["rev-parse", "HEAD"]));
+    fs::write(dir.0.join("main.wi"), "fn f() {} fn main() {}").unwrap();
+    git(&dir.0, &["add", "main.wi"]);
+    git(&dir.0, &["commit", "-qm", "Removed effects"]);
+    options.base = git(&dir.0, &["rev-parse", "HEAD"]);
+    let report = verify(&options, &policy).unwrap();
+    assert_eq!(report.exit_code(), 1, "{report:?}");
+    assert_eq!(
+        wire(&report.summary)["approval"]["approval_status"],
+        "approval_required"
+    );
+}
+
+#[test]
+fn approval_projection_modular_effect_gain_and_mixed_change() {
+    let _invocation = verification::service::Scope::begin();
+    let mut inputs = tree::Tree::new();
+    inputs.insert(
+        "main.wi".into(),
+        b"import math; @pure fn caller(x:i64)->i64 {math::id(x)} fn main() {}".to_vec(),
+    );
+    let module = "@pure pub fn id(x:i64)->i64 {x}";
+    inputs.insert("math.wi".into(), module.as_bytes().to_vec());
+    let mut cache = ProofCache::default();
+    let a = capture(&inputs, Path::new("main.wi"), &mut cache).unwrap();
+    inputs.insert(
+        "math.wi".into(),
+        format!("@effects(no_panic,no_io) {module}").into_bytes(),
+    );
+    let b = capture(&inputs, Path::new("main.wi"), &mut cache).unwrap();
+    assert!(a.errors.is_empty(), "{:?}", a.errors);
+    assert!(b.errors.is_empty(), "{:?}", b.errors);
+    assert_eq!(a.approval_lock, b.approval_lock);
+    assert_ne!(a.lock, b.lock);
+    inputs.insert(
+        "math.wi".into(),
+        format!("@effects(no_panic,no_io) {}", module.replace("{x}", "{0}")).into_bytes(),
+    );
+    let c = capture(&inputs, Path::new("main.wi"), &mut cache).unwrap();
+    assert_ne!(b.approval_lock, c.approval_lock);
+}
+
+#[test]
+fn approval_projection_invalid_effect_gain_still_rejected() {
+    let (dir, mut o, mut p) = fixture();
+    let source = "fn f() {println(1);} fn main() {f();}";
+    fs::write(dir.0.join("main.wi"), source).unwrap();
+    git(&dir.0, &["add", "main.wi"]);
+    git(&dir.0, &["commit", "-qm", "Baseline"]);
+    o.base = git(&dir.0, &["rev-parse", "HEAD"]);
+    p.protected_base = Some(o.base.clone());
+    fs::write(dir.0.join("main.wi"), format!("@effects(no_io) {source}")).unwrap();
+    assert_ne!(verify(&o, &p).unwrap().exit_code(), 0);
+    assert_ne!(super::super::verify(&o).unwrap().exit_code(), 0);
 }

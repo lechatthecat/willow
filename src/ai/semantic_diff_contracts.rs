@@ -341,6 +341,42 @@ impl std::fmt::Display for Stale {
 }
 impl std::error::Error for Stale {}
 
+fn without_lock(tree: &tree::Tree) -> tree::Tree {
+    let mut tree = tree.clone();
+    tree.remove("contracts.lock");
+    tree
+}
+
+fn protected_effects_lost(
+    options: &Options,
+    protected: &tree::Tree,
+    before: &tree::Tree,
+    target: &tree::Tree,
+    report: &super::SemanticDiff,
+    uncertainty: &mut Vec<String>,
+) -> Result<bool> {
+    if protected == before {
+        return Ok(super::lost_effect_contracts(report) != 0);
+    }
+    let effects =
+        super::verify_effects_in(options, &without_lock(protected), &without_lock(target))?;
+    uncertainty.extend(effects.summary.contract_uncertainty());
+    Ok(super::lost_effect_contracts(&effects) != 0)
+}
+
+fn capture_distinct(
+    protected: &tree::Tree,
+    before: &tree::Tree,
+    entry: &Path,
+    cache: &mut ProofCache,
+) -> Result<Option<comparison::Snapshot>> {
+    if protected == before {
+        Ok(None)
+    } else {
+        capture(protected, entry, cache).map(Some)
+    }
+}
+
 fn transaction(
     options: &Options,
     policy: &Policy,
@@ -371,11 +407,6 @@ fn transaction(
         },
     );
     // Preserve effect policy coverage in v2 as well as the unchanged v1 entry point.
-    let without_lock = |tree: &tree::Tree| {
-        let mut t = tree.clone();
-        t.remove("contracts.lock");
-        t
-    };
     let report = super::verify_effects_in(options, &without_lock(&before), &without_lock(&target))?;
     ensure!(
         report
@@ -401,17 +432,12 @@ fn transaction(
     let mut binding = None;
     if let Some(commit) = &policy.protected_base {
         let commit = tree::protected_commit(&root, commit)?;
-        let protected = tree::base_inputs(&root, &commit, true)?;
+        let protected_inputs = tree::base_inputs(&root, &commit, true)?;
         ensure!(
-            entry == resolve_entry(options, &protected)?,
+            entry == resolve_entry(options, &protected_inputs)?,
             "protected analysis scope changed"
         );
-        let protected_inputs = protected;
-        let protected_capture = if protected_inputs == before {
-            None
-        } else {
-            Some(capture(&protected_inputs, &entry, &mut cache)?)
-        };
+        let protected_capture = capture_distinct(&protected_inputs, &before, &entry, &mut cache)?;
         let protected = protected_capture.as_ref().unwrap_or(&a);
         if !consistent(&protected_inputs, &protected.lock)? {
             uncertainty.push("protected contracts.lock does not match analyzed contracts".into());
@@ -419,10 +445,21 @@ fn transaction(
         uncertainty.extend(protected.errors.iter().cloned());
         let manifest_present = protected_inputs.contains_key("contracts.lock");
         protected_lock_present = Some(manifest_present);
-        contract_changed = protected.lock != b.lock;
-        semantic_dependencies_changed = dependencies_changed(&protected.lock, &b.lock);
+        let effects_lost = protected_effects_lost(
+            options,
+            &protected_inputs,
+            &before,
+            &target,
+            &report,
+            &mut uncertainty,
+        )?;
+        contract_changed = protected.lock != b.lock || effects_lost;
+        semantic_dependencies_changed =
+            dependencies_changed(&protected.approval_lock, &b.approval_lock);
         // Optional bootstrapping does not authorize removal of a protected manifest.
-        changed = contract_changed || (manifest_present && !target_lock_present);
+        changed = effects_lost
+            || protected.approval_lock != b.approval_lock
+            || (manifest_present && !target_lock_present);
         let request = ApprovalBinding {
             protected_commit: commit,
             base_tree: before_digest.clone(),
