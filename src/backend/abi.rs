@@ -625,6 +625,7 @@ mod alloc_effects_tests {
         rt::willow_map_remove_into,
         rt::willow_map_snapshot,
         rt::willow_map_insert,
+        rt::willow_map_increment,
         rt::willow_atomic_i64_new,
         rt::willow_atomic_bool_new,
         rt::willow_async_mutex_new,

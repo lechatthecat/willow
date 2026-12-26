@@ -603,6 +603,10 @@ fn every_intrinsic_is_reachable_from_resolve() {
         named("TaskScope"),
     ];
     let methods = [
+        "parse_f64",
+        "get_or",
+        "increment",
+        "is_empty",
         "parse_i8",
         "to_i64",
         "wrapping_to_u8",

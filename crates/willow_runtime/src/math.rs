@@ -200,6 +200,10 @@ pub extern "C" fn willow_bool_to_string(value: u8) -> *mut u8 {
     crate::string::alloc_native_string(if value != 0 { "true" } else { "false" })
 }
 
+pub(crate) fn parse_float(text: &str) -> Result<f64, std::num::ParseFloatError> {
+    text.parse::<f64>()
+}
+
 /// Returns `Result<f64, ParseFloatError>`.
 ///
 /// # Safety
@@ -212,7 +216,7 @@ pub unsafe extern "C" fn willow_f64_parse(text: *const u8) -> *mut u8 {
     // SAFETY: The string ABI permits null or a live UTF-8 payload throughout this borrow.
     let text = unsafe { willow_string_as_str(text) };
     alloc_parse_result(
-        text.parse::<f64>()
+        parse_float(text)
             .map(|value| value.to_bits() as i64)
             .map_err(|err| format!("invalid float: {err}")),
     )

@@ -1060,6 +1060,21 @@ impl TypeChecker {
                     if c.class == "Option" && self.static_call_enum_key(&c.class).is_some()))
     }
 
+    fn mutable_map_read(&self, expr: &Expr) -> bool {
+        use crate::semantic::builtin_types::{self, BuiltinTypeId};
+        use crate::semantic::intrinsics::Intrinsic;
+        let ExprKind::MethodCall { data } = &expr.kind else {
+            return false;
+        };
+        matches!(
+            self.builtin_calls.get(&expr.id()),
+            Some(Intrinsic::MapGetOr | Intrinsic::MapIsEmpty)
+        ) && !self
+            .expr_types
+            .get(&data.object.id())
+            .is_some_and(|ty| builtin_types::is(ty, BuiltinTypeId::FrozenMap))
+    }
+
     fn purity_root(
         &self,
         root: AstEvent<'_>,
@@ -1091,6 +1106,7 @@ impl TypeChecker {
                         {
                             Some(PuritySummary::UNKNOWN)
                         }
+                        _ if self.mutable_map_read(expr) => Some(PuritySummary::READ_EXTERNAL),
                         // Allocation is outside the supported purity subset.
                         // Literal allocations have no resolved call edge, and
                         // a constructor's body alone cannot prove allocation pure.
@@ -1254,15 +1270,7 @@ impl TypeChecker {
                             Some(PuritySummary::WRITE_EXTERNAL)
                         }
                         Stmt::Lock(_) => Some(PuritySummary::NONDETERMINISTIC),
-                        Stmt::For(s)
-                            if !matches!(
-                                s.iterable,
-                                Expr {
-                                    kind: ExprKind::Range { .. },
-                                    ..
-                                }
-                            ) =>
-                        {
+                        Stmt::For(s) if !matches!(s.iterable.kind, ExprKind::Range { .. }) => {
                             (!self.expr_types.get(&s.iterable.id()).is_some_and(|ty| {
                                 crate::semantic::builtin_types::unary_arg(
                                     ty,
@@ -1558,6 +1566,12 @@ impl TypeChecker {
                         Some(
                             crate::semantic::intrinsics::Intrinsic::IntegerConvert
                                 | crate::semantic::intrinsics::Intrinsic::IntegerCheckedConvert
+                                | crate::semantic::intrinsics::Intrinsic::ScalarParse
+                                | crate::semantic::intrinsics::Intrinsic::StringParseF64
+                                | crate::semantic::intrinsics::Intrinsic::StringIsEmpty
+                                | crate::semantic::intrinsics::Intrinsic::FrozenArrayIsEmpty
+                                | crate::semantic::intrinsics::Intrinsic::MapGetOr
+                                | crate::semantic::intrinsics::Intrinsic::MapIsEmpty
                         )
                     )
                     || matches!(

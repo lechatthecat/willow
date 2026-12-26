@@ -595,6 +595,12 @@ pub extern "C" fn willow_scalar_to_string(value: i64, kind: i64) -> *mut u8 {
 }
 
 fn parse_scalar_bits(value: &str, kind: i64) -> Option<u64> {
+    if kind == 128 {
+        return crate::math::parse_float(value)
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(f64::to_bits);
+    }
     if kind == 0 {
         let mut chars = value.chars();
         let first = chars.next()?;
@@ -637,6 +643,48 @@ mod tests {
     use super::*;
     use crate::gc::GcRootHandle;
     use crate::string::{willow_string_as_str, willow_string_from_str};
+
+    #[test]
+    fn everyday_parse_length_allocations() {
+        use crate::scheduler::scaling_measurements::counting_allocator as counter;
+        let _runtime = crate::gc::isolated_runtime();
+        for length in [8, 64, 512] {
+            let input = "0".repeat(length - 1) + "1";
+            for (kind, expected) in [(320, 1), (128, 1.0_f64.to_bits())] {
+                let text = willow_string_from_str(&input);
+                let before = counter::thread_allocations();
+                let gc_before = crate::gc::willow_gc_total_allocated_bytes();
+                let mut output = 0;
+                // SAFETY: Live immutable string and disjoint aligned output slot; parsing has no GC point.
+                assert_eq!(unsafe { willow_scalar_parse(text, kind, &mut output) }, 1);
+                assert_eq!(output, expected);
+                assert_eq!(counter::thread_allocations(), before);
+                assert_eq!(crate::gc::willow_gc_total_allocated_bytes(), gc_before);
+                println!("parse length={length} kind={kind} native_allocations=0 gc_bytes=0");
+            }
+        }
+    }
+
+    #[test]
+    fn everyday_float_parser_bits_and_failures() {
+        let _runtime = crate::gc::isolated_runtime();
+        for source in [
+            "", "+", "-", " 1", "1 ", "1x", "1_0", "NaN", "inf", "-inf", "1e9999",
+        ] {
+            scalar_parse_case(source, 128, None);
+        }
+        for (source, value) in [
+            ("0", 0.0_f64),
+            ("-0", -0.0),
+            ("+1.5", 1.5),
+            ("1e2", 100.0),
+            ("5e-324", f64::from_bits(1)),
+            ("1e-9999", 0.0),
+        ] {
+            scalar_parse_case(source, 128, Some(value.to_bits()));
+        }
+        assert!(crate::math::parse_float("inf").unwrap().is_infinite());
+    }
 
     fn scalar_parse_case(source: &str, kind: i64, expected: Option<u64>) {
         let string = willow_string_from_str(source);

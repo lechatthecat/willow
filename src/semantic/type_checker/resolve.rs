@@ -668,7 +668,7 @@ impl TypeChecker {
                 .with_label(Label::primary(span, "unknown method"));
                 let methods = match obj_ty {
                     Type::String => {
-                        "len, byte_at, trim, substring, slice, repeat, split, contains, find, starts_with, ends_with, replace, trim_start, trim_end, to_lower, to_upper, to_string"
+                        "len, is_empty, parse_int, parse_i64, parse_f64, byte_at, trim, substring, slice, repeat, split, contains, find, starts_with, ends_with, replace, trim_start, trim_end, to_lower, to_upper, to_string"
                     }
                     Type::I64 => {
                         "wrapping_add, wrapping_sub, wrapping_mul, wrapping_neg, checked_add, checked_sub, checked_mul, checked_neg, wrapping_to_u8, checked_to_u8, to_string"

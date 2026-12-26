@@ -282,6 +282,8 @@ impl TypeChecker {
 pub(super) fn map_arity(sig: &ResolvedMethod) -> BuiltinArity {
     let label = match sig.intrinsic {
         Intrinsic::MapInsert => "expected `insert(key, value)`",
+        Intrinsic::MapIncrement => "expected `increment(key, delta)`",
+        Intrinsic::MapGetOr => "expected `get_or(key, default)`",
         Intrinsic::MapGet => "expected `get(key)`",
         Intrinsic::MapRemove => "expected `remove(key)`",
         Intrinsic::MapContains => "expected `contains(key)`",

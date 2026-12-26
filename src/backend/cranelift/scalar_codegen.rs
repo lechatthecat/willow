@@ -69,7 +69,9 @@ impl FuncGen<'_, '_> {
     }
 
     pub(super) fn emit_scalar_parse(&mut self, string: Value, target: &Type) -> Value {
-        let kind = if *target == Type::Char {
+        let kind = if *target == Type::F64 {
+            128
+        } else if *target == Type::Char {
             0
         } else {
             let layout = target

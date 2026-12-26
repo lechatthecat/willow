@@ -174,6 +174,8 @@ fn collection_handles_are_pointers_and_payload_words_remain_i64() {
     let _: unsafe extern "C" fn(*mut u8, i64) -> *mut u8 = array::willow_array_element_addr;
     let _: extern "C" fn(i64, i64, i64) -> *mut u8 = map::willow_map_new;
     let _: unsafe extern "C" fn(*mut u8, i64, i64, i64, i64) = map::willow_map_insert;
+    let _: unsafe extern "C" fn(*mut u8, i64, i64, i64) -> i64 = map::willow_map_increment;
+    assert_schema("willow_map_increment", &[Ptr, Word, I64, I64], Some(I64));
     let _: unsafe extern "C" fn(*mut u8, i64, i64, i64) -> *mut u8 = map::willow_map_get;
     let _: unsafe extern "C" fn(*mut u8, i64, i64, *mut i64) -> i64 = map::willow_map_get_into;
     let _: unsafe extern "C" fn(*mut u8, i64, i64, *mut i64) -> i64 = map::willow_map_remove_into;
@@ -260,6 +262,7 @@ const WORD_PINS: &[(&str, &[AbiTy], Option<AbiTy>)] = &[
     ("willow_map_insert", &[Ptr, Word, I64, Word, I64], None),
     // (map, key_word, key_is_ref, use_niche) and (map, key_word, key_is_ref).
     ("willow_map_get", &[Ptr, Word, I64, I64], Some(Ptr)),
+    ("willow_map_increment", &[Ptr, Word, I64, I64], Some(I64)),
     ("willow_map_get_into", &[Ptr, Word, I64, Ptr], Some(I64)),
     ("willow_map_remove_into", &[Ptr, Word, I64, Ptr], Some(I64)),
     ("willow_map_contains", &[Ptr, Word, I64], Some(I64)),

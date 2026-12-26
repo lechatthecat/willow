@@ -1,0 +1,18 @@
+import std::collections::Map;
+import std::collections::Array;
+
+fn main() {
+    let counts: Map<String, i64> = Map::new();
+    for line in "red,2\nblue,3\nred,4".split("\n") {
+        let fields = line.split(",");
+        let amount = fields[1].parse_int().unwrap();
+        counts.increment(fields[0], amount);
+    }
+    println(counts.get_or("red", 0));
+    println(counts.get_or("missing", 0));
+    println(" 2.5 ".trim().parse_f64().unwrap());
+    println(counts.is_empty());
+    let empty: Array<i64> = [];
+    println(empty.is_empty());
+    println("".is_empty());
+}

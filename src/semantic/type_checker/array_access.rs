@@ -1891,7 +1891,10 @@ impl TypeChecker {
                     use builtin_types::BuiltinTypeId as B;
                     match r.id {
                         B::Map | B::FrozenMap => {
-                            matches!(data.method.as_str(), "remove" | "contains" | "get")
+                            matches!(
+                                data.method.as_str(),
+                                "remove" | "contains" | "get" | "get_or"
+                            )
                         }
                         B::Option | B::Result => {
                             matches!(data.method.as_str(), "unwrap_or" | "expect")
@@ -2644,15 +2647,19 @@ impl TypeChecker {
         receiver: Option<&Type>,
         name: &str,
     ) -> bool {
-        if name == "remove"
+        if matches!(name, "remove" | "increment")
             && receiver.is_some_and(|ty| builtin_types::is(ty, builtin_types::BuiltinTypeId::Map))
         {
             access.require_access(
                 data.object.id(),
                 expr.span(),
-                AccessReason::MutatingMethod("remove"),
+                AccessReason::MutatingMethod(if name == "remove" {
+                    "remove"
+                } else {
+                    "increment"
+                }),
             );
-            if aliases {
+            if aliases && name == "remove" {
                 access.route(data.object.id(), expr.id(), vec![Role::Value], vec![some()]);
             }
             return true;
@@ -2704,6 +2711,36 @@ impl TypeChecker {
                 true
             }
             _ => false,
+        }
+    }
+
+    fn record_fallback_access(
+        access: &mut Access,
+        receiver: Option<&Type>,
+        data: &MethodCallExpr,
+        to: ExprId,
+    ) {
+        let from = data.object.id();
+        let map = receiver.is_some_and(|ty| {
+            builtin_types::resolve(ty).is_some_and(|r| {
+                matches!(
+                    r.id,
+                    builtin_types::BuiltinTypeId::Map | builtin_types::BuiltinTypeId::FrozenMap
+                )
+            })
+        });
+        let role = if map {
+            Role::Value
+        } else if receiver
+            .is_some_and(|ty| builtin_types::is(ty, builtin_types::BuiltinTypeId::Result))
+        {
+            Role::Payload("Ok".into(), 0)
+        } else {
+            some()
+        };
+        access.select(from, to, role);
+        if let Some(fallback) = data.args.get(usize::from(map)) {
+            access.alias(fallback.expr.id(), to);
         }
     }
 
@@ -2868,6 +2905,9 @@ impl TypeChecker {
                         }
                     }
                     "get" => access.route(from, to, vec![Role::Value], vec![some()]),
+                    "get_or" | "unwrap_or" => {
+                        Self::record_fallback_access(access, receiver, data, to)
+                    }
                     "freeze" => {
                         for role in [Role::Key, Role::Value] {
                             access.route(from, to, vec![role.clone()], vec![role]);
@@ -2887,11 +2927,6 @@ impl TypeChecker {
                             some()
                         };
                         access.select(from, to, role);
-                        if name == "unwrap_or" {
-                            for arg in &data.args {
-                                access.alias(arg.expr.id(), expr.id());
-                            }
-                        }
                     }
                 }
             } else if array.is_none() {

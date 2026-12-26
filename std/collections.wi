@@ -4,6 +4,7 @@ import std::collections::FrozenArray;
 pub class Array<T> {
     pub static fn new() -> Array<T> { return []; }
     pub fn len(self) -> i64 { return self.__abi_len(); }
+    pub fn is_empty(self) -> bool { return self.__abi_len() == 0; }
     // Repeats the value (reference elements share their referent).
     pub static fn with_len(length: i64, value: T) -> Array<T> {
         if length < 0 { panic("array length must be non-negative"); }

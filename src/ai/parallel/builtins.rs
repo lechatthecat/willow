@@ -44,6 +44,10 @@ fn describe(intrinsic: Intrinsic) -> Option<Summary> {
         | IntegerWrappingConvert
         | IntegerCheckedConvert
         | ScalarParse
+        | StringParseF64
+        | MapGetOr
+        | MapIncrement
+        | MapIsEmpty
         | ScalarToString
         | F64ToString
         | BoolToString
@@ -57,6 +61,7 @@ fn describe(intrinsic: Intrinsic) -> Option<Summary> {
         | I64CheckedNeg
         | StringToString
         | StringLen
+        | StringIsEmpty
         | StringSubstring
         | StringByteAt
         | StringSplit
@@ -79,6 +84,7 @@ fn describe(intrinsic: Intrinsic) -> Option<Summary> {
         | ArrayInit
         | StringDebug
         | ArrayCopy
+        | FrozenArrayIsEmpty
         | FrozenArrayLen => Some(Summary {
             effects: builtin_target_effects(&intrinsic.function_id())?,
             writes: intrinsic.storage_effect().0,

@@ -103,13 +103,26 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         _span: Span,
     ) -> cranelift_codegen::ir::Value {
         // A plain metadata read has no safepoint and needs no transient roots.
-        if intrinsic == Intrinsic::StringLen {
-            return self.emit_string_length(receiver);
+        if matches!(intrinsic, Intrinsic::StringLen | Intrinsic::StringIsEmpty) {
+            let length = self.emit_string_length(receiver);
+            return if intrinsic == Intrinsic::StringIsEmpty {
+                self.builder.ins().icmp_imm_s(IntCC::Equal, length, 0)
+            } else {
+                length
+            };
         }
         // Length has no allocating/coercing successful path. Its only runtime
         // fallback receives null, so no transient receiver root is needed.
-        if matches!(intrinsic, Intrinsic::ArrayLen | Intrinsic::FrozenArrayLen) {
-            return self.emit_array_access(receiver, None, None);
+        if matches!(
+            intrinsic,
+            Intrinsic::ArrayLen | Intrinsic::FrozenArrayLen | Intrinsic::FrozenArrayIsEmpty
+        ) {
+            let length = self.emit_array_access(receiver, None, None);
+            return if intrinsic == Intrinsic::FrozenArrayIsEmpty {
+                self.builder.ins().icmp_imm_s(IntCC::Equal, length, 0)
+            } else {
+                length
+            };
         }
         if intrinsic == Intrinsic::ArrayResize
             && matches!(
@@ -180,6 +193,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     }
 
     // Keep explicit emission operands aligned with the LIR/runtime ABI.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exhaustive intrinsic dispatch keeps each storage operation in its typed emission path"
+    )]
     fn emit_flat_intrinsic_inner(
         &mut self,
         intrinsic: Intrinsic,
@@ -202,6 +219,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             | IntegerCheckedConvert
             | ScalarToString
             | ScalarParse
+            | StringParseF64
             | I64ToString
             | StringToString
             | I64WrappingAdd
@@ -214,6 +232,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             | I64CheckedNeg
             | StringConcatArray
             | StringLen
+            | StringIsEmpty
             | StringByteAt
             | StringSubstring
             | StringSplit
@@ -348,6 +367,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.emit_runtime_call_with_cleanup(symbol, &values, |_| {});
                 self.builder.ins().iconst(types::I8, 0)
             }
+            FrozenArrayIsEmpty => {
+                let length = self.emit_array_access(receiver, None, None);
+                self.builder.ins().icmp_imm_s(IntCC::Equal, length, 0)
+            }
             ArrayLen | FrozenArrayLen => self.emit_array_access(receiver, None, None),
             ArrayInit => {
                 let element = array_element_type(receiver_ty);
@@ -384,8 +407,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 };
                 self.emit_value_runtime_call(runtime, &[receiver])
             }
-            MapLen | FrozenMapLen | MapToString | MapFreeze | MapKeys | MapValues | MapEntries
-            | MapContains | FrozenMapContains | MapGet | FrozenMapGet | MapRemove | MapInsert => {
+            MapLen | MapIsEmpty | FrozenMapLen | MapToString | MapFreeze | MapKeys | MapValues
+            | MapEntries | MapContains | FrozenMapContains | MapGet | MapGetOr | MapIncrement
+            | FrozenMapGet | MapRemove | MapInsert => {
                 self.emit_map_intrinsic(intrinsic, (receiver, receiver_ty), args, arg_types, roots)
             }
         }
@@ -401,6 +425,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     ) -> cranelift_codegen::ir::Value {
         use Intrinsic::*;
         match intrinsic {
+            MapIsEmpty => {
+                let length = self.emit_value_runtime_call(rt::willow_map_len, &[receiver]);
+                self.builder.ins().icmp_imm_s(IntCC::Equal, length, 0)
+            }
             MapLen | FrozenMapLen => self.emit_value_runtime_call(rt::willow_map_len, &[receiver]),
             MapToString => self.emit_value_runtime_call(rt::willow_map_to_string, &[receiver]),
             MapFreeze => self.emit_value_runtime_call(rt::willow_map_copy, &[receiver]),
@@ -422,7 +450,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 let pair = self.builder.ins().iconst(types::I64, pair_kind);
                 self.emit_value_runtime_call(rt::willow_map_snapshot, &[receiver, mode, pair])
             }
-            MapContains | FrozenMapContains | MapGet | FrozenMapGet | MapRemove | MapInsert => {
+            MapContains | FrozenMapContains | MapGet | MapGetOr | MapIncrement | FrozenMapGet
+            | MapRemove | MapInsert => {
                 let (_, parameters) = lir_collection(receiver_ty).expect("validated map intrinsic");
                 let (key_ty, value_ty) = (&parameters[0], &parameters[1]);
                 // Boxing a pair key or value allocates, so every operand
@@ -440,6 +469,17 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                         );
                         self.builder.ins().ireduce(types::I8, value)
                     }
+                    MapIncrement => self.emit_value_runtime_call(
+                        rt::willow_map_increment,
+                        &[receiver, key, key_ref, args[1]],
+                    ),
+                    MapGetOr => self.emit_map_get_or_value(
+                        receiver,
+                        key,
+                        key_ref,
+                        value_ty,
+                        (args[1], &arg_types[1], roots.args[1]),
+                    ),
                     MapGet | FrozenMapGet | MapRemove => self.emit_map_get_value(
                         receiver,
                         key,
@@ -504,7 +544,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 )
             }
             ScalarToString => self.emit_scalar_string(receiver, receiver_ty),
-            ScalarParse => {
+            ScalarParse | StringParseF64 => {
                 let target = builtin_types::unary_arg(result, builtin_types::BuiltinTypeId::Option)
                     .expect("checked conversion and parsing intrinsics return Option values");
                 self.emit_scalar_parse(receiver, target)
@@ -562,6 +602,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             }
             StringConcatArray => {
                 self.emit_value_runtime_call(rt::willow_string_concat_array, &[receiver])
+            }
+            StringIsEmpty => {
+                let length = self.emit_string_length(receiver);
+                self.builder.ins().icmp_imm_s(IntCC::Equal, length, 0)
             }
             StringLen => self.emit_string_length(receiver),
             StringByteAt => {

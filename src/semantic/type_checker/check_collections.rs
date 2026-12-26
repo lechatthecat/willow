@@ -550,6 +550,8 @@ impl TypeChecker {
                 intrinsic,
                 Some(
                     Intrinsic::MapGet
+                        | Intrinsic::MapGetOr
+                        | Intrinsic::MapIncrement
                         | Intrinsic::MapContains
                         | Intrinsic::MapFreeze
                         | Intrinsic::MapToString
@@ -661,7 +663,7 @@ impl TypeChecker {
                     ));
                 }
                 diagnostic = diagnostic.with_help(
-                    "maps support `.insert(k, v)`, `.get(k)`, `.remove(k)`, `.keys()`, `.values()`, `.entries()`, `.contains(k)`, `.len()`, `.freeze()`, `.to_string()`",
+                    "maps support `.insert(k, v)`, `.increment(k, delta)` (i64 values), `.get_or(k, default)`, `.is_empty()`, `.get(k)`, `.remove(k)`, `.keys()`, `.values()`, `.entries()`, `.contains(k)`, `.len()`, `.freeze()`, `.to_string()`",
                 );
                 self.label_receiver_call_origin(&mut diagnostic, &m.object, obj_ty);
                 self.push(diagnostic);
@@ -686,7 +688,9 @@ impl TypeChecker {
             if matches!(
                 &lookup,
                 MethodLookup::Intrinsic(ResolvedMethod {
-                    intrinsic: Intrinsic::FrozenMapGet | Intrinsic::FrozenMapContains,
+                    intrinsic: Intrinsic::FrozenMapGet
+                        | Intrinsic::MapGetOr
+                        | Intrinsic::FrozenMapContains,
                     ..
                 })
             ) && !matches!(key_ty, Type::Void)
@@ -707,6 +711,26 @@ impl TypeChecker {
             }
         }
         if let MethodLookup::Intrinsic(sig) = lookup {
+            self.check_builtin_arity(
+                super::builtin_methods::map_arity(&sig),
+                B::FrozenMap.source_name(),
+                spelling,
+                m.args.len(),
+                m.span,
+            );
+            if sig.intrinsic == Intrinsic::MapGetOr
+                && let Some(arg) = m.args.get(1)
+            {
+                let got = self.check_expr_expecting(&arg.expr, val_ty);
+                self.check_builtin_argument(
+                    BuiltinArgument::MapValue,
+                    B::FrozenMap.source_name(),
+                    spelling,
+                    val_ty,
+                    &got,
+                    arg.expr.span(),
+                );
+            }
             return sig.return_type(|_| None);
         }
         match lookup {
@@ -735,7 +759,7 @@ impl TypeChecker {
                     )
                     .with_missing_method(spelling)
                     .with_label(Label::primary(m.span, "unknown method"))
-                    .with_help("`FrozenMap` supports `.get(k)`, `.contains(k)`, `.len()`"),
+                    .with_help("`FrozenMap` supports `.get(k)`, `.get_or(k, default)`, `.contains(k)`, `.len()`, `.is_empty()`"),
                 );
                 Type::Void
             }

@@ -11,6 +11,27 @@ pub(super) fn log_calls(module: &ObjectModule, owner: FuncId, function: &Functio
         .name
         .as_deref()
         .unwrap_or("");
+    let instructions: usize = function
+        .layout
+        .blocks()
+        .map(|block| function.layout.block_insts(block).count())
+        .sum();
+    eprintln!(
+        "[code-size]{}",
+        serde_json::to_string(&(owner, instructions)).expect("code size")
+    );
+    let mut opcodes = std::collections::BTreeMap::new();
+    for block in function.layout.blocks() {
+        for inst in function.layout.block_insts(block) {
+            *opcodes
+                .entry(function.dfg.insts[inst].opcode().to_string())
+                .or_insert(0usize) += 1;
+        }
+    }
+    eprintln!(
+        "[code-opcodes]{}",
+        serde_json::to_string(&(owner, opcodes)).expect("opcodes")
+    );
     for block in function.layout.blocks() {
         for inst in function.layout.block_insts(block) {
             let reference = match function.dfg.insts[inst] {

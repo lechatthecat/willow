@@ -872,7 +872,7 @@ pub(crate) fn array_storage_flow(
             ReceiverToResult
         }
         (false, "concat", 1) => ReceiverAndArgumentToResult(0),
-        (false, "len" | "sort" | "to_string", 0)
+        (false, "len" | "is_empty" | "sort" | "to_string", 0)
         | (false, "index_of" | "contains" | "content_equals" | "join", 1)
         | (false, "swap", 2) => NoElements,
         _ => return None,

@@ -1634,3 +1634,94 @@ fn read_only_lookups_never_copy_the_key() {
     // storage is still live.
     unsafe { willow_pop_roots(1) };
 }
+
+#[test]
+fn everyday_increment_storage_and_overflow() {
+    use crate::panic_context::*;
+    let _runtime = crate::gc::isolated_runtime();
+    let previous = replace_current_context(Some(std::sync::Arc::new(PanicContext::new(904))));
+    for constructor in [willow_map_new, willow_map_new_local] {
+        for key_kind in [0, 3] {
+            // SAFETY: Supported scalar/string key layout and i64 values.
+            let map = crate::gc::GcRootHandle::new(unsafe { constructor(key_kind, 0, 0) });
+            let key = crate::gc::GcRootHandle::new(crate::string::willow_string_from_str("key"));
+            let key_word = if key_kind == 3 { key.load() as i64 } else { 7 };
+            let key_ref = i64::from(key_kind == 3);
+            // SAFETY: Rooted live map and key with matching layouts.
+            unsafe {
+                assert_eq!(willow_map_increment(map.load(), key_word, key_ref, 3), 3);
+                assert_eq!(willow_map_increment(map.load(), key_word, key_ref, -1), 2);
+                assert_eq!(willow_map_increment(map.load(), key_word, key_ref, 0), 2);
+                for (initial, delta) in [(i64::MAX, 1), (i64::MIN, -1)] {
+                    let key_word = if key_kind == 3 { key.load() as i64 } else { 7 };
+                    willow_map_insert(map.load(), key_word, key_ref, initial, 0);
+                    willow_map_increment(map.load(), key_word, key_ref, delta);
+                    assert_eq!(willow_panic_depth(), 1);
+                    willow_panic_enter_defer();
+                    let info = willow_panic_recover();
+                    willow_panic_leave_defer();
+                    assert_eq!(panic_info_message(info), "Map increment overflow");
+                    willow_panic_release_recovered(info);
+                    let key_word = if key_kind == 3 { key.load() as i64 } else { 7 };
+                    let mut value = 0;
+                    assert_eq!(
+                        willow_map_get_into(map.load(), key_word, key_ref, &mut value),
+                        0
+                    );
+                    assert_eq!(value, initial);
+                    assert_eq!(willow_map_len(map.load()), 1);
+                    assert_eq!(
+                        willow_map_increment(map.load(), key_word, key_ref, -delta),
+                        initial - delta
+                    );
+                }
+            }
+        }
+    }
+    replace_current_context(previous);
+}
+
+#[test]
+fn everyday_increment_scaling() {
+    use crate::scheduler::scaling_measurements::counting_allocator as counter;
+    let _runtime = crate::gc::isolated_runtime();
+    for count in [16, 64, 256] {
+        for length in [8, 64, 512] {
+            // SAFETY: Only this test accesses the local map.
+            let map = crate::gc::GcRootHandle::new(unsafe { willow_map_new_local(3, 0, 0) });
+            let keys: Vec<_> = (0..count)
+                .map(|i| {
+                    crate::gc::GcRootHandle::new(crate::string::willow_string_from_str(&format!(
+                        "{i:0length$}"
+                    )))
+                })
+                .collect();
+            for key in &keys {
+                // SAFETY: Rooted live map/string with matching layouts.
+                unsafe { willow_map_increment(map.load(), key.load() as i64, 1, 1) };
+            }
+            let allocations = counter::thread_allocations();
+            let retained = crate::gc_telemetry::external_bytes();
+            STRING_HASH_BYTES.set(0);
+            for key in &keys {
+                assert_eq!(
+                    // SAFETY: Rooted live map/string with matching layouts.
+                    unsafe { willow_map_increment(map.load(), key.load() as i64, 1, 1) },
+                    2
+                );
+            }
+            assert_eq!(STRING_HASH_BYTES.get(), count * length);
+            assert_eq!(counter::thread_allocations(), allocations);
+            assert_eq!(crate::gc_telemetry::external_bytes(), retained);
+            // SAFETY: This test owns the live map throughout inspection.
+            let data = unsafe { map_data(map.load()) };
+            assert_eq!(data.entries.len(), count);
+            assert_eq!(data.key_bytes, count * length);
+            eprintln!(
+                "increment count={count} key_length={length} hash_bytes={} replacement_allocations=0 key_bytes={}",
+                STRING_HASH_BYTES.get(),
+                data.key_bytes
+            );
+        }
+    }
+}

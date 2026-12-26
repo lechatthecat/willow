@@ -822,6 +822,27 @@ mod tests {
     }
 
     #[test]
+    fn everyday_parallel_reads_and_writes() {
+        let facts = Fixture::new("import std::collections::Map; import std::collections::FrozenMap; import std::collections::FrozenArray; fn integer(s:String)->Option<i64>{return s.parse_int();} fn float(s:String)->Option<f64>{return s.parse_f64();} fn integer_alias(s:String)->Option<i64>{return s.parse_i64();} fn empty(s:String)->bool{return s.is_empty();} fn empty_map(m:FrozenMap<i64,i64>)->bool{return m.is_empty();} fn empty_array(a:FrozenArray<i64>)->bool{return a.is_empty();} fn read(m:FrozenMap<i64,i64>)->i64{return m.get_or(0,0);} fn mutable_read(m:Map<i64,i64>)->i64{return m.get_or(0,0);} fn write(m:Map<i64,i64>)->i64{return m.increment(0,1);} fn main(){}").facts();
+        for name in [
+            "integer",
+            "integer_alias",
+            "float",
+            "empty",
+            "empty_map",
+            "empty_array",
+            "read",
+        ] {
+            assert!(facts[name].pure, "{name}: {:?}", facts[name]);
+            assert!(facts[name].finite, "{name}: {:?}", facts[name]);
+            assert!(facts[name].immutable_result, "{name}: {:?}", facts[name]);
+        }
+        assert!(!facts["mutable_read"].pure);
+        assert!(!facts["write"].pure);
+        assert!(!facts["write"].finite);
+    }
+
+    #[test]
     fn parallel_std_builtin_checked_tables_are_shared_and_typed() {
         let facts = Fixture::new("fn first(x:i64)->i64{return x.wrapping_mul(3);} fn second(x:i64)->i64{return x.wrapping_add(1);} class User{pub fn wrapping_mul(self, x:i64)->i64{return x;}} fn lookalike(x:User)->i64{return x.wrapping_mul(3);} fn main(){}").facts();
         assert!(Arc::ptr_eq(

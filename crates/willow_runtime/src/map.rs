@@ -663,8 +663,45 @@ pub unsafe extern "C" fn willow_map_insert(
     val_word: i64,
     val_is_ref: i64,
 ) {
+    // SAFETY: The exported ABI requirements are forwarded unchanged.
+    let _ = unsafe { update_map_value(map, key_word, key_is_ref, val_is_ref, |_| Ok(val_word)) };
+}
+
+/// Add delta to an i64 entry, treating absence as zero. Overflow preserves the map.
+///
+/// # Safety
+/// The map and key satisfy willow_map_insert requirements, with an i64 value layout.
+#[unsafe(no_mangle)]
+#[willow_runtime_macros::ffi_boundary]
+pub unsafe extern "C" fn willow_map_increment(
+    map: *mut u8,
+    key_word: i64,
+    key_is_ref: i64,
+    delta: i64,
+) -> i64 {
+    // SAFETY: The exported ABI requirements are forwarded unchanged.
+    match unsafe {
+        update_map_value(map, key_word, key_is_ref, 0, |old| {
+            old.unwrap_or(0).checked_add(delta).ok_or(())
+        })
+    } {
+        Ok(value) => value,
+        Err(()) => {
+            crate::panic_context::raise_language_message("Map increment overflow");
+            0
+        }
+    }
+}
+
+unsafe fn update_map_value(
+    map: *mut u8,
+    key_word: i64,
+    key_is_ref: i64,
+    val_is_ref: i64,
+    update: impl FnOnce(Option<i64>) -> Result<i64, ()>,
+) -> Result<i64, ()> {
     if map.is_null() {
-        return;
+        return Ok(0);
     }
     // SAFETY: The handle identifies a live, GC word-aligned MapStorage initialized by the
     // constructor.
@@ -674,12 +711,23 @@ pub unsafe extern "C" fn willow_map_insert(
         debug_assert_eq!(val_is_ref, 0);
         let Some(key) = word_key(key_word, storage.layout.key_kind) else {
             raise_nan_key();
-            return;
+            return Ok(0);
         };
         let mut words = words.access();
-        words.entries.insert(key, val_word);
+        let value = match words.entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let value = update(Some(*entry.get()))?;
+                entry.insert(value);
+                value
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let value = update(None)?;
+                entry.insert(value);
+                value
+            }
+        };
         words.reconcile();
-        return;
+        return Ok(value);
     }
     // SAFETY: The handle identifies a live, GC word-aligned MapStorage initialized by the
     // constructor.
@@ -691,7 +739,7 @@ pub unsafe extern "C" fn willow_map_insert(
     let Some(key) = (unsafe { key_from_word(key_word, data.layout.key_kind) }) else {
         drop(data);
         raise_nan_key();
-        return;
+        return Ok(0);
     };
     // One borrowed probe for both insertion and replacement. Only vacancies
     // allocate owned key bytes; the entry retains its computed hash on growth.
@@ -703,9 +751,10 @@ pub unsafe extern "C" fn willow_map_insert(
         key_bytes,
         ..
     } = &mut *data;
-    match entries.entry_ref(&key) {
+    let value = match entries.entry_ref(&key) {
         hashbrown::hash_map::EntryRef::Occupied(slot) => {
             let index = *slot.get();
+            let val_word = update(Some(values[index]))?;
             if is_ref {
                 // SAFETY: The owner and non-null referent are live GC payloads with headers
                 // at the addresses used by this filter.
@@ -719,8 +768,10 @@ pub unsafe extern "C" fn willow_map_insert(
                 };
             }
             values[index] = val_word;
+            val_word
         }
         hashbrown::hash_map::EntryRef::Vacant(slot) => {
+            let val_word = update(None)?;
             let owned_key = match key {
                 KeyRef::Word(word) => MapKey::Word(word),
                 KeyRef::Str(text) => {
@@ -752,8 +803,10 @@ pub unsafe extern "C" fn willow_map_insert(
                 index
             };
             slot.insert_with_key(owned_key, index);
+            val_word
         }
-    }
+    };
+    Ok(value)
 }
 
 /// Look up `key`, returning a Willow `Option<V>` (`Some(value)` or `None`).

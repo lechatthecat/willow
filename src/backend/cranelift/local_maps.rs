@@ -118,12 +118,15 @@ pub(super) fn confined_scalar_maps(f: &LirFunction) -> bool {
                                         intrinsic,
                                         Intrinsic::MapInsert
                                             | Intrinsic::MapGet
+                                            | Intrinsic::MapGetOr
+                                            | Intrinsic::MapIncrement
                                             | Intrinsic::MapRemove
                                             | Intrinsic::MapKeys
                                             | Intrinsic::MapValues
                                             | Intrinsic::MapEntries
                                             | Intrinsic::MapContains
                                             | Intrinsic::MapLen
+                                            | Intrinsic::MapIsEmpty
                                             | Intrinsic::MapToString
                                             | Intrinsic::MapFreeze
                                     )

@@ -2854,7 +2854,7 @@ fn method_value(
     let method = data.method.as_str();
     if matches!(
         method,
-        "insert" | "remove" | "pop" | "push" | "swap" | "sort" | "sort_by" | "fill"
+        "insert" | "increment" | "remove" | "pop" | "push" | "swap" | "sort" | "sort_by" | "fill"
     ) {
         // The effect resolver selects the actual mutation. Preserve its
         // operator and ordered operands even for scalar-only operations.
@@ -2938,6 +2938,19 @@ pub(super) fn builtin_result(
         }
     };
     graph.nodes[id] = match method {
+        "get_or" if map => {
+            let mut choices = vec![select(Role::Value, 1)];
+            if let [_, fallback, _] = args {
+                choices.push(*fallback);
+                if *fallback > PLAIN {
+                    graph
+                        .subscripts
+                        .initialize(id, Initializer::Fallback, &choices);
+                }
+            }
+            Node::Join(choices)
+        }
+        "increment" if map => Node::Plain,
         "remove" | "insert" | "get" if map => {
             Node::Site(false, vec![(some(), select(Role::Value, 1))])
         }
@@ -3031,7 +3044,9 @@ pub(super) fn builtin_result(
         let stable = match &graph.nodes[id] {
             Node::Plain => true,
             Node::Join(_) => ty
-                .child(usize::from(method == "unwrap_err"))
+                .child(usize::from(
+                    method == "unwrap_err" || (map && method == "get_or"),
+                ))
                 .is_some_and(|t| scalar(&t)),
             Node::Site(..) => method == "get" && ty.child(1).is_some_and(|t| scalar(&t)),
             _ => return,

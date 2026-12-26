@@ -38,9 +38,10 @@ impl Intrinsic {
         match self {
             Self::ArrayInit => Some(StorageFlow::StoreArgument(1)),
             Self::ArrayCopy => Some(StorageFlow::ReceiverToResult),
-            Self::ArrayLen | Self::ArrayResize | Self::FrozenArrayLen => {
-                Some(StorageFlow::NoElements)
-            }
+            Self::ArrayLen
+            | Self::ArrayResize
+            | Self::FrozenArrayLen
+            | Self::FrozenArrayIsEmpty => Some(StorageFlow::NoElements),
             _ => None,
         }
     }
@@ -60,6 +61,7 @@ pub enum Intrinsic {
     IntegerWrappingConvert,
     IntegerCheckedConvert,
     ScalarParse,
+    StringParseF64,
     ScalarToString,
     /// `f64.to_string()` → `willow_f64_to_string`.
     F64ToString,
@@ -87,6 +89,7 @@ pub enum Intrinsic {
     StringToString,
     /// UTF-8 byte length, excluding the trailing NUL.
     StringLen,
+    StringIsEmpty,
     StringSubstring,
     StringByteAt,
     StringSplit,
@@ -191,11 +194,14 @@ pub enum Intrinsic {
 
     /// `FrozenArray<T>::len()` — the only method on a frozen array.
     FrozenArrayLen,
+    FrozenArrayIsEmpty,
 
     /// `Map<K, V>::insert(k, v)`.
     MapInsert,
     /// `Map<K, V>::get(k)` → `Option<V>`.
     MapGet,
+    MapGetOr,
+    MapIncrement,
     MapRemove,
     MapKeys,
     MapValues,
@@ -204,6 +210,7 @@ pub enum Intrinsic {
     MapContains,
     /// `Map<K, V>::len()`.
     MapLen,
+    MapIsEmpty,
     /// `Map<K, V>::to_string()` → `"{k: v, ...}"` sorted by key.
     MapToString,
     /// `Map<K, V>::freeze()` → `FrozenMap<K, V>`.
@@ -390,8 +397,10 @@ impl Intrinsic {
                     &INT
                 })
             }
-            CellSet | RwCellWrite | ChannelSend | MapInsert | MapGet | MapContains | MapRemove
-            | FrozenMapGet | FrozenMapContains => builtin_types::resolve(receiver)?.args.get(index),
+            CellSet | RwCellWrite | ChannelSend | MapInsert | MapGet | MapGetOr | MapIncrement
+            | MapContains | MapRemove | FrozenMapGet | FrozenMapContains => {
+                builtin_types::resolve(receiver)?.args.get(index)
+            }
             _ => self.primitive_parameters(receiver).get(index),
         }
     }
@@ -404,6 +413,7 @@ impl Intrinsic {
         Intrinsic::IntegerWrappingConvert,
         Intrinsic::IntegerCheckedConvert,
         Intrinsic::ScalarParse,
+        Intrinsic::StringParseF64,
         Intrinsic::ScalarToString,
         Intrinsic::F64ToString,
         Intrinsic::BoolToString,
@@ -417,6 +427,7 @@ impl Intrinsic {
         Intrinsic::I64CheckedNeg,
         Intrinsic::StringToString,
         Intrinsic::StringLen,
+        Intrinsic::StringIsEmpty,
         Intrinsic::StringSubstring,
         Intrinsic::StringByteAt,
         Intrinsic::StringSplit,
@@ -469,14 +480,18 @@ impl Intrinsic {
         Intrinsic::StringDebug,
         Intrinsic::ArrayCopy,
         Intrinsic::FrozenArrayLen,
+        Intrinsic::FrozenArrayIsEmpty,
         Intrinsic::MapInsert,
         Intrinsic::MapGet,
+        Intrinsic::MapGetOr,
+        Intrinsic::MapIncrement,
         Intrinsic::MapRemove,
         Intrinsic::MapKeys,
         Intrinsic::MapValues,
         Intrinsic::MapEntries,
         Intrinsic::MapContains,
         Intrinsic::MapLen,
+        Intrinsic::MapIsEmpty,
         Intrinsic::MapToString,
         Intrinsic::MapFreeze,
         Intrinsic::FrozenMapGet,
@@ -495,7 +510,9 @@ impl Intrinsic {
             I64ToString | F64ToString | BoolToString | StringToString | MapToString => {
                 &["to_string"]
             }
+            StringParseF64 => &["parse_f64"],
             ScalarParse => &[
+                "parse_int",
                 "parse_i8",
                 "parse_i16",
                 "parse_i32",
@@ -539,6 +556,7 @@ impl Intrinsic {
             I64CheckedSub => &["checked_sub"],
             I64CheckedMul => &["checked_mul"],
             I64CheckedNeg => &["checked_neg"],
+            StringIsEmpty | FrozenArrayIsEmpty | MapIsEmpty => &["is_empty"],
             StringLen | FrozenArrayLen | MapLen | FrozenMapLen => &["len"],
             StringSubstring => &["substring", "slice"],
             StringByteAt => &["byte_at"],
@@ -571,6 +589,8 @@ impl Intrinsic {
             AtomicCompareExchange => &["compare_exchange"],
             AtomicAdd => &["add"],
             AtomicSub => &["sub"],
+            MapIncrement => &["increment"],
+            MapGetOr => &["get_or"],
             CellGet | MapGet | FrozenMapGet => &["get"],
             CellSet => &["set"],
             RwCellRead => &["read"],
@@ -636,15 +656,18 @@ impl Intrinsic {
             | MapEntries
             | MapFreeze
             | MapGet
+            | MapGetOr
             | FrozenMapGet
             | IntegerCheckedConvert
             | ScalarParse
+            | StringParseF64
             | I64CheckedAdd
             | I64CheckedSub
             | I64CheckedMul
             | I64CheckedNeg
             | StringFind => (IntrinsicWrite::None, true),
             MapRemove => (IntrinsicWrite::Receiver, true),
+            MapIncrement => (IntrinsicWrite::Receiver, false),
             ChannelRecvOpt => (IntrinsicWrite::External, true),
             TaskJoin
             | TaskJoinResult
@@ -660,6 +683,7 @@ impl Intrinsic {
             | I64WrappingNeg
             | StringToString
             | StringLen
+            | StringIsEmpty
             | StringSubstring
             | StringByteAt
             | StringContains
@@ -684,8 +708,10 @@ impl Intrinsic {
             | StringConcatArray
             | StringDebug
             | FrozenArrayLen
+            | FrozenArrayIsEmpty
             | MapContains
             | MapLen
+            | MapIsEmpty
             | MapToString
             | FrozenMapContains
             | FrozenMapLen => (IntrinsicWrite::None, false),
@@ -715,7 +741,7 @@ impl Intrinsic {
         use Intrinsic::*;
         match self {
             I64ToString => &[rt::willow_i64_to_string],
-            ScalarParse => &[rt::willow_scalar_parse],
+            ScalarParse | StringParseF64 => &[rt::willow_scalar_parse],
             ScalarToString => &[rt::willow_scalar_to_string],
             F64ToString => &[rt::willow_f64_to_string],
             BoolToString => &[rt::willow_bool_to_string],
@@ -731,7 +757,8 @@ impl Intrinsic {
             | I64CheckedSub
             | I64CheckedMul
             | I64CheckedNeg
-            | StringLen => &[],
+            | StringLen
+            | StringIsEmpty => &[],
             StringByteAt => &[rt::willow_string_byte_at],
             StringSubstring => &[rt::willow_string_substring],
             StringSplit => &[rt::willow_string_split],
@@ -791,7 +818,7 @@ impl Intrinsic {
             ChannelRecvOpt => &[rt::willow_channel_recv_opt_into],
             ChannelClose => &[rt::willow_channel_close],
             StringConcatArray => &[rt::willow_string_concat_array],
-            ArrayLen | FrozenArrayLen => &[rt::willow_array_len],
+            ArrayLen | FrozenArrayLen | FrozenArrayIsEmpty => &[rt::willow_array_len],
             ArrayResize => &[rt::willow_array_resize],
             ArrayInit => &[rt::willow_array_init],
             StringDebug => &[rt::willow_string_debug],
@@ -799,9 +826,10 @@ impl Intrinsic {
             MapRemove => &[rt::willow_map_remove_into],
             MapKeys | MapValues | MapEntries => &[rt::willow_map_snapshot],
             MapInsert => &[rt::willow_map_insert],
-            MapGet | FrozenMapGet => &[rt::willow_map_get, rt::willow_map_get_into],
+            MapIncrement => &[rt::willow_map_increment],
+            MapGet | MapGetOr | FrozenMapGet => &[rt::willow_map_get, rt::willow_map_get_into],
             MapContains | FrozenMapContains => &[rt::willow_map_contains],
-            MapLen | FrozenMapLen => &[rt::willow_map_len],
+            MapLen | FrozenMapLen | MapIsEmpty => &[rt::willow_map_len],
             MapToString => &[rt::willow_map_to_string],
             MapFreeze => &[rt::willow_map_copy],
         }
@@ -899,7 +927,9 @@ pub(crate) fn builtin_target_effects(target: &FunctionId) -> Option<RuntimeEffec
             // A typed array value has a live handle and a nonnegative length.
             // The ABI additionally defends against invalid foreign values;
             // its panic/allocation mask still governs the emitted fallback.
-            Intrinsic::ArrayLen | Intrinsic::FrozenArrayLen => RuntimeEffects::NONE,
+            Intrinsic::ArrayLen | Intrinsic::FrozenArrayLen | Intrinsic::FrozenArrayIsEmpty => {
+                RuntimeEffects::NONE
+            }
             _ => effects,
         });
     }
@@ -1097,6 +1127,7 @@ macro_rules! method_names {
                 match method {
                     $($spelling => Self::Adt(AdtMethod::$adt),)+
                     $($name $(:: $part)* => Self::$other,)+
+                    "parse_int" => Self::Parse(ScalarTarget::I64),
                     _ => {
                         if let Some(s) = method.strip_prefix("parse_") { ScalarTarget::from_suffix(s).map(Self::Parse) }
                         else if let Some(s) = method.strip_prefix("checked_to_") { ScalarTarget::from_suffix(s).map(Self::CheckedConvert) }
@@ -1156,6 +1187,9 @@ method_names! {
         Track => "track",
         NextIndex => "next_index",
         Freeze => "freeze",
+        IsEmpty => "is_empty",
+        Increment => "increment",
+        GetOr => "get_or",
         Get => "get",
         Insert => "insert",
         IsCancelled => "is_cancelled",
@@ -1176,6 +1210,7 @@ method_names! {
         Send => channel_names::SEND,
         Set => "set",
         Slice => "slice",
+        ParseF64 => "parse_f64",
         Split => "split",
         StartsWith => "starts_with",
         Store => "store",
@@ -1540,6 +1575,10 @@ pub(crate) fn matches_signature<N: builtin_types::TypeName + PartialEq + From<&'
     .unwrap_or(false)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Central signature table enumerates all receiver families without duplicate resolution"
+)]
 fn intrinsic_contract<N: builtin_types::TypeName, S>(
     recv: &Type<N>,
     name: MethodName,
@@ -1591,8 +1630,10 @@ fn intrinsic_contract<N: builtin_types::TypeName, S>(
     }
     if matches!(recv, Type::String) {
         return methods!(
+            MethodName::ParseF64 => StringParseF64: (0, P::Generic(B::Option.source_name(), &[P::Borrowed(&Type::F64)])),
             MethodName::ToString => StringToString: (0, P::String),
             MethodName::AbiDebug => StringDebug: (0, P::String),
+            MethodName::IsEmpty => StringIsEmpty: (0, P::Bool),
             MethodName::Len => StringLen: (0, P::Scalar(ScalarTarget::I64)),
             MethodName::ByteAt => StringByteAt: (1, P::Scalar(ScalarTarget::I64)),
             MethodName::Substring | MethodName::Slice => StringSubstring: (2, P::String),
@@ -1724,23 +1765,28 @@ fn intrinsic_contract<N: builtin_types::TypeName, S>(
             Some(select(id, arity, SignatureReturn::Fixed(result)))
         }
         (B::FrozenArray, [_]) => {
-            methods!(MethodName::Len => FrozenArrayLen: (0, P::Scalar(ScalarTarget::I64)))
+            methods!(MethodName::IsEmpty => FrozenArrayIsEmpty: (0, P::Bool), MethodName::Len => FrozenArrayLen: (0, P::Scalar(ScalarTarget::I64)))
         }
         (B::Map, [k, v]) => methods!(
+            MethodName::Increment => MapIncrement if (matches!(v, Type::I64)): (2, P::Scalar(ScalarTarget::I64)),
             MethodName::Insert => MapInsert: (2, P::Void),
             MethodName::Remove => MapRemove: (1, P::Generic(B::Option.source_name(), &[P::Borrowed(v)])),
             MethodName::Keys => MapKeys: (0, P::Array(&P::Borrowed(k))),
             MethodName::Values => MapValues: (0, P::Array(&P::Borrowed(v))),
             MethodName::Entries => MapEntries: (0, P::Array(&P::Generic("$Tuple2", &[P::Borrowed(k), P::Borrowed(v)]))),
+            MethodName::GetOr => MapGetOr: (2, P::Borrowed(v)),
             MethodName::Get => MapGet: (1, P::Generic(B::Option.source_name(), &[P::Borrowed(v)])),
             MethodName::Contains => MapContains: (1, P::Bool),
+            MethodName::IsEmpty => MapIsEmpty: (0, P::Bool),
             MethodName::Len => MapLen: (0, P::Scalar(ScalarTarget::I64)),
             MethodName::ToString => MapToString: (0, P::String),
             MethodName::Freeze => MapFreeze: (0, P::Generic(B::FrozenMap.source_name(), &[P::Borrowed(k), P::Borrowed(v)])),
         ),
         (B::FrozenMap, [_, v]) => methods!(
+            MethodName::GetOr => MapGetOr: (2, P::Borrowed(v)),
             MethodName::Get => FrozenMapGet: (1, P::Generic(B::Option.source_name(), &[P::Borrowed(v)])),
             MethodName::Contains => FrozenMapContains: (1, P::Bool),
+            MethodName::IsEmpty => MapIsEmpty: (0, P::Bool),
             MethodName::Len => FrozenMapLen: (0, P::Scalar(ScalarTarget::I64)),
         ),
         _ => None,

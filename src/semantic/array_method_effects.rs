@@ -154,8 +154,13 @@ impl PartialEq for Raw {
                         _ => return false,
                     }
                 }
-                (Receiver::MethodResult(a, af), Receiver::MethodResult(b, bf))
-                | (Receiver::CallbackInput(a, af), Receiver::CallbackInput(b, bf))
+                (Receiver::MethodResult(a, af, x), Receiver::MethodResult(b, bf, y))
+                    if af == bf && x.len() == y.len() =>
+                {
+                    pending.push((a, b));
+                    pending.extend(x.iter().zip(y));
+                }
+                (Receiver::CallbackInput(a, af), Receiver::CallbackInput(b, bf))
                 | (Receiver::Field(a, af), Receiver::Field(b, bf))
                     if af == bf =>
                 {
@@ -458,7 +463,7 @@ enum Receiver {
     Declared(Type),
     Field(Arc<Receiver>, String),
     Element(Arc<Receiver>),
-    MethodResult(Arc<Receiver>, String),
+    MethodResult(Arc<Receiver>, String, Vec<Arc<Receiver>>),
     // Receiver paths may be requested before the visitor enters a
     // callback. Complete this edge at the method exit, after resolving
     // the lexical bindings of the closure body.
@@ -525,6 +530,7 @@ fn receiver_path(
         ExprKind::TryPropagate { expr } => Some(Arc::new(Receiver::MethodResult(
             receiver_path(expr, scopes, values)?,
             "unwrap".into(),
+            Vec::new(),
         ))),
         ExprKind::Unary { data } => receiver_path(&data.expr, scopes, values),
         ExprKind::Binary { data } => match data.op {
@@ -657,6 +663,13 @@ fn receiver_path(
         ExprKind::MethodCall { data } => Some(Arc::new(Receiver::MethodResult(
             receiver_path(&data.object, scopes, values)?,
             data.method.as_str().to_owned(),
+            data.args
+                .iter()
+                .map(|arg| {
+                    receiver_path(&arg.expr, scopes, values)
+                        .unwrap_or_else(|| Arc::new(Receiver::Unknown))
+                })
+                .collect(),
         ))),
         _ => None,
     })();
@@ -706,6 +719,7 @@ fn receiver_inputs(
                 let value = Arc::new(Receiver::MethodResult(
                     v,
                     if *cancel_aware { "join_result" } else { "join" }.into(),
+                    Vec::new(),
                 ));
                 bindings.insert(binding.clone(), value);
             }
@@ -930,7 +944,12 @@ fn scalar(ty: &Type) -> bool {
 }
 pub(super) fn builtin_reader(ty: &Type, method: &str) -> bool {
     use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
-    if *ty == Type::String && matches!(method, "len" | "split" | "contains") {
+    if *ty == Type::String
+        && matches!(
+            method,
+            "len" | "is_empty" | "parse_int" | "parse_i64" | "parse_f64" | "split" | "contains"
+        )
+    {
         return true;
     }
     if method == "to_string" && scalar(ty) {
@@ -938,8 +957,11 @@ pub(super) fn builtin_reader(ty: &Type, method: &str) -> bool {
     }
     builtin_types::resolve(ty).is_some_and(|r| match r.id {
         // Output also uses the conversion contract for implicit display.
-        B::FrozenArray => matches!(method, "len" | "to_string"),
-        B::FrozenMap => matches!(method, "len" | "get" | "contains" | "to_string"),
+        B::FrozenArray => matches!(method, "len" | "is_empty" | "to_string"),
+        B::FrozenMap => matches!(
+            method,
+            "len" | "is_empty" | "get_or" | "get" | "contains" | "to_string"
+        ),
         B::Array => matches!(
             method,
             "len"
@@ -955,7 +977,16 @@ pub(super) fn builtin_reader(ty: &Type, method: &str) -> bool {
         ),
         B::Map => matches!(
             method,
-            "len" | "contains" | "get" | "to_string" | "keys" | "values" | "entries" | "freeze"
+            "len"
+                | "is_empty"
+                | "get_or"
+                | "contains"
+                | "get"
+                | "to_string"
+                | "keys"
+                | "values"
+                | "entries"
+                | "freeze"
         ),
         B::Task | B::LocalTask => matches!(method, "join" | "join_result"),
         B::Option => matches!(
@@ -1269,11 +1300,23 @@ impl<'a> ReceiverResolver<'a, '_> {
         local
     }
 
+    fn fallback_argument(&self, ty: &View<'_>, method: &str) -> Option<usize> {
+        use super::builtin_types::{self, BuiltinTypeId as B};
+        if self.user_declared(ty) {
+            return None;
+        }
+        match (builtin_types::resolve(ty)?.id, method) {
+            (B::Map | B::FrozenMap, "get_or") => Some(1),
+            (B::Option | B::Result, "unwrap_or") => Some(0),
+            _ => None,
+        }
+    }
+
     fn builtin_mutator(&self, ty: &View<'_>, method: &str) -> bool {
         use super::builtin_types::{self, BuiltinTypeId as B};
         self.builtin_reader(ty, "len")
             && match builtin_types::resolve(ty).map(|r| r.id) {
-                Some(B::Map) => matches!(method, "insert" | "remove"),
+                Some(B::Map) => matches!(method, "insert" | "remove" | "increment"),
                 Some(B::Array) => matches!(
                     method,
                     "insert" | "remove" | "push" | "pop" | "fill" | "sort" | "swap" | "sort_by"
@@ -1348,8 +1391,11 @@ impl<'a> ReceiverResolver<'a, '_> {
                     | Receiver::Element(p)
                     | Receiver::Field(p, _)
                     | Receiver::CallbackInput(p, _)
-                    | Receiver::MethodResult(p, _)
                     | Receiver::Payload(p, ..) => pending.push((p, false)),
+                    Receiver::MethodResult(p, _, args) => {
+                        pending.push((p, false));
+                        pending.extend(args.iter().map(|arg| (arg, false)));
+                    }
                     Receiver::Deferred(edge) => {
                         if let Some(v) = edge.get() {
                             pending.push((v, false));
@@ -1406,7 +1452,7 @@ impl<'a> ReceiverResolver<'a, '_> {
             | Receiver::Element(p)
             | Receiver::Field(p, _)
             | Receiver::Payload(p, _, _) => self.root(p),
-            Receiver::MethodResult(p, method)
+            Receiver::MethodResult(p, method, _)
                 if matches!(method.as_str(), "get" | "unwrap" | "expect")
                     && self
                         .cache
@@ -1487,7 +1533,23 @@ impl<'a> ReceiverResolver<'a, '_> {
                 | Receiver::Field(b, _)
                 | Receiver::Payload(b, ..)
                 | Receiver::Element(b) => depend(b),
-                Receiver::MethodResult(b, m)
+                Receiver::MethodResult(b, m, args)
+                    if self
+                        .resolve(b)
+                        .is_some_and(|ty| self.fallback_argument(&ty, m).is_some()) =>
+                {
+                    let ty = self.resolve(b).expect("resolved fallback receiver");
+                    let index = self
+                        .fallback_argument(&ty, m)
+                        .expect("resolved fallback method");
+                    depend(b);
+                    if let Some(fallback) = args.get(index) {
+                        depend(fallback);
+                    } else {
+                        facts.push((id, None));
+                    }
+                }
+                Receiver::MethodResult(b, m, _)
                     if matches!(m.as_str(), "unwrap" | "expect" | "get")
                         && self.resolve(b).is_some_and(|t| self.builtin_reader(&t, m)) =>
                 {
@@ -1575,6 +1637,7 @@ impl<'a> ReceiverResolver<'a, '_> {
     fn reader_result(&self, ty: View<'a>, method: &str) -> Option<View<'a>> {
         use super::builtin_types::{self, BuiltinTypeId as B};
         static INTEGER: Type = Type::I64;
+        static FLOAT: Type = Type::F64;
         static STRING: Type = Type::String;
         static BOOL: Type = Type::Bool;
         match method {
@@ -1613,10 +1676,16 @@ impl<'a> ReceiverResolver<'a, '_> {
                 self.file,
             )),
             "freeze" => Some(View::generic("FrozenArray", vec![ty.child(0)?], self.file)),
+            "get_or" => ty.child(1),
             "get" => Some(View::generic("Option", vec![ty.child(1)?], self.file)),
-            "index_of" => Some(View::generic(
+            "parse_int" | "parse_i64" | "index_of" => Some(View::generic(
                 "Option",
                 vec![View::Source(&INTEGER, self.file)],
+                self.file,
+            )),
+            "parse_f64" => Some(View::generic(
+                "Option",
+                vec![View::Source(&FLOAT, self.file)],
                 self.file,
             )),
             "split" => Some(View::generic(
@@ -1846,10 +1915,14 @@ impl<'a> ReceiverResolver<'a, '_> {
                 let variant = self.transform(&ty, method)?.input?;
                 ty.child(usize::from(variant == "Err"))
             }
-            Receiver::MethodResult(p, method) | Receiver::Transform(p, method, _) => {
+            Receiver::MethodResult(p, method, _) | Receiver::Transform(p, method, _) => {
                 let ty = self.cached(p)?;
                 if self.builtin_mutator(&ty, method) {
                     return match method.as_str() {
+                        "increment" => {
+                            static I64_TYPE: Type = Type::I64;
+                            Some(View::Source(&I64_TYPE, self.file))
+                        }
                         "remove" | "insert" if builtin_types::is(&ty, B::Map) => {
                             Some(View::generic("Option", vec![ty.child(1)?], self.file))
                         }
@@ -3856,6 +3929,39 @@ mod tests {
                 println!(
                     "projection_depth={depth} repetitions={repeats} type_nodes={} resolutions={}",
                     TYPE_NODES.get(),
+                    RECEIVER_RESOLUTIONS.get()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn everyday_fallback_origin_dimensions() {
+        use crate::{lexer::Lexer, parser::Parser};
+        for parameters in [1, 2, 4, 8] {
+            for calls in [1, 4, 16, 64] {
+                let params = (0..parameters)
+                    .map(|i| format!("a{i}:Array<i64>"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let choices = (0..parameters)
+                    .map(|i| format!("if flag {{ value=a{i}; }}"))
+                    .collect::<String>();
+                let source = format!(
+                    "import std::collections::Map; import std::collections::Array; fn f(flag:bool,{params}) {{ let m:Map<i64,Array<i64>>=Map::new(); let mut value=a0; for i in 0..2 {{ {choices} let old=value; value=old; }} {} }}",
+                    "m.get_or(0,value).push(1);".repeat(calls)
+                );
+                let (program, diagnostics) =
+                    Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                ORIGIN_VISITS.set(0);
+                RECEIVER_RESOLUTIONS.set(0);
+                let _ = solve(&[("", &program)], &HashMap::new());
+                assert!(ORIGIN_VISITS.get() <= 30 * (parameters + calls + 1));
+                assert!(RECEIVER_RESOLUTIONS.get() <= 30 * (parameters + calls + 1));
+                println!(
+                    "fallback parameters={parameters} calls={calls} origins={} receivers={}",
+                    ORIGIN_VISITS.get(),
                     RECEIVER_RESOLUTIONS.get()
                 );
             }

@@ -702,3 +702,27 @@ excluding task execution, GC and scheduler wakeups. Storage is O(N), plus
 ordinary wait-task frames. Each `next` creates one small runtime task; no
 helper task is created per registration, and no per-result full scan or
 re-registration of N tasks occurs.
+
+### Everyday text and collection operations
+
+`Map<K,V>.get_or(key, default)` and its frozen-map counterpart return the stored
+value or the supplied default. Arguments, including the default, are evaluated
+once eagerly. `Map<K,i64>.increment(key, delta)` treats a missing count as zero
+and returns the updated count. Overflow panics without changing the entry.
+
+`String.parse_int()` aliases `parse_i64()`: both return `Option<i64>`, accept a
+leading sign and decimal ASCII digits, and reject empty input, whitespace,
+separators, trailing text and overflow. `parse_f64()` returns `Option<f64>` for
+finite decimal/exponent values. It rejects nonfinite values and overflow;
+rounding underflow can produce signed zero. Use `.trim()` explicitly when desired.
+The existing `f64::parse` Result API retains its nonfinite-value behavior.
+
+String, Array, FrozenArray, Map and FrozenMap provide `is_empty()`. See
+`example/everyday_collections.wi` for a small aggregation program.
+
+The surface audit retained existing split/trim/find/replace/case conversion,
+line splitting and StringBuilder; array indexing, push/pop, fill, slicing,
+concatenation, search and sorting; and map membership, removal and snapshots.
+The additions above address default lookup, counting, member numeric parsing
+and uniform emptiness checks. Quoted CSV parsing, locale-aware numbers, regex,
+and callback-based map entry APIs are intentionally not added here.

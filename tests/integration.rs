@@ -517,3 +517,6 @@ mod std_function_values;
 
 #[path = "integration/char_helpers.rs"]
 mod char_helpers;
+
+#[path = "integration/everyday_collections.rs"]
+mod everyday_collections;
