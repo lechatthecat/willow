@@ -1234,6 +1234,7 @@ fn check_frontend(
         Ok(checked)
     })?;
     graph.artifacts = Some(artifacts);
+    let wait_judgments = db.effects.finish_wait_judgments();
     let mut pending_bodies = Vec::new();
     let mut pending_sites = Vec::new();
     let mut suspended = db.inputs().resident_check
@@ -1248,7 +1249,8 @@ fn check_frontend(
         .map(|m| m.id)
         .chain(std::iter::once(module::UnitId::ENTRY))
     {
-        let diagnostics = db.unit_diagnostics(file)?;
+        let mut diagnostics = db.unit_diagnostics(file)?.to_vec();
+        wait_judgments.apply(file, &mut diagnostics);
         db.checked_diagnostics += diagnostics.len();
         error_count += diagnostic_error_count(&diagnostics);
         if suspended {

@@ -116,6 +116,16 @@ impl EvidenceKind {
 }
 
 impl EffectQueries {
+    pub(crate) fn wait_candidates(
+        &self,
+        bit: u64,
+        key: Option<String>,
+    ) -> crate::semantic::indirect_lock::Candidates {
+        self.values
+            .borrow()
+            .candidates
+            .matching(HashSet::from([(bit, key)]))
+    }
     pub(super) fn observed<T>(
         &self,
         unit: UnitId,
@@ -262,9 +272,8 @@ impl EffectQueries {
         inputs: &mut IndirectInputs,
     ) {
         let region = self.fallback.is_some();
-        if !region && !self.retains_regions() {
-            return;
-        }
+        // Argument-sensitive lock obligations also consume these typed bounds
+        // in one-shot checks, before later units finish supplying values.
         let mut index = self.values.borrow_mut();
         if region && !index.open.is_empty() {
             for &id in graph.ids() {
@@ -787,6 +796,7 @@ impl EffectQueries {
         self.inherit_retained_unit(unit)?;
         let mut changed = HashSet::new();
         let methods = region.methods.borrow();
+        let mut wait_comparison = crate::semantic::wait_summary::ExportComparison::default();
         let copies = roots.iter().flat_map(|&source| {
             methods
                 .defaults
@@ -817,7 +827,13 @@ impl EffectQueries {
             if self.purity(unit, id) != purity
                 || self.loan_retention(unit, id) != loan
                 || self.contract_summary(unit, id).as_ref() != Some(&contract)
-                || self.contract_params(unit, id) != params
+                || match (self.contract_params(unit, id), params.as_ref()) {
+                    (Some(before), Some(after)) => {
+                        !before.equal_for_publication(after, &mut wait_comparison)
+                    }
+                    (None, None) => false,
+                    _ => true,
+                }
             {
                 changed.insert(id);
             }

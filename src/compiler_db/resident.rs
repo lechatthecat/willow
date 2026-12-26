@@ -294,6 +294,7 @@ pub(crate) struct RetainedFrontend {
     caller_counts: HashMap<(UnitId, FunctionId), usize>,
     callers: HashMap<(UnitId, FunctionId), std::collections::HashSet<(UnitId, FunctionId)>>,
     diagnostics: Vec<BodyDiagnostics>,
+    argument_waits: Option<super::effects::waiting::WaitJudgments>,
     proof_errors: Vec<Diagnostic>,
     import_warnings: imports::ImportWarnings,
     rejected: Option<String>,
@@ -958,6 +959,7 @@ impl RetainedFrontend {
             caller_counts,
             callers,
             diagnostics: Vec::new(),
+            argument_waits: None,
             proof_errors: Vec::new(),
             import_warnings: Default::default(),
             rejected: None,
@@ -1410,6 +1412,7 @@ impl RetainedFrontend {
     }
 
     fn begin_edit(&mut self) {
+        self.argument_waits = None;
         self.eligibility.borrow_mut().begin(self.revision);
         self.shift = None;
         self.shifts = Default::default();

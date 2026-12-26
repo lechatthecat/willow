@@ -1711,3 +1711,911 @@ fn proof_no_panic_driver_unknown_and_timeout_fail_closed() {
         );
     }
 }
+
+#[test]
+fn lock_wait_scalar_arguments_select_reachable_effects() {
+    for (argument, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+        let fixture = Fixture::new(&format!(
+            "fn maybe(c: BlockingCell<i64>, wait: bool) {{ if wait {{ c.get(); }} }}              fn outer(c: BlockingCell<i64>, unknown: bool) {{              let m = Mutex::new(0); lock m as value {{ maybe(c, {argument}); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{argument}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_equivalent_guards_and_forwarding() {
+    for (guard, safe, waiting) in [
+        ("wait", "false", "true"),
+        ("!wait", "true", "false"),
+        ("wait == true", "false", "true"),
+        ("wait != false", "false", "true"),
+        ("wait && true", "false", "true"),
+        ("false || wait", "false", "true"),
+    ] {
+        for (argument, rejected) in [(safe, false), (waiting, true)] {
+            let fixture = Fixture::new(&format!(
+                "fn leaf(c:BlockingCell<i64>, wait:bool) {{ if {guard} {{ c.get(); }} }}                  fn middle(c:BlockingCell<i64>, flag:bool) {{ leaf(c,flag); }}                  fn outer(c:BlockingCell<i64>) {{ let m=Mutex::new(0); lock m as x {{ middle(c,{argument}); }} }} fn main() {{}}"
+            ));
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("E2604"),
+                rejected,
+                "{guard}/{argument}: {stderr}"
+            );
+            if !rejected {
+                assert!(output.status.success(), "{stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_enum_and_alias_arguments() {
+    for (argument, rejected) in [
+        ("Mode::Poll", false),
+        ("Mode::Wait", true),
+        ("unknown", true),
+    ] {
+        let fixture = Fixture::new(&format!(
+            "enum Mode {{ Poll, Wait }}              fn leaf(c:BlockingCell<i64>, mode:Mode) {{ if mode == Mode::Wait {{ c.get(); }} }}              fn outer(c:BlockingCell<i64>, unknown:Mode) {{ let selected={argument}; let m=Mutex::new(0); lock m as x {{ leaf(c,selected); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{argument}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_callback_arguments() {
+    for (argument, rejected) in [("false", false), ("true", true)] {
+        for invocation in [
+            "let callback=leaf; callback(c,FLAG);",
+            "apply(leaf,c,FLAG);",
+        ] {
+            let invocation = invocation.replace("FLAG", argument);
+            let fixture = Fixture::new(&format!(
+                "fn leaf(c:BlockingCell<i64>, wait:bool) {{ if wait {{ c.get(); }} }}                  fn apply(callback:fn(BlockingCell<i64>,bool), c:BlockingCell<i64>, flag:bool) {{ callback(c,flag); }}                  fn outer(c:BlockingCell<i64>) {{ let m=Mutex::new(0); lock m as x {{ {invocation} }} }} fn main() {{}}"
+            ));
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.contains("E2604"), rejected, "{invocation}: {stderr}");
+            if !rejected {
+                assert!(output.status.success(), "{stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_virtual_targets() {
+    for (argument, rejected) in [("false", false), ("true", true)] {
+        let fixture = Fixture::new(&format!(
+            "open class Base {{ pub open fn run(self,c:BlockingCell<i64>,wait:bool) {{}} }}              class Child extends Base {{ pub override fn run(self,c:BlockingCell<i64>,wait:bool) {{ if wait {{ c.get(); }} }} }}              fn outer(b:Base,c:BlockingCell<i64>) {{ let m=Mutex::new(0); lock m as x {{ b.run(c,{argument}); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{argument}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_enum_match() {
+    for prefix in ["Mode::", ""] {
+        for (argument, rejected) in [
+            ("Mode::Poll", false),
+            ("Mode::Wait", true),
+            ("unknown", true),
+        ] {
+            let fixture = Fixture::new(&format!(
+                "enum Mode {{ Poll, Wait }}              fn leaf(c:BlockingCell<i64>,mode:Mode) {{ match mode {{ {prefix}Poll => {{}}, {prefix}Wait => {{ c.get(); }} }} }}              fn outer(c:BlockingCell<i64>,unknown:Mode) {{ let m=Mutex::new(0); lock m as x {{ leaf(c,{argument}); }} }} fn main() {{}}"
+            ));
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.contains("E2604"), rejected, "{argument}: {stderr}");
+            if !rejected {
+                assert!(output.status.success(), "{stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_preserves_unrelated_waits_and_mutation() {
+    for body in [
+        "c.get(); if wait { c.get(); }",
+        "if wait { c.get(); } c.get();",
+        "let mut changed = wait; changed = true; if changed { c.get(); }",
+        "let changed = !wait; if changed { c.get(); }",
+        "if wait { } else { c.get(); }",
+    ] {
+        let fixture = Fixture::new(&format!(
+            "fn leaf(c:BlockingCell<i64>,wait:bool) {{ {body} }}              fn outer(c:BlockingCell<i64>) {{ let m=Mutex::new(0); lock m as x {{ leaf(c,false); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("E2604"), "{body}: {stderr}");
+    }
+}
+
+#[test]
+fn lock_wait_scalar_imported_summary() {
+    for (argument, rejected) in [("false", false), ("true", true)] {
+        let fixture = Fixture::new(&format!(
+            "import worker; fn outer(c:BlockingCell<i64>) {{ let m=Mutex::new(0); lock m as x {{ worker::maybe(c,{argument}); }} }} fn main() {{}}"
+        ));
+        fs::write(
+            fixture.0.join("worker.wi"),
+            "pub fn maybe(c:BlockingCell<i64>,wait:bool) { if wait { c.get(); } }",
+        )
+        .unwrap();
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{argument}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_imported_callbacks_and_guard_edits() {
+    let fixture = Fixture::new(
+        "import worker; fn leaf(c:BlockingCell<i64>,flag:bool) { if flag { c.get(); } }          fn outer(c:BlockingCell<i64>) { let m=Mutex::new(0); lock m as x { worker::apply(leaf,c,false); } } fn main() {}",
+    );
+    for (flag, rejected) in [("false", false), ("true", true), ("false", false)] {
+        fs::write(fixture.0.join("worker.wi"), format!(
+            "fn leaf(c:BlockingCell<i64>,flag:bool) {{ c.get(); }}              pub fn apply(callback:fn(BlockingCell<i64>,bool), c:BlockingCell<i64>, flag:bool) {{ callback(c,{flag}); }}"
+        )).unwrap();
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{flag}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_existing_pure_callback_paths() {
+    for expression in [
+        "Option::Some(7).map(|x: i64| x * 2).unwrap_or(0)",
+        "apply(inc,1)",
+    ] {
+        let fixture = Fixture::new(&format!(
+            "fn inc(x:i64)->i64 {{ return x+1; }} fn apply(f:fn(i64)->i64,x:i64)->i64 {{ return f(x); }}              fn main() {{ let m=Mutex::new(0); lock m as x {{ println({expression}); }} }}"
+        ));
+        let output = fixture.command("check");
+        assert!(
+            output.status.success(),
+            "{expression}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn lock_wait_scalar_names_selected_waiting_path() {
+    let fixture = Fixture::new(
+        "fn selected(c:BlockingCell<i64>) { c.get(); } fn other(c:BlockingCell<i64>) { c.get(); }          fn choose(c:BlockingCell<i64>,flag:bool) { if flag { selected(c); } else { other(c); } }          fn outer(c:BlockingCell<i64>) { let m=Mutex::new(0); lock m as x { choose(c,true); } } fn main() {}",
+    );
+    let output = fixture.command("check");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("argument-selected waiting path reaches `selected`"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn lock_wait_scalar_selected_witness_location_survives_import_edits() {
+    let fixture = Fixture::new(
+        "import worker; fn outer(c:BlockingCell<i64>) { let m=Mutex::new(0); lock m as x { worker::choose(c,true); } } fn main() {}",
+    );
+    for padding in ["", "\n\n"] {
+        let source = format!(
+            "{padding}pub fn choose(c:BlockingCell<i64>,flag:bool) {{\n if flag {{ c.get(); }}\n else {{ c.get(); }}\n}}\n"
+        );
+        fs::write(fixture.0.join("worker.wi"), &source).unwrap();
+        for flag in ["false", "true"] {
+            fs::write(fixture.0.join("main.wi"), format!("import worker; fn outer(c:BlockingCell<i64>) {{ let m=Mutex::new(0); lock m as x {{ worker::choose(c,{flag}); }} }} fn main() {{}}" )).unwrap();
+            for _ in 0..2 {
+                let output = Command::new(env!("CARGO_BIN_EXE_willow"))
+                    .current_dir(&fixture.0)
+                    .args(["check", "main.wi", "--format", "ndjson"])
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&output.stdout);
+                assert!(!output.status.success(), "{text}");
+                let events: Vec<serde_json::Value> = text
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                let diagnostic = events
+                    .iter()
+                    .find(|event| event["code"] == "E2604")
+                    .unwrap_or_else(|| panic!("{text}"));
+                let labels = diagnostic["data"]["labels"].as_array().unwrap();
+                let selected = labels
+                    .iter()
+                    .find(|label| label["message"] == "the argument-selected path may wait here")
+                    .unwrap_or_else(|| panic!("{text}"));
+                assert!(
+                    std::path::Path::new(selected["path"].as_str().unwrap()).ends_with("worker.wi"),
+                    "{text}"
+                );
+                assert_eq!(
+                    selected["span"]["line"],
+                    padding.len() + if flag == "true" { 2 } else { 3 },
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_advice_requires_safe_alternative() {
+    for (extra, advice) in [("", true), ("c.get();", false)] {
+        let fixture = Fixture::new(&format!(
+            "fn leaf(c:BlockingCell<i64>,wait:bool) {{ {extra} if wait {{ c.get(); }} }}              fn outer(c:BlockingCell<i64>) {{ let m=Mutex::new(0); lock m as x {{ leaf(c,true); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert_eq!(
+            stderr.contains("passing false for argument 2 selects a non-waiting path"),
+            advice,
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn lock_wait_scalar_typed_enum_advice() {
+    let fixture = Fixture::new(
+        "enum Mode { Poll, Wait } fn leaf(c:BlockingCell<i64>,mode:Mode) { if mode == Mode::Wait { c.get(); } }          fn outer(c:BlockingCell<i64>,unknown:Mode) { let m=Mutex::new(0); lock m as x { leaf(c,unknown); } } fn main() {}",
+    );
+    let output = fixture.command("check");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("passing Mode::Poll for argument 2 selects a non-waiting path"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn lock_wait_scalar_payload_equality_remains_unknown() {
+    for comparison in ["mode == Mode::Value(0)", "mode != Mode::Value(1)"] {
+        let fixture = Fixture::new(&format!(
+            "enum Mode {{ Value(i64), Empty }} fn leaf(c:BlockingCell<i64>,mode:Mode) {{ if {comparison} {{ }} else {{ c.get(); }} }} fn outer(c:BlockingCell<i64>) {{ let m=Mutex::new(0); lock m as x {{ leaf(c,Mode::Value(1)); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("E2604"), "{comparison}: {stderr}");
+    }
+}
+
+#[test]
+fn lock_wait_scalar_lambda_arguments() {
+    for (argument, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+        let fixture = Fixture::new(&format!(
+            "fn outer(c:BlockingCell<i64>,unknown:bool) {{ let helper=|cell:BlockingCell<i64>,wait:bool| {{ if wait {{ cell.get(); }} }}; let m=Mutex::new(0); lock m as x {{ helper(c,{argument}); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{argument}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_nested_lambda_forwarding() {
+    for (argument, rejected) in [("false", false), ("true", true)] {
+        let fixture = Fixture::new(&format!(
+            "fn outer(c:BlockingCell<i64>) {{ let helper=|cell:BlockingCell<i64>,wait:bool| {{ let nested=|value:BlockingCell<i64>,flag:bool| {{ if flag {{ value.get(); }} }}; nested(cell,wait); }}; let m=Mutex::new(0); lock m as x {{ helper(c,{argument}); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{argument}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_lambda_mutation_ranges() {
+    for (assignment, rejected) in [("", false), ("selected=true;", true)] {
+        let fixture = Fixture::new(&format!(
+            "fn outer(c:BlockingCell<i64>) {{ let sibling=|wait:bool| {{ let mut selected=wait; selected=true; }}; let helper=|cell:BlockingCell<i64>,wait:bool| {{ let mut selected=wait; {assignment} if selected {{ cell.get(); }} }}; let m=Mutex::new(0); lock m as x {{ helper(c,false); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{assignment}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_payload_construction_is_not_a_wait() {
+    let fixture = Fixture::new(
+        "enum Mode { Value(i64), Empty } fn helper(c:BlockingCell<i64>,wait:bool) { let value=Mode::Value(1); if wait { c.get(); } } fn outer(c:BlockingCell<i64>) { let m=Mutex::new(0); lock m as x { helper(c,false); } } fn main() {}",
+    );
+    let output = fixture.command("check");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn lock_wait_scalar_callable_union_keeps_independent_safe_proof() {
+    for (second, rejected) in [("", false), ("c.get();", true)] {
+        let fixture = Fixture::new(&format!(
+            "fn first(c:BlockingCell<i64>) {{}} fn second(c:BlockingCell<i64>) {{ {second} }} fn outer(c:BlockingCell<i64>,choice:bool) {{ let callback=choice ? first : second; let m=Mutex::new(0); lock m as x {{ callback(c); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{second}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_imported_enum_aliases() {
+    for (argument, rejected) in [
+        ("Rank::Poll", false),
+        ("worker::Mode::Poll", false),
+        ("Rank::Wait", true),
+        ("unknown", true),
+    ] {
+        let fixture = Fixture::new(&format!(
+            "import worker; import worker::Mode as Rank; fn outer(c:BlockingCell<i64>,unknown:Rank) {{ let m=Mutex::new(0); lock m as x {{ worker::helper(c,{argument}); }} }} fn main() {{}}"
+        ));
+        fs::write(fixture.0.join("worker.wi"), "pub enum Mode { Poll, Wait } pub fn helper(c:BlockingCell<i64>,mode:Mode) { if mode == Mode::Wait { c.get(); } }").unwrap();
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{argument}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_callable_union_forwards_arguments() {
+    for (flag, rejected) in [("false", false), ("true", true), ("choice", true)] {
+        let fixture = Fixture::new(&format!(
+            "fn first(c:BlockingCell<i64>,wait:bool) {{ if wait {{ c.get(); }} }} fn second(c:BlockingCell<i64>,wait:bool) {{ if wait {{ c.get(); }} }} fn apply(f:fn(BlockingCell<i64>,bool),c:BlockingCell<i64>,wait:bool) {{ f(c,wait); }} fn outer(c:BlockingCell<i64>,choice:bool) {{ let callback=choice ? first : second; let m=Mutex::new(0); lock m as x {{ apply(callback,c,{flag}); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{flag}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_imported_callable_union() {
+    for (flag, rejected) in [("false", false), ("true", true), ("choice", true)] {
+        let fixture = Fixture::new(&format!(
+            "import worker; fn first(c:BlockingCell<i64>,wait:bool) {{ if wait {{ c.get(); }} }} fn second(c:BlockingCell<i64>,wait:bool) {{ if wait {{ c.get(); }} }} fn outer(c:BlockingCell<i64>,choice:bool) {{ let callback=choice ? first : second; let m=Mutex::new(0); lock m as x {{ worker::apply(callback,c,{flag}); }} }} fn main() {{}}"
+        ));
+        fs::write(fixture.0.join("worker.wi"), "pub fn apply(f:fn(BlockingCell<i64>,bool),c:BlockingCell<i64>,flag:bool) { f(c,flag); }").unwrap();
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{flag}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_reference_invalidation() {
+    for (prelude, rejected) in [("", false), ("change(&mut wait);", true)] {
+        let fixture = Fixture::new(&format!(
+            "fn change(flag:&mut bool) {{ flag=true; }} fn leaf(c:BlockingCell<i64>,flag:bool) {{ if flag {{ c.get(); }} }} fn outer(c:BlockingCell<i64>) {{ let mut wait=false; {prelude} let m=Mutex::new(0); lock m as x {{ leaf(c,wait); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{prelude}: {stderr}");
+        assert!(!stderr.contains("E0301"), "{stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_early_return_selects_path() {
+    for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+        let fixture = Fixture::new(&format!(
+            "fn leaf(c:BlockingCell<i64>,wait:bool) {{ if !wait {{ return; }} c.get(); }} fn outer(c:BlockingCell<i64>,unknown:bool) {{ let m=Mutex::new(0); lock m as x {{ leaf(c,{flag}); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{flag}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_match_arm_early_return() {
+    for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+        let fixture = Fixture::new(&format!(
+            "enum Mode {{ Run, Skip }} fn leaf(c:BlockingCell<i64>,wait:bool) {{ match Mode::Run {{ Mode::Run => {{ if !wait {{ return; }} c.get(); }}, Mode::Skip => {{}} }} }} fn outer(c:BlockingCell<i64>,unknown:bool) {{ let m=Mutex::new(0); lock m as x {{ leaf(c,{flag}); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{flag}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_match_return_gates_following_statements() {
+    for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+        let fixture = Fixture::new(&format!(
+            "fn leaf(c:BlockingCell<i64>,wait:bool) {{ match wait {{ false => {{ return; }}, true => {{}} }} c.get(); }} fn outer(c:BlockingCell<i64>,unknown:bool) {{ let m=Mutex::new(0); lock m as x {{ leaf(c,{flag}); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{flag}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_checked_returned_and_stored_targets() {
+    for setup in [
+        "let callback=make();",
+        "let holder=new Holder(leaf); let callback=holder.callback;",
+        "let callbacks=[leaf]; let callback=callbacks[0];",
+    ] {
+        for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+            let fixture = Fixture::new(&format!(
+                "class Holder {{ pub callback:fn(BlockingCell<i64>,bool); }} fn leaf(c:BlockingCell<i64>,wait:bool) {{ if wait {{ c.get(); }} }} fn make()->fn(BlockingCell<i64>,bool) {{ return leaf; }} fn outer(c:BlockingCell<i64>,unknown:bool) {{ {setup} let m=Mutex::new(0); lock m as x {{ callback(c,{flag}); }} }} fn main() {{}}"
+            ));
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("E2604"),
+                rejected,
+                "{setup} {flag}: {stderr}"
+            );
+            if !rejected {
+                assert!(output.status.success(), "{stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_stored_targets_inside_forwarding_helper() {
+    for (storage, parameter, argument, setup, pass) in [
+        (
+            "class Holder { pub callback:fn(BlockingCell<i64>,bool); }",
+            "holder:Holder",
+            "new Holder(leaf)",
+            "let callback=holder.callback;",
+            "value",
+        ),
+        (
+            "import std::collections::Array;",
+            "callbacks:&mut Array<fn(BlockingCell<i64>,bool)>",
+            "[leaf]",
+            "let callback=callbacks[0];",
+            "&mut value",
+        ),
+    ] {
+        for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+            let fixture = Fixture::new(&format!(
+                "{storage} fn leaf(c:BlockingCell<i64>,wait:bool) {{ if wait {{ c.get(); }} }} fn apply({parameter},c:BlockingCell<i64>,wait:bool) {{ {setup} callback(c,wait); }} fn outer(c:BlockingCell<i64>,unknown:bool) {{ let mut value={argument}; let m=Mutex::new(0); lock m as x {{ apply({pass},c,{flag}); }} }} fn main() {{}}"
+            ));
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("E2604"),
+                rejected,
+                "{setup} {flag}: {stderr}"
+            );
+            if !rejected {
+                assert!(output.status.success(), "{stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_captured_flags() {
+    for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+        for body in [
+            "let callback=|| { if wait { c.get(); } }; callback();",
+            "let outer=|| { let inner=|| { if wait { c.get(); } }; inner(); }; outer();",
+        ] {
+            let fixture = Fixture::new(&format!(
+                "fn helper(c:BlockingCell<i64>,wait:bool) {{ {body} }} fn outer(c:BlockingCell<i64>,unknown:bool) {{ let m=Mutex::new(0); lock m as x {{ helper(c,{flag}); }} }} fn main() {{}}"
+            ));
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("E2604"),
+                rejected,
+                "{body} {flag}: {stderr}"
+            );
+            if !rejected {
+                assert!(output.status.success(), "{stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_captured_unions_and_imports() {
+    for imported in [false, true] {
+        for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+            let helper = "pub fn helper(c:BlockingCell<i64>,wait:bool,choice:bool) { let first=|| { if wait { c.get(); } }; let second=|| { if wait { c.get(); } }; let callback=choice ? first : second; callback(); }";
+            let (prefix, call) = if imported {
+                ("import worker;", "worker::helper")
+            } else {
+                (helper, "helper")
+            };
+            let fixture = Fixture::new(&format!(
+                "{prefix} fn outer(c:BlockingCell<i64>,unknown:bool) {{ let m=Mutex::new(0); lock m as x {{ {call}(c,{flag},unknown); }} }} fn main() {{}}"
+            ));
+            if imported {
+                fs::write(fixture.0.join("worker.wi"), helper).unwrap();
+            }
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("E2604"),
+                rejected,
+                "imported={imported}, flag={flag}: {stderr}"
+            );
+            if !rejected {
+                assert!(output.status.success(), "{stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_returned_closure_capture_stages() {
+    for imported in [false, true] {
+        for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+            let helper = "pub fn make(c:BlockingCell<i64>,wait:bool)->fn() { return || { if wait { c.get(); } }; } pub fn forward(c:BlockingCell<i64>,wait:bool)->fn() { return make(c,wait); }";
+            let (prefix, call) = if imported {
+                ("import worker;", "worker::forward")
+            } else {
+                (helper, "forward")
+            };
+            let fixture = Fixture::new(&format!(
+                "{prefix} fn outer(c:BlockingCell<i64>,unknown:bool) {{ let callback={call}(c,{flag}); let m=Mutex::new(0); lock m as x {{ callback(); }} }} fn main() {{}}"
+            ));
+            if imported {
+                fs::write(fixture.0.join("worker.wi"), helper).unwrap();
+            }
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("E2604"),
+                rejected,
+                "imported={imported} {flag}: {stderr}"
+            );
+            if !rejected {
+                assert!(output.status.success(), "{stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_returned_closures_follow_guards_and_nested_stages() {
+    for (helper, setup) in [
+        (
+            "fn make(c:BlockingCell<i64>,wait:bool)->fn() { if wait { return || { c.get(); }; } return || {}; }",
+            "let callback=make(c,FLAG);",
+        ),
+        (
+            "fn make(c:BlockingCell<i64>,wait:bool)->fn()->fn() { return || { return || { if wait { c.get(); } }; }; }",
+            "let stage=make(c,FLAG); let callback=stage();",
+        ),
+    ] {
+        for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+            let setup = setup.replace("FLAG", flag);
+            let fixture = Fixture::new(&format!(
+                "{helper} fn outer(c:BlockingCell<i64>,unknown:bool) {{ {setup} let m=Mutex::new(0); lock m as x {{ callback(); }} }} fn main() {{}}"
+            ));
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("E2604"),
+                rejected,
+                "{helper} {flag}: {stderr}"
+            );
+            if !rejected {
+                assert!(output.status.success(), "{stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_imported_capture_only_edits_invalidate() {
+    let fixture = Fixture::new(
+        "import worker; fn outer(c:BlockingCell<i64>) { let callback=worker::make(c); let m=Mutex::new(0); lock m as x { callback(); } } fn main() {}",
+    );
+    for (flag, rejected) in [("false", false), ("true", true), ("false", false)] {
+        fs::write(fixture.0.join("worker.wi"),format!("fn unrelated(c:BlockingCell<i64>) {{ c.get(); }} pub fn make(c:BlockingCell<i64>)->fn() {{ let wait={flag}; return || {{ if wait {{ c.get(); }} }}; }}")).unwrap();
+        for _ in 0..2 {
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.contains("E2604"), rejected, "{flag}: {stderr}");
+            if !rejected {
+                assert!(output.status.success(), "{stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_nested_expression_returns_gate_effects() {
+    for expression in [
+        "true ? (match wait { false => { return; }, true => true }) : true",
+        "true && (match wait { false => { return; }, true => true })",
+        "false || (match wait { false => { return; }, true => true })",
+        "!(match wait { false => { return; }, true => true })",
+    ] {
+        for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+            let fixture = Fixture::new(&format!(
+                "fn leaf(c:BlockingCell<i64>,wait:bool) {{ let result={expression}; c.get(); }} fn outer(c:BlockingCell<i64>,unknown:bool) {{ let m=Mutex::new(0); lock m as x {{ leaf(c,{flag}); }} }} fn main() {{}}"
+            ));
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("E2604"),
+                rejected,
+                "{expression}, {flag}: {stderr}"
+            );
+            if !rejected {
+                assert!(output.status.success(), "{expression}: {stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_returns_do_not_erase_possible_waits() {
+    for body in [
+        "while wait { return; } c.get();",
+        "if wait { return; } c.get();",
+        "let value = wait ? (match wait { true => { return; }, false => true }) : true; c.get();",
+        "let value = wait && (match wait { true => { return; }, false => true }); c.get();",
+    ] {
+        for flag in ["false", "unknown"] {
+            let fixture = Fixture::new(&format!(
+                "fn leaf(c:BlockingCell<i64>,wait:bool) {{ {body} }} fn outer(c:BlockingCell<i64>,unknown:bool) {{ let m=Mutex::new(0); lock m as x {{ leaf(c,{flag}); }} }} fn main() {{}}"
+            ));
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("E2604"), "{body}, {flag}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_deferred_imported_call_keeps_arguments() {
+    let fixture = Fixture::new(
+        "import worker; fn target(c:BlockingCell<i64>,wait:bool) { if wait { c.get(); } } fn outer(c:BlockingCell<i64>,unknown:bool) { worker::locked(target,c,unknown); } fn main() {}",
+    );
+    for (argument, rejected) in [
+        ("false", false),
+        ("true", true),
+        ("unknown", true),
+        ("false", false),
+    ] {
+        fs::write(fixture.0.join("worker.wi"), format!("pub fn locked(f:fn(BlockingCell<i64>,bool),c:BlockingCell<i64>,unknown:bool) {{ let m=Mutex::new(0); lock m as x {{ f(c,{argument}); }} }}")).unwrap();
+        for _ in 0..2 {
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.contains("E2604"), rejected, "{argument}: {stderr}");
+            if !rejected {
+                assert!(output.status.success(), "{argument}: {stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_deferred_discovery_order_and_forwarding() {
+    for reverse in [false, true] {
+        for (argument, rejected) in [("false", false), ("true", true)] {
+            let imports = if reverse {
+                "import waiting; import safe;"
+            } else {
+                "import safe; import waiting;"
+            };
+            let fixture = Fixture::new(&format!("{imports} fn main() {{}}"));
+            fs::write(fixture.0.join("worker.wi"), format!("fn forward(f:fn(BlockingCell<i64>,bool),c:BlockingCell<i64>,wait:bool) {{ f(c,wait); }} pub fn locked(f:fn(BlockingCell<i64>,bool),c:BlockingCell<i64>) {{ let m=Mutex::new(0); lock m as x {{ forward(f,c,{argument}); }} }}")).unwrap();
+            for (module, body) in [("safe", ""), ("waiting", "if wait { c.get(); }")] {
+                fs::write(fixture.0.join(format!("{module}.wi")), format!("import worker; fn target(c:BlockingCell<i64>,wait:bool) {{ {body} }} pub fn supply(c:BlockingCell<i64>) {{ worker::locked(target,c); }}")).unwrap();
+            }
+            for _ in 0..2 {
+                let output = fixture.command("check");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(
+                    stderr.contains("E2604"),
+                    rejected,
+                    "reverse={reverse}, {argument}: {stderr}"
+                );
+                if !rejected {
+                    assert!(output.status.success(), "{stderr}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_stored_captures_keep_checked_projections() {
+    for storage in [
+        "let values=[callback]; let selected=values[0];",
+        "let holder=new Holder(callback); let selected=holder.callback;",
+        "let holders=[new Holder(callback)]; let selected=holders[0].callback;",
+        "let holder=new Nested(new Holder(callback)); let selected=holder.inner.callback;",
+        "let holder=unknown ? new Holder(callback) : new Holder(|| {}); let selected=holder.callback;",
+        "let holder=unknown ? new Nested(new Holder(callback)) : new Nested(new Holder(|| {})); let selected=holder.inner.callback;",
+    ] {
+        for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+            let fixture = Fixture::new(&format!(
+                "class Holder {{ pub callback:fn(); }} class Nested {{ pub inner:Holder; }} fn outer(c:BlockingCell<i64>,unknown:bool) {{ let wait={flag}; let callback=|| {{ if wait {{ c.get(); }} }}; {storage} let m=Mutex::new(0); lock m as x {{ selected(); }} }} fn main() {{}}"
+            ));
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("E2604"),
+                rejected,
+                "{storage}, {flag}: {stderr}"
+            );
+            if !rejected {
+                assert!(output.status.success(), "{storage}: {stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_match_values_preserve_selected_captures() {
+    for selection in [
+        "let selected=match wait { false => quiet, true => waiting };",
+        "let selected=match Mode::Skip { Mode::Skip => quiet, Mode::Run => waiting };",
+    ] {
+        for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+            let expected = rejected && !selection.contains("Mode::Skip");
+            let fixture = Fixture::new(&format!(
+                "enum Mode {{ Skip, Run }} fn outer(c:BlockingCell<i64>,unknown:bool) {{ let wait={flag}; let quiet=|| {{}}; let waiting=|| {{ c.get(); }}; {selection} let m=Mutex::new(0); lock m as x {{ selected(); }} }} fn main() {{}}"
+            ));
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("E2604"),
+                expected,
+                "{selection}, {flag}: {stderr}"
+            );
+            if !expected {
+                assert!(output.status.success(), "{stderr}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_stored_capture_mutations_remain_conservative() {
+    for storage in [
+        "let mut holder=new Nested(new Holder(quiet)); holder.inner.callback=waiting; let selected=holder.inner.callback;",
+        "let mut values:Array<fn()>=[quiet]; values[0]=waiting; let selected=values[0];",
+    ] {
+        let fixture = Fixture::new(&format!(
+            "import std::collections::Array; class Holder {{ pub callback:fn(); }} class Nested {{ pub inner:Holder; }} fn outer(c:BlockingCell<i64>) {{ let quiet=|| {{}}; let waiting=|| {{ c.get(); }}; {storage} let m=Mutex::new(0); lock m as x {{ selected(); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("E2604"), "{storage}: {stderr}");
+    }
+}
+
+#[test]
+fn lock_wait_scalar_spawn_masks_only_the_invocation() {
+    for (body, rejected) in [
+        ("let task=spawn waiting(c);", false),
+        ("let callback=waiting; let task=spawn callback(c);", false),
+        ("let task=spawn consume(c.get());", true),
+    ] {
+        let fixture = Fixture::new(&format!(
+            "fn waiting(c:BlockingCell<i64>) {{ c.get(); }} fn consume(value:i64) {{}} fn launch(c:BlockingCell<i64>) {{ {body} }} fn outer(c:BlockingCell<i64>) {{ let m=Mutex::new(0); lock m as x {{ launch(c); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{body}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_builtin_callbacks_keep_captured_arguments() {
+    for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+        let fixture = Fixture::new(&format!(
+            "fn leaf(c:BlockingCell<i64>,wait:bool) {{ if wait {{ c.get(); }} }} fn helper(c:BlockingCell<i64>,wait:bool) {{ let result=Option::Some(7).map(|value:i64| {{ leaf(c,wait); return value; }}).unwrap_or(0); }} fn outer(c:BlockingCell<i64>,unknown:bool) {{ let m=Mutex::new(0); lock m as x {{ helper(c,{flag}); }} }} fn main() {{}}"
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("E2604"), rejected, "{flag}: {stderr}");
+        if !rejected {
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn lock_wait_scalar_constructors_and_default_methods() {
+    for (declaration, invocation) in [
+        (
+            "class Worker { pub init(self,c:BlockingCell<i64>,wait:bool) { if wait { c.get(); } } }",
+            "new Worker(c,FLAG)",
+        ),
+        (
+            "interface Work { fn apply(self,c:BlockingCell<i64>,wait:bool) { if wait { c.get(); } } } class Worker implements Work {}",
+            "worker.apply(c,FLAG)",
+        ),
+    ] {
+        for (flag, rejected) in [("false", false), ("true", true), ("unknown", true)] {
+            let call = invocation.replace("FLAG", flag);
+            let fixture = Fixture::new(&format!(
+                "{declaration} fn outer(worker:Worker,c:BlockingCell<i64>,unknown:bool) {{ let m=Mutex::new(0); lock m as x {{ {call}; }} }} fn main() {{}}"
+            ));
+            let output = fixture.command("check");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("E2604"),
+                rejected,
+                "{declaration} {flag}: {stderr}"
+            );
+            if !rejected {
+                assert!(output.status.success(), "{stderr}");
+            }
+        }
+    }
+}

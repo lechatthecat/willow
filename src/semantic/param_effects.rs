@@ -419,7 +419,7 @@ fn root_writes(root: AstEvent<'_>) -> Writes<'_> {
             }
             AstEvent::Stmt(Stmt::FieldAssign(FieldAssignStmt { object: target, .. }))
             | AstEvent::Stmt(Stmt::IndexAssign(IndexAssignStmt { array: target, .. })) => {
-                if let ExprKind::Var { name } = &target.kind {
+                if let Some((name, _)) = reference_root(target) {
                     stored.insert(name);
                 }
             }
@@ -461,27 +461,135 @@ fn reference_write<'p>(
     written: &mut HashSet<&'p str>,
     stored: &mut HashSet<&'p str>,
 ) {
-    if !matches!(arg.mode, CallArgMode::Reference { .. }) {
-        return;
+    if let Some((name, projected)) = reference_place(arg) {
+        if projected {
+            stored.insert(name);
+        } else {
+            written.insert(name);
+        }
     }
-    let mut place = &arg.expr;
+}
+
+fn reference_place(arg: &CallArg) -> Option<(&str, bool)> {
+    if !matches!(arg.mode, CallArgMode::Reference { .. }) {
+        return None;
+    }
+    reference_root(&arg.expr)
+}
+
+fn reference_root(mut place: &Expr) -> Option<(&str, bool)> {
     let mut projected = false;
     loop {
         match &place.kind {
-            ExprKind::Var { name } => {
-                if projected {
-                    stored.insert(name);
-                } else {
-                    written.insert(name);
-                }
-                return;
-            }
+            ExprKind::Var { name } => return Some((name, projected)),
             ExprKind::FieldAccess { object: inner, .. } | ExprKind::Index { array: inner, .. } => {
                 place = inner;
                 projected = true;
             }
-            _ => return,
+            _ => return None,
         }
+    }
+}
+
+/// One source-order mutation inventory for a named body and all its lambdas.
+/// Event ordinals keep each lambda subtree contiguous without sorting source
+/// spans. Each query uses a binary search rather than walking that subtree.
+pub(super) struct ScalarWrites<'a> {
+    locations: HashMap<&'a str, Vec<usize>>,
+    ranges: HashMap<Span, (usize, usize)>,
+    uses: HashMap<&'a str, Vec<usize>>,
+    reads: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> ScalarWrites<'a> {
+    pub(super) fn new(body: &'a Block) -> Self {
+        let mut locations: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut ranges = HashMap::new();
+        let mut starts = HashMap::new();
+        let mut uses: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut reads: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut count = 0;
+        for (position, event) in AstWalk::new(AstEvent::Block(body)).enumerate() {
+            count = position + 1;
+            let mut record = |name| locations.entry(name).or_default().push(position);
+            match event {
+                AstEvent::Expr(expression)
+                    if matches!(expression.kind, ExprKind::Lambda { .. }) =>
+                {
+                    starts.insert(expression.span(), position);
+                }
+                AstEvent::ExitExpr(expression)
+                    if matches!(expression.kind, ExprKind::Lambda { .. }) =>
+                {
+                    if let Some(start) = starts.remove(&expression.span()) {
+                        ranges.insert(expression.span(), (start, position + 1));
+                    }
+                }
+                AstEvent::Stmt(Stmt::Assign(statement)) => record(statement.name.as_str()),
+                AstEvent::Stmt(Stmt::FieldAssign(FieldAssignStmt { object: target, .. }))
+                | AstEvent::Stmt(Stmt::IndexAssign(IndexAssignStmt { array: target, .. })) => {
+                    if let Some((name, _)) = reference_root(target) {
+                        record(name);
+                    }
+                }
+                AstEvent::ExitExpr(expression) => match &expression.kind {
+                    ExprKind::Var { name } => uses.entry(name).or_default().push(position),
+                    ExprKind::FieldAccess { object: target, .. }
+                    | ExprKind::Index { array: target, .. } => {
+                        if let ExprKind::Var { name } = &target.kind {
+                            reads.entry(name).or_default().push(position);
+                        }
+                    }
+                    _ => {}
+                },
+                AstEvent::CallArguments(expression) => {
+                    for argument in arguments(expression).unwrap_or_default() {
+                        if let Some((name, _)) = reference_place(argument) {
+                            record(name);
+                        }
+                    }
+                }
+                AstEvent::SuperArguments(statement) => {
+                    for argument in &statement.args {
+                        if let Some((name, _)) = reference_place(argument) {
+                            record(name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ranges.insert(body.span, (0, count));
+        Self {
+            locations,
+            ranges,
+            uses,
+            reads,
+        }
+    }
+
+    pub(super) fn invalidates(&self, root: Span, name: &str) -> bool {
+        let Some(&(start, end)) = self.ranges.get(&root) else {
+            return true;
+        };
+        let Some(positions) = self.locations.get(name) else {
+            return false;
+        };
+        let first = positions.partition_point(|&position| position < start);
+        positions.get(first).is_some_and(|&position| position < end)
+    }
+
+    pub(super) fn sealed(&self, root: Span, name: &str) -> bool {
+        let Some(&(start, end)) = self.ranges.get(&root) else {
+            return false;
+        };
+        let count = |positions: Option<&Vec<usize>>| {
+            positions.map_or(0, |positions| {
+                positions.partition_point(|&position| position < end)
+                    - positions.partition_point(|&position| position < start)
+            })
+        };
+        !self.invalidates(root, name) && count(self.uses.get(name)) == count(self.reads.get(name))
     }
 }
 

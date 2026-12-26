@@ -15,8 +15,841 @@ use crate::semantic::indirect_lock::{
 };
 
 use super::TypeChecker;
+use crate::semantic::wait_summary::{Control, Evaluator, Scalar, Summary, Term};
+type WaitAdviceDomains = HashMap<Span, Vec<Vec<(Scalar, String)>>>;
+
+type WaitBody<'a> = (
+    FunctionId,
+    crate::parser::ast::BodyId,
+    Vec<(&'a str, bool)>,
+    crate::parser::iter::AstEvent<'a>,
+    Span,
+    (FunctionId, Span),
+    std::sync::Arc<crate::semantic::param_effects::ScalarWrites<'a>>,
+);
+
+fn scalar_wait_bodies<'a>(program: &'a crate::parser::ast::Program) -> Vec<WaitBody<'a>> {
+    use crate::parser::ast::{Item, ParamMode};
+    use crate::parser::iter::AstEvent;
+    let mut bodies = Vec::new();
+    let mut add = |owner,
+                   params: &'a [crate::parser::ast::Param],
+                   body: &'a crate::parser::ast::Block,
+                   anchor: Span| {
+        bodies.push((
+            owner,
+            body.id,
+            params
+                .iter()
+                .map(|p| {
+                    (
+                        p.name.as_str(),
+                        matches!(p.mode, ParamMode::Reference { .. }),
+                    )
+                })
+                .collect(),
+            AstEvent::Block(body),
+            body.span,
+            (owner, anchor),
+            std::sync::Arc::new(crate::semantic::param_effects::ScalarWrites::new(body)),
+        ));
+    };
+    for item in &program.items {
+        match item {
+            Item::Function(function)
+                if function.rust_bridge.is_none()
+                    && function.requires.is_empty()
+                    && function.ensures.is_empty() =>
+            {
+                add(
+                    FunctionId::free_from_source_name(&function.name),
+                    &function.params,
+                    &function.body,
+                    function.span,
+                );
+            }
+            Item::Class(class) => {
+                let class_id = crate::semantic::ids::TypeId::local(&class.name);
+                for constructor in &class.constructors {
+                    add(
+                        FunctionId::method(class_id, "init"),
+                        &constructor.params,
+                        &constructor.body,
+                        constructor.span,
+                    );
+                }
+                for method in &class.methods {
+                    if method.constraint.is_none() && !method.is_default_injected {
+                        add(
+                            FunctionId::method(class_id, &method.name),
+                            &method.params,
+                            &method.body,
+                            method.span,
+                        );
+                    }
+                }
+            }
+            Item::Interface(interface) => {
+                for method in &interface.methods {
+                    if let Some(body) = &method.default_body {
+                        add(
+                            super::interface_default_effect_id(&interface.name, &method.name),
+                            &method.params,
+                            body,
+                            method.span,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    bodies
+}
+
+struct WaitCaptureIndex<'a> {
+    memberwise: HashMap<Span, std::sync::Arc<Vec<String>>>,
+    capture_slots: HashMap<crate::parser::ast::ExprId, Vec<(&'a str, bool)>>,
+    lock_spans: std::collections::HashSet<Span>,
+    indirect_spans: std::collections::HashSet<Span>,
+    indirect_targets: HashMap<(FunctionId, Span), Scalar>,
+    open_targets: HashMap<(FunctionId, Span), (u64, Option<String>)>,
+    callable_values: HashMap<(Option<FunctionId>, Span), FunctionId>,
+}
+impl<'a> WaitCaptureIndex<'a> {
+    fn new(checker: &'a TypeChecker) -> Self {
+        let memberwise: HashMap<_, _> = checker
+            .indirect_lock
+            .memberwise
+            .iter()
+            .map(|(span, fields)| (*span, std::sync::Arc::new(fields.clone())))
+            .collect();
+        let capture_slots: HashMap<_, _> = checker
+            .lambda_captures
+            .iter()
+            .map(|(id, captures)| {
+                (
+                    *id,
+                    captures
+                        .iter()
+                        .map(|capture| (capture.name.as_str(), capture.mutable))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let lock_spans: std::collections::HashSet<_> = checker
+            .effect_inputs
+            .sites
+            .iter()
+            .map(|site| site.span)
+            .chain(checker.indirect_lock.lock_sites.iter().map(|site| site.0))
+            .collect();
+        let indirect_spans: std::collections::HashSet<_> = checker
+            .indirect_lock
+            .calls
+            .iter()
+            .map(|call| call.span)
+            .collect();
+        let indirect_targets: HashMap<_, _> = checker
+            .indirect_lock
+            .calls
+            .iter()
+            .filter_map(|call| {
+                let mut targets = call.targets.clone()?;
+                targets.sort_unstable();
+                targets.dedup();
+                let value = match targets.as_slice() {
+                    [target] => Scalar::callable(*target),
+                    [] => return None,
+                    targets if targets.len() <= 64 => Scalar::callable_set(targets),
+                    _ => return None,
+                };
+                Some(((call.caller, call.span), value))
+            })
+            .collect();
+        let open_targets: HashMap<_, _> = checker
+            .indirect_lock
+            .calls
+            .iter()
+            .filter(|call| call.targets.is_none())
+            .map(|call| ((call.caller, call.span), (call.bit, call.key.clone())))
+            .collect();
+        let callable_values: HashMap<_, _> = checker
+            .indirect_lock
+            .values
+            .iter()
+            .filter_map(|value| Some(((value.creator, value.span), value.target?)))
+            .collect();
+        Self {
+            memberwise,
+            capture_slots,
+            lock_spans,
+            indirect_spans,
+            indirect_targets,
+            open_targets,
+            callable_values,
+        }
+    }
+}
 
 impl TypeChecker {
+    fn wait_scalar_constant(
+        &self,
+        expression: &Expr,
+    ) -> Option<crate::semantic::wait_summary::Scalar> {
+        let ty = self.expr_types.get(&expression.id())?;
+        let (Type::Named(name) | Type::Generic(name, _)) = ty else {
+            return None;
+        };
+        let info = self.symbols.lookup_enum(name)?;
+        let variant = match &expression.kind {
+            ExprKind::StaticCall { data }
+                if self
+                    .symbols
+                    .lookup_enum(&data.class)
+                    .is_some_and(|owner| owner.name == info.name) =>
+            {
+                data.method.as_str()
+            }
+            ExprKind::Call { data }
+                if self.enum_variant_resolutions.contains_key(&expression.id()) =>
+            {
+                data.callee.as_str()
+            }
+            ExprKind::Var { name }
+                if self.enum_variant_resolutions.contains_key(&expression.id()) =>
+            {
+                name.as_str()
+            }
+            _ => return None,
+        };
+        let ordinal = info
+            .variants
+            .iter()
+            .position(|candidate| candidate.name == variant)?;
+        // A tag alone cannot decide equality of payload-bearing values.
+        // Preserve unknown rather than treating distinct payloads as equal.
+        if !info.variants[ordinal].payload_types.is_empty() {
+            return None;
+        }
+        Some(crate::semantic::wait_summary::Scalar::Variant(
+            crate::semantic::ids::TypeId::from_source_name(&info.name),
+            u32::try_from(ordinal).ok()?,
+        ))
+    }
+
+    /// Capture checked bodies once and share argument applications across lock
+    /// sites. Missing bodies and unresolved operations remain conservative.
+    pub(super) fn refine_scalar_lock_sites(
+        &mut self,
+        program: &crate::parser::ast::Program,
+        retain: bool,
+        coarse: &EffectFacts<EffectWitness>,
+    ) {
+        use crate::parser::ast::LambdaBody;
+        use crate::parser::iter::{AstEvent, AstWalk};
+        let mut summaries = HashMap::new();
+        let mut captured_bodies = 0usize;
+        let mut sites = Vec::new();
+        let mut advice_domains = HashMap::new();
+        let index = WaitCaptureIndex::new(self);
+        let mut bodies = scalar_wait_bodies(program);
+        let mut anchors = HashMap::new();
+        // Several lexical bodies can share one checked callable identity (for
+        // example constructors). Capture each once, then union through a shared
+        // dispatch summary instead of replacing an earlier body.
+        let mut multiplicity = HashMap::new();
+        for (owner, ..) in &bodies {
+            *multiplicity.entry(*owner).or_insert(0usize) += 1;
+        }
+        let mut alternatives: HashMap<FunctionId, (usize, Vec<FunctionId>)> = HashMap::new();
+        while let Some((owner, body_id, parameters, root, mutation_root, anchor, writes)) =
+            bodies.pop()
+        {
+            let storage_owner = if multiplicity.get(&owner).copied().unwrap_or(1) > 1 {
+                let identity =
+                    FunctionId::free_from_source_name(&format!("$wait_body::{owner}::{body_id:?}"));
+                let (width, targets) = alternatives.entry(owner).or_default();
+                *width = (*width).max(parameters.len());
+                targets.push(identity);
+                identity
+            } else {
+                owner
+            };
+            anchors.insert(storage_owner, anchor);
+            captured_bodies += 1;
+            let mut nested = AstWalk::new(root);
+            while let Some(event) = nested.next() {
+                if let AstEvent::Lambda(lambda) = event {
+                    nested.skip_children();
+                    let id = self
+                        .body_queries
+                        .as_ref()
+                        .and_then(|queries| queries.index().lambda_in(body_id, lambda.id))
+                        .or(match &lambda.kind.body {
+                            LambdaBody::Block(block) => Some(block.id),
+                            LambdaBody::Expr(_) => None,
+                        });
+                    if let Some(id) = id {
+                        bodies.push((
+                            FunctionId::lambda(id),
+                            id,
+                            lambda
+                                .kind
+                                .params
+                                .iter()
+                                .map(|p| (p.name.as_str(), false))
+                                .chain(
+                                    index
+                                        .capture_slots
+                                        .get(&lambda.id)
+                                        .into_iter()
+                                        .flatten()
+                                        .copied(),
+                                )
+                                .collect(),
+                            match &lambda.kind.body {
+                                LambdaBody::Block(block) => AstEvent::Block(block),
+                                LambdaBody::Expr(expr) => AstEvent::Expr(expr),
+                            },
+                            lambda.span,
+                            anchor,
+                            std::sync::Arc::clone(&writes),
+                        ));
+                    }
+                }
+            }
+            let captured = crate::semantic::wait_summary::capture::capture_body(
+                root,
+                &parameters,
+                &index.capture_slots,
+                |name| {
+                    (
+                        writes.invalidates(mutation_root, name),
+                        writes.sealed(mutation_root, name),
+                    )
+                },
+                |expression| {
+                    self.wait_scalar_constant(expression).or_else(|| {
+                        index
+                            .callable_values
+                            .get(&(Some(owner), expression.span()))
+                            .map(|target| Scalar::callable(*target))
+                    })
+                },
+                |scrutinee, pattern| self.wait_pattern_constant(scrutinee, pattern),
+                |expression, terms| {
+                    self.capture_wait_indexed_operation(owner, expression, terms, &index)
+                },
+            );
+            let mut site_walk = AstWalk::new(root);
+            while let Some(event) = site_walk.next() {
+                if matches!(event, AstEvent::Lambda(_)) {
+                    site_walk.skip_children();
+                    continue;
+                }
+                let AstEvent::Expr(expression) = event else {
+                    continue;
+                };
+                if index.lock_spans.contains(&expression.span())
+                    && matches!(
+                        expression.kind,
+                        ExprKind::Call { .. }
+                            | ExprKind::MethodCall { .. }
+                            | ExprKind::StaticCall { .. }
+                            | ExprKind::New { .. }
+                    )
+                    && let Some(&node) = captured.expression_effects.get(&expression.id())
+                {
+                    sites.push((storage_owner, expression.span(), node));
+                    let args = match &expression.kind {
+                        ExprKind::Call { data } => &data.args,
+                        ExprKind::MethodCall { data } => &data.args,
+                        ExprKind::StaticCall { data } => &data.args,
+                        ExprKind::New { data } => &data.args,
+                        _ => unreachable!("call site filter"),
+                    };
+                    // Builtin callback invocations use the callback's argument
+                    // slots, which need not correspond to the builtin's slots.
+                    let domains = if self.builtin_calls.checked(&expression.id()).is_none()
+                        && self.builtin_calls.free(&expression.id()).is_none()
+                    {
+                        self.wait_advice_domains(args)
+                    } else {
+                        Vec::new()
+                    };
+                    advice_domains.insert(expression.span(), domains);
+                }
+            }
+            summaries.insert(storage_owner, captured.summary);
+        }
+        for (owner, (width, targets)) in alternatives {
+            let mut summary = Summary::new(width);
+            let arguments = (0..width)
+                .map(|slot| summary.terms.push(Term::Formal(slot)))
+                .collect();
+            summary.entry = summary.control(Control::Dispatch { targets, arguments });
+            summaries.insert(owner, summary);
+        }
+        // Injected defaults own no lexical body: forward their parameter slots
+        // to the canonical interface body recorded by checked declaration edges.
+        for item in &program.items {
+            if let crate::parser::ast::Item::Class(class) = item {
+                for method in class
+                    .methods
+                    .iter()
+                    .filter(|method| method.is_default_injected)
+                {
+                    let owner = FunctionId::method(
+                        crate::semantic::ids::TypeId::local(&class.name),
+                        &method.name,
+                    );
+                    if let Some(targets) = self
+                        .effect_inputs
+                        .edges
+                        .get(&owner)
+                        .filter(|targets| !targets.is_empty())
+                    {
+                        let mut summary = Summary::new(method.params.len());
+                        let arguments = (0..method.params.len())
+                            .map(|slot| summary.terms.push(Term::Formal(slot)))
+                            .collect();
+                        summary.entry = summary.control(Control::Dispatch {
+                            targets: targets.iter().copied().collect(),
+                            arguments,
+                        });
+                        summaries.insert(owner, summary);
+                    }
+                }
+            }
+        }
+        for value in &self.indirect_lock.values {
+            if let Some(target) = value.target
+                && !summaries.contains_key(&target)
+                && coarse.get(&target).is_some_and(|facts| {
+                    !facts.intersects(crate::compiler_db::effects::LOCK_EFFECT_WAIT)
+                })
+            {
+                summaries.insert(target, crate::semantic::wait_summary::Summary::new(0));
+            }
+        }
+        crate::query_stats::query_cache(|| {
+            serde_json::json!({"argument_wait_capture": {
+                "bodies": captured_bodies,
+                "nodes": summaries.values().map(Summary::node_count).sum::<usize>(),
+            }})
+            .to_string()
+        });
+        self.judge_scalar_lock_sites(summaries, sites, advice_domains, anchors, retain);
+    }
+
+    fn wait_pattern_constant(
+        &self,
+        scrutinee: &Expr,
+        pattern: &crate::parser::ast::Pattern,
+    ) -> Option<Scalar> {
+        use crate::parser::ast::Pattern;
+        let pattern = self
+            .pattern_resolutions
+            .get(&pattern.id())
+            .unwrap_or(pattern);
+        if let Pattern::LiteralBool(value, ..) = pattern {
+            return Some(Scalar::Bool(*value));
+        }
+        let Pattern::EnumVariant { variant, .. } = pattern else {
+            return None;
+        };
+        let Some(Type::Named(name) | Type::Generic(name, _)) = self.expr_types.get(&scrutinee.id())
+        else {
+            return None;
+        };
+        let info = self.symbols.lookup_enum(name)?;
+        let ordinal = info
+            .variants
+            .iter()
+            .position(|item| item.name == *variant)?;
+        Some(Scalar::Variant(
+            crate::semantic::ids::TypeId::from_source_name(&info.name),
+            u32::try_from(ordinal).ok()?,
+        ))
+    }
+
+    fn capture_wait_indexed_operation(
+        &self,
+        owner: FunctionId,
+        expression: &Expr,
+        terms: &mut crate::semantic::wait_summary::capture::CapturedTerms,
+        index: &WaitCaptureIndex<'_>,
+    ) -> (Control, bool) {
+        if let ExprKind::New { data } = &expression.kind
+            && let Some(fields) = index.memberwise.get(&expression.span())
+            && fields.len() == data.args.len()
+        {
+            let arguments = data
+                .args
+                .iter()
+                .map(|arg| terms.expressions[&arg.expr.id()])
+                .collect();
+            let value = terms
+                .terms
+                .push(Term::Fields(std::sync::Arc::clone(fields), arguments));
+            terms.expressions.insert(expression.id(), value);
+            return (Control::Safe, false);
+        }
+        let mut operation = self.capture_wait_operation(
+            expression,
+            terms,
+            &index.indirect_spans,
+            index.indirect_targets.get(&(owner, expression.span())),
+        );
+        if let Control::Call { target, .. } = &mut operation
+            && let Some((bit, key)) = index.open_targets.get(&(owner, expression.span()))
+        {
+            *target = terms.terms.open_callable(*target, *bit, key.clone());
+        }
+        (
+            operation,
+            matches!(
+                self.expr_types.get(&expression.id()),
+                Some(Type::Fn(..) | Type::Closure(..))
+            ) && (self.builtin_calls.checked(&expression.id()).is_none()
+                && self.builtin_calls.free(&expression.id()).is_none()),
+        )
+    }
+
+    fn wait_advice_domains(&self, args: &[CallArg]) -> Vec<Vec<(Scalar, String)>> {
+        args.iter()
+            .take(8)
+            .map(|arg| match self.expr_types.get(&arg.expr.id()) {
+                Some(Type::Bool) => vec![
+                    (Scalar::Bool(false), "false".into()),
+                    (Scalar::Bool(true), "true".into()),
+                ],
+                Some(Type::Named(name) | Type::Generic(name, _)) => self
+                    .symbols
+                    .lookup_enum(name)
+                    .map(|info| {
+                        info.variants
+                            .iter()
+                            .enumerate()
+                            .take(8)
+                            .filter(|(_, variant)| variant.payload_types.is_empty())
+                            .map(|(index, variant)| {
+                                (
+                                    Scalar::Variant(
+                                        crate::semantic::ids::TypeId::from_source_name(&info.name),
+                                        index as u32,
+                                    ),
+                                    format!("{}::{}", info.name, variant.name),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    fn capture_wait_operation(
+        &self,
+        expression: &Expr,
+        terms: &mut crate::semantic::wait_summary::capture::CapturedTerms,
+        indirect_spans: &std::collections::HashSet<Span>,
+        resolved_targets: Option<&Scalar>,
+    ) -> Control {
+        // Operand evaluation stays in the parent; the invoked body executes
+        // in the new task, matching the checked call graph's spawn mask.
+        if expression.spawn_keyword().is_some() {
+            return Control::Safe;
+        }
+        if self.enum_variant_resolutions.contains_key(&expression.id())
+            || matches!(&expression.kind, ExprKind::StaticCall { data }
+                            if self.is_static_enum_variant(&data.class, &data.method))
+        {
+            return Control::Safe;
+        }
+        let args = match &expression.kind {
+            ExprKind::Call { data } => &data.args,
+            ExprKind::MethodCall { data } => &data.args,
+            ExprKind::StaticCall { data } => &data.args,
+            ExprKind::New { data } => &data.args,
+            ExprKind::Bool { .. }
+            | ExprKind::Integer { .. }
+            | ExprKind::Float { .. }
+            | ExprKind::Char { .. }
+            | ExprKind::String { .. }
+            | ExprKind::Var { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Ternary { .. }
+            | ExprKind::FieldAccess { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::ArrayLiteral { .. }
+            | ExprKind::Range { .. }
+            | ExprKind::Lambda { .. } => return Control::Safe,
+            ExprKind::Match { .. } => return Control::Safe,
+            _ => return Control::Wait,
+        };
+        use crate::semantic::intrinsics::{BuiltinMethod, builtin_target_effects};
+        let builtin = self
+            .builtin_calls
+            .checked(&expression.id())
+            .map(|method| match method {
+                BuiltinMethod::Intrinsic(intrinsic) => (
+                    intrinsic
+                        .runtime_effects()
+                        .intersects(crate::compiler_db::effects::LOCK_EFFECT_WAIT),
+                    false,
+                ),
+                BuiltinMethod::Adt(method) => (false, method.callback()),
+            })
+            .or_else(|| {
+                self.builtin_calls.free(&expression.id()).map(|builtin| {
+                    (
+                        builtin_target_effects(&builtin.function_id()).is_none_or(|effects| {
+                            effects.intersects(crate::compiler_db::effects::LOCK_EFFECT_WAIT)
+                        }),
+                        false,
+                    )
+                })
+            });
+        if let Some((waits, invokes_callback)) = builtin {
+            let invokes = invokes_callback
+                || indirect_spans.contains(&expression.span())
+                || args.iter().any(|arg| {
+                    indirect_spans.contains(&arg.span) || indirect_spans.contains(&arg.expr.span())
+                });
+            if waits {
+                return Control::Wait;
+            }
+            if !invokes {
+                return Control::Safe;
+            }
+            let unknown = terms.terms.push(Term::Constant(Scalar::Unknown));
+            let mut callbacks = Vec::new();
+            let mut arity = 0;
+            for arg in args {
+                if (indirect_spans.contains(&arg.span) || indirect_spans.contains(&arg.expr.span()))
+                    && let Some(Type::Fn(parameters, _) | Type::Closure(parameters, _)) =
+                        self.expr_types.get(&arg.expr.id())
+                {
+                    callbacks.push(
+                        terms
+                            .expressions
+                            .get(&arg.expr.id())
+                            .copied()
+                            .unwrap_or(unknown),
+                    );
+                    arity = arity.max(parameters.len());
+                }
+            }
+            if callbacks.is_empty() {
+                return Control::Wait;
+            }
+            let target = terms.terms.push(Term::Union(callbacks));
+            return Control::Call {
+                target,
+                arguments: vec![unknown; arity],
+            };
+        }
+        let unknown = terms.terms.push(Term::Constant(Scalar::Unknown));
+        let arguments: Vec<_> = args
+            .iter()
+            .map(|arg| {
+                terms
+                    .expressions
+                    .get(&arg.expr.id())
+                    .copied()
+                    .unwrap_or(unknown)
+            })
+            .collect();
+        if let ExprKind::MethodCall { data } = &expression.kind {
+            let Some(Type::Named(class) | Type::Generic(class, _)) =
+                self.expr_types.get(&data.object.id())
+            else {
+                return Control::Wait;
+            };
+            return Control::Dispatch {
+                targets: self
+                    .effect_index
+                    .hierarchy
+                    .dispatch_targets(class, data.method.as_str()),
+                arguments,
+            };
+        }
+        let target = if let Some(&target) = terms.callees.get(&expression.id()) {
+            target
+        } else if let Some(Some(target)) = self.analysis_calls.get(&expression.id()) {
+            terms.terms.push(Term::Constant(Scalar::callable(
+                self.effect_index.local_target(*target),
+            )))
+        } else if resolved_targets.is_some() {
+            unknown
+        } else {
+            return Control::Wait;
+        };
+        let target = if let Some(bound) = resolved_targets {
+            let bound = terms.terms.push(Term::Constant(bound.clone()));
+            terms.terms.push(Term::CallableFallback(target, bound))
+        } else {
+            target
+        };
+        Control::Call { target, arguments }
+    }
+
+    fn judge_scalar_lock_sites(
+        &mut self,
+        mut summaries: HashMap<FunctionId, Summary>,
+        mut sites: Vec<(FunctionId, Span, usize)>,
+        advice_domains: WaitAdviceDomains,
+        anchors: HashMap<FunctionId, (FunctionId, Span)>,
+        retain: bool,
+    ) {
+        let mut display_owners: HashMap<_, _> = summaries
+            .keys()
+            .map(|&owner| (owner, owner.to_string()))
+            .collect();
+        if let Some((queries, unit)) = &self.effect_queries {
+            use std::sync::Arc;
+            let bundle = Arc::new(crate::semantic::wait_summary::Bundle {
+                anchors,
+                summaries: summaries.clone(),
+                imports: self.effect_index.imports.clone(),
+                sites: sites
+                    .iter()
+                    .fold(HashMap::new(), |mut index, &(owner, span, node)| {
+                        index.entry(owner).or_insert_with(Vec::new).push(
+                            crate::semantic::wait_summary::LockSite {
+                                owner,
+                                span,
+                                node,
+                                independently_safe: matches!(
+                                    self.judged_locks.get(&span),
+                                    Some(None)
+                                ),
+                                advice_domains: advice_domains
+                                    .get(&span)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            },
+                        );
+                        index
+                    }),
+            });
+            if retain {
+                let facts = queries.contract_facts.borrow();
+                let mut contracts = queries.contract_params.borrow_mut();
+                let contracts = Arc::make_mut(contracts.entry(*unit).or_default());
+                for &owner in summaries.keys() {
+                    let contract = contracts.entry(owner).or_insert_with(|| {
+                        Arc::new(crate::compiler_db::effects::ParamContract {
+                            waits: None,
+                            own: facts
+                                .get(unit)
+                                .and_then(|facts| facts.get(&owner))
+                                .cloned()
+                                .unwrap_or_default(),
+                            shape: Arc::new(Default::default()),
+                            returned: Box::new([]),
+                        })
+                    });
+                    Arc::make_mut(contract).waits = Some(bundle.export(owner));
+                }
+            }
+            let program = queries.wait_program(*unit, bundle);
+            for (owner, _, _) in &mut sites {
+                *owner = crate::compiler_db::effects::waiting::qualified(*unit, *owner);
+            }
+            display_owners = program.names;
+            summaries = program.summaries;
+        }
+        let mut evaluator = Evaluator::new(&summaries);
+        self.scalar_lock_waits.clear();
+        self.scalar_lock_locations.clear();
+        self.scalar_lock_advice.clear();
+        for (owner, span, node) in sites {
+            // The parameter-effect solver can independently prove the whole
+            // call safe, including callable unions not represented by a scalar
+            // singleton. Preserve that proof; this is not subtraction of a
+            // callback effect from an otherwise waiting scalar path.
+            if matches!(self.judged_locks.get(&span), Some(None)) {
+                continue;
+            }
+            let judgment = evaluator
+                .may_wait_at(owner, Vec::new(), node)
+                .then_some(crate::semantic::param_effects::Certainty::Unknown);
+            self.judged_locks.insert(span, judgment);
+            if judgment.is_some() {
+                if let Some(location) = evaluator.waiting_location_at(owner, Vec::new(), node) {
+                    self.scalar_lock_locations.insert(span, location);
+                }
+                let witness = evaluator
+                    .waiting_owner_at(owner, Vec::new(), node)
+                    .unwrap_or(owner);
+                self.scalar_lock_waits.insert(
+                    span,
+                    display_owners
+                        .get(&witness)
+                        .cloned()
+                        .unwrap_or_else(|| "unresolved callable".into()),
+                );
+                if let Some((position, value)) = evaluator.nonwaiting_argument(
+                    owner,
+                    node,
+                    advice_domains
+                        .get(&span)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                ) {
+                    self.scalar_lock_advice.insert(
+                        span,
+                        format!(
+                            "passing {value} for argument {} selects a non-waiting path",
+                            position + 1
+                        ),
+                    );
+                }
+            }
+        }
+        crate::query_stats::query_cache(|| {
+            serde_json::json!({
+            "argument_wait_provisional": {"functions": summaries.len(), "evaluation": evaluator.statistics()}
+        }).to_string()
+        });
+    }
+
+    pub(super) fn report_scalar_lock_waits(&mut self) {
+        let reported: std::collections::HashSet<_> = self
+            .errors
+            .iter()
+            .filter(|error| error.code == ErrorCode::E2604)
+            .flat_map(|error| error.labels.iter().map(|label| label.span))
+            .collect();
+        let mut pending: Vec<_> = self
+            .scalar_lock_waits
+            .keys()
+            .copied()
+            .filter(|span| !reported.contains(span))
+            .collect();
+        pending.sort_by_key(|span| (span.start, span.end));
+        for span in pending {
+            let diagnostic = Diagnostic::new(
+                Severity::Error,
+                ErrorCode::E2604,
+                "cannot call a waiting helper while holding a Willow lock",
+            )
+            .with_label(Label::primary(
+                span,
+                format!(
+                    "the argument-selected path through `{}` may suspend or block",
+                    self.scalar_lock_waits[&span]
+                ),
+            ));
+            self.push(self.with_lock_certainty(diagnostic, span));
+        }
+    }
+
     /// Whether this unit is the entry program: its callers are all in it,
     /// so a `pub` callable's parameters only receive values the unit passes.
     /// An imported module's `pub` callables have callers it cannot see.
@@ -111,7 +944,31 @@ impl TypeChecker {
 
     /// Lock-held calls judged with their actual arguments state how certain
     /// the wait is.
-    pub(super) fn with_lock_certainty(&self, diagnostic: Diagnostic, span: Span) -> Diagnostic {
+    pub(super) fn with_lock_certainty(&self, mut diagnostic: Diagnostic, span: Span) -> Diagnostic {
+        if self.scalar_lock_waits.contains_key(&span) {
+            diagnostic.production.origin = crate::diagnostics::checking::Origin::ArgumentWait;
+        }
+        if let Some(&location) = self.scalar_lock_locations.get(&span) {
+            // Coarse witnesses can describe a branch excluded by the actual
+            // arguments. Replace them with the selected summary witness.
+            diagnostic
+                .labels
+                .retain(|label| label.kind == crate::diagnostics::label::LabelKind::Primary);
+            diagnostic.labels.push(Label::secondary(
+                location,
+                "the argument-selected path may wait here",
+            ));
+        }
+        let diagnostic = if let Some(owner) = self.scalar_lock_waits.get(&span) {
+            diagnostic.with_note(format!("argument-selected waiting path reaches `{owner}`"))
+        } else {
+            diagnostic
+        };
+        let diagnostic = if let Some(advice) = self.scalar_lock_advice.get(&span) {
+            diagnostic.with_note(advice.clone())
+        } else {
+            diagnostic
+        };
         match self.judged_locks.get(&span) {
             Some(Some(certainty)) => {
                 diagnostic.with_note(format!("certainty: {}", certainty.label()))
@@ -634,6 +1491,15 @@ impl TypeChecker {
                 let name = value
                     .target
                     .map_or_else(|| "lambda".to_string(), |target| target.to_string());
+                if let Some((queries, _)) = &session {
+                    let mut session = queries.indirect_lock.borrow_mut();
+                    let sites = session.sites.matching(value.bit, value.key.as_deref());
+                    session
+                        .value_sites
+                        .entry(value.span)
+                        .or_default()
+                        .extend(sites);
+                }
                 self.push(
                     Diagnostic::new(
                         Severity::Error,
@@ -653,6 +1519,9 @@ impl TypeChecker {
 
         if let Some((queries, unit)) = &session {
             let mut session = queries.indirect_lock.borrow_mut();
+            for (span, keys) in &lock_types {
+                session.sites.insert(*span, keys);
+            }
             session.types.insert(*unit, types);
             session.type_locks.merge(&own_type_locks);
             session.type_values.merge(&own_types);

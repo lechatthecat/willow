@@ -643,6 +643,15 @@ impl BodyDiagnostics {
 }
 
 impl RetainedFrontend {
+    fn replaces_argument_wait(&self, diagnostic: &Diagnostic) -> bool {
+        diagnostic.code == crate::diagnostics::ErrorCode::E2604
+            && diagnostic.primary_span().is_some_and(|span| {
+                self.argument_waits
+                    .as_ref()
+                    .is_some_and(|judgments| judgments.covers(span))
+            })
+    }
+
     /// Walk the emitted diagnostics once. Bounds are per body and in the
     /// previous coordinate system, so replacements do not shift other owners.
     fn replace_diagnostics(
@@ -800,6 +809,9 @@ impl RetainedFrontend {
                 }
                 for span in diagnostic_spans(&mut diagnostic) {
                     relocate(span);
+                }
+                if self.replaces_argument_wait(&diagnostic) {
+                    continue;
                 }
                 output.diagnostics.push(diagnostic);
             }

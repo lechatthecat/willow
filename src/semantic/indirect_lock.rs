@@ -263,6 +263,47 @@ impl TypeReach {
     }
 }
 
+/// Retained lock sites use the same typed compatibility as value candidates.
+/// Queries visit matching buckets, including wildcard readers, not every site.
+#[derive(Default)]
+pub(crate) struct TypeSites {
+    exact: HashMap<(u64, String), HashSet<Span>>,
+    wildcard: HashMap<u64, HashSet<Span>>,
+    any: HashMap<u64, HashSet<Span>>,
+}
+impl TypeSites {
+    pub(crate) fn insert(&mut self, span: Span, reach: &TypeReach) {
+        for (bit, key) in &reach.keys {
+            self.exact
+                .entry((*bit, key.clone()))
+                .or_default()
+                .insert(span);
+            self.any.entry(*bit).or_default().insert(span);
+        }
+        let mut bits = reach.wild;
+        while bits != 0 {
+            let bit = 1 << bits.trailing_zeros();
+            bits &= !bit;
+            self.wildcard.entry(bit).or_default().insert(span);
+            self.any.entry(bit).or_default().insert(span);
+        }
+    }
+
+    pub(crate) fn matching(&self, bit: u64, key: Option<&str>) -> HashSet<Span> {
+        if let Some(key) = key {
+            self.exact
+                .get(&(bit, key.to_owned()))
+                .into_iter()
+                .flatten()
+                .chain(self.wildcard.get(&bit).into_iter().flatten())
+                .copied()
+                .collect()
+        } else {
+            self.any.get(&bit).cloned().unwrap_or_default()
+        }
+    }
+}
+
 /// Source witnesses indexed by full signature. Each query visits at most the
 /// bounded reach's 32 exact keys and 64 arity bits, never all stored values.
 #[derive(Default)]
@@ -507,6 +548,43 @@ mod tests {
 
     fn id(name: &str) -> FunctionId {
         FunctionId::free_from_source_name(name)
+    }
+
+    #[test]
+    fn argument_wait_site_pairs_are_indexed_and_deduplicated() {
+        for obligations in [16, 64, 256] {
+            for suppliers in [1, 8, 32] {
+                let mut index = TypeSites::default();
+                let mut reach = TypeReach::default();
+                reach.add(2, Some("matching"));
+                for n in 0..obligations {
+                    let span = Span::new(n, n + 1, 1, 1);
+                    index.insert(span, &reach);
+                    index.insert(span, &reach);
+                }
+                assert!(index.matching(2, Some("unrelated")).is_empty());
+                let mut pairs = HashSet::new();
+                for supplier in 0..suppliers {
+                    for site in index.matching(2, Some("matching")) {
+                        pairs.insert((supplier, site));
+                    }
+                }
+                assert_eq!(pairs.len(), obligations * suppliers);
+                assert_eq!(
+                    index.exact.values().map(HashSet::len).sum::<usize>(),
+                    obligations
+                );
+                assert_eq!(
+                    index.any.values().map(HashSet::len).sum::<usize>(),
+                    obligations
+                );
+                println!(
+                    "argument_wait obligations={obligations} suppliers={suppliers} pairs={} index_slots={}",
+                    pairs.len(),
+                    obligations * 2
+                );
+            }
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::parser::ast::ExprKind;
 mod delta;
 mod hazards;
 pub(super) mod resident;
+pub(crate) mod waiting;
 use crate::id_collections::IdMap;
 use delta::*;
 use hazards::HazardVisitor;
@@ -45,6 +46,7 @@ const NO_PREEMPT: RuntimeEffects = RuntimeEffects::NO_PREEMPT_REGION;
 /// units substitute their own arguments, as callers in its unit do.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ParamContract {
+    pub(crate) waits: Option<crate::semantic::wait_summary::Export>,
     /// Effects of the callable's own body, without its parameters.
     pub(crate) own: EffectSummary<EffectWitness>,
     /// Parameter positions the body invokes and function values it returns.
@@ -52,6 +54,23 @@ pub(crate) struct ParamContract {
     /// Effects of each returned function value's own body, without the
     /// parameters of the returning call it invokes.
     pub(crate) returned: Box<[(FunctionId, EffectSummary<EffectWitness>)]>,
+}
+
+impl ParamContract {
+    fn equal_for_publication(
+        &self,
+        other: &Self,
+        comparison: &mut crate::semantic::wait_summary::ExportComparison,
+    ) -> bool {
+        self.own == other.own
+            && self.shape == other.shape
+            && self.returned == other.returned
+            && match (&self.waits, &other.waits) {
+                (Some(left), Some(right)) => comparison.equal(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 pub(crate) type ParamContracts = HashMap<FunctionId, Arc<ParamContract>>;
@@ -2453,6 +2472,8 @@ impl Ord for LockEffectWitness {
 /// when they finish, so each cross-unit pair is checked by the later unit.
 #[derive(Default)]
 pub(crate) struct IndirectLockSession {
+    pub(crate) sites: crate::semantic::indirect_lock::TypeSites,
+    pub(crate) value_sites: HashMap<Span, HashSet<Span>>,
     /// Per unit and callable: the arity bits of the indirect calls it can
     /// make synchronously, through any non-async call path.
     pub(crate) types:

@@ -330,6 +330,9 @@ pub struct TypeChecker {
     /// Lock-held call sites judged with their arguments: `None` when the
     /// call cannot wait, otherwise the certainty that it may.
     judged_locks: HashMap<Span, Option<crate::semantic::param_effects::Certainty>>,
+    scalar_lock_waits: HashMap<Span, String>,
+    scalar_lock_locations: HashMap<Span, Span>,
+    scalar_lock_advice: HashMap<Span, String>,
 }
 
 /// Internal callable identity for a non-generic interface default body. The
@@ -571,6 +574,9 @@ impl TypeChecker {
             closed_world: None,
             judged_effects: HashMap::new(),
             judged_locks: HashMap::new(),
+            scalar_lock_waits: HashMap::new(),
+            scalar_lock_locations: HashMap::new(),
+            scalar_lock_advice: HashMap::new(),
         }
     }
 

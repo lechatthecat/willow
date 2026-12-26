@@ -1358,6 +1358,45 @@ impl RetainedFrontend {
         if !failed.is_empty() {
             self.assemble_source_contracts(failed, std::mem::take(&mut patches))?;
         }
+        // Every supplier is now checked. Rebuild provisional argument-sensitive
+        // judgments with one fresh evaluator, including sites that were safe
+        // before this edit and therefore had no retained diagnostic.
+        let judgments = candidate.finish_wait_judgments_relocated(|unit, owner, anchor, span| {
+            if let Some(mut current) = self
+                .sources
+                .get(&unit)
+                .and_then(|source| source.span(owner))
+            {
+                if self.shifts.is_empty() {
+                    if let Some(shift) = self.shift.filter(|shift| shift.file == current.file_id) {
+                        shift.relocate(&mut current);
+                    }
+                } else {
+                    self.shifts.relocate(&mut current);
+                }
+                source::rebase(anchor, current, span);
+            }
+        });
+        let mut reported = std::collections::HashSet::new();
+        for batch in &mut self.diagnostics {
+            judgments.refresh(&mut batch.items);
+            reported.extend(
+                batch
+                    .items
+                    .iter()
+                    .filter(|d| d.code == crate::diagnostics::ErrorCode::E2604)
+                    .filter_map(Diagnostic::primary_span),
+            );
+        }
+        for diagnostic in judgments.missing(None, &reported) {
+            let span = diagnostic.primary_span().expect("waiting site");
+            self.diagnostics.push(BodyDiagnostics {
+                additive: true,
+                span,
+                items: vec![diagnostic],
+            });
+        }
+        self.argument_waits = Some(judgments);
         // Permanent waits are a post-effect phase. A dependent contract
         // can fail even when the edited helper checked successfully.
         if proof.changed_waits {

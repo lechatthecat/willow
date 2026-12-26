@@ -889,6 +889,7 @@ impl TypeChecker {
                 Some((
                     callable,
                     std::sync::Arc::new(crate::compiler_db::effects::ParamContract {
+                        waits: None,
                         own,
                         shape,
                         returned,
@@ -1927,6 +1928,7 @@ impl TypeChecker {
         let proven = self.proofs.record_panic_evidence(&solved.exported);
         let infrastructure_failures = self.proofs.infrastructure_blocked_proofs();
         self.publish_solved(&mut solved, judgment.as_ref(), templates);
+        self.refine_scalar_lock_sites(program, !templates, facts);
         self.param_judgment = judgment;
         if declarations.is_empty() {
             return;

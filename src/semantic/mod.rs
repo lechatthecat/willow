@@ -28,5 +28,6 @@ pub mod verification;
 pub(crate) mod function_flow;
 pub(crate) mod param_effects;
 pub(crate) mod permanent_wait;
+pub(crate) mod wait_summary;
 
 pub(crate) mod array_method_effects;

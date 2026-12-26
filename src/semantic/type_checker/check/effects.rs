@@ -1097,6 +1097,7 @@ impl TypeChecker {
         let waits = self.errors.len();
         self.report_transitive_lock_effects(&effects.facts);
         self.report_indirect_lock_effects(&graph, &effects.facts);
+        self.report_scalar_lock_waits();
         Stage::Wait.stamp(&mut self.errors[waits..], None);
         Analysis::Solved(effects)
     }

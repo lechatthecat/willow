@@ -5248,3 +5248,105 @@ fn call_storage_retained_same_length_ports_and_captures() {
         }
     }
 }
+
+#[test]
+fn retained_argument_wait_edits_match_cold() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    for (flag, condition, ok) in [
+        ("false", "wait", true),
+        ("true", "wait", false),
+        ("false", "!wait", false),
+        ("false", "wait", true),
+        ("unknown", "wait", false),
+        ("false", "wait", true),
+    ] {
+        let source = format!(
+            "fn helper(c:BlockingCell<i64>,wait:bool) {{ if {condition} {{ c.get(); }} }} fn outer(c:BlockingCell<i64>,unknown:bool) {{ let m=Mutex::new(0); lock m as x {{ helper(c,{flag}); }} }} fn main() {{}}"
+        );
+        compare_edit(&mut revision, &path, &source, ok);
+    }
+}
+
+#[test]
+fn retained_argument_wait_import_discovery_matches_cold() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let worker = project.0.join("worker.wi");
+    let mut revision = CheckingRevision::default();
+    for (body, flag, ok) in [
+        ("if wait { c.get(); }", "false", true),
+        ("c.get();", "false", false),
+        ("if wait { c.get(); }", "false", true),
+        ("if wait { c.get(); }", "true", false),
+    ] {
+        std::fs::write(&worker,format!("pub fn locked(f:fn(BlockingCell<i64>,bool),c:BlockingCell<i64>) {{ let m=Mutex::new(0); lock m as x {{ f(c,{flag}); }} }}")).unwrap();
+        let source = format!(
+            "import worker; fn helper(c:BlockingCell<i64>,wait:bool) {{ {body} }} fn outer(c:BlockingCell<i64>) {{ worker::locked(helper,c); }} fn main() {{}}"
+        );
+        compare_edit(&mut revision, &path, &source, ok);
+    }
+}
+
+#[test]
+fn retained_argument_wait_empty_and_removed_suppliers_match_cold() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    for imported in [false, true] {
+        let locked = "pub fn locked(f:fn(BlockingCell<i64>,bool),c:BlockingCell<i64>) { let m=Mutex::new(0); lock m as x { f(c,false); } }";
+        std::fs::write(project.0.join("worker.wi"), locked).unwrap();
+        let prefix = if imported { "import worker;" } else { locked };
+        let callee = if imported { "worker::locked" } else { "locked" };
+        for (body, supplier, valid) in [
+            ("", false, false),
+            ("", true, true),
+            ("c.get();", true, false),
+            ("", true, true),
+            ("", false, false),
+            ("", true, true),
+        ] {
+            let use_value = if supplier {
+                format!("{callee}(helper,c);")
+            } else {
+                String::new()
+            };
+            let source = format!(
+                "{prefix} fn helper(c:BlockingCell<i64>,wait:bool) {{ {body} }} fn outer(c:BlockingCell<i64>) {{ {use_value} }} fn main() {{}}"
+            );
+            compare_edit(&mut revision, &path, &source, valid);
+        }
+    }
+}
+
+#[test]
+fn retained_argument_wait_generic_locations_match_cold() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    for (prefix, flag, valid) in [
+        ("", "false", true),
+        ("let n=1;", "true", false),
+        ("let n=123;", "true", false),
+        ("", "false", true),
+    ] {
+        let source = format!(
+            "fn prefix() {{ {prefix} }} fn helper<T>(value:T,c:BlockingCell<i64>,wait:bool) {{ if wait {{ c.get(); }} }} fn outer(c:BlockingCell<i64>) {{ let m=Mutex::new(0); lock m as x {{ helper(1,c,{flag}); }} }} fn main() {{}}"
+        );
+        compare_edit(&mut revision, &path, &source, valid);
+    }
+}
+
+#[test]
+fn retained_argument_wait_returned_capture_edits_match_cold() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    for (condition, valid) in [("wait", true), ("!wait", false), ("wait", true)] {
+        let source = format!(
+            "fn make(wait:bool)->fn(BlockingCell<i64>) {{ return |c:BlockingCell<i64>| {{ if {condition} {{ c.get(); }} }}; }} fn outer(c:BlockingCell<i64>) {{ let f=make(false); let m=Mutex::new(0); lock m as x {{ f(c); }} }} fn main() {{}}"
+        );
+        compare_edit(&mut revision, &path, &source, valid);
+    }
+}

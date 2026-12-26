@@ -94,6 +94,31 @@ channel waits, blocking cells and synchronous file APIs are rejected inside a
 lock body, including through helpers, dynamic dispatch and imports. Console output and reviewed nonblocking
 Rust calls are allowed. See the [lock example](../example/scheduler_aware_lock.wi).
 
+A helper that sometimes waits is allowed when known arguments select a
+non-waiting path, such as `receive_if(channel, false)`. Boolean guards and
+payload-free enum variants keep this information through forwarding helpers,
+immutable aliases, callbacks and captured or returned closures. Every possible
+callback or dispatch target must be safe. Unknown arguments, possible mutation,
+reference escape and unresolved targets remain conservative. Evaluating an
+argument or condition can still wait even when the selected helper path does
+not. See the [non-waiting argument example](../example/lock_nonwaiting_argument.wi).
+
+Captured values also survive reads from fresh arrays and memberwise objects
+whose uses are limited to field or element reads. Escaping aliases, writes and
+reference arguments invalidate these storage facts. Conditional choices and
+`match` expressions preserve every feasible target; a safe alternative does not
+hide a waiting one. Imported indirect calls retain their arguments while later
+modules supply function values, and their diagnostics are finalized after that
+discovery completes.
+
+Rejections identify the selected waiting path and, when a safe alternative is
+proved, suggest an argument value. Summaries are shared across calls, with at
+most 63 specialized environments and one conservative all-unknown environment
+per function. Callable unions larger than 64 targets and active recursive
+applications remain conservative. Advice searches at most eight argument
+positions and eight typed alternatives each; no suggestion does not imply that
+no safe argument exists.
+
 <a id="effect-contracts-declare-the-property-on-any-function"></a>
 
 **Effect contracts.** `no_block` excludes blocking, `no_suspend` excludes
