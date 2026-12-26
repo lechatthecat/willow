@@ -248,8 +248,8 @@ fn parallel_suggestion_edit_preserves_indentation_and_line_endings() {
                                 "let b = normalize(514);",
                                 "normalize(513)",
                                 "normalize(514)",
-                                "let a: i64 = __willow_parallel_task_0.join();",
-                                "let b = __willow_parallel_task_1.join();",
+                                "let a: i64 = a_task.join();",
+                                "let b = b_task.join();",
                                 format!("{indent}println(a);\n{indent}println(b);\n"),
                             )
                         } else {
@@ -258,8 +258,8 @@ fn parallel_suggestion_edit_preserves_indentation_and_line_endings() {
                                 "normalize(right);",
                                 "normalize(left)",
                                 "normalize(right)",
-                                "__willow_parallel_task_0.join();",
-                                "__willow_parallel_task_1.join();",
+                                "parallel_task.join();",
+                                "parallel_task_1.join();",
                                 format!(
                                     "{indent}println(left.code);\n{indent}println(right.code);\n"
                                 ),
@@ -286,7 +286,17 @@ fn parallel_suggestion_edit_preserves_indentation_and_line_endings() {
                     let suffix = format!(" // second call\n{observe}{close}// untouched end\n");
                     let source = format!("{prefix}{indent}{first}{between}{second}{suffix}")
                         .replace('\n', newline);
-                    let expected = format!("{prefix}{indent}let __willow_parallel_task_0 = spawn {call_a};\n{indent}let __willow_parallel_task_1 = spawn {call_b};\n{indent}{joined_a}{between}{joined_b}{suffix}")
+                    let task_a = if returns_value {
+                        "a_task"
+                    } else {
+                        "parallel_task"
+                    };
+                    let task_b = if returns_value {
+                        "b_task"
+                    } else {
+                        "parallel_task_1"
+                    };
+                    let expected = format!("{prefix}{indent}let {task_a} = spawn {call_a};\n{indent}let {task_b} = spawn {call_b};\n{indent}{joined_a}{between}{joined_b}{suffix}")
                         .replace('\n', newline);
                     let f = Fixture::new(&source);
                     let original = f.compile_and_observe("original");
@@ -316,17 +326,17 @@ fn parallel_suggestion_edit_preserves_inline_and_multiline_layout() {
         (
             SAFE,
             "let a=id(1);let b=id(2);",
-            "let __willow_parallel_task_0 = spawn id(1);\nlet __willow_parallel_task_1 = spawn id(2);\nlet a=__willow_parallel_task_0.join();let b=__willow_parallel_task_1.join();",
+            "let a_task = spawn id(1);\nlet b_task = spawn id(2);\nlet a=a_task.join();let b=b_task.join();",
         ),
         (
             "fn id(x:i64)->i64{return x;}\r\n  fn main(){ /* 日本語 */ let a=id(1);let b=id(2);println(a);println(b);}",
             "let a=id(1);let b=id(2);",
-            "let __willow_parallel_task_0 = spawn id(1);\r\n  let __willow_parallel_task_1 = spawn id(2);\r\n  let a=__willow_parallel_task_0.join();let b=__willow_parallel_task_1.join();",
+            "let a_task = spawn id(1);\r\n  let b_task = spawn id(2);\r\n  let a=a_task.join();let b=b_task.join();",
         ),
         (
             "fn id(x:i64)->i64{return x;}\r\nfn main(){\n  let a=/* initializer */ ((id(\r\n    1\r\n  )));\n\tlet b=(spawn id(\n    2\n  )).join();\r\n  println(a);\n  println(b);\r\n}",
             "let a=/* initializer */ ((id(\r\n    1\r\n  )));\n\tlet b=(spawn id(\n    2\n  )).join();",
-            "let __willow_parallel_task_0 = spawn id(\r\n    1\r\n  );\r\n  let __willow_parallel_task_1 = spawn id(\n    2\n  );\r\n  let a=/* initializer */ __willow_parallel_task_0.join();\n\tlet b=__willow_parallel_task_1.join();",
+            "let a_task = spawn id(\r\n    1\r\n  );\r\n  let b_task = spawn id(\n    2\n  );\r\n  let a=/* initializer */ a_task.join();\n\tlet b=b_task.join();",
         ),
     ] {
         let expected = source.replacen(original_calls, expected_calls, 1);
@@ -519,7 +529,7 @@ fn parallel_suggestion_edit_shared_cold_validation_refuses_invalid_replacement()
 
 #[test]
 fn parallel_suggestion_edit_combines_disjoint_candidates_and_avoids_name_capture() {
-    let source = "fn id(x:i64)->i64{return x;} fn main(){let __willow_parallel_task_0=99;let a=id(1);let b=id(2);let c=id(3);let d=id(4);println(__willow_parallel_task_0);println(a);println(b);println(c);println(d);}";
+    let source = "fn id(x:i64)->i64{return x;} fn main(){let a_task=99;let a=id(1);let b=id(2);let c=id(3);let d=id(4);println(a_task);println(a);println(b);println(c);println(d);}";
     let f = Fixture::new(source);
     let query = f.query("main");
     assert_eq!(query["result"]["eligible"], 3, "{query}");
@@ -527,7 +537,7 @@ fn parallel_suggestion_edit_combines_disjoint_candidates_and_avoids_name_capture
     let preview = f.edit("preview", &transaction);
     assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
     let after = preview["changes"][0]["after"].as_str().unwrap();
-    assert_eq!(after.matches("let __willow_parallel_task_0=").count(), 1);
+    assert_eq!(after.matches("let a_task=").count(), 1);
     assert_eq!(after.matches("spawn id(").count(), 4);
     f.edit("validate", &transaction);
     f.edit("apply", &transaction);
@@ -1912,5 +1922,136 @@ fn parallel_readonly_array_edits_validate_and_run() {
         assert_eq!(validated["verification"]["complete"],true,"{validated}");
         fixture.edit("apply",&transaction);
         assert_eq!(fixture.compile_and_observe("readonly_parallel"),original);
+    }
+}
+
+#[test]
+fn parallel_portable_candidate_prepares_relocated_source() {
+    let original = Fixture::new(SAFE);
+    let relocated = Fixture::new(SAFE);
+    let before = original.query("main");
+    let after = relocated.query("main");
+    assert_eq!(
+        before["result"]["candidates"][0]["id"],
+        after["result"]["candidates"][0]["id"]
+    );
+    success(&relocated.prepare_output(
+        &[before["result"]["candidates"][0]["id"].as_str().unwrap()],
+        after["revision"].as_str().unwrap(),
+    ));
+}
+
+#[test]
+fn parallel_example_comment_commands_execute() {
+    let fixture = Fixture::new(SAFE);
+    let example = include_str!("../example/parallel_benefit.wi");
+    fs::create_dir(fixture.0.join("example")).unwrap();
+    fs::write(fixture.0.join("example/parallel_benefit.wi"), example).unwrap();
+    let query = fixture.run(&[
+        "suggest",
+        "parallel",
+        "main",
+        "--source",
+        "example/parallel_benefit.wi",
+        "--all",
+        "--format",
+        "json",
+    ]);
+    success(&query);
+    let query: Value = serde_json::from_slice(&query.stdout).unwrap();
+    let id = query["result"]["candidates"][0]["id"].as_str().unwrap();
+    let revision = query["revision"].as_str().unwrap();
+    let mut transaction = String::new();
+    for line in example.lines().filter(|line| line.starts_with("//")) {
+        let Some((_, command)) = line.split_once("willow ") else {
+            continue;
+        };
+        let command = command
+            .replace("<id>", id)
+            .replace("<revision>", revision)
+            .replace("<transaction>", &transaction);
+        let args: Vec<_> = command.split_whitespace().collect();
+        let output = fixture.run(&args);
+        success(&output);
+        if args.contains(&"--prepare") {
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            transaction = result["result"]["transaction"].as_str().unwrap().into();
+        }
+    }
+    let source = fs::read_to_string(fixture.0.join("example/parallel_benefit.wi")).unwrap();
+    assert!(source.contains("let first_task = spawn fib(30)"));
+    assert!(source.contains("let first = first_task.join()"));
+}
+
+#[test]
+fn parallel_edit_workspace_selectors_lifecycle() {
+    for project in [false, true] {
+        let f = Fixture::new(SAFE);
+        if project {
+            fs::create_dir(f.0.join("src")).unwrap();
+            fs::write(f.0.join("project.toml"), "[willow]\nmanifest-version=1\n[project]\nname='parallel'\nversion='0.1.0'\nentry='main.wi'\n").unwrap();
+        }
+        let (flag, value) = if project {
+            ("--project-dir", ".")
+        } else {
+            ("--source", "main.wi")
+        };
+        let output = f.run(&[
+            "suggest", "parallel", "main", flag, value, "--format", "json", "--all",
+        ]);
+        success(&output);
+        let q: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let output = f.run(&[
+            "suggest",
+            "parallel",
+            flag,
+            value,
+            "--prepare",
+            q["result"]["candidates"][0]["id"].as_str().unwrap(),
+            "--revision",
+            q["revision"].as_str().unwrap(),
+            "--format",
+            "json",
+        ]);
+        success(&output);
+        let prepared: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let id = prepared["result"]["transaction"].as_str().unwrap();
+        for operation in ["preview", "validate", "apply", "recover"] {
+            if operation == "recover" {
+                // Simulate interruption after commit but before marker cleanup.
+                fs::write(f.0.join(".willow-edits/active"), id).unwrap();
+            }
+            success(&f.run(&["edit", operation, flag, value, "--transaction", id]));
+        }
+        assert!(f.source().contains("let a=a_task.join()"));
+    }
+}
+
+#[test]
+fn parallel_imported_candidates_survive_relocation_at_different_depths() {
+    for (source, selector) in [
+        (format!("import std::collections::Array; {SAFE}"), "main"),
+        (
+            format!("import std::collections::Array; import std::json; {SAFE}"),
+            "main",
+        ),
+        (
+            include_str!("../example/parallel_map_suggestions.wi").to_owned(),
+            "collect",
+        ),
+    ] {
+        let original = Fixture::new(&source);
+        let before = original.query(selector);
+        for depth in [1, 4, 12] {
+            let relocated = Fixture::new(&source);
+            let nested = relocated.0.join("nested/".repeat(depth));
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(nested.join("main.wi"), &source).unwrap();
+            let nested = Fixture(nested);
+            let after = nested.query(selector);
+            let id = before["result"]["candidates"][0]["id"].as_str().unwrap();
+            assert_eq!(id, after["result"]["candidates"][0]["id"].as_str().unwrap());
+            success(&nested.prepare_output(&[id], after["revision"].as_str().unwrap()));
+        }
     }
 }

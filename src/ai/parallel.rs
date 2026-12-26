@@ -24,6 +24,7 @@ use std::collections::HashMap;
 /// set; no proof cache is reused across compiler invocations.
 pub struct Inputs {
     revision: String,
+    module_identities: HashMap<String, String>,
     names: HashMap<String, String>,
     scopes: HashMap<String, Vec<capture::Scope>>,
     extended: bool,
@@ -49,7 +50,20 @@ impl Inputs {
         work.cost_states = costs.states;
         work.cost_steps = costs.steps;
         let restrictions = contracts::capture(snapshot, &bodies, scoped, &mut work);
+        let mut module_identities = HashMap::new();
+        for file in &frontend.module_graph.files {
+            let path = super::source_path(&file.path)?
+                .to_string_lossy()
+                .into_owned();
+            let package = file.symbol_module.map(|module| module.package());
+            let identity = super::hash_serialized(&(
+                package.as_ref().map(|p| (&p.name, &p.version, &p.revision)),
+                file.module_path(),
+            ))?;
+            module_identities.insert(path, identity);
+        }
         Ok(Self {
+            module_identities,
             revision: snapshot.revision.clone(),
             names: snapshot
                 .semantic

@@ -40,6 +40,8 @@ impl EditCommand {
             manifest: None,
             changes: ChangeFormat::Full,
         };
+        let mut source: Option<PathBuf> = None;
+        let mut project_dir: Option<PathBuf> = None;
         let mut seen = std::collections::HashSet::new();
         while let Some(key) = args.next() {
             anyhow::ensure!(seen.insert(key), "duplicate edit option");
@@ -52,6 +54,8 @@ impl EditCommand {
                 "--manifest" => command.manifest = Some(value.into()),
                 "--baseline" => command.baseline = Some(value.into()),
                 "--output" => command.output = Some(value.into()),
+                "--source" => source = Some(value.into()),
+                "--project-dir" => project_dir = Some(value.into()),
                 "--root" => command.root = value.into(),
                 "--entry" => command.entry = Some(value.into()),
                 "--requests" => command.request = Some(value.into()),
@@ -65,6 +69,32 @@ impl EditCommand {
                 }
                 _ => anyhow::bail!("unknown edit option {key}"),
             }
+        }
+        anyhow::ensure!(
+            source.is_none() || project_dir.is_none(),
+            "--source and --project-dir are mutually exclusive"
+        );
+        anyhow::ensure!(
+            (source.is_none() && project_dir.is_none()) || !seen.contains(&"--root".to_string()),
+            "--root conflicts with --source and --project-dir"
+        );
+        if let Some(source) = source {
+            let entry = std::fs::canonicalize(source)?;
+            command.root = entry
+                .parent()
+                .context("source has no parent")?
+                .to_path_buf();
+            if matches!(command.operation.as_str(), "prepare" | "baseline")
+                || (command.operation == "verify" && command.baseline.is_some())
+            {
+                anyhow::ensure!(command.entry.is_none(), "--source conflicts with --entry");
+                command.entry = Some(entry);
+            }
+        }
+        if let Some(project_dir) = project_dir {
+            let (_, root) = project::find_project_manifest(&project_dir)
+                .context("no project.toml found; use --source for a standalone file")?;
+            command.root = root;
         }
         if command.operation == "baseline"
             || (command.operation == "verify" && command.baseline.is_some())
@@ -268,6 +298,33 @@ mod semantic_verify_tests {
             "verify --entry main.wi --baseline b --changes diff",
         ] {
             assert!(parse(command).is_err(), "{command}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod workspace_selector_tests {
+    use super::*;
+
+    #[test]
+    fn edit_source_selector_matches_suggestion_workspace() {
+        let source = std::fs::canonicalize("example/parallel_benefit.wi").unwrap();
+        for operation in ["preview", "validate", "apply", "recover"] {
+            let args = vec![
+                operation.to_owned(),
+                "--source".into(),
+                source.to_string_lossy().into_owned(),
+                "--transaction".into(),
+                "t".into(),
+            ];
+            let parsed = EditCommand::parse(&mut args.iter()).unwrap();
+            assert_eq!(parsed.root, source.parent().unwrap());
+            assert!(parsed.entry.is_none());
+            for conflicting in ["--root", "--project-dir"] {
+                let mut conflicting_args = args.clone();
+                conflicting_args.extend([conflicting.into(), ".".into()]);
+                assert!(EditCommand::parse(&mut conflicting_args.iter()).is_err());
+            }
         }
     }
 }

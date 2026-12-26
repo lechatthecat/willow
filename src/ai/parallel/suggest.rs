@@ -57,6 +57,7 @@ pub struct Candidate {
 #[derive(Serialize)]
 pub struct Suggestions {
     pub schema: &'static str,
+    pub candidate_identity: &'static str,
     pub guidance: &'static str,
     pub compiler: String,
     pub configuration: String,
@@ -240,6 +241,31 @@ fn selected_bodies<'a>(
     functions
 }
 
+fn module_identity(path: &str, snapshot: &Snapshot, inputs: &Inputs) -> Result<String> {
+    if let Ok(relative) = std::path::Path::new(path).strip_prefix(&snapshot.workspace) {
+        return Ok(format!(
+            "workspace:{}",
+            relative.to_string_lossy().replace('\\', "/")
+        ));
+    }
+    inputs
+        .module_identities
+        .get(path)
+        .map(|id| format!("module:{id}"))
+        .context("missing logical identity for external module")
+}
+
+fn candidate_identity(snapshot: &Snapshot, inputs: &Inputs) -> Result<String> {
+    // Preserve all content fingerprints, including equal logical module names.
+    let mut modules = snapshot
+        .sources
+        .iter()
+        .map(|(path, content)| Ok((module_identity(path, snapshot, inputs)?, content)))
+        .collect::<Result<Vec<_>>>()?;
+    modules.sort();
+    crate::ai::hash_serialized(&(snapshot.version, modules))
+}
+
 /// Each adjacent statement pair is considered once. No pair/subset enumeration.
 pub fn query(
     snapshot: &Snapshot,
@@ -250,12 +276,15 @@ pub fn query(
         inputs.revision == snapshot.revision,
         "stale suggestion inputs"
     );
+    let identity = candidate_identity(snapshot, inputs)?;
     let mut candidates = Vec::new();
     let mut complete = true;
     let mut work = inputs.work.clone();
     let names = &inputs.names;
     let functions = selected_bodies(inputs, selected);
     for (function, body) in functions {
+        let module = module_identity(&body.location.path, snapshot, inputs)?;
+        let body_identity = crate::ai::hash_serialized(&(&identity, module, body.location.start))?;
         complete &= !body.exhausted;
         let region_footprints: Vec<_> = body
             .operations
@@ -372,8 +401,8 @@ pub fn query(
             let (estimated_work, profitability) = estimate_pair(inputs, function, pair);
             candidates.push(Candidate {
                 id: crate::ai::hash(format!(
-                    "{}:{function}:{}:{}",
-                    snapshot.revision, left.expression.start, right.expression.end
+                    "{body_identity}:calls:{}:{}",
+                    left.expression.start, right.expression.end
                 )),
                 function: function.clone(),
                 selector: names
@@ -400,7 +429,7 @@ pub fn query(
         }
         for site in &body.maps {
             candidates.push(map_candidate(
-                snapshot,
+                &body_identity,
                 inputs,
                 function,
                 body,
@@ -422,6 +451,7 @@ pub fn query(
     let total = candidates.len();
     Ok(Suggestions {
         schema: "willow.suggest.parallel.v1",
+        candidate_identity: "project-relative-content-v1",
         guidance: SUGGEST_PARALLEL_GUIDANCE,
         compiler: snapshot.compiler.clone(),
         configuration: snapshot.compatibility.clone(),
@@ -499,7 +529,7 @@ fn external_review(reasons: &mut Vec<Reason>, at: &Location) -> bool {
 }
 
 fn map_candidate(
-    snapshot: &Snapshot,
+    identity: &str,
     inputs: &Inputs,
     function: &str,
     body: &capture::Body,
@@ -534,8 +564,8 @@ fn map_candidate(
     }
     Candidate {
         id: crate::ai::hash(format!(
-            "{}:{function}:map:{}:{}",
-            snapshot.revision, site.declaration.start, site.loop_location.end
+            "{}:map:{}:{}",
+            identity, site.declaration.start, site.loop_location.end
         )),
         function: function.to_owned(),
         selector: selector.to_owned(),
@@ -593,6 +623,7 @@ struct PreparedFile {
     source: String,
     names: HashSet<String>,
     ordinal: usize,
+    task_suffixes: std::collections::HashMap<String, usize>,
     ranges: SourceRanges,
     map_alias: Option<String>,
 }
@@ -657,6 +688,7 @@ pub fn prepare_request(
                     source,
                     names,
                     ordinal: 0,
+                    task_suffixes: Default::default(),
                     ranges,
                     map_alias: None,
                 },
@@ -666,6 +698,7 @@ pub fn prepare_request(
             source,
             names,
             ordinal,
+            task_suffixes,
             ranges,
             map_alias,
         } = files
@@ -720,9 +753,15 @@ pub fn prepare_request(
             let mut starts = String::new();
             let mut joins = Vec::with_capacity(2);
             for (site, statement) in candidate.sites.into_iter().zip(&candidate.spans) {
+                let base = ranges.task_name(statement);
+                let suffix = task_suffixes.entry(base.clone()).or_default();
                 let name = loop {
-                    let name = format!("__willow_parallel_task_{}", *ordinal);
-                    *ordinal += 1;
+                    let name = if *suffix == 0 {
+                        base.clone()
+                    } else {
+                        format!("{base}_{suffix}")
+                    };
+                    *suffix += 1;
                     if names.insert(name.clone()) {
                         break name;
                     }
@@ -930,6 +969,26 @@ impl SourceRanges {
             end -= 1;
         }
         (start, end)
+    }
+    fn task_name(&self, statement: &Location) -> String {
+        use crate::lexer::token::TokenKind as K;
+        let start = self
+            .tokens
+            .partition_point(|t| t.span.start < statement.start);
+        if self.tokens.get(start).is_some_and(|t| t.kind == K::Let) {
+            let mut binding = start + 1;
+            if self.tokens.get(binding).is_some_and(|t| t.kind == K::Mut) {
+                binding += 1;
+            }
+            if let Some(crate::lexer::token::Token {
+                kind: K::Ident(name),
+                ..
+            }) = self.tokens.get(binding)
+            {
+                return format!("{name}_task");
+            }
+        }
+        "parallel_task".into()
     }
     fn call(
         &self,

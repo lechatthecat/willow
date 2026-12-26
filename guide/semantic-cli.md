@@ -282,3 +282,34 @@ A type parameter's selector is `module::owner::parameter`, for example
 the declaration; `--dry-run --diff` previews the edit. Same-named parameters of
 other owners don't change. Rename refuses names that would clash inside the
 owner. See the [type parameter example](../example/semantic_type_parameters.wi).
+
+### Portable parallel candidates and edit workspaces
+
+Parallel suggestion JSON includes `candidate_identity: "project-relative-content-v1"`.
+Candidate IDs use source content and project-relative module locations. External
+libraries use resolver-owned logical module and package identities, independent of
+their filesystem location. Copying a
+standalone file to another directory preserves its IDs. Transaction revisions
+remain workspace-specific: query the destination for its revision before preparing
+with the original candidate ID. Real source changes invalidate the revision.
+
+Keep the same workspace selector throughout the edit workflow:
+
+```sh
+willow suggest parallel main --source example/parallel_benefit.wi --all --format json
+willow suggest parallel --source example/parallel_benefit.wi --prepare <id> --revision <revision> --format json
+willow edit preview --source example/parallel_benefit.wi --transaction <transaction>
+willow edit validate --source example/parallel_benefit.wi --transaction <transaction>
+willow edit apply --source example/parallel_benefit.wi --transaction <transaction>
+
+# Only when an interrupted transaction requires recovery:
+willow edit recover --source example/parallel_benefit.wi --transaction <transaction>
+```
+
+Substitute the candidate, revision and transaction values returned by the preceding
+commands. For projects, use `--project-dir DIR` in place of `--source FILE`;
+manifest discovery selects the transaction workspace. The existing `--root DIR`
+option remains supported, but cannot be combined with either selector.
+Generated bindings use readable names such as `first_task`; numeric suffixes avoid
+existing names, while the join retains the original binding, such as
+`let first = first_task.join();`.
