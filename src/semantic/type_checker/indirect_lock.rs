@@ -144,7 +144,11 @@ impl TypeChecker {
             program,
             calls: &self.analysis_calls,
             types: &self.expr_types,
-            origins: inputs.values.iter().map(|v| (v.span, v.target)).collect(),
+            origins: inputs
+                .values
+                .iter()
+                .map(|v| ((v.creator, v.span), v.target))
+                .collect(),
             super_calls: inputs.super_calls.iter().copied().collect(),
             indirect: inputs.calls.iter().map(|c| c.span).collect(),
             local_target: &local_target,

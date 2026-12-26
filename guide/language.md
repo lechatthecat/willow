@@ -145,14 +145,18 @@ or inferred: a function call, `new`, an enum variant, a written enum or
 interface type, and an `implements` clause. A class or interface meets a bound
 by declaration (`implements`, inherited from a base class, or `extends`).
 Builtin scalars and `String` meet it when they have every method with the same
-signature; the prelude's `Comparable<T>` (`compare_to`) and `Display`
+signature, including parameter modes and method type parameters. Builtin methods
+do not declare type parameters, so they cannot satisfy an interface method that
+does. The prelude's `Comparable<T>` (`compare_to`) and `Display`
 (`to_string`) are met that way. A subclass meets `Comparable<Base>`, not
 `Comparable<Sub>`; call `max<Base>(...)` to compare as the base type.
 `Send` and `Sync` keep their inferred meaning as bounds. An unsatisfied bound
 is E0201, naming the interface and the missing methods.
 
-Each instantiation is compiled separately: a call through a bound is a static
-call on the concrete type, with no boxing. Effect contracts, read-only array
+Each instantiation is compiled separately: a call through a bound uses the
+concrete type's ordinary method dispatch, with no boxing introduced by the
+bound. Final methods are static calls; open class methods retain their virtual
+dispatch. Effect contracts, read-only array
 checks and `@verified` obligations are judged on each instance with its
 concrete methods. Effect and parallel queries on the generic template itself
 report the union over its instances.

@@ -5,7 +5,8 @@
 //! methods its bounds declare are callable on it, and once per concrete
 //! instantiation. Each use site's type arguments must satisfy every bound.
 //! Instances are monomorphized, so a call through a bound is an ordinary
-//! static call on the concrete type: nothing is boxed and no vtable is read.
+//! call on the concrete type: bounds introduce no boxing or interface vtable;
+//! open class methods retain their ordinary virtual dispatch.
 //!
 //! A class or interface satisfies a bound nominally (`implements`, an
 //! inherited `implements`, or `extends`). A builtin scalar or `String`
@@ -23,18 +24,42 @@ use crate::semantic::symbols::{InterfaceInfo, TypeParamBounds};
 pub(super) enum BoundMethod {
     /// The one bound (or a bound's super-interface) declaring the method,
     /// instantiated with the parameter as `Self`.
-    Found(Box<InterfaceInfo>),
+    Found(String, Box<crate::semantic::symbols::InterfaceMethodInfo>),
     /// Several distinct bounds declare the method.
     Ambiguous(Vec<String>),
     /// No bound declares it.
     Missing,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static BOUND_LOOKUP_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// Why a type argument does not satisfy one bound.
-struct Unsatisfied {
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Unsatisfied {
     /// Required methods the argument lacks (`fn compare_to(self, other: T) -> i64`).
     missing: Vec<String>,
     help: String,
+}
+
+/// The environment is part of an obligation: a parameter name alone is not
+/// evidence that two enclosing declarations make the same promise.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(super) struct BoundObligationKey {
+    argument: Type,
+    required: Type,
+    parameter_bounds: Vec<(String, Vec<Type>)>,
+    parameter_names: Vec<String>,
+    declared_type_params: Vec<String>,
+    self_interface: Option<Type>,
+    abstract_check: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BOUND_OBLIGATION_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn bound_head(ty: &Type) -> Option<(&str, &[Type])> {
@@ -200,8 +225,8 @@ impl TypeChecker {
         // (`<T: Titled + Named>` with `Titled extends Named`). Owners are
         // grouped by the declaration and its instantiated signature; only
         // distinct declarations make a call ambiguous.
-        let mut found: Option<InterfaceInfo> = None;
-        let mut origins: Vec<(Span, Vec<Type>, Type)> = Vec::new();
+        let mut found = None;
+        let mut origins = HashSet::new();
         let mut owners: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
         let mut stack: Vec<(String, Vec<Type>)> = bounds
@@ -216,27 +241,56 @@ impl TypeChecker {
             if !seen.insert((info.name.clone(), args.clone())) {
                 continue;
             }
+            #[cfg(test)]
+            BOUND_LOOKUP_WORK.with(|work| {
+                let (nodes, signatures) = work.get();
+                work.set((nodes + 1, signatures));
+            });
             if info.methods.get(method).is_some_and(|m| !m.is_static) {
-                let instantiated = Self::instantiate_interface(info, &args, &receiver);
-                let Some(declared) = instantiated.methods.get(method) else {
-                    continue;
-                };
+                #[cfg(test)]
+                BOUND_LOOKUP_WORK.with(|work| {
+                    let (nodes, signatures) = work.get();
+                    work.set((nodes, signatures + 1));
+                });
+                let mut bindings: HashMap<String, Type> = info
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
+                bindings.insert("Self".to_string(), receiver.clone());
+                let declared = Self::substitute_interface_method(&info.methods[method], &bindings);
                 let origin = (
                     declared.declaration_span,
                     declared.params.clone(),
                     declared.return_type.clone(),
+                    declared
+                        .param_infos
+                        .iter()
+                        .map(|p| {
+                            (
+                                match p.mode {
+                                    ParamMode::Value => 0u8,
+                                    ParamMode::Reference { mutable: false, .. } => 1,
+                                    ParamMode::Reference { mutable: true, .. } => 2,
+                                },
+                                p.sending,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    declared.type_params.clone(),
+                    declared.bounds.clone(),
                 );
-                if origins.contains(&origin) {
+                if !origins.insert(origin) {
                     continue;
                 }
-                origins.push(origin);
                 owners.push(if args.is_empty() {
                     info.name.clone()
                 } else {
                     self.diagnostic_type_name(&Type::Generic(info.name.clone(), args.clone()))
                 });
                 if found.is_none() {
-                    found = Some(instantiated);
+                    found = Some((info.name.clone(), declared));
                 }
                 continue;
             }
@@ -247,7 +301,7 @@ impl TypeChecker {
         }
         match found {
             _ if owners.len() > 1 => BoundMethod::Ambiguous(owners),
-            Some(info) => BoundMethod::Found(Box::new(info)),
+            Some((owner, method)) => BoundMethod::Found(owner, Box::new(method)),
             None => BoundMethod::Missing,
         }
     }
@@ -383,7 +437,47 @@ impl TypeChecker {
     }
 
     /// `None` when `argument` satisfies `required`; otherwise what is missing.
-    fn bound_unsatisfied(&self, argument: &Type, required: &Type) -> Option<Unsatisfied> {
+    fn bound_unsatisfied(&mut self, argument: &Type, required: &Type) -> Option<Unsatisfied> {
+        let (name, _) = bound_head(required)?;
+        let info = self.symbols.lookup_interface(name)?;
+        // Marker evidence can change with field/capture analysis inside a body.
+        // Its existing structural walk owns that lifecycle, not this memo.
+        if Self::is_marker(info) || !self.invalid_type_names.borrow().is_empty() {
+            return self.bound_unsatisfied_uncached(argument, required);
+        }
+        self.ensure_bound_obligation_scope();
+        let mut parameter_bounds: Vec<_> = self
+            .generics
+            .parameter_bounds
+            .iter()
+            .map(|(name, bounds)| (name.clone(), bounds.clone()))
+            .collect();
+        parameter_bounds.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut parameter_names: Vec<_> = self.generics.parameter_names.iter().cloned().collect();
+        parameter_names.sort_unstable();
+        let mut declared_type_params: Vec<_> =
+            self.local.declared_type_params.iter().cloned().collect();
+        declared_type_params.sort_unstable();
+        let key = BoundObligationKey {
+            argument: argument.clone(),
+            required: required.clone(),
+            parameter_bounds,
+            parameter_names,
+            declared_type_params,
+            self_interface: self.local.self_interface.clone(),
+            abstract_check: self.generics.abstract_check,
+        };
+        if let Some(result) = self.bound_obligations.get(&key) {
+            return result.clone();
+        }
+        let result = self.bound_unsatisfied_uncached(argument, required);
+        self.bound_obligations.insert(key, result.clone());
+        result
+    }
+
+    fn bound_unsatisfied_uncached(&self, argument: &Type, required: &Type) -> Option<Unsatisfied> {
+        #[cfg(test)]
+        BOUND_OBLIGATION_WORK.with(|work| work.set(work.get() + 1));
         let (name, args) = bound_head(required)?;
         let info = self.symbols.lookup_interface(name)?;
         let required_name = self.diagnostic_type_name(required);
@@ -436,8 +530,8 @@ impl TypeChecker {
                 ),
             });
         }
-        let instantiated = Self::instantiate_interface(info, args, argument);
         if is_builtin_value_type(argument) {
+            let instantiated = Self::instantiate_interface(info, args, argument);
             let missing = self.builtin_missing_methods(argument, &instantiated);
             return (!missing.is_empty()).then(|| Unsatisfied {
                 missing,
@@ -449,6 +543,7 @@ impl TypeChecker {
         if self.is_subtype(argument, required) {
             return None;
         }
+        let instantiated = Self::instantiate_interface(info, args, argument);
         let missing = instantiated
             .method_order
             .iter()
@@ -487,6 +582,7 @@ impl TypeChecker {
                 .iter()
                 .all(|param| matches!(param.mode, ParamMode::Value));
             let provided = !required.is_static
+                && required.type_params.is_empty()
                 && by_value
                 && match MethodName::classify(name).lookup::<String>(argument) {
                     Lookup::Intrinsic(sig) => {

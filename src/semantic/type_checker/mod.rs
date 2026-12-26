@@ -197,6 +197,8 @@ pub struct TypeChecker {
     pub(crate) generics: generics::Generics,
     // Declaration-epoch caches: cleared before registering each program.
     marker_roots: Option<send_sync::MarkerRoots>,
+    bound_obligations: ObservedMap<bounds::BoundObligationKey, Option<bounds::Unsatisfied>>,
+    bound_obligation_scope: Option<(Option<u64>, u64)>,
     marker_contracts: ObservedMap<String, Option<send_sync::Marker>>,
     marker_contract_proven: ObservedSet<(Type, send_sync::Marker)>,
 
@@ -417,6 +419,20 @@ impl TypeChecker {
         Self::with_journal(&precheck_journal::JournalContext::default())
     }
 
+    /// Proof dependencies are shared only within one producer capture. Returning
+    /// from a nested producer also starts an empty memo, so its dependencies
+    /// cannot silently substitute for reads of the enclosing producer.
+    pub(super) fn ensure_bound_obligation_scope(&mut self) {
+        let scope = Some((
+            self.symbols.journal.active_capture_id(),
+            self.symbols.declaration_revision,
+        ));
+        if self.bound_obligation_scope != scope {
+            self.bound_obligations.clear();
+            self.bound_obligation_scope = scope;
+        }
+    }
+
     fn with_journal(journal: &precheck_journal::JournalContext) -> Self {
         crate::query_stats::add(crate::query_stats::Counter::TypeChecker, 1);
         let mut symbols = SymbolTable::default();
@@ -483,6 +499,8 @@ impl TypeChecker {
             proofs: Default::default(),
             generics: generics::Generics::new(&journal),
             marker_roots: None,
+            bound_obligations: ObservedMap::new("resolution.bound_obligations", &journal),
+            bound_obligation_scope: None,
             marker_contracts: ObservedMap::new("resolution.marker_contracts", &journal),
             marker_contract_proven: ObservedSet::new("resolution.marker_contract_proven", &journal),
             resolution,

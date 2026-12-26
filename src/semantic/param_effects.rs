@@ -264,7 +264,9 @@ pub(crate) struct Inputs<'a> {
     /// Checked expression types: arguments of a non-function type carry no
     /// callable value.
     pub types: &'a IdMap<ExprId, Type>,
-    pub origins: HashMap<Span, Option<FunctionId>>,
+    /// Source spans are shared by monomorphized copies; the creator selects
+    /// the checked callable identity belonging to this concrete body.
+    pub origins: HashMap<(Option<FunctionId>, Span), Option<FunctionId>>,
     pub super_calls: HashMap<Span, FunctionId>,
     /// Spans of recorded indirect calls, including callback arguments handed
     /// to callees without a Willow body.
@@ -505,7 +507,7 @@ fn expr_value<'p>(
             .or_else(|| {
                 inputs
                     .origins
-                    .get(&e.span())
+                    .get(&(Some(frame.body.id), e.span()))
                     .copied()
                     .flatten()
                     .map(Operand::Known)
@@ -582,7 +584,7 @@ fn expr_value<'p>(
             Some(args) => call_value(inputs, tables, names, frame, e, args),
             None => inputs
                 .origins
-                .get(&e.span())
+                .get(&(Some(frame.body.id), e.span()))
                 .copied()
                 .flatten()
                 .map_or(Operand::Unknown, Operand::Known),
@@ -735,7 +737,11 @@ fn capture_root<'p>(
                 // A lambda without a callable identity has no graph node; its
                 // calls belong to the enclosing body in the call graph and stay
                 // uncovered here, which keeps them on the conservative path.
-                let Some(Some(lambda)) = inputs.origins.get(&l.span).copied() else {
+                let Some(Some(lambda)) = inputs
+                    .origins
+                    .get(&(Some(frames.last().expect("frame").body.id), l.span))
+                    .copied()
+                else {
                     continue;
                 };
                 let mut scope = vec![lambda];
@@ -771,7 +777,13 @@ fn capture_root<'p>(
             AstEvent::ExitExpr(e) => {
                 let value = match &e.kind {
                     ExprKind::Lambda { data: l } => {
-                        match inputs.origins.get(&e.span()).copied().flatten() {
+                        match frames.len().checked_sub(2).and_then(|parent| {
+                            inputs
+                                .origins
+                                .get(&(Some(frames[parent].body.id), e.span()))
+                                .copied()
+                                .flatten()
+                        }) {
                             Some(lambda)
                                 if frames.len() > 1
                                     && frames.last().expect("frame").body.id == lambda =>
@@ -2290,6 +2302,73 @@ pub(crate) struct Judgment {
 #[cfg(test)]
 mod capture_index_tests {
     use super::*;
+
+    #[test]
+    fn cloned_lambda_origins_preserve_owner_identity_and_linear_capture() {
+        let tokens = crate::lexer::Lexer::new(
+            "fn template() { let f = |x: i64| { let g = |y: i64| x + y; return g(x); }; }",
+        )
+        .tokenize()
+        .unwrap();
+        let (template, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let Item::Function(function) = &template.items[0] else {
+            panic!()
+        };
+        let spans: Vec<_> = AstWalk::new(AstEvent::Block(&function.body))
+            .filter_map(|event| match event {
+                AstEvent::Lambda(lambda) => Some(lambda.span),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(spans.len(), 2);
+        for count in [1, 8, 32] {
+            for reverse in [false, true] {
+                let mut program = template.clone();
+                program.items.clear();
+                let mut origins = HashMap::new();
+                let mut expected = HashSet::new();
+                for i in 0..count {
+                    let mut copy = function.clone();
+                    copy.name = format!("instance_{i}");
+                    let owner = FunctionId::free_from_source_name(&copy.name);
+                    let outer = FunctionId::lambda(BodyId::fresh());
+                    let inner = FunctionId::lambda(BodyId::fresh());
+                    origins.insert((Some(owner), spans[0]), Some(outer));
+                    origins.insert((Some(outer), spans[1]), Some(inner));
+                    expected.extend([owner, outer, inner]);
+                    program.items.push(Item::Function(copy));
+                }
+                if reverse {
+                    program.items.reverse();
+                }
+                let calls = IdMap::default();
+                let types = IdMap::default();
+                let hierarchy = ClassHierarchy::default();
+                let inputs = Inputs {
+                    program: &program,
+                    calls: &calls,
+                    types: &types,
+                    origins,
+                    super_calls: HashMap::new(),
+                    indirect: HashSet::new(),
+                    local_target: &|id| id,
+                    hierarchy: &hierarchy,
+                    foreign: &|_| None,
+                };
+                let (bodies, _) = capture(&inputs, &CallGraph::default());
+                assert_eq!(bodies.len(), count * 3);
+                assert_eq!(
+                    bodies.iter().map(|body| body.id).collect::<HashSet<_>>(),
+                    expected
+                );
+                assert_eq!(
+                    bodies.iter().map(|body| body.scope.len()).sum::<usize>(),
+                    count * 6
+                );
+            }
+        }
+    }
 
     #[test]
     fn relocated_body_comparison_preserves_callback_classification() {

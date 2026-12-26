@@ -434,6 +434,7 @@ impl TypeChecker {
             "resolution.imported_collection_targets" => {
                 self.imported_collection_targets.validate_key(key)
             }
+            "resolution.bound_obligations" => self.bound_obligations.validate_key(key),
             "resolution.marker_contracts" => self.marker_contracts.validate_key(key),
             "resolution.marker_contract_proven" => self.marker_contract_proven.validate_key(key),
             "array_methods" => {
@@ -515,6 +516,13 @@ impl TypeChecker {
             .expect("compiler source spans support artifact serialization");
         }
 
+        if key.field == "resolution.bound_obligations" {
+            return if raw {
+                self.bound_obligations.output_value(key)
+            } else {
+                self.bound_obligations.read_value(key)
+            };
+        }
         if key.field == "resolution.marker_contracts" {
             return if raw {
                 self.marker_contracts.output_value(key)
@@ -739,6 +747,13 @@ impl TypeChecker {
         }
     }
     fn precheck_apply(&mut self, key: &Key, value: Value) -> anyhow::Result<()> {
+        if key.field == "resolution.bound_obligations" {
+            // Memo entries belong to the original semantic producer. Replayed
+            // outputs must not install its proofs in the current producer.
+            self.bound_obligations.clear();
+            self.bound_obligation_scope = None;
+            return Ok(());
+        }
         if key.field == "resolution.marker_contracts" {
             return self.marker_contracts.restore_value(key, value);
         }
@@ -1232,6 +1247,48 @@ impl TypeChecker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bound_obligation_memo_tracks_producers_mutations_and_replay() {
+        let mut checker = TypeChecker::new();
+        let key: bounds::BoundObligationKey = serde_json::from_value(serde_json::json!({
+            "argument": Type::<String>::I64,
+            "required": Type::<String>::Named("Contract".into()),
+            "parameter_bounds": [], "parameter_names": [], "declared_type_params": [],
+            "self_interface": null, "abstract_check": false
+        }))
+        .expect("obligation key fixture");
+        let outer = checker.symbols.journal.begin();
+        checker.ensure_bound_obligation_scope();
+        checker.bound_obligations.insert(key.clone(), None);
+        checker.ensure_bound_obligation_scope();
+        assert!(checker.bound_obligations.contains_key(&key));
+        let inner = checker.symbols.journal.begin();
+        checker.ensure_bound_obligation_scope();
+        assert!(!checker.bound_obligations.contains_key(&key));
+        checker.bound_obligations.insert(key.clone(), None);
+        inner.finish();
+        checker.ensure_bound_obligation_scope();
+        assert!(!checker.bound_obligations.contains_key(&key));
+        checker.bound_obligations.insert(key.clone(), None);
+        // Every declaration mutation passes this boundary, including direct
+        // mutable map access as well as define_class/define_interface.
+        let _ = std::ops::DerefMut::deref_mut(&mut checker.symbols);
+        checker.ensure_bound_obligation_scope();
+        assert!(!checker.bound_obligations.contains_key(&key));
+        checker.bound_obligations.insert(key.clone(), None);
+        checker
+            .precheck_apply(
+                &Key::new(
+                    "resolution.bound_obligations",
+                    Some(serde_json::to_value(&key).unwrap()),
+                ),
+                serde_json::json!([true, null]),
+            )
+            .unwrap();
+        assert!(!checker.bound_obligations.contains_key(&key));
+        outer.finish();
+    }
 
     #[test]
     fn constant_collision_reuses_present_function_and_relocates_diagnostics() {

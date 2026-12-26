@@ -675,3 +675,65 @@ fn main() {
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout), "5\nb\n");
 }
+
+#[test]
+fn cloned_default_lambdas_keep_concrete_values_and_effects_in_both_orders() {
+    let declarations = r#"
+interface Source {
+    fn get(self) -> i64;
+    fn convert<U>(self, f: fn(i64) -> U) -> U {
+        let nested = |x: i64| f(x);
+        return nested(self.get());
+    }
+}
+class A implements Source { pub fn get(self) -> i64 { return 1; } }
+class B implements Source { pub fn get(self) -> i64 { return 2; } }
+fn label<S: Source>(s: S) -> String {
+    return s.convert(|x| { let inner = |n: i64| "v" + n.to_string(); return inner(x); });
+}
+@effects(no_io)
+fn quiet<S: Source>(s: S) -> String { return label(s); }
+"#;
+    for (first, second, expected) in [("A", "B", "v1\nv2\n"), ("B", "A", "v2\nv1\n")] {
+        let main = format!(
+            "fn main() {{ println(quiet(new {first}())); println(quiet(new {second}())); }}"
+        );
+        runs(&format!("{declarations}\n{main}"), expected);
+        let noisy = declarations.replace("return 2;", "println(2); return 2;");
+        check_fails_with(
+            "cloned_default_lambda_effects",
+            &format!("{noisy}\n{main}"),
+            &["E2610", "B::get"],
+        );
+    }
+}
+
+#[test]
+fn concrete_callback_targets_keep_effects_in_both_instance_orders() {
+    let declarations = r#"
+class A { pub value: i64; }
+class B { pub value: i64; }
+class Slot<T> {
+    pub value: T;
+    pub fn apply<U>(self, f: fn(T) -> U) -> U { return f(self.value); }
+}
+fn first(a: A) -> i64 { return a.value; }
+fn second(b: B) -> i64 { println("side"); return b.value; }
+@effects(no_io)
+fn quiet() -> i64 { return new Slot(new A(11)).apply(first); }
+fn loud() -> i64 { return new Slot(new B(22)).apply(second); }
+"#;
+    for (calls, expected) in [
+        ("println(quiet()); println(loud());", "11\nside\n22\n"),
+        ("println(loud()); println(quiet());", "side\n22\n11\n"),
+    ] {
+        let main = format!("fn main() {{ {calls} }}");
+        runs(&format!("{declarations}\n{main}"), expected);
+        let rejected = declarations.replace("fn loud()", "@effects(no_io) fn loud()");
+        check_fails_with(
+            "concrete_callback_effects",
+            &format!("{rejected}\n{main}"),
+            &["E2610", "second"],
+        );
+    }
+}

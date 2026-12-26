@@ -226,59 +226,57 @@ impl TypeChecker {
         let methods = iface
             .methods
             .iter()
-            .map(|(k, m)| {
-                (
-                    k.clone(),
-                    InterfaceMethodInfo {
-                        effect_contracts: m.effect_contracts.clone(),
-                        name: m.name.clone(),
-                        params: m
-                            .params
-                            .iter()
-                            .map(|t| crate::semantic::symbols::substitute_type(t, &param_map))
-                            .collect(),
-                        // Substituting type arguments never changes how a
-                        // parameter is PASSED, so the modes carry through.
-                        param_infos: m
-                            .param_infos
-                            .iter()
-                            .map(|p| ParamInfo {
-                                ty: crate::semantic::symbols::substitute_type(&p.ty, &param_map),
-                                mode: p.mode.clone(),
-                                sending: p.sending,
-                                span: p.span,
-                                type_span: p.type_span,
-                            })
-                            .collect(),
-                        is_static: m.is_static,
-                        return_type: crate::semantic::symbols::substitute_type(
-                            &m.return_type,
-                            &param_map,
-                        ),
-                        declaration_span: m.declaration_span,
-                        type_params: m.type_params.clone(),
-                        bounds: m
-                            .bounds
-                            .iter()
-                            .map(|(parameter, bounds)| {
-                                (
-                                    parameter.clone(),
-                                    bounds
-                                        .iter()
-                                        .map(|t| {
-                                            crate::semantic::symbols::substitute_type(t, &param_map)
-                                        })
-                                        .collect(),
-                                )
-                            })
-                            .collect(),
-                    },
-                )
-            })
+            .map(|(k, m)| (k.clone(), Self::substitute_interface_method(m, &param_map)))
             .collect();
         InterfaceInfo {
             methods,
             ..iface.clone()
+        }
+    }
+
+    /// Substitute one interface method for both interface and bound calls.
+    pub(super) fn substitute_interface_method(
+        m: &InterfaceMethodInfo,
+        param_map: &HashMap<String, Type>,
+    ) -> InterfaceMethodInfo {
+        InterfaceMethodInfo {
+            effect_contracts: m.effect_contracts.clone(),
+            name: m.name.clone(),
+            params: m
+                .params
+                .iter()
+                .map(|t| crate::semantic::symbols::substitute_type(t, param_map))
+                .collect(),
+            // Substituting type arguments never changes how a
+            // parameter is PASSED, so the modes carry through.
+            param_infos: m
+                .param_infos
+                .iter()
+                .map(|p| ParamInfo {
+                    ty: crate::semantic::symbols::substitute_type(&p.ty, param_map),
+                    mode: p.mode.clone(),
+                    sending: p.sending,
+                    span: p.span,
+                    type_span: p.type_span,
+                })
+                .collect(),
+            is_static: m.is_static,
+            return_type: crate::semantic::symbols::substitute_type(&m.return_type, param_map),
+            declaration_span: m.declaration_span,
+            type_params: m.type_params.clone(),
+            bounds: m
+                .bounds
+                .iter()
+                .map(|(parameter, bounds)| {
+                    (
+                        parameter.clone(),
+                        bounds
+                            .iter()
+                            .map(|t| crate::semantic::symbols::substitute_type(t, param_map))
+                            .collect(),
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -909,7 +907,7 @@ impl TypeChecker {
         args: &[CallArg],
         span: Span,
     ) -> Type {
-        let (method_name, type_args) = method;
+        let (method_name, _) = method;
         let Some(m) = iface.methods.get(method_name) else {
             let mut diag = Diagnostic::new(
                 Severity::Error,
@@ -930,6 +928,19 @@ impl TypeChecker {
             return Type::Void;
         };
 
+        self.resolve_declared_interface_method(&iface.name, m, call, method, args, span)
+    }
+
+    pub(super) fn resolve_declared_interface_method(
+        &mut self,
+        owner: &str,
+        m: &InterfaceMethodInfo,
+        call: ExprId,
+        method: (&str, &[Type]),
+        args: &[CallArg],
+        span: Span,
+    ) -> Type {
+        let (method_name, type_args) = method;
         self.record_typed_method_use(
             method_name,
             "method",
@@ -946,7 +957,7 @@ impl TypeChecker {
                 return Self::error_type();
             }
             return self.check_generic_interface_method_call(GenericMethodCall {
-                owner: &iface.name,
+                owner,
                 method: method_name,
                 type_params: &m.type_params,
                 bounds: &m.bounds,

@@ -336,6 +336,8 @@ impl TypeChecker {
             }
         }
 
+        self.bound_obligations.clear();
+        self.bound_obligation_scope = None;
         self.marker_contracts.clear();
         self.marker_contract_proven.clear();
         self.register_std_imports(&program.imports);
@@ -2777,13 +2779,14 @@ impl TypeChecker {
             && self.generics.parameter_names.contains(name)
         {
             match self.bounded_parameter_method(name, m.method.as_str()) {
-                super::bounds::BoundMethod::Found(interface) => {
+                super::bounds::BoundMethod::Found(owner, method) => {
                     // A bound's method, with the parameter as `Self`. The
                     // reference names the interface declaration, so refs and
                     // rename of the interface method reach this call; each
                     // instance resolves the concrete method statically.
-                    return self.resolve_interface_method(
-                        &interface,
+                    return self.resolve_declared_interface_method(
+                        &owner,
+                        &method,
                         m.id,
                         (m.method.as_str(), &m.type_args),
                         &m.args,

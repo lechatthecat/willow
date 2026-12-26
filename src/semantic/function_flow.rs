@@ -65,14 +65,14 @@ struct Builder<'a> {
     roots: Vec<FunctionId>,
     solver: Solver,
     exprs: IdMap<ExprId, usize>,
-    origins: HashMap<Span, Option<FunctionId>>,
-    calls: HashMap<Span, usize>,
+    origins: HashMap<(Option<FunctionId>, Span), Option<FunctionId>>,
+    calls: HashMap<(FunctionId, Span), usize>,
     fields: HashMap<String, usize>,
     memberwise: HashMap<Span, std::sync::Arc<[usize]>>,
     classes: HashSet<String>,
     open_methods: HashSet<FunctionId>,
     storage_escape: bool,
-    forwarded: HashMap<Span, usize>,
+    forwarded: HashMap<(FunctionId, Span), usize>,
     types: &'a IdMap<ExprId, Type>,
     resolved: &'a IdMap<ExprId, Option<FunctionId>>,
     builtin_calls: &'a BuiltinCalls,
@@ -92,7 +92,11 @@ impl Builder<'_> {
         retained: Option<(&EffectQueries, UnitId)>,
     ) {
         let b = self;
-        b.origins = inputs.values.iter().map(|v| (v.span, v.target)).collect();
+        b.origins = inputs
+            .values
+            .iter()
+            .map(|v| ((v.creator, v.span), v.target))
+            .collect();
         b.super_calls = inputs.super_calls.iter().copied().collect();
         for (span, names) in &inputs.memberwise {
             let fields: std::sync::Arc<[usize]> = names.iter().map(|name| b.field(name)).collect();
@@ -369,7 +373,11 @@ impl Builder<'_> {
                 }
                 AstEvent::Expr(e) => {
                     let node = self.expr(e);
-                    if let Some(target) = self.origins.get(&e.span()).copied() {
+                    if let Some(target) = self
+                        .origins
+                        .get(&(owners.last().copied(), e.span()))
+                        .copied()
+                    {
                         if let Some(target) = target {
                             self.solver.target(node, target, 0);
                         } else {
@@ -404,7 +412,10 @@ impl Builder<'_> {
                     {
                         if let Some(source) = env.get(name) {
                             self.solver.edge(source, node);
-                        } else if !self.origins.contains_key(&e.span()) {
+                        } else if !self
+                            .origins
+                            .contains_key(&(owners.last().copied(), e.span()))
+                        {
                             self.solver.unknown(node, UNRESOLVED);
                         }
                     }
@@ -413,7 +424,7 @@ impl Builder<'_> {
                     walk.skip_children();
                     let id = self
                         .origins
-                        .get(&l.span)
+                        .get(&(owners.last().copied(), l.span))
                         .copied()
                         .flatten()
                         .unwrap_or_else(|| {
@@ -540,30 +551,39 @@ impl Builder<'_> {
                             ..
                         } => {
                             if let Some(callee) = env.get(&c.callee) {
-                                self.calls.insert(e.span(), callee);
+                                self.calls.insert(
+                                    (*owners.last().expect("call owner"), e.span()),
+                                    callee,
+                                );
                                 for arg in &c.args {
                                     let node = self.expr(&arg.expr);
-                                    self.calls.insert(arg.span, node);
-                                    self.forwarded.insert(arg.span, callee);
+                                    self.calls.insert(
+                                        (*owners.last().expect("call owner"), arg.span),
+                                        node,
+                                    );
+                                    self.forwarded.insert(
+                                        (*owners.last().expect("call owner"), arg.span),
+                                        callee,
+                                    );
                                 }
                                 let args = c.args.iter().map(|a| self.expr(&a.expr)).collect();
                                 self.solver.call(callee, args, out);
                             } else {
-                                self.invoke(e, &c.args, out);
+                                self.invoke(e, &c.args, out, *owners.last().expect("call owner"));
                             }
                         }
                         Expr {
                             kind: ExprKind::MethodCall { data: c },
                             ..
-                        } => self.invoke(e, &c.args, out),
+                        } => self.invoke(e, &c.args, out, *owners.last().expect("call owner")),
                         Expr {
                             kind: ExprKind::StaticCall { data: c },
                             ..
-                        } => self.invoke(e, &c.args, out),
+                        } => self.invoke(e, &c.args, out, *owners.last().expect("call owner")),
                         Expr {
                             kind: ExprKind::New { data: c },
                             ..
-                        } => self.invoke(e, &c.args, out),
+                        } => self.invoke(e, &c.args, out, *owners.last().expect("call owner")),
                         Expr {
                             kind: ExprKind::Var { .. },
                             ..
@@ -618,7 +638,7 @@ impl Builder<'_> {
                 if !self.invoke_target(target, &s.args, out, s.span) {
                     // An external constructor can populate inherited storage.
                     self.storage_escape = true;
-                    self.external_arguments(&s.args, out);
+                    self.external_arguments(&s.args, out, owner);
                 }
             }
             Stmt::Assign(s) => {
@@ -748,16 +768,16 @@ impl Builder<'_> {
         true
     }
 
-    fn external_arguments(&mut self, args: &[CallArg], out: usize) {
+    fn external_arguments(&mut self, args: &[CallArg], out: usize, owner: FunctionId) {
         let nodes: Vec<_> = args.iter().map(|arg| self.expr(&arg.expr)).collect();
         self.solver.external_call(&nodes, out);
         // Builtins may invoke callbacks synchronously at these recorded sites.
         for (arg, node) in args.iter().zip(nodes) {
-            self.calls.insert(arg.span, node);
+            self.calls.insert((owner, arg.span), node);
         }
     }
 
-    fn invoke(&mut self, e: &Expr, args: &[CallArg], out: usize) {
+    fn invoke(&mut self, e: &Expr, args: &[CallArg], out: usize, owner: FunctionId) {
         let summarized = match e {
             Expr {
                 kind: ExprKind::MethodCall { data: call },
@@ -805,7 +825,7 @@ impl Builder<'_> {
                     .get(&call.object.id())
                     .is_some_and(|ty| self.storage_type(ty));
             }
-            self.external_arguments(args, out);
+            self.external_arguments(args, out, owner);
         }
     }
 }
@@ -896,11 +916,14 @@ pub(crate) fn resolve(
     let foreign = b.solver.foreign_nodes();
     let mut cross_owner = false;
     for call in &mut inputs.calls {
-        cross_owner |= [b.forwarded.get(&call.span), b.calls.get(&call.span)]
-            .into_iter()
-            .flatten()
-            .any(|&node| foreign[node]);
-        if let Some(&callee) = b.forwarded.get(&call.span) {
+        cross_owner |= [
+            b.forwarded.get(&(call.caller, call.span)),
+            b.calls.get(&(call.caller, call.span)),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|&node| foreign[node]);
+        if let Some(&callee) = b.forwarded.get(&(call.caller, call.span)) {
             let node = &b.solver.nodes[callee];
             if node.unknown == 0
                 && !node.targets.is_empty()
@@ -914,7 +937,10 @@ pub(crate) fn resolve(
                 continue;
             }
         }
-        let node = b.calls.get(&call.span).and_then(|&n| b.solver.nodes.get(n));
+        let node = b
+            .calls
+            .get(&(call.caller, call.span))
+            .and_then(|&n| b.solver.nodes.get(n));
         let reasons = node.map_or(UNRESOLVED, |n| {
             n.unknown | if n.targets.is_empty() { UNRESOLVED } else { 0 }
         });

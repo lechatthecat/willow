@@ -512,6 +512,8 @@ pub(crate) type InstanceSignatures =
 /// registration uses copy-on-write only when a declaration actually mutates.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SymbolTable {
+    #[serde(skip)]
+    pub(crate) declaration_revision: u64,
     // Sparse specializations of previously dormant imported templates.
     // Immutable module tables stay shared between checking revisions.
     #[serde(skip)]
@@ -540,6 +542,10 @@ impl std::ops::Deref for SymbolTable {
 
 impl std::ops::DerefMut for SymbolTable {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.declaration_revision = self
+            .declaration_revision
+            .checked_add(1)
+            .expect("declaration revisions exhausted");
         self.precheck_values = Default::default();
         self.bare_enum_names = Default::default();
         self.method_owners = Default::default();
@@ -710,6 +716,7 @@ impl SymbolTable {
     /// declarations is O(1), regardless of the number of registered symbols.
     pub(crate) fn fork_body_scope(&self) -> Self {
         Self {
+            declaration_revision: self.declaration_revision,
             instances: self.instances.clone(),
             reads: self.reads.clone(),
             journal: self.journal.clone(),
@@ -735,6 +742,10 @@ impl SymbolTable {
         // pinning their fingerprint payloads and temporary read observations.
         self.precheck_values = Default::default();
         self.reads = Default::default();
+        self.declaration_revision = self
+            .declaration_revision
+            .checked_add(1)
+            .expect("declaration revisions exhausted");
         let own = Rc::make_mut(&mut self.declarations);
         own.functions.share_with(&common.functions);
         own.classes
@@ -751,6 +762,7 @@ impl SymbolTable {
     /// the `shared` modules, which the caller restores from its own copy.
     pub(crate) fn declaration_shell(&self, shared: &[ModuleId]) -> Self {
         Self {
+            declaration_revision: self.declaration_revision,
             instances: None,
             reads: Default::default(),
             journal: Default::default(),

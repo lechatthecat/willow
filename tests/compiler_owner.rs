@@ -4875,6 +4875,42 @@ fn owner_verification_generic_source_phase_checks_template_and_reader() {
 }
 
 #[test]
+fn owner_bound_proofs_refresh_after_bound_and_conformance_edits() {
+    let project = Project::new();
+    for (bound, implementation, accepted) in [
+        ("Show", "Show", true),
+        ("Other", "Show", false),
+        ("Other", "Other", true),
+        ("Show", "Other", false),
+        ("Show", "Show", true),
+    ] {
+        fs::write(
+            project.0.join("main.wi"),
+            format!(
+                "interface Show {{ fn show(self) -> String; }}
+                 interface Other {{ fn show(self) -> String; }}
+                 class Item implements {implementation} {{
+                     pub fn show(self) -> String {{ return \"item\"; }}
+                 }}
+                 fn render<T: {bound}>(x: T) -> String {{ return x.show(); }}
+                 fn main() {{ println(render(new Item())); }}"
+            ),
+        )
+        .unwrap();
+        // Both a changed revision and its warm replay must match a cold check.
+        for _ in 0..2 {
+            let out = compare_revision(&project, &["check", "main.wi"]);
+            assert_eq!(out.status.success(), accepted, "{}", diagnostic_text(&out));
+            if !accepted {
+                let text = diagnostic_text(&out);
+                assert!(text.contains("E0201"), "{text}");
+                assert!(text.contains(bound), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
 fn owner_verification_disconnects_and_reactivates_source_contract_paths() {
     for (count, cycle) in [(256, false), (512, false), (64, true), (256, true)] {
         let project = Project::new();

@@ -72,6 +72,9 @@ struct JournalState {
     stack: Vec<(u64, Journal)>,
 }
 impl JournalContext {
+    pub(crate) fn active_capture_id(&self) -> Option<u64> {
+        self.0.as_ref().borrow().stack.last().map(|(id, _)| *id)
+    }
     pub(crate) fn is_active(&self) -> bool {
         !self.0.as_ref().borrow().stack.is_empty()
     }

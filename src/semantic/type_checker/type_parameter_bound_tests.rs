@@ -650,3 +650,253 @@ fn methods_declare_their_own_bounded_type_parameters() {
         assert!(errors.is_empty(), "{name}: {errors:#?}");
     }
 }
+
+#[test]
+fn builtin_monomorphic_method_cannot_satisfy_method_parameter_requirement() {
+    for argument in ["1", "\"text\""] {
+        assert_one(
+            "method parameter requirement",
+            &format!(
+                "interface GenericDisplay {{ fn to_string<U>(self) -> String; }}
+             fn require<T: GenericDisplay>(x: T) {{ }}
+             fn main() {{ require({argument}); }}"
+            ),
+            ErrorCode::E0201,
+            "does not implement",
+        );
+    }
+    assert_clean(
+        "monomorphic control",
+        "interface ConcreteDisplay { fn to_string(self) -> String; }
+        fn require<T: ConcreteDisplay>(x: T) { }
+        fn main() { require(1); require(\"text\"); }",
+    );
+}
+
+#[test]
+fn bound_method_origin_retains_substituted_method_bounds_in_both_orders() {
+    for bounds in [
+        "Factory<i64> + Factory<String>",
+        "Factory<String> + Factory<i64>",
+    ] {
+        assert_one(
+            "distinct method obligations",
+            &format!(
+                "interface Constraint<X> {{ fn check(self, x: X); }}
+             interface Factory<X> {{ fn make<U: Constraint<X>>(self) -> String; }}
+             fn invoke<T: {bounds}>(x: T) -> String {{ return x.make<i64>(); }}"
+            ),
+            ErrorCode::E0201,
+            "more than one bound",
+        );
+    }
+    assert_clean(
+        "identical method obligations",
+        "interface Factory<X> { fn make<U>(self) -> String; }
+        fn invoke<T: Factory<i64> + Factory<String>>(x: T) -> String { return x.make<i64>(); }",
+    );
+}
+
+#[test]
+fn bound_method_lookup_counts_reachable_nodes_and_selected_signatures() {
+    use super::bounds::{BOUND_LOOKUP_WORK, BoundMethod};
+    use crate::parser::ast::Type;
+    for n in [1usize, 8, 64] {
+        let mut source = String::new();
+        for i in 0..n {
+            source.push_str(&format!("interface Bound{i} {{ fn selected(self) -> i64;"));
+            for j in 0..n {
+                source.push_str(&format!("fn unrelated{j}(self) -> i64;"));
+            }
+            source.push_str("}\n");
+        }
+        let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
+        let (program, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty());
+        let mut checker = crate::semantic::TypeChecker::new();
+        checker.check_program(&program);
+        checker.generics.parameter_bounds.insert(
+            "T".into(),
+            (0..n).map(|i| Type::Named(format!("Bound{i}"))).collect(),
+        );
+        BOUND_LOOKUP_WORK.with(|work| work.set((0, 0)));
+        let result = checker.bounded_parameter_method("T", "selected");
+        assert!(if n == 1 {
+            matches!(result, BoundMethod::Found(..))
+        } else {
+            matches!(result, BoundMethod::Ambiguous(_))
+        });
+        // Unrelated method fanout does not multiply signature substitution.
+        assert_eq!(BOUND_LOOKUP_WORK.with(|work| work.get()), (n, n));
+        BOUND_LOOKUP_WORK.with(|work| work.set((0, 0)));
+        assert!(matches!(
+            checker.bounded_parameter_method("T", "absent"),
+            BoundMethod::Missing
+        ));
+        assert_eq!(BOUND_LOOKUP_WORK.with(|work| work.get()), (n, 0));
+    }
+}
+
+#[test]
+fn copied_interface_defaults_check_each_concrete_owner_in_both_orders() {
+    let shared = "fn render<T: Display>(x: T) -> String { return x.to_string(); }
+        interface Factory<X> {
+          fn identity<U>(self, x: U) -> U { return x; }
+          fn text(self, x: X) -> String { return render(x); }
+        }";
+    let good = "class Good implements Factory<i64> { }";
+    // Plain is declared by PRELUDE and has no to_string method.
+    let bad = "class Bad implements Factory<Plain> { }";
+    assert_clean("good default owner alone", &format!("{shared}\n{good}"));
+    for declarations in [
+        bad.to_string(),
+        format!("{good}\n{bad}"),
+        format!("{bad}\n{good}"),
+    ] {
+        let body = format!("{shared}\n{declarations}");
+        let errors = check_errors(&body);
+        assert!(
+            errors.iter().any(|d| d.code == ErrorCode::E0201
+                && d.message.contains("`Plain` does not implement `Display`")),
+            "{body}\n{errors:#?}"
+        );
+        assert!(
+            !errors.iter().any(|d| d.code == ErrorCode::E0350),
+            "{errors:#?}"
+        );
+    }
+}
+
+#[test]
+fn bound_method_lookup_depth_and_diamond_visit_each_identity_once() {
+    use super::bounds::{BOUND_LOOKUP_WORK, BoundMethod};
+    use crate::parser::ast::Type;
+    for n in [1usize, 8, 64] {
+        for diamond in [false, true] {
+            let mut source = "interface Root { fn selected(self) -> i64; }\n".to_string();
+            for i in 0..n {
+                let parent = if diamond || i == 0 {
+                    "Root".to_string()
+                } else {
+                    format!("Layer{}", i - 1)
+                };
+                source.push_str(&format!("interface Layer{i} extends {parent} {{ }}\n"));
+            }
+            let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
+            let (program, errors) = crate::parser::Parser::new(tokens).parse();
+            assert!(errors.is_empty());
+            let mut checker = crate::semantic::TypeChecker::new();
+            checker.check_program(&program);
+            let bounds = if diamond {
+                (0..n).map(|i| Type::Named(format!("Layer{i}"))).collect()
+            } else {
+                vec![Type::Named(format!("Layer{}", n - 1))]
+            };
+            checker.generics.parameter_bounds.insert("T".into(), bounds);
+            BOUND_LOOKUP_WORK.with(|work| work.set((0, 0)));
+            assert!(matches!(
+                checker.bounded_parameter_method("T", "selected"),
+                BoundMethod::Found(..)
+            ));
+            assert_eq!(BOUND_LOOKUP_WORK.with(|work| work.get()), (n + 1, 1));
+        }
+    }
+}
+
+#[test]
+fn repeated_bound_obligations_share_proofs_within_a_producer() {
+    use super::bounds::BOUND_OBLIGATION_WORK;
+    use crate::diagnostics::Span;
+    use crate::parser::ast::Type;
+    use std::collections::HashMap;
+    for n in [1usize, 8, 64] {
+        let mut source = "interface Root { }\n".to_string();
+        for i in 0..n {
+            let parent = if i == 0 {
+                "Root".to_string()
+            } else {
+                format!("Layer{}", i - 1)
+            };
+            source.push_str(&format!("interface Layer{i} extends {parent} {{ }}\n"));
+        }
+        source.push_str(&format!("class Value implements Layer{} {{ }}", n - 1));
+        let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
+        let (mut program, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty());
+        crate::desugar::DesugarPass::run(&mut program, &mut []);
+        let mut checker = crate::semantic::TypeChecker::new();
+        checker.check_program(&program);
+        checker.bound_obligations.clear();
+        let bounds = vec![("T".to_string(), vec![Type::Named("Root".into())])];
+        let bindings = HashMap::from([("T".to_string(), Type::Named("Value".into()))]);
+        BOUND_OBLIGATION_WORK.with(|work| work.set(0));
+        for _ in 0..n {
+            assert!(checker.check_type_argument_bounds("test", &bounds, &bindings, Span::dummy()));
+        }
+        assert_eq!(BOUND_OBLIGATION_WORK.with(|work| work.get()), 1);
+        assert_eq!(checker.bound_obligations.len(), 1);
+    }
+}
+
+#[test]
+fn bound_proof_cache_separates_producers_and_parameter_promises() {
+    use super::bounds::BOUND_OBLIGATION_WORK;
+    use crate::diagnostics::Span;
+    use crate::parser::ast::Type;
+    use std::collections::HashMap;
+    let mut checker = crate::semantic::TypeChecker::new();
+    crate::register_prelude(&mut checker).unwrap();
+    let bounds = vec![("T".to_string(), vec![Type::Named("Display".into())])];
+    let concrete = HashMap::from([("T".to_string(), Type::I64)]);
+    BOUND_OBLIGATION_WORK.with(|work| work.set(0));
+    for _ in 0..8 {
+        let capture = checker.symbols.journal.begin();
+        for _ in 0..8 {
+            assert!(checker.check_type_argument_bounds("test", &bounds, &concrete, Span::dummy()));
+        }
+        capture.finish();
+    }
+    assert_eq!(BOUND_OBLIGATION_WORK.with(|work| work.get()), 8);
+    assert_eq!(checker.bound_obligations.len(), 1);
+    checker.generics.parameter_names.insert("X".into());
+    let opaque = HashMap::from([("T".to_string(), Type::Named("X".into()))]);
+    assert!(!checker.check_type_argument_bounds("test", &bounds, &opaque, Span::dummy()));
+    checker
+        .generics
+        .parameter_bounds
+        .insert("X".into(), vec![Type::Named("Display".into())]);
+    assert!(checker.check_type_argument_bounds("test", &bounds, &opaque, Span::dummy()));
+}
+
+#[test]
+fn bound_proof_cache_separates_self_context_and_error_recovery() {
+    use crate::diagnostics::Span;
+    use crate::parser::ast::Type;
+    use std::collections::HashMap;
+    let mut checker = crate::semantic::TypeChecker::new();
+    crate::register_prelude(&mut checker).unwrap();
+    let _self_id = crate::semantic::ids::TypeId::local("Self");
+    let bounds = vec![("T".to_string(), vec![Type::Named("Display".into())])];
+    let receiver = HashMap::from([("T".to_string(), Type::Named("Self".into()))]);
+    checker.local.self_interface = Some(Type::Named("Display".into()));
+    assert!(checker.check_type_argument_bounds("test", &bounds, &receiver, Span::dummy()));
+    checker.local.self_interface = None;
+    assert!(!checker.check_type_argument_bounds("test", &bounds, &receiver, Span::dummy()));
+    checker
+        .invalid_type_names
+        .borrow_mut()
+        .insert("Self".into());
+    assert!(checker.check_type_argument_bounds("test", &bounds, &receiver, Span::dummy()));
+    checker.invalid_type_names.borrow_mut().clear();
+    assert!(!checker.check_type_argument_bounds("test", &bounds, &receiver, Span::dummy()));
+}
+
+#[test]
+fn parameterized_interface_extends_retains_its_existing_diagnostic() {
+    let errors = parse_errors("interface Base<X> { } interface Child extends Base<i64> { }");
+    assert!(
+        errors.iter().any(|error| error.severity == Severity::Error
+            && error.message.contains("generic interface")),
+        "{errors:#?}"
+    );
+}

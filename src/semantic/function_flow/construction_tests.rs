@@ -48,7 +48,7 @@ fn function_flow_storage_constraint_construction_is_linear() {
                             _ => None,
                         }
                     {
-                        origins.insert(e.span(), Some(id));
+                        origins.insert((Some(FunctionId::free("run")), e.span()), Some(id));
                         types.insert(e.id(), callback.clone());
                     }
                     if matches!(e, Expr { kind: ExprKind::Call { data: c },   .. } if c.callee == "replace")
