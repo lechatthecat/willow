@@ -171,6 +171,36 @@ pub unsafe fn willow_alloc_with_layout(
     unsafe { willow_gc_alloc_layout(layout_id, type_id as i64, payload_size, gc_ref_mask) }
 }
 
+/// Allocate native storage with only a required payload prefix zeroed.
+///
+/// # Safety
+/// The ordinary layout contract applies. Every tracing/finalization path must
+/// read only the initialized prefix until the caller initializes and publishes
+/// more bytes. The remaining capacity must never be read before initialization.
+pub(crate) unsafe fn alloc_with_zeroed_prefix(
+    kind: GcObjectKind,
+    type_id: u32,
+    payload_size: i64,
+    gc_ref_mask: u64,
+    prefix: usize,
+) -> *mut u8 {
+    assert!(payload_size >= 0 && prefix <= payload_size as usize);
+    let layout_id = gc_layout_id(kind, payload_size, type_id as i64, gc_ref_mask);
+    // Preserve the native-frame/panic boundary used by willow_gc_alloc_layout.
+    crate::failure::ffi_boundary("willow_gc_alloc_layout", || {
+        // SAFETY: The caller supplies the matching native layout and prefix publication protocol.
+        unsafe {
+            allocate_object_initialized(
+                layout_id,
+                type_id,
+                payload_size,
+                gc_ref_mask,
+                ZeroedPrefix(prefix),
+            )
+        }
+    })
+}
+
 /// Allocate and initialize one boxed enum variant from the shared,
 /// type-instantiated ABI descriptor.
 ///
@@ -391,7 +421,7 @@ impl GcTlabState {
 pub const GC_TLAB_STATE_SIZE: usize = std::mem::size_of::<GcTlabState>();
 pub const GC_HEADER_SIZE: usize = std::mem::size_of::<GcHeader>();
 pub const GC_TLAB_CHUNK_SIZE: usize = willow_abi::tlab::CHUNK_SIZE as usize;
-const _: () = assert!(GC_TLAB_CHUNK_SIZE <= u16::MAX as usize + 1);
+const _: () = assert!(GC_TLAB_CHUNK_SIZE <= u32::MAX as usize);
 pub const GC_TLAB_MAX_OBJECT_SIZE: usize = 4 * 1024;
 
 #[path = "gc/layouts.rs"]
@@ -400,11 +430,14 @@ mod layouts;
 mod runtime_tlab;
 #[path = "gc/tlab_starts.rs"]
 mod tlab_starts;
+#[cfg(test)]
+pub(crate) use runtime_tlab::array_buffer_layout;
 use runtime_tlab::enum_pair_layout;
 pub use runtime_tlab::willow_gc_current_tlab;
 pub(crate) use runtime_tlab::{
-    RuntimeTlabOwner, alloc_string_payload_slow, alloc_young_layout_slow, array_buffer_layout,
-    array_handle_layout, array_pair_layout, try_alloc_young, try_alloc_young_string_payload,
+    RuntimeTlabOwner, alloc_string_payload_slow, alloc_young_layout_slow,
+    array_buffer_layout_with_prefix, array_handle_layout, array_pair_layout, try_alloc_young,
+    try_alloc_young_string_payload,
 };
 
 /// Raw allocation and pointer arithmetic boundary for the collector. The rest
@@ -463,7 +496,7 @@ struct GcState {
     hard_pressure_triggered: bool,
     soft_memory: memory_control::Controller,
     last_major_live_bytes: u64,
-    /// Allocation clock at sweep entry; bounds floating garbage during sweep.
+    /// Cumulative allocation clock at sweep entry; bounds floating old allocation.
     sweep_allocation_start: u64,
     /// `last_major_live_bytes` in the major-policy domain, which excludes the
     /// nursery budget ([`major_policy_managed_bytes`]).
@@ -1514,7 +1547,7 @@ impl Drop for GcRuntime {
                     finalize(
                         // SAFETY: Allocation metadata identifies a header-aligned object start
                         // within this live region or chunk.
-                        HeapObject::from_raw(unsafe { chunk.base.add(usize::from(offset)) }.cast())
+                        HeapObject::from_raw(unsafe { chunk.base.add(offset as usize) }.cast())
                             .expect("TLAB header offset names a non-null allocated header"),
                     );
                 }

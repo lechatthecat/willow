@@ -190,7 +190,7 @@ mod tests {
         assert_eq!(second.storage_allocator.attempts(), 2);
         assert_eq!(
             second.storage_allocator.zeroed_bytes(),
-            4096 + super::super::GC_TLAB_CHUNK_SIZE
+            super::super::GC_TLAB_CHUNK_SIZE
         );
         drop(first);
         // Prepared ownership and storage remain valid after their collector

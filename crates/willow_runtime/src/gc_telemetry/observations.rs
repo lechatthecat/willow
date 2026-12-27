@@ -490,15 +490,32 @@ impl Drop for Span<'_> {
 }
 /// Instrument blocking GC mutex acquisition only. Deref preserves existing
 /// try-lock diagnostics and reset poison recovery without recursive telemetry.
-pub(crate) struct GcMutex<T>(Mutex<T>, Kind);
+pub(crate) struct GcMutex<T>(Mutex<T>, Kind, #[cfg(test)] std::sync::atomic::AtomicU64);
 impl<T> GcMutex<T> {
+    #[cfg(test)]
+    pub(crate) fn acquisitions(&self) -> u64 {
+        self.2.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn new(value: T) -> Self {
-        Self(Mutex::new(value), Kind::HeapLock)
+        Self(
+            Mutex::new(value),
+            Kind::HeapLock,
+            #[cfg(test)]
+            std::sync::atomic::AtomicU64::new(0),
+        )
     }
     pub(crate) fn coordination(value: T) -> Self {
-        Self(Mutex::new(value), Kind::CoordLock)
+        Self(
+            Mutex::new(value),
+            Kind::CoordLock,
+            #[cfg(test)]
+            std::sync::atomic::AtomicU64::new(0),
+        )
     }
     pub(crate) fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, T>> {
+        #[cfg(test)]
+        self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _span = Span::new(self.1);
         self.0.lock()
     }

@@ -74,6 +74,8 @@ pub(super) struct ConcurrentCycle {
     pub(super) invalid_root: Mutex<Option<String>>,
     pub(super) queue: Arc<crate::gc_mark_queue::MarkWorkQueue>,
     pub(super) work: Mutex<crate::gc_telemetry::MarkWork>,
+    /// Advisory progress for allocation pacing; graph termination uses its own protocol.
+    completed_bytes: AtomicU64,
     /// Deletion buffers filled without the heap mutex while marking.
     pub(super) satb_shards: satb::SatbShards,
     /// Concurrent closure wave outcomes, published once per closure attempt.
@@ -182,6 +184,7 @@ impl Drop for MarkBatch<'_> {
             total.descriptor_bytes = total
                 .descriptor_bytes
                 .saturating_add(self.work.descriptor_bytes);
+            self.cycle.publish_completed_work(&total);
             if std::thread::current().id() == self.cycle.collector {
                 total.collector_mark_cpu_ns =
                     total.collector_mark_cpu_ns.saturating_add(cpu.unwrap_or(0));
@@ -328,9 +331,23 @@ impl ConcurrentCycle {
             invalid_root: Mutex::new(None),
             queue,
             work: Mutex::new(crate::gc_telemetry::MarkWork::roots(roots)),
+            completed_bytes: AtomicU64::new(0),
             satb_shards: satb::SatbShards::default(),
             closure_waves: Mutex::new(Default::default()),
         }
+    }
+
+    /// Call after updating byte totals, while still holding `work`. Keeping the
+    /// store inside that critical section preserves monotonic publication from
+    /// concurrent batches and minor publication. Readers may see an older
+    /// total: this is debt estimation, never a liveness/termination decision.
+    pub(super) fn publish_completed_work(&self, work: &crate::gc_telemetry::MarkWork) {
+        self.completed_bytes.store(
+            work.marked_bytes
+                .saturating_add(work.scanned_bytes)
+                .saturating_add(work.descriptor_bytes),
+            Ordering::Release,
+        );
     }
 
     pub(super) fn is_marked(&self, address: usize) -> bool {
@@ -1208,7 +1225,7 @@ pub(super) fn epoch_objects(
             let object =
                 // SAFETY: Allocation metadata identifies a header-aligned object start within this
                 // live region or chunk.
-                HeapObject::from_raw(unsafe { chunk.base.add(usize::from(offset)) }.cast())
+                HeapObject::from_raw(unsafe { chunk.base.add(offset as usize) }.cast())
                     .expect("retired TLAB header index names a non-null header");
             work.metadata_objects += 1;
             work.metadata_bytes += GC_HEADER_SIZE as u64;
@@ -1390,11 +1407,8 @@ pub(super) fn assist_concurrent_mark_in(owner: &crate::runtime::Runtime, allocat
 /// stalls again); recovery's per-cursor allowance is far above.
 const STALL_RETRY_LIMIT: u64 = 16;
 
-fn completed_work(cycle: &ConcurrentCycle) -> u64 {
-    let work = willow_abi::sync::recover_lock(cycle.work.lock());
-    work.marked_bytes
-        .saturating_add(work.scanned_bytes)
-        .saturating_add(work.descriptor_bytes)
+pub(super) fn completed_work(cycle: &ConcurrentCycle) -> u64 {
+    cycle.completed_bytes.load(Ordering::Acquire)
 }
 
 fn assist_open(owner: &GcRuntime, cycle: &ConcurrentCycle) -> bool {
@@ -1609,6 +1623,56 @@ mod assist_admission_tests {
     }
 
     #[test]
+    fn completed_mark_work_snapshot_is_lock_free_monotonic_and_saturating() {
+        let _guard = isolated_runtime();
+        let cycle = Arc::new(ConcurrentCycle::new(
+            [],
+            IdSet::default(),
+            IdMap::default(),
+            123,
+        ));
+        assert_eq!(
+            completed_work(&cycle),
+            0,
+            "root bytes are not mark debt credit"
+        );
+        for peers in [1, 4, 16] {
+            let before = completed_work(&cycle);
+            std::thread::scope(|scope| {
+                for _ in 0..peers {
+                    let cycle = &cycle;
+                    scope.spawn(move || {
+                        for _ in 0..32 {
+                            let mut work = cycle.work.lock().unwrap();
+                            work.marked_bytes += 1;
+                            work.scanned_bytes += 2;
+                            work.descriptor_bytes += 4;
+                            cycle.publish_completed_work(&work);
+                        }
+                    });
+                }
+            });
+            assert_eq!(completed_work(&cycle), before + peers * 32 * 7);
+        }
+        let mut work = cycle.work.lock().unwrap();
+        work.marked_bytes = u64::MAX - 1;
+        work.scanned_bytes = 2;
+        cycle.publish_completed_work(&work);
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader_cycle = cycle.clone();
+        let reader = std::thread::spawn(move || {
+            send.send(completed_work(&reader_cycle)).unwrap();
+        });
+        let observed = receive.recv_timeout(std::time::Duration::from_secs(5));
+        drop(work); // Release even on a lock-taking regression before joining.
+        reader.join().unwrap();
+        assert_eq!(
+            observed.expect("progress reader waited for detailed work lock"),
+            u64::MAX
+        );
+    }
+
+    #[test]
     fn collector_yields_to_admitted_assist_without_losing_queue_work() {
         let _guard = isolated_runtime();
         let cycle = ConcurrentCycle::new(
@@ -1636,7 +1700,13 @@ mod assist_admission_tests {
         assert_eq!(cycle.active_drains.load(Ordering::Acquire), 0);
         drop(permit);
         cycle.drain(256);
-        assert_eq!(cycle.work.lock().unwrap().objects, 64);
+        let work = cycle.work.lock().unwrap();
+        assert_eq!(work.objects, 64);
+        assert_eq!(
+            completed_work(&cycle),
+            work.marked_bytes + work.scanned_bytes + work.descriptor_bytes
+        );
+        drop(work);
         assert_eq!(cycle.queue.end_epoch(), 0);
     }
 

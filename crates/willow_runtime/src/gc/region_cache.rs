@@ -8,7 +8,7 @@
 //!
 //! - Blocks are bucketed by exact capacity (regular regions share one size,
 //!   large-object regions repeat for deterministic growth sequences). A reused
-//!   region starts non-pristine, so every allocation re-zeroes its span.
+//!   region initializes each published object, just like fresh storage.
 //! - Retained bytes are bounded by [`GC_REGION_CACHE_MAX_BYTES`] and count
 //!   toward the hard memory limit; reservations evict them before they could
 //!   be refused (see `can_reserve`).
@@ -42,7 +42,7 @@ impl RegionStorageCache {
         self.retained_bytes
     }
 
-    /// Transfer an empty chunk, including its exclusively owned metadata.
+    /// Transfer empty, unindexed storage with exclusively owned metadata.
     pub(super) fn take_survivor(&mut self) -> Option<BumpChunk> {
         let (chunk, _) = self.survivors.pop_back()?;
         self.retained_bytes -= chunk.capacity;
@@ -61,18 +61,23 @@ impl RegionStorageCache {
         mut chunk: BumpChunk,
         budget: usize,
     ) -> Option<BumpChunk> {
-        if Arc::strong_count(&chunk.mark_bitmap.bits) != 1
-            || Arc::strong_count(&chunk.concurrent_marks) != 1
-            || self.retained_bytes.saturating_add(chunk.capacity)
-                > budget.min(GC_REGION_CACHE_MAX_BYTES)
+        if self.retained_bytes.saturating_add(chunk.capacity)
+            > budget.min(GC_REGION_CACHE_MAX_BYTES)
         {
             return Some(chunk);
         }
-        // Unused evacuation reserves already have empty maps. Only reclaimed
-        // source chunks need the fixed-size bitmap clearing pass.
+        // Obtain both exclusive maps before mutating either. Weak aliases can
+        // otherwise become readers after a mere strong-count check. The caller
+        // separately guarantees that raw mutator bitmap pointers are quiescent.
+        let Some(starts) = Arc::get_mut(&mut chunk.mark_bitmap.bits) else {
+            return Some(chunk);
+        };
+        let Some(marks) = Arc::get_mut(&mut chunk.concurrent_marks) else {
+            return Some(chunk);
+        };
         if chunk.used != 0 {
-            chunk.mark_bitmap.clear();
-            chunk.concurrent_marks.clear();
+            starts.clear_exclusive();
+            marks.clear_exclusive();
         }
         chunk.used = 0;
         chunk.owner_state = None;
@@ -100,7 +105,7 @@ impl RegionStorageCache {
     /// O(1) expected.
     ///
     /// # Safety
-    /// `base` came from [`allocate_region_storage`] with `capacity` bytes, is
+    /// `base` came from [`allocate_uninitialized_region_storage`] with `capacity` bytes, is
     /// owned by the caller and is not referenced by any heap index.
     pub(super) unsafe fn retain(
         &mut self,
@@ -204,7 +209,7 @@ impl Drop for StaleStorage {
 }
 
 /// # Safety
-/// `base` came from [`allocate_region_storage`] with `capacity` bytes and is
+/// `base` came from [`allocate_uninitialized_region_storage`] with `capacity` bytes and is
 /// freed exactly once.
 pub(super) unsafe fn free_region_storage(base: *mut u8, capacity: usize) {
     let layout = Layout::from_size_align(capacity, std::mem::align_of::<GcHeader>())

@@ -48,8 +48,19 @@ fn sweep_allocation_waits_cooperatively_and_collector_is_reentrant() {
             let mut state = runtime().heap.lock().unwrap();
             state.sweeping = Some(std::thread::current().id());
             state.sweep_allocation_start = 0;
-            state.total_allocated_bytes = sweep::ALLOCATION_RUNWAY;
         }
+        assert!(
+            // SAFETY: The elected collector may allocate while its test sweep is held open.
+            !unsafe {
+                allocate_old(
+                    0,
+                    0,
+                    (sweep::ALLOCATION_RUNWAY as usize - GC_HEADER_SIZE) as i64,
+                    0,
+                )
+            }
+            .is_null()
+        );
         // Native collector callbacks retain the non-waiting allocation path.
         // SAFETY: This fixture selects the payload size and tracing layout for its object and
         // initializes any native fields before collection.
@@ -169,52 +180,70 @@ fn large_runtime_allocations_service_initial_handshake_without_loop_polls() {
 #[test]
 fn sweep_allocation_shared_runway_scales_with_bytes_not_waiter_count() {
     let _guard = isolated_runtime();
-    for size in [8192, 65536, 262144, 2 * 1024 * 1024] {
-        for count in [1, 4, 16] {
-            // SAFETY: The test controls its isolated runtime at this reset boundary; no other
-            // mutator or subsequent access relies on the discarded heap.
-            unsafe { reset_internal_for_test() };
-            runtime()
-                .wait_observation
-                .sleeps
-                .store(0, Ordering::Relaxed);
-            let owner = cycle_wait::CollectorGuard::try_acquire().unwrap();
-            {
+    for buffered in [false, true] {
+        for size in [8192, 65536, 262144, 2 * 1024 * 1024] {
+            for count in [1, 4, 16] {
+                // SAFETY: The test controls its isolated runtime at this reset boundary; no other
+                // mutator or subsequent access relies on the discarded heap.
+                unsafe { reset_internal_for_test() };
+                runtime().old_lab_policy.store(buffered, Ordering::Release);
+                runtime()
+                    .wait_observation
+                    .sleeps
+                    .store(0, Ordering::Relaxed);
+                let owner = cycle_wait::CollectorGuard::try_acquire().unwrap();
+                {
+                    let mut state = runtime().heap.lock().unwrap();
+                    state.sweeping = Some(std::thread::current().id());
+                    state.sweep_allocation_start = state.total_allocated_bytes;
+                }
+                let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let workers: Vec<_> = (0..count)
+                    .map(|_| {
+                        let done = done.clone();
+                        std::thread::spawn(crate::runtime::serving(move || {
+                            let _registration = MutatorRegistration::new();
+                            while !done.load(Ordering::Acquire) {
+                                // SAFETY: This fixture selects the payload size and tracing
+                                // layout for its object and initializes any native fields before
+                                // collection.
+                                assert!(!unsafe { allocate_old(0, 0, size as i64, 0) }.is_null());
+                            }
+                        }))
+                    })
+                    .collect();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while runtime().wait_observation.sleeps.load(Ordering::Acquire) < count {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
                 let mut state = runtime().heap.lock().unwrap();
-                state.sweeping = Some(std::thread::current().id());
-                state.sweep_allocation_start = state.total_allocated_bytes;
-            }
-            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let workers: Vec<_> = (0..count)
-                .map(|_| {
-                    let done = done.clone();
-                    std::thread::spawn(crate::runtime::serving(move || {
-                        let _registration = MutatorRegistration::new();
-                        while !done.load(Ordering::Acquire) {
-                            // SAFETY: This fixture selects the payload size and tracing
-                            // layout for its object and initializes any native fields before
-                            // collection.
-                            assert!(!unsafe { allocate_old(0, 0, size as i64, 0) }.is_null());
-                        }
-                    }))
-                })
-                .collect();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while runtime().wait_observation.sleeps.load(Ordering::Acquire) < count {
-                assert!(Instant::now() < deadline);
-                std::thread::yield_now();
-            }
-            let state = runtime().heap.lock().unwrap();
-            let consumed = state.total_allocated_bytes - state.sweep_allocation_start;
-            assert!(consumed >= sweep::ALLOCATION_RUNWAY);
-            assert!(consumed < sweep::ALLOCATION_RUNWAY + size as u64 + GC_HEADER_SIZE as u64 + 8);
-            println!("sweep size={size} waiters={count} admitted_bytes={consumed}");
-            drop(state);
-            done.store(true, Ordering::Release);
-            runtime().heap.lock().unwrap().sweeping = None;
-            drop(owner);
-            for worker in workers {
-                worker.join().unwrap();
+                old_lab::sync_bytes_in(runtime(), &mut state);
+                let consumed = state.total_allocated_bytes - state.sweep_allocation_start;
+                assert!(consumed >= sweep::ALLOCATION_RUNWAY);
+                let buffered_lag = if buffered {
+                    count * old_lab::OLD_LAB_BYTES
+                } else {
+                    0
+                };
+                assert!(
+                    consumed
+                        < sweep::ALLOCATION_RUNWAY
+                            + buffered_lag as u64
+                            + size as u64
+                            + GC_HEADER_SIZE as u64
+                            + 8
+                );
+                println!(
+                    "sweep buffered={buffered} size={size} waiters={count} admitted_bytes={consumed}"
+                );
+                drop(state);
+                done.store(true, Ordering::Release);
+                runtime().heap.lock().unwrap().sweeping = None;
+                drop(owner);
+                for worker in workers {
+                    worker.join().unwrap();
+                }
             }
         }
     }
@@ -226,36 +255,42 @@ fn sweep_allocation_shared_runway_scales_with_bytes_not_waiter_count() {
 #[test]
 fn large_allocation_bounds_unelected_request_runway() {
     let _guard = isolated_runtime();
-    // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
-    // or subsequent access relies on the discarded heap.
-    unsafe { reset_internal_for_test() };
-    // Model a delayed coordinator without depending on OS scheduling timing.
-    // The allocation slow path must start a collector without another request.
-    let size = 65536;
-    let budget = 1024 * 1024;
-    for _ in 0..40 {
-        let mut state = runtime().heap.lock().unwrap();
-        state.threshold_bytes = usize::MAX;
-        drop(state);
-        // SAFETY: This fixture selects the payload size and tracing layout for its object and
-        // initializes any native fields before collection.
-        assert!(!unsafe { allocate_old(0, 0, size, 0) }.is_null());
+    for buffered in [false, true] {
+        // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
+        // or subsequent access relies on the discarded heap.
+        unsafe { reset_internal_for_test() };
+        runtime().old_lab_policy.store(buffered, Ordering::Release);
+        // Model a delayed coordinator without depending on OS scheduling timing.
+        // The allocation slow path must start a collector without another request.
+        let size = 65536;
+        let budget = 1024 * 1024;
+        for _ in 0..40 {
+            let mut state = runtime().heap.lock().unwrap();
+            state.threshold_bytes = usize::MAX;
+            drop(state);
+            // SAFETY: This fixture selects the payload size and tracing layout for its object and
+            // initializes any native fields before collection.
+            assert!(!unsafe { allocate_old(0, 0, size, 0) }.is_null());
+        }
+        runtime().heap.lock().unwrap().threshold_bytes = budget;
+        let before = runtime().heap.lock().unwrap().major_collections;
+        let _registration = MutatorRegistration::new();
+        // A warm buffer may finish its already admitted carve before checking again.
+        for _ in 0..=old_lab::OLD_LAB_BYTES / size as usize {
+            // SAFETY: Scalar payload with a validated positive extent and no references.
+            assert!(!unsafe { allocate_old(0, 0, size, 0) }.is_null());
+            coordinator::shutdown();
+            if runtime().heap.lock().unwrap().major_collections > before {
+                break;
+            }
+        }
+        assert!(runtime().heap.lock().unwrap().major_collections > before);
+        assert!(willow_gc_allocated_bytes() < size * 2);
+        drop(_registration);
+        // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
+        // or subsequent access relies on the discarded heap.
+        unsafe { reset_internal_for_test() };
     }
-    runtime().heap.lock().unwrap().threshold_bytes = budget;
-    let before = runtime().heap.lock().unwrap().major_collections;
-    let _registration = MutatorRegistration::new();
-    // SAFETY: This fixture selects the payload size and tracing layout for its object and
-    // initializes any native fields before collection.
-    assert!(!unsafe { allocate_old(0, 0, size, 0) }.is_null());
-    // Initial publication is sufficient to return; collection may still be
-    // marking or sweeping. Cooperatively finish before checking reclamation.
-    coordinator::shutdown();
-    assert!(runtime().heap.lock().unwrap().major_collections > before);
-    assert!(willow_gc_allocated_bytes() < size * 2);
-    drop(_registration);
-    // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
-    // or subsequent access relies on the discarded heap.
-    unsafe { reset_internal_for_test() };
 }
 
 static ALLOCATION_RELEASED_TRACE: crate::runtime::PerRuntime<std::sync::atomic::AtomicBool> =

@@ -97,8 +97,8 @@ pub(super) struct OldRegion {
     pub(super) base: *mut u8,
     pub(super) capacity: usize,
     pub(super) used: usize,
-    /// Storage comes from alloc_zeroed. Only its first allocation may omit
-    /// clearing; never reset this on sweep/tail trimming or span reuse.
+    /// Only fresh dedicated zeroed backing may skip its first object clear.
+    /// Carving, promotion and every allocation consume this state; reuse never restores it.
     pristine: bool,
     pub(super) kind: RegionKind,
     pub(super) live_bytes: usize,
@@ -136,7 +136,7 @@ pub(super) struct BumpChunk {
     /// Built lazily by `index_retired_chunk`: a retired chunk without it was
     /// never swept or promoted from, so its start bits name exactly its
     /// published headers, all allocated and young.
-    pub(super) header_offsets: Vec<u16>,
+    pub(super) header_offsets: Vec<u32>,
 }
 
 /// Task ownership of a TLAB chunk's allocated prefix: `(start offset, owner)`
@@ -220,20 +220,26 @@ impl OldRegion {
         capacity: usize,
     ) -> Option<Self> {
         let layout = Layout::from_size_align(capacity, std::mem::align_of::<GcHeader>()).ok()?;
-        // SAFETY: `layout` is nonzero, aligned, and owned by the returned region.
-        let base = unsafe { allocate_region_storage(allocator, layout) };
+        let pristine = kind == RegionKind::LargeObject;
+        let base = if pristine {
+            // SAFETY: Dedicated backing has the validated layout and is owned by this region.
+            unsafe { allocate_region_storage(allocator, layout) }
+        } else {
+            // SAFETY: Publication initializes every exposed byte of this aligned owned storage.
+            unsafe { allocate_uninitialized_region_storage(allocator, layout) }
+        };
         if base.is_null() {
             return None;
         }
-        // SAFETY: fresh zeroed storage of `capacity` bytes.
-        Some(unsafe { Self::with_storage(kind, capacity, base, true) })
+        // SAFETY: Fresh aligned storage of `capacity` bytes; publication initializes objects.
+        Some(unsafe { Self::with_storage(kind, capacity, base, pristine) })
     }
 
     /// Region over released storage of exactly `capacity` bytes. Its stale
-    /// contents make it non-pristine: every allocation clears its span.
+    /// contents stay opaque until object publication initializes the exposed span.
     ///
     /// # Safety
-    /// As for [`Self::with_storage`] with `pristine == false`.
+    /// As for [`Self::with_storage`].
     pub(super) unsafe fn reuse(kind: RegionKind, capacity: usize, base: *mut u8) -> Self {
         // SAFETY: The caller transfers ownership of an aligned allocation with this exact
         // capacity.
@@ -241,8 +247,8 @@ impl OldRegion {
     }
 
     /// # Safety
-    /// `base` came from [`allocate_region_storage`] with `capacity` bytes, is
-    /// owned by no other region or cache, and is zeroed when `pristine`.
+    /// `base` came from either region-storage allocator with `capacity` bytes and
+    /// is owned by no other region or cache. When `pristine`, all bytes are zeroed.
     unsafe fn with_storage(
         kind: RegionKind,
         capacity: usize,
@@ -401,10 +407,8 @@ impl OldRegion {
         let raw = unsafe { self.base.add(offset) };
         // Evacuation initializes the header and copies every payload byte
         // before the stopped collector publishes the destination. Zeroing the
-        // same bytes first is redundant. A fresh region is already zeroed by
-        // its allocator; eagerly touching a large scalar buffer again would
-        // serialize page faults before parallel writers can fill their chunks.
-        // Every later allocation clears its span, even after used returns to 0.
+        // same bytes first is redundant. Only fresh dedicated zeroed backing
+        // may skip clearing; regular and reused regions initialize every span.
         if source.is_none() && !self.pristine {
             // SAFETY: The region owner reserves this contiguous span. The byte count or offset is
             // bounded by its allocation.
@@ -549,10 +553,10 @@ impl OldRegion {
                 Some((&offset, &span)) if relative < offset + span => offset,
                 indexed => {
                     // Only unindexed buffer objects (at most
-                    // GC_TLAB_MAX_OBJECT_SIZE each) lie past the indexed one.
+                    // old_lab::MAX_OBJECT_SPAN each) lie past the indexed one.
                     let floor = indexed
                         .map_or(0, |(&offset, &span)| offset + span)
-                        .max(relative.saturating_sub(GC_TLAB_MAX_OBJECT_SIZE));
+                        .max(relative.saturating_sub(old_lab::MAX_OBJECT_SPAN));
                     let header = relative.checked_sub(GC_HEADER_SIZE)?;
                     self.mark_bitmap.last_start_in(floor, header)?
                 }
@@ -638,10 +642,10 @@ pub(super) unsafe fn allocate_region_storage(
     unsafe { allocator.allocate::<true>(layout) }
 }
 
-/// Evacuation overwrites published headers/payloads; unused capacity stays opaque.
+/// Old regions and evacuation initialize published bytes; unused capacity stays opaque.
 /// # Safety
 /// As for allocate_region_storage; the caller initializes bytes before reading them.
-pub(super) unsafe fn allocate_survivor_storage(
+pub(super) unsafe fn allocate_uninitialized_region_storage(
     allocator: &RuntimeStorageAllocator,
     layout: Layout,
 ) -> *mut u8 {
@@ -695,15 +699,31 @@ mod zero_initialization_tests {
         let _guard = isolated_runtime();
         for kind in [RegionKind::Old, RegionKind::LargeObject] {
             for bytes in [0, 8, 64, 512, 4096, 65536] {
-                let mut region =
-                    OldRegion::new(&RuntimeStorageAllocator::default(), kind, 131072).unwrap();
-                assert!(region.pristine);
+                let allocator = RuntimeStorageAllocator::default();
+                let mut region = OldRegion::new(&allocator, kind, 131072).unwrap();
+                let dedicated = kind == RegionKind::LargeObject;
+                assert_eq!(allocator.zeroed_bytes(), if dedicated { 131072 } else { 0 });
+                assert_eq!(region.pristine, dedicated);
+                if !dedicated {
+                    // SAFETY: No object is published; the test owns all non-pristine capacity.
+                    unsafe { std::ptr::write_bytes(region.base, 0xa5, region.capacity) };
+                }
                 // SAFETY: The requested layout describes the initialized words of this object
                 // and its type’s tracing or finalization contract.
                 let (first, _) = unsafe { region.allocate_object(0, 0, 0, bytes) }.unwrap();
-                assert!(!region.pristine);
                 assert_zero(first, bytes);
-                assert_eq!(region.observation.cleared_bytes, 0);
+                let span = (GC_HEADER_SIZE + bytes).next_multiple_of(GC_REGION_MARK_GRANULE);
+                let first_clear = if dedicated { 0 } else { span };
+                assert_eq!(region.observation.cleared_bytes, first_clear);
+                assert!(!region.pristine);
+                // SAFETY: Allocation or poisoning initialized this unpublished, owned tail.
+                let tail = unsafe {
+                    std::slice::from_raw_parts(region.base.add(span), region.capacity - span)
+                };
+                assert!(
+                    tail.iter()
+                        .all(|byte| *byte == if dedicated { 0 } else { 0xa5 })
+                );
                 // SAFETY: The region owner reserves this contiguous span. The byte count or offset
                 // is bounded by its allocation.
                 unsafe { std::ptr::write_bytes(first.payload().as_ptr(), 0xa5, bytes) };
@@ -711,18 +731,15 @@ mod zero_initialization_tests {
                 assert_eq!(region.used, 0);
                 assert!(
                     !region.pristine,
-                    "tail trimming must not restore pristine state"
+                    "tail trimming cannot restore fresh backing"
                 );
                 // SAFETY: The requested layout describes the initialized words of this object
                 // and its type’s tracing or finalization contract.
                 let (second, _) = unsafe { region.allocate_object(0, 0, 0, bytes) }.unwrap();
                 assert_zero(second, bytes);
-                assert_eq!(
-                    region.observation.cleared_bytes,
-                    (GC_HEADER_SIZE + bytes).next_multiple_of(GC_REGION_MARK_GRANULE)
-                );
+                assert_eq!(region.observation.cleared_bytes, first_clear + span);
                 println!(
-                    "kind={kind:?} bytes={bytes} fresh_clear_bytes=0 reused_clear_bytes={}",
+                    "kind={kind:?} bytes={bytes} fresh_clear_bytes={first_clear} cumulative_clear_bytes={}",
                     region.observation.cleared_bytes
                 );
             }
@@ -775,7 +792,7 @@ mod zero_initialization_tests {
     }
 
     #[test]
-    fn lab_carving_and_promotion_consume_pristine_state() {
+    fn lab_carving_and_promotion_preserve_initialization() {
         let _guard = isolated_runtime();
         let mut carved =
             OldRegion::new(&RuntimeStorageAllocator::default(), RegionKind::Old, 4096).unwrap();
@@ -835,11 +852,11 @@ mod zero_initialization_tests {
                     64,
                 )
             };
-            assert!(!destination.pristine);
             // SAFETY: The region owner reserves this contiguous span. The byte count or offset is
             // bounded by its allocation.
             assert_eq!(unsafe { copied.payload().as_ptr().read() }, 0xa5);
             destination.release_object(copied);
+            assert!(!destination.pristine);
             // SAFETY: The requested layout describes the initialized words of this object and
             // its type’s tracing or finalization contract.
             let (replacement, _) = unsafe { destination.allocate_object(0, 0, 0, 64) }.unwrap();

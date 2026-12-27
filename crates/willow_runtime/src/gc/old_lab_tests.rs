@@ -88,94 +88,103 @@ fn pending_objects_are_found_by_exact_and_interior_lookup_until_flushed() {
 #[test]
 fn buffer_allocations_survive_mark_closure_and_a_pending_sweep() {
     let _guard = isolated_runtime();
-    for paced in [false, true] {
-        for limit_kind in [0, 1, 2] {
-            // SAFETY: The test controls its isolated runtime at this reset boundary; no other
-            // mutator or subsequent access relies on the discarded heap.
-            unsafe { reset_internal_for_test() };
-            let _labs = LabsOn::new();
-            {
-                let mut state = runtime().heap.lock().unwrap();
-                state.pacer.set_enabled_for_test(paced);
-                state.soft_memory = memory_control::Controller::default();
-                state.memory_limit_bytes = None;
-                if limit_kind == 1 {
-                    state.soft_memory.set_limit(64 * 1024 * 1024);
+    for (mark_size, sweep_size) in [
+        (24, 32),
+        (6408, 8200),
+        (
+            MAX_OBJECT_SPAN - GC_HEADER_SIZE,
+            MAX_OBJECT_SPAN - GC_HEADER_SIZE,
+        ),
+    ] {
+        for paced in [false, true] {
+            for limit_kind in [0, 1, 2] {
+                // SAFETY: The test controls its isolated runtime at this reset boundary; no other
+                // mutator or subsequent access relies on the discarded heap.
+                unsafe { reset_internal_for_test() };
+                let _labs = LabsOn::new();
+                {
+                    let mut state = runtime().heap.lock().unwrap();
+                    state.pacer.set_enabled_for_test(paced);
+                    state.soft_memory = memory_control::Controller::default();
+                    state.memory_limit_bytes = None;
+                    if limit_kind == 1 {
+                        state.soft_memory.set_limit(64 * 1024 * 1024);
+                    }
+                    if limit_kind == 2 {
+                        state.memory_limit_bytes = Some(64 * 1024 * 1024);
+                    }
                 }
-                if limit_kind == 2 {
-                    state.memory_limit_bytes = Some(64 * 1024 * 1024);
+                let mut rooted = willow_alloc(16);
+                // SAFETY: The initialized slot stays at this address until its registration is
+                // popped; collection may rewrite it there.
+                unsafe { willow_push_root(&raw mut rooted) };
+                let (_, cycle) = root_handshake::begin().expect("no foreign root owner");
+                // Publish region flags while the old cached LAB flag is still clear.
+                sweep::publish_regions_concurrently(&cycle);
+                // Allocated black while marking, from the buffer carved before the cycle.
+                let during_mark = willow_alloc(mark_size as i64);
+                assert!(local_pending_for_test() > 0);
+                let mut consumer = cycle.queue.register_assist();
+                while cycle.drain_worker(64, &mut Vec::new(), &mut consumer).0 > 0 {}
+                drop(consumer);
+                crate::gc::deterministic_remark_clock_for_test();
+                let (_, plan) =
+                    mark_closure::finish(&cycle, Instant::now()).expect("closes concurrently");
+                assert_eq!(local_pending_for_test(), 0, "closure retires every buffer");
+                assert!(cycle.is_marked(during_mark as usize));
+                // The sweep is pending: a refilled buffer copies `sweep_pending`, and the
+                // region visit must index this unmarked, unrooted object before freeing.
+                // Cross the current goal while collection is already active: the pending
+                // sweep, rather than allocation accounting, must determine policy timing.
+                {
+                    let mut state = runtime().heap.lock().unwrap();
+                    state.threshold_bytes = 1;
                 }
-            }
-            let mut rooted = willow_alloc(16);
-            // SAFETY: The initialized slot stays at this address until its registration is
-            // popped; collection may rewrite it there.
-            unsafe { willow_push_root(&raw mut rooted) };
-            let (_, cycle) = root_handshake::begin().expect("no foreign root owner");
-            // Publish region flags while the old cached LAB flag is still clear.
-            sweep::publish_regions_concurrently(&cycle);
-            // Allocated black while marking, from the buffer carved before the cycle.
-            let during_mark = willow_alloc(24);
-            assert!(local_pending_for_test() > 0);
-            let mut consumer = cycle.queue.register_assist();
-            while cycle.drain_worker(64, &mut Vec::new(), &mut consumer).0 > 0 {}
-            drop(consumer);
-            crate::gc::deterministic_remark_clock_for_test();
-            let (_, plan) =
-                mark_closure::finish(&cycle, Instant::now()).expect("closes concurrently");
-            assert_eq!(local_pending_for_test(), 0, "closure retires every buffer");
-            assert!(cycle.is_marked(during_mark as usize));
-            // The sweep is pending: a refilled buffer copies `sweep_pending`, and the
-            // region visit must index this unmarked, unrooted object before freeing.
-            // Cross the current goal while collection is already active: the pending
-            // sweep, rather than allocation accounting, must determine policy timing.
-            {
-                let mut state = runtime().heap.lock().unwrap();
-                state.threshold_bytes = 1;
-            }
-            let sweep_goal = 1;
-            let during_sweep = willow_alloc(32);
-            assert_eq!(local_pending_for_test(), 1);
-            {
-                let state = runtime().heap.lock().unwrap();
-                assert!(state.sweeping.is_some());
-                assert!(!indexed(&state, during_sweep));
-            }
-            assert_eq!(runtime().heap.lock().unwrap().threshold_bytes, sweep_goal);
-            sweep::concurrent(plan);
-            assert_eq!(runtime().heap.lock().unwrap().threshold_bytes, sweep_goal);
-            {
-                let state = runtime().heap.lock().unwrap();
-                for payload in [rooted, during_mark] {
-                    assert!(indexed(&state, payload), "captured objects remain indexed");
+                let sweep_goal = 1;
+                let during_sweep = willow_alloc(sweep_size as i64);
+                assert_eq!(local_pending_for_test(), 1);
+                {
+                    let state = runtime().heap.lock().unwrap();
+                    assert!(state.sweeping.is_some());
+                    assert!(!indexed(&state, during_sweep));
                 }
-                assert!(
-                    find_old_region_object(&state, during_sweep as usize, false).is_some(),
-                    "new extent remains visible through its published start bit"
-                );
-                assert!(
-                    state
-                        .old_regions
-                        .iter()
-                        .filter(|region| region.sweep_state.epoch != 0)
-                        .all(|region| region.active_labs == 0)
-                );
+                assert_eq!(runtime().heap.lock().unwrap().threshold_bytes, sweep_goal);
+                sweep::concurrent(plan);
+                assert_eq!(runtime().heap.lock().unwrap().threshold_bytes, sweep_goal);
+                {
+                    let state = runtime().heap.lock().unwrap();
+                    for payload in [rooted, during_mark] {
+                        assert!(indexed(&state, payload), "captured objects remain indexed");
+                    }
+                    assert!(
+                        find_old_region_object(&state, during_sweep as usize, false).is_some(),
+                        "new extent remains visible through its published start bit"
+                    );
+                    assert!(
+                        state
+                            .old_regions
+                            .iter()
+                            .filter(|region| region.sweep_state.epoch != 0)
+                            .all(|region| region.active_labs == 0)
+                    );
+                }
+                let expected = [16usize, mark_size, sweep_size]
+                    .iter()
+                    .map(|size| size + GC_HEADER_SIZE)
+                    .sum::<usize>();
+                assert_eq!(willow_gc_allocated_bytes() as usize, expected);
+                // The next cycle frees the two unrooted objects without accounting drift.
+                willow_gc_collect();
+                assert_eq!(willow_gc_allocated_bytes() as usize, 16 + GC_HEADER_SIZE);
+                // SAFETY: The removed shadow-stack entries belong to this operation and their
+                // slot storage is still live.
+                unsafe { willow_pop_root() };
+                willow_gc_collect();
+                assert_eq!(willow_gc_allocated_bytes(), 0);
+                // SAFETY: The test controls its isolated runtime at this reset boundary; no other
+                // mutator or subsequent access relies on the discarded heap.
+                unsafe { reset_internal_for_test() };
             }
-            let expected = [16usize, 24, 32]
-                .iter()
-                .map(|size| size + GC_HEADER_SIZE)
-                .sum::<usize>();
-            assert_eq!(willow_gc_allocated_bytes() as usize, expected);
-            // The next cycle frees the two unrooted objects without accounting drift.
-            willow_gc_collect();
-            assert_eq!(willow_gc_allocated_bytes() as usize, 16 + GC_HEADER_SIZE);
-            // SAFETY: The removed shadow-stack entries belong to this operation and their
-            // slot storage is still live.
-            unsafe { willow_pop_root() };
-            willow_gc_collect();
-            assert_eq!(willow_gc_allocated_bytes(), 0);
-            // SAFETY: The test controls its isolated runtime at this reset boundary; no other
-            // mutator or subsequent access relies on the discarded heap.
-            unsafe { reset_internal_for_test() };
         }
     }
 }
@@ -837,6 +846,7 @@ fn private_old_lab_flush_and_prune_account_once() {
     second.headroom.policy.store(200, Ordering::Release);
     let lab = Arc::new(OldLab {
         inner: Mutex::new(Inner {
+            descriptors: layouts::DescriptorCache::default(),
             active: false,
             region: 0,
             base: 0,
@@ -955,5 +965,402 @@ fn cold_frame_runway_follows_actual_peer_allocation_and_stays_bounded() {
         drop(main_root);
     }
     // SAFETY: All peer threads joined and all roots were removed.
+    unsafe { reset_internal_for_test() };
+}
+
+#[test]
+fn medium_buffer_array_copies_preserve_scalar_reference_and_pair_storage() {
+    let _guard = isolated_runtime();
+    for mode in 0..7 {
+        for count in [0, 1, 800, 1600] {
+            // SAFETY: The previous iteration released its roots and no pointers escape.
+            unsafe { reset_internal_for_test() };
+            let _labs = LabsOn::new();
+            let flags = if mode < 4 {
+                willow_abi::array_layout::storage_flags([1, 2, 4, 8][mode], false)
+            } else {
+                1
+            };
+            // SAFETY: Flags select scalar packed storage or full-width references.
+            let source = GcRootHandle::new(unsafe { crate::array::willow_array_new(0, flags) });
+            for value in 0..count {
+                let scalar = (value % 127) as i64;
+                let element = if mode < 4 {
+                    scalar
+                } else {
+                    let pair = willow_alloc_typed(16, 0);
+                    // SAFETY: Fresh 16-byte scalar payload has two aligned words.
+                    unsafe {
+                        pair.cast::<i64>().write(scalar);
+                        pair.cast::<i64>().add(1).write(-scalar);
+                    }
+                    pair as i64
+                };
+                poison_unused_lab_tail();
+                // SAFETY: Source is rooted and each element matches its selected layout.
+                // Pair variants receive fresh, exclusive two-word boxes.
+                unsafe {
+                    match mode {
+                        5 => crate::array::willow_array_push_scalar_pairs(source.load(), element),
+                        6 => crate::array::willow_array_push_owned_pair(source.load(), element),
+                        _ => crate::array::willow_array_push(source.load(), element),
+                    }
+                }
+            }
+            poison_unused_lab_tail();
+            // SAFETY: Rooted source contains the scalar/reference or pair representation.
+            let copy = GcRootHandle::new(unsafe {
+                if mode >= 5 {
+                    crate::array::willow_array_copy_scalar_pairs(source.load())
+                } else {
+                    crate::array::willow_array_copy(source.load())
+                }
+            });
+            drop(source);
+            willow_gc_collect();
+            for value in 0..count {
+                // SAFETY: Copy remains rooted; index is within its original length.
+                let actual = unsafe { crate::array::willow_array_get(copy.load(), value as i64) };
+                let expected = (value % 127) as i64;
+                if mode < 4 {
+                    assert_eq!(actual, expected);
+                } else {
+                    // SAFETY: Reference storage retains the initialized two-word box.
+                    unsafe {
+                        assert_eq!((actual as *const i64).read(), expected);
+                        assert_eq!((actual as *const i64).add(1).read(), -expected);
+                    }
+                }
+            }
+            drop(copy);
+            willow_gc_collect();
+            assert_eq!(willow_gc_allocated_bytes(), 0, "mode={mode} count={count}");
+        }
+    }
+}
+
+#[test]
+fn medium_buffer_graph_depth_fanout_and_retained_metadata_are_bounded() {
+    let _guard = isolated_runtime();
+    for depth in [1, 4, 16] {
+        for fanout in [1, 4, 16] {
+            // SAFETY: No pointer escapes its iteration; previous roots were dropped.
+            unsafe { reset_internal_for_test() };
+            let _labs = LabsOn::new();
+            {
+                let mut state = runtime().heap.lock().unwrap();
+                state.threshold_bytes = usize::MAX;
+                state.pacer_trigger = u64::MAX;
+            }
+            let mut previous = Vec::<*mut u8>::new();
+            let mut nodes = Vec::new();
+            for _ in 0..depth {
+                let mut next = Vec::new();
+                for _ in 0..fanout {
+                    let object = willow_alloc_typed(8192, (1 << fanout) - 1);
+                    for (slot, &child) in previous.iter().enumerate() {
+                        // SAFETY: The first fanout aligned words match the tracing mask.
+                        unsafe { object.cast::<*mut u8>().add(slot).write(child) };
+                    }
+                    next.push(object);
+                    nodes.push(object);
+                }
+                previous = next;
+            }
+            let top = willow_alloc_typed(8192, (1 << fanout) - 1);
+            for (slot, &child) in previous.iter().enumerate() {
+                // SAFETY: Top reserves and traces these initialized pointer slots.
+                unsafe { top.cast::<*mut u8>().add(slot).write(child) };
+            }
+            let root = GcRootHandle::new(top);
+            let span = span_for(8192).unwrap().1;
+            LOCAL.with(|lab| {
+                let inner = lab.inner.lock().unwrap();
+                assert!(inner.pending.len() <= OLD_LAB_BYTES / span);
+                assert!(inner.pending.capacity() <= (OLD_LAB_BYTES / span).next_power_of_two());
+            });
+            let expected = (depth * fanout + 1) * (8192 + GC_HEADER_SIZE);
+            assert_eq!(willow_gc_allocated_bytes() as usize, expected);
+            willow_gc_collect();
+            assert_eq!(willow_gc_allocated_bytes() as usize, expected);
+            {
+                let state = runtime().heap.lock().unwrap();
+                assert_eq!(
+                    state
+                        .old_regions
+                        .iter()
+                        .map(|r| r.allocations.len())
+                        .sum::<usize>(),
+                    nodes.len() + 1
+                );
+                for node in nodes {
+                    assert!(find_old_region_object(&state, node as usize, false).is_some());
+                }
+            }
+            drop(root);
+            willow_gc_collect();
+            assert_eq!(willow_gc_allocated_bytes(), 0);
+            eprintln!(
+                "depth={depth} fanout={fanout} objects={} retained_bytes={expected} after_release=0",
+                depth * fanout + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn medium_pending_interior_lookup_covers_the_entire_payload() {
+    let _guard = isolated_runtime();
+    for size in [4096usize, 6408, MAX_OBJECT_SPAN - GC_HEADER_SIZE] {
+        // SAFETY: isolated fixture owns all heap state, no retained pointers.
+        unsafe { reset_internal_for_test() };
+        let _labs = LabsOn::new();
+        runtime().heap.lock().unwrap().threshold_bytes = usize::MAX;
+        // SAFETY: both objects contain only scalar bytes and have no hooks.
+        let prefix = unsafe { allocate_old_in(crate::runtime::current(), 0, 0, 8, 0) };
+        assert!(!prefix.is_null());
+        // SAFETY: scalar payload, valid bounded allocation size.
+        let payload = unsafe { allocate_old_in(crate::runtime::current(), 0, 0, size as i64, 0) };
+        assert!(!payload.is_null());
+        for flushed in [false, true] {
+            let mut state = runtime().heap.lock().unwrap();
+            if flushed {
+                flush_all(&mut state);
+            }
+            assert_eq!(indexed(&state, payload), flushed);
+            for offset in [0, 1, size / 2, size - 1] {
+                let object = find_old_region_object(&state, payload as usize + offset, true)
+                    .expect("every interior byte resolves before and after publication");
+                assert_eq!(object.payload().as_ptr(), payload);
+            }
+            assert!(find_old_region_object(&state, payload as usize + size, true).is_none());
+            assert!(find_old_region_object(&state, payload as usize - 1, true).is_none());
+        }
+    }
+    // SAFETY: no fixture pointers remain in use.
+    unsafe { reset_internal_for_test() };
+}
+
+#[test]
+fn pending_index_batches_preserve_existing_entries_and_reject_collisions() {
+    for count in [0usize, 1, 4, 40, 128, 1024] {
+        for existing in [false, true] {
+            let mut target = BTreeMap::new();
+            if existing {
+                for i in 0..count {
+                    target.insert(i * 32 + 16, 16);
+                }
+            }
+            let batch: Vec<_> = (0..count).map(|i| (i * 32, 16)).collect();
+            index_pending(&mut target, &batch);
+            assert_eq!(target.len(), count * if existing { 2 } else { 1 });
+            for (offset, span) in &batch {
+                assert_eq!(target.get(offset), Some(span));
+            }
+        }
+    }
+    for batch in [
+        vec![(8, 8), (8, 16)],
+        vec![(16, 8), (8, 8)],
+        vec![(0, 8), (24, 99)],
+        vec![(24, 99)],
+    ] {
+        let mut target = BTreeMap::from([(24, 8)]);
+        let original = target.clone();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| index_pending(
+                &mut target,
+                &batch
+            )))
+            .is_err()
+        );
+        assert_eq!(target, original);
+    }
+}
+
+// Poison only exclusively reserved, unpublished capacity; no existing object is touched.
+fn poison_unused_lab_tail() {
+    LOCAL.with(|lab| {
+        let inner = lab.inner.lock().unwrap();
+        if inner.active {
+            // SAFETY: The lab owns this unpublished interval exclusively under its mutex.
+            unsafe {
+                std::ptr::write_bytes(
+                    (inner.base + inner.cursor) as *mut u8,
+                    0xa5,
+                    inner.limit - inner.cursor,
+                )
+            };
+        }
+    });
+}
+
+#[test]
+fn initialized_prefix_preserves_zero_contract_and_untouched_capacity() {
+    let _guard = isolated_runtime();
+    // SAFETY: Isolated test has no live managed pointers at reset.
+    unsafe { reset_internal_for_test() };
+    let _labs = LabsOn::new();
+    for size in [64, 6408, MAX_OBJECT_SPAN - GC_HEADER_SIZE] {
+        for prefix in [0, 1, 8, size] {
+            // Refill first so poisoning necessarily covers the next allocation.
+            let first = willow_alloc(8);
+            assert!(!first.is_null());
+            {
+                let mut state = runtime().heap.lock().unwrap();
+                old_lab::retire_all_in(runtime(), &mut state);
+            }
+            assert!(!willow_alloc(8).is_null());
+            poison_unused_lab_tail();
+            // SAFETY: Scalar mask-zero payload has no hooks or traced references. Test reads
+            // only the required prefix and the tail that this fixture explicitly initialized.
+            let ptr = unsafe {
+                alloc_with_zeroed_prefix(GcObjectKind::ArrayBuffer, 0, size as i64, 0, prefix)
+            };
+            assert!(!ptr.is_null());
+            // SAFETY: The test poisoned the complete carve before this allocation.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, size) };
+            assert!(bytes[..prefix].iter().all(|&b| b == 0));
+            assert!(bytes[prefix..].iter().all(|&b| b == 0xa5));
+            eprintln!(
+                "prefix initialization capacity={size} zeroed={prefix} untouched={}",
+                size - prefix
+            );
+        }
+    }
+    poison_unused_lab_tail();
+    let ordinary = willow_alloc(6408);
+    assert!(
+        // SAFETY: The ordinary allocator promises complete zero initialization.
+        unsafe { std::slice::from_raw_parts(ordinary, 6408) }
+            .iter()
+            .all(|&b| b == 0)
+    );
+    for size in [MAX_OBJECT_SPAN - GC_HEADER_SIZE + 1, MAX_OBJECT_SPAN * 2] {
+        // SAFETY: Mask-zero scalar payload; conservative direct fallback fully initializes it.
+        let ptr =
+            unsafe { alloc_with_zeroed_prefix(GcObjectKind::ArrayBuffer, 0, size as i64, 0, 8) };
+        assert!(
+            // SAFETY: The direct allocation fallback retains full clearing.
+            unsafe { std::slice::from_raw_parts(ptr, size) }
+                .iter()
+                .all(|&b| b == 0)
+        );
+    }
+    let allocated = willow_gc_allocated_bytes();
+    assert!(
+        std::panic::catch_unwind(|| {
+            // SAFETY: Invalid extent is rejected before allocating or exposing any pointer.
+            unsafe { alloc_with_zeroed_prefix(GcObjectKind::ArrayBuffer, 0, 8, 0, 9) };
+        })
+        .is_err()
+    );
+    assert_eq!(willow_gc_allocated_bytes(), allocated);
+    // SAFETY: No pointer from this test is used after reset.
+    unsafe { reset_internal_for_test() };
+}
+
+#[test]
+fn prefix_array_bulk_initialization_and_zero_construction_survive_poison() {
+    let _guard = isolated_runtime();
+    for mode in 0..6 {
+        for count in [1, 800, 1600] {
+            // SAFETY: No pointer escapes an iteration.
+            unsafe { reset_internal_for_test() };
+            let _labs = LabsOn::new();
+            let flags = if mode < 4 {
+                willow_abi::array_layout::storage_flags([1, 2, 4, 8][mode], false)
+            } else {
+                1
+            };
+            assert!(!willow_alloc(8).is_null());
+            poison_unused_lab_tail();
+            let zeros = GcRootHandle::new(crate::array::new_old_array(count, flags));
+            for i in 0..count {
+                assert_eq!(
+                    // SAFETY: The rooted constructor exposes exactly count initialized zero slots.
+                    unsafe { crate::array::willow_array_get(zeros.load(), i) },
+                    0
+                );
+            }
+            let value = GcRootHandle::new(willow_alloc(16));
+            // SAFETY: Fresh scalar box has two initialized aligned words.
+            unsafe {
+                value.load().cast::<i64>().write(7);
+                value.load().cast::<i64>().add(1).write(13);
+            }
+            // SAFETY: The selected storage flags are valid.
+            let array = GcRootHandle::new(unsafe { crate::array::willow_array_new(0, flags) });
+            poison_unused_lab_tail();
+            // SAFETY: Empty array and scalar or rooted two-word reference match selected flags.
+            unsafe {
+                crate::array::willow_array_init(
+                    array.load(),
+                    count,
+                    if mode < 4 { 37 } else { value.load() as i64 },
+                    i64::from(mode == 5),
+                )
+            };
+            willow_gc_collect();
+            for i in 0..count {
+                // SAFETY: Bulk initialization published every element of the rooted array.
+                let actual = unsafe { crate::array::willow_array_get(array.load(), i) };
+                if mode < 4 {
+                    assert_eq!(actual, 37);
+                } else {
+                    // SAFETY: Reference elements hold the live scalar two-word fixture or its copy.
+                    unsafe {
+                        assert_eq!((actual as *const i64).read(), 7);
+                        assert_eq!((actual as *const i64).add(1).read(), 13);
+                    }
+                    if mode == 5 {
+                        assert_ne!(actual as *mut u8, value.load());
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: Iteration roots have been dropped and pointers are no longer used.
+    unsafe { reset_internal_for_test() };
+}
+
+#[test]
+fn old_buffer_admission_matches_backing_capacity_and_falls_back_above_it() {
+    let _guard = isolated_runtime();
+    let _labs = LabsOn::new();
+    for span in [
+        GC_OLD_REGION_SIZE / 2 - 8,
+        GC_OLD_REGION_SIZE / 2,
+        GC_OLD_REGION_SIZE / 2 + 8,
+        GC_OLD_REGION_SIZE,
+        GC_OLD_REGION_SIZE + 8,
+        GC_OLD_REGION_SIZE * 2,
+    ] {
+        // SAFETY: The isolated fixture retains no pointer across resets.
+        unsafe { reset_internal_for_test() };
+        runtime().heap.lock().unwrap().threshold_bytes = usize::MAX;
+        let size = span - GC_HEADER_SIZE;
+        let payload = willow_alloc(size as i64);
+        assert!(!payload.is_null());
+        let buffered = span <= GC_OLD_REGION_SIZE / 2;
+        assert_eq!(local_pending_for_test(), usize::from(buffered));
+        {
+            let state = runtime().heap.lock().unwrap();
+            assert_eq!(indexed(&state, payload), !buffered);
+            for offset in [0, 1, size / 2, size - 1] {
+                assert_eq!(
+                    find_old_region_object(&state, payload as usize + offset, true)
+                        .unwrap()
+                        .payload()
+                        .as_ptr(),
+                    payload
+                );
+            }
+        }
+        assert_eq!(willow_gc_allocated_bytes(), span as i64);
+        willow_gc_collect();
+        assert_eq!(willow_gc_allocated_bytes(), 0);
+    }
+    // SAFETY: No pointer from this fixture remains in use.
     unsafe { reset_internal_for_test() };
 }

@@ -394,6 +394,8 @@ pub(super) fn duty_delay(cpu: Option<u64>, elapsed: u64, duty: u64) -> u64 {
 pub(super) struct Sampler {
     enabled: bool,
     last: Option<(u64, u64)>,
+    pending_ns: u64,
+    pending_bytes: u64,
     allocation_rate: u64,
     mark_rate: Option<u64>,
 }
@@ -403,6 +405,8 @@ impl Default for Sampler {
         Self {
             enabled: willow_abi::settings::gc_pacer(),
             last: None,
+            pending_ns: 0,
+            pending_bytes: 0,
             allocation_rate: 0,
             mark_rate: None,
         }
@@ -438,7 +442,10 @@ impl Sampler {
 
     /// Collection time is not mutator allocation time. Resume the sampling
     /// window without treating a long GC pause as a fall in allocation demand.
-    /// Occupancy and hard reservation accounting remain independent.
+    /// Already observed partial intervals survive: frequent short collections
+    /// must not prevent the sampler ever reaching its minimum active window.
+    /// The unobserved collection gap is discarded; occupancy and hard
+    /// reservation accounting remain independent.
     pub(super) fn resume_allocation(&mut self, ns: u64, bytes: u64) {
         self.last = Some((ns, bytes));
     }
@@ -448,24 +455,38 @@ impl Sampler {
             self.last = Some((ns, bytes));
             return;
         };
-        if ns > old_ns && ns - old_ns < ALLOCATION_SAMPLE_NS && bytes >= old_bytes {
-            return;
-        }
         self.last = Some((ns, bytes));
         let Some(elapsed) = ns.checked_sub(old_ns).filter(|&elapsed| elapsed != 0) else {
+            self.pending_ns = 0;
+            self.pending_bytes = 0;
             self.allocation_rate = 0;
             self.mark_rate = None;
             return;
         };
         let Some(allocated) = bytes.checked_sub(old_bytes) else {
+            self.pending_ns = 0;
+            self.pending_bytes = 0;
             self.allocation_rate = 0;
             self.mark_rate = None;
             return;
         };
-        let rate = mul_div_ceil(allocated, 1_000_000_000, u128::from(elapsed));
         if elapsed > 5_000_000_000 {
+            self.pending_ns = 0;
+            self.pending_bytes = 0;
             self.mark_rate = None;
         }
+        self.pending_ns = self.pending_ns.saturating_add(elapsed);
+        self.pending_bytes = self.pending_bytes.saturating_add(allocated);
+        if self.pending_ns < ALLOCATION_SAMPLE_NS {
+            return;
+        }
+        let rate = mul_div_ceil(
+            self.pending_bytes,
+            1_000_000_000,
+            u128::from(self.pending_ns),
+        );
+        self.pending_ns = 0;
+        self.pending_bytes = 0;
         self.allocation_rate = if self.allocation_rate == 0 || elapsed > 5_000_000_000 {
             rate
         } else {
@@ -667,40 +688,46 @@ mod tests {
         use super::super::*;
         let owner = crate::runtime::Runtime::new(crate::scheduler::environment_worker_config);
         let other = crate::runtime::Runtime::new(crate::scheduler::environment_worker_config);
-        for native in [0, GC_TLAB_CHUNK_SIZE, GC_TLAB_CHUNK_SIZE + 1, usize::MAX] {
-            let mut state = GcState {
-                total_allocated_bytes: GC_TLAB_CHUNK_SIZE as u64,
-                ..GcState::default()
-            };
-            owner
-                .gc
-                .native_accounting
-                .bytes
-                .store(native, Ordering::Relaxed);
-            owner.gc.headroom.policy.store(19, Ordering::Release);
-            other.gc.headroom.policy.store(23, Ordering::Release);
-            frame_allocation_in(
-                &owner,
-                &mut state,
-                willow_abi::GC_BITMAP_FRAME_TYPE_ID,
-                0,
-                1024,
-                0,
-            );
-            let granted = native <= GC_TLAB_CHUNK_SIZE;
-            assert_eq!(
-                state.threshold_bytes as u64,
-                if granted {
-                    FRAME_STARTUP_GOAL
-                } else {
-                    MIN_GOAL
-                }
-            );
-            assert_eq!(
-                owner.gc.headroom.policy.load(Ordering::Acquire),
-                if granted { 0 } else { 19 }
-            );
-            assert_eq!(other.gc.headroom.policy.load(Ordering::Acquire), 23);
+        for observed in [
+            GC_TLAB_CHUNK_SIZE - 1,
+            GC_TLAB_CHUNK_SIZE,
+            GC_TLAB_CHUNK_SIZE + 16 * old_lab::OLD_LAB_BYTES,
+        ] {
+            for native in [0, GC_TLAB_CHUNK_SIZE, GC_TLAB_CHUNK_SIZE + 1, usize::MAX] {
+                let mut state = GcState {
+                    total_allocated_bytes: observed as u64,
+                    ..GcState::default()
+                };
+                owner
+                    .gc
+                    .native_accounting
+                    .bytes
+                    .store(native, Ordering::Relaxed);
+                owner.gc.headroom.policy.store(19, Ordering::Release);
+                other.gc.headroom.policy.store(23, Ordering::Release);
+                frame_allocation_in(
+                    &owner,
+                    &mut state,
+                    willow_abi::GC_BITMAP_FRAME_TYPE_ID,
+                    0,
+                    1024,
+                    0,
+                );
+                let granted = observed >= GC_TLAB_CHUNK_SIZE && native <= observed;
+                assert_eq!(
+                    state.threshold_bytes as u64,
+                    if granted {
+                        FRAME_STARTUP_GOAL
+                    } else {
+                        MIN_GOAL
+                    }
+                );
+                assert_eq!(
+                    owner.gc.headroom.policy.load(Ordering::Acquire),
+                    if granted { 0 } else { 19 }
+                );
+                assert_eq!(other.gc.headroom.policy.load(Ordering::Acquire), 23);
+            }
         }
         owner.gc.native_accounting.bytes.store(0, Ordering::Relaxed);
     }
@@ -942,6 +969,60 @@ mod tests {
         sampler.mark(100, Some(100));
         sampler.allocation(6_000_000_002, 1000);
         assert_eq!(sampler.mark_rate, None);
+    }
+
+    #[test]
+    fn partial_allocation_samples_survive_collection_resumes() {
+        for pause in [0, 1_000_000, 10_000_000_000u64] {
+            let mut sampler = Sampler::default();
+            sampler.set_enabled_for_test(true);
+            sampler.allocation(0, 0);
+            let (mut time, mut bytes) = (0, 0);
+            for sample in 1..=32 {
+                time += ALLOCATION_SAMPLE_NS / 16;
+                bytes += 65536;
+                assert!(sampler.sample_due(bytes));
+                sampler.allocation(time, bytes);
+                assert!(!sampler.sample_due(bytes + 65535));
+                assert_eq!(
+                    sampler.allocation_rate,
+                    if sample < 16 { 0 } else { 1_048_576_000 }
+                );
+                // Neither collection time nor unobserved allocation contributes.
+                time += pause;
+                bytes += 1000;
+                sampler.resume_allocation(time, bytes);
+                sampler.resume_allocation(time, bytes);
+            }
+            assert_eq!(sampler.pending_ns, 0);
+            assert_eq!(sampler.pending_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn partial_allocation_samples_clear_on_invalid_and_idle_windows() {
+        for (next_time, next_bytes) in [(1, 100), (100_000, 100), (200_000, 1)] {
+            let mut sampler = Sampler::default();
+            sampler.allocation(0, 0);
+            sampler.allocation(100_000, 65536);
+            assert_ne!(sampler.pending_bytes, 0);
+            sampler.mark(100, Some(100));
+            sampler.allocation(next_time, next_bytes);
+            assert_eq!((sampler.pending_ns, sampler.pending_bytes), (0, 0));
+            assert_eq!(sampler.allocation_rate, 0);
+            assert_eq!(sampler.mark_rate, None);
+        }
+        let mut sampler = Sampler::default();
+        sampler.allocation(0, 0);
+        sampler.allocation(100_000, 65536);
+        sampler.mark(100, Some(100));
+        sampler.allocation(6_000_100_000, 65542);
+        assert_eq!(
+            sampler.allocation_rate, 1,
+            "idle sample discards prior burst"
+        );
+        assert_eq!(sampler.mark_rate, None);
+        assert_eq!((sampler.pending_ns, sampler.pending_bytes), (0, 0));
     }
 
     #[test]

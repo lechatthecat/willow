@@ -324,12 +324,8 @@ fn add_address_root_in(
              use willow_gc_add_runtime_root_slot",
         );
     }
-    if marking
-        && let Some(cycle) = willow_abi::sync::recover_lock(owner.heap.lock())
-            .concurrent_cycle
-            .as_ref()
-    {
-        cycle.enqueue(object);
+    if marking {
+        enqueue_registered_root(owner, object);
     }
     if owner.tlab_ever_allocated.load(Ordering::Acquire) && owes_initial_scan(object) {
         owner.runtime_roots.add_pending(object);
@@ -411,6 +407,22 @@ pub unsafe extern "C" fn willow_gc_add_runtime_root_slot(slot: *mut *mut u8) {
     unsafe { add_runtime_root_slot_in(crate::runtime::current(), slot) };
 }
 
+// Registered mutators cannot cross their owner's stop while publishing roots.
+// Other callers retain the original heap-locked lookup and enqueue, including
+// legacy admission and TLS teardown where cache lifetime cannot be assumed.
+fn enqueue_registered_root(owner: &GcRuntime, object: *mut u8) {
+    if safepoint::current_thread_is_registered_in(owner) {
+        if let Some((_, cycle)) = marking::cached_cycle_in(owner) {
+            cycle.enqueue(object);
+        }
+    } else if let Some(cycle) = willow_abi::sync::recover_lock(owner.heap.lock())
+        .concurrent_cycle
+        .as_ref()
+    {
+        cycle.enqueue(object);
+    }
+}
+
 /// # Safety
 /// A non-null slot must be initialized to null or a live managed payload in the owning
 /// runtime. Keep its aligned storage live at a stable address through matching removal for
@@ -427,13 +439,9 @@ pub(crate) unsafe fn add_runtime_root_slot_in(owner: &crate::runtime::Runtime, s
     // As for address roots: publication cannot cross a safepoint, and an
     // active cycle must see the referent even if the holder drops it later.
     let phase = owner.mark_phase();
-    if phase.load(Ordering::Acquire) != 0
-        && let Some(cycle) = willow_abi::sync::recover_lock(owner.gc.heap.lock())
-            .concurrent_cycle
-            .as_ref()
-    {
+    if phase.load(Ordering::Acquire) != 0 {
         // SAFETY: the caller guarantees a valid slot.
-        cycle.enqueue(unsafe { *slot });
+        enqueue_registered_root(&owner.gc, unsafe { *slot });
     }
     RuntimePathObservation::root_slot_registration(|| &owner.gc.path_observation);
     // A registered mutator logs the registration without a shared lock; the
@@ -669,6 +677,60 @@ pub(crate) fn parked_root_counts_for_test() -> (usize, usize) {
 
 #[cfg(test)]
 mod inline_root_tests {
+    #[test]
+    fn root_addition_cycle_cache_counts_registered_and_fallback_paths() {
+        for enrolled in [false, true] {
+            for count in [1usize, 16, 256] {
+                let owner =
+                    crate::runtime::Runtime::new(crate::scheduler::environment_worker_config);
+                // SAFETY: An old scalar payload with no managed references.
+                let object = unsafe { allocate_old_in(&owner, 0, 0, 8, 0) };
+                let registration = enrolled.then(|| MutatorRegistration::new_in(&owner));
+                for _epoch in 0..2 {
+                    let cycle = Arc::new(ConcurrentCycle::new(
+                        std::iter::empty(),
+                        Default::default(),
+                        Default::default(),
+                        0,
+                    ));
+                    cycle.late_published.store(false, Ordering::Release);
+                    marking::set_concurrent_cycle_in(
+                        &owner.gc,
+                        &mut owner.gc.heap.lock().unwrap(),
+                        Some(cycle),
+                    );
+                    owner.gc.mark_phase().store(1, Ordering::Release);
+                    if enrolled {
+                        assert!(marking::cached_cycle_in(&owner.gc).is_some());
+                    }
+                    let before = owner.gc.heap.acquisitions();
+                    let mut slots = vec![object; count];
+                    for slot in &mut slots {
+                        add_address_root_in(&owner.gc, object, |_| false);
+                        // SAFETY: Stable initialized slot retained until matching removal.
+                        unsafe { add_runtime_root_slot_in(&owner, slot) };
+                    }
+                    assert_eq!(
+                        owner.gc.heap.acquisitions() - before,
+                        if enrolled { 0 } else { 2 * count as u64 }
+                    );
+                    owner.gc.mark_phase().store(0, Ordering::Release);
+                    for slot in &mut slots {
+                        remove_runtime_root_in(&owner, object);
+                        // SAFETY: Matching registration retains this initialized slot.
+                        unsafe { remove_runtime_root_slot_in(&owner, slot) };
+                    }
+                    marking::set_concurrent_cycle_in(
+                        &owner.gc,
+                        &mut owner.gc.heap.lock().unwrap(),
+                        None,
+                    );
+                }
+                drop(registration);
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

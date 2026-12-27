@@ -109,7 +109,12 @@ fn allocation_should_collect_sample_in(
     if !stress && (state.concurrent_cycle.is_some() || state.sweeping.is_some()) {
         return false;
     }
-    if sync {
+    if object.is_some() {
+        // Runtime buffers publish at refill just as generated TLABs do.
+        // Merge this caller without rescanning unrelated registered buffers.
+        // Full collection/telemetry samples retain the explicit sync path.
+        old_lab::sync_local_in(owner, &mut state);
+    } else if sync {
         tlab::sync_tlab_bytes_in(&owner.gc, &mut state);
     }
     if let Some((layout_id, type_id, payload_size, mask)) = object {
@@ -424,42 +429,6 @@ pub unsafe extern "C" fn willow_gc_alloc_slow(
     }
 }
 
-/// Shared TLAB miss handling for generated code and the runtime's own TLAB
-/// ([`runtime_tlab`]). The caller decides whether this thread's root slots are
-/// relocatable for any collection started here.
-///
-/// # Safety
-/// A non-null TLAB must be the initialized, naturally aligned allocation block of this mutator
-/// in the selected runtime (initially zeroed). Keep its address and storage valid until
-/// retirement AND removal from the registry, including during stops and teardown; only the
-/// owning mutator may bump it, following the collector stop protocol. The effective u32 type
-/// ID, payload size, alignment, tracing metadata and layout ID must describe the same object.
-/// For the bitmap type the mask is the address of an aligned immutable [count, bits...]
-/// descriptor covering all payload words, live through reclamation and any collector
-/// snapshots. For native types, install compatible hooks and initialize their full payload
-/// before any safepoint, publication, or possible finalization. Maintain initialized managed
-/// references in traced slots.
-pub(super) unsafe fn tlab_alloc_slow(
-    state_address: usize,
-    layout_id: u64,
-    type_id: i64,
-    payload_size: i64,
-    gc_ref_mask: u64,
-) -> *mut u8 {
-    // SAFETY: The caller retains this owner-thread TLAB through unregistration and supplies
-    // the matching type and tracing layout.
-    unsafe {
-        tlab_alloc_slow_in(
-            crate::runtime::current(),
-            state_address,
-            layout_id,
-            type_id,
-            payload_size,
-            gc_ref_mask,
-        )
-    }
-}
-
 /// # Safety
 /// A non-null TLAB must be the initialized, naturally aligned allocation block of this mutator
 /// in the selected runtime (initially zeroed). Keep its address and storage valid until
@@ -479,6 +448,68 @@ pub(super) unsafe fn tlab_alloc_slow_in(
     payload_size: i64,
     gc_ref_mask: u64,
 ) -> *mut u8 {
+    // SAFETY: Forward the same owner, stable TLAB and object metadata under
+    // the generated ABI's unchanged size admission policy.
+    unsafe {
+        tlab_alloc_slow_policy_in::<GC_TLAB_MAX_OBJECT_SIZE>(
+            owner,
+            state_address,
+            layout_id,
+            type_id,
+            payload_size,
+            gc_ref_mask,
+        )
+    }
+}
+
+/// Shared generated/runtime refill path; only movable-size admission differs.
+/// # Safety
+/// Same ownership, publication and tracing contract as `tlab_alloc_slow_in`.
+/// `MAX_OBJECT_SIZE` must not exceed one TLAB chunk.
+pub(super) unsafe fn tlab_alloc_slow_policy_in<const MAX_OBJECT_SIZE: usize>(
+    owner: &crate::runtime::Runtime,
+    state_address: usize,
+    layout_id: u64,
+    type_id: i64,
+    payload_size: i64,
+    gc_ref_mask: u64,
+) -> *mut u8 {
+    // SAFETY: The generated/default policy retains fully zeroed chunk storage.
+    unsafe {
+        tlab_alloc_slow_initialized_in::<MAX_OBJECT_SIZE, true>(
+            owner,
+            state_address,
+            layout_id,
+            type_id,
+            payload_size,
+            gc_ref_mask,
+            payload_size as usize,
+        )
+    }
+}
+
+/// Shared refill with explicit payload initialization for runtime-result storage.
+/// # Safety
+/// Same layout and ownership contract as `tlab_alloc_slow_in`. For nonzeroed chunks,
+/// only `zeroed_payload` bytes may be read until the caller initializes more; tracing
+/// and finalization must respect that initialized prefix. Generated code must never
+/// receive this block's cursor unless `ZEROED` is true.
+pub(super) unsafe fn tlab_alloc_slow_initialized_in<
+    const MAX_OBJECT_SIZE: usize,
+    const ZEROED: bool,
+>(
+    owner: &crate::runtime::Runtime,
+    state_address: usize,
+    layout_id: u64,
+    type_id: i64,
+    payload_size: i64,
+    gc_ref_mask: u64,
+    zeroed_payload: usize,
+) -> *mut u8 {
+    assert!(zeroed_payload <= payload_size as usize);
+    const {
+        assert!(MAX_OBJECT_SIZE <= GC_TLAB_CHUNK_SIZE);
+    }
     let Some(total_size) = (GC_HEADER_SIZE)
         .checked_add(payload_size as usize)
         .and_then(|size| size.checked_next_multiple_of(std::mem::align_of::<GcHeader>()))
@@ -486,7 +517,7 @@ pub(super) unsafe fn tlab_alloc_slow_in(
         crate::failure::resource_exhausted(format_args!("TLAB allocation size overflow"));
     };
     let stress = owner.diagnostics.stress_enabled(StressKind::Alloc);
-    let small = total_size <= GC_TLAB_MAX_OBJECT_SIZE;
+    let small = total_size <= MAX_OBJECT_SIZE;
     let (fast_bytes, minor_due, cached, major_due, storage_allocator) = {
         let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         // SAFETY: The mutator owns this initialized block at a stable address through
@@ -526,8 +557,10 @@ pub(super) unsafe fn tlab_alloc_slow_in(
             state.storage_allocator.share(),
         )
     };
-    let cached_storage = cached.map(tlab::ChunkStorage::from_cached);
-    sweep::assist_in(owner);
+    let cached_storage = cached.map(tlab::ChunkStorage::from_cached_initialized::<ZEROED>);
+    if small && !stress {
+        sweep::assist_in(owner);
+    }
     marking::assist_concurrent_mark_in(owner, fast_bytes.saturating_add(total_size as u64));
 
     if !stress
@@ -566,7 +599,8 @@ pub(super) unsafe fn tlab_alloc_slow_in(
         };
     }
 
-    let mut storage = cached_storage.or_else(|| tlab::ChunkStorage::allocate(&storage_allocator));
+    let mut storage = cached_storage
+        .or_else(|| tlab::ChunkStorage::allocate_initialized::<ZEROED>(&storage_allocator));
     let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
     // SAFETY: The mutator owns this initialized block at a stable address through retirement
     // and removal from this runtime.
@@ -580,7 +614,7 @@ pub(super) unsafe fn tlab_alloc_slow_in(
         drop(state);
         collect_for_budget_in(owner);
         if storage.is_none() {
-            storage = tlab::ChunkStorage::allocate(&storage_allocator);
+            storage = tlab::ChunkStorage::allocate_initialized::<ZEROED>(&storage_allocator);
         }
         state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
         // SAFETY: The mutator owns this initialized block at a stable address through
@@ -594,6 +628,11 @@ pub(super) unsafe fn tlab_alloc_slow_in(
     let Some(base) = base else {
         return allocation_failure_in(&owner.gc, &state);
     };
+    if !ZEROED {
+        // SAFETY: The admitted fresh extent is exclusive, and the requested prefix fits
+        // its payload. Clear it before header/start/cursor publication makes it traceable.
+        unsafe { base.add(GC_HEADER_SIZE).write_bytes(0, zeroed_payload) };
+    }
     let Some(header) =
         // SAFETY: The allocation cursor reserves this aligned header and its complete
         // payload. The supplied type and mask describe the initialized words.
@@ -703,7 +742,7 @@ pub(super) fn indexed_header_offset(
                 chunk.lookup_comparisons.observe(|count| {
                     count.fetch_add(1, Ordering::Relaxed);
                 });
-                usize::from(offset) <= relative
+                offset as usize <= relative
             })
             .checked_sub(1)?
     } else {
@@ -713,11 +752,11 @@ pub(super) fn indexed_header_offset(
                 chunk.lookup_comparisons.observe(|count| {
                     count.fetch_add(1, Ordering::Relaxed);
                 });
-                usize::from(*offset).cmp(&relative)
+                (*offset as usize).cmp(&relative)
             })
             .ok()?
     };
-    Some(usize::from(chunk.header_offsets[index]))
+    Some(chunk.header_offsets[index] as usize)
 }
 
 pub(super) fn old_region_objects(state: &GcState) -> impl Iterator<Item = HeapObject> + '_ {
@@ -763,12 +802,50 @@ pub(super) unsafe fn allocate_object(
     payload_size: i64,
     gc_ref_mask: u64,
 ) -> *mut u8 {
+    // SAFETY: Preserve the public allocator's complete zero-initialization contract.
+    unsafe { allocate_object_initialized(layout_id, type_id, payload_size, gc_ref_mask, Zeroed) }
+}
+
+/// Initialization policy for the shared allocation path. Implementations are private
+/// to the collector; the default zero-sized policy compiles to full-span clearing.
+pub(super) trait Initialization: Copy {
+    fn zeroed_bytes(self, span: usize) -> usize;
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Zeroed;
+impl Initialization for Zeroed {
+    fn zeroed_bytes(self, span: usize) -> usize {
+        span
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ZeroedPrefix(pub(super) usize);
+impl Initialization for ZeroedPrefix {
+    fn zeroed_bytes(self, span: usize) -> usize {
+        let bytes = GC_HEADER_SIZE + self.0;
+        assert!(bytes <= span, "initialized prefix exceeds allocation");
+        bytes
+    }
+}
+
+/// # Safety
+/// In addition to the ordinary allocation layout contract, tracing and finalization
+/// must not read beyond the zeroed prefix until the caller initializes and publishes
+/// those bytes. No byte outside the prefix may be read before initialization.
+pub(super) unsafe fn allocate_object_initialized<I: Initialization>(
+    layout_id: u64,
+    type_id: u32,
+    payload_size: i64,
+    gc_ref_mask: u64,
+    initialization: I,
+) -> *mut u8 {
     if payload_size < 0 {
         crate::failure::fatal_invariant("negative managed allocation size");
     }
     let total_size = (payload_size as u64).saturating_add(GC_HEADER_SIZE as u64);
     let owner = crate::runtime::current();
-    sweep::assist_in(owner);
     assist_concurrent_mark_in(owner, total_size);
     let stress = owner.diagnostics.stress_enabled(StressKind::Alloc);
     // A due check charges the chunk it covers against the lock-free headroom
@@ -788,7 +865,16 @@ pub(super) unsafe fn allocate_object(
     }
     // SAFETY: The allocation path forwards the validated payload extent, type and tracing
     // layout; its caller initializes native fields before collection.
-    unsafe { allocate_old_in(owner, layout_id, type_id, payload_size, gc_ref_mask) }
+    unsafe {
+        allocate_old_initialized_in(
+            owner,
+            layout_id,
+            type_id,
+            payload_size,
+            gc_ref_mask,
+            initialization,
+        )
+    }
 }
 
 // Process-wide identity allocation prevents a reused owner address or equal
@@ -1041,85 +1127,11 @@ pub(super) unsafe fn allocate_old(
     }
 }
 
-/// # Safety
-/// The type, tracing metadata and payload size must satisfy the allocation contract of
-/// willow_gc_alloc_layout, including reserved bitmap descriptors and native initialization.
-pub(super) unsafe fn allocate_old_in(
-    owner: &crate::runtime::Runtime,
-    layout_id: u64,
-    type_id: u32,
-    payload_size: i64,
-    gc_ref_mask: u64,
-) -> *mut u8 {
-    RuntimePathObservation::old_allocation(|| &owner.gc.path_observation);
-    if payload_size < 0 {
-        crate::failure::fatal_invariant("negative managed allocation size");
-    }
-    let payload_size = payload_size as usize;
-    // Large runtime allocations can consume an arbitrary number of bytes
-    // between generated loop polls. Service the initial handshake too, when
-    // no mark epoch exists yet and mark assists therefore return immediately.
-    if payload_size > GC_TLAB_MAX_OBJECT_SIZE.saturating_sub(GC_HEADER_SIZE)
-        && !cycle_wait::is_collector()
-    {
-        safepoint::safepoint_in(owner);
-    }
-    if old_lab::enabled_in(owner)
-        && let Some((total, span)) = old_lab::span_for(payload_size)
-        && total <= GC_TLAB_MAX_OBJECT_SIZE
-        && old_lab::available_in(owner)
-    {
-        // Small runtime objects bump-allocate in this thread's old buffer and
-        // take the heap mutex only to refill it.
-        if let Some(object) =
-            // SAFETY: The allocation path forwards the validated payload extent, type and
-            // tracing layout; its caller initializes native fields before collection.
-            unsafe {
-                old_lab::try_allocate_in(owner, type_id, layout_id, gc_ref_mask, total, span)
-            }
-        {
-            return object.payload().as_ptr();
-        }
-        let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
-        let refill = |state: &mut GcState| {
-            // SAFETY: The allocation path forwards the validated payload extent, type and
-            // tracing layout; its caller initializes native fields before collection.
-            unsafe {
-                old_lab::refill_and_allocate_in(
-                    owner,
-                    state,
-                    type_id,
-                    layout_id,
-                    gc_ref_mask,
-                    total,
-                    span,
-                )
-            }
-        };
-        let mut object = refill(&mut state);
-        for _ in 0..BUDGET_COLLECTION_RETRIES {
-            if object.is_some()
-                || (state.memory_limit_bytes.is_none() && !state.soft_memory.enabled())
-            {
-                break;
-            }
-            let released = state.released_bytes;
-            drop(state);
-            collect_for_budget_in(owner);
-            state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
-            object = refill(&mut state);
-            if state.released_bytes == released {
-                break;
-            }
-        }
-        let Some(object) = object else {
-            return allocation_failure_in(&owner.gc, &state);
-        };
-        return object.payload().as_ptr();
-    }
-    // TLAB byte merging is O(TLABs); the policy checks and TLAB slow path that
-    // read those bytes merge them, so the per-object path does not.
-    let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
+/// Apply shared old-allocation pacing only on direct allocation or buffer refill.
+fn pace_old_allocation<'a>(
+    owner: &'a crate::runtime::Runtime,
+    mut state: std::sync::MutexGuard<'a, GcState>,
+) -> std::sync::MutexGuard<'a, GcState> {
     // A coordinator request can still be queued before collector election.
     // Large allocations must not turn OS scheduling latency into unbounded
     // heap growth. Request/join initial publication once the fixed request
@@ -1137,10 +1149,6 @@ pub(super) unsafe fn allocate_old_in(
         cycle_wait::start_for_allocation_in(owner);
         state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
     }
-    // New objects are outside the sweep snapshot. Bound this floating garbage
-    // rather than feeding unlimited sweep-time growth into the next live goal.
-    // Check under the allocation lock, so concurrent allocators share one
-    // budget and overshoot by at most one admitted object.
     while sweep::allocation_budget_exhausted(&state) {
         drop(state);
         if !cycle_wait::wait_for_sweep_budget_in(owner) {
@@ -1149,6 +1157,133 @@ pub(super) unsafe fn allocate_old_in(
         }
         state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
     }
+    state
+}
+
+/// Shared miss admission: buffered hits require neither a sweep cursor visit
+/// nor the heap lock. Generated young misses retain their own admission path.
+fn prepare_old_allocation_in(
+    owner: &crate::runtime::Runtime,
+    buffered: bool,
+) -> std::sync::MutexGuard<'_, GcState> {
+    sweep::assist_in(owner);
+    let mut state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
+    if buffered {
+        old_lab::sync_local_in(owner, &mut state);
+    }
+    pace_old_allocation(owner, state)
+}
+
+/// # Safety
+/// The type, tracing metadata and payload size must satisfy the allocation contract of
+/// willow_gc_alloc_layout, including reserved bitmap descriptors and native initialization.
+pub(super) unsafe fn allocate_old_in(
+    owner: &crate::runtime::Runtime,
+    layout_id: u64,
+    type_id: u32,
+    payload_size: i64,
+    gc_ref_mask: u64,
+) -> *mut u8 {
+    // SAFETY: The ordinary entry retains full-span clearing.
+    unsafe {
+        allocate_old_initialized_in(owner, layout_id, type_id, payload_size, gc_ref_mask, Zeroed)
+    }
+}
+
+/// # Safety
+/// The layout and initialized-prefix contract of allocate_object_initialized applies.
+pub(super) unsafe fn allocate_old_initialized_in<I: Initialization>(
+    owner: &crate::runtime::Runtime,
+    layout_id: u64,
+    type_id: u32,
+    payload_size: i64,
+    gc_ref_mask: u64,
+    initialization: I,
+) -> *mut u8 {
+    RuntimePathObservation::old_allocation(|| &owner.gc.path_observation);
+    if payload_size < 0 {
+        crate::failure::fatal_invariant("negative managed allocation size");
+    }
+    let payload_size = payload_size as usize;
+    // Large runtime allocations can consume an arbitrary number of bytes
+    // between generated loop polls. Service the initial handshake too, when
+    // no mark epoch exists yet and mark assists therefore return immediately.
+    if payload_size > GC_TLAB_MAX_OBJECT_SIZE.saturating_sub(GC_HEADER_SIZE)
+        && !cycle_wait::is_collector()
+    {
+        safepoint::safepoint_in(owner);
+    }
+    if old_lab::enabled_in(owner)
+        && let Some((_, span)) = old_lab::span_for(payload_size)
+        && span <= old_lab::MAX_OBJECT_SPAN
+        && old_lab::available_in(owner)
+    {
+        // Eligible runtime objects bump-allocate in this thread's old buffer and
+        // take the heap mutex only to refill it.
+        if let Some(object) =
+            // SAFETY: The allocation path forwards the validated payload extent, type and
+            // tracing layout; its caller initializes native fields before collection.
+            unsafe {
+                old_lab::try_allocate_in(
+                    owner,
+                    raw_heap::TraceMetadata {
+                        type_id,
+                        layout_id,
+                        gc_ref_mask,
+                        payload_size,
+                    },
+                    span,
+                    initialization,
+                )
+            }
+        {
+            return object.payload().as_ptr();
+        }
+        let mut state = prepare_old_allocation_in(owner, true);
+        let refill = |state: &mut GcState| {
+            // SAFETY: The allocation path forwards the validated payload extent, type and
+            // tracing layout; its caller initializes native fields before collection.
+            unsafe {
+                old_lab::refill_and_allocate_in(
+                    owner,
+                    state,
+                    raw_heap::TraceMetadata {
+                        type_id,
+                        layout_id,
+                        gc_ref_mask,
+                        payload_size,
+                    },
+                    span,
+                    initialization,
+                )
+            }
+        };
+        let mut object = refill(&mut state);
+        for _ in 0..BUDGET_COLLECTION_RETRIES {
+            if object.is_some()
+                || (state.memory_limit_bytes.is_none() && !state.soft_memory.enabled())
+            {
+                break;
+            }
+            let released = state.released_bytes;
+            drop(state);
+            collect_for_budget_in(owner);
+            state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
+            old_lab::sync_local_in(owner, &mut state);
+            state = pace_old_allocation(owner, state);
+            object = refill(&mut state);
+            if state.released_bytes == released {
+                break;
+            }
+        }
+        let Some(object) = object else {
+            return allocation_failure_in(&owner.gc, &state);
+        };
+        return object.payload().as_ptr();
+    }
+    // TLAB byte merging is O(TLABs); the policy checks and TLAB slow path that
+    // read those bytes merge them, so the per-object path does not.
+    let mut state = prepare_old_allocation_in(owner, false);
     // SAFETY: The allocation path forwards the validated payload extent, type and tracing
     // layout; its caller initializes native fields before collection.
     let mut header = unsafe {
@@ -1171,6 +1306,7 @@ pub(super) unsafe fn allocate_old_in(
         drop(state);
         collect_for_budget_in(owner);
         state = willow_abi::sync::recover_lock(owner.gc.heap.lock());
+        state = pace_old_allocation(owner, state);
         // SAFETY: The allocation path forwards the validated payload extent, type and tracing
         // layout; its caller initializes native fields before collection.
         header = unsafe {
@@ -1196,4 +1332,130 @@ pub(super) unsafe fn allocate_old_in(
         state.tlab_large_allocations = state.tlab_large_allocations.saturating_add(1);
     }
     header.payload().as_ptr()
+}
+
+#[cfg(test)]
+mod policy_merge_tests {
+    use super::*;
+
+    #[test]
+    fn object_policy_preserves_multiple_generated_buffer_lag() {
+        for count in [1, 4, 16] {
+            let owner = crate::runtime::Runtime::new(crate::scheduler::environment_worker_config);
+            owner.gc.old_lab_policy.store(true, Ordering::Release);
+            {
+                let mut state = owner.gc.heap.lock().unwrap();
+                state.threshold_bytes = usize::MAX;
+                state.nursery_threshold_bytes = usize::MAX;
+                state.pacer_trigger = u64::MAX;
+            }
+            let mut buffers: Vec<_> = (0..count).map(|_| Box::new(GcTlabState::new())).collect();
+            let registration = MutatorRegistration::new_in(&owner);
+            let bytes = GC_HEADER_SIZE + 8;
+            let mut pending = 0;
+            for tls in &mut buffers {
+                assert!(
+                    // SAFETY: boxed TLAB state stays stable until registration is dropped.
+                    !unsafe { tlab_alloc_slow_in(&owner, &raw mut **tls as usize, 0, 0, 8, 0) }
+                        .is_null()
+                );
+                let mut cursor = tls.cursor.load(Ordering::Acquire);
+                while tls.limit.load(Ordering::Acquire) - cursor >= bytes {
+                    // SAFETY: reserve a complete aligned scalar object in this live chunk.
+                    unsafe {
+                        initialize_generated_object_at_for_test(cursor as *mut u8, bytes, 0, 0, 0)
+                    }
+                    .unwrap();
+                    cursor += bytes;
+                    pending += bytes as u64;
+                    tls.cursor.store(cursor, Ordering::Release);
+                }
+            }
+            for _ in 0..2 {
+                // SAFETY: scalar old allocation, no references or native hooks.
+                assert!(!unsafe { allocate_old_in(&owner, 0, 0, 8, 0) }.is_null());
+            }
+            let before = owner.gc.heap.lock().unwrap().total_allocated_bytes;
+            assert!(!allocation_should_collect_sample_in(
+                &owner,
+                true,
+                Some((0, 0, 8, 0))
+            ));
+            assert_eq!(
+                owner.gc.heap.lock().unwrap().total_allocated_bytes,
+                before + bytes as u64
+            );
+            assert!(pending <= (count * GC_TLAB_CHUNK_SIZE) as u64);
+            assert!(!allocation_should_collect_sample_in(&owner, true, None));
+            assert_eq!(
+                owner.gc.heap.lock().unwrap().total_allocated_bytes,
+                before + bytes as u64 + pending
+            );
+            drop(registration);
+        }
+    }
+
+    #[test]
+    fn object_policy_samples_merge_only_the_calling_lab() {
+        for peers in [1, 4, 16] {
+            for samples in [1, 4, 16] {
+                let owner = std::sync::Arc::new(crate::runtime::Runtime::new(
+                    crate::scheduler::environment_worker_config,
+                ));
+                owner.gc.old_lab_policy.store(true, Ordering::Release);
+                {
+                    let mut state = owner.gc.heap.lock().unwrap();
+                    state.threshold_bytes = usize::MAX;
+                    state.pacer_trigger = u64::MAX;
+                }
+                let ready = std::sync::Arc::new(std::sync::Barrier::new(peers + 1));
+                let done = std::sync::Arc::new(std::sync::Barrier::new(peers + 1));
+                std::thread::scope(|scope| {
+                    for _ in 0..peers {
+                        let owner = owner.clone();
+                        let ready = ready.clone();
+                        let done = done.clone();
+                        scope.spawn(move || {
+                            let _registration = MutatorRegistration::new_in(&owner);
+                            // SAFETY: scalar storage with no traced references.
+                            assert!(!unsafe { allocate_old_in(&owner, 0, 0, 8, 0) }.is_null());
+                            // SAFETY: a second scalar object remains in the active buffer.
+                            assert!(!unsafe { allocate_old_in(&owner, 0, 0, 8, 0) }.is_null());
+                            ready.wait();
+                            done.wait();
+                        });
+                    }
+                    let _registration = MutatorRegistration::new_in(&owner);
+                    ready.wait();
+                    struct ReleasePeers<'a>(&'a std::sync::Barrier);
+                    impl Drop for ReleasePeers<'_> {
+                        fn drop(&mut self) {
+                            self.0.wait();
+                        }
+                    }
+                    let release_peers = ReleasePeers(&done);
+                    let bytes = (GC_HEADER_SIZE + 8) as u64;
+                    for sample in 1..=samples {
+                        // SAFETY: scalar storage with no traced references.
+                        assert!(!unsafe { allocate_old_in(&owner, 0, 0, 8, 0) }.is_null());
+                        assert!(!allocation_should_collect_sample_in(
+                            &owner,
+                            true,
+                            Some((0, 0, 8, 0)),
+                        ));
+                        assert_eq!(
+                            owner.gc.heap.lock().unwrap().total_allocated_bytes,
+                            (sample + peers as u64) * bytes
+                        );
+                    }
+                    assert!(!allocation_should_collect_sample_in(&owner, true, None));
+                    assert_eq!(
+                        owner.gc.heap.lock().unwrap().total_allocated_bytes,
+                        (samples + 2 * peers as u64) * bytes
+                    );
+                    drop(release_peers);
+                });
+            }
+        }
+    }
 }

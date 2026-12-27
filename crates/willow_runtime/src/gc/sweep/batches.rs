@@ -45,6 +45,8 @@ struct Report {
     sweep_wall_ns: u64,
     partial_batches: u64,
     heap_holds: u64,
+    #[cfg(test)]
+    drop_registry_locks: u64,
     // Allocation-index descents; tests bound them by heap holds.
     #[cfg(test)]
     index_reads: u64,
@@ -113,7 +115,7 @@ struct Cursor {
     chunk_live: bool,
     chunk_old: bool,
     build_headers: bool,
-    headers: Option<Vec<u16>>,
+    headers: Option<Vec<u32>>,
     dead_chunks: Vec<bool>,
     finalize_old: usize,
     finalize_chunks: usize,
@@ -135,6 +137,8 @@ struct Cursor {
 
 #[derive(Default)]
 pub(crate) struct ActiveSweep {
+    #[cfg(test)]
+    pub(crate) assist_attempts: std::sync::atomic::AtomicU64,
     flag: std::sync::atomic::AtomicBool,
     release: RuntimeReleaseObservation,
     cursor: Mutex<Option<Arc<Mutex<Cursor>>>>,
@@ -151,6 +155,8 @@ impl ActiveSweep {
 
 pub(super) fn assist_in(owner: &crate::runtime::Runtime) {
     let active = &owner.gc.active_sweep;
+    #[cfg(test)]
+    active.assist_attempts.fetch_add(1, Ordering::Relaxed);
     if !active.flag.load(Ordering::Acquire) {
         return;
     }
@@ -469,14 +475,22 @@ impl Cursor {
         let region = self.old;
         let mut steps = 0;
         self.ahead.clear();
+        let mut caches = SweepCaches::new(&owner.gc);
         // Cheap Progress steps share the hold; every per-step batch limit is
         // rechecked, and a stride bounds the hold like the deadline sample.
         let action = loop {
             let remaining = limits.bytes - (self.report.bytes - before_bytes);
             let action = if self.old < self.plan.old {
-                self.old_step(owner, &mut state, assist, remaining, run - steps)
+                self.old_step(
+                    owner,
+                    &mut state,
+                    assist,
+                    remaining,
+                    run - steps,
+                    &mut caches,
+                )
             } else if self.chunks < self.plan.chunks {
-                self.chunk_step(owner, &mut state, assist, remaining)
+                self.chunk_step(owner, &mut state, assist, remaining, &mut caches)
             } else if assist {
                 Action::Yield // Finalization, hooks and release are collector-only.
             } else {
@@ -494,6 +508,11 @@ impl Cursor {
                 break action;
             }
         };
+        #[cfg(test)]
+        {
+            self.report.drop_registry_locks += caches.drops.acquisitions;
+        }
+        drop(caches);
         self.report.heap_holds += 1;
         let held_ns = elapsed_ns(held);
         self.report.heap_hold_ns = self.report.heap_hold_ns.saturating_add(held_ns);
@@ -577,6 +596,7 @@ impl Cursor {
         assist: bool,
         remaining: u64,
         want: u32,
+        caches: &mut SweepCaches<'_>,
     ) -> Action {
         let index = self.old;
         let region = &mut state.old_regions[index];
@@ -637,7 +657,7 @@ impl Cursor {
         let hook = if live {
             None
         } else {
-            match sweep_drop(&owner.gc, object.type_id()) {
+            match caches.drops.get(object.type_id()) {
                 Ok(hook) => hook,
                 Err(()) => return Action::Yield,
             }
@@ -653,14 +673,6 @@ impl Cursor {
         if assist && (hook.is_some() || work_bytes > remaining) {
             return Action::Yield;
         }
-        let reclaim_permit = if live {
-            None
-        } else {
-            match object.try_reclaim_permit() {
-                Some(permit) => Some(permit),
-                None => return Action::Yield,
-            }
-        };
         self.report.objects += 1;
         self.report.bytes += work_bytes;
         self.report.swept_objects += 1;
@@ -692,20 +704,20 @@ impl Cursor {
             }
             note_dead_frame_in(&owner.frame_lifetime, object, self.plan.epoch);
             region.allocations.remove(&offset);
-            region.mark_bitmap.unmark(offset);
+            // SAFETY: This heap-locked region is quarantined with no active LABs.
+            // Allocators cannot mutate its start map; concurrent epoch readers only load it.
+            unsafe {
+                region
+                    .mark_bitmap
+                    .bits
+                    .unset_exclusive(offset / GC_REGION_MARK_GRANULE)
+            };
             region.live_bytes = region.live_bytes.saturating_sub(size);
             let observed_type = crate::observation::Value::new(|| object.type_id());
             if object.promoted_by_publication() {
                 self.report.promoted_died_bytes += size as u64;
             }
-            reclaim(
-                &owner.gc,
-                state,
-                object,
-                size,
-                reclaim_permit
-                    .expect("reclaim branch holds the previously acquired descriptor permit"),
-            );
+            reclaim(&owner.gc, state, object, size);
             self.report.reclaimed_bytes += size as u64;
             hook.map_or(Action::Progress, |hook| {
                 Action::Drop(hook, payload, observed_type)
@@ -715,7 +727,7 @@ impl Cursor {
 
     #[allow(
         clippy::too_many_lines,
-        reason = "one resumable chunk step keeps bulk nursery handling and per-object fallback beside cursor, reclaim-permit and accounting updates, making yield-before-mutation boundaries auditable"
+        reason = "one resumable chunk step keeps bulk nursery handling and per-object fallback beside cursor, reclamation and accounting updates, making yield-before-mutation boundaries auditable"
     )]
     fn chunk_step(
         &mut self,
@@ -723,6 +735,7 @@ impl Cursor {
         state: &mut GcState,
         assist: bool,
         remaining: u64,
+        caches: &mut SweepCaches<'_>,
     ) -> Action {
         let index = self.chunks;
         let chunk = &mut state.tlab_chunks[index];
@@ -766,17 +779,14 @@ impl Cursor {
                 state.pending_sweep_chunks.start = self.chunks;
                 return Action::Progress;
             }
-            let hooks = match owner.gc.drop_registry.try_lock() {
-                Ok(hooks) => hooks,
-                Err(TryLockError::WouldBlock) => return Action::Yield,
-                Err(TryLockError::Poisoned(error)) => willow_abi::sync::recover_lock(Err(error)),
+            let no_hooks = match caches.drops.registry() {
+                Ok(hooks) => hooks.is_empty(),
+                Err(()) => return Action::Yield,
             };
-            if hooks.is_empty() {
+            if no_hooks {
                 let first = HeapObject::from_raw(chunk.base.cast())
                     .expect("nonempty dead chunk begins with a non-null object header");
-                if !first.is_async_frame()
-                    && let Some(permit) = first.try_reclaim_permit()
-                {
+                if !first.is_async_frame() {
                     #[cfg(debug_assertions)]
                     {
                         let mut end = 0;
@@ -801,7 +811,7 @@ impl Cursor {
                     let objects = chunk.mark_bitmap.bits.count() as u64;
                     self.report.bulk_dead_nursery(objects);
                     let bytes = chunk.used;
-                    first.reclaim_with_permit(permit);
+                    first.reclaim_in_place();
                     chunk.mark_bitmap.clear();
                     chunk.used = 0;
                     chunk.live_bytes = 0;
@@ -865,7 +875,6 @@ impl Cursor {
             self.report.objects += 1;
             return Action::Progress;
         }
-        let scan_start = self.offset;
         // Once the physical-header index exists, old reclaimed headers need
         // no further visits. Scan at most one atomic start-map word per step.
         let bitmap_bytes = if self.build_headers { 0 } else { 8 };
@@ -906,7 +915,7 @@ impl Cursor {
         let hook = if !object.allocated() || live {
             None
         } else {
-            match sweep_drop(&owner.gc, object.type_id()) {
+            match caches.drops.get(object.type_id()) {
                 Ok(hook) => hook,
                 Err(()) => return Action::Yield,
             }
@@ -914,29 +923,18 @@ impl Cursor {
         let work_bytes = size as u64
             + bitmap_bytes
             + if self.build_headers {
-                std::mem::size_of::<u16>() as u64
+                std::mem::size_of::<u32>() as u64
             } else {
                 0
             };
         if assist && (hook.is_some() || work_bytes > remaining) {
             return Action::Yield;
         }
-        let reclaim_permit = if live || !object.allocated() {
-            None
-        } else {
-            match object.try_reclaim_permit() {
-                Some(permit) => Some(permit),
-                None => {
-                    self.offset = scan_start;
-                    return Action::Yield;
-                }
-            }
-        };
         if self.build_headers {
             self.headers
                 .as_mut()
                 .expect("header-index building reserves storage before scanning")
-                .push(u16::try_from(offset).expect("TLAB offset"));
+                .push(u32::try_from(offset).expect("TLAB offset"));
         }
         self.offset += size;
         self.report.objects += 1;
@@ -971,14 +969,7 @@ impl Cursor {
                 }
                 self.report.promoted_died_bytes += size as u64;
             }
-            reclaim(
-                &owner.gc,
-                state,
-                object,
-                size,
-                reclaim_permit
-                    .expect("reclaim branch holds the previously acquired descriptor permit"),
-            );
+            reclaim(&owner.gc, state, object, size);
             self.report.reclaimed_bytes += size as u64;
             hook.map_or(Action::Progress, |hook| {
                 Action::Drop(hook, payload, observed_type)
@@ -1062,25 +1053,69 @@ impl Cursor {
     }
 }
 
-/// Registry updates may allocate/resize. Never wait for them under the heap
-/// mutex; a rejected lookup keeps this object's cursor and ownership intact.
-fn sweep_drop(owner: &GcRuntime, type_id: u32) -> Result<Option<DropFn>, ()> {
-    match owner.drop_registry.try_lock() {
-        Ok(registry) => Ok(registry.get(&type_id).copied()),
-        Err(TryLockError::WouldBlock) => Err(()),
-        Err(TryLockError::Poisoned(error)) => Ok(willow_abi::sync::recover_lock(Err(error))
-            .get(&type_id)
-            .copied()),
+/// Both guards live only within one bounded heap hold and leave before callbacks.
+struct SweepCaches<'a> {
+    drops: DropRegistryCache<'a>,
+}
+
+impl<'a> SweepCaches<'a> {
+    fn new(owner: &'a GcRuntime) -> Self {
+        Self {
+            drops: DropRegistryCache::new(owner),
+        }
     }
 }
 
-fn reclaim(
-    owner: &GcRuntime,
-    state: &mut GcState,
-    object: HeapObject,
-    size: usize,
-    permit: raw_heap::ReclaimPermit,
-) {
+/// Registry updates may allocate/resize, so acquisition never waits under heap.
+/// A replacement serializes after this bounded hold; captured hooks stay valid
+/// through their collector epoch, as required by registration.
+struct DropRegistryCache<'a> {
+    owner: &'a GcRuntime,
+    guard: Option<std::sync::MutexGuard<'a, HashMap<u32, DropFn>>>,
+    #[cfg(test)]
+    acquisitions: u64,
+}
+
+impl<'a> DropRegistryCache<'a> {
+    fn new(owner: &'a GcRuntime) -> Self {
+        Self {
+            owner,
+            guard: None,
+            #[cfg(test)]
+            acquisitions: 0,
+        }
+    }
+
+    fn registry(&mut self) -> Result<&HashMap<u32, DropFn>, ()> {
+        if self.guard.is_none() {
+            self.guard = Some(match self.owner.drop_registry.try_lock() {
+                Ok(registry) => registry,
+                Err(TryLockError::WouldBlock) => return Err(()),
+                Err(TryLockError::Poisoned(error)) => willow_abi::sync::recover_lock(Err(error)),
+            });
+            #[cfg(test)]
+            {
+                self.acquisitions += 1;
+            }
+        }
+        Ok(self
+            .guard
+            .as_deref()
+            .expect("successful lookup retains registry"))
+    }
+
+    fn get(&mut self, type_id: u32) -> Result<Option<DropFn>, ()> {
+        self.registry()
+            .map(|registry| registry.get(&type_id).copied())
+    }
+}
+
+#[cfg(test)]
+fn sweep_drop(owner: &GcRuntime, type_id: u32) -> Result<Option<DropFn>, ()> {
+    DropRegistryCache::new(owner).get(type_id)
+}
+
+fn reclaim(owner: &GcRuntime, state: &mut GcState, object: HeapObject, size: usize) {
     let payload = object.payload().as_ptr() as usize;
     if object.generation() == GC_GENERATION_OLD {
         owner.runtime_roots.forget_pending(payload);
@@ -1095,7 +1130,7 @@ fn reclaim(
         state.young_allocated_bytes = state.young_allocated_bytes.saturating_sub(size);
     }
     release_pin(&mut state.pin_records, &mut state.survivor_stats, payload);
-    object.reclaim_with_permit(permit);
+    object.reclaim_in_place();
     state.allocated_bytes = state.allocated_bytes.saturating_sub(size);
     state.total_frees = state.total_frees.saturating_add(1);
 }
@@ -1522,8 +1557,12 @@ mod tests {
                     drop(hooks);
                 }
                 3 => layouts::with_exclusive_registry(|| {
-                    cursor.batch(BACKGROUND, false);
-                    assert_eq!(cursor.report.reclaimed_bytes, 0);
+                    cursor.batch_with_clock(BACKGROUND, false, || 0);
+                    assert_eq!(
+                        cursor.report.reclaimed_bytes,
+                        (128 * (GC_HEADER_SIZE + 8)) as u64
+                    );
+                    assert_eq!(cursor.report.bulk_nursery_chunks, 1);
                 }),
                 4 => {
                     cursor.batch(ALLOCATION, true);
@@ -1800,6 +1839,10 @@ mod tests {
 
     unsafe fn delayed_hook(_: *mut u8) {
         assert!(runtime().heap.try_lock().is_ok(), "hook holds heap mutex");
+        assert!(
+            runtime().drop_registry.try_lock().is_ok(),
+            "hook holds drop registry"
+        );
         HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
         HOOK_ENTERED.store(true, Ordering::Release);
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
@@ -2596,7 +2639,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_sweep_descriptor_writer_contention_preserves_work_and_references() {
+    fn bounded_sweep_descriptor_writer_allows_progress_and_exact_release() {
         let _guard = isolated_runtime();
         for tlab in [false, true] {
             // SAFETY: The test controls its isolated runtime at this reset boundary; no other
@@ -2637,46 +2680,23 @@ mod tests {
                 );
                 assert!(cursor.headers.is_some());
             }
-            let before_objects = cursor.report.objects;
-            let before_bytes = cursor.report.bytes;
-            let before_cursor = cursor.offset;
             let before_frees = runtime().heap.lock().unwrap().total_frees;
             layouts::with_exclusive_registry(|| {
-                for _ in 0..64 {
-                    cursor.batch_with_clock(ALLOCATION, true, || 0);
-                    // The collector uses the same nonblocking admission, too.
-                    cursor.batch_with_clock(BACKGROUND, false, || 0);
-                    assert_eq!(cursor.offset, before_cursor);
-                    assert_eq!(cursor.report.objects, before_objects);
-                    assert_eq!(cursor.report.bytes, before_bytes);
-                    assert_eq!(cursor.report.reclaimed_bytes, 0);
-                    assert!(object.allocated());
-                    let state = runtime()
-                        .heap
-                        .try_lock()
-                        .expect("descriptor contention held heap lock");
-                    assert_eq!(state.total_frees, before_frees);
-                    validate_payload_pointer_locked(&state, pointer).unwrap();
-                    if tlab {
-                        assert!(state.tlab_chunks[0].mark_bitmap.is_marked(0));
-                        assert!(state.tlab_chunks[0].header_offsets.is_empty());
-                        assert!(cursor.headers.as_ref().unwrap().is_empty());
-                    } else {
-                        assert!(state.old_regions[0].allocations.contains_key(&0));
-                        assert!(state.old_regions[0].mark_bitmap.is_marked(0));
-                    }
-                }
+                cursor.batch_with_clock(ALLOCATION, true, || 0);
+                assert_eq!(cursor.report.reclaimed_bytes, (GC_HEADER_SIZE + 8) as u64);
+                assert!(!object.allocated());
+                assert_eq!(
+                    runtime().heap.try_lock().unwrap().total_frees,
+                    before_frees + 1
+                );
             });
-            assert_eq!(layouts::references(key), 1);
-            cursor.batch_with_clock(ALLOCATION, true, || 0);
-            assert_eq!(cursor.report.reclaimed_bytes, (GC_HEADER_SIZE + 8) as u64);
             assert_eq!(layouts::references(key), 0);
             finish(&mut cursor);
             finish(&mut cursor);
             assert_eq!(runtime().heap.lock().unwrap().total_frees, before_frees + 1);
             assert_eq!(willow_gc_allocated_bytes(), 0);
             println!(
-                "descriptor_contention tlab={tlab} rejected_batches=128 object_work=0 retained_references=1 eventual_releases=1"
+                "descriptor_writer tlab={tlab} progress_under_writer=true eventual_releases=1"
             );
             // SAFETY: The test controls its isolated runtime at this reset boundary; no other
             // mutator or subsequent access relies on the discarded heap.
@@ -2755,5 +2775,107 @@ mod tests {
             // mutator or subsequent access relies on the discarded heap.
             unsafe { reset_internal_for_test() };
         }
+    }
+    #[test]
+    fn sweep_registry_cache_bounds_locks_and_observes_replacement_between_holds() {
+        let _runtime = isolated_runtime();
+        let owner = runtime();
+        for holds in [1, 4, 16] {
+            for lookups in [1, 4, 16] {
+                let mut locks = 0;
+                for _ in 0..holds {
+                    let mut cache = DropRegistryCache::new(owner);
+                    for key in 0..lookups {
+                        assert!(cache.get(u32::MAX - key).unwrap().is_none());
+                        assert!(cache.registry().is_ok());
+                    }
+                    locks += cache.acquisitions;
+                }
+                assert_eq!(locks, holds);
+                println!("registry holds={holds} lookups={lookups} acquisitions={locks}");
+            }
+        }
+        let held = owner.drop_registry.lock().unwrap();
+        let mut blocked = DropRegistryCache::new(owner);
+        assert!(blocked.get(99308).is_err());
+        assert_eq!(blocked.acquisitions, 0);
+        drop(held);
+        // SAFETY: These leaf hooks remain valid and receive no payload in this registry test.
+        unsafe { willow_register_drop(99308, counted_hook) };
+        let mut cache = DropRegistryCache::new(owner);
+        assert!(std::ptr::fn_addr_eq(
+            cache.get(99308).unwrap().unwrap(),
+            counted_hook as DropFn
+        ));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(crate::runtime::serving(move || {
+            assert!(matches!(
+                runtime().drop_registry.try_lock(),
+                Err(TryLockError::WouldBlock)
+            ));
+            tx.send(()).unwrap();
+            // SAFETY: This replacement stays valid through all captured-hook epochs.
+            unsafe { willow_register_drop(99308, verify_owned_payload_before_release) };
+        }));
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(std::ptr::fn_addr_eq(
+            cache.get(99308).unwrap().unwrap(),
+            counted_hook as DropFn
+        ));
+        assert_eq!(cache.acquisitions, 1);
+        drop(cache);
+        writer.join().unwrap();
+        let mut next = DropRegistryCache::new(owner);
+        assert!(std::ptr::fn_addr_eq(
+            next.get(99308).unwrap().unwrap(),
+            verify_owned_payload_before_release as DropFn
+        ));
+        assert_eq!(next.acquisitions, 1);
+    }
+
+    #[test]
+    fn sweep_registry_acquisitions_scale_with_holds_not_objects() {
+        let _runtime = isolated_runtime();
+        for count in [1, 4, 16, 256] {
+            for budget in [1, 4, 16] {
+                // SAFETY: No fixture pointer escapes a completed case.
+                unsafe { reset_internal_for_test() };
+                runtime().heap.lock().unwrap().threshold_bytes = usize::MAX;
+                for _ in 0..count {
+                    assert!(!willow_alloc(8).is_null());
+                }
+                let mut cursor = closed_cursor();
+                while !cursor.done {
+                    cursor.batch(
+                        Limits {
+                            objects: budget,
+                            bytes: u64::MAX,
+                            ns: u64::MAX,
+                        },
+                        false,
+                    );
+                }
+                assert_eq!(
+                    cursor.report.reclaimed_bytes,
+                    count * (GC_HEADER_SIZE + 8) as u64
+                );
+                assert!(cursor.report.drop_registry_locks <= cursor.report.heap_holds);
+                // Each batch samples its first step before opening the hold,
+                // leaving at least stride-1 consecutive object steps per hold.
+                let holds_per_batch = budget.div_ceil(u64::from(DEADLINE_STRIDE - 1));
+                assert!(
+                    cursor.report.drop_registry_locks <= count.div_ceil(budget) * holds_per_batch
+                );
+                if count > 1 && budget > 1 {
+                    assert!(cursor.report.drop_registry_locks < count);
+                }
+                println!(
+                    "sweep objects={count} budget={budget} registry_locks={} holds={}",
+                    cursor.report.drop_registry_locks, cursor.report.heap_holds
+                );
+            }
+        }
+        // SAFETY: All sweep cursors completed and no pointers escaped.
+        unsafe { reset_internal_for_test() };
     }
 }

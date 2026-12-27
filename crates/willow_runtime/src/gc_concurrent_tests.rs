@@ -7528,8 +7528,15 @@ fn bulk_array_copy_active_marking_retains_children_and_counts_once() {
                 let before = runtime().write_barrier_calls.load(Ordering::Relaxed);
                 let copy = GcRootHandle::new(willow_array_copy(source.load()));
                 let calls = runtime().write_barrier_calls.load(Ordering::Relaxed) - before;
-                // Handle publication, bulk recording and temporary-root retirement are constant.
-                assert_eq!(calls, 4);
+                // Both paths publish the handle and bulk edge once, then retire the
+                // source root. The oversized old constructor additionally retires
+                // its runtime handle root; the movable constructor uses a shadow slot.
+                let expected = if array_buffer_layout(len, 1).is_some() {
+                    3
+                } else {
+                    4
+                };
+                assert_eq!(calls, expected);
                 willow_array_set(source.load(), 0, 0);
                 for index in 0..len {
                     assert_eq!(willow_array_get(copy.load(), index), child as i64);

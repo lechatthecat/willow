@@ -158,8 +158,9 @@ pub(crate) fn ensure_trace_registered() {
     unsafe { ARRAY_REGISTRATION.ensure(ARRAY_GC_TYPES) };
 }
 
-/// Allocate an empty, zero-initialized buffer of `cap` slots (`[len=0, e0..]`).
-fn alloc_buffer(cap: i64, flags: i64) -> *mut u8 {
+/// Allocate a buffer with a zero length and `prefix` zero-initialized slots.
+/// Capacity beyond the initialized prefix must be written before reading or publication.
+fn alloc_buffer(cap: i64, flags: i64, prefix: i64) -> *mut u8 {
     let payload = match buffer_bytes(cap, flags) {
         Some(p) => p,
         None => {
@@ -167,17 +168,27 @@ fn alloc_buffer(cap: i64, flags: i64) -> *mut u8 {
             return std::ptr::null_mut();
         }
     };
+    assert!(prefix >= 0 && prefix <= cap);
+    let zeroed = buffer_bytes(prefix, flags).expect("prefix fits validated capacity") as usize;
     let buf = if is_reference(flags) {
         ensure_trace_registered();
         // SAFETY: The constructor selects the matching payload layout and initializes its
         // fields before exposing it or reaching a GC point.
         unsafe {
-            willow_alloc_with_layout(GcObjectKind::ArrayBuffer, ARRAY_REF_TYPE_ID, payload, 0)
+            crate::gc::alloc_with_zeroed_prefix(
+                GcObjectKind::ArrayBuffer,
+                ARRAY_REF_TYPE_ID,
+                payload,
+                0,
+                zeroed,
+            )
         }
     } else {
         // SAFETY: The constructor selects the matching payload layout and initializes its
         // fields before exposing it or reaching a GC point.
-        unsafe { willow_alloc_with_layout(GcObjectKind::ArrayBuffer, 0, payload, 0) }
+        unsafe {
+            crate::gc::alloc_with_zeroed_prefix(GcObjectKind::ArrayBuffer, 0, payload, 0, zeroed)
+        }
     };
     if buf.is_null() {
         raise_with("array buffer allocation failed");
@@ -231,6 +242,21 @@ unsafe fn load_buffer_slot(buffer: *mut u8, index: i64, flags: i64) -> i64 {
 }
 
 unsafe fn store_buffer_slot(buffer: *mut u8, index: i64, value: i64, flags: i64) {
+    // SAFETY: The caller supplies a previously initialized slot for replacement.
+    unsafe { write_buffer_slot::<true>(buffer, index, value, flags) };
+}
+
+unsafe fn initialize_buffer_slot(buffer: *mut u8, index: i64, value: i64, flags: i64) {
+    // SAFETY: The caller supplies a virgin slot outside the published prefix.
+    unsafe { write_buffer_slot::<false>(buffer, index, value, flags) };
+}
+
+unsafe fn write_buffer_slot<const INITIALIZED: bool>(
+    buffer: *mut u8,
+    index: i64,
+    value: i64,
+    flags: i64,
+) {
     let is_ref = is_reference(flags);
     if is_ref {
         // SAFETY: The caller bounds the index by capacity. The GC word-aligned base and header
@@ -242,7 +268,11 @@ unsafe fn store_buffer_slot(buffer: *mut u8, index: i64, value: i64, flags: i64)
             write_barrier_array_slot(
                 buffer,
                 slot,
-                crate::gc::load_gc_reference(slot.cast()),
+                if INITIALIZED {
+                    crate::gc::load_gc_reference(slot.cast())
+                } else {
+                    std::ptr::null_mut()
+                },
                 value as *mut u8,
             )
         };
@@ -342,36 +372,42 @@ pub unsafe extern "C" fn willow_array_new_literal(len: i64, elem_is_ref: i64) ->
 // Shared allocation/GC/rooting path. Both callers validate non-negative length;
 // the literal entry also proves the old buffer payload cannot overflow.
 fn allocate_array(len: i64, elem_is_ref: i64) -> *mut u8 {
-    let Some(buffer_layout) = crate::gc::array_buffer_layout(len, elem_is_ref) else {
-        return new_old_array(len, elem_is_ref);
-    };
+    allocate_array_with_prefix(len, elem_is_ref, len)
+}
+
+fn try_allocate_array_with_prefix(len: i64, elem_is_ref: i64, prefix: i64) -> Option<*mut u8> {
+    let buffer_layout = crate::gc::array_buffer_layout_with_prefix(len, elem_is_ref, prefix)?;
     let handle_layout = crate::gc::array_handle_layout();
-    let (handle, buffer) = match crate::gc::try_alloc_young([handle_layout, buffer_layout]) {
-        Some([handle, buffer]) => (handle, buffer),
-        None => {
-            let mut handle = crate::gc::alloc_young_layout_slow(handle_layout);
-            if handle.is_null() {
-                return handle;
-            }
-            // The handle's slot is null, so a collection here traces it safely.
-            // SAFETY: The initialized slot stays at this address until its registration is
-            // popped; collection may rewrite it there.
-            unsafe { crate::gc::push_root(&raw mut handle) };
-            let buffer = match crate::gc::try_alloc_young([buffer_layout]) {
-                Some([buffer]) => buffer,
-                None => crate::gc::alloc_young_layout_slow(buffer_layout),
-            };
-            // The removed shadow-stack entry belongs to this operation.
-            crate::gc::pop_roots(1);
-            if buffer.is_null() {
-                return buffer;
-            }
-            (handle, buffer)
-        }
+    let [handle, buffer] = crate::gc::try_alloc_young([handle_layout, buffer_layout])?;
+    // SAFETY: Both fresh allocations have the requested aligned extents. No collection occurs.
+    unsafe { init_array_with_prefix(handle, buffer, len, elem_is_ref, prefix) };
+    Some(handle)
+}
+
+fn allocate_array_with_prefix(len: i64, elem_is_ref: i64, prefix: i64) -> *mut u8 {
+    if let Some(handle) = try_allocate_array_with_prefix(len, elem_is_ref, prefix) {
+        return handle;
+    }
+    let Some(buffer_layout) = crate::gc::array_buffer_layout_with_prefix(len, elem_is_ref, prefix)
+    else {
+        return new_old_array_with_prefix(len, elem_is_ref, prefix);
     };
-    // SAFETY: Both fresh allocations are word-aligned and sized for the handle and the requested
-    // buffer capacity.
-    unsafe { init_array(handle, buffer, len, elem_is_ref) };
+    let mut handle = crate::gc::alloc_young_layout_slow(crate::gc::array_handle_layout());
+    if handle.is_null() {
+        return handle;
+    }
+    // SAFETY: The initialized null slot stays here until popped; collection may rewrite it.
+    unsafe { crate::gc::push_root(&raw mut handle) };
+    let buffer = match crate::gc::try_alloc_young([buffer_layout]) {
+        Some([buffer]) => buffer,
+        None => crate::gc::alloc_young_layout_slow(buffer_layout),
+    };
+    crate::gc::pop_roots(1);
+    if buffer.is_null() {
+        return buffer;
+    }
+    // SAFETY: Both fresh allocations are aligned and sized for the requested capacity.
+    unsafe { init_array_with_prefix(handle, buffer, len, elem_is_ref, prefix) };
     handle
 }
 
@@ -409,7 +445,7 @@ fn new_old_array_with_prefix(len: i64, elem_is_ref: i64, prefix: i64) -> *mut u8
         return std::ptr::null_mut();
     }
     let handle_root = crate::gc::GcRootHandle::new(handle);
-    let buffer = alloc_buffer(len, elem_is_ref);
+    let buffer = alloc_buffer(len, elem_is_ref, prefix);
     if buffer.is_null() {
         return std::ptr::null_mut();
     }
@@ -464,15 +500,9 @@ pub(crate) fn from_native_bytes(bytes: &[u8]) -> *mut u8 {
     array
 }
 
-/// Fill a fresh zeroed handle with its length, capacity and zeroed buffer.
-///
+/// Fill a fresh handle and expose only the initialized buffer prefix.
 /// # Safety
-/// `handle` and `buffer` are fresh allocations with `len` buffer slots.
-unsafe fn init_array(handle: *mut u8, buffer: *mut u8, len: i64, elem_is_ref: i64) {
-    // SAFETY: Forward the fresh allocation contract and fully initialized zero prefix.
-    unsafe { init_array_with_prefix(handle, buffer, len, elem_is_ref, len) };
-}
-
+/// Both allocations cover `len` slots, with `prefix <= len` initialized slots.
 unsafe fn init_array_with_prefix(
     handle: *mut u8,
     buffer: *mut u8,
@@ -517,15 +547,22 @@ pub unsafe extern "C" fn willow_array_copy(arr: *mut u8) -> *mut u8 {
     let len = unsafe { array_len(arr) };
     // SAFETY: The live handle owns its buffer and the ABI fixes these word offsets.
     let is_ref = unsafe { handle_word(arr, H_IS_REF) };
-    let arr = crate::gc::GcRootHandle::new(arr);
-    let copy = new_old_array_with_prefix(len, is_ref, 0);
+    let source_root;
+    let (arr, copy) = match try_allocate_array_with_prefix(len, is_ref, 0) {
+        Some(copy) => (arr, copy),
+        None => {
+            source_root = crate::gc::GcRootHandle::new(arr);
+            let copy = allocate_array_with_prefix(len, is_ref, 0);
+            (source_root.load(), copy)
+        }
+    };
     if copy.is_null() {
         return copy;
     }
     // SAFETY: Allocation is complete; no operation below safepoints. The source remains
-    // rooted and immutable, and the destination prefix has never exposed its slots.
+    // live and immutable, and the destination prefix has never exposed its slots.
     unsafe {
-        let source = handle_buffer(arr.load());
+        let source = handle_buffer(arr);
         let destination = handle_buffer(copy);
         std::ptr::copy_nonoverlapping(
             element_slot(source, 0, is_ref),
@@ -558,7 +595,7 @@ pub unsafe extern "C" fn willow_array_copy_scalar_pairs(arr: *mut u8) -> *mut u8
     // SAFETY: The source handle is live by the caller contract and passed the null check.
     let len = unsafe { array_len(arr) };
     let arr = crate::gc::GcRootHandle::new(arr);
-    let copy = new_old_array(len, 1);
+    let copy = allocate_array(len, 1);
     if copy.is_null() {
         return copy;
     }
@@ -930,7 +967,7 @@ fn grow_rooted(
     // updated root slots after allocation in case the collector moves them.
     let arr_root = crate::gc::GcRootHandle::new(arr);
     let value_root = is_reference(flags).then(|| crate::gc::GcRootHandle::new(value as *mut u8));
-    let mut new_buf = match crate::gc::array_buffer_layout(new_cap, flags) {
+    let mut new_buf = match crate::gc::array_buffer_layout_with_prefix(new_cap, flags, 0) {
         Some(layout) => {
             let buffer = crate::gc::alloc_young_layout_slow(layout);
             if buffer.is_null() {
@@ -941,7 +978,7 @@ fn grow_rooted(
             }
             buffer
         }
-        None => alloc_buffer(new_cap, flags),
+        None => alloc_buffer(new_cap, flags, 0),
     };
     if new_buf.is_null() {
         return None;
@@ -970,7 +1007,7 @@ fn grow_rooted(
             // SAFETY: The rooted handle owns the source buffer. The destination has capacity for
             // the live elements and the appended slot.
             unsafe {
-                store_buffer_slot(new_buf, index, pair as i64, 1);
+                initialize_buffer_slot(new_buf, index, pair as i64, 1);
                 // Keep each initialized pair visible to GC during the next
                 // allocation, while leaving the old buffer unchanged.
                 set_buffer_len(new_buf, index + 1);
@@ -1005,7 +1042,7 @@ fn array_push(mut arr: *mut u8, mut value: i64, copy_pairs: bool, owned_pair: bo
         // point, so `arr` and `value` stay valid and need no roots. Cloning
         // exposed pairs can allocate per element and requires the rooted path.
         let young = (!clone_pairs)
-            .then(|| crate::gc::array_buffer_layout(new_cap, flags))
+            .then(|| crate::gc::array_buffer_layout_with_prefix(new_cap, flags, 0))
             .flatten()
             .and_then(|layout| crate::gc::try_alloc_young([layout]));
         let new_buf = match young {
@@ -1082,7 +1119,8 @@ fn array_push(mut arr: *mut u8, mut value: i64, copy_pairs: bool, owned_pair: bo
             expose_pair_storage(arr);
         }
         let buffer = handle_buffer(arr);
-        let existing = if copy_pairs {
+        let initialized = buffer_len(buffer);
+        let existing = if copy_pairs && len < initialized {
             *buf_slot(buffer, len)
         } else {
             0
@@ -1102,11 +1140,13 @@ fn array_push(mut arr: *mut u8, mut value: i64, copy_pairs: bool, owned_pair: bo
                 "array pair layout must be stable"
             );
             store_pair(target, source.read(), source.add(1).read(), mask);
-        } else {
+        } else if len < initialized {
             store_buffer_slot(buffer, len, value, flags);
+        } else {
+            initialize_buffer_slot(buffer, len, value, flags);
         }
         // The traced prefix is a high-water mark (see `willow_array_pop`).
-        set_buffer_len(buffer, buffer_len(buffer).max(len + 1));
+        set_buffer_len(buffer, initialized.max(len + 1));
         set_handle_word(arr, H_LEN, len + 1);
     }
 }
@@ -2083,8 +2123,17 @@ mod tests {
         // SAFETY: The test controls its isolated runtime at this reset boundary; no other
         // mutator or subsequent access relies on the discarded heap.
         unsafe { willow_gc_init() };
-        // SAFETY: Flag 1 allocates full-width reference slots.
-        let mut arr = unsafe { willow_array_new(256, 1) };
+        let mut arr = new_old_array_with_prefix(256, 1, 0);
+        // SAFETY: The exclusive new buffer has no published elements. Poison its unused
+        // capacity so the first append must never read a previous reference from that slot.
+        unsafe {
+            set_handle_word(arr, H_LEN, 0);
+            std::ptr::write_bytes(
+                element_slot(handle_buffer(arr), 0, 1),
+                0xa5,
+                256 * WORD as usize,
+            );
+        }
         // SAFETY: The initialized slot stays at this address until its registration is
         // popped; collection may rewrite it there.
         unsafe { willow_push_root(&raw mut arr) };
@@ -2092,10 +2141,6 @@ mod tests {
         // SAFETY: The initialized slot stays at this address until its registration is
         // popped; collection may rewrite it there.
         unsafe { willow_push_root(&raw mut value) };
-        for _ in 0..256 {
-            // SAFETY: The fixture retains the array allocated for these accesses.
-            unsafe { willow_array_pop(arr) };
-        }
         // SAFETY: The live handle owns its buffer and the ABI fixes these word offsets.
         let buffer = unsafe { handle_buffer(arr) } as usize;
         let expected = value as usize;

@@ -631,6 +631,15 @@ fn concurrent_minor_snapshot_and_relocation_scale_linearly() {
                 cycle.work.lock().unwrap().marked_bytes - before_bytes,
                 (count * bytes) as u64
             );
+            {
+                let work = cycle.work.lock().unwrap();
+                assert_eq!(
+                    marking::completed_work(&cycle),
+                    work.marked_bytes
+                        .saturating_add(work.scanned_bytes)
+                        .saturating_add(work.descriptor_bytes)
+                );
+            }
             let queries = runtime()
                 .heap
                 .lock()

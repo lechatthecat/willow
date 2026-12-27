@@ -285,6 +285,108 @@ fn private_old_buffer_registration_lookups_scale_with_refills_not_peer_count() {
 }
 
 #[test]
+fn medium_old_buffers_batch_allocations_and_preserve_boundaries() {
+    for total in [4096usize, 4112, 6432, 8224, old_lab::MAX_OBJECT_SPAN] {
+        for allocations in [1usize, 65, 257] {
+            let runtime = owner();
+            runtime.gc.old_lab_policy.store(true, Ordering::Release);
+            runtime.gc.heap.lock().unwrap().threshold_bytes = usize::MAX;
+            let registration = MutatorRegistration::new_in(&runtime);
+            let before = runtime.gc.path_observation.old_lab_lookups();
+            for _ in 0..allocations {
+                // SAFETY: Scalar payload with no native fields or references.
+                let payload =
+                    unsafe { allocate_old_in(&runtime, 0, 0, (total - GC_HEADER_SIZE) as i64, 0) };
+                assert!(!payload.is_null());
+                // SAFETY: The fresh scalar payload covers this byte.
+                assert_eq!(unsafe { *payload }, 0);
+            }
+            let span = old_lab::span_for(total - GC_HEADER_SIZE).unwrap().1;
+            let expected = allocations.div_ceil(old_lab::OLD_LAB_BYTES / span);
+            assert_eq!(
+                runtime.gc.path_observation.old_lab_lookups() - before,
+                expected
+            );
+            drop(registration);
+            let state = runtime.gc.heap.lock().unwrap();
+            assert_eq!(state.total_allocs, allocations as u64);
+            assert!(state.old_labs.is_empty());
+        }
+    }
+}
+
+#[test]
+fn medium_old_buffers_parallel_refills_account_once() {
+    for peers in [1usize, 4, 16] {
+        for allocations in [1usize, 65, 257] {
+            let runtime = owner();
+            runtime.gc.old_lab_policy.store(true, Ordering::Release);
+            runtime.gc.heap.lock().unwrap().threshold_bytes = usize::MAX;
+            let ready = std::sync::Barrier::new(peers);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..peers)
+                    .map(|_| {
+                        let (runtime, ready) = (&runtime, &ready);
+                        scope.spawn(crate::runtime::serving(move || {
+                            let registration = MutatorRegistration::new_in(runtime);
+                            ready.wait();
+                            let before = runtime.gc.path_observation.old_lab_lookups();
+                            for _ in 0..allocations {
+                                assert!(
+                                    // SAFETY: Scalar payload with no references or native fields.
+                                    !unsafe {
+                                        allocate_old_in(
+                                            runtime,
+                                            0,
+                                            0,
+                                            8192 - GC_HEADER_SIZE as i64,
+                                            0,
+                                        )
+                                    }
+                                    .is_null()
+                                );
+                            }
+                            let refills = runtime.gc.path_observation.old_lab_lookups() - before;
+                            assert_eq!(
+                                refills,
+                                allocations.div_ceil(old_lab::OLD_LAB_BYTES / 8192)
+                            );
+                            drop(registration);
+                        }))
+                    })
+                    .collect();
+                for handle in handles {
+                    handle.join().unwrap();
+                }
+            });
+            let state = runtime.gc.heap.lock().unwrap();
+            assert_eq!(state.total_allocs, (peers * allocations) as u64);
+            assert_eq!(
+                state.total_allocated_bytes,
+                (peers * allocations * 8192) as u64
+            );
+            assert!(state.old_labs.is_empty());
+        }
+    }
+}
+
+#[test]
+fn medium_old_buffer_upper_boundary_uses_direct_fallback() {
+    let runtime = owner();
+    runtime.gc.old_lab_policy.store(true, Ordering::Release);
+    runtime.gc.heap.lock().unwrap().threshold_bytes = usize::MAX;
+    let _registration = MutatorRegistration::new_in(&runtime);
+    for total in [old_lab::MAX_OBJECT_SPAN + 1, old_lab::OLD_LAB_BYTES + 1] {
+        let before = runtime.gc.path_observation.old_lab_lookups();
+        // SAFETY: Scalar payload, checked positive extent, no managed references.
+        let payload =
+            unsafe { allocate_old_in(&runtime, 0, 0, (total - GC_HEADER_SIZE) as i64, 0) };
+        assert!(!payload.is_null());
+        assert_eq!(runtime.gc.path_observation.old_lab_lookups(), before);
+    }
+}
+
+#[test]
 fn private_mutator_epochs_do_not_invalidate_peer_registrations() {
     let first = owner();
     let second = owner();
@@ -383,4 +485,342 @@ fn selecting_the_registered_runtime_makes_its_registration_served() {
     previous.select_for_thread();
     assert!(std::ptr::eq(crate::runtime::current(), previous));
     assert!(!current_thread_is_registered());
+}
+
+#[test]
+fn medium_buffer_heap_locks_scale_with_carves_for_all_array_workloads() {
+    // These are the buffer payloads that exceeded the old 4 KiB eligibility:
+    // push capacities 512 and 1024, and the frozen 800-word snapshot.
+    // Smaller young allocations and array operations are tested separately.
+    for (mode, sizes) in [
+        ("push", vec![4104usize, 8200]),
+        ("freeze", vec![6408]),
+        ("both", vec![4104, 8200, 6408]),
+    ] {
+        for rows in [32usize, 64, 128] {
+            let mut counts = Vec::new();
+            for buffered in [false, true] {
+                let runtime = owner();
+                runtime.gc.old_lab_policy.store(buffered, Ordering::Release);
+                runtime.gc.heap.lock().unwrap().threshold_bytes = usize::MAX;
+                let registration = MutatorRegistration::new_in(&runtime);
+                let before = runtime.gc.heap.acquisitions();
+                let before_assists = runtime
+                    .gc
+                    .active_sweep
+                    .assist_attempts
+                    .load(Ordering::Relaxed);
+                let mut bytes = 0;
+                for _ in 0..rows {
+                    for &size in &sizes {
+                        assert!(
+                            // SAFETY: Scalar array-buffer shaped payload, no references.
+                            !unsafe { allocate_old_in(&runtime, 0, 0, size as i64, 0) }.is_null()
+                        );
+                        bytes += size + GC_HEADER_SIZE;
+                    }
+                }
+                let locks = runtime.gc.heap.acquisitions() - before;
+                assert_eq!(
+                    runtime
+                        .gc
+                        .active_sweep
+                        .assist_attempts
+                        .load(Ordering::Relaxed)
+                        - before_assists,
+                    locks
+                );
+                let refills = runtime.gc.path_observation.old_lab_lookups();
+                drop(registration);
+                let state = runtime.gc.heap.lock().unwrap();
+                assert_eq!(state.total_allocs, (rows * sizes.len()) as u64);
+                assert_eq!(state.total_allocated_bytes, bytes as u64);
+                if buffered {
+                    assert_eq!(locks, refills as u64);
+                    assert!(
+                        locks
+                            <= (bytes.div_ceil(old_lab::OLD_LAB_BYTES.min(GC_OLD_REGION_SIZE) / 2)
+                                + 1) as u64
+                    );
+                } else {
+                    assert_eq!(locks, (rows * sizes.len()) as u64);
+                }
+                counts.push(locks);
+            }
+            assert!(counts[1] < counts[0]);
+            eprintln!(
+                "mode={mode} rows={rows} old_locks={} buffered_locks={} allocations={}",
+                counts[0],
+                counts[1],
+                rows * sizes.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn generated_allocation_sweep_assists_follow_young_and_old_misses_once() {
+    for (size, stress, expected) in [
+        (8, false, 2),
+        (8192, false, 1),
+        (131072, false, 2),
+        (8, true, 2),
+    ] {
+        let runtime = owner();
+        runtime.gc.old_lab_policy.store(true, Ordering::Release);
+        if stress {
+            *runtime.diagnostics.stress_override.lock().unwrap() =
+                Some(parse_gc_stress_modes("alloc"));
+        }
+        {
+            let mut state = runtime.gc.heap.lock().unwrap();
+            state.threshold_bytes = usize::MAX;
+            state.pacer_trigger = u64::MAX;
+            state.nursery_threshold_bytes = usize::MAX;
+        }
+        let mut tlab = GcTlabState::new();
+        let registration = MutatorRegistration::new_in(&runtime);
+        let before = runtime
+            .gc
+            .active_sweep
+            .assist_attempts
+            .load(Ordering::Relaxed);
+        for _ in 0..2 {
+            // SAFETY: Scalar layout; this initialized TLAB remains stable through unregistration.
+            let object =
+                unsafe { tlab_alloc_slow_in(&runtime, &raw mut tlab as usize, 0, 0, size, 0) };
+            assert!(!object.is_null());
+        }
+        assert_eq!(
+            runtime
+                .gc
+                .active_sweep
+                .assist_attempts
+                .load(Ordering::Relaxed)
+                - before,
+            expected,
+            "size={size} stress={stress}"
+        );
+        drop(registration);
+    }
+}
+
+#[test]
+fn medium_buffer_parallel_array_workloads_preserve_work_and_bound_shared_locks() {
+    for (mode, sizes) in [
+        ("push", vec![4104usize, 8200]),
+        ("freeze", vec![6408]),
+        ("both", vec![4104, 8200, 6408]),
+    ] {
+        for peers in [1usize, 4, 16] {
+            for rows in [32usize, 64, 128] {
+                let mut counts = Vec::new();
+                for buffered in [false, true] {
+                    let runtime = owner();
+                    runtime.gc.old_lab_policy.store(buffered, Ordering::Release);
+                    runtime.gc.heap.lock().unwrap().threshold_bytes = usize::MAX;
+                    let before = runtime.gc.heap.acquisitions();
+                    std::thread::scope(|scope| {
+                        for _ in 0..peers {
+                            let runtime = &runtime;
+                            let sizes = &sizes;
+                            scope.spawn(crate::runtime::serving(move || {
+                                let registration = MutatorRegistration::new_in(runtime);
+                                for _ in 0..rows {
+                                    for &size in sizes {
+                                        assert!(
+                                            // SAFETY: Scalar array-buffer shaped payload with no references.
+                                            !unsafe {
+                                                allocate_old_in(runtime, 0, 0, size as i64, 0)
+                                            }
+                                            .is_null()
+                                        );
+                                    }
+                                }
+                                drop(registration);
+                            }));
+                        }
+                    });
+                    let locks = runtime.gc.heap.acquisitions() - before;
+                    let state = runtime.gc.heap.lock().unwrap();
+                    let objects = peers * rows * sizes.len();
+                    let bytes = peers
+                        * rows
+                        * sizes
+                            .iter()
+                            .map(|size| size + GC_HEADER_SIZE)
+                            .sum::<usize>();
+                    assert_eq!(state.total_allocs, objects as u64);
+                    assert_eq!(state.total_allocated_bytes, bytes as u64);
+                    assert!(state.old_labs.is_empty());
+                    // Registration and retirement contribute shared-lock overhead for each owner.
+                    if buffered {
+                        assert!(
+                            locks
+                                <= (bytes
+                                    .div_ceil(old_lab::OLD_LAB_BYTES.min(GC_OLD_REGION_SIZE) / 2)
+                                    + 8 * peers) as u64,
+                            "mode={mode} peers={peers} rows={rows} bytes={bytes} locks={locks}"
+                        );
+                    } else {
+                        assert!(locks >= objects as u64);
+                    }
+                    counts.push(locks);
+                }
+                assert!(counts[1] < counts[0]);
+                eprintln!(
+                    "mode={mode} peers={peers} rows_per_owner={rows} direct_locks={} buffered_locks={}",
+                    counts[0], counts[1]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn runtime_medium_refills_bound_storage_by_owners_and_refills() {
+    const SPAN: usize = runtime_tlab::RUNTIME_TLAB_MAX_OBJECT_SIZE;
+    for peers in [1usize, 4, 16] {
+        for refills in [1usize, 4, 16] {
+            let runtime = owner();
+            {
+                let mut state = runtime.gc.heap.lock().unwrap();
+                state.threshold_bytes = usize::MAX;
+                state.nursery_threshold_bytes = usize::MAX;
+            }
+            let before = runtime.gc.heap.acquisitions();
+            std::thread::scope(|scope| {
+                for _ in 0..peers {
+                    let runtime = &runtime;
+                    scope.spawn(crate::runtime::serving(move || {
+                        let mut tls = GcTlabState::new();
+                        let registration = MutatorRegistration::new_in(runtime);
+                        for _ in 0..refills {
+                            // SAFETY: Registration retires the stable owned TLAB before it drops;
+                            // each allocation is an untraced, aligned scalar medium object.
+                            let payload = unsafe {
+                                allocation::tlab_alloc_slow_policy_in::<SPAN>(
+                                    runtime,
+                                    &raw mut tls as usize,
+                                    0,
+                                    0,
+                                    (SPAN - GC_HEADER_SIZE) as i64,
+                                    0,
+                                )
+                            };
+                            assert!(!payload.is_null());
+                        }
+                        drop(registration);
+                    }));
+                }
+            });
+            let locks = runtime.gc.heap.acquisitions() - before;
+            let state = runtime.gc.heap.lock().unwrap();
+            assert_eq!(state.total_allocs, (peers * refills) as u64);
+            assert_eq!(state.total_allocated_bytes, (peers * refills * SPAN) as u64);
+            assert!(state.old_regions.is_empty());
+            assert!(state.tlab_states.is_empty());
+            assert_eq!(state.tlab_chunks.len(), peers * refills);
+            assert_eq!(
+                state
+                    .tlab_chunks
+                    .iter()
+                    .map(|chunk| chunk.capacity)
+                    .sum::<usize>(),
+                peers * refills * GC_TLAB_CHUNK_SIZE
+            );
+            assert!(
+                locks <= (12 * peers * refills + 8 * peers) as u64,
+                "locks={locks}"
+            );
+            println!(
+                "runtime_medium peers={peers} refills={refills} objects={} reserved={} locks={locks}",
+                peers * refills,
+                peers * refills * GC_TLAB_CHUNK_SIZE
+            );
+        }
+    }
+}
+
+#[test]
+fn medium_bump_refills_scale_with_bytes_and_bound_sparse_owners() {
+    const SPAN: usize = 8192;
+    static SHAPE: willow_abi::GcLayoutDescriptor = willow_abi::GcLayoutDescriptor {
+        type_id: 0,
+        layout_id: 0,
+        gc_ref_mask: 0,
+        size: SPAN as u64,
+    };
+    for peers in [1usize, 4, 16] {
+        for objects in [1usize, 32, 128] {
+            let runtime = owner();
+            {
+                let mut state = runtime.gc.heap.lock().unwrap();
+                state.threshold_bytes = usize::MAX;
+                state.nursery_threshold_bytes = usize::MAX;
+            }
+            let before = runtime.gc.heap.acquisitions();
+            std::thread::scope(|scope| {
+                for _ in 0..peers {
+                    let runtime = &runtime;
+                    scope.spawn(crate::runtime::serving(move || {
+                        let tls = GcTlabState::new();
+                        let registration = MutatorRegistration::new_in(runtime);
+                        for _ in 0..objects {
+                            let cursor = tls.cursor.load(Ordering::Relaxed);
+                            if cursor == 0 || cursor + SPAN > tls.limit.load(Ordering::Relaxed) {
+                                // SAFETY: Registered owner retains this stable TLAB until retirement;
+                                // metadata describes an aligned untraced medium scalar object.
+                                assert!(
+                                    // SAFETY: The registered stable TLAB and scalar metadata match.
+                                    !unsafe {
+                                        allocation::tlab_alloc_slow_policy_in::<SPAN>(
+                                            runtime,
+                                            &raw const tls as usize,
+                                            0,
+                                            0,
+                                            (SPAN - GC_HEADER_SIZE) as i64,
+                                            0,
+                                        )
+                                    }
+                                    .is_null()
+                                );
+                            } else {
+                                // SAFETY: This mutator exclusively owns the complete reserved span.
+                                // The static descriptor stays live through collection and teardown.
+                                unsafe {
+                                    (cursor as *mut GcHeader).write(GcHeader {
+                                        marked: false,
+                                        allocated: true,
+                                        generation: GC_GENERATION_YOUNG,
+                                        age: 0,
+                                        descriptor_owned: false,
+                                        remembered: 0,
+                                        shared: 0,
+                                        descriptor: &SHAPE as *const _ as usize,
+                                    })
+                                };
+                                tls.cursor.store(cursor + SPAN, Ordering::Release);
+                            }
+                        }
+                        drop(registration);
+                    }));
+                }
+            });
+            let locks = runtime.gc.heap.acquisitions() - before;
+            let state = runtime.gc.heap.lock().unwrap();
+            let refills = peers * objects.div_ceil(GC_TLAB_CHUNK_SIZE / SPAN);
+            assert_eq!(state.tlab_refills, refills as u64);
+            assert_eq!(state.total_allocs, (peers * objects) as u64);
+            assert_eq!(state.total_allocated_bytes, (peers * objects * SPAN) as u64);
+            assert_eq!(state.tlab_reserved_bytes, refills * GC_TLAB_CHUNK_SIZE);
+            assert!(state.tlab_states.is_empty());
+            assert!(state.old_regions.is_empty());
+            assert!(locks <= (2 * refills + 4 * peers) as u64, "locks={locks}");
+            println!(
+                "medium_bump peers={peers} objects={objects} refills={refills} locks={locks} reserved={}",
+                state.tlab_reserved_bytes
+            );
+        }
+    }
 }

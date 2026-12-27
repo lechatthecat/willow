@@ -30,12 +30,12 @@ pub unsafe extern "C" fn willow_array_init(arr: *mut u8, length: i64, value: i64
     }
     let array = crate::gc::GcRootHandle::new(arr);
     let value_root = is_reference(flags).then(|| crate::gc::GcRootHandle::new(value as *mut u8));
-    let buffer = alloc_buffer(length, flags);
+    let buffer = alloc_buffer(length, flags, 0);
     if buffer.is_null() {
         return;
     }
     let arr = array.load();
-    // SAFETY: The buffer is fresh, zeroed, and traces no slots yet. Preserve
+    // SAFETY: The buffer is fresh, has a zero length, and traces no slots yet. Preserve
     // the old buffer edge for SATB before installing the new allocation.
     unsafe {
         write_barrier_object_owner(
@@ -67,7 +67,7 @@ pub unsafe extern "C" fn willow_array_init(arr: *mut u8, length: i64, value: i64
             unsafe {
                 let arr = array.load();
                 let buffer = handle_buffer(arr);
-                store_buffer_slot(buffer, index, pair as i64, flags);
+                initialize_buffer_slot(buffer, index, pair as i64, flags);
                 set_buffer_len(buffer, index + 1);
                 set_handle_word(arr, H_LEN, index + 1);
             }

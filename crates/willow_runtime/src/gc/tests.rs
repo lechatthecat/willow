@@ -5550,14 +5550,17 @@ fn tlab_chunk_storage_is_kept_when_refused_and_taken_when_installed() {
     // and removal from this runtime.
     unsafe { tlab::register_tlab_state(&mut state, owner) };
     let chunks = state.tlab_chunks.len();
-    state.memory_limit_bytes = Some(1);
-    assert!(
-        tlab::install_tlab_chunk(crate::runtime::current(), &mut state, owner, &mut storage)
-            .is_none()
-    );
+    for limit in [1, 64 * 1024, GC_TLAB_CHUNK_SIZE - 1] {
+        state.memory_limit_bytes = Some(limit);
+        assert!(
+            tlab::install_tlab_chunk(crate::runtime::current(), &mut state, owner, &mut storage)
+                .is_none()
+        );
+        assert_eq!(state.tlab_reserved_bytes, 0);
+    }
     assert!(storage.is_some(), "a refused refill keeps its storage");
     assert_eq!(state.tlab_chunks.len(), chunks);
-    state.memory_limit_bytes = None;
+    state.memory_limit_bytes = Some(GC_TLAB_CHUNK_SIZE);
     let base = tlab::install_tlab_chunk(crate::runtime::current(), &mut state, owner, &mut storage);
     assert!(base.is_some());
     assert!(storage.is_none(), "installation takes the storage");

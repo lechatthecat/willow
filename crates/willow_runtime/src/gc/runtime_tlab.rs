@@ -32,6 +32,9 @@ impl Drop for RuntimeTlab {
 
 std::thread_local! {
     static RUNTIME_TLAB: RuntimeTlab = const { RuntimeTlab(GcTlabState::new()) };
+    // Generated allocations require a fully zeroed chunk; runtime results initialize
+    // each declared payload prefix and must never share that generated cursor.
+    static GENERATED_TLAB: RuntimeTlab = const { RuntimeTlab(GcTlabState::new()) };
     /// Set while `runtime_start` runs synchronous top-level code on an
     /// unregistered thread.
     static RUNTIME_TLAB_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -43,13 +46,18 @@ std::thread_local! {
 #[unsafe(no_mangle)]
 #[willow_runtime_macros::ffi_boundary]
 pub extern "C" fn willow_gc_current_tlab() -> *mut GcTlabState {
-    RUNTIME_TLAB.with(|tls| tls.address() as *mut GcTlabState)
+    GENERATED_TLAB.with(|tls| tls.address() as *mut GcTlabState)
 }
+
+/// Runtime callers already permit relocation and reload roots after slow calls.
+/// Keep this policy independent of the generated 4 KiB ABI threshold and
+/// chunk reservation granularity while admitting medium short-lived results.
+pub(super) const RUNTIME_TLAB_MAX_OBJECT_SIZE: usize = 32 * 1024;
 
 /// Largest object with a static size-indexed descriptor; larger ones are not
 /// TLAB allocations anyway.
 const STATIC_DESCRIPTOR_SLOTS: usize =
-    GC_TLAB_MAX_OBJECT_SIZE / std::mem::align_of::<GcHeader>() + 1;
+    RUNTIME_TLAB_MAX_OBJECT_SIZE / std::mem::align_of::<GcHeader>() + 1;
 
 type DescriptorTable = [willow_abi::GcLayoutDescriptor; STATIC_DESCRIPTOR_SLOTS];
 
@@ -113,6 +121,7 @@ static ARRAY_HANDLE_DESCRIPTOR: willow_abi::GcLayoutDescriptor = willow_abi::GcL
 pub(crate) struct YoungLayout {
     descriptor: &'static willow_abi::GcLayoutDescriptor,
     kind: GcObjectKind,
+    zeroed_payload: usize,
 }
 
 /// Two-word enum objects (type id 0) indexed by inline reference mask:
@@ -145,6 +154,7 @@ pub(crate) fn enum_pair_layout(mask: u64) -> Option<YoungLayout> {
     Some(YoungLayout {
         descriptor: ENUM_PAIR_DESCRIPTORS.get(usize::try_from(mask).ok()?)?,
         kind: GcObjectKind::Enum,
+        zeroed_payload: 16,
     })
 }
 
@@ -152,19 +162,36 @@ pub(crate) fn array_handle_layout() -> YoungLayout {
     YoungLayout {
         descriptor: &ARRAY_HANDLE_DESCRIPTOR,
         kind: GcObjectKind::ArrayHandle,
+        zeroed_payload: ARRAY_HANDLE_PAYLOAD as usize,
     }
 }
 
 /// Build a buffer descriptor from its capacity and storage flags. The shared
 /// array layout includes the traced prefix even when capacity is zero.
+#[cfg(test)]
 pub(crate) fn array_buffer_layout(cap: i64, flags: i64) -> Option<YoungLayout> {
+    array_buffer_layout_with_prefix(cap, flags, cap)
+}
+
+/// Only the length word and `prefix` element slots are zeroed. Callers must initialize
+/// every remaining slot before reading it or publishing it in the traced length.
+pub(crate) fn array_buffer_layout_with_prefix(
+    cap: i64,
+    flags: i64,
+    prefix: i64,
+) -> Option<YoungLayout> {
+    if prefix < 0 || prefix > cap {
+        return None;
+    }
+    let zeroed_payload =
+        usize::try_from(willow_abi::array_layout::buffer_bytes(prefix, flags)?).ok()?;
     let payload = usize::try_from(willow_abi::array_layout::buffer_bytes(cap, flags)?).ok()?;
     let is_ref = willow_abi::array_layout::is_reference(flags);
     if is_ref {
         crate::array::ensure_trace_registered();
     }
     let total = object_size(payload)?;
-    if total > GC_TLAB_MAX_OBJECT_SIZE {
+    if total > RUNTIME_TLAB_MAX_OBJECT_SIZE {
         return None;
     }
     let table = if is_ref {
@@ -175,6 +202,7 @@ pub(crate) fn array_buffer_layout(cap: i64, flags: i64) -> Option<YoungLayout> {
     Some(YoungLayout {
         descriptor: &table[total / 8],
         kind: GcObjectKind::ArrayBuffer,
+        zeroed_payload,
     })
 }
 
@@ -200,6 +228,7 @@ impl Drop for RuntimeTlabOwner {
         // A registered thread could keep it, but the next use simply
         // re-registers the block on its slow path.
         let _ = RUNTIME_TLAB.try_with(|tls| unregister_tlab_state(tls.address()));
+        let _ = GENERATED_TLAB.try_with(|tls| unregister_tlab_state(tls.address()));
     }
 }
 
@@ -217,22 +246,23 @@ fn object_size(payload_size: usize) -> Option<usize> {
 /// Bump-allocate a young String payload of at least `payload_size` bytes from
 /// this thread's runtime TLAB. Never reaches a GC point. `None` on a TLAB miss,
 /// for objects too large for a TLAB, or on a thread that may not own one.
-/// The payload is zeroed: TLAB chunks are fresh zeroed storage.
+/// The string layout initializes its complete payload, including the trailing NUL.
 pub(crate) fn try_alloc_young_string_payload(payload_size: usize) -> Option<*mut u8> {
     let total = object_size(payload_size)?;
-    if total > GC_TLAB_MAX_OBJECT_SIZE {
+    if total > RUNTIME_TLAB_MAX_OBJECT_SIZE {
         return None;
     }
     try_alloc_young([YoungLayout {
         descriptor: &STRING_DESCRIPTORS[total / 8],
         kind: GcObjectKind::String,
+        zeroed_payload: total - GC_HEADER_SIZE,
     }])
     .map(|[payload]| payload)
 }
 
 /// Bump-allocate consecutive young objects with one TLAB bound check. Never
 /// reaches a GC point; `None` on a TLAB miss or on a thread that may not own
-/// a runtime TLAB. Payloads are zeroed: TLAB chunks are fresh zeroed storage.
+/// a runtime TLAB. Each payload's declared initialized prefix is zeroed.
 pub(crate) fn try_alloc_young<const N: usize>(layouts: [YoungLayout; N]) -> Option<[*mut u8; N]> {
     if !runtime_tlab_enabled() {
         return None;
@@ -251,6 +281,13 @@ pub(crate) fn try_alloc_young<const N: usize>(layouts: [YoungLayout; N]) -> Opti
         let mut payloads = [std::ptr::null_mut(); N];
         for (layout, payload) in layouts.into_iter().zip(&mut payloads) {
             let header = cursor as *mut GcHeader;
+            // SAFETY: The layout declares an initialized prefix within this exclusive span.
+            // Clear before publishing the header/cursor; uninitialized tails stay untraced.
+            unsafe {
+                (cursor as *mut u8)
+                    .add(GC_HEADER_SIZE)
+                    .write_bytes(0, layout.zeroed_payload)
+            };
             // SAFETY: [start, end) lies in this thread's active chunk, which
             // only this thread writes until a collection retires it, and a
             // collection cannot run before the cursor store below.
@@ -287,14 +324,14 @@ pub(crate) fn alloc_string_payload_slow(payload_size: usize) -> *mut u8 {
     // A TLAB-sized object uses the aligned payload of its fast-path
     // descriptor. Larger objects go to the old heap, which keeps the exact
     // payload size, matching old allocation from threads without a TLAB.
-    let payload = if total <= GC_TLAB_MAX_OBJECT_SIZE {
+    let payload = if total <= RUNTIME_TLAB_MAX_OBJECT_SIZE {
         total - GC_HEADER_SIZE
     } else {
         payload_size
     };
     // SAFETY: The requested young object uses the size, type and pointer map selected by the
     // enclosing constructor.
-    unsafe { alloc_young_slow(GcObjectKind::String, 0, payload as i64, 0) }
+    unsafe { alloc_young_slow(GcObjectKind::String, 0, payload as i64, 0, payload) }
 }
 
 /// Allocation miss path for [`try_alloc_young`] of one object, with the same
@@ -309,6 +346,7 @@ pub(crate) fn alloc_young_layout_slow(layout: YoungLayout) -> *mut u8 {
             descriptor.type_id as u32,
             (descriptor.size as usize - GC_HEADER_SIZE) as i64,
             descriptor.gc_ref_mask,
+            layout.zeroed_payload,
         )
     }
 }
@@ -321,6 +359,7 @@ unsafe fn alloc_young_slow(
     type_id: u32,
     payload: i64,
     gc_ref_mask: u64,
+    zeroed_payload: usize,
 ) -> *mut u8 {
     if !runtime_tlab_enabled() {
         // SAFETY: The requested layout describes the initialized words of this object and its
@@ -333,12 +372,14 @@ unsafe fn alloc_young_slow(
         // SAFETY: The runtime owns this thread-local block until unregistration, and its
         // layout table selects the matching payload and mask.
         unsafe {
-            tlab_alloc_slow(
+            allocation::tlab_alloc_slow_initialized_in::<RUNTIME_TLAB_MAX_OBJECT_SIZE, false>(
+                crate::runtime::current(),
                 tls.address(),
                 layout_id,
                 type_id as i64,
                 payload,
                 gc_ref_mask,
+                zeroed_payload,
             )
         }
     })
@@ -349,6 +390,395 @@ mod tests {
     use super::*;
 
     #[test]
+    fn runtime_prefix_zeroing_preserves_unpublished_tail_and_full_defaults() {
+        let _guard = isolated_runtime();
+        // SAFETY: Isolated fixture has no live pointers across reset.
+        unsafe { reset_internal() };
+        let _owner = RuntimeTlabOwner::enter();
+        for flags in [
+            0,
+            1,
+            willow_abi::array_layout::storage_flags(1, false),
+            willow_abi::array_layout::storage_flags(2, false),
+            willow_abi::array_layout::storage_flags(4, false),
+        ] {
+            for prefix in [0, 1, 64] {
+                prime_runtime_tlab();
+                RUNTIME_TLAB.with(|RuntimeTlab(tls)| {
+                    let cursor = tls.cursor.load(Ordering::Relaxed);
+                    let limit = tls.limit.load(Ordering::Relaxed);
+                    // SAFETY: The owning thread exclusively holds this unpublished tail.
+                    unsafe { (cursor as *mut u8).write_bytes(0xa5, limit - cursor) };
+                });
+                let layout = array_buffer_layout_with_prefix(64, flags, prefix).unwrap();
+                let [buffer] = try_alloc_young([layout]).unwrap();
+                // SAFETY: Both the prefix and the deliberately dirtied tail are initialized bytes.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        buffer,
+                        layout.descriptor.size as usize - GC_HEADER_SIZE,
+                    )
+                };
+                assert!(bytes[..layout.zeroed_payload].iter().all(|byte| *byte == 0));
+                assert!(
+                    bytes[layout.zeroed_payload..]
+                        .iter()
+                        .all(|byte| *byte == 0xa5)
+                );
+                let full = array_buffer_layout(64, flags).unwrap();
+                let [buffer] = try_alloc_young([full]).unwrap();
+                // SAFETY: The ordinary layout promises a fully initialized logical payload.
+                assert!(
+                    // SAFETY: The ordinary layout initializes the complete logical payload.
+                    unsafe { std::slice::from_raw_parts(buffer, full.zeroed_payload) }
+                        .iter()
+                        .all(|byte| *byte == 0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generated_and_runtime_tlabs_are_disjoint_and_retire_together() {
+        let _guard = isolated_runtime();
+        // SAFETY: Isolated fixture has no surviving managed state.
+        unsafe { reset_internal() };
+        {
+            let mut state = runtime().heap.lock().unwrap();
+            state.threshold_bytes = usize::MAX;
+            state.nursery_threshold_bytes = usize::MAX;
+            state.memory_limit_bytes = Some(2 * GC_TLAB_CHUNK_SIZE);
+        }
+        let owner = RuntimeTlabOwner::enter();
+        let runtime_value = alloc_young_layout_slow(array_pair_layout(0).unwrap());
+        let generated_tls = willow_gc_current_tlab();
+        // SAFETY: The generated block belongs to this thread and the scalar layout is valid.
+        let generated = unsafe { willow_gc_alloc_slow(generated_tls, 0, 0, 16, 0) };
+        assert_ne!(runtime_value, generated);
+        assert_ne!(
+            generated_tls as usize,
+            RUNTIME_TLAB.with(RuntimeTlab::address)
+        );
+        // SAFETY: The generated allocation preserves its fully zeroed payload contract.
+        assert!(
+            // SAFETY: The generated allocation initializes this complete scalar payload.
+            unsafe { std::slice::from_raw_parts(generated, 16) }
+                .iter()
+                .all(|byte| *byte == 0)
+        );
+        {
+            let mut state = runtime().heap.lock().unwrap();
+            assert_eq!(state.tlab_states.len(), 2);
+            assert_eq!(state.tlab_reserved_bytes, 2 * GC_TLAB_CHUNK_SIZE);
+            retire_all_tlabs_unindexed(&mut state);
+            assert_eq!(state.young_allocators, 2);
+            assert_eq!(state.total_allocs, 2);
+            assert_eq!(
+                state.total_allocated_bytes,
+                2 * (GC_HEADER_SIZE + 16) as u64
+            );
+        }
+        drop(owner);
+        let state = runtime().heap.lock().unwrap();
+        assert!(state.tlab_states.is_empty());
+        assert!(
+            state
+                .tlab_chunks
+                .iter()
+                .all(|chunk| chunk.owner_state.is_none())
+        );
+    }
+
+    #[test]
+    fn runtime_medium_admission_preserves_generated_limit_and_fallback() {
+        let _guard = isolated_runtime();
+        for total in [
+            GC_TLAB_MAX_OBJECT_SIZE - 8,
+            GC_TLAB_MAX_OBJECT_SIZE,
+            GC_TLAB_MAX_OBJECT_SIZE + 8,
+            RUNTIME_TLAB_MAX_OBJECT_SIZE - 8,
+            RUNTIME_TLAB_MAX_OBJECT_SIZE,
+            RUNTIME_TLAB_MAX_OBJECT_SIZE + 8,
+        ] {
+            // SAFETY: This isolated fixture has no surviving pointers across reset.
+            unsafe { reset_internal() };
+            runtime().heap.lock().unwrap().threshold_bytes = usize::MAX;
+            let _owner = RuntimeTlabOwner::enter();
+            let payload = total - GC_HEADER_SIZE;
+            let runtime_object = alloc_string_payload_slow(payload);
+            assert!(!runtime_object.is_null());
+            assert_eq!(
+                generation(runtime_object),
+                (total <= RUNTIME_TLAB_MAX_OBJECT_SIZE).then_some(GC_GENERATION_YOUNG)
+            );
+            let generated_tls = tlab_state_for_test();
+            // SAFETY: The fixture retains this TLAB, and the object is an untraced scalar span.
+            let generated =
+                unsafe { willow_gc_alloc_slow(generated_tls.as_ptr(), 0, 0, payload as i64, 0) };
+            assert!(!generated.is_null());
+            assert_eq!(
+                generation(generated),
+                (total <= GC_TLAB_MAX_OBJECT_SIZE).then_some(GC_GENERATION_YOUNG)
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_medium_retired_lookup_covers_every_payload_byte() {
+        let _guard = isolated_runtime();
+        for total in [
+            GC_TLAB_MAX_OBJECT_SIZE + 8,
+            6408,
+            16384,
+            RUNTIME_TLAB_MAX_OBJECT_SIZE,
+        ] {
+            // SAFETY: No fixture pointer survives reset.
+            unsafe { reset_internal() };
+            let _owner = RuntimeTlabOwner::enter();
+            let payload = alloc_string_payload_slow(total - GC_HEADER_SIZE);
+            let mut state = runtime().heap.lock().unwrap();
+            retire_all_tlabs_unindexed(&mut state);
+            let chunk = state
+                .tlab_chunks
+                .iter_mut()
+                .find(|chunk| {
+                    payload as usize >= chunk.base as usize
+                        && (payload as usize) < chunk.base as usize + chunk.used
+                })
+                .unwrap();
+            for indexed in [false, true] {
+                if indexed {
+                    index_retired_chunk(chunk);
+                }
+                for offset in 0..total - GC_HEADER_SIZE {
+                    let object =
+                        object_in_retired_chunk(chunk, payload as usize + offset, true).unwrap();
+                    assert_eq!(object.payload().as_ptr(), payload);
+                    if offset != 0 {
+                        assert!(
+                            object_in_retired_chunk(chunk, payload as usize + offset, false)
+                                .is_none()
+                        );
+                    }
+                }
+                assert!(
+                    object_in_retired_chunk(chunk, payload as usize + total - GC_HEADER_SIZE, true)
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_medium_retired_offsets_cover_full_chunk() {
+        let _guard = isolated_runtime();
+        // SAFETY: This fixture owns the isolated heap without surviving roots.
+        unsafe { reset_internal() };
+        let _owner = RuntimeTlabOwner::enter();
+        let total = RUNTIME_TLAB_MAX_OBJECT_SIZE;
+        let first = alloc_string_payload_slow(total - GC_HEADER_SIZE);
+        let layout = YoungLayout {
+            descriptor: &STRING_DESCRIPTORS[total / 8],
+            kind: GcObjectKind::String,
+            zeroed_payload: total - GC_HEADER_SIZE,
+        };
+        let mut payloads = vec![first];
+        while let Some([payload]) = try_alloc_young([layout]) {
+            payloads.push(payload);
+        }
+        assert_eq!(payloads.len(), GC_TLAB_CHUNK_SIZE / total);
+        let mut state = runtime().heap.lock().unwrap();
+        retire_all_tlabs_unindexed(&mut state);
+        let chunk = &mut state.tlab_chunks[0];
+        assert_eq!(chunk.used, GC_TLAB_CHUNK_SIZE);
+        for indexed in [false, true] {
+            if indexed {
+                index_retired_chunk(chunk);
+            }
+            for &payload in &payloads {
+                for offset in [0, 1, total - GC_HEADER_SIZE - 1] {
+                    let object =
+                        object_in_retired_chunk(chunk, payload as usize + offset, true).unwrap();
+                    assert_eq!(object.payload().as_ptr(), payload);
+                    assert_eq!(
+                        object_in_retired_chunk(chunk, payload as usize + offset, false).is_some(),
+                        offset == 0
+                    );
+                }
+            }
+            assert!(
+                object_in_retired_chunk(chunk, chunk.base as usize + chunk.used + 1, true)
+                    .is_none()
+            );
+        }
+        assert!(chunk.header_offsets.last().copied().unwrap() > u16::MAX as u32);
+    }
+
+    #[test]
+    fn runtime_medium_freeze_relocates_references_and_preserves_snapshot() {
+        let _guard = isolated_runtime();
+        for len in [800, 1600, 4093] {
+            // SAFETY: No fixture pointer survives reset.
+            unsafe { reset_internal() };
+            let _owner = RuntimeTlabOwner::enter();
+            // SAFETY: Full-width reference array, rooted before any later allocation.
+            let source = GcRootHandle::new(unsafe { willow_array_new(len, 1) });
+            let child = GcRootHandle::new(crate::string::alloc_native_string("medium child"));
+            // SAFETY: Rooted source and child match the reference storage contract.
+            unsafe { willow_array_set(source.load(), len - 1, child.load() as i64) };
+            let _stress = StressModes::set("relocate");
+            // Force a collecting miss even if the current chunk has spare capacity.
+            while try_alloc_young([array_pair_layout(0).unwrap()]).is_some() {}
+            // SAFETY: Rooted source is a current live array.
+            let snapshot =
+                GcRootHandle::new(unsafe { crate::array::willow_array_copy(source.load()) });
+            assert!(!snapshot.load().is_null());
+            // SAFETY: Both live arrays have initialized reference slots.
+            unsafe {
+                willow_array_set(source.load(), len - 1, 0);
+                assert_eq!(
+                    willow_array_get(snapshot.load(), len - 1) as *mut u8,
+                    child.load()
+                );
+            }
+            let _relocation = RelocationSafeScope::enter();
+            willow_gc_minor_collect();
+            // SAFETY: Handles reload the relocated arrays and child.
+            unsafe {
+                assert_eq!(
+                    willow_array_get(snapshot.load(), len - 1) as *mut u8,
+                    child.load()
+                );
+                assert_eq!(willow_array_get(source.load(), len - 1), 0);
+                assert_eq!(willow_array_get(snapshot.load(), 0), 0);
+            }
+            assert_eq!(text(child.load()), "medium child");
+        }
+    }
+
+    #[test]
+    fn runtime_medium_freeze_graph_depth_and_fanout_survive_relocation() {
+        let _guard = isolated_runtime();
+        for depth in [1, 4, 16] {
+            for fanout in [1, 4, 16] {
+                // SAFETY: The prior case has dropped every managed root.
+                unsafe { reset_internal() };
+                let _owner = RuntimeTlabOwner::enter();
+                let _stress = StressModes::set("relocate");
+                let mut current = GcRootHandle::new(crate::string::alloc_native_string("leaf"));
+                for _ in 0..depth {
+                    // SAFETY: Reference slots are initialized by the constructor.
+                    let source = GcRootHandle::new(unsafe { willow_array_new(800, 1) });
+                    for index in 0..fanout {
+                        // SAFETY: Both rooted objects are reloaded; the slot is a reference.
+                        unsafe { willow_array_set(source.load(), index, current.load() as i64) };
+                    }
+                    // SAFETY: The rooted source is a current initialized reference array.
+                    current = GcRootHandle::new(unsafe {
+                        crate::array::willow_array_copy(source.load())
+                    });
+                }
+                let _relocation = RelocationSafeScope::enter();
+                willow_gc_minor_collect();
+                let mut node = current.load();
+                for _ in 0..depth {
+                    // SAFETY: This retained chain contains `depth` reference arrays.
+                    let child = unsafe { willow_array_get(node, 0) } as *mut u8;
+                    for index in 0..fanout {
+                        // SAFETY: The live node has 800 initialized reference slots.
+                        assert_eq!(unsafe { willow_array_get(node, index) } as *mut u8, child);
+                    }
+                    node = child;
+                }
+                assert_eq!(text(node), "leaf");
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_medium_copy_bump_path_avoids_root_registration() {
+        let _guard = isolated_runtime();
+        // SAFETY: The isolated fixture has no surviving managed roots.
+        unsafe { reset_internal() };
+        let _owner = RuntimeTlabOwner::enter();
+        for width in [1, 2, 4, 8] {
+            let flags = willow_abi::array_layout::storage_flags(width, false);
+            let len = 6400 / i64::from(width);
+            // SAFETY: Valid scalar extent and storage flags.
+            let source = GcRootHandle::new(unsafe { willow_array_new(len, flags) });
+            prime_runtime_tlab();
+            let before = path_counts();
+            // SAFETY: The primed TLAB covers this copy; source remains rooted.
+            let copy = unsafe { crate::array::willow_array_copy(source.load()) };
+            assert!(!copy.is_null());
+            assert!(young(copy));
+            assert_eq!(path_counts(), before);
+        }
+    }
+
+    #[test]
+    fn runtime_medium_packed_copies_and_strings_survive_collecting_misses() {
+        let _guard = isolated_runtime();
+        for width in [1, 2, 4, 8] {
+            // SAFETY: The previous case dropped all managed roots.
+            unsafe { reset_internal() };
+            let _owner = RuntimeTlabOwner::enter();
+            let flags = willow_abi::array_layout::storage_flags(width, false);
+            let len = 6400 / i64::from(width);
+            // SAFETY: Flags describe the scalar width and the constructor initializes every slot.
+            let source = GcRootHandle::new(unsafe { willow_array_new(len, flags) });
+            for index in 0..len {
+                // SAFETY: The rooted source has `len` initialized scalar slots.
+                unsafe { willow_array_set(source.load(), index, 1 + index % 100) };
+            }
+            let _stress = StressModes::set("relocate");
+            while try_alloc_young([array_pair_layout(0).unwrap()]).is_some() {}
+            // SAFETY: The rooted source remains a current initialized scalar array.
+            let snapshot =
+                GcRootHandle::new(unsafe { crate::array::willow_array_copy(source.load()) });
+            // SAFETY: The last initialized scalar slot exists for every width.
+            unsafe { willow_array_set(source.load(), len - 1, 0) };
+            let _relocation = RelocationSafeScope::enter();
+            willow_gc_minor_collect();
+            for index in 0..len {
+                // SAFETY: Snapshot is rooted and has the original initialized scalar extent.
+                assert_eq!(
+                    // SAFETY: The rooted snapshot contains this initialized slot.
+                    unsafe { willow_array_get(snapshot.load(), index) },
+                    1 + index % 100
+                );
+            }
+        }
+        // SAFETY: Every array fixture root has been dropped.
+        unsafe { reset_internal() };
+        let _owner = RuntimeTlabOwner::enter();
+        let a = GcRootHandle::new(crate::string::alloc_native_string(&"a".repeat(4000)));
+        let b = GcRootHandle::new(crate::string::alloc_native_string(&"b".repeat(6000)));
+        let _stress = StressModes::set("relocate");
+        while try_alloc_young([array_pair_layout(0).unwrap()]).is_some() {}
+        let mut parts = [0, a.load() as u64, 0, b.load() as u64];
+        // SAFETY: Tagged parts point to the current rooted strings and the helper roots its slots.
+        let joined = GcRootHandle::new(unsafe { concat(&mut parts) });
+        assert!(young(joined.load()));
+        let _relocation = RelocationSafeScope::enter();
+        willow_gc_minor_collect();
+        assert_eq!(
+            text(joined.load()),
+            format!("{}{}", "a".repeat(4000), "b".repeat(6000))
+        );
+        // SAFETY: The initialized string reserves its trailing NUL after10000 bytes.
+        assert_eq!(
+            // SAFETY: The allocated string includes its initialized trailing NUL.
+            unsafe {
+                *joined
+                    .load()
+                    .add(willow_abi::string_layout::DATA_OFFSET + 10000)
+            },
+            0
+        );
+    }
+
+    #[test]
     fn static_string_descriptors_match_runtime_layout_ids() {
         for payload in [
             9usize,
@@ -356,7 +786,7 @@ mod tests {
             16,
             17,
             100,
-            GC_TLAB_MAX_OBJECT_SIZE - GC_HEADER_SIZE,
+            RUNTIME_TLAB_MAX_OBJECT_SIZE - GC_HEADER_SIZE,
         ] {
             let total = object_size(payload).unwrap();
             let descriptor = STRING_DESCRIPTORS[total / 8];
@@ -385,6 +815,7 @@ mod tests {
                     descriptor: &REF_ARRAY_BUFFER_DESCRIPTORS
                         [(GC_HEADER_SIZE + 16) / GC_STORAGE_WORD_BYTES],
                     kind: GcObjectKind::ArrayBuffer,
+                    zeroed_payload: 16,
                 },
             ])
             .unwrap();
@@ -467,7 +898,7 @@ mod tests {
             }
             // Too large for a TLAB object: never bump-allocated.
             assert_eq!(
-                try_alloc_young_string_payload(GC_TLAB_MAX_OBJECT_SIZE),
+                try_alloc_young_string_payload(RUNTIME_TLAB_MAX_OBJECT_SIZE),
                 None
             );
         }
@@ -633,7 +1064,7 @@ mod tests {
             let flags = willow_abi::array_layout::storage_flags(width, is_ref);
             assert!(array_buffer_layout(-1, flags).is_none());
             assert!(array_buffer_layout(i64::MAX, flags).is_none());
-            let max_cap = ((GC_TLAB_MAX_OBJECT_SIZE - GC_HEADER_SIZE - GC_STORAGE_WORD_BYTES)
+            let max_cap = ((RUNTIME_TLAB_MAX_OBJECT_SIZE - GC_HEADER_SIZE - GC_STORAGE_WORD_BYTES)
                 / width as usize) as i64;
             for cap in [0, 1, 8, 17, max_cap] {
                 let payload = GC_STORAGE_WORD_BYTES + cap as usize * width as usize;
@@ -707,9 +1138,9 @@ mod tests {
         assert_eq!(willow_gc_tlab_fast_allocations() - fast_before, 8);
         // A buffer too large for a TLAB takes the old path.
         // SAFETY: Flag 0 selects untraced word storage.
-        let big = unsafe { crate::array::willow_array_new_literal(1000, 0) };
+        let big = unsafe { crate::array::willow_array_new_literal(8192, 0) };
         // SAFETY: The fixture retains the array allocated for these accesses.
-        assert_eq!(unsafe { willow_array_len(big) }, 1000);
+        assert_eq!(unsafe { willow_array_len(big) }, 8192);
         assert_eq!(generation(big), None);
         assert_eq!(generation(buffer(big)), None);
         // Runtime-internal callers always allocate old.
@@ -838,14 +1269,14 @@ mod tests {
         let _registration = MutatorRegistration::new();
         let _owner = RuntimeTlabOwner::enter();
         // SAFETY: Flag 0 selects untraced word storage.
-        let array = GcRootHandle::new(unsafe { willow_array_new(256, 0) });
+        let array = GcRootHandle::new(unsafe { willow_array_new(2048, 0) });
         let original = array.load();
         assert!(young(original));
         // SAFETY: The fixture retains the array and stores a word matching its element
         // layout.
-        unsafe { willow_array_set(original, 255, 73) };
+        unsafe { willow_array_set(original, 2047, 73) };
 
-        // The first append doubles the buffer to 512 words, so the large
+        // The first append doubles the buffer to 4096 words, so the large
         // allocation polls the pending stop. The next two appends fit.
         let minors = willow_gc_minor_collections();
         let collector = std::thread::spawn(crate::runtime::serving(|| willow_gc_minor_collect()));
@@ -859,17 +1290,17 @@ mod tests {
             // address is used only for comparison once resize returns.
             let _relocation = RelocationSafeScope::enter();
             // SAFETY: The live array has the storage layout selected by the resize mask.
-            unsafe { crate::array::willow_array_resize(original, 259, -1) };
+            unsafe { crate::array::willow_array_resize(original, 2051, -1) };
         }
         assert_eq!(willow_gc_minor_collections(), minors + 1);
         let current = array.load();
         assert_ne!(current, original);
         // SAFETY: The fixture retains the array allocated for these accesses.
         unsafe {
-            assert_eq!(willow_array_len(current), 259);
-            assert_eq!(willow_array_get(current, 255), 73);
+            assert_eq!(willow_array_len(current), 2051);
+            assert_eq!(willow_array_get(current, 2047), 73);
         }
-        for index in 256..259 {
+        for index in 2048..2051 {
             // SAFETY: The fixture retains the array allocated for these accesses.
             assert_eq!(unsafe { willow_array_get(current, index) }, 0);
         }
@@ -879,9 +1310,19 @@ mod tests {
     #[test]
     fn push_growth_on_a_tlab_miss_keeps_buffers_young() {
         let _guard = isolated_runtime();
-        // Up to 250 elements every grown buffer still fits a TLAB object;
-        // larger buffers are large objects and are allocated old by design.
-        for (flags, pushes) in [(0, 9i64), (0, 64), (0, 250), (1, 9), (1, 64), (1, 250)] {
+        // Exercise both original small buffers and medium runtime buffers.
+        for (flags, pushes) in [
+            (0, 9i64),
+            (0, 64),
+            (0, 250),
+            (0, 800),
+            (0, 1600),
+            (1, 9),
+            (1, 64),
+            (1, 250),
+            (1, 800),
+            (1, 1600),
+        ] {
             // SAFETY: The test controls its isolated runtime at this reset boundary; no other
             // mutator or subsequent access relies on the discarded heap.
             unsafe { reset_internal() };
@@ -1082,7 +1523,7 @@ mod tests {
         // mutator or subsequent access relies on the discarded heap.
         unsafe { reset_internal() };
         let _owner = RuntimeTlabOwner::enter();
-        let large = "z".repeat(GC_TLAB_MAX_OBJECT_SIZE);
+        let large = "z".repeat(RUNTIME_TLAB_MAX_OBJECT_SIZE);
         let fields = ["é\0水", "", large.as_str()];
         let source = GcRootHandle::new(ws(&fields.join(",")));
         let separator = GcRootHandle::new(ws(","));

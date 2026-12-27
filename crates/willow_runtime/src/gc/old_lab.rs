@@ -2,7 +2,7 @@
 //! span of up to `OLD_LAB_BYTES` from an
 //! old region under the heap mutex, then bump-allocates small objects in it
 //! holding only its own uncontended buffer mutex. Each object is published
-//! exactly as `OldRegion::allocate_object` publishes one: zeroed span,
+//! exactly as `OldRegion::allocate_object` publishes one: initialized prefix (normally the full zeroed span),
 //! initialized OLD header, black concurrent mark while marking, start bit, and
 //! `begin_trace` while its region awaits a sweep visit. Region object indexing
 //! (`allocations`, `live_bytes`) is deferred to a batched flush under the heap
@@ -28,11 +28,22 @@
 //!   merging; it must not eagerly build per-object indexes under initial STW.
 use super::*;
 
-/// Carve size: four generated TLAB chunks (256 KiB, one old region). Runtime-heavy
-/// pipelines refill while the sweeper holds the heap mutex region by region,
-/// so a quarter of the refill rate measurably cuts blocking (GC allocation fast paths
-/// audit); an idle buffer pins at most this much per thread until retirement.
-pub(super) const OLD_LAB_BYTES: usize = 4 * GC_TLAB_CHUNK_SIZE;
+/// A buffer can occupy at most one backing old region, independently of the
+/// generated TLAB geometry. An idle buffer pins at most this many bytes.
+pub(super) const OLD_LAB_BYTES: usize = GC_OLD_REGION_SIZE;
+/// Keep ordinary rollover at least half utilized, independently of the young ABI.
+pub(super) const MAX_OBJECT_SPAN: usize = OLD_LAB_BYTES / 2;
+
+/// Publish only this owner's debt before a refill budget check. Other owners
+/// retain at most one carve of unobserved bytes each.
+pub(super) fn sync_local_in(owner: &crate::runtime::Runtime, state: &mut GcState) {
+    with_local_in(&owner.gc, |lab| {
+        let key = Arc::as_ptr(lab) as usize;
+        if let Some(index) = state.old_lab_indices.get(&key).copied() {
+            sync_record_in(&owner.gc, state, index);
+        }
+    });
+}
 /// Smallest carve preferred from an existing region. Smaller holes stay for
 /// exact-fit promotion and large runtime allocations.
 const OLD_LAB_MIN_BYTES: usize = 1024;
@@ -77,6 +88,7 @@ pub(super) struct OldLab {
 }
 
 struct Inner {
+    descriptors: layouts::DescriptorCache,
     active: bool,
     region: usize,
     base: usize,
@@ -106,6 +118,7 @@ impl OldLab {
     fn new() -> Self {
         Self {
             inner: Mutex::new(Inner {
+                descriptors: layouts::DescriptorCache::default(),
                 active: false,
                 region: 0,
                 base: 0,
@@ -161,12 +174,13 @@ impl OldLab {
     /// The aligned span must cover the header and payload without overflow. The type, payload
     /// extent and tracing mask must agree, including any required bitmap descriptor or native
     /// hooks. Initialize native fields before the object can be traced or finalized.
-    unsafe fn bump(
+    unsafe fn bump<I: Initialization>(
         &self,
         inner: &mut Inner,
         phase: &std::sync::atomic::AtomicU8,
         metadata: raw_heap::TraceMetadata,
         span: usize,
+        initialization: I,
     ) -> Option<HeapObject> {
         let raw_heap::TraceMetadata {
             type_id,
@@ -183,20 +197,18 @@ impl OldLab {
         let raw = (inner.base + offset) as *mut u8;
         // SAFETY: [offset, offset + span) lies in this buffer's exclusively
         // carved, unpublished part of a live region.
-        unsafe { std::ptr::write_bytes(raw, 0, span) };
-        // SAFETY: The checked bump reserved and cleared the complete aligned span for this
+        unsafe { std::ptr::write_bytes(raw, 0, initialization.zeroed_bytes(span)) };
+        // SAFETY: The checked bump reserved the complete aligned span and cleared its required prefix for this
         // metadata; the cursor has exclusive access.
-        let object = unsafe {
-            HeapObject::initialize_at(
-                raw,
-                total,
-                type_id,
-                layout_id,
-                gc_ref_mask,
-                GC_GENERATION_OLD,
-            )
-        }
-        .expect("carved region span is non-null");
+        let descriptor = inner.descriptors.acquire(willow_abi::GcLayoutDescriptor {
+            type_id: u64::from(type_id),
+            layout_id,
+            gc_ref_mask,
+            size: total as u64,
+        });
+        // SAFETY: The carve owns the initialized span and transfers its descriptor reference.
+        let object =
+            unsafe { HeapObject::initialize_with_descriptor(raw, descriptor, GC_GENERATION_OLD) };
         let granule = offset / GC_REGION_MARK_GRANULE;
         // Same publication order as `OldRegion::allocate_object`.
         if phase.load(Ordering::Acquire) != 0 {
@@ -234,12 +246,10 @@ pub(super) fn available_in(owner: &crate::runtime::Runtime) -> bool {
 /// The type, tracing metadata and payload size must satisfy the allocation contract of
 /// willow_gc_alloc_layout, including reserved bitmap descriptors and native initialization.
 /// The allocation span must cover the complete aligned header and payload.
-pub(super) unsafe fn try_allocate(
-    type_id: u32,
-    layout_id: u64,
-    gc_ref_mask: u64,
-    total: usize,
+pub(super) unsafe fn try_allocate<I: Initialization>(
+    metadata: raw_heap::TraceMetadata,
     span: usize,
+    initialization: I,
 ) -> Option<HeapObject> {
     LOCAL
         .try_with(|lab| {
@@ -250,13 +260,9 @@ pub(super) unsafe fn try_allocate(
                 lab.bump(
                     &mut inner,
                     crate::runtime::current().mark_phase(),
-                    raw_heap::TraceMetadata {
-                        type_id,
-                        layout_id,
-                        gc_ref_mask,
-                        payload_size: total - GC_HEADER_SIZE,
-                    },
+                    metadata,
                     span,
+                    initialization,
                 )
             }
         })
@@ -268,18 +274,16 @@ pub(super) unsafe fn try_allocate(
 /// The type, tracing metadata and payload size must satisfy the allocation contract of
 /// willow_gc_alloc_layout, including reserved bitmap descriptors and native initialization.
 /// The allocation span must cover the complete aligned header and payload.
-pub(super) unsafe fn try_allocate_in(
+pub(super) unsafe fn try_allocate_in<I: Initialization>(
     runtime: &crate::runtime::Runtime,
-    type_id: u32,
-    layout_id: u64,
-    gc_ref_mask: u64,
-    total: usize,
+    metadata: raw_heap::TraceMetadata,
     span: usize,
+    initialization: I,
 ) -> Option<HeapObject> {
     if std::ptr::eq(runtime, crate::runtime::current()) {
         // SAFETY: The allocation path forwards the validated payload extent, type and tracing
         // layout; its caller initializes native fields before collection.
-        return unsafe { try_allocate(type_id, layout_id, gc_ref_mask, total, span) };
+        return unsafe { try_allocate(metadata, span, initialization) };
     }
     let owner = &*runtime.gc;
     with_local_in(owner, |lab| {
@@ -290,13 +294,9 @@ pub(super) unsafe fn try_allocate_in(
             lab.bump(
                 &mut inner,
                 owner.mark_phase(),
-                raw_heap::TraceMetadata {
-                    type_id,
-                    layout_id,
-                    gc_ref_mask,
-                    payload_size: total - GC_HEADER_SIZE,
-                },
+                metadata,
                 span,
+                initialization,
             )
         }
     })
@@ -307,14 +307,12 @@ pub(super) unsafe fn try_allocate_in(
 /// The type, tracing metadata and payload size must satisfy the allocation contract of
 /// willow_gc_alloc_layout, including reserved bitmap descriptors and native initialization.
 /// The allocation span must cover the complete aligned header and payload.
-pub(super) unsafe fn refill_and_allocate_in(
+pub(super) unsafe fn refill_and_allocate_in<I: Initialization>(
     owner: &crate::runtime::Runtime,
     state: &mut GcState,
-    type_id: u32,
-    layout_id: u64,
-    gc_ref_mask: u64,
-    total: usize,
+    metadata: raw_heap::TraceMetadata,
     span: usize,
+    initialization: I,
 ) -> Option<HeapObject> {
     with_local_in(&owner.gc, |lab| {
         RuntimePathObservation::old_lab_lookup(|| &owner.gc.path_observation);
@@ -344,6 +342,7 @@ pub(super) unsafe fn refill_and_allocate_in(
         region_ref.active_labs += 1;
         let mut inner = willow_abi::sync::recover_lock(lab.inner.lock());
         *inner = Inner {
+            descriptors: std::mem::take(&mut inner.descriptors),
             active: true,
             region,
             base: region_ref.start(),
@@ -363,13 +362,9 @@ pub(super) unsafe fn refill_and_allocate_in(
             lab.bump(
                 &mut inner,
                 owner.gc.mark_phase(),
-                raw_heap::TraceMetadata {
-                    type_id,
-                    layout_id,
-                    gc_ref_mask,
-                    payload_size: total - GC_HEADER_SIZE,
-                },
+                metadata,
                 span,
+                initialization,
             )
         };
         drop(inner);
@@ -506,6 +501,7 @@ pub(super) fn for_each_unindexed(
 pub(super) fn finalize_unindexed(state: &GcState, mut finalize: impl FnMut(HeapObject)) {
     for record in &state.old_labs {
         let mut inner = willow_abi::sync::recover_lock(record.lab.inner.lock());
+        inner.descriptors = Default::default();
         for &(offset, _) in &inner.pending[inner.pending_index..] {
             let object = HeapObject::from_raw((inner.base + offset) as *mut GcHeader)
                 .expect("pending buffer object has an initialized header");
@@ -556,6 +552,34 @@ pub(super) fn sync_bytes_in(owner: &GcRuntime, state: &mut GcState) {
     state.total_allocated_bytes = state.total_allocated_bytes.saturating_add(bytes);
 }
 
+/// Insert a sorted pending suffix without rebuilding an existing index.
+fn index_pending(target: &mut BTreeMap<usize, usize>, pending: &[(usize, usize)]) {
+    if let [(offset, span)] = pending {
+        match target.entry(*offset) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(*span);
+            }
+            std::collections::btree_map::Entry::Occupied(_) => panic!("buffer indexed twice"),
+        }
+        return;
+    }
+    assert!(
+        pending.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "pending index must be sorted and unique"
+    );
+    if target.is_empty() {
+        *target = pending.iter().copied().collect();
+    } else {
+        assert!(
+            pending
+                .iter()
+                .all(|(offset, _)| !target.contains_key(offset)),
+            "buffer indexed twice"
+        );
+        target.extend(pending.iter().copied());
+    }
+}
+
 /// Index one buffer's pending objects into its region, keeping it active.
 /// O(k log A) for k pending objects in a region of A indexed objects.
 fn flush_in(owner: &GcRuntime, state: &mut GcState, index: usize, deactivate: bool) {
@@ -577,9 +601,10 @@ fn flush_in(owner: &GcRuntime, state: &mut GcState, index: usize, deactivate: bo
                 *old_region_reuses = old_region_reuses
                     .saturating_add((inner.pending.len() - inner.pending_index) as u64);
             }
-            for &(offset, span) in &inner.pending[inner.pending_index..] {
-                region.allocations.insert(offset, span);
-            }
+            index_pending(
+                &mut region.allocations,
+                &inner.pending[inner.pending_index..],
+            );
             region.live_bytes = region.live_bytes.saturating_add(inner.pending_live);
             inner.pending.clear();
             inner.pending_index = 0;
@@ -698,10 +723,7 @@ fn retire_bounded_with_clock(
                 let object = HeapObject::from_raw((inner.base + offset) as *mut GcHeader)
                     .expect("pending allocation has a valid header");
                 let logical_bytes = object.size();
-                assert!(
-                    region.allocations.insert(offset, span).is_none(),
-                    "buffer indexed twice"
-                );
+                index_pending(&mut region.allocations, &[(offset, span)]);
                 region.live_bytes = region.live_bytes.saturating_add(logical_bytes);
                 inner.pending_live -= logical_bytes;
                 if inner.reused {
@@ -779,6 +801,10 @@ fn prune_in(owner: &GcRuntime, state: &mut GcState) {
 // The caller has indexed and deactivated this record under the heap lock.
 // Repair the moved record's index and pending bit in constant expected time.
 fn remove_record(state: &mut GcState, index: usize) {
+    // A surviving TLS lab must not pin descriptors beyond its runtime registration.
+    willow_abi::sync::recover_lock(state.old_labs[index].lab.inner.lock()).descriptors =
+        Default::default();
+
     let last = state.old_labs.len() - 1;
     let moved_pending = state.old_lab_pending.remove(last);
     let removed = state.old_labs.swap_remove(index);
@@ -800,6 +826,8 @@ fn remove_record(state: &mut GcState, index: usize) {
 pub(super) fn reset(state: &mut GcState) {
     for index in 0..state.old_labs.len() {
         retire(state, index);
+        willow_abi::sync::recover_lock(state.old_labs[index].lab.inner.lock()).descriptors =
+            Default::default();
     }
     state.old_labs.clear();
     state.old_lab_indices.clear();

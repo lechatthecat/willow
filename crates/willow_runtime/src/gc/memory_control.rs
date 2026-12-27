@@ -225,6 +225,46 @@ mod tests {
     }
 
     #[test]
+    fn deferred_buffer_accounting_bounds_soft_and_relief_decisions() {
+        for generated in [0u64, 1, 4, 16] {
+            for old in [0u64, 1, 4, 16] {
+                let lag = generated * super::super::GC_TLAB_CHUNK_SIZE as u64
+                    + old * super::super::old_lab::OLD_LAB_BYTES as u64;
+                let mut policy = Controller::default();
+                policy.set_limit(16 * 1024 * 1024);
+                let mut input = Inputs {
+                    unlimited_goal: 32 * 1024 * 1024,
+                    ..Inputs::default()
+                };
+                let trigger = policy.decide(input).trigger;
+                input.occupied = trigger - 1;
+                input.allocated_total = trigger - 1;
+                assert!(!policy.decide(input).collect);
+                // At most lag unseen managed bytes can lead the decision.
+                let actual = input.occupied + lag;
+                assert!(actual < trigger + lag);
+                input.occupied = trigger;
+                input.allocated_total += 1;
+                assert!(policy.decide(input).collect);
+                // Native/storage pressure is not deferred managed occupancy.
+                input.occupied = 0;
+                input.pressure_bytes = 16 * 1024 * 1024;
+                assert!(policy.decide(input).collect);
+                for _ in 0..2 {
+                    policy.completed(input.occupied, input);
+                }
+                assert_eq!(policy.decide(input).reason, Reason::Relief);
+                let completed = input.allocated_total;
+                input.allocated_total = completed + MIN_RUNWAY - 1;
+                assert!(!policy.decide(input).collect);
+                assert!(input.allocated_total + lag < completed + MIN_RUNWAY + lag);
+                input.allocated_total += 1;
+                assert!(policy.decide(input).collect);
+            }
+        }
+    }
+
+    #[test]
     fn live_floor_saturates_and_relief_allows_progress() {
         let mut controller = Controller::default();
         controller.set_limit(1);

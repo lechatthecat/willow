@@ -51,6 +51,13 @@ impl ConcurrentMarkBits {
             word.store(0, Ordering::Release);
         }
     }
+    /// Clear only with exclusive access to this map, including all atomic words.
+    /// Shared readers/writers must use the atomic `clear` path instead.
+    pub(super) fn clear_exclusive(&mut self) {
+        for word in &mut self.words {
+            *word.get_mut() = 0;
+        }
+    }
     pub(super) fn set(&self, index: usize) {
         if let Some(word) = self.words.get(index / 64) {
             word.fetch_or(1u64 << (index % 64), Ordering::Release);
@@ -76,6 +83,19 @@ impl ConcurrentMarkBits {
     pub(super) fn unset(&self, index: usize) {
         if let Some(word) = self.words.get(index / 64) {
             word.fetch_and(!(1u64 << (index % 64)), Ordering::Release);
+        }
+    }
+    /// Remove a bit while retaining atomic publication to concurrent readers.
+    ///
+    /// # Safety
+    /// The caller must exclude every other writer of this bitmap word until return.
+    /// Quarantined old sweep holds the heap lock and has retired all LAB writers.
+    pub(super) unsafe fn unset_exclusive(&self, index: usize) {
+        if let Some(word) = self.words.get(index / 64) {
+            word.store(
+                word.load(Ordering::Relaxed) & !(1u64 << (index % 64)),
+                Ordering::Release,
+            );
         }
     }
     /// First set bit at/after index in its current word. A sweep caller
@@ -163,6 +183,22 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     #[test]
+    fn exclusive_clear_covers_partial_and_multiple_words() {
+        for count in [0, 1, 63, 64, 65, 4096, 32768] {
+            let mut bits = ConcurrentMarkBits::new(count);
+            for index in 0..count {
+                bits.set(index);
+            }
+            assert_eq!(bits.count(), count);
+            bits.clear_exclusive();
+            assert_eq!(bits.count(), 0);
+            for index in 0..count {
+                assert!(!bits.contains(index));
+            }
+        }
+    }
+
+    #[test]
     fn stopped_sets_preserve_neighbours_across_words() {
         for count in [1, 63, 64, 65, 4096] {
             let bits = ConcurrentMarkBits::new(count);
@@ -241,6 +277,42 @@ mod tests {
             for index in 0..objects {
                 assert!(bits.contains(index));
                 assert!(!bits.claim(index));
+            }
+        }
+    }
+    #[test]
+    fn exclusive_removal_publishes_to_readers_and_preserves_neighbors() {
+        for words in [1, 4, 16] {
+            let bits = Arc::new(ConcurrentMarkBits::new(words * 64));
+            for index in 0..words * 64 {
+                bits.set(index);
+            }
+            let removed: Vec<_> = (0..words * 64)
+                .filter(|index| index % 64 == 0 || index % 64 == 31 || index % 64 == 63)
+                .collect();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            let reader_bits = bits.clone();
+            let reader = std::thread::spawn(move || {
+                while let Ok(index) = rx.recv() {
+                    assert!(!reader_bits.contains(index));
+                    assert!(reader_bits.contains(index / 64 * 64 + 32));
+                    ack_tx.send(()).unwrap();
+                }
+            });
+            for &index in &removed {
+                // SAFETY: This thread is the sole bitmap writer; the other thread only reads.
+                unsafe { bits.unset_exclusive(index) };
+                tx.send(index).unwrap();
+                ack_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
+            drop(tx);
+            reader.join().unwrap();
+            assert_eq!(bits.count(), words * 64 - removed.len());
+            for index in 0..words * 64 {
+                assert_eq!(bits.contains(index), !removed.contains(&index));
             }
         }
     }

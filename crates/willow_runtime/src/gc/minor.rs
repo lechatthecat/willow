@@ -521,7 +521,7 @@ impl<'a> MinorCollector<'a> {
         }
         chunk
             .header_offsets
-            .push(u16::try_from(chunk.used).expect("chunk offset fits u16"));
+            .push(u32::try_from(chunk.used).expect("chunk offset fits u32"));
         chunk.mark_bitmap.mark_stopped(chunk.used);
         chunk.used += size;
         chunk.live_bytes += size;
@@ -1269,15 +1269,14 @@ impl<'a> MinorCollector<'a> {
             debug_assert!(
                 offsets.last().is_none_or(|&last| {
                     // SAFETY: indexed offsets name headers in the retired prefix.
-                    let object =
-                        HeapObject::from_raw(unsafe { base.add(usize::from(last)) }.cast())
-                            .expect("indexed TLAB header is non-null");
-                    usize::from(last) + object.size() == used
+                    let object = HeapObject::from_raw(unsafe { base.add(last as usize) }.cast())
+                        .expect("indexed TLAB header is non-null");
+                    last as usize + object.size() == used
                 }) && (used == 0) == offsets.is_empty(),
                 "minor collection requires a complete TLAB header index"
             );
             for &offset in &offsets {
-                let offset = usize::from(offset);
+                let offset = offset as usize;
                 self.stop_work.metadata_objects += 1;
                 self.stop_work.metadata_bytes += GC_HEADER_SIZE as u64;
                 // SAFETY: minor collection has already validated this retired prefix.
@@ -1448,6 +1447,7 @@ impl<'a> MinorCollector<'a> {
                 total.descriptor_bytes = total
                     .descriptor_bytes
                     .saturating_add(scanned_work.descriptor_bytes);
+                cycle.publish_completed_work(&total);
             }
             cycle.termination.restart();
         }
@@ -2051,7 +2051,8 @@ fn admit_survivor_chunk_in(owner: &crate::runtime::Runtime, state: &mut GcState)
     // chunk sweep owns it. Only initialized object starts below `used` are
     // readable: evacuation writes the full header and copies the full payload
     // before publishing the object. Empty reserve and unused tails stay opaque.
-    let base = unsafe { super::allocate_survivor_storage(&state.storage_allocator, layout) };
+    let base =
+        unsafe { super::allocate_uninitialized_region_storage(&state.storage_allocator, layout) };
     if base.is_null() {
         return false;
     }

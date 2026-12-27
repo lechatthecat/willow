@@ -2531,23 +2531,77 @@ fn empty_chunk_cache_preserves_epoch_readers_and_zeroes_reused_payloads() {
     assert_eq!(state.region_cache.retained_bytes(), 0);
     assert!(marks.contains(0));
     drop(marks);
-    assert!(super::admit_survivor_chunk(&mut state));
-    let base = state.survivor_reserve[0].base;
-    // SAFETY: The test owns the allocated span for the full stated length during this byte access.
-    unsafe { base.write_bytes(0xa5, GC_TLAB_CHUNK_SIZE) };
-    super::release_survivor_reserve(&mut state);
-    let chunk = state.region_cache.take_survivor().unwrap();
-    assert_eq!(chunk.base, base);
+    for start_map in [true, false] {
+        assert!(super::admit_survivor_chunk(&mut state));
+        let chunk = &mut state.survivor_reserve[0];
+        chunk.mark_bitmap.bits.set(0);
+        chunk.concurrent_marks.set(0);
+        chunk.used = GC_HEADER_SIZE;
+        let weak = if start_map {
+            Arc::downgrade(&chunk.mark_bitmap.bits)
+        } else {
+            Arc::downgrade(&chunk.concurrent_marks)
+        };
+        let chunk = state.survivor_reserve.pop().unwrap();
+        // SAFETY: This unindexed reserve contains no live object or raw mutator access.
+        let rejected = unsafe { state.region_cache.retain_survivor(chunk, usize::MAX) }.unwrap();
+        assert!(rejected.mark_bitmap.bits.contains(0));
+        assert!(rejected.concurrent_marks.contains(0));
+        assert!(weak.upgrade().unwrap().contains(0));
+        assert_eq!(state.region_cache.retained_bytes(), 0);
+        state.survivor_reserve.push(rejected);
+        drop(weak);
+        super::release_survivor_reserve(&mut state);
+        assert_eq!(state.region_cache.retained_bytes(), GC_TLAB_CHUNK_SIZE);
+        let chunk = state.region_cache.take_survivor().unwrap();
+        assert_eq!(chunk.mark_bitmap.bits.count(), 0);
+        assert_eq!(chunk.concurrent_marks.count(), 0);
+        drop(tlab::ChunkStorage::from_cached(chunk));
+    }
+    for reuse in [true, false] {
+        assert!(super::admit_survivor_chunk(&mut state));
+        let chunk = &mut state.survivor_reserve[0];
+        chunk.mark_bitmap.bits.set(1);
+        chunk.concurrent_marks.set(1);
+        chunk.used = GC_HEADER_SIZE;
+        super::release_survivor_reserve(&mut state);
+        assert_eq!(state.region_cache.retained_bytes(), GC_TLAB_CHUNK_SIZE);
+        if reuse {
+            assert!(super::admit_survivor_chunk(&mut state));
+            let chunk = &state.survivor_reserve[0];
+            assert_eq!(chunk.used, 0);
+            assert_eq!(chunk.mark_bitmap.bits.count(), 0);
+            assert_eq!(chunk.concurrent_marks.count(), 0);
+            super::release_survivor_reserve(&mut state);
+        }
+        state.region_cache.shrink_to(0);
+        assert_eq!(state.region_cache.retained_bytes(), 0);
+    }
+    for zeroed in [false, true] {
+        assert!(super::admit_survivor_chunk(&mut state));
+        let base = state.survivor_reserve[0].base;
+        // SAFETY: The fixture exclusively owns the complete unexposed reserve.
+        unsafe { base.write_bytes(0xa5, GC_TLAB_CHUNK_SIZE) };
+        super::release_survivor_reserve(&mut state);
+        let chunk = state.region_cache.take_survivor().unwrap();
+        assert_eq!(chunk.base, base);
+        drop(state);
+        let storage = if zeroed {
+            tlab::ChunkStorage::from_cached(chunk)
+        } else {
+            tlab::ChunkStorage::from_cached_initialized::<false>(chunk)
+        };
+        // SAFETY: The cache extent was fully initialized by the fixture and remains owned.
+        let bytes = unsafe { std::slice::from_raw_parts(base, GC_TLAB_CHUNK_SIZE) };
+        assert!(
+            bytes
+                .iter()
+                .all(|byte| *byte == if zeroed { 0 } else { 0xa5 })
+        );
+        drop(storage);
+        state = runtime().heap.lock().unwrap();
+    }
     drop(state);
-    let storage = tlab::ChunkStorage::from_cached(chunk);
-    assert!(
-        // SAFETY: The test owns the allocated span for the full stated length during this byte
-        // access.
-        unsafe { std::slice::from_raw_parts(base, GC_TLAB_CHUNK_SIZE) }
-            .iter()
-            .all(|b| *b == 0)
-    );
-    drop(storage);
     // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
     // or subsequent access relies on the discarded heap.
     unsafe { reset_internal() };

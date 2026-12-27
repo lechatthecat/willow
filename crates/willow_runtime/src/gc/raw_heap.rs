@@ -101,27 +101,39 @@ impl Object {
         gc_ref_mask: u64,
         generation: u8,
     ) -> Option<Self> {
-        // SAFETY: a non-null raw address is exclusive, GcHeader-aligned storage from
-        // the allocator. MaybeUninit permits the slot to contain arbitrary bytes.
-        let slot = unsafe { raw.cast::<MaybeUninit<GcHeader>>().as_mut()? };
-        let header = slot.write(GcHeader {
-            marked: false,
-            allocated: true,
-            generation,
-            age: 0,
-            descriptor_owned: false,
-            remembered: 0,
-            shared: 0,
-            descriptor: 0,
-        });
-        header.descriptor = super::layouts::acquire(willow_abi::GcLayoutDescriptor {
+        if raw.is_null() {
+            return None;
+        }
+        let descriptor = super::layouts::acquire(willow_abi::GcLayoutDescriptor {
             type_id: u64::from(type_id),
             layout_id,
             gc_ref_mask,
             size: size as u64,
         });
-        header.descriptor_owned = true;
-        Some(Self(NonNull::from(header)))
+        // SAFETY: The caller provides header storage and we transfer one owned reference.
+        Some(unsafe { Self::initialize_with_descriptor(raw, descriptor, generation) })
+    }
+
+    /// # Safety
+    /// `raw` is non-null, aligned exclusive storage matching the descriptor's full
+    /// extent. Transfer exactly one owned descriptor reference; do not release it again.
+    pub(super) unsafe fn initialize_with_descriptor(
+        raw: *mut u8,
+        descriptor: usize,
+        generation: u8,
+    ) -> Self {
+        // SAFETY: The caller supplies exclusive aligned header storage.
+        let header = unsafe { &mut *raw.cast::<MaybeUninit<GcHeader>>() }.write(GcHeader {
+            marked: false,
+            allocated: true,
+            generation,
+            age: 0,
+            descriptor_owned: true,
+            remembered: 0,
+            shared: 0,
+            descriptor,
+        });
+        Self(NonNull::from(header))
     }
 
     /// Initialize an evacuation destination, transferring the descriptor reference.
@@ -260,28 +272,6 @@ impl Object {
             (&*(address as *const willow_abi::GcLayoutDescriptor), owned)
         };
         inspect(layout, !owned)
-    }
-
-    /// No state changes on contention. A successful permit pins an interned
-    /// descriptor through the liveness bookkeeping and header conversion.
-    pub(super) fn try_reclaim_permit(self) -> Option<ReclaimPermit> {
-        // SAFETY: The collector owns this live header through the metadata access.
-        if unsafe { (*self.as_ptr()).descriptor_owned } && self.allocated() {
-            // SAFETY: The collector owns this live header through the metadata access.
-            super::layouts::try_release_guard(unsafe { (*self.as_ptr()).descriptor })
-                .map(|guard| ReclaimPermit(Some(guard)))
-        } else {
-            Some(ReclaimPermit(None))
-        }
-    }
-    pub(super) fn reclaim_with_permit(self, permit: ReclaimPermit) {
-        self.reclaim_with_release(|address| {
-            permit
-                .0
-                .as_ref()
-                .expect("interned descriptor permit")
-                .release(address);
-        });
     }
 
     pub(super) fn reclaim_in_place(self) {
@@ -488,9 +478,6 @@ impl RootSlot {
         Payload::from_raw(unsafe { *self.0.as_ptr() })
     }
 }
-
-/// Optional registry guard: generated immutable descriptors need no release.
-pub(super) struct ReclaimPermit(Option<super::layouts::ReleaseGuard>);
 
 /// Whether `d` describes an async frame (its fingerprint says so).
 pub(super) fn is_async_frame_layout(d: &willow_abi::GcLayoutDescriptor) -> bool {

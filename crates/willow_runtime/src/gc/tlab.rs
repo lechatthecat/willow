@@ -318,7 +318,7 @@ pub(super) fn index_retired_chunk(chunk: &mut BumpChunk) -> usize {
                 && size.is_multiple_of(GC_REGION_MARK_GRANULE),
             "corrupt retired TLAB header"
         );
-        offsets.push(u16::try_from(offset).expect("TLAB offset fits bounded chunk"));
+        offsets.push(u32::try_from(offset).expect("TLAB offset fits bounded chunk"));
         expected = offset + size;
     });
     assert!(expected == used, "generated TLAB header was not published");
@@ -490,13 +490,13 @@ pub(super) fn retire_tlabs_for_thread_in(runtime: &crate::runtime::Runtime, owne
     }
 }
 
-/// Zeroed storage and start bitmaps for one TLAB chunk, prepared before the
-/// refill takes the heap lock. Zeroing 64 KiB and allocating both bitmaps
+/// Storage and start bitmaps for one TLAB chunk, prepared before the
+/// refill takes the heap lock. Zeroing a complete chunk and allocating both bitmaps
 /// inside the critical section serialized every concurrent refill. Dropping an uninstalled
 /// value releases the storage.
 pub(super) struct ChunkStorage {
     block: StorageBlock,
-    header_offsets: Vec<u16>,
+    header_offsets: Vec<u32>,
     mark_bitmap: RegionMarkBitmap,
     concurrent_marks: Arc<concurrent_bitmap::ConcurrentMarkBits>,
 }
@@ -525,13 +525,21 @@ impl Drop for StorageBlock {
 }
 
 impl ChunkStorage {
-    /// Reinitialize an empty cache-owned extent outside the heap lock. No old
-    /// payload byte may become visible through a new runtime container.
+    /// Reinitialize an empty cache-owned extent for generated allocation.
+    /// Runtime prefix allocation uses the explicit nonzeroed preparation policy.
+    #[cfg(test)]
     pub(super) fn from_cached(chunk: BumpChunk) -> Self {
+        Self::from_cached_initialized::<true>(chunk)
+    }
+
+    pub(super) fn from_cached_initialized<const ZEROED: bool>(chunk: BumpChunk) -> Self {
         debug_assert_eq!(chunk.used, 0);
         debug_assert!(chunk.owner_state.is_none());
         // SAFETY: the cache transferred exclusive ownership of this full extent.
-        unsafe { chunk.base.write_bytes(0, GC_TLAB_CHUNK_SIZE) };
+        if ZEROED {
+            // SAFETY: The detached cache extent is exclusively owned for its full capacity.
+            unsafe { chunk.base.write_bytes(0, GC_TLAB_CHUNK_SIZE) };
+        }
         Self {
             block: StorageBlock(chunk.base),
             header_offsets: chunk.header_offsets,
@@ -541,10 +549,23 @@ impl ChunkStorage {
     }
 
     /// `None` when the system allocator fails; no heap lock is needed.
+    #[cfg(test)]
     pub(super) fn allocate(allocator: &RuntimeStorageAllocator) -> Option<Self> {
-        // SAFETY: the layout is nonzero and valid. Fresh zeroing makes every
-        // unallocated payload byte safe before generated code publishes a header.
-        let base = unsafe { allocate_region_storage(allocator, StorageBlock::layout()) };
+        Self::allocate_initialized::<true>(allocator)
+    }
+
+    pub(super) fn allocate_initialized<const ZEROED: bool>(
+        allocator: &RuntimeStorageAllocator,
+    ) -> Option<Self> {
+        // SAFETY: The layout is nonzero and valid. Generated allocation requests
+        // full zeroing; runtime allocation initializes each prefix before publication.
+        let base = unsafe {
+            if ZEROED {
+                allocate_region_storage(allocator, StorageBlock::layout())
+            } else {
+                allocate_uninitialized_region_storage(allocator, StorageBlock::layout())
+            }
+        };
         (!base.is_null()).then(|| Self {
             block: StorageBlock(base),
             header_offsets: Vec::new(),

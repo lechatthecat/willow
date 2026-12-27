@@ -36,13 +36,46 @@ pub(super) struct Preparation {
 }
 impl Preparation {
     pub(super) fn build(self, reset: bool) -> (RegionIndex, usize) {
+        // Each regular page has at most two extent candidates. This upper
+        // bound avoids repeated table growth without indexing large payloads.
+        let (pages, large) =
+            self.views
+                .iter()
+                .fold((0usize, 0usize), |(pages, large), (view, dedicated)| {
+                    if *dedicated {
+                        (
+                            pages,
+                            large.checked_add(1).expect("extent count fits usize"),
+                        )
+                    } else {
+                        assert!(
+                            view.capacity >= PAGE_BYTES,
+                            "regular GC regions must span at least one index page"
+                        );
+                        let end = view
+                            .base
+                            .checked_add(view.capacity - 1)
+                            .expect("live extent fits address space");
+                        let count = end / PAGE_BYTES - view.base / PAGE_BYTES + 1;
+                        (
+                            pages
+                                .checked_add(count)
+                                .expect("page candidate count fits usize"),
+                            large,
+                        )
+                    }
+                });
+        let mut page_index = IdMap::default();
+        page_index.reserve(pages);
+        let mut large_index = IdMap::default();
+        large_index.reserve(large);
         let mut index = RegionIndex {
             regions: Vec::with_capacity(self.views.len()),
-            tlab_ids: Vec::new(),
+            tlab_ids: Vec::with_capacity(self.views.len() - self.old_regions),
             free_views: Vec::new(),
             last_id: 0,
-            pages: IdMap::default(),
-            large: IdMap::default(),
+            pages: page_index,
+            large: large_index,
             objects: self.objects,
             old_regions: self.old_regions,
             old_objects: self.old_objects,
@@ -1201,6 +1234,86 @@ mod tests {
             old_objects: 0,
             observation: RegionObservation::default(),
             view_observation: ViewObservation::default(),
+        }
+    }
+
+    #[test]
+    fn prepared_epoch_reserves_bounded_capacity_without_insertion_growth() {
+        for count in [0, 1, 16, 64] {
+            for pages_per_region in [1, 16, 64] {
+                for alignment in [0, GC_REGION_MARK_GRANULE] {
+                    for large_capacity in [GC_OLD_REGION_SIZE, 1usize << 40] {
+                        let capacity = pages_per_region * PAGE_BYTES;
+                        let mut views = Vec::new();
+                        for id in 0..count {
+                            let starts = Arc::new(concurrent_bitmap::ConcurrentMarkBits::new(
+                                capacity / GC_REGION_MARK_GRANULE,
+                            ));
+                            starts.set(0);
+                            views.push((
+                                RegionView {
+                                    base: PAGE_BYTES + alignment + id * capacity,
+                                    capacity,
+                                    starts,
+                                    marks: Arc::new(concurrent_bitmap::ConcurrentMarkBits::new(
+                                        capacity / GC_REGION_MARK_GRANULE,
+                                    )),
+                                },
+                                false,
+                            ));
+                        }
+                        for id in 0..count {
+                            let starts = Arc::new(concurrent_bitmap::ConcurrentMarkBits::new(1));
+                            starts.set(0);
+                            views.push((
+                                RegionView {
+                                    base: (1usize << 32) + id * large_capacity,
+                                    capacity: large_capacity,
+                                    starts,
+                                    marks: Arc::new(concurrent_bitmap::ConcurrentMarkBits::new(1)),
+                                },
+                                true,
+                            ));
+                        }
+                        let preparation = Preparation {
+                            view_observation: ViewObservation::default(),
+                            views,
+                            old_regions: count,
+                            old_objects: count,
+                            objects: count * 2,
+                        };
+                        let requested_pages =
+                            count * (pages_per_region + usize::from(alignment != 0));
+                        let mut expected_pages: IdMap<usize, [usize; 2]> = IdMap::default();
+                        expected_pages.reserve(requested_pages);
+                        let mut expected_large: IdMap<usize, usize> = IdMap::default();
+                        expected_large.reserve(count);
+                        let (index, _) = preparation.build(true);
+                        assert_eq!(index.pages.capacity(), expected_pages.capacity());
+                        assert_eq!(index.large.capacity(), expected_large.capacity());
+                        assert_eq!(index.large.len(), count);
+                        assert_eq!(
+                            index.pages.len(),
+                            count * pages_per_region + usize::from(count != 0 && alignment != 0)
+                        );
+                        assert!(requested_pages <= 2 * index.pages.len());
+                        assert_eq!(index.tlab_ids.len(), count);
+                        let epoch = EpochIndex::regions(index);
+                        for id in 0..count {
+                            for base in [
+                                PAGE_BYTES + alignment + id * capacity,
+                                (1usize << 32) + id * large_capacity,
+                            ] {
+                                assert!(epoch.claim(base + GC_HEADER_SIZE));
+                                assert!(!epoch.claim(base + GC_HEADER_SIZE));
+                                assert!(
+                                    !epoch.contains(base + GC_HEADER_SIZE + GC_REGION_MARK_GRANULE)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
