@@ -6,7 +6,7 @@ use super::*;
 // specials inside (Infinity/NaN), 8 negative numbers, 9 map sorted by key,
 // 10 empty map, 11 i64-keyed map, 12 map String values quoted, 13 format {}
 // interop, 14 println of the result, 15 class-element array rejected,
-// 16 nested array rejected, 17 map with class values rejected, 18 to_string
+// 16 nested array display, 17 map with class values rejected, 18 to_string
 // with arguments rejected, 19 result usable in concatenation, 20 GC stress.
 
 #[test]
@@ -87,7 +87,7 @@ fn tostr_09_map_sorted_by_key() {
         "import std::collections::Map;\nfn main() { let m: Map<String, i64> = Map::new(); m.insert(\"b\", 2); m.insert(\"a\", 1); m.insert(\"c\", 3); println(m.to_string()); }",
     );
     assert!(ok, "{out}");
-    assert_eq!(out, "{a: 1, b: 2, c: 3}\n");
+    assert_eq!(out, "{\"a\": 1, \"b\": 2, \"c\": 3}\n");
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn tostr_12_map_string_values_quoted() {
         "import std::collections::Map;\nfn main() { let m: Map<String, String> = Map::new(); m.insert(\"k\", \"v w\"); println(m.to_string()); }",
     );
     assert!(ok, "{out}");
-    assert_eq!(out, "{k: \"v w\"}\n");
+    assert_eq!(out, "{\"k\": \"v w\"}\n");
 }
 
 #[test]
@@ -149,16 +149,12 @@ fn tostr_15_class_element_rejected() {
 }
 
 #[test]
-fn tostr_16_nested_array_rejected() {
-    let (ok, stderr) = compile_with_compiler_env(
-        "import std::collections::Array;\nfn main() { let xs: Array<Array<i64>> = [[1]]; println(xs.to_string()); }",
-        &[],
+fn tostr_16_nested_array_display() {
+    let (out, ok) = compile_and_run(
+        "fn main() { let xs: Array<Array<i64>> = [[1]]; println(xs.to_string()); }",
     );
-    assert!(!ok);
-    assert!(
-        stderr.contains("method `to_string` is unavailable"),
-        "{stderr}"
-    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "[[1]]\n");
 }
 
 #[test]
@@ -168,7 +164,7 @@ fn tostr_17_map_class_values_rejected() {
         &[],
     );
     assert!(!ok);
-    assert!(stderr.contains("E1402"), "{stderr}");
+    assert!(stderr.contains("E0350"), "{stderr}");
 }
 
 #[test]

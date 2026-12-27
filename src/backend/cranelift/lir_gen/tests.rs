@@ -2432,11 +2432,11 @@ fn e36_map_now_eligible() {
     assert!(eligible_checked(src, "f", &["f"]));
 }
 
-// 37. `to_string()` on an element type the runtime cannot render is rejected
+// 37. Nested arrays share the standard container display path.
 #[test]
-fn e37_nested_array_to_string_ineligible() {
+fn e37_nested_array_to_string_eligible() {
     let src = "fn f() -> String { let xs = [[1], [2]]; return xs.to_string(); }";
-    assert!(!eligible_lenient(src, "f", &["f"]));
+    assert!(eligible_checked(src, "f", &["f"]));
 }
 
 // ---------------------------------------------------------------------
@@ -4305,7 +4305,7 @@ fn c05_map_to_string_eligible() {
 
 // c06. a value kind the runtime cannot render must not be passed as kind
 // `0`, which would print a pointer as an `i64`. The checker owns the first
-// line of defence here (E1402 rejects the source outright), so the walker's
+// line of defence here (unsupported leaves reject the source), so the walker's
 // own guard is asked directly — it is what keeps the emitter's
 // `collection_elem_kind(..).expect(..)` honest if that check ever moves.
 #[test]
@@ -4315,7 +4315,7 @@ fn c06_map_to_string_unrenderable_value_ineligible() {
     let to_string = |value: Type| HirExpr {
         kind: HirExprKind::MethodCall {
             builtin: Some(crate::semantic::intrinsics::BuiltinMethod::Intrinsic(
-                Intrinsic::MapToString,
+                Intrinsic::ContainerToString,
             )),
             object: Box::new(HirExpr {
                 kind: HirExprKind::Var("m".to_string()),
@@ -4330,9 +4330,9 @@ fn c06_map_to_string_unrenderable_value_ineligible() {
         span,
     };
     let int_map = map_ty(Type::String, Type::I64);
-    let array_map = map_ty(Type::String, Type::Array(Box::new(Type::I64)));
+    let array_map = map_ty(Type::String, Type::Fn(vec![], Box::new(Type::I64)));
     let renderable = to_string(Type::I64);
-    let unrenderable = to_string(Type::Array(Box::new(Type::I64)));
+    let unrenderable = to_string(Type::Fn(vec![], Box::new(Type::I64)));
     tables.with_ctx(|ctx| {
         let names: HashMap<&str, Cow<'_, Type>> = HashMap::from([("m", Cow::Borrowed(&int_map))]);
         assert!(supported_expr(&renderable, ctx, &names));

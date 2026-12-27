@@ -1338,10 +1338,9 @@ fn alloc_none() -> *mut u8 {
     }
 }
 
-/// Debug display of a whole map: `{a: 1, b: 2}` — entries sorted by rendered key
+/// Debug display of a whole map: `{"a": 1, "b": 2}` — entries sorted by rendered key
 /// for deterministic output (HashMap iteration order is not stable). Kinds follow
-/// shared `collection_element` metadata; string KEYS are
-/// printed bare (they are identifiers-like), string VALUES are quoted. `key_kind` is what
+/// shared `collection_element` metadata; String keys and values are quoted. `key_kind` is what
 /// tells a word key apart from the `f64` and
 /// `bool` that share its representation, so `Map<f64, V>` prints `1.5` and not
 /// the bit pattern. Returns a newly allocated WillowString.
@@ -1362,6 +1361,27 @@ pub unsafe extern "C" fn willow_map_to_string(map: *mut u8) -> *mut u8 {
         let layout = unsafe { storage(map) }.layout;
         (layout.key_kind, layout.value_kind)
     };
+    // SAFETY: Same live handle contract as this function.
+    let entries = unsafe { display_entries(map, key_kind) };
+    let mut out = String::from("{");
+    for (i, (key, word)) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(key);
+        out.push_str(": ");
+        // SAFETY: The declared value kind matches each word. No GC point intervenes between
+        // copying and formatting them.
+        out.push_str(&unsafe { crate::array::element_word_to_string(*word, val_kind) });
+    }
+    out.push('}');
+    crate::string::willow_string_from_str(&out)
+}
+
+/// Snapshot sorted rendered keys and storage words without Willow allocation.
+/// # Safety
+/// Caller keeps the map live and excludes preemption until values are consumed.
+pub(crate) unsafe fn display_entries(map: *mut u8, key_kind: i64) -> Vec<(String, i64)> {
     let mut entries: Vec<(String, i64)> = if map.is_null() {
         Vec::new()
     // SAFETY: The handle identifies a live, GC word-aligned MapStorage initialized by the
@@ -1391,26 +1411,14 @@ pub unsafe extern "C" fn willow_map_to_string(map: *mut u8) -> *mut u8 {
                     MapKey::Word(n) => unsafe {
                         crate::array::element_word_to_string(*n, key_kind)
                     },
-                    MapKey::Str(s) => s.clone(),
+                    MapKey::Str(s) => format!("{s:?}"),
                 };
                 (key, data.values[index])
             })
             .collect()
     };
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut out = String::from("{");
-    for (i, (key, word)) in entries.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(key);
-        out.push_str(": ");
-        // SAFETY: The declared value kind matches each word. No GC point intervenes between
-        // copying and formatting them.
-        out.push_str(&unsafe { crate::array::element_word_to_string(*word, val_kind) });
-    }
-    out.push('}');
-    crate::string::willow_string_from_str(&out)
+    entries
 }
 
 #[cfg(test)]

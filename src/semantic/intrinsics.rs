@@ -211,8 +211,8 @@ pub enum Intrinsic {
     /// `Map<K, V>::len()`.
     MapLen,
     MapIsEmpty,
-    /// `Map<K, V>::to_string()` → `"{k: v, ...}"` sorted by key.
-    MapToString,
+    /// Recursive standard container display, with quoted String leaves.
+    ContainerToString,
     /// `Map<K, V>::freeze()` → `FrozenMap<K, V>`.
     MapFreeze,
 
@@ -492,7 +492,7 @@ impl Intrinsic {
         Intrinsic::MapContains,
         Intrinsic::MapLen,
         Intrinsic::MapIsEmpty,
-        Intrinsic::MapToString,
+        Intrinsic::ContainerToString,
         Intrinsic::MapFreeze,
         Intrinsic::FrozenMapGet,
         Intrinsic::FrozenMapContains,
@@ -507,7 +507,7 @@ impl Intrinsic {
     pub fn source_names(self) -> &'static [&'static str] {
         use Intrinsic::*;
         match self {
-            I64ToString | F64ToString | BoolToString | StringToString | MapToString => {
+            I64ToString | F64ToString | BoolToString | StringToString | ContainerToString => {
                 &["to_string"]
             }
             StringParseF64 => &["parse_f64"],
@@ -712,7 +712,7 @@ impl Intrinsic {
             | MapContains
             | MapLen
             | MapIsEmpty
-            | MapToString
+            | ContainerToString
             | FrozenMapContains
             | FrozenMapLen => (IntrinsicWrite::None, false),
             TaskCancel | TokenCancel | TokenChild | TokenAttach | ScopeCancel | ScopeChild
@@ -836,7 +836,7 @@ impl Intrinsic {
             MapGet | MapGetOr | FrozenMapGet => &[rt::willow_map_get, rt::willow_map_get_into],
             MapContains | FrozenMapContains => &[rt::willow_map_contains],
             MapLen | FrozenMapLen | MapIsEmpty => &[rt::willow_map_len],
-            MapToString => &[rt::willow_map_to_string],
+            ContainerToString => &[rt::willow_container_to_string],
             MapFreeze => &[rt::willow_map_copy],
         }
     }
@@ -1601,6 +1601,14 @@ fn intrinsic_contract<N: builtin_types::TypeName, S>(
         }};
     }
 
+    if name == MethodName::ToString && container_display_supported(recv) {
+        return Some(select(
+            ContainerToString,
+            0,
+            SignatureReturn::Fixed(P::String),
+        ));
+    }
+
     if let Some((op, target)) = name.scalar_operation() {
         let destination = target.ty::<N>();
         let scalar = P::Scalar(target);
@@ -1785,7 +1793,6 @@ fn intrinsic_contract<N: builtin_types::TypeName, S>(
             MethodName::Contains => MapContains: (1, P::Bool),
             MethodName::IsEmpty => MapIsEmpty: (0, P::Bool),
             MethodName::Len => MapLen: (0, P::Scalar(ScalarTarget::I64)),
-            MethodName::ToString => MapToString: (0, P::String),
             MethodName::Freeze => MapFreeze: (0, P::Generic(B::FrozenMap.source_name(), &[P::Borrowed(k), P::Borrowed(v)])),
         ),
         (B::FrozenMap, [_, v]) => methods!(
@@ -2056,4 +2063,28 @@ impl ScalarTarget {
             Self::Char => Type::Char,
         }
     }
+}
+
+/// Shared eligibility for recursively formatted standard containers.
+pub(crate) fn container_display_supported<N: builtin_types::TypeName>(ty: &Type<N>) -> bool {
+    fn leaf<N: builtin_types::TypeName>(ty: &Type<N>) -> bool {
+        ty.scalar_layout().is_some() || matches!(ty, Type::F64 | Type::Bool | Type::String)
+    }
+    fn visit<N: builtin_types::TypeName>(ty: &Type<N>) -> bool {
+        if leaf(ty) {
+            return true;
+        }
+        match ty {
+            Type::Array(t) | Type::FixedArray(t, _) => visit(t),
+            _ => match builtin_types::resolve(ty) {
+                Some(f) => match (f.id, f.args) {
+                    (B::Option | B::FrozenArray, [t]) => visit(t),
+                    (B::Map | B::FrozenMap, [k, v]) => leaf(k) && visit(v),
+                    _ => false,
+                },
+                None => false,
+            },
+        }
+    }
+    !leaf(ty) && visit(ty)
 }

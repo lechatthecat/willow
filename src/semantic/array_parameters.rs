@@ -439,8 +439,19 @@ fn standard_collection(name: &str) -> Option<B> {
 }
 
 fn collection_names(program: &Program) -> CollectionNames {
-    let mut names = HashMap::new();
+    let mut names: HashMap<_, _> = crate::prelude::COLLECTION_TYPES
+        .iter()
+        .filter_map(|name| B::from_name(name).map(|id| ((*name).to_owned(), id)))
+        .collect();
     for import in &program.imports {
+        // An explicit local binding takes precedence over the implicit prelude.
+        if let Some(local) = import
+            .alias
+            .as_deref()
+            .or_else(|| import.path.rsplit("::").next())
+        {
+            names.remove(local);
+        }
         if import.path == "std::collections" {
             if import.alias.is_none() {
                 for id in [B::Array, B::Map] {
@@ -469,6 +480,17 @@ fn collection_names(program: &Program) -> CollectionNames {
     for class in super::field_writes::classes(program) {
         if class.abi_storage.is_none() {
             index.imports.remove(&class.name);
+        }
+    }
+    for item in &program.items {
+        match item {
+            Item::Enum(decl) => {
+                index.imports.remove(&decl.name);
+            }
+            Item::Interface(decl) => {
+                index.imports.remove(&decl.name);
+            }
+            _ => {}
         }
     }
     // Materializing an intermediate Map or frozen element also needs a
@@ -4904,4 +4926,39 @@ fn inherited_member_of_generic_owner_is_not_inferred() {
             test.params[0].ty
         );
     }
+}
+
+#[test]
+fn collection_prelude_inference_visibility() {
+    use crate::{lexer::Lexer, parser::Parser};
+    for (prefix, visible) in [
+        ("", true),
+        ("import std::collections::Array;", true),
+        ("class Array {}", false),
+        ("enum Array { Empty }", false),
+        ("interface Array {}", false),
+        ("import user::Array;", false),
+        ("import user::Other as Array;", false),
+    ] {
+        let (program, errors) = Parser::new(Lexer::new(prefix).tokenize().unwrap()).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let names = collection_names(&program);
+        assert_eq!(
+            collection("Array", &names),
+            visible.then_some(B::Array),
+            "{prefix}"
+        );
+        assert_eq!(collection("FrozenArray", &names), Some(B::FrozenArray));
+        assert_eq!(collection("FrozenMap", &names), Some(B::FrozenMap));
+    }
+    let (program, errors) = Parser::new(
+        Lexer::new("import std::collections::Array as Items;")
+            .tokenize()
+            .unwrap(),
+    )
+    .parse();
+    assert!(errors.is_empty());
+    let names = collection_names(&program);
+    assert_eq!(collection("Items", &names), Some(B::Array));
+    assert_eq!(collection("Array", &names), Some(B::Array));
 }

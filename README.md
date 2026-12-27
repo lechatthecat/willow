@@ -746,3 +746,18 @@ join deadlocks are detected at run time instead.
   [Configuration](crates/willow_abi/ENVIRONMENT.md)
 
 MIT licensed. See [LICENSE](LICENSE).
+
+### Console output and collection names
+
+`print` and `println` write to stdout; `eprint` and `eprintln` write to stderr.
+Each accepts zero or more printable arguments, separated by spaces. The `ln`
+forms append a newline. All four have the same output lock effect.
+
+`Array`, `Map`, `FrozenArray`, and `FrozenMap` are available without imports.
+Explicit `std::collections` imports and aliases remain supported.
+
+Standard arrays, maps, and `Option` values display recursively. String elements
+and map keys are quoted and escaped, for example `{"/": 33390}` and
+`Some(["hello"])`. Printing a String directly leaves its contents unchanged.
+Map entries are sorted by their rendered keys. Unsupported object/function
+leaves still require an explicit conversion. See `example/console_collections.wi`.

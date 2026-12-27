@@ -398,6 +398,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.emit_void_runtime_call(rt::willow_array_resize, &[receiver, args[0], mask]);
                 self.builder.ins().iconst(types::I8, 0)
             }
+            ContainerToString => self.emit_container_display(receiver, receiver_ty),
             StringDebug => self.emit_value_runtime_call(rt::willow_string_debug, &[receiver]),
             ArrayCopy => {
                 let runtime = if self.is_inline_pair(&array_element_type(receiver_ty)) {
@@ -407,9 +408,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 };
                 self.emit_value_runtime_call(runtime, &[receiver])
             }
-            MapLen | MapIsEmpty | FrozenMapLen | MapToString | MapFreeze | MapKeys | MapValues
-            | MapEntries | MapContains | FrozenMapContains | MapGet | MapGetOr | MapIncrement
-            | FrozenMapGet | MapRemove | MapInsert => {
+            MapLen | MapIsEmpty | FrozenMapLen | MapFreeze | MapKeys | MapValues | MapEntries
+            | MapContains | FrozenMapContains | MapGet | MapGetOr | MapIncrement | FrozenMapGet
+            | MapRemove | MapInsert => {
                 self.emit_map_intrinsic(intrinsic, (receiver, receiver_ty), args, arg_types, roots)
             }
         }
@@ -430,7 +431,6 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.builder.ins().icmp_imm_s(IntCC::Equal, length, 0)
             }
             MapLen | FrozenMapLen => self.emit_value_runtime_call(rt::willow_map_len, &[receiver]),
-            MapToString => self.emit_value_runtime_call(rt::willow_map_to_string, &[receiver]),
             MapFreeze => self.emit_value_runtime_call(rt::willow_map_copy, &[receiver]),
             MapKeys | MapValues | MapEntries => {
                 let mode = self.builder.ins().iconst(
@@ -882,5 +882,96 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .expect("resolved builtin function");
         self.emit_runtime_call_with_cleanup(runtime, args, |_| {})
             .unwrap_or_else(|| self.builder.ins().iconst(types::I8, 0))
+    }
+}
+
+impl FuncGen<'_, '_> {
+    fn emit_container_display(
+        &mut self,
+        value: cranelift_codegen::ir::Value,
+        ty: &Type,
+    ) -> cranelift_codegen::ir::Value {
+        use willow_abi::display as d;
+        fn node(
+            ty: &Type,
+            nodes: &mut Vec<[u64; d::WORDS]>,
+            seen: &mut HashMap<[u64; d::WORDS], usize>,
+            option: &impl Fn(&Type) -> OptionRepr,
+        ) -> usize {
+            let row = if let Some(kind) = collection_elem_kind(ty) {
+                [kind as u64, 0, 0, 0, 0]
+            } else if let Type::Array(t) | Type::FixedArray(t, _) = ty {
+                [d::ARRAY, node(t, nodes, seen, option) as u64, 0, 0, 0]
+            } else {
+                let family = builtin_types::resolve(ty).expect("checked display type");
+                match (family.id, family.args) {
+                    (B::FrozenArray, [t]) => {
+                        [d::ARRAY, node(t, nodes, seen, option) as u64, 0, 0, 0]
+                    }
+                    (B::Map | B::FrozenMap, [k, v]) => [
+                        d::MAP,
+                        node(k, nodes, seen, option) as u64,
+                        node(v, nodes, seen, option) as u64,
+                        0,
+                        0,
+                    ],
+                    (B::Option, [t]) => {
+                        let kind = match option(t) {
+                            OptionRepr::TaggedPair => d::OPTION_PAIR,
+                            OptionRepr::BoxedTaggedEnum => d::OPTION_BOXED,
+                            OptionRepr::NullableGcPointer => d::OPTION_NULLABLE,
+                        };
+                        [
+                            kind,
+                            node(t, nodes, seen, option) as u64,
+                            0,
+                            u64::from(willow_abi::EnumVariantLayout::TAG_WORDS) * 8,
+                            u64::from(is_scalar_pair(t)),
+                        ]
+                    }
+                    _ => unreachable!("checked display type"),
+                }
+            };
+            if let Some(&index) = seen.get(&row) {
+                return index;
+            }
+            let index = nodes.len();
+            nodes.push(row);
+            seen.insert(row, index);
+            index
+        }
+        let mut nodes = vec![[0; d::WORDS]];
+        let root = node(ty, &mut nodes, &mut HashMap::new(), &|inner| {
+            self.option_payload_repr(inner)
+        });
+        nodes[0] = nodes[root];
+        nodes.pop();
+        let data = self
+            .module
+            .declare_anonymous_data(false, false)
+            .expect("display descriptor");
+        let mut description = cranelift_module::DataDescription::new();
+        description.set_align(8);
+        description.define(
+            nodes
+                .into_iter()
+                .flatten()
+                .flat_map(u64::to_le_bytes)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        self.module
+            .define_data(data, &description)
+            .expect("display descriptor definition");
+        let global = self.module.declare_data_in_func(data, self.builder.func);
+        let descriptor = self.builder.ins().symbol_value(types::I64, global);
+        let (word, payload) = if is_scalar_pair(ty) {
+            let word = self.builder.ins().ireduce(types::I64, value);
+            let high = self.builder.ins().ushr_imm_u(value, 64);
+            (word, self.builder.ins().ireduce(types::I64, high))
+        } else {
+            (value, self.builder.ins().iconst(types::I64, 0))
+        };
+        self.emit_value_runtime_call(rt::willow_container_to_string, &[word, payload, descriptor])
     }
 }

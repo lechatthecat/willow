@@ -6,6 +6,7 @@ pub(crate) enum OutputBuiltin {
     Print,
     Println,
     Eprintln,
+    Eprint,
 }
 
 impl OutputBuiltin {
@@ -14,6 +15,7 @@ impl OutputBuiltin {
             "print" => Some(Self::Print),
             "println" => Some(Self::Println),
             "eprintln" => Some(Self::Eprintln),
+            "eprint" => Some(Self::Eprint),
             _ => None,
         }
     }
@@ -23,14 +25,19 @@ impl OutputBuiltin {
             Self::Print => "print",
             Self::Println => "println",
             Self::Eprintln => "eprintln",
+            Self::Eprint => "eprint",
         }
     }
 
     pub(crate) fn newline(self) -> bool {
         match self {
-            Self::Print => false,
+            Self::Print | Self::Eprint => false,
             Self::Println | Self::Eprintln => true,
         }
+    }
+
+    pub(crate) fn stderr(self) -> bool {
+        matches!(self, Self::Eprint | Self::Eprintln)
     }
 
     pub(crate) fn from_newline(newline: bool) -> Self {
@@ -77,12 +84,13 @@ mod tests {
             OutputBuiltin::Print,
             OutputBuiltin::Println,
             OutputBuiltin::Eprintln,
+            OutputBuiltin::Eprint,
         ] {
             assert_eq!(OutputBuiltin::from_name(output.name()), Some(output));
-            if output != OutputBuiltin::Eprintln {
+            if !output.stderr() {
                 assert_eq!(OutputBuiltin::from_newline(output.newline()), output);
             } else {
-                assert!(output.newline());
+                assert_eq!(output.newline(), output == OutputBuiltin::Eprintln);
             }
             let encoded = {
                 let symbols = SymbolInterner::new();
@@ -263,6 +271,24 @@ mod tests {
                 "{source}: {:?}",
                 checker.errors
             );
+        }
+    }
+    #[test]
+    fn output_streams_share_lock_effect_classification() {
+        let mut expected = None;
+        for name in ["print", "println", "eprint", "eprintln"] {
+            let source = format!(
+                "fn main() {{ let m = Mutex<i64>::new(0); lock m as value {{ {name}(value); }} }}"
+            );
+            let program = parse(&source);
+            let mut checker = TypeChecker::new();
+            checker.check_program(&program);
+            let codes: Vec<_> = checker.errors.iter().map(|e| e.code).collect();
+            if let Some(expected) = &expected {
+                assert_eq!(&codes, expected, "{source}");
+            } else {
+                expected = Some(codes);
+            }
         }
     }
 }

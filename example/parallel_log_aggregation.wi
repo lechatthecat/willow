@@ -1,17 +1,15 @@
-import std::collections::Array;
-import std::collections::Map;
-fn bump(m: Map<String, i64>, k: String) {
+fn bump(m: &mut Map<String, i64>, k: String) {
     if m.contains(k) { m.insert(k, m.get(k).unwrap() + 1); }
     else { m.insert(k, 1); }
 }
 fn by_status(lines: Array<String>) -> i64 {
     let mut m = Map<String, i64>::new();
-    for i in 0..lines.len() { let parts = lines[i].split(" "); bump(m, parts[1]); }
+    for i in 0..lines.len() { let parts = lines[i].split(" "); bump(&mut m, parts[1]); }
     return m.len();
 }
 fn by_path(lines: Array<String>) -> i64 {
     let mut m = Map<String, i64>::new();
-    for i in 0..lines.len() { let parts = lines[i].split(" "); bump(m, parts[0]); }
+    for i in 0..lines.len() { let parts = lines[i].split(" "); bump(&mut m, parts[0]); }
     return m.len();
 }
 fn total_ms(lines: Array<String>) -> i64 {

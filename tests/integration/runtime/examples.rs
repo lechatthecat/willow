@@ -12,7 +12,23 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "example/array_argument_access.wi",
             "1\n1\n9\n2\n100\n9\n77\n9\n",
         ),
-        ("example/fresh_container_readers.wi", "{/: 1, /a: 1}\n"),
+        ("example/effect_contract_edit.wi", "1\n"),
+        (
+            "example/everyday_collections.wi",
+            "6\n0\n2.5\nfalse\ntrue\ntrue\n",
+        ),
+        ("example/readonly_parameters.wi", "2\n1\n9\n"),
+        ("example/lock_nonwaiting_argument.wi", "7\n"),
+        ("example/parallel_log_aggregation.wi", "2\n2\n2\n"),
+        ("example/parallel_frozen_counts.wi", "2\n2\n1304\n"),
+        (
+            "example/console_collections.wi",
+            "[\"hello\", \"a\\n\\\"b\"]\n{\"/\": 33390}\nSome([\"hello\", \"a\\n\\\"b\"])\nSome(7)\nSome(Some(7))\n[[\"x\"], [\"y\"]]\n",
+        ),
+        (
+            "example/fresh_container_readers.wi",
+            "{\"/\": 1, \"/a\": 1}\n",
+        ),
         ("example/array_aggregate_readers.wi", "3\n"),
         ("example/array_element_read_methods.wi", "12\n"),
         ("example/array_interface_readers.wi", "3\n"),
@@ -269,7 +285,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ),
         (
             "example/method_naming.wi",
-            "42 2.5 true\n[1, 2, 3]\n{ada: 36}\n(3, 4)\nkey / value\ntrue\n8\n",
+            "42 2.5 true\n[1, 2, 3]\n{\"ada\": 36}\n(3, 4)\nkey / value\ntrue\n8\n",
         ),
         ("example/string_metadata.wi", "0\n9\n2\n3\n4\n0\n18\n"),
         ("example/string_pattern_if_else.wi", "1\n2\n0\n"),
@@ -1218,7 +1234,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ),
         (
             "tests/regressions/lir_gc_collections.wi",
-            "3\n{alpha:1: 0, beta:1: 1, gamma:1: 2}\ntrue\nfalse\n\
+            "3\n{\"alpha:1\": 0, \"beta:1\": 1, \"gamma:1\": 2}\ntrue\nfalse\n\
              {1: \"one\", 2: \"two\", 3: \"three\"}\n3\nfalse\n4\n3\nabtail\n2\n4\n",
         ),
         (
@@ -1395,7 +1411,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ("example/task_fan_in.wi", "125250\n9\n900\ntrue\n11\n"),
         (
             "example/collections_display.wi",
-            "[3, 1, 4, 1, 5]\n[\"ann\", \"ben\"]\n{ann: 87, ben: 92}\nall 5 of [3, 1, 4, 1, 5]\n",
+            "[3, 1, 4, 1, 5]\n[\"ann\", \"ben\"]\n{\"ann\": 87, \"ben\": 92}\nall 5 of [3, 1, 4, 1, 5]\n",
         ),
         (
             "example/panic_format.wi",
@@ -1509,7 +1525,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
                 // Array: to_string, pop, len, freeze; FrozenArray: len
                 "[1, 2, 3, 4]\n4\n3\n4\n3\n",
                 // Map: to_string, contains, len, get, freeze
-                "{ann: 87, ben: 92}\ntrue\n2\n92\n3\n",
+                "{\"ann\": 87, \"ben\": 92}\ntrue\n2\n92\n3\n",
                 // FrozenMap: len, contains, get
                 "2\nfalse\n87\n",
                 // AtomicI64: add, sub, swap return the previous value
@@ -2998,4 +3014,24 @@ fn typed_symbol_markers_single_worker_example() {
     let (out, ok) = compile_and_run_with_env(&source, &[("WILLOW_WORKERS", "1")]);
     assert!(ok, "{out}");
     assert_eq!(out, "42\n44\n");
+}
+
+#[test]
+fn test_console_collection_catalog_additions() {
+    let paths = [
+        "example/effect_contract_edit.wi",
+        "example/everyday_collections.wi",
+        "example/readonly_parameters.wi",
+        "example/lock_nonwaiting_argument.wi",
+        "example/parallel_log_aggregation.wi",
+        "example/parallel_frozen_counts.wi",
+        "example/console_collections.wi",
+    ];
+    for &(path, expected) in runnable_example_cases() {
+        if paths.contains(&path) {
+            let (out, ok) = compile_file_and_run(path);
+            assert!(ok, "{path}: {out}");
+            assert_eq!(out, expected, "{path}");
+        }
+    }
 }

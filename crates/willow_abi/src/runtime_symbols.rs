@@ -188,6 +188,7 @@ runtime_abi_schema! {
     PANIC_ALLOC; willow_array_init => ([Ptr, I64, I64, I64] -> None);
     PANIC_ALLOC; willow_array_resize => ([Ptr, I64, I64] -> None);
     PANIC_ALLOC; willow_string_concat_array => ([Ptr] -> Some(Ptr));
+    PANIC_ALLOC; willow_container_to_string => ([I64, I64, Ptr] -> Some(Ptr));
     PANIC_ALLOC; willow_string_debug => ([Ptr] -> Some(Ptr));
     PANIC_ALLOC; willow_array_join => ([Ptr, Ptr] -> Some(Ptr));
     PANIC_ALLOC; willow_string_repeat => ([Ptr, I64] -> Some(Ptr));

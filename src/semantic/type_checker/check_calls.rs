@@ -2292,8 +2292,8 @@ mod printable_tests {
     }
 
     #[test]
-    fn pr10_option_rejected() {
-        print_err("fn f(o: Option<i64>) { println(o); } fn main() { f(Some(1)); }");
+    fn pr10_option_display_supported() {
+        ok("fn f(o: Option<i64>) { println(o); } fn main() { f(Some(1)); }");
     }
 
     #[test]

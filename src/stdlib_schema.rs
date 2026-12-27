@@ -191,6 +191,7 @@ const IO: &[StdItemSchema] = &[
     std_function!("println", [T::Printable] -> T::Void),
     std_function!("print", [T::Printable] -> T::Void),
     std_function!("eprintln", [T::Printable] -> T::Void),
+    std_function!("eprint", [T::Printable] -> T::Void),
 ];
 // Compatibility calls remain synchronous. The `_async` forms isolate regular
 // file operations on the bounded blocking pool and return scheduler Tasks.

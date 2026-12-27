@@ -109,7 +109,7 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
         let call = lower_print_expr(
             &args.iter().map(|arg| &arg.expr).collect::<Vec<_>>(),
             output.newline(),
-            output == OutputBuiltin::Eprintln,
+            output.stderr(),
             expr.span(),
             if spawned {
                 Some(Type::Void)
@@ -155,7 +155,7 @@ pub(super) fn lower_expr(expr: &Expr, ctx: &mut LowerCtx) -> Result<HirExpr, Dia
             return lower_print_expr(
                 &args.iter().map(|arg| &arg.expr).collect::<Vec<_>>(),
                 output.newline(),
-                output == OutputBuiltin::Eprintln,
+                output.stderr(),
                 expr.span(),
                 checked_type,
                 ctx,

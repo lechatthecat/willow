@@ -101,7 +101,6 @@ fn array_public_methods_are_source_defined() {
         ("push", 1),
         ("pop", 0),
         ("join", 1),
-        ("to_string", 0),
         ("freeze", 0),
     ] {
         for element in [Type::I64, Type::String, named("Point")] {
@@ -142,7 +141,7 @@ fn frozen_array_exposes_only_len() {
     assert_eq!(resolve(&fa, "push", 1), None);
     assert_eq!(resolve(&fa, "pop", 0), None);
     assert_eq!(resolve(&fa, "freeze", 0), None);
-    assert_eq!(resolve(&fa, "to_string", 0), None);
+    assert_eq!(ret_of(&fa, "to_string", 0), Some(Type::String));
 }
 
 /// Perspective 8: `Map<K, V>::get` produces `Option<V>`, picking the *second*
@@ -199,7 +198,7 @@ fn frozen_map_rejects_mutation_and_refreezing() {
     assert_eq!(resolve(&fm, "insert", 2), None);
     assert_eq!(resolve(&fm, "remove", 1), None);
     assert_eq!(resolve(&fm, "freeze", 0), None);
-    assert_eq!(resolve(&fm, "to_string", 0), None);
+    assert_eq!(ret_of(&fm, "to_string", 0), Some(Type::String));
 }
 
 /// Perspective 12: `Map` and `FrozenMap` resolve to *distinct* intrinsics
@@ -714,7 +713,7 @@ fn all_variants_are_listed() {
     assert_eq!(unique.len(), Intrinsic::ALL.len(), "duplicate in ALL");
     assert_eq!(
         Intrinsic::ALL.len(),
-        83,
+        89,
         "Intrinsic::ALL must list every variant; update the count when adding one"
     );
 }

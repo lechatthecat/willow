@@ -1,0 +1,17 @@
+fn echo(values: Array<String>) -> Array<String> { return values; }
+fn main() {
+    let words = echo(["hello", "a\n\"b"]);
+    println(words);
+    let ports: Map<String, i64> = Map::new();
+    ports.insert("/", 33390);
+    println(ports);
+    let nested: Option<Array<String>> = Some(words);
+    println(nested);
+    let scalar: Option<i64> = Some(7);
+    println(scalar);
+    let deeper: Option<Option<i64>> = Some(scalar);
+    println(deeper);
+    println([["x"], ["y"]]);
+    eprint("diagnostic");
+    eprintln(":", ports);
+}

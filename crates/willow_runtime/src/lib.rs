@@ -92,6 +92,7 @@ mod compiler_frame;
 #[cfg(feature = "gc-concurrent-young")]
 pub mod concurrent_young;
 mod diagnostic_settings;
+pub mod display;
 pub(crate) mod exit;
 pub(crate) mod failure;
 pub mod frame_lifetime;

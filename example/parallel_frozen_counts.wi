@@ -1,4 +1,3 @@
-import std::collections::Array;
 fn count_ok(xs: FrozenArray<i64>) -> i64 {
     let mut n = 0;
     for i in 0..xs.len() { if xs[i] < 400 { n = n + 1; } }

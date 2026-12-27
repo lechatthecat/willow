@@ -1190,3 +1190,13 @@ pub mod output {
     pub const F64: u64 = 4;
     pub const STRING: u64 = 5;
 }
+
+/// Immutable descriptor nodes for standard container display.
+pub mod display {
+    pub const WORDS: usize = 5;
+    pub const ARRAY: u64 = 100;
+    pub const MAP: u64 = 101;
+    pub const OPTION_NULLABLE: u64 = 102;
+    pub const OPTION_BOXED: u64 = 103;
+    pub const OPTION_PAIR: u64 = 104;
+}

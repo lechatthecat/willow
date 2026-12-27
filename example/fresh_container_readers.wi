@@ -1,5 +1,3 @@
-import std::collections::Array;
-import std::collections::Map;
 
 fn count(lines: Array) -> Map<String, i64> {
     let mut m = Map<String, i64>::new();

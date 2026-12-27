@@ -700,7 +700,7 @@ fn io_contract_std_resource_catalog_is_complete() {
                         .iter()
                         .map(|item| item.name)
                         .collect::<Vec<_>>(),
-                    ["println", "print", "eprintln"]
+                    ["println", "print", "eprintln", "eprint"]
                 );
                 continue;
             }
@@ -762,6 +762,11 @@ fn io_contract_permission_matrix() {
         (
             "println",
             "@effects(no_io) fn f() { println(1); }",
+            Some(ErrorCode::E2610),
+        ),
+        (
+            "stderr",
+            "@effects(no_io) fn f() { eprint(1); eprintln(2); }",
             Some(ErrorCode::E2610),
         ),
         (

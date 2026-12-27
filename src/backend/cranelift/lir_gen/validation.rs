@@ -669,9 +669,12 @@ pub(super) fn flat_intrinsic_supported(
             };
             args.len() == 1 && ctx.storable(element, &args[0])
         }
+        ContainerToString => {
+            args.is_empty() && crate::semantic::intrinsics::container_display_supported(receiver)
+        }
         StringDebug => *receiver == Type::String && args.is_empty(),
         MapContains | FrozenMapContains | MapGet | MapGetOr | MapIncrement | FrozenMapGet
-        | MapRemove | MapInsert | MapToString => {
+        | MapRemove | MapInsert => {
             let Some((_, types)) = lir_collection(receiver) else {
                 return false;
             };
@@ -679,7 +682,6 @@ pub(super) fn flat_intrinsic_supported(
                 return false;
             }
             match intrinsic {
-                MapToString => types.iter().all(|ty| collection_elem_kind(ty).is_some()),
                 MapInsert | MapGetOr | MapIncrement => {
                     args.len() == 2
                         && ctx.same_repr(&types[0], &args[0])

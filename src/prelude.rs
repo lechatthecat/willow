@@ -64,3 +64,6 @@ pub interface Display {
     fn to_string(self) -> String;
 }
 "#;
+
+/// Core collection names available through the common prelude.
+pub(crate) const COLLECTION_TYPES: &[&str] = &["Array", "Map", "FrozenArray", "FrozenMap"];

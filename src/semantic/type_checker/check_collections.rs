@@ -554,7 +554,6 @@ impl TypeChecker {
                         | Intrinsic::MapIncrement
                         | Intrinsic::MapContains
                         | Intrinsic::MapFreeze
-                        | Intrinsic::MapToString
                 )
             )
         {
@@ -603,39 +602,6 @@ impl TypeChecker {
         }
 
         match signature {
-            Some(sig) if sig.intrinsic == Intrinsic::MapToString => {
-                if !matches!(
-                    val_ty,
-                    Type::I8
-                        | Type::I16
-                        | Type::I32
-                        | Type::U16
-                        | Type::U32
-                        | Type::U64
-                        | Type::Char
-                        | Type::U8
-                        | Type::I64
-                        | Type::F64
-                        | Type::Bool
-                        | Type::String
-                ) {
-                    self.push(
-                        Diagnostic::new(
-                            Severity::Error,
-                            ErrorCode::E1402,
-                            format!(
-                                "cannot to_string a map with `{}` values",
-                                self.diagnostic_type_name(val_ty)
-                            ),
-                        )
-                        .with_label(Label::primary(
-                            m.span,
-                            "value types supported by to_string are i64, f64, bool, and String",
-                        )),
-                    );
-                }
-                Type::String
-            }
             Some(sig)
                 if sig.intrinsic == Intrinsic::MapFreeze
                     && (matches!(key_ty, Type::Void) || matches!(val_ty, Type::Void)) =>

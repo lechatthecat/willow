@@ -272,7 +272,7 @@ fn format_expr(e: &HirExpr) -> String {
             stderr,
         } => {
             let name = if *stderr {
-                "eprintln"
+                if *newline { "eprintln" } else { "eprint" }
             } else if *newline {
                 "println"
             } else {

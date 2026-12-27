@@ -384,39 +384,42 @@ fn main() {
 }
 
 #[test]
-fn test_missing_array_import_reports_e2001() {
-    assert_compile_error_contains(
+fn collection_prelude_array_annotation() {
+    let (out, ok) = compile_and_run(
         r#"
 fn main() {
     let xs: Array<i64> = [1, 2];
     println(xs.len());
 }
 "#,
-        &["error[E0350]", "import std::collections::Array"],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "2\n");
 }
 
 #[test]
-fn test_missing_array_import_on_parameter_reports_e2001() {
-    assert_compile_error_contains(
+fn collection_prelude_array_parameter() {
+    let (out, ok) = compile_and_run(
         r#"
 fn total(xs: Array<i64>) -> i64 { return xs.len(); }
 fn main() { println(total([1])); }
 "#,
-        &["error[E0350]", "import std::collections::Array"],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n");
 }
 
 #[test]
-fn test_missing_array_import_on_main_args_reports_e2001() {
-    assert_compile_error_contains(
+fn collection_prelude_main_arguments() {
+    let (out, ok) = compile_and_run(
         r#"
 fn main(args: Array<String>) {
     println(args.len());
 }
 "#,
-        &["error[E0350]", "import std::collections::Array"],
     );
+    assert!(ok, "{out}");
+    assert!(out.trim().parse::<usize>().is_ok());
 }
 
 #[test]
@@ -436,34 +439,36 @@ fn main() {
 }
 
 #[test]
-fn test_missing_map_import_reports_e2002() {
-    assert_compile_error_contains(
+fn collection_prelude_map_annotation() {
+    let (out, ok) = compile_and_run(
         r#"
 fn main() {
     let m: Map<String, i64> = Map::new();
     println(m.len());
 }
 "#,
-        &["error[E0350]", "import std::collections::Map"],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "0\n");
 }
 
 #[test]
-fn test_missing_map_import_on_static_constructor_reports_e2002() {
-    assert_compile_error_contains(
+fn collection_prelude_map_constructor() {
+    let (out, ok) = compile_and_run(
         r#"
 fn main() {
-    let m = Map::new();
+    let m = Map<i64, i64>::new();
     println(1);
 }
 "#,
-        &["error[E0350]", "import std::collections::Map"],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n");
 }
 
 #[test]
-fn test_importing_map_does_not_import_array() {
-    assert_compile_error_contains(
+fn collection_prelude_array_with_map_import() {
+    let (out, ok) = compile_and_run(
         r#"
 import std::collections::Map;
 
@@ -473,13 +478,14 @@ fn main() {
     println(xs.len() + m.len());
 }
 "#,
-        &["error[E0350]", "import std::collections::Array"],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n");
 }
 
 #[test]
-fn test_importing_array_does_not_import_map() {
-    assert_compile_error_contains(
+fn collection_prelude_map_with_array_import() {
+    let (out, ok) = compile_and_run(
         r#"
 import std::collections::Array;
 
@@ -489,8 +495,9 @@ fn main() {
     println(xs.len() + m.len());
 }
 "#,
-        &["error[E0350]", "import std::collections::Map"],
     );
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n");
 }
 
 #[test]

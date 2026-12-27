@@ -51,7 +51,7 @@ fn render() -> String {
 fn main() { println(render()); }
 "#,
         ),
-        "{a: 1, b: 2}\n",
+        "{\"a\": 1, \"b\": 2}\n",
     );
 }
 
@@ -290,7 +290,7 @@ fn build(a: String, b: String) -> String {
 fn main() { println(build("x", "y")); }
 "#,
         ),
-        "{k: \"xy\"}\n",
+        "{\"k\": \"xy\"}\n",
     );
 }
 
@@ -307,7 +307,7 @@ fn build(a: String, b: String) -> String {
 fn main() { println(build("x", "y")); }
 "#,
         ),
-        "{xy: 1}\n",
+        "{\"xy\": 1}\n",
     );
 }
 
@@ -346,7 +346,7 @@ fn mixed() -> String {
 fn main() { println(mixed()); }
 "#,
         ),
-        "n={count: 2}[1, 2]\n",
+        "n={\"count\": 2}[1, 2]\n",
     );
 }
 
@@ -434,7 +434,7 @@ fn grow(m: Map<String, String>) -> Map<String, String> {
 fn main() { println(grow(make()).to_string()); }
 "#,
         ),
-        "{a: \"alpha\", b: \"beta\", c: \"gamma\"}\n",
+        "{\"a\": \"alpha\", \"b\": \"beta\", \"c\": \"gamma\"}\n",
     );
 }
 

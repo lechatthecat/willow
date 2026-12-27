@@ -73,7 +73,7 @@ fn main() {
     println(["a b", "c"], [true, false], [2.0, -0.0]);
 }
 "#;
-    let expected = "[1, 2] {a: 3} record:4\n[\"a b\", \"c\"] [true, false] [2.0, -0.0]\n";
+    let expected = "[1, 2] {\"a\": 3} record:4\n[\"a b\", \"c\"] [true, false] [2.0, -0.0]\n";
     let project = TestProject::new("multi_output_cache", &[("main.wi", source)]);
     for _ in 0..2 {
         let build = project.compile("main.wi");
@@ -217,8 +217,8 @@ fn multi_output_stderr_and_inferred_array_streams() {
         (
             "report",
             include_str!("../../example/fresh_container_readers.wi"),
-            "{/: 1, /a: 1}\n",
-            "{/: 1, /a: 1}\n",
+            "{\"/\": 1, \"/a\": 1}\n",
+            "{\"/\": 1, \"/a\": 1}\n",
         ),
         (
             "qualified_collections",

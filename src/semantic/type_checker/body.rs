@@ -1762,7 +1762,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_body_preserves_missing_collection_import_deduplication() {
+    fn typed_body_preserves_collection_prelude() {
         let (checker, _, _) = compare(
             r#"
             fn first() { let values: Array<i64> = [1]; let mut map: Map<i64, i64> = Map::new(); map.insert(1, 2); }
@@ -1775,7 +1775,7 @@ mod tests {
                 .iter()
                 .filter(|error| error.code == ErrorCode::E0350 && error.message.contains("`Array`"))
                 .count(),
-            1
+            0
         );
         assert_eq!(
             checker
@@ -1783,37 +1783,23 @@ mod tests {
                 .iter()
                 .filter(|error| error.code == ErrorCode::E0350 && error.message.contains("`Map`"))
                 .count(),
-            1
+            0
         );
     }
 
     #[test]
-    fn missing_collection_parameter_labels_type_not_name() {
-        for (source, code, expected) in [
-            (
-                "fn len(xs: Array<i64>) -> i64 { return 0; }",
-                ErrorCode::E0350,
-                "Array<i64>",
-            ),
-            (
-                "class C { pub init(self, xs: Array<i64>) {} }",
-                ErrorCode::E0350,
-                "Array<i64>",
-            ),
-            (
-                "class C { pub fn get(self, xs: Map<i64, i64>) {} }",
-                ErrorCode::E0350,
-                "Map<i64, i64>",
-            ),
+    fn collection_prelude_covers_parameter_annotations() {
+        for source in [
+            "fn len(xs: Array<i64>) -> i64 { return 0; }",
+            "class C { pub init(self, xs: Array<i64>) {} }",
+            "class C { pub fn get(self, xs: Map<i64, i64>) {} }",
         ] {
             let (checker, _, _) = compare(source);
-            let error = checker
-                .errors
-                .iter()
-                .find(|error| error.code == code)
-                .expect("missing collection import");
-            let span = error.primary_span().expect("primary type label");
-            assert_eq!(&source[span.start..span.end], expected);
+            assert!(
+                !checker.errors.iter().any(|e| e.code == ErrorCode::E0350),
+                "{:?}",
+                checker.errors
+            );
         }
     }
 

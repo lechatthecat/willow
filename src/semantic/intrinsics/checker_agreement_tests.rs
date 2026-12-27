@@ -562,6 +562,10 @@ fn p51_every_intrinsic_is_cross_checked() {
             "fn f(x: u8, y: i64) { x.to_i64(); y.wrapping_to_u8(); y.checked_to_u8(); }",
             3,
         ),
+        (
+            "fn f(s: String, frozen: FrozenArray<i64>) { let m: Map<String,i64> = Map::new(); s.parse_f64(); s.is_empty(); frozen.is_empty(); m.get_or(\"a\",0); m.increment(\"a\",1); m.is_empty(); }",
+            6,
+        ),
         (STRINGS, 14),
         (ARRAYS, 7),
         (MAPS, 13),

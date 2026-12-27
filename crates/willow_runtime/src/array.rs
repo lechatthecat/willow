@@ -1328,6 +1328,14 @@ pub unsafe extern "C" fn willow_array_to_string(arr: *mut u8, elem_kind: i64) ->
 #[path = "array/packed_tests.rs"]
 mod packed_tests;
 
+/// Read an initialized display element without exposing or allocating storage.
+/// # Safety
+/// The handle and index must be live and in bounds, with preemption excluded.
+pub(crate) unsafe fn display_word(arr: *mut u8, index: i64) -> i64 {
+    // SAFETY: Caller supplies a live in-bounds handle under a no-poll guard.
+    unsafe { load_buffer_slot(handle_buffer(arr), index, handle_word(arr, H_IS_REF)) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

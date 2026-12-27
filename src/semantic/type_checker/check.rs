@@ -2334,7 +2334,7 @@ impl TypeChecker {
             .filter(|id| id.namespace().is_none() && id.owner().is_none() && !id.is_lambda())
             .map(|id| id.name())
             // Output builtins are resolved outside the function table.
-            .chain(["print", "println", "eprintln"].map(std::sync::Arc::<str>::from))
+            .chain(["print", "println", "eprint", "eprintln"].map(std::sync::Arc::<str>::from))
             .filter(|name| {
                 name.as_ref() != callee
                     && name.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -2875,6 +2875,12 @@ impl TypeChecker {
             _ => None,
         };
         self.record_builtin_lock_effect(intrinsic, m);
+        if intrinsic == Some(Intrinsic::ContainerToString) {
+            self.check_call_argument_count(spelling, 0, m.args.len(), m.span);
+            self.check_value_call_args(&[], &m.args);
+            return Type::String;
+        }
+
         let family = builtin_types::resolve(obj_ty).map(|ty| (ty.id, ty.args));
         match family {
             Some((kind @ (B::AtomicI64 | B::AtomicBool), _)) => {
