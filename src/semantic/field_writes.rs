@@ -76,6 +76,8 @@ pub struct FieldWrites {
     pub(crate) array_methods_used: std::cell::Cell<bool>,
     pub(crate) array_method_inputs: HashMap<(FileId, usize), super::array_method_effects::Raw>,
     pub(crate) array_methods: HashMap<Span, super::array_method_effects::Effect>,
+    pub(crate) non_rebinding_closures: HashMap<Span, (bool, Vec<Span>)>,
+    pub(crate) obligation_free_closures: HashMap<Span, (bool, Vec<Span>)>,
     /// Field names written through an unresolved receiver.
     pub(crate) by_name: HashMap<String, usize>,
     /// Resolved field declarations, including writes through other receivers.
@@ -85,7 +87,52 @@ pub struct FieldWrites {
     escaping_base_init: HashSet<Span>,
 }
 
+fn index_closure_verdicts(
+    effects: impl Iterator<Item = (Span, Span, bool)>,
+) -> HashMap<Span, (bool, Vec<Span>)> {
+    let mut index = HashMap::<Span, (bool, Vec<Span>)>::new();
+    for (owner, span, verdict) in effects {
+        let entry = index.entry(span).or_insert((true, Vec::new()));
+        entry.0 &= verdict;
+        entry.1.push(owner);
+    }
+    for (_, owners) in index.values_mut() {
+        owners.sort();
+        owners.dedup();
+    }
+    index
+}
+
 impl FieldWrites {
+    pub(crate) fn index_non_rebinding_closures(&mut self) {
+        self.non_rebinding_closures =
+            index_closure_verdicts(self.array_methods.iter().flat_map(|(&owner, effect)| {
+                effect
+                    .non_rebinding_closures
+                    .iter()
+                    .map(move |&(span, verdict)| (owner, span, verdict))
+            }));
+        self.obligation_free_closures =
+            index_closure_verdicts(self.array_methods.iter().flat_map(|(&owner, effect)| {
+                let mut certificates = HashMap::<Span, bool>::new();
+                for &(span, verdict) in &effect.obligation_free_closures {
+                    *certificates.entry(span).or_insert(true) &= verdict;
+                }
+                // The source occurrence inventory also includes contexts
+                // with absent or older serialized demand evidence.
+                effect
+                    .non_rebinding_closures
+                    .iter()
+                    .map(move |&(span, complete)| {
+                        (
+                            owner,
+                            span,
+                            complete && certificates.get(&span).copied().unwrap_or(false),
+                        )
+                    })
+            }));
+    }
+
     /// Whether the instance field declared at `span` as `name` may be
     /// reassigned after construction.
     pub fn is_reassigned(&self, name: &str, span: Span) -> bool {
@@ -148,6 +195,7 @@ impl FieldWrites {
         let mut result = Self::resolve_programs(std::iter::once(("", program)), None, &writes);
         result.array_methods =
             super::array_method_effects::solve(&[("", program)], &HashMap::new());
+        result.index_non_rebinding_closures();
         result
     }
 }
@@ -1305,5 +1353,52 @@ mod tests {
             assert!(!field("B", "n"), "depth {depth}");
             assert!(summary.by_name.is_empty(), "depth {depth}");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn closure_demand_index_meets_negative_and_missing_owner_evidence() {
+    use super::array_method_effects::Effect;
+    let span = Span::dummy();
+    let first = Span {
+        start: 1,
+        end: 2,
+        ..span
+    };
+    let second = Span {
+        start: 3,
+        end: 4,
+        ..span
+    };
+    for other in [
+        vec![],
+        vec![(span, false)],
+        vec![(span, true), (span, false)],
+        vec![(span, true)],
+    ] {
+        let expected = other == vec![(span, true)];
+        let mut writes = FieldWrites::default();
+        writes.array_methods.insert(
+            first,
+            Effect {
+                non_rebinding_closures: vec![(span, true)],
+                obligation_free_closures: vec![(span, true)],
+                ..Default::default()
+            },
+        );
+        writes.array_methods.insert(
+            second,
+            Effect {
+                non_rebinding_closures: vec![(span, true)],
+                obligation_free_closures: other,
+                ..Default::default()
+            },
+        );
+        writes.index_non_rebinding_closures();
+        assert_eq!(
+            writes.obligation_free_closures[&span],
+            (expected, vec![first, second])
+        );
     }
 }

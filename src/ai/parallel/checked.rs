@@ -885,7 +885,7 @@ mod tests {
 
     #[test]
     fn everyday_parallel_reads_and_writes() {
-        let facts = Fixture::new("import std::collections::Map; import std::collections::FrozenMap; import std::collections::FrozenArray; fn integer(s:String)->Option<i64>{return s.parse_int();} fn float(s:String)->Option<f64>{return s.parse_f64();} fn integer_alias(s:String)->Option<i64>{return s.parse_i64();} fn empty(s:String)->bool{return s.is_empty();} fn empty_map(m:FrozenMap<i64,i64>)->bool{return m.is_empty();} fn empty_array(a:FrozenArray<i64>)->bool{return a.is_empty();} fn read(m:FrozenMap<i64,i64>)->i64{return m.get_or(0,0);} fn mutable_read(m:Map<i64,i64>)->i64{return m.get_or(0,0);} fn write(m:Map<i64,i64>)->i64{return m.increment(0,1);} fn main(){}").facts();
+        let facts = Fixture::new("import std::collections::Map; import std::collections::FrozenMap; import std::collections::FrozenArray; fn integer(s:String)->Option<i64>{return s.parse_int();} fn float(s:String)->Option<f64>{return s.parse_f64();} fn integer_alias(s:String)->Option<i64>{return s.parse_i64();} fn empty(s:String)->bool{return s.is_empty();} fn empty_map(m:FrozenMap<i64,i64>)->bool{return m.is_empty();} fn empty_array(a:FrozenArray<i64>)->bool{return a.is_empty();} fn read(m:FrozenMap<i64,i64>)->i64{return m.get_or(0,0);} fn mutable_read(m:Map<i64,i64>)->i64{return m.get_or(0,0);} fn write(m:&mut Map<i64,i64>)->i64{return m.increment(0,1);} fn main(){}").facts();
         for name in [
             "integer",
             "integer_alias",
@@ -954,7 +954,7 @@ mod tests {
 
     #[test]
     fn checked_parallel_reuses_inferred_purity_and_finite_branches() {
-        let facts = Fixture::new("class Record {pub value:i64;} fn read(r:Record)->i64 {return r.value;} fn choose(x:i64)->i64 {if x>0 {return x;} return 0;} fn outer(x:i64)->i64 {return choose(x);} fn recursive(x:i64)->i64 {return recursive(x);} fn indirect(f:fn()->i64)->i64{return f();} fn output(){println(1);} fn main(){}").facts();
+        let facts = Fixture::new("class Record {pub value:i64;} fn read(r:Record)->i64 {return r.value;} fn choose(x:i64)->i64 {if x>0 {return x;} return 0;} fn outer(x:i64)->i64 {return choose(x);} fn recursive(x:i64)->i64 {return recursive(x);} fn indirect(f:&mut fn()->i64)->i64{return f();} fn output(){println(1);} fn main(){}").facts();
         for name in ["read", "choose", "outer"] {
             assert!(facts[name].pure, "{name}: {:?}", facts[name]);
             assert!(facts[name].no_panic, "{name}: {:?}", facts[name]);
@@ -974,7 +974,7 @@ mod tests {
 
     #[test]
     fn checked_parallel_rejects_shared_mutation_and_conditional_proofs() {
-        let facts = Fixture::new("class Record {pub value:i64;} fn change(r:Record){r.value=1;} fn read(r:Record)->i64{return r.value;} @pure @verified fn bounded(n:i64)->i64 requires n>=0 ensures result==0 {let mut x=n;while x>0 invariant x>=0 variant x {x=x-1;}return x;} @pure @verified fn total()->i64 ensures result==0 {let mut x=3;while x>0 invariant x>=0 variant x {x=x-1;}return x;} fn main(){}").facts();
+        let facts = Fixture::new("class Record {pub value:i64;} fn change(r:&mut Record){r.value=1;} fn read(r:Record)->i64{return r.value;} @pure @verified fn bounded(n:i64)->i64 requires n>=0 ensures result==0 {let mut x=n;while x>0 invariant x>=0 variant x {x=x-1;}return x;} @pure @verified fn total()->i64 ensures result==0 {let mut x=3;while x>0 invariant x>=0 variant x {x=x-1;}return x;} fn main(){}").facts();
         assert!(!facts["read"].pure);
         assert_eq!(
             facts["read"]

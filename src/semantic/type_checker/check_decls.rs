@@ -251,12 +251,13 @@ impl TypeChecker {
                     }
                 }));
         self.local.in_static_method = false;
+        self.prepare_array_parameters(m.span, &m.params, Some(m.span));
         self.symbols.push_scope();
         self.define_var(
             "self".to_string(),
             VarInfo {
                 ty: Type::Named("Self".to_string()),
-                mutable: false,
+                mutable: m.receiver_mutable,
                 is_param: true,
                 declaration_span: m.span,
             },
@@ -475,6 +476,7 @@ impl TypeChecker {
         let previous_return = std::mem::replace(&mut self.local.current_return_type, Type::Void);
         let previous_ctor = self.local.in_constructor;
         self.local.in_constructor = true;
+        self.prepare_array_parameters(ctor.span, &ctor.params, Some(ctor.span));
         self.symbols.push_scope();
         // `self` is the new instance being constructed.
         self.define_var(
@@ -1623,7 +1625,8 @@ impl TypeChecker {
             // signature names its types as the provider resolved them
             // (`$local::util::Get`), while the class writes its own access path
             // (`util::Get`, or an alias of it).
-            let params_match = method.params.len() == req.params.len()
+            let params_match = method.receiver_mutable == req.receiver_mutable
+                && method.params.len() == req.params.len()
                 && method
                     .params
                     .iter()
@@ -2169,7 +2172,14 @@ impl TypeChecker {
                     let base_call_return_type = method_call_return_type(&base_method);
                     // Identity, not spelling: an imported base class's signature
                     // names types as its provider resolved them.
-                    if method_params.len() != base_method.params.len()
+                    if method.receiver_mutable != base_method.receiver_mutable
+                        || method_params.len() != base_method.params.len()
+                        || method.params.len() != base_method.param_infos.len()
+                        || !method
+                            .params
+                            .iter()
+                            .zip(&base_method.param_infos)
+                            .all(|(a, b)| param_modes_match(&a.mode, &b.mode))
                         || !method_params
                             .iter()
                             .zip(&base_method.params)
@@ -2244,6 +2254,7 @@ impl TypeChecker {
         let previous_static_method = self.local.in_static_method;
         self.local.in_static_method = m.is_static();
         self.local.current_return_type = return_type.clone();
+        self.prepare_array_parameters(m.span, &m.params, (!m.is_static()).then_some(m.span));
         self.symbols.push_scope();
 
         // The parser requires an explicit receiver and removes it from user
@@ -2254,7 +2265,7 @@ impl TypeChecker {
                 "self".to_string(),
                 VarInfo {
                     ty: receiver_ty.clone(),
-                    mutable: false,
+                    mutable: m.receiver_mutable,
                     is_param: true,
                     declaration_span: m.span,
                 },
@@ -2379,6 +2390,7 @@ impl TypeChecker {
             .current_effect_callable
             .replace(FunctionId::free(f.name.as_str()));
         self.local.current_return_type = return_type.clone();
+        self.prepare_array_parameters(f.span, &f.params, None);
         self.symbols.push_scope();
         for (param, ty) in f.params.iter().zip(param_types.iter()) {
             self.define_var(

@@ -2,11 +2,20 @@
 //! Parameters and captured values come from the caller. Only a local
 //! allocation receives a new site, shared by all of this frame's outputs.
 use super::*;
+use crate::semantic::array_method_effects::returns::order::getters::{
+    Analysis, Factory, Getter, Normalized, Output, local_storage, selector,
+};
 use crate::semantic::array_method_effects::returns::{Plan, Step};
-use crate::semantic::array_method_effects::storage::{Commit, Flow};
+use std::sync::Arc;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static GETTER_ELISION_DISABLED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    pub(super) static GETTER_ELISIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    pub(super) static GETTER_BIND_EDGES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    pub(super) static ENV_CREATOR_REPLAYS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    pub(super) static ENV_SNAPSHOT_VISITS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    pub(super) static ENV_RETAINED:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     pub(super) static REPLAY_REGISTRATIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     pub(super) static REPLAY_NODES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     pub(super) static REPLAY_WRITES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
@@ -18,73 +27,7 @@ type Site = (usize, usize, usize);
 // Pure result components use a binder at the receiving edge. Keep just
 // the reachable definition IDs. A component used by a write or opaque
 // operation must stay in the common result/installation namespace.
-struct Output(Vec<usize>);
 impl Output {
-    fn for_body(plan: &Plan, i: usize) -> Self {
-        let body = &plan.bodies[i];
-        if !body.closures.is_empty()
-            || !body.alternatives.is_empty()
-            || body.steps.iter().any(|s| match s {
-                Step::Write(..) | Step::Invoke(..) => true,
-                Step::Eval(v) => matches!(body.nodes[*v], Term::Call(..)),
-                _ => false,
-            })
-        {
-            return Self(Vec::new());
-        }
-        Self::collect(&body.nodes, &body.exits)
-    }
-    // A straight-line result with no executable transfer needs only its
-    // subscriber binder and possible unwind. It owns no shared execution row.
-    fn leaf(plan: &Plan, i: usize) -> Option<(Self, bool)> {
-        let output = Self::for_body(plan, i);
-        if output.0.is_empty() {
-            return None;
-        }
-        let mut panic = false;
-        for step in &plan.bodies[i].steps {
-            match step {
-                Step::Control(Boundary::Panic) => panic = true,
-                Step::Eval(_) => (),
-                Step::Exit(_) => break,
-                _ => return None,
-            }
-        }
-        Some((output, panic))
-    }
-    fn collect(nodes: &[Term], exits: &[usize]) -> Self {
-        let mut todo: Vec<_> = exits.iter().map(|&v| (v, false)).collect();
-        let mut order = Vec::new();
-        let mut seen = HashSet::new();
-        while let Some((i, ready)) = todo.pop() {
-            if ready {
-                order.push(i);
-                continue;
-            }
-            if !seen.insert(i) {
-                continue;
-            }
-            todo.push((i, true));
-            match &nodes[i] {
-                Term::Parameter(_) | Term::Plain | Term::Named(_) => {}
-                Term::Select(base, _) => todo.push((*base, false)),
-                Term::Site(_, slots) => todo.extend(slots.iter().map(|s| (s.1, false))),
-                Term::Join(v) => todo.extend(v.iter().map(|&v| (v, false))),
-                _ => return Self(Vec::new()),
-            }
-        }
-        Self(order)
-    }
-    // A callable is only a plain value in the storage term table.
-    // Reconstructing it without its environment would drop captures.
-    fn contains_closure(&self, plan: &Plan, id: usize) -> bool {
-        let body = &plan.bodies[id];
-        if body.closures.is_empty() {
-            return false;
-        }
-        let bindings: HashSet<_> = body.closures.iter().map(|c| c.value).collect();
-        self.0.iter().any(|v| bindings.contains(v))
-    }
     fn bind(
         &self,
         access: &mut Access,
@@ -138,690 +81,6 @@ impl Output {
     }
 }
 
-// Each destination has its own normal definitions. Keep child calls as
-// row edges. Incoming slots are additional operands evaluated at the
-// call, so a saved read never observes a later installation.
-struct FieldOutput {
-    target: usize,
-    role: Role,
-    value: usize,
-    incoming: bool,
-}
-struct Setter {
-    nodes: Vec<Term>,
-    fields: Vec<FieldOutput>,
-    entries: Vec<(usize, Role, usize)>,
-    // Each child has one result port per destination, even though its
-    // source-level return is void.
-    calls: HashMap<usize, (usize, usize)>,
-    operands: Output,
-}
-type Reads = HashMap<(usize, Role), Vec<(usize, usize)>>;
-
-fn port(nodes: &mut Vec<Term>) -> usize {
-    nodes.push(Term::Join(Vec::new()));
-    nodes.len() - 1
-}
-fn feed(nodes: &mut [Term], value: usize, to: usize) {
-    let Term::Join(inputs) = &mut nodes[to] else {
-        unreachable!()
-    };
-    inputs.push(value);
-}
-
-fn versions(
-    flow: &Flow,
-    nodes: &mut Vec<Term>,
-    commits: &[Commit],
-    reads: &[(usize, usize)],
-    initial: usize,
-) {
-    for &(_, v) in reads {
-        nodes[v] = Term::Join(Vec::new());
-    }
-    for (from, to) in flow.read_versions(flow.at[1], commits, reads, initial, || port(nodes)) {
-        feed(nodes, from, to);
-    }
-}
-
-impl Setter {
-    fn collect(plan: &Plan, id: usize, known: &HashMap<usize, Self>) -> Option<Self> {
-        let body = &plan.bodies[id];
-        if !body.alternatives.is_empty()
-            || !body.closures.is_empty()
-            || body
-                .exits
-                .iter()
-                .any(|&v| !matches!(&body.nodes[v],Term::Join(arms) if arms.is_empty()))
-        {
-            return None;
-        }
-        let mut groups = HashMap::<(usize, Role), Vec<Commit>>::new();
-        let mut reads = Reads::new();
-        let mut nodes = body.nodes.clone();
-        let mut calls = HashMap::new();
-        let mut call_inputs = HashMap::new();
-        for (point, step) in body.steps.iter().enumerate() {
-            let point = point + 1;
-            let mut commit = |dst: usize, role: &Role, value, weak| {
-                let Term::Parameter(target) = body.nodes[dst] else {
-                    return None;
-                };
-                groups
-                    .entry((target, role.clone()))
-                    .or_default()
-                    .push(Commit { point, value, weak });
-                Some(())
-            };
-            match step {
-                Step::Write(dst, role @ Role::Field(_), v, _) => commit(*dst, role, *v, false)?,
-                Step::Eval(v) => match &body.nodes[*v] {
-                    Term::Select(base, role) if matches!(body.nodes[*base], Term::Parameter(_)) => {
-                        let Term::Parameter(p) = body.nodes[*base] else {
-                            unreachable!()
-                        };
-                        reads
-                            .entry((p, role.clone()))
-                            .or_default()
-                            .push((point, *v));
-                    }
-                    Term::Call(f, args) => {
-                        let child = known.get(f)?;
-                        let mut bindings = args.clone();
-                        for (target, role, _) in &child.entries {
-                            let base = *args.get(*target)?;
-                            let Term::Parameter(p) = body.nodes[base] else {
-                                return None;
-                            };
-                            let input = nodes.len();
-                            nodes.push(Term::Select(base, role.clone()));
-                            reads
-                                .entry((p, role.clone()))
-                                .or_default()
-                                .push((point, input));
-                            bindings.push(input);
-                        }
-                        call_inputs.insert(*v, bindings);
-                        for (index, field) in child.fields.iter().enumerate() {
-                            let value = port(&mut nodes);
-                            calls.insert(value, (*v, index));
-                            commit(*args.get(field.target)?, &field.role, value, field.incoming)?;
-                        }
-                    }
-                    _ => {}
-                },
-                Step::Control(_) | Step::Exit(_) | Step::CallEdge(_) | Step::Writable(_) => {}
-                _ => return None,
-            }
-        }
-        if groups.is_empty() {
-            return None;
-        }
-        let flow = body.normal_flow();
-        let outputs =
-            flow.normal_definitions(flow.at[1], flow.at[body.steps.len() + 2], groups.values());
-        let mut entries = Vec::new();
-        let mut fields = Vec::new();
-        for (((target, role), commits), (values, incoming)) in groups.into_iter().zip(outputs) {
-            if let Some(uses) = reads.get(&(target, role.clone())) {
-                let initial = port(&mut nodes);
-                entries.push((target, role.clone(), initial));
-                versions(&flow, &mut nodes, &commits, uses, initial);
-            }
-            if !values.is_empty() {
-                let value = nodes.len();
-                nodes.push(Term::Join(values));
-                fields.push(FieldOutput {
-                    target,
-                    role,
-                    value,
-                    incoming,
-                });
-            }
-        }
-        // Mark only child results whose definitions survive. The arguments
-        // are dependencies for liveness, not aliases of the returned value.
-        for (&out, &(call, _)) in &calls {
-            nodes[out] = Term::Join(vec![call]);
-        }
-        for (call, args) in call_inputs {
-            nodes[call] = Term::Join(args);
-        }
-        let operands = Output::collect(&nodes, &fields.iter().map(|f| f.value).collect::<Vec<_>>());
-        if operands.0.is_empty() {
-            return None;
-        }
-        for &id in &operands.0 {
-            if let Term::Call(f, _) = body.nodes.get(id).unwrap_or(&Term::Plain) {
-                let Term::Join(args) = std::mem::replace(&mut nodes[id], Term::Plain) else {
-                    return None;
-                };
-                nodes[id] = Term::Call(*f, args);
-            }
-        }
-        Some(Self {
-            nodes,
-            fields,
-            entries,
-            calls,
-            operands,
-        })
-    }
-}
-
-// Instantiate a row once in this private subscription. Allocate all IDs
-// before connecting edges so loop phis and forward references are valid.
-fn bind_setter(
-    setters: &HashMap<usize, Setter>,
-    root: usize,
-    args: &[usize],
-    nodes: &mut Vec<Term>,
-    reads: &mut Reads,
-    point: usize,
-    external: &HashSet<usize>,
-) -> Option<Vec<usize>> {
-    struct Row {
-        inputs: Vec<usize>,
-        outputs: Vec<usize>,
-    }
-    let setter = &setters[&root];
-    let mut inputs = args.to_vec();
-    for (target, role, _) in &setter.entries {
-        let value = port(nodes);
-        reads
-            .entry((*args.get(*target)?, role.clone()))
-            .or_default()
-            .push((point, value));
-        inputs.push(value);
-    }
-    let mut rows = HashMap::from([(
-        root,
-        Row {
-            inputs,
-            outputs: setter.fields.iter().map(|_| port(nodes)).collect(),
-        },
-    )]);
-    let mut pending = vec![root];
-    let mut private = HashSet::new();
-    for field in &setter.fields {
-        private.insert(*args.get(field.target)?);
-    }
-    while let Some(i) = pending.pop() {
-        let row = &setters[&i];
-        let source = &row.nodes;
-        let mut ids = HashMap::new();
-        let args = &rows[&i].inputs;
-        let arity = args.len() - row.entries.len();
-        for ((_, _, id), input) in row.entries.iter().zip(&args[arity..]) {
-            ids.insert(*id, *input);
-        }
-        for &id in &row.operands.0 {
-            if let Term::Parameter(p) = source[id] {
-                ids.insert(id, *args.get(p)?);
-            } else {
-                ids.entry(id).or_insert_with(|| port(nodes));
-            }
-        }
-        for &id in &row.operands.0 {
-            let to = ids[&id];
-            if let Some(&(call, index)) = row.calls.get(&id) {
-                let Term::Call(child, bindings) = &source[call] else {
-                    unreachable!()
-                };
-                let child_row = rows.entry(*child).or_insert_with(|| {
-                    pending.push(*child);
-                    Row {
-                        inputs: bindings.iter().map(|_| port(nodes)).collect(),
-                        outputs: setters[child].fields.iter().map(|_| port(nodes)).collect(),
-                    }
-                });
-                feed(nodes, child_row.outputs[index], to);
-                continue;
-            }
-            match &source[id] {
-                Term::Parameter(_) | Term::Call(..) => continue,
-                Term::Select(base, _) => {
-                    let from = ids[base];
-                    if private.contains(&from)
-                        || (i == root
-                            && !matches!(nodes[from], Term::Parameter(_))
-                            && !external.contains(&from)
-                            && !matches!(source[*base], Term::Select(..)))
-                    {
-                        return None;
-                    }
-                }
-                Term::Join(v) if v.is_empty() => continue,
-                _ => {}
-            }
-            nodes[to] = source[id].map(|v| ids[&v]);
-        }
-        for &id in &row.operands.0 {
-            if let Term::Call(child, bindings) = &source[id] {
-                let child_row = rows.get(child)?;
-                for (&arg, &input) in bindings.iter().zip(&child_row.inputs) {
-                    if private.contains(&ids[&arg]) {
-                        private.insert(input);
-                    }
-                    feed(nodes, ids[&arg], input);
-                }
-            }
-        }
-        for (field, &out) in row.fields.iter().zip(&rows[&i].outputs) {
-            feed(nodes, ids[&field.value], out);
-        }
-    }
-    Some(rows.remove(&root)?.outputs)
-}
-
-// Resolve local holders by inclusion, including stores through aliases.
-// An opaque origin can never certify a single private destination.
-fn local_storage(nodes: &[Term], steps: &[Step]) -> Storage {
-    let mut graph = Storage::new(nodes.len());
-    let mut opaque = Vec::new();
-    for (v, node) in nodes.iter().enumerate() {
-        match node {
-            Term::Site(_, slots) => {
-                graph.site(v);
-                for (role, child) in slots {
-                    graph.store(v, role.clone(), *child);
-                }
-            }
-            Term::Select(base, role) => graph.load(*base, role.clone(), v),
-            Term::Join(arms) => {
-                for &child in arms {
-                    graph.copy(child, v);
-                }
-            }
-            Term::Plain => (),
-            _ => opaque.push(v),
-        }
-    }
-    for step in steps {
-        if let Step::Write(dst, role, value, _) = step {
-            graph.store(*dst, role.clone(), *value);
-        }
-    }
-    graph.resolve(opaque.into_iter());
-    graph
-}
-
-// The executable row remains responsible for checks and unwinding.
-// Only private storage can be reconstructed from its normal definitions.
-// Preserve weak collection writes and the initializer on uncovered paths.
-fn private_slots(
-    plan: &Plan,
-    id: usize,
-    nodes: &mut Vec<Term>,
-    setters: &HashMap<usize, Setter>,
-) -> Option<HashSet<usize>> {
-    let body = &plan.bodies[id];
-    let mut writes = HashMap::<usize, HashMap<Role, Vec<Commit>>>::new();
-    let mut reads = Reads::new();
-    let mut external = HashSet::new();
-    let mut storage = None;
-    let mut delegated = false;
-    for (point, step) in body.steps.iter().enumerate() {
-        let point = point + 1;
-        let mut store = |dst, role: Role, value, weak, delegated| {
-            if !matches!(
-                role,
-                Role::Field(_) | Role::Element | Role::Key | Role::Value
-            ) {
-                return None;
-            }
-            let site = if matches!(body.nodes[dst], Term::Site(false, _)) {
-                dst
-            } else {
-                if matches!(body.nodes[dst], Term::Parameter(_)) || delegated {
-                    return None;
-                }
-                let graph = storage.get_or_insert_with(|| local_storage(&body.nodes, &body.steps));
-                let [site] = graph.sites(dst) else {
-                    return None;
-                };
-                if graph.incomplete(dst) || !matches!(body.nodes[*site], Term::Site(false, _)) {
-                    return None;
-                }
-                *site
-            };
-            writes
-                .entry(site)
-                .or_default()
-                .entry(role)
-                .or_default()
-                .push(Commit { point, value, weak });
-            Some(())
-        };
-        match step {
-            Step::Write(dst, role, v, _) => store(
-                *dst,
-                role.clone(),
-                *v,
-                !matches!(role, Role::Field(_)),
-                delegated,
-            )?,
-            Step::Eval(v) => match &body.nodes[*v] {
-                Term::Select(base, role) => {
-                    if matches!(nodes[*base], Term::Parameter(_)) || external.contains(base) {
-                        external.insert(*v);
-                    } else {
-                        reads
-                            .entry((*base, role.clone()))
-                            .or_default()
-                            .push((point, *v));
-                    }
-                }
-                Term::Call(f, args) if setters.contains_key(f) => {
-                    let values =
-                        bind_setter(setters, *f, args, nodes, &mut reads, point, &external)?;
-                    nodes[*v] = Term::Plain;
-                    delegated = true;
-                    for (field, value) in setters[f].fields.iter().zip(values) {
-                        store(
-                            *args.get(field.target)?,
-                            field.role.clone(),
-                            value,
-                            field.incoming,
-                            true,
-                        )?;
-                    }
-                }
-                _ => {}
-            },
-            Step::Control(_) | Step::Exit(_) | Step::CallEdge(_) | Step::Writable(_) => {}
-            _ => return None,
-        }
-    }
-    let mut initialized = HashSet::new();
-    if writes.is_empty() {
-        return Some(initialized);
-    }
-    let flow = body.normal_flow();
-    let mut last = HashMap::new();
-    for fields in writes.values() {
-        for (role, commits) in fields {
-            let point = commits.last()?.point;
-            let saved = last.entry(role).or_insert(point);
-            *saved = (*saved).max(point);
-        }
-    }
-    for ((base, role), uses) in &reads {
-        if !matches!(nodes[*base], Term::Site(false, _))
-            && (matches!(role, Role::Any | Role::All)
-                || last.get(role).is_some_and(|p| *p > uses[0].0))
-        {
-            return None;
-        }
-    }
-    let mut outputs = flow
-        .normal_definitions(
-            flow.at[1],
-            flow.at[body.steps.len() + 2],
-            writes.values().flat_map(|fields| fields.values()),
-        )
-        .into_iter();
-    for (site, fields) in &writes {
-        let site = *site;
-        let Term::Site(_, slots) = &mut nodes[site] else {
-            unreachable!()
-        };
-        let mut slots = std::mem::take(slots);
-        let mut index: HashMap<_, _> = slots
-            .iter()
-            .enumerate()
-            .map(|(i, (role, _))| (role.clone(), i))
-            .collect();
-        for role in fields.keys() {
-            let role = role.clone();
-            let (mut values, entry) = outputs.next().expect("field output");
-            if matches!(role, Role::Field(_))
-                && let Some(uses) = reads.get(&(site, role.clone()))
-            {
-                let initial = if let Some(&k) = index.get(&role) {
-                    slots[k].1
-                } else {
-                    port(nodes)
-                };
-                versions(&flow, nodes, &fields[&role], uses, initial);
-            }
-            if values.is_empty() {
-                continue;
-            }
-            if matches!(role, Role::Field(_)) {
-                initialized.insert(site);
-            }
-            let pos = index.remove(&role);
-            if entry && let Some(k) = pos {
-                values.push(slots[k].1);
-            }
-            let value = if let [only] = values.as_slice() {
-                *only
-            } else {
-                nodes.push(Term::Join(values));
-                nodes.len() - 1
-            };
-            if let Some(k) = pos {
-                slots[k].1 = value;
-            } else {
-                slots.push((role, value));
-            }
-        }
-        nodes[site] = Term::Site(false, slots);
-    }
-    Some(initialized)
-}
-
-// Bind a pure selector to the caller's operand IDs. The inclusion
-// fallback can use all selections, whereas a normal return template
-// must respect the evaluation time of each selected slot.
-fn selector(
-    plan: &Plan,
-    f: usize,
-    args: &[usize],
-    nodes: &mut Vec<Term>,
-    modified: impl Fn(&Role) -> bool,
-) -> Option<Term> {
-    let callee = &plan.bodies[f];
-    let [exit] = callee.exits.as_slice() else {
-        return None;
-    };
-    let mut mapped = HashMap::<usize, usize>::new();
-    for n in Output::for_body(plan, f).0 {
-        let value = match &callee.nodes[n] {
-            Term::Parameter(p) => *args.get(*p)?,
-            Term::Select(base, role) => {
-                let base = *mapped.get(base)?;
-                if !matches!(nodes[base], Term::Parameter(_)) && modified(role) {
-                    return None;
-                }
-                nodes.push(Term::Select(base, role.clone()));
-                nodes.len() - 1
-            }
-            _ => return None,
-        };
-        mapped.insert(n, value);
-    }
-    Some(Term::Join(vec![*mapped.get(exit)?]))
-}
-
-// A private initialization is an output relation. Its
-// checks still execute in the lexical row, but a subscriber owns the
-// selected allocation and all its installed fields together.
-struct Factory {
-    nodes: Vec<Term>,
-    exits: Vec<usize>,
-    output: Output,
-}
-
-impl Factory {
-    fn collect(plan: &Plan, id: usize, setters: &HashMap<usize, Setter>) -> Option<Self> {
-        let body = &plan.bodies[id];
-        if body.exits.is_empty()
-            || !body.alternatives.is_empty()
-            || !body.nodes.iter().any(|v| matches!(v, Term::Site(false, _)))
-        {
-            return None;
-        }
-        // A cleanup can update the selected object's fields without
-        // changing the slot that supplied that object. Only a later
-        // write of the selected role can invalidate an evaluated read.
-        let mut last_write = HashMap::new();
-        for (point, step) in body.steps.iter().enumerate() {
-            let role = match step {
-                Step::Write(_, role, ..) => role,
-                Step::Eval(v)
-                    if let Term::Call(f, _) = body.nodes[*v]
-                        && let Some(setter) = setters.get(&f) =>
-                {
-                    for field in &setter.fields {
-                        last_write.insert(&field.role, point);
-                    }
-                    continue;
-                }
-                _ => continue,
-            };
-            last_write.insert(role, point);
-        }
-        if last_write.is_empty()
-            && body
-                .exits
-                .iter()
-                .all(|&v| matches!(body.nodes[v], Term::Site(..)))
-        {
-            return None;
-        }
-        let mut nodes = body.nodes.clone();
-        let initialized = private_slots(plan, id, &mut nodes, setters)?;
-        for (point, step) in body.steps.iter().enumerate() {
-            // Substitute pure selectors before selecting from a
-            // temporary. Never replay an effectful call as a read.
-            if let Step::Eval(v) = step
-                && let Term::Call(f, args) = &body.nodes[*v]
-                && !setters.contains_key(f)
-            {
-                nodes[*v] = selector(plan, *f, args, &mut nodes, |role| {
-                    last_write.get(role).is_some_and(|&last| last > point)
-                })?;
-            }
-        }
-        let exits = body.exits.clone();
-        let output = Output::collect(&nodes, &exits);
-        if output.0.is_empty() || output.contains_closure(plan, id) {
-            return None;
-        }
-        // Follow every possible selection, including joins and stored
-        // values. Keep the entire selected graph for binding so aliases
-        // within one result refer to the same instances.
-        let graph = local_storage(&nodes, &[]);
-        if !exits.iter().any(|&v| {
-            graph
-                .sites(v)
-                .iter()
-                .any(|site| initialized.is_empty() || initialized.contains(site))
-        }) {
-            return None;
-        }
-        Some(Self {
-            nodes,
-            exits,
-            output,
-        })
-    }
-}
-
-// A getter whose outputs are unions of input selections distributes
-// over its input columns. A child call is an edge, never a copy of
-// the child's selection paths. Keep this proof independent of whether
-// any concrete allocation of a receiver is known.
-struct Getter {
-    extended: Option<Vec<Term>>,
-    operands: Output,
-    calls: Vec<usize>,
-    results: Vec<usize>,
-    projected: bool,
-}
-
-impl Getter {
-    fn collect(
-        plan: &Plan,
-        id: usize,
-        known: &HashMap<usize, Self>,
-        setters: &HashMap<usize, Setter>,
-    ) -> Option<Self> {
-        let body = &plan.bodies[id];
-        if body.exits.is_empty() || !body.alternatives.is_empty() {
-            return None;
-        }
-        for step in &body.steps {
-            if let Step::Eval(v) = step
-                && let Term::Call(f, _) = body.nodes[*v]
-                && !setters.contains_key(&f)
-                && !known.contains_key(&f)
-            {
-                return None;
-            }
-        }
-        let mut nodes = body.nodes.clone();
-        private_slots(plan, id, &mut nodes, setters)?;
-        let mut pending = body.exits.clone();
-        let mut seen = HashSet::new();
-        let mut results = Vec::new();
-        let mut calls = Vec::new();
-        let mut inputs = Vec::new();
-        let mut projected = false;
-        while let Some(v) = pending.pop() {
-            if !seen.insert(v) {
-                continue;
-            }
-            match &nodes[v] {
-                Term::Join(arms) => pending.extend(arms),
-                Term::Select(base, role) if matches!(nodes[*base], Term::Site(false, _)) => {
-                    let Term::Site(_, slots) = &nodes[*base] else {
-                        unreachable!()
-                    };
-                    pending.push(slots.iter().find(|(r, _)| r == role)?.1);
-                }
-                Term::Call(child, args) => {
-                    let getter = known.get(child)?;
-                    projected |= getter.projected
-                        || args
-                            .iter()
-                            .any(|&arg| matches!(nodes[arg], Term::Select(..)));
-                    if args.iter().any(|&v| matches!(nodes[v], Term::Site(..))) {
-                        return None;
-                    }
-                    calls.push(v);
-                    inputs.extend(args);
-                }
-                Term::Parameter(_) | Term::Select(..) | Term::Site(..) => {
-                    projected |= matches!(nodes[v], Term::Site(..));
-                    inputs.push(v);
-                    results.push(v);
-                }
-                _ => return None,
-            }
-        }
-        let operands = Output::collect(&nodes, &inputs);
-        if operands.0.is_empty() || operands.contains_closure(plan, id) {
-            return None;
-        }
-        Some(Self {
-            // Delegated reads can introduce new terms, and private
-            // installations can change the contents of existing sites.
-            extended: operands
-                .0
-                .iter()
-                .any(|&v| v >= body.nodes.len() || matches!(nodes[v], Term::Site(..)))
-                .then_some(nodes),
-            operands,
-            calls,
-            results,
-            projected,
-        })
-    }
-}
-
 // Every incoming edge contributes to the same final union, so each
 // callee needs one set of parameter ports within this subscription.
 // Distinct consumers receive distinct ports and reaching memory.
@@ -851,6 +110,8 @@ fn bind_getter(
                 inputs.iter().map(|_| ExprId::fresh()).collect()
             });
             for (input, &port) in inputs.iter().zip(ports.iter()) {
+                #[cfg(test)]
+                GETTER_BIND_EDGES.set(GETTER_BIND_EDGES.get() + 1);
                 access.alias(ids[input], port);
             }
         }
@@ -875,16 +136,22 @@ struct Factories {
     // still belongs at each original call, after argument evaluation.
     readers: HashMap<usize, bool>,
     results: HashMap<usize, (Output, bool)>,
-    getters: HashMap<usize, Getter>,
-    leaves: HashMap<usize, Factory>,
+    getters: Arc<HashMap<usize, Getter>>,
+    normalized: Arc<Normalized>,
+    leaves: Arc<HashMap<usize, Factory>>,
     outputs: HashMap<usize, Forward>,
 }
 
 impl Factories {
     fn collect(plan: &Plan, seen: &HashSet<usize>, incoming: &HashMap<usize, Vec<usize>>) -> Self {
-        let mut result = Self::default();
+        let analysis = Analysis::get(plan);
+        let mut result = Self {
+            normalized: analysis.normalized.clone(),
+            getters: analysis.getters.clone(),
+            leaves: analysis.factories.clone(),
+            ..Default::default()
+        };
         let mut todo = Vec::new();
-        let mut setters = HashMap::new();
         // Only a closed, acyclic family of private readers qualifies.
         // Wait for every child before admitting its parent.
         let mut remaining = HashMap::<usize, usize>::new();
@@ -897,7 +164,7 @@ impl Factories {
             .copied()
             .collect();
         while let Some(i) = ready.pop() {
-            if let Some(factory) = Factory::collect(plan, i, &setters) {
+            if let Some(factory) = result.leaves.get(&i) {
                 let mut columns = Vec::new();
                 for &n in &factory.output.0 {
                     if let Term::Parameter(slot) = factory.nodes[n] {
@@ -907,13 +174,8 @@ impl Factories {
                         columns[slot] = vec![slot];
                     }
                 }
-                result.leaves.insert(i, factory);
                 result.outputs.insert(i, Forward { leaf: i, columns });
                 todo.push(i);
-            } else if let Some(setter) = Setter::collect(plan, i, &setters) {
-                setters.insert(i, setter);
-            } else if let Some(getter) = Getter::collect(plan, i, &result.getters, &setters) {
-                result.getters.insert(i, getter);
             }
             for parent in incoming.get(&i).into_iter().flatten() {
                 let n = remaining.get_mut(parent).expect("incoming edge");
@@ -1568,6 +830,230 @@ fn serial_writes(plan: &Plan) -> usize {
     total
 }
 
+// A snapshot copies only reachable sites. All values referring to the same
+// cell share its imported site, so subsequent callee stores remain visible.
+struct Snapshot<'a> {
+    source: &'a Access,
+    graph: &'a Storage,
+    point: usize,
+    origin: Option<Span>,
+    values: HashMap<usize, ExprId>,
+    sites: HashMap<usize, ExprId>,
+    pending: Vec<usize>,
+    seen: HashSet<usize>,
+    expanded: HashSet<usize>,
+}
+impl Snapshot<'_> {
+    fn value(&mut self, access: &mut Access, value: usize) -> ExprId {
+        let out = *self.values.entry(value).or_insert_with(ExprId::fresh);
+        if self.graph.incomplete(value) {
+            let node = access.node(Key::Value(out));
+            access.note_producer(node);
+            access.nodes[node].external = true;
+            if self.origin.is_some() {
+                access.note_producer(node);
+                access.nodes[node].origin = self.origin;
+            }
+        }
+        for &site in self.graph.sites(value) {
+            let id = *self.sites.entry(site).or_insert_with(ExprId::fresh);
+            if self.seen.insert(site) {
+                self.pending.push(site);
+            }
+            access.alias(id, out);
+        }
+        out
+    }
+    fn import(&mut self, access: &mut Access, root: usize) -> ExprId {
+        self.seen.clear();
+        let out = self.value(access, root);
+        while let Some(site) = self.pending.pop() {
+            #[cfg(test)]
+            ENV_SNAPSHOT_VISITS.set(ENV_SNAPSHOT_VISITS.get() + 1);
+            let id = self.sites[&site];
+            let first = self.expanded.insert(site);
+            let target = access.node(Key::Value(id));
+            access.nodes[target].site = true;
+            access.nodes[target].closed_targets = !self.graph.incomplete(site);
+            if let Some(node) = self.source.nodes.get(site) {
+                access.nodes[target].repeated = node.repeated;
+                access.note_producer(target);
+                access.nodes[target].external = node.external;
+                if node.target.is_none() && self.origin.is_some() {
+                    access.note_producer(target);
+                    access.nodes[target].origin = self.origin;
+                }
+                match node.target {
+                    Some(Callback::Named(span)) => access.target(id, Callback::Named(span)),
+                    Some(Callback::Bound(index)) => {
+                        let (plan, captures) = &self.source.bound[index];
+                        let plan = plan.clone();
+                        let captures = captures
+                            .iter()
+                            .map(|id| self.value(access, self.source.keys[&Key::Value(*id)]))
+                            .collect();
+                        if first {
+                            let index = access.bound.len();
+                            access.bound.push((plan, captures));
+                            access.target(id, Callback::Bound(index));
+                        }
+                    }
+                    Some(Callback::Lambda(..)) => {
+                        // Creator plans publish Bound closures; retain uncertainty
+                        // if an unsupported target ever reaches this boundary.
+                        access.note_producer(target);
+                        access.nodes[target].external = true;
+                        access.note_producer(target);
+                        access.nodes[target].origin = self.origin;
+                    }
+                    None => {}
+                }
+            } else {
+                access.note_producer(target);
+                access.nodes[target].external = true;
+                access.note_producer(target);
+                access.nodes[target].origin = self.origin;
+            }
+            for (role, values) in self.graph.snapshot_contents(site, self.point) {
+                for value in values {
+                    let value = self.value(access, value);
+                    if first {
+                        access.store_role(value, id, role.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+pub(super) struct Creator {
+    // Retain the arena whose address forms the context cache key.
+    _plan: Plan,
+    access: Access,
+    graph: Storage,
+}
+
+impl TypeChecker {
+    pub(super) fn bind_environment_inputs(
+        &mut self,
+        inputs: &std::collections::BTreeMap<
+            usize,
+            Vec<crate::semantic::array_method_effects::CallableInput>,
+        >,
+        params: &[(Span, bool, bool)],
+    ) {
+        use crate::semantic::array_method_effects::CallableInput;
+        let mut groups = HashMap::<_, (Plan, Vec<(usize, usize, usize)>)>::new();
+        for (&slot, targets) in inputs {
+            for input in targets {
+                if let CallableInput::Environment { plan, value, call } = input {
+                    groups
+                        .entry((std::sync::Arc::as_ptr(&plan.bodies), plan.root))
+                        .or_insert_with(|| (plan.clone(), Vec::new()))
+                        .1
+                        .push((slot, *value, *call));
+                }
+            }
+        }
+        for (_, (plan, observations)) in groups {
+            let key = (std::sync::Arc::as_ptr(&plan.bodies) as usize, plan.root);
+            let context = if let Some(context) = self.callback_environments.contexts.get(&key) {
+                context.clone()
+            } else {
+                let mut creator = Access {
+                    active: true,
+                    observed_body: Some(plan.root),
+                    ..Default::default()
+                };
+                creator
+                    .observations
+                    .resize(plan.bodies[plan.root].nodes.len(), None);
+                // Parameters of the abstract creator are unknown actual contexts,
+                // never independent empty storage or proven callback targets.
+                let arity = plan.bodies[plan.root]
+                    .nodes
+                    .iter()
+                    .filter_map(|node| {
+                        if let Term::Parameter(p) = node {
+                            Some(p + 1)
+                        } else {
+                            None
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let args: Vec<_> = (0..arity)
+                    .map(|_| {
+                        let id = ExprId::fresh();
+                        let node = creator.node(Key::Value(id));
+                        creator.note_producer(node);
+                        creator.nodes[node].external = true;
+                        id
+                    })
+                    .collect();
+                #[cfg(test)]
+                ENV_CREATOR_REPLAYS.set(ENV_CREATOR_REPLAYS.get() + 1);
+                creator.replay(&plan, &args, ExprId::fresh(), Span::dummy());
+                self.expand_calls(&mut creator);
+                let mut graph = creator.storage(true, &creator.events, &creator.stores);
+                graph.index_contents();
+                #[cfg(test)]
+                ENV_RETAINED.set(
+                    ENV_RETAINED.get() + creator.nodes.len() + creator.events.len() + graph.len(),
+                );
+                let context = std::rc::Rc::new(Creator {
+                    _plan: plan.clone(),
+                    access: creator,
+                    graph,
+                });
+                self.callback_environments
+                    .contexts
+                    .insert(key, context.clone());
+                context
+            };
+            let creator = &context.access;
+            let graph = &context.graph;
+            let mut snapshots = HashMap::new();
+            for &(slot, target, call) in &observations {
+                let origin = params[slot].0;
+                let access = &mut self.local.array_access;
+                let value = if let Some((_, point)) = creator.observations[call] {
+                    let root = creator.keys[&Key::Value(creator.observed_values[target])];
+                    let snapshot = snapshots.entry(point).or_insert_with(|| Snapshot {
+                        source: creator,
+                        graph,
+                        point,
+                        origin: None,
+                        values: HashMap::new(),
+                        sites: HashMap::new(),
+                        pending: Vec::new(),
+                        seen: HashSet::new(),
+                        expanded: HashSet::new(),
+                    });
+                    snapshot.origin = (!params[slot].2).then_some(origin);
+                    snapshot.import(access, root)
+                } else {
+                    let id = ExprId::fresh();
+                    let node = access.node(Key::Value(id));
+                    access.note_producer(node);
+                    access.nodes[node].external = true;
+                    access.note_producer(node);
+                    access.nodes[node].origin = (!params[slot].2).then_some(origin);
+                    id
+                };
+                if params[slot].1 {
+                    let target = access.node(Key::Binding(origin));
+                    let value = access.node(Key::Value(value));
+                    access.slots.push((target, Role::Element, value));
+                } else {
+                    access.edge(Key::Value(value), Key::Binding(origin));
+                }
+            }
+        }
+    }
+}
+
 impl Access {
     fn bind_nodes(
         &mut self,
@@ -1621,6 +1107,7 @@ impl Access {
                 }
                 Term::External | Term::Unknown => {
                     let v = self.node(Key::Value(id));
+                    self.note_producer(v);
                     self.nodes[v].external = true;
                 }
                 _ => {}
@@ -1645,6 +1132,7 @@ impl Access {
                     root: binding.body,
                     entry_panic: false,
                     bodies: plan.bodies.clone(),
+                    write_labels: plan.write_labels.clone(),
                 },
                 captures,
             ));
@@ -1662,11 +1150,22 @@ impl Access {
         value: ExprId,
         at: &Option<Span>,
         span: Span,
+        labels: &HashMap<Span, Option<String>>,
     ) {
-        if let (Role::Field(name), Some(at)) = (role, at) {
+        if let Some(at) = at
+            && let Some(label) = labels.get(at)
+        {
+            let reason = label
+                .as_ref()
+                .map_or(AccessReason::AggregateWrite(*at), |label| {
+                    AccessReason::MethodWrite(label.clone(), *at)
+                });
+            self.require_access(base, span, reason);
+        } else if let (Role::Field(name), Some(at)) = (role, at) {
             self.require_access(base, span, AccessReason::MethodWrite(name.clone(), *at));
         }
         if let Some(at) = at
+            && !labels.contains_key(at)
             && !matches!(role, Role::Field(_))
         {
             // Aggregate operations such as sort/swap certainly write the
@@ -1678,7 +1177,75 @@ impl Access {
             };
             self.require_access(base, span, reason);
         }
+        if at.is_none() && *role == Role::cell() {
+            // Extracted closures have no enclosing subscript occurrence, but
+            // captured bindings and protected slots still need write permission.
+            self.require_access(base, span, AccessReason::CellWrite);
+        }
         self.checked_store(value, base, span, role.clone())
+    }
+
+    fn observe_step(&mut self, body: usize, step: &Step) {
+        if self.observed_body == Some(body)
+            && let Step::Eval(id) | Step::CallEdge(id) = step
+        {
+            self.observations[*id] = Some((0, self.events.len()));
+        }
+    }
+
+    fn record_return(
+        &mut self,
+        exits: &[usize],
+        values: &[ExprId],
+        out: ExprId,
+        index: Option<usize>,
+    ) {
+        if exits.len() > 1
+            && let Some(&value) = index.and_then(|index| exits.get(index))
+        {
+            let source = self.node(Key::Value(values[value]));
+            let target = self.node(Key::Value(out));
+            self.events.push(Action::Returned(target, source));
+        }
+        self.boundary(Boundary::Return);
+    }
+
+    fn bind_summary_result(
+        &mut self,
+        factories: &Factories,
+        plan: &Plan,
+        i: usize,
+        args: &[ExprId],
+        out: ExprId,
+    ) -> bool {
+        if let Some((output, panic)) = factories.results.get(&i) {
+            let body = &plan.bodies[i];
+            output.bind(self, &body.nodes, &body.exits, args, out);
+            if *panic {
+                self.boundary(Boundary::Panic);
+            }
+            return true;
+        }
+        let elision = factories.getters.get(&i).and_then(|g| g.elision);
+        #[cfg(test)]
+        let elision = elision.filter(|_| !GETTER_ELISION_DISABLED.get());
+        if let Some(panic) = elision {
+            #[cfg(test)]
+            GETTER_ELISIONS.set(GETTER_ELISIONS.get() + 1);
+            if let Some(root) = factories.normalized.roots.get(&i) {
+                let output = Output::collect(&factories.normalized.nodes, &[*root]);
+                #[cfg(test)]
+                GETTER_BIND_EDGES.set(GETTER_BIND_EDGES.get() + output.0.len());
+                output.bind(self, &factories.normalized.nodes, &[*root], args, out);
+            } else {
+                bind_getter(&factories.getters, plan, self, i, args, out);
+            }
+            if panic {
+                self.boundary(Boundary::Panic);
+            }
+            return true;
+        }
+        false
     }
 
     pub(super) fn replay(&mut self, plan: &Plan, inputs: &[ExprId], result: ExprId, span: Span) {
@@ -1713,12 +1280,7 @@ impl Access {
                         SUBSCRIPTIONS.set(SUBSCRIPTIONS.get() + 1);
                         BINDINGS.set(BINDINGS.get() + args.len());
                     }
-                    if let Some((output, panic)) = factories.results.get(&i) {
-                        let body = &plan.bodies[i];
-                        output.bind(self, &body.nodes, &body.exits, &args, out);
-                        if *panic {
-                            self.boundary(Boundary::Panic);
-                        }
+                    if self.bind_summary_result(&factories, plan, i, &args, out) {
                         continue;
                     }
                     let instance = instances.contains(&site);
@@ -1758,10 +1320,10 @@ impl Access {
                             self.alias(arg, out);
                         } else if covered {
                             self.alias(port.result, out);
-                        } else if projected {
-                            bind_getter(&factories.getters, plan, self, i, &args, out);
                         } else if factories.outputs.contains_key(&i) {
                             factories.bind(self, i, &args, out);
+                        } else if projected {
+                            bind_getter(&factories.getters, plan, self, i, &args, out);
                         } else if !port.output.0.is_empty() {
                             port.output.bind(self, &body.nodes, exits, &args, out);
                         } else {
@@ -1811,6 +1373,9 @@ impl Access {
                         rows.last().map(|r| r.0),
                         region.is_some() && region == observed,
                     );
+                    if self.observed_body == Some(i) {
+                        self.observed_values.clone_from(&values);
+                    }
                     let region = region.or(Some(out));
                     (site, values, 0, region, out)
                 }
@@ -1819,6 +1384,7 @@ impl Access {
             let i = site.2;
             let program = &plan.bodies[i];
             for (k, step) in program.steps.iter().enumerate().skip(start) {
+                self.observe_step(i, step);
                 match step {
                     Step::Control(b) => {
                         #[cfg(test)]
@@ -1831,7 +1397,14 @@ impl Access {
                     Step::Write(base, role, v, at) => {
                         #[cfg(test)]
                         REPLAY_WRITES.set(REPLAY_WRITES.get() + 1);
-                        self.replay_write(values[*base], role, values[*v], at, span)
+                        self.replay_write(
+                            values[*base],
+                            role,
+                            values[*v],
+                            at,
+                            span,
+                            &plan.write_labels,
+                        )
                     }
                     Step::Eval(id) => match &program.nodes[*id] {
                         Term::Select(base, role) => {
@@ -1872,14 +1445,7 @@ impl Access {
                         self.calls.last_mut().expect("lexical invocation").site = (i, k);
                     }
                     Step::Exit(index) => {
-                        if program.exits.len() > 1
-                            && let Some(&value) = index.and_then(|index| program.exits.get(index))
-                        {
-                            let source = self.node(Key::Value(values[value]));
-                            let target = self.node(Key::Value(out));
-                            self.events.push(Action::Returned(target, source));
-                        }
-                        self.boundary(Boundary::Return);
+                        self.record_return(&program.exits, &values, out, *index);
                     }
                 }
             }
@@ -1994,6 +1560,7 @@ impl TypeChecker {
         }
         let mut tree = Dispatch::new(access);
         let mut targets = Targets::new(access);
+        access.producer_changes = Some(HashSet::new());
         targets.activate(&tree, access, 0..tree.base, true);
         let mut previous: Option<Previous> = None;
         loop {
@@ -2032,6 +1599,7 @@ impl TypeChecker {
             drop(previous.take());
             if targets.pending.is_empty() {
                 access.links = None;
+                access.producer_changes = None;
                 tree.finish(access, events, &points);
                 return;
             }
@@ -2087,6 +1655,7 @@ impl TypeChecker {
                 targets.pending.extend(unresolved);
             } else if unresolved.is_empty() {
                 access.links = None;
+                access.producer_changes = None;
                 tree.finish(access, events, &points);
                 return;
             } else {
@@ -2109,8 +1678,11 @@ impl TypeChecker {
     ) {
         match target {
             Callback::Lambda(id, env) => {
+                if self.lambda_non_rebinding(access, id) {
+                    access.non_rebinding_calls.insert(result);
+                }
                 let body = access.forwarded.get(&id).copied().unwrap_or(id);
-                access.invoke(body, env, actuals.iter().copied(), result);
+                access.invoke(body, env, actuals.iter().copied(), result, span);
             }
             Callback::Bound(id) => {
                 let (plan, captures) = &access.bound[id];
@@ -2128,6 +1700,7 @@ impl TypeChecker {
                 if !access.apply_result(effect, actuals, instance, span) {
                     if effect.may_external {
                         let id = access.node(Key::Value(instance));
+                        access.note_producer(id);
                         access.nodes[id].external = true;
                     }
                     access.opaque_result(instance, actuals);
@@ -2351,6 +1924,7 @@ impl Dependencies {
 // A conditional, loop-carried or captured assignment uses the CFG solver.
 #[derive(Default)]
 struct Targets {
+    initializers: HashMap<usize, HashSet<Role>>,
     definitions: HashMap<usize, Vec<(usize, Callback)>>,
     joins: HashMap<usize, usize>,
     settled: HashMap<usize, (usize, Vec<Callback>)>,
@@ -2386,6 +1960,30 @@ impl Changes {
 }
 
 impl Targets {
+    fn initializations(&mut self, access: &mut Access, nodes: usize, slots: usize) {
+        if let Some(changes) = &mut access.producer_changes {
+            for id in changes.drain() {
+                if let Some(roles) = self.initializers.remove(&id) {
+                    for role in roles {
+                        self.change_role(&role);
+                    }
+                }
+                self.change_port(id);
+            }
+        }
+        for (parent, role, _) in &access.slots[slots..] {
+            let node = &access.nodes[*parent];
+            if *parent >= nodes && !node.produced && !node.external && node.origin.is_none() {
+                self.initializers
+                    .entry(*parent)
+                    .or_default()
+                    .insert(role.clone());
+            } else {
+                self.change_role(role);
+            }
+        }
+    }
+
     fn new(access: &Access) -> Self {
         use Boundary::*;
         let mut this = Self::default();
@@ -2595,7 +2193,12 @@ impl Targets {
                         work.extend(frame.live.iter().map(|t| frame.known[t].clone()));
                     }
                     Action::Write(k) | Action::Publish(k) => {
-                        self.change_role(&access.stores[k].3);
+                        // Retention publications target isolated synthetic
+                        // sinks, not existing memory. Escape checks remain in
+                        // the event stream; real writes still invalidate reads.
+                        if !access.retained.contains(&k) {
+                            self.change_role(&access.stores[k].3);
+                        }
                         if let Some(users) = self.users.get(&access.stores[k].1) {
                             self.pending.extend(users);
                         }
@@ -2631,9 +2234,7 @@ impl Targets {
                 let slots = access.slots.len();
                 let nodes = access.nodes.len();
                 tree.subscribe(checker, access, i, resolved, (&args, result));
-                for (_, role, _) in &access.slots[slots..] {
-                    self.change_role(role);
-                }
+                self.initializations(access, nodes, slots);
                 for node in &access.nodes[nodes..] {
                     for &to in &node.users {
                         if to < nodes {
@@ -2909,6 +2510,18 @@ impl Dispatch {
             }
             true
         });
+        for observation in &mut access.observations {
+            if let Some((_, point)) = observation {
+                *point = if *point == self.base {
+                    events.len()
+                } else {
+                    points[*point]
+                };
+                if *point == usize::MAX {
+                    *observation = None;
+                }
+            }
+        }
         access.events = events;
     }
 }
@@ -2919,10 +2532,14 @@ impl Access {
         // An open producer can return static storage even with no arguments.
         // Include the callable itself so retained captures participate in
         // the same publication and weak update as explicit arguments.
+        self.note_producer(call.result);
         self.nodes[call.result].external = true;
         let common = ExprId::fresh();
-        self.retained.insert(self.stores.len());
+        let publication = self.stores.len();
         self.publish(handle, call.span);
+        if self.stores.len() > publication {
+            self.retained.insert(publication);
+        }
         self.alias(handle, result);
         let mut sites = Vec::new();
         for (i, (&arg, &id)) in args.iter().zip(&call.args).enumerate() {
@@ -2935,8 +2552,11 @@ impl Access {
             sites.extend_from_slice(graph.sites(id));
         }
         // The callee may retain a reference to a currently clean object.
-        self.retained.insert(self.stores.len());
+        let publication = self.stores.len();
         self.publish(common, call.span);
+        if self.stores.len() > publication {
+            self.retained.insert(publication);
+        }
         for role in graph.shared_slots(&sites) {
             let contents = ExprId::fresh();
             self.select(common, contents, role.clone());
@@ -2947,6 +2567,54 @@ impl Access {
         }
         self.alias(common, result);
         self.boundary(Boundary::Panic);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn call_storage_fresh_initialization_invalidates_on_new_producers() {
+    for kind in 0..6 {
+        let mut access = Access {
+            producer_changes: Some(HashSet::new()),
+            ..Default::default()
+        };
+        let mut targets = Targets::default();
+        let value = ExprId::fresh();
+        let parent = ExprId::fresh();
+        access.store_role(value, parent, Role::Any);
+        let id = access.keys[&Key::Value(parent)];
+        targets.initializations(&mut access, 0, 0);
+        assert!(!targets.changed.any);
+        assert!(targets.initializers.contains_key(&id));
+        // Both ends already exist. A new producer must wake consumers even
+        // when no newly allocated node points back to an old port.
+        targets.ports.entry(id).or_default().insert(7);
+        let nodes = access.nodes.len();
+        let slots = access.slots.len();
+        match kind {
+            0 => access.alias(value, parent),
+            1 => access.select(value, parent, Role::Element),
+            2 => access.edge(
+                Key::BindingContents(Span::new(0, 1, 1, 1)),
+                Key::Value(parent),
+            ),
+            3 => {
+                access.note_producer(id);
+                access.nodes[id].external = true;
+            }
+            4 => {
+                access.note_producer(id);
+                access.nodes[id].origin = Some(Span::new(0, 1, 1, 1));
+            }
+            5 => access.store_role(value, parent, Role::Any),
+            _ => unreachable!(),
+        }
+        targets.initializations(&mut access, nodes, slots);
+        assert!(targets.changed.any, "producer kind {kind}");
+        if kind != 5 {
+            assert!(!targets.initializers.contains_key(&id));
+            assert!(targets.pending.contains(&7));
+        }
     }
 }
 
@@ -2986,4 +2654,62 @@ fn call_storage_retired_writer_restores_checks() {
     assert_eq!(access.required.len(), 1);
     let point = access.required[0].3.unwrap();
     assert!(matches!(access.events[point], Action::Write(0)));
+}
+
+#[cfg(test)]
+#[test]
+fn allocating_getter_subscriptions_own_distinct_sites() {
+    use crate::semantic::array_method_effects::returns::order::Program;
+    let body = Program {
+        nodes: vec![
+            Term::Parameter(0),
+            Term::Site(false, vec![(Role::Field("row".into()), 0)]),
+            Term::Join(vec![1]),
+        ],
+        exits: vec![2],
+        ..Default::default()
+    };
+    let plan = Plan {
+        root: 0,
+        entry_panic: false,
+        bodies: Arc::new(vec![body].into()),
+        write_labels: Default::default(),
+    };
+    let analysis = Analysis::get(&plan);
+    assert!(analysis.factories.contains_key(&0));
+    let mut access = Access::default();
+    let input = ExprId::fresh();
+    for _ in 0..2 {
+        bind_getter(
+            &analysis.getters,
+            &plan,
+            &mut access,
+            0,
+            &[input],
+            ExprId::fresh(),
+        );
+    }
+    assert_eq!(access.nodes.iter().filter(|node| node.site).count(), 2);
+    assert!(access.nodes.iter().all(|node| !node.repeated));
+}
+
+#[cfg(test)]
+#[test]
+fn captured_and_protected_cell_replay_requires_definite_write_capability() {
+    let mut access = Access {
+        active: true,
+        ..Default::default()
+    };
+    let base = ExprId::fresh();
+    let value = ExprId::fresh();
+    let call = Span::new(4, 5, 1, 5);
+    access.replay_write(base, &Role::cell(), value, &None, call, &HashMap::new());
+    assert_eq!(access.required.len(), 1);
+    assert_eq!(access.required[0].2, AccessReason::CellWrite);
+    let origin = Span::new(0, 1, 1, 1);
+    let diagnostic = access.required[0].2.diagnostic(call, origin);
+    assert_eq!(diagnostic.code, ErrorCode::E0301);
+    assert!(diagnostic.labels.iter().any(|label| label.span == origin));
+    assert!(diagnostic.helps.iter().any(|help| help.contains("&mut")));
+    assert!(!diagnostic.undetermined);
 }

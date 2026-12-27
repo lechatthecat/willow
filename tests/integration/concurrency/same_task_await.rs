@@ -161,23 +161,23 @@ fn main() { defer println("main"); println(middle()); }
 fn same_task_11_12_cancel_unwinds_nested_frames_once() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn leaf(ready: Channel<i64>, hold: Channel<i64>) -> i64 {
+fn leaf(ready: &mut Channel<i64>, hold: &mut Channel<i64>) -> i64 {
     defer println("leaf");
     ready.send(test_current_task());
     return hold.recv();
 }
-fn mid(ready: Channel<i64>, hold: Channel<i64>) -> i64 {
+fn mid(ready: &mut Channel<i64>, hold: &mut Channel<i64>) -> i64 {
     defer println("mid");
-    return leaf(ready, hold);
+    return (match ready { captured_argument0 => match hold { captured_argument1 => (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; leaf(&mut local_channel0, &mut local_channel1) })() } });
 }
-fn top(ready: Channel<i64>, hold: Channel<i64>) -> i64 {
+fn top(ready: &mut Channel<i64>, hold: &mut Channel<i64>) -> i64 {
     defer println("top");
-    return mid(ready, hold);
+    return (match ready { captured_argument0 => match hold { captured_argument1 => (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; mid(&mut local_channel0, &mut local_channel1) })() } });
 }
 fn main() {
     let ready = Channel<i64>::new();
     let hold = Channel<i64>::new();
-    let t = spawn top(ready, hold);
+    let t = spawn (|| { let mut local_channel0 = ready; let mut local_channel1 = hold; top(&mut local_channel0, &mut local_channel1) })();
     let id = ready.recv();
     while !test_task_parked(id) { yield(); }
     t.cancel();
@@ -295,7 +295,7 @@ fn main() {
 #[test]
 fn same_task_18_deadlock_inside_a_nested_frame_is_reported() {
     let (out, ok) = compile_and_run_check_exit(
-        "fn wait(c: Channel<i64>) -> i64 { return c.recv(); }\nfn outer(c: Channel<i64>) -> i64 { return wait(c); }\nfn main() { let c = Channel<i64>::new(); println(outer(c)); println(\"UNREACHABLE\"); }",
+        "fn wait(c: &mut Channel<i64>) -> i64 { return c.recv(); }\nfn outer(c: &mut Channel<i64>) -> i64 { return (match c { captured_argument0 => (|| { let mut local_channel0=captured_argument0; wait(&mut local_channel0) })() }); }\nfn main() { let c = Channel<i64>::new(); println((match c { captured_argument0 => (|| { let mut local_channel0=captured_argument0; outer(&mut local_channel0) })() })); println(\"UNREACHABLE\"); }",
     );
     assert!(!ok, "{out}");
     assert!(out.contains("deadlock"), "{out}");
@@ -472,7 +472,7 @@ fn same_task_30_join_operands_run_concurrently() {
     // The first task waits for a value only the second one sends: it finishes
     // only if both started before `join` waits for the first.
     let (out, ok) = compile_and_run(
-        "fn receive(c: Channel<i64>) -> i64 { return c.recv(); }\nfn send(c: Channel<i64>) -> String { c.send(5); return \"sent\"; }\nfn main() { let c = Channel<i64>::new(); let (got, note) = join(spawn receive(c), spawn send(c)); println(got); println(note); }",
+        "fn receive(c: &mut Channel<i64>) -> i64 { return c.recv(); }\nfn send(c: &mut Channel<i64>) -> String { c.send(5); return \"sent\"; }\nfn main() { let c = Channel<i64>::new(); let (got, note) = join(spawn (|| { let mut local_channel0 = c; receive(&mut local_channel0) })(), (match c { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; send(&mut local_channel0) })() })); println(got); println(note); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "5\nsent\n");
@@ -527,40 +527,40 @@ fn same_task_33_example_runs_with_relocation_preemption_and_release() {
 fn same_task_34_35_lock_and_sleep_waits_in_nested_frames_are_cancelled() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn holder(m: Mutex<i64>, entered: AtomicI64, gate: AtomicI64) {
+fn holder(m: &mut Mutex<i64>, entered: &mut AtomicI64, gate: &mut AtomicI64) {
     lock m as mut value {
         entered.store(1);
         while gate.load() == 0 {}
         value = value + 1;
     }
 }
-fn wait_lock(m: Mutex<i64>, ready: Channel<i64>) -> i64 {
+fn wait_lock(m: &mut Mutex<i64>, ready: &mut Channel<i64>) -> i64 {
     defer println("lock leaf");
     ready.send(test_current_task());
     lock m as mut value { value = value + 100; return value; }
 }
-fn wait_sleep(ready: Channel<i64>) -> i64 {
+fn wait_sleep(ready: &mut Channel<i64>) -> i64 {
     defer println("sleep leaf");
     ready.send(test_current_task());
     sleep(100000000);
     return 0;
 }
-fn outer_lock(m: Mutex<i64>, ready: Channel<i64>) -> i64 {
+fn outer_lock(m: &mut Mutex<i64>, ready: &mut Channel<i64>) -> i64 {
     defer println("lock outer");
-    return wait_lock(m, ready);
+    return (match m { captured_argument0 => match ready { captured_argument1 => (|| { let mut local_mutex=captured_argument0; let mut local_channel1=captured_argument1; wait_lock(&mut local_mutex, &mut local_channel1) })() } });
 }
-fn outer_sleep(ready: Channel<i64>) -> i64 {
+fn outer_sleep(ready: &mut Channel<i64>) -> i64 {
     defer println("sleep outer");
-    return wait_sleep(ready);
+    return (match ready { captured_argument0 => (|| { let mut local_channel0=captured_argument0; wait_sleep(&mut local_channel0) })() });
 }
 fn main() {
     let m = Mutex::new(0);
     let entered = AtomicI64::new(0);
     let gate = AtomicI64::new(0);
     let ready = Channel<i64>::new();
-    let h = spawn holder(m, entered, gate);
+    let h = (match m { captured_argument0 => match entered { captured_argument1 => match gate { captured_argument2 => spawn (|| { let mut local_mutex=captured_argument0; let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; holder(&mut local_mutex, &mut local_channel1, &mut local_channel2) })() } } });
     while entered.load() == 0 { yield(); }
-    let t = spawn outer_lock(m, ready);
+    let t = (match m { captured_argument0 => match ready { captured_argument1 => spawn (|| { let mut local_mutex=captured_argument0; let mut local_channel1=captured_argument1; outer_lock(&mut local_mutex, &mut local_channel1) })() } });
     let id = ready.recv();
     while !test_task_parked(id) { yield(); }
     t.cancel();
@@ -573,7 +573,7 @@ fn main() {
     h.join();
     lock m as value { println(value); }
 
-    let s = spawn outer_sleep(ready);
+    let s = spawn (|| { let mut local_channel0 = ready; outer_sleep(&mut local_channel0) })();
     let sid = ready.recv();
     while !test_task_parked(sid) { yield(); }
     s.cancel();
@@ -598,7 +598,7 @@ fn same_task_36_cancel_runs_native_stack_cleanups_of_nested_frames() {
     // cancellation unwinds them; every nested frame still runs its cleanup
     // once, innermost first, also when the cleanup loop is preempted.
     let source = r#"
-fn leaf(ready: Channel<i64>, hold: Channel<i64>, log: AtomicI64) -> i64 {
+fn leaf(ready: &mut Channel<i64>, hold: &mut Channel<i64>, log: &mut AtomicI64) -> i64 {
     defer {
         let mut i = 0;
         while i < 5000 { i += 1; }
@@ -608,27 +608,27 @@ fn leaf(ready: Channel<i64>, hold: Channel<i64>, log: AtomicI64) -> i64 {
     ready.send(test_current_task());
     return hold.recv();
 }
-fn mid(ready: Channel<i64>, hold: Channel<i64>, log: AtomicI64) -> i64 {
+fn mid(ready: &mut Channel<i64>, hold: &mut Channel<i64>, log: &mut AtomicI64) -> i64 {
     defer {
         log.store(log.load() * 10 + 2);
         println("mid");
     }
-    return leaf(ready, hold, log);
+    return (match ready { captured_argument0 => match hold { captured_argument1 => match log { captured_argument2 => (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; leaf(&mut local_channel0, &mut local_channel1, &mut local_channel2) })() } } });
 }
-fn top(ready: Channel<i64>, hold: Channel<i64>, log: AtomicI64) -> i64 {
+fn top(ready: &mut Channel<i64>, hold: &mut Channel<i64>, log: &mut AtomicI64) -> i64 {
     defer {
         let mut i = 0;
         while i < 5000 { i += 1; }
         log.store(log.load() * 10 + 3);
         println("top");
     }
-    return mid(ready, hold, log);
+    return (match ready { captured_argument0 => match hold { captured_argument1 => match log { captured_argument2 => (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; mid(&mut local_channel0, &mut local_channel1, &mut local_channel2) })() } } });
 }
 fn main() {
     let ready = Channel<i64>::new();
     let hold = Channel<i64>::new();
     let log = AtomicI64::new(0);
-    let t = spawn top(ready, hold, log);
+    let t = (match ready { captured_argument0 => match hold { captured_argument1 => match log { captured_argument2 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; top(&mut local_channel0, &mut local_channel1, &mut local_channel2) })() } } });
     let id = ready.recv();
     while !test_task_parked(id) { yield(); }
     t.cancel();
@@ -732,7 +732,7 @@ fn same_task_38_cancel_after_completed_direct_awaits_unwinds_nothing_stale() {
     let source = r#"
 fn quick(n: i64) -> i64 { return n * 2; }
 fn slow(n: i64) -> i64 { yield(); return n + 1; }
-fn park(ready: Channel<i64>, hold: Channel<i64>) -> i64 {
+fn park(ready: &mut Channel<i64>, hold: &mut Channel<i64>) -> i64 {
     defer { println("park"); }
     let a = quick(1);
     let b = slow(a);
@@ -741,19 +741,19 @@ fn park(ready: Channel<i64>, hold: Channel<i64>) -> i64 {
     ready.send(test_current_task());
     return a + b + c + hold.recv();
 }
-fn top(ready: Channel<i64>, hold: Channel<i64>) -> i64 {
+fn top(ready: &mut Channel<i64>, hold: &mut Channel<i64>) -> i64 {
     defer { println("top"); }
     let x = quick(5);
     let y = slow(x);
     yield();
     let z = quick(y);
     println(x + y + z);
-    return x + park(ready, hold);
+    return x + (match ready { captured_argument0 => match hold { captured_argument1 => (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; park(&mut local_channel0, &mut local_channel1) })() } });
 }
 fn main() {
     let ready = Channel<i64>::new();
     let hold = Channel<i64>::new();
-    let t = spawn top(ready, hold);
+    let t = spawn (|| { let mut local_channel0 = ready; let mut local_channel1 = hold; top(&mut local_channel0, &mut local_channel1) })();
     let id = ready.recv();
     while !test_task_parked(id) { yield(); }
     t.cancel();

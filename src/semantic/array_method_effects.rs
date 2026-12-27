@@ -7,8 +7,35 @@ use crate::parser::iter::{AstEvent, AstWalk};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+fn merge_closure_verdicts(left: &[(Span, bool)], right: &[(Span, bool)]) -> Vec<(Span, bool)> {
+    let (mut a, mut b) = (0, 0);
+    let mut joined = Vec::with_capacity(left.len() + right.len());
+    while a < left.len() || b < right.len() {
+        if b == right.len() || a < left.len() && left[a].0 < right[b].0 {
+            joined.push((left[a].0, false));
+            a += 1;
+        } else if a == left.len() || right[b].0 < left[a].0 {
+            joined.push((right[b].0, false));
+            b += 1;
+        } else {
+            joined.push((left[a].0, left[a].1 && right[b].1));
+            a += 1;
+            b += 1;
+        }
+    }
+    joined
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Effect {
+    /// None retains every declaration origin; Some is unsanitized local demand.
+    #[serde(default)]
+    pub local_capability_demand: Option<Vec<usize>>,
+    #[serde(default)]
+    pub non_rebinding_closures: Vec<(Span, bool)>,
+    /// Source-preserving proof of no local capability obligations.
+    #[serde(default)]
+    pub obligation_free_closures: Vec<(Span, bool)>,
     pub unknown: bool,
     /// An opaque return can expose static storage reachable from the body.
     #[serde(default)]
@@ -58,6 +85,13 @@ pub(crate) struct Effect {
 pub(crate) enum CallableInput {
     Named(Span),
     Closure(returns::Plan),
+    /// A closed callable together with its creating storage graph. Node IDs
+    /// are local to the environment program; closure bodies use the plan arena.
+    Environment {
+        plan: returns::Plan,
+        value: usize,
+        call: usize,
+    },
 }
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Raw {
@@ -485,8 +519,14 @@ fn receiver_path(
         return p.clone();
     }
     let result = (|| match &expr.kind {
-        ExprKind::Lambda { .. } => Some(Arc::new(Receiver::Callable(Arc::new(
-            Receiver::Deferred(Default::default()),
+        // An explicit result annotation is the same type witness as a local's
+        // annotation. Inferring only from return expressions can lose an ADT's
+        // other type arguments and make subsequent builtin reads opaque.
+        ExprKind::Lambda { data } => Some(Arc::new(Receiver::Callable(Arc::new(
+            data.return_type.as_ref().map_or_else(
+                || Receiver::Deferred(Default::default()),
+                |ty| Receiver::Declared(ty.clone()),
+            ),
         )))),
         ExprKind::Var { name } => scopes
             .get(name)
@@ -768,7 +808,7 @@ fn receiver_paths(
                             p.name.clone(),
                             Arc::new(Receiver::Local(
                                 p.span,
-                                Some(ty.clone()),
+                                Some(ty.parameter_value_type().clone()),
                                 Arc::new(Receiver::Unknown),
                             )),
                         );
@@ -942,6 +982,24 @@ fn scalar(ty: &Type) -> bool {
             | Type::String
     )
 }
+pub(super) fn builtin_array_mutator(ty: &Type, method: &str) -> Option<&'static str> {
+    use crate::semantic::builtin_types::{self, BuiltinTypeId};
+    if !matches!(ty, Type::FixedArray(..)) && !builtin_types::is(ty, BuiltinTypeId::Array) {
+        return None;
+    }
+    match method {
+        "push" => Some("push"),
+        "pop" => Some("pop"),
+        "fill" => Some("fill"),
+        "insert" => Some("insert"),
+        "remove" => Some("remove"),
+        "swap" => Some("swap"),
+        "sort" => Some("sort"),
+        "sort_by" => Some("sort_by"),
+        _ => None,
+    }
+}
+
 pub(super) fn builtin_reader(ty: &Type, method: &str) -> bool {
     use crate::semantic::builtin_types::{self, BuiltinTypeId as B};
     if *ty == Type::String
@@ -988,6 +1046,9 @@ pub(super) fn builtin_reader(ty: &Type, method: &str) -> bool {
                 | "entries"
                 | "freeze"
         ),
+        // AtomicLoad has no storage write or retained result in the intrinsic
+        // catalog; synchronization effects are tracked independently.
+        B::AtomicI64 | B::AtomicBool => method == "load",
         B::Task | B::LocalTask => matches!(method, "join" | "join_result"),
         B::Option => matches!(
             method,
@@ -1317,10 +1378,7 @@ impl<'a> ReceiverResolver<'a, '_> {
         self.builtin_reader(ty, "len")
             && match builtin_types::resolve(ty).map(|r| r.id) {
                 Some(B::Map) => matches!(method, "insert" | "remove" | "increment"),
-                Some(B::Array) => matches!(
-                    method,
-                    "insert" | "remove" | "push" | "pop" | "fill" | "sort" | "swap" | "sort_by"
-                ),
+                Some(B::Array) => builtin_array_mutator(ty, method).is_some(),
                 _ => false,
             }
     }
@@ -2373,6 +2431,13 @@ fn declaration_effect(
     caller: usize,
     params: &[Param],
 ) -> Effect {
+    // Contracts are checked outside the retained body graph.
+    raw.payloads.mark_contract_obligations(
+        decls
+            .functions
+            .get(caller)
+            .is_some_and(|f| !f.requires.is_empty() || !f.ensures.is_empty()),
+    );
     let mut effect = std::mem::take(&mut raw.effect);
 
     effect.unknown |= decls
@@ -2505,10 +2570,12 @@ impl CallGraph<'_> {
                 );
             } else if output_call(&decls.function_names, resolver.file, name) {
                 output_calls[id] = true;
-            } else if matches!(
-                name.as_str(),
-                "format" | "Some" | "Ok" | "Err" | "panic" | "recover" | "join"
-            ) {
+            } else if FreeBuiltin::from_name(name).is_some_and(FreeBuiltin::storage_independent)
+                || matches!(
+                    name.as_str(),
+                    "format" | "Some" | "Ok" | "Err" | "panic" | "recover" | "join"
+                )
+            {
                 // Formatting and wrapping an Option do not mutate arguments.
             } else if let Some((owner, method)) = name.rsplit_once("::") {
                 if decls.channel_constructor(resolver.file, owner, method)
@@ -2823,6 +2890,17 @@ impl CallGraph<'_> {
     }
 }
 
+fn declared_self_type(name: &str, parameters: &[String]) -> Type {
+    if parameters.is_empty() {
+        Type::Named(name.into())
+    } else {
+        Type::Generic(
+            name.into(),
+            parameters.iter().cloned().map(Type::Named).collect(),
+        )
+    }
+}
+
 fn solve_counted<'a>(
     programs: &[(&'a str, &'a Program)],
     stored: &HashMap<BodyId, Raw>,
@@ -2887,8 +2965,13 @@ fn solve_counted<'a>(
     let self_types: Vec<_> = decls
         .classes
         .iter()
-        .map(|c| Type::Named(c.name.clone()))
-        .chain(decls.interfaces.iter().map(|i| Type::Named(i.name.clone())))
+        .map(|c| declared_self_type(&c.name, &c.type_params))
+        .chain(
+            decls
+                .interfaces
+                .iter()
+                .map(|i| declared_self_type(&i.name, &i.type_params)),
+        )
         .collect();
     let mut types = TypeIndex::default();
     let mut bindings = CallBindings::default();
@@ -2923,6 +3006,10 @@ fn solve_counted<'a>(
                 .params
                 .insert("self", (params.len(), &self_types[*id]));
         }
+        resolver.payloads.capability_candidate = params
+            .iter()
+            .any(|p| p.mode == ParamMode::Value && !scalar(&p.ty))
+            || class.is_some() && !returns.constructor(*class, caller);
         let carries_storage = returns.constructor(*class, caller)
             || !scalar(result_type) && !matches!(result_type, Type::Void | Type::Never)
             || resolver.payloads.has_actions()
@@ -2983,31 +3070,8 @@ fn solve_counted<'a>(
             }
         });
     }
-    // Interface storage exposure remains conservative at the dynamic
-    // dispatch boundary. Concrete calls keep their tracked return aliases.
-    let mut queue = VecDeque::new();
-    let mut interface_families = std::collections::HashSet::new();
-    for ((owner, _, _), &family) in &families {
-        if hierarchy.abstract_owners.contains(owner) {
-            queue.push_back(family);
-        }
-    }
+    // Return provenance is joined independently from write effects.
     returns.dispatch(&reverse, &entries);
-    while let Some(node) = queue.pop_front() {
-        if !interface_families.insert(node) {
-            continue;
-        }
-        for &child in returns.targets(node) {
-            if let Some((span, _, _, _, ty)) = entries.get(child) {
-                if exposes_storage(ty, span.file_id, &decls.class_names, &decls.interface_names) {
-                    facts[node].unknown = true;
-                    facts[node].implementation = facts[child].implementation.clone();
-                }
-            } else {
-                queue.push_back(child);
-            }
-        }
-    }
     solve_graph(
         entries.iter().map(|e| e.0),
         facts,
@@ -3102,33 +3166,6 @@ fn add_interfaces<'a>(
         }
     }
     interface_outputs
-}
-
-fn exposes_storage(
-    result_type: &Type,
-    file: crate::diagnostics::FileId,
-    class_names: &DeclNames<'_>,
-    interface_names: &DeclNames<'_>,
-) -> bool {
-    let mut unknown = false;
-    let mut result_types = vec![result_type];
-    while let Some(ty) = result_types.pop() {
-        match ty {
-            Type::Generic(name, args) => {
-                unknown |= matches!(name.rsplit("::").next(), Some("Array" | "Map"));
-                result_types.extend(args);
-            }
-            Type::Named(name) => {
-                unknown |= class_names.lookup(file, name).is_some()
-                    || interface_names.lookup(file, name).is_some()
-            }
-            Type::Array(_) | Type::FixedArray(_, _) | Type::Fn(_, _) | Type::Closure(_, _) => {
-                unknown = true
-            }
-            _ => {}
-        }
-    }
-    unknown
 }
 
 // Indexed by callee and use edge, so two calls in one body can permute
@@ -3530,6 +3567,25 @@ impl<'a> InstallationGroups<'a> {
     }
 }
 
+fn bind_return_origins(
+    bindings: &mut CallBindings,
+    reverse: &[Vec<usize>],
+    arena: &returns::Arena,
+) {
+    for (&(callee, edge), (args, _)) in bindings {
+        let caller = reverse[callee][edge];
+        for (origin, path, node) in args {
+            if let Some((i, roles)) = node.and_then(|n| arena.projections.get(&(caller, n))) {
+                *origin = Some(vec![*i]);
+                *path = Some(roles.clone());
+            } else if let Some(slots) = node.and_then(|n| arena.roots.get(&(caller, n))) {
+                *origin = Some(slots.clone());
+                *path = Some(Vec::new());
+            }
+        }
+    }
+}
+
 fn solve_graph(
     spans: impl Iterator<Item = Span>,
     mut facts: Vec<Effect>,
@@ -3540,19 +3596,7 @@ fn solve_graph(
     mut bindings: CallBindings,
 ) -> (HashMap<Span, Effect>, Measurements) {
     let mut solved = returns.solve(&mut facts);
-    for (&(callee, edge), (args, _)) in &mut bindings {
-        let caller = reverse[callee][edge];
-        for (origin, path, node) in args {
-            if let Some((i, roles)) = node.and_then(|n| solved.arena.projections.get(&(caller, n)))
-            {
-                *origin = Some(vec![*i]);
-                *path = Some(roles.clone());
-            } else if let Some(slots) = node.and_then(|n| solved.arena.roots.get(&(caller, n))) {
-                *origin = Some(slots.clone());
-                *path = Some(Vec::new());
-            }
-        }
-    }
+    bind_return_origins(&mut bindings, reverse, &solved.arena);
 
     let mut groups = InstallationGroups::default();
     returns.publish_order(&mut facts, &solved.arena, &mut groups.shared);
@@ -3655,12 +3699,16 @@ fn solve_graph(
 
     // Inherited declarations and injected defaults can share a source span.
     // Their dispatch contexts must be joined, never overwritten by a later one.
+    let entries: Vec<_> = spans
+        .enumerate()
+        .map(|(i, span)| (span, i))
+        .chain(open.iter().map(|&(span, family)| (span, family)))
+        .collect();
+    returns::join_orders(&mut facts, &entries);
     let mut result: HashMap<Span, Effect> = HashMap::new();
     let mut merged = HashMap::<Span, Installations>::new();
-    for (span, effect) in spans
-        .zip(facts.iter())
-        .chain(open.iter().map(|(span, family)| (*span, &facts[*family])))
-    {
+    for (span, index) in entries {
+        let effect = &facts[index];
         let joined = match result.entry(span) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(effect.clone());
@@ -3668,9 +3716,31 @@ fn solve_graph(
             }
             std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
         };
+        joined.local_capability_demand = match (
+            &joined.local_capability_demand,
+            &effect.local_capability_demand,
+        ) {
+            (Some(a), Some(b)) => {
+                let mut demand = a.clone();
+                demand.extend(b);
+                demand.sort_unstable();
+                demand.dedup();
+                Some(demand)
+            }
+            _ => None,
+        };
         if joined.callbacks != effect.callbacks {
             joined.callbacks.clear();
         }
+        joined.non_rebinding_closures = merge_closure_verdicts(
+            &joined.non_rebinding_closures,
+            &effect.non_rebinding_closures,
+        );
+        joined.obligation_free_closures = merge_closure_verdicts(
+            &joined.obligation_free_closures,
+            &effect.obligation_free_closures,
+        );
+
         if joined.order != effect.order {
             joined.order = None;
         }
@@ -3862,6 +3932,32 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_lexical_closure_verdicts_are_conjunctive_and_serializable() {
+        let span = Span::new(0, 1, 1, 1);
+        for other in [vec![(span, false)], vec![]] {
+            assert_eq!(
+                merge_closure_verdicts(&[(span, true)], &other),
+                vec![(span, false)]
+            );
+            assert_eq!(
+                merge_closure_verdicts(&other, &[(span, true)]),
+                vec![(span, false)]
+            );
+        }
+        assert_eq!(
+            merge_closure_verdicts(&[(span, true)], &[(span, true)]),
+            vec![(span, true)]
+        );
+        let effect = Effect {
+            non_rebinding_closures: vec![(span, true)],
+            obligation_free_closures: vec![(span, true)],
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&effect).unwrap();
+        assert_eq!(serde_json::from_value::<Effect>(json).unwrap(), effect);
+    }
+
     #[test]
     fn generic_member_access_indexes_parameters_once_per_declaration() {
         use crate::{lexer::Lexer, parser::Parser};

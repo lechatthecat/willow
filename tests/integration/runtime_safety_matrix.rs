@@ -144,10 +144,10 @@ fn rsm_04_closed_recv_diagnostic_obeys_build_mode_location_policy() {
 fn rsm_05_select_recv_arm_flushes_lexical_defer() {
     assert_async_output_with_test_sync(
         r#"
-fn feed(channel: Channel<i64>, selecting: i64) { while !test_task_parked(selecting) { yield(); } channel.send(7); }
+fn feed(channel: &mut Channel<i64>, selecting: i64) { while !test_task_parked(selecting) { yield(); } channel.send(7); }
 fn main() {
     let channel = Channel<i64>::new();
-    let feeder = spawn feed(channel, test_current_task());
+    let feeder = (match channel { captured_argument0 => match test_current_task() { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; feed(&mut local_channel0, captured_argument1) })() } });
     select {
         let value = channel.recv() => {
             defer println("recv-defer");
@@ -273,13 +273,13 @@ fn main() {
 fn rsm_11_select_string_binding_survives_gc_stress_until_defer() {
     assert_async_output_with_test_sync(
         r#"
-fn feed(channel: Channel<String>, selecting: i64) {
+fn feed(channel: &mut Channel<String>, selecting: i64) {
     while !test_task_parked(selecting) { yield(); }
     channel.send("sel" + "ect");
 }
 fn main() {
     let channel = Channel<String>::new();
-    let feeder = spawn feed(channel, test_current_task());
+    let feeder = (match channel { captured_argument0 => match test_current_task() { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; feed(&mut local_channel0, captured_argument1) })() } });
     select {
         let value = channel.recv() => {
             defer println(value);
@@ -300,7 +300,7 @@ fn main() {
 fn rsm_12_cancel_inside_selected_arm_runs_pending_defer() {
     assert_async_output_with_test_sync(
         r#"
-fn selected(ready: Channel<i64>) {
+fn selected(ready: &mut Channel<i64>) {
     let channel = Channel<i64>::with_capacity(1);
     channel.send(1);
     select {
@@ -314,7 +314,7 @@ fn selected(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn selected(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; selected(&mut local_channel0) })();
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -332,7 +332,7 @@ fn main() {
 fn rsm_13_completed_select_arm_defer_is_not_rerun_on_cancel() {
     assert_async_output_with_test_sync(
         r#"
-fn selected(ready: Channel<i64>) {
+fn selected(ready: &mut Channel<i64>) {
     let channel = Channel<i64>::with_capacity(1);
     channel.send(1);
     select {
@@ -346,7 +346,7 @@ fn selected(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn selected(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; selected(&mut local_channel0) })();
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -426,7 +426,7 @@ fn main() {
 fn rsm_17_cancel_inside_while_runs_active_iteration_defer() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let mut i = 0;
     while i < 2 {
         defer println("while-cleanup");
@@ -437,7 +437,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -478,7 +478,7 @@ fn main() {
 fn rsm_19_cancel_before_while_defer_registration_runs_nothing() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let mut active = true;
     while active {
         ready.send(1); ready.send(test_current_task());
@@ -489,7 +489,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -715,7 +715,7 @@ fn rsm_35_multiple_gc_operands_survive_nested_cancel_cleanup() {
     assert_async_output_with_test_sync(
         r#"
 fn cleanup(first: String, second: String) { println(first + second); }
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     if true {
         let first = "left" + "-";
         let second = "right" + "!";
@@ -726,7 +726,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -832,12 +832,12 @@ fn main() {
 fn rsm_40_selected_arm_gc_binding_survives_workers_and_preemption() {
     assert_async_output_with_test_sync(
         r#"
-fn feed(channel: Channel<String>, ready: Channel<i64>) {
+fn feed(channel: &mut Channel<String>, ready: &mut Channel<i64>) {
     let selecting = ready.recv();
     while !test_task_parked(selecting) { yield(); }
     channel.send("multi" + "worker");
 }
-fn choose(channel: Channel<String>, ready: Channel<i64>) {
+fn choose(channel: &mut Channel<String>, ready: &mut Channel<i64>) {
     ready.send(test_current_task());
     select {
         let value = channel.recv() => {
@@ -851,8 +851,8 @@ fn choose(channel: Channel<String>, ready: Channel<i64>) {
 fn main() {
     let channel = Channel<String>::new();
     let ready = Channel<i64>::new();
-    let producer = spawn feed(channel, ready);
-    let consumer = spawn choose(channel, ready);
+    let producer = spawn (|| { let mut local_channel0 = channel; let mut local_channel1 = ready; feed(&mut local_channel0, &mut local_channel1) })();
+    let consumer = spawn (|| { let mut local_channel0 = channel; let mut local_channel1 = ready; choose(&mut local_channel0, &mut local_channel1) })();
     consumer.join();
     producer.join();
 }
@@ -1163,7 +1163,7 @@ fn main() {
 fn rsm_56_cancel_inside_timeout_arm_runs_pending_defer() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let channel = Channel<i64>::new();
     select {
         let value = channel.recv() => { println(value); }
@@ -1176,7 +1176,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -1194,7 +1194,7 @@ fn main() {
 fn rsm_57_cancel_inside_default_arm_runs_pending_defer() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let channel = Channel<i64>::new();
     select {
         let value = channel.recv() => { println(value); }
@@ -1207,7 +1207,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -1396,7 +1396,7 @@ fn main() {
 fn rsm_66_cancel_second_while_iteration_does_not_rerun_first() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let mut i = 0;
     while i < 3 {
         defer println(i);
@@ -1406,7 +1406,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -1424,7 +1424,7 @@ fn main() {
 fn rsm_67_cancel_nested_while_unwinds_inner_then_outer() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let mut outer = 0;
     while outer < 1 {
         defer println("outer");
@@ -1437,7 +1437,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -1459,7 +1459,7 @@ class CleanupLabel {
     pub text: String;
     pub fn show(self) { println(self.text); }
 }
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let mut active = true;
     while active {
         let label = new CleanupLabel("class" + "-cleanup");
@@ -1471,7 +1471,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -1706,7 +1706,7 @@ fn main() {
 fn rsm_83_async_bounded_send_parks_instead_of_raising() {
     assert_async_output_with_test_sync(
         r#"
-fn producer(channel: Channel<i64>, ready: Channel<i64>) {
+fn producer(channel: &mut Channel<i64>, ready: &mut Channel<i64>) {
     channel.send(1);
     ready.send(test_current_task());
     channel.send(2);
@@ -1714,7 +1714,7 @@ fn producer(channel: Channel<i64>, ready: Channel<i64>) {
 fn main() {
     let channel = Channel<i64>::with_capacity(1);
     let ready = Channel<i64>::new();
-    let task = spawn producer(channel, ready);
+    let task = spawn (|| { let mut local_channel0 = channel; let mut local_channel1 = ready; producer(&mut local_channel0, &mut local_channel1) })();
     let sending = ready.recv();
     while !test_task_parked(sending) { yield(); }
     println(channel.recv());
@@ -1784,7 +1784,7 @@ fn main() {
 fn rsm_87_select_cancel_cleanup_survives_workers_and_scheduler_stress() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let channel = Channel<i64>::with_capacity(1);
     channel.send(1);
     select {
@@ -1797,7 +1797,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -1815,7 +1815,7 @@ fn main() {
 fn rsm_88_while_cancel_cleanup_survives_full_gc_stress() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let mut active = true;
     while active {
         let value = "while" + "-gc";
@@ -1827,7 +1827,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -1907,7 +1907,7 @@ fn main() {
 fn rsm_91_cancel_after_sleep_registration_is_deterministic() {
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     defer println("sleep-cleanup");
     ready.send(1); ready.send(test_current_task());
     sleep(30);
@@ -1915,7 +1915,7 @@ fn waiting(ready: Channel<i64>) {
 fn main() {
     test_set_time(0);
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -1936,7 +1936,7 @@ fn main() {
 fn rsm_92_cancel_after_recv_registration_is_deterministic() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>, blocked: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>, blocked: &mut Channel<i64>) {
     defer println("recv-cleanup");
     ready.send(1); ready.send(test_current_task());
     println(blocked.recv());
@@ -1944,7 +1944,7 @@ fn waiting(ready: Channel<i64>, blocked: Channel<i64>) {
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
     let blocked = Channel<i64>::new();
-    let task = spawn waiting(ready, blocked);
+    let task = spawn (|| { let mut local_channel0 = ready; let mut local_channel1 = blocked; waiting(&mut local_channel0, &mut local_channel1) })();
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -1964,7 +1964,7 @@ fn main() {
 fn rsm_93_cancelled_bounded_sender_releases_its_handoff() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>, target: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>, target: &mut Channel<i64>) {
     defer println("send-cleanup");
     ready.send(1); ready.send(test_current_task());
     target.send(2);
@@ -1973,7 +1973,7 @@ fn main() {
     let ready = Channel<i64>::with_capacity(2);
     let target = Channel<i64>::with_capacity(1);
     target.send(7);
-    let task = spawn waiting(ready, target);
+    let task = spawn (|| { let mut local_channel0 = ready; let mut local_channel1 = target; waiting(&mut local_channel0, &mut local_channel1) })();
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -1996,7 +1996,7 @@ fn main() {
 fn rsm_94_cancel_after_select_waiter_registration_is_deterministic() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>, blocked: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>, blocked: &mut Channel<i64>) {
     defer println("function-cleanup");
     ready.send(1); ready.send(test_current_task());
     select {
@@ -2006,7 +2006,7 @@ fn waiting(ready: Channel<i64>, blocked: Channel<i64>) {
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
     let blocked = Channel<i64>::new();
-    let task = spawn waiting(ready, blocked);
+    let task = spawn (|| { let mut local_channel0 = ready; let mut local_channel1 = blocked; waiting(&mut local_channel0, &mut local_channel1) })();
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -2026,7 +2026,7 @@ fn main() {
 fn rsm_95_cancel_after_entering_select_arm_is_deterministic() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let selected = Channel<i64>::with_capacity(1);
     selected.send(4);
     select {
@@ -2040,7 +2040,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -2060,7 +2060,7 @@ fn main() {
 fn rsm_96_cancel_after_entering_while_iteration_is_deterministic() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let mut active = true;
     while active {
         defer println("iteration-cleanup");
@@ -2071,7 +2071,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -2091,7 +2091,7 @@ fn main() {
 fn rsm_97_cancel_unwinds_nested_scopes_in_lifo_order() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     defer println("function-cleanup");
     if true {
         defer println("outer-cleanup");
@@ -2104,7 +2104,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -2124,14 +2124,14 @@ fn main() {
 fn rsm_98_repeated_cancel_runs_cleanup_exactly_once() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     defer println("once");
     ready.send(1); ready.send(test_current_task());
     let hold_until_cancel = Channel<i64>::new(); hold_until_cancel.recv();
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -2155,7 +2155,7 @@ fn main() {
 fn rsm_99_held_task_result_adapter_observes_cancellation() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) -> i64 {
+fn waiting(ready: &mut Channel<i64>) -> i64 {
     defer println("cleanup");
     ready.send(1); ready.send(test_current_task());
     let hold_until_cancel = Channel<i64>::new(); hold_until_cancel.recv();
@@ -2163,7 +2163,7 @@ fn waiting(ready: Channel<i64>) -> i64 {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     let result = task;
     println(ready.recv());
     let pending = ready.recv();
@@ -2184,14 +2184,14 @@ fn main() {
 fn rsm_100_many_handshaken_cancellations_finish_without_stale_waiters() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>, tag: i64) {
+fn waiting(ready: &mut Channel<i64>, tag: i64) {
     defer println(tag);
     ready.send(tag); ready.send(test_current_task());
     let hold_until_cancel = Channel<i64>::new(); hold_until_cancel.recv();
 }
 fn cancel_one(tag: i64) {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready, tag);
+    let task = (match ready { captured_argument0 => match tag { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; waiting(&mut local_channel0, captured_argument1) })() } });
     let observed = ready.recv();
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -2218,7 +2218,7 @@ fn main() {
 fn rsm_101_cancelled_string_defer_survives_gc_stress() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let payload = "cancelled" + "-string";
     defer println(payload);
     ready.send(1); ready.send(test_current_task());
@@ -2226,7 +2226,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -2254,7 +2254,7 @@ fn rsm_102_cancelled_array_defer_survives_gc_stress() {
         r#"
 import std::collections::Array;
 fn show(values: Array<String>) { println(values.to_string()); }
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let values: Array<String> = ["left" + "-value", "right" + "-value"];
     defer show(values);
     ready.send(1); ready.send(test_current_task());
@@ -2262,7 +2262,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -2289,7 +2289,7 @@ fn show(values: Map<String, String>) {
         None => println("missing")
     }
 }
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let mut values: Map<String, String> = Map::new();
     values.insert("key", "map" + "-value");
     defer show(values);
@@ -2298,7 +2298,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -2323,7 +2323,7 @@ class CleanupImpl implements Cleanup {
     pub text: String;
     pub fn run(self) { println(self.text); }
 }
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     let cleanup: Cleanup = new CleanupImpl("interface" + "-cleanup");
     defer cleanup.run();
     ready.send(1); ready.send(test_current_task());
@@ -2331,7 +2331,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }
@@ -2372,14 +2372,14 @@ fn main() {
 fn rsm_106_task_result_adapter_can_outlive_task_completion() {
     assert_async_output(
         r#"
-fn work(done: Channel<i64>) -> String {
+fn work(done: &mut Channel<i64>) -> String {
     let value = "held" + "-result";
     done.send(1);
     return value;
 }
 fn main() {
     let done = Channel<i64>::with_capacity(1);
-    let task = spawn work(done);
+    let task = spawn (|| { let mut local_channel0 = done; work(&mut local_channel0) })();
     let result = task;
     println(done.recv());
     task.join();
@@ -2427,14 +2427,14 @@ fn main() {
 fn rsm_108_select_accepts_a_held_cancel_aware_adapter() {
     assert_async_output_with_test_sync(
         r#"
-fn waiting(ready: Channel<i64>) -> i64 {
+fn waiting(ready: &mut Channel<i64>) -> i64 {
     ready.send(1); ready.send(test_current_task());
     let hold_until_cancel = Channel<i64>::new(); hold_until_cancel.recv();
     return 7;
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     let result = task;
     println(ready.recv());
     let pending = ready.recv();
@@ -2483,14 +2483,14 @@ fn main() {
 fn rsm_110_handshaken_cancel_cleanup_works_in_release_mode() {
     let (out, ok) = compile_and_run_with_test_sync_release(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     defer println("release-cleanup");
     ready.send(1); ready.send(test_current_task());
     let hold_until_cancel = Channel<i64>::new(); hold_until_cancel.recv();
 }
 fn main() {
     let ready = Channel<i64>::with_capacity(2);
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     println(ready.recv());
     let pending = ready.recv();
     while !test_task_parked(pending) { yield(); }

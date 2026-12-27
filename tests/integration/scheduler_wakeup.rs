@@ -77,14 +77,14 @@ fn assert_every_run(outputs: &[String], expected: &str) {
 fn sched_wake_21_sync_select_without_default_blocks_for_a_producer() {
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     sleep(1);
     ch.send(99);
     return 0;
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let _p = spawn producer(ch);
+    let _p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     select {
         let v = ch.recv() => { println(v); }
     }
@@ -247,14 +247,14 @@ fn main() {
 fn sched_wake_28_blocking_select_binds_the_produced_value() {
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     sleep(1);
     ch.send(7);
     return 0;
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let _p = spawn producer(ch);
+    let _p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     select {
         let v = ch.recv() => { println(v * 6); }
     }
@@ -271,7 +271,7 @@ fn main() {
 fn sched_wake_29_blocking_select_in_a_loop_drains_a_producer() {
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     let mut i = 0;
     while i < 5 {
         sleep(1);
@@ -282,7 +282,7 @@ fn producer(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let _p = spawn producer(ch);
+    let _p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     let mut seen = 0;
     while seen < 5 {
         select {
@@ -304,14 +304,14 @@ fn main() {
 fn sched_wake_30_sync_recv_waits_for_a_sleeping_producer() {
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     sleep(5);
     ch.send(11);
     return 0;
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let _p = spawn producer(ch);
+    let _p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     println(ch.recv());
 }
 "#,
@@ -374,14 +374,14 @@ fn main() {
 fn sched_wake_33_async_main_select_is_stable_across_runs() {
     let outputs = compile_and_run_repeatedly(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     sleep(1);
     ch.send(99);
     return 0;
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     select {
         let v = ch.recv() => { println(v); }
     }
@@ -429,7 +429,7 @@ fn main() {
 #[test]
 fn sched_wake_35_worker_count_does_not_change_the_result() {
     let source = r#"
-fn producer(ch: Channel<i64>, n: i64) -> i64 {
+fn producer(ch: &mut Channel<i64>, n: i64) -> i64 {
     let mut i = 0;
     while i < n {
         sleep(1);
@@ -440,7 +440,7 @@ fn producer(ch: Channel<i64>, n: i64) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch, 4);
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0, 4) })();
     let mut seen = 0;
     while seen < 4 {
         select {
@@ -469,14 +469,14 @@ fn main() {
 fn sched_wake_36_blocking_select_holds_in_release_builds() {
     let (out, ok) = compile_and_run_release(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     sleep(1);
     ch.send(5);
     return 0;
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let _p = spawn producer(ch);
+    let _p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     select {
         let v = ch.recv() => { println(v); }
     }
@@ -494,14 +494,14 @@ fn main() {
 fn sched_wake_37_cooperative_select_resumes_under_gc_stress() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-fn producer(ch: Channel<String>) -> i64 {
+fn producer(ch: &mut Channel<String>) -> i64 {
     sleep(1);
     ch.send("payload");
     return 0;
 }
 fn main() {
     let ch = Channel<String>::new();
-    let p = spawn producer(ch);
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     select {
         let v = ch.recv() => { println(v); }
     }
@@ -519,14 +519,14 @@ fn main() {
 fn sched_wake_38_blocking_select_does_not_hang() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     sleep(50);
     ch.send(1);
     return 0;
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let _p = spawn producer(ch);
+    let _p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     select {
         let v = ch.recv() => { println(v); }
     }

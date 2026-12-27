@@ -4742,7 +4742,7 @@ fn array_interface_dispatch_retained_edits_match_cold_checks() {
     let path = project.0.join("main.wi");
     for default in [false, true] {
         let frame = if default {
-            "import std::collections::Array;interface R{fn dirty(self)->i64;fn read(self)->i64{BODY}} class A implements R{pub n:i64;pub fn dirty(self)->i64{self.n=2;2}} fn total(a:Array<R>)->i64{a[0].read()} fn main(){}"
+            "import std::collections::Array;interface R{fn dirty(&mut self)->i64;fn read(self)->i64{BODY}} class A implements R{pub n:i64;pub fn dirty(&mut self)->i64{self.n=2;2}} fn total(a:Array<R>)->i64{a[0].read()} fn main(){}"
         } else {
             "import std::collections::Array;interface R{fn read(self)->i64;} class A implements R{pub n:i64;pub fn read(self)->i64{BODY}} fn total(a:Array<R>)->i64{a[0].read()} fn main(){}"
         };
@@ -4806,6 +4806,38 @@ fn array_aggregate_summaries_retained_edits_match_cold_checks() {
         ("println(xs.len());", true),
         ("xs.push(2);", false),
         ("println(xs.len());", true),
+    ] {
+        compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
+    }
+}
+
+#[test]
+fn lexical_callback_rebinding_retained_edits_match_cold_checks() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let frame = "import std::collections::Array;class V{pub row:Array<i64>;}class W{pub x:V;}fn test(a:Array<i64>){let mut w=new W(new V([0]));let f=|p:&mut W|{BODY};w.x.row=a;f(&mut w);}fn main(){}";
+    let mut revision = CheckingRevision::default();
+    for (body, valid) in [
+        ("println(p.x.row[0]);", true),
+        ("p=new W(new V(a));", false),
+        ("println(p.x.row[0]);", true),
+    ] {
+        compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
+    }
+}
+
+#[test]
+fn getter_summary_retained_edits_match_cold_checks() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let frame = "import std::collections::Array;class V{pub row:Array<i64>;pub alt:Array<i64>;}fn get(s:V)->Array<i64>{let z=new V([0],[0]);BODY return z.row;}fn relay(s:V)->Array<i64>{let z=new V([0],[0]);z.row=get(s);return z.row;}fn test(a:Array<i64>){relay(new V(a,[0]))[0]=1;}fn main(){}";
+    let mut revision = CheckingRevision::default();
+    for (body, valid) in [
+        ("z.row=s.alt;", true),
+        ("z.row=s.row;", false),
+        ("z.row=[s.row[0]];", true),
+        ("z.row=s.row;", false),
+        ("z.row=s.alt;", true),
     ] {
         compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
     }
@@ -4980,17 +5012,26 @@ fn call_storage_ordered_edits_match_cold_checks() {
     let project = super::super::tests::Project::new();
     let path = project.0.join("main.wi");
     let mut revision = CheckingRevision::default();
-    let pair = "import std::collections::Array;class V{pub row:Array<i64>;}class W{pub x:V;}fn set(w:W,b:W){let v=new V([0]);w.x=v;b.x=v;}";
-    let caller = "fn test(a:Array<i64>){let w=new W(new V([0]));let b=new W(new V([0]));let c=new W(new V([0]));let d=new W(new V([0]));both(w,b,c,d);b.x.row=a;c.x.row[0]=42;}fn main(){}";
+    let pair = "import std::collections::Array;class V{pub row:Array<i64>;}class W{pub x:V;}fn set(w:&mut W,b:&mut W){let v=new V([0]);w.x=v;b.x=v;}";
+    let caller = "fn test(a:Array<i64>){let mut w=new W(new V([0]));let mut b=new W(new V([0]));let mut c=new W(new V([0]));let mut d=new W(new V([0]));both(&mut w,&mut b,&mut c,&mut d);b.x.row=a;c.x.row[0]=42;}fn main(){}";
     for (body, ok) in [
-        ("set(w,b);set(w,d);let v=w.x;c.x=v;", true),
-        ("set(w,b);let v=w.x;set(w,d);c.x=v;", false),
-        ("set(w,b);set(w,d);let v=w.x;c.x=v;", true),
+        (
+            "set(&mut w,&mut b);set(&mut w,&mut d);let v=w.x;c.x=v;",
+            true,
+        ),
+        (
+            "set(&mut w,&mut b);let v=w.x;set(&mut w,&mut d);c.x=v;",
+            false,
+        ),
+        (
+            "set(&mut w,&mut b);set(&mut w,&mut d);let v=w.x;c.x=v;",
+            true,
+        ),
     ] {
         compare_edit(
             &mut revision,
             &path,
-            &format!("{pair}fn both(w:W,b:W,c:W,d:W){{{body}}}{caller}"),
+            &format!("{pair}fn both(w:&mut W,b:&mut W,c:&mut W,d:&mut W){{{body}}}{caller}"),
             ok,
         );
     }
@@ -5000,9 +5041,12 @@ fn call_storage_ordered_edits_match_cold_checks() {
         );
         compare_edit(&mut revision, &path, &src, ok);
     }
-    for cb in ["cmp", "|l:W,r:W|{BODY return false;}"] {
+    for cb in [
+        "|l:W,r:W|cmp(&mut w,&mut b)",
+        "|left:W,right:W|{let l=w;let r=b;BODY return false;}",
+    ] {
         for (body, ok) in [("let x=l;", true), ("l.x=r.x;", false), ("let x=l;", true)] {
-            let source=format!("{pair}fn cmp(l:W,r:W)->bool{{BODY return false;}}fn test(a:Array<i64>){{let w=new W(new V([0]));let b=new W(new V([0]));let m=[w,b];m.sort_by({cb});w.x.row=a;b.x.row[0]=42;}}fn main(){{}}").replace("BODY",body);
+            let source=format!("{pair}fn cmp(l:&mut W,r:&mut W)->bool{{BODY return false;}}fn test(a:Array<i64>){{let mut w=new W(new V([0]));let mut b=new W(new V([0]));let m=[w,b];let mut selected:fn(W,W)->bool={cb};m.sort_by(&mut selected);w.x.row=a;b.x.row[0]=42;}}fn main(){{}}").replace("BODY",body);
             compare_edit(&mut revision, &path, &source, ok);
         }
     }
@@ -5031,13 +5075,13 @@ fn call_storage_imported_order_matches_cold_checks() {
     let path = project.0.join("main.wi");
     let provider = project.0.join("model.wi");
     let mut revision = CheckingRevision::default();
-    let main = "import std::collections::Array;import model::V;import model::W;import model::both;fn test(a:Array<i64>){let w=new W(new V([0]));let b=new W(new V([0]));let c=new W(new V([0]));let d=new W(new V([0]));both(w,b,c,d);b.x.row=a;c.x.row[0]=42;}fn main(){}";
+    let main = "import std::collections::Array;import model::V;import model::W;import model::both;fn test(a:Array<i64>){let mut w=new W(new V([0]));let mut b=new W(new V([0]));let mut c=new W(new V([0]));let mut d=new W(new V([0]));both(&mut w,&mut b,&mut c,&mut d);b.x.row=a;c.x.row[0]=42;}fn main(){}";
     for (body, ok) in [
-        ("set(w,d);let v=w.x;", true),
-        ("let v=w.x;set(w,d);", false),
-        ("set(w,d);let v=w.x;", true),
+        ("set(&mut w,&mut d);let v=w.x;", true),
+        ("let v=w.x;set(&mut w,&mut d);", false),
+        ("set(&mut w,&mut d);let v=w.x;", true),
     ] {
-        std::fs::write(&provider,format!("import std::collections::Array;pub class V{{pub row:Array<i64>;}}pub class W{{pub x:V;}}fn set(w:W,b:W){{let v=new V([0]);w.x=v;b.x=v;}}pub fn both(w:W,b:W,c:W,d:W){{set(w,b);{body}c.x=v;}}")).unwrap();
+        std::fs::write(&provider,format!("import std::collections::Array;pub class V{{pub row:Array<i64>;}}pub class W{{pub x:V;}}fn set(w:&mut W,b:&mut W){{let v=new V([0]);w.x=v;b.x=v;}}pub fn both(w:&mut W,b:&mut W,c:&mut W,d:&mut W){{set(&mut w,&mut b);{body}c.x=v;}}")).unwrap();
         compare_edit(&mut revision, &path, main, ok);
     }
 }
@@ -5048,14 +5092,14 @@ fn call_storage_imported_callback_edits_match_cold_checks() {
     let path = project.0.join("main.wi");
     let provider = project.0.join("model.wi");
     let mut revision = CheckingRevision::default();
-    let main = "import std::collections::Array;import model::V;import model::W;import model::cmp;fn test(a:Array<i64>){let w=new W(new V([0]));let b=new W(new V([0]));let m=[w,b];let f=cmp;let g=f;m.sort_by(g);w.x.row=a;b.x.row[0]=42;}fn main(){}";
+    let main = "import std::collections::Array;import model::V;import model::W;import model::cmp;fn test(a:Array<i64>){let mut w=new W(new V([0]));let mut b=new W(new V([0]));let m=[w,b];let f:fn(W,W)->bool=|l:W,r:W|cmp(&mut w,&mut b);let mut g:fn(W,W)->bool=f;m.sort_by(&mut g);w.x.row=a;b.x.row[0]=42;}fn main(){}";
     for (body, ok) in [
         ("let x=l;", true),
         ("l.x=r.x;", false),
         ("l.x=r.x;", false),
         ("let x=r;", true),
     ] {
-        std::fs::write(&provider,format!("import std::collections::Array;pub class V{{pub row:Array<i64>;}}pub class W{{pub x:V;}}pub fn cmp(l:W,r:W)->bool{{{body}return false;}}")).unwrap();
+        std::fs::write(&provider,format!("import std::collections::Array;pub class V{{pub row:Array<i64>;}}pub class W{{pub x:V;}}pub fn cmp(l:&mut W,r:&mut W)->bool{{{body}return false;}}")).unwrap();
         compare_edit(&mut revision, &path, main, ok);
         compare_edit(&mut CheckingRevision::default(), &path, main, ok);
     }
@@ -5098,8 +5142,8 @@ fn call_storage_control_and_callable_edits_match_cold_checks() {
         }
         last = Some((src.to_owned(), Rc::clone(effects)));
     };
-    let defs = "import std::collections::Array;class V{pub row:Array<i64>;}class W{pub x:V;}fn none(w:W,b:W){}fn set(w:W,b:W){w.x=b.x;}";
-    let before = "fn test(a:Array<i64>,out:W,cond:bool){let w=new W(new V([0]));let b=new W(new V([0]));let x=new V([0]);";
+    let defs = "import std::collections::Array;class V{pub row:Array<i64>;}class W{pub x:V;}fn none(w:&mut W,b:&mut W){}fn set(w:&mut W,b:&mut W){w.x=b.x;}";
+    let before = "fn test(a:Array<i64>,out:&mut W,cond:bool){let mut w=new W(new V([0]));let mut b=new W(new V([0]));let mut x=new V([0]);";
     for (decl, body, good, bad) in [
         (
             "",
@@ -5127,31 +5171,31 @@ fn call_storage_control_and_callable_edits_match_cold_checks() {
         ),
         (
             "",
-            "let fs=[none];fs.push(EDIT);fs[1](w,b);b.x.row=a;w.x.row[0]=42;",
+            "let fs=[none];fs.push(EDIT);fs[1](&mut w,&mut b);b.x.row=a;w.x.row[0]=42;",
             "none",
             "set",
         ),
         (
-            "fn pick()->fn(W,W)->void{EDIT}",
-            "let f=cond ? none : pick();f(w,b);b.x.row=a;w.x.row[0]=42;",
+            "fn pick()->fn(&mut W,&mut W)->void{EDIT}",
+            "let f=cond ? none : pick();f(&mut w,&mut b);b.x.row=a;w.x.row[0]=42;",
             "none",
             "set",
         ),
         (
-            "fn run(f:fn()->void,g:fn()->void){EDIT}",
-            "let f=||{w.x.row[0]=42;};let g=||{w.x=b.x;};b.x.row=a;run(f,g);",
+            "fn run(f:&mut fn()->void,g:&mut fn()->void){EDIT}",
+            "let mut f=||{w.x.row[0]=42;};let mut g=||{w.x=b.x;};b.x.row=a;run(&mut f,&mut g);",
             "f();g();",
             "f();g();f();",
         ),
         (
             "",
-            "w.x.row=a;let f=||{let g=||{w.x.row[0]=42;};EDIT};f();",
+            "w.x.row=a;let mut f=||{let mut g=||{w.x.row[0]=42;};EDIT};f();",
             "",
             "g();",
         ),
         (
-            "fn run(w:W,b:W){if true{none(w,b);return;}else{EDIT(w,b);}}",
-            "run(w,b);b.x.row=a;w.x.row[0]=42;",
+            "fn run(w:&mut W,b:&mut W){if true{none(&mut w,&mut b);return;}else{EDIT(&mut w,&mut b);}}",
+            "run(&mut w,&mut b);b.x.row=a;w.x.row[0]=42;",
             "none",
             "set",
         ),
@@ -5169,7 +5213,10 @@ fn call_storage_control_and_callable_edits_match_cold_checks() {
             "fn opt<T>(x:T)->Option<T>{Some(x)}",
             "take([opt([EDIT]).unwrap()[0]]);",
         ),
-        ("class Box<T>{pub x:T;}", "let x=new Box(EDIT);take([x.x]);"),
+        (
+            "class Box<T>{pub x:T;}",
+            "let mut x=new Box(EDIT);take([x.x]);",
+        ),
         (
             "enum E<T>{X(T)}",
             "let m=E::X(EDIT);match m{E::X(v)=>{take([v]);}};",
@@ -5346,6 +5393,51 @@ fn retained_argument_wait_returned_capture_edits_match_cold() {
     for (condition, valid) in [("wait", true), ("!wait", false), ("wait", true)] {
         let source = format!(
             "fn make(wait:bool)->fn(BlockingCell<i64>) {{ return |c:BlockingCell<i64>| {{ if {condition} {{ c.get(); }} }}; }} fn outer(c:BlockingCell<i64>) {{ let f=make(false); let m=Mutex::new(0); lock m as x {{ f(c); }} }} fn main() {{}}"
+        );
+        compare_edit(&mut revision, &path, &source, valid);
+    }
+}
+
+#[test]
+fn interface_return_provenance_retained_edits_match_cold_checks() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let frame = "import std::collections::Array;interface R{fn read(self)->Array<i64>;}class C implements R{pub row:Array<i64>;pub fn read(self)->Array<i64>{BODY}}fn test(r:R){r.read()[0]=9;}fn main(){}";
+    let mut revision = CheckingRevision::default();
+    for (body, valid) in [("[7]", true), ("self.row", false), ("[8]", true)] {
+        compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
+    }
+}
+
+#[test]
+fn closure_capability_demand_retained_edits_match_cold_checks() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let frame = "import std::collections::Array;fn use_it(){let f=|x:Array<i64>|{BODY};f([1]);}fn main(){use_it();}";
+    let mut revision = CheckingRevision::default();
+    for (body, valid) in [
+        ("x", true),
+        ("x[0]=2;x", false),
+        ("[x][0]", true),
+        ("x.push(2);x", false),
+        ("x", true),
+    ] {
+        compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
+    }
+}
+
+#[test]
+fn independent_callable_export_retained_edits_match_cold_checks() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    for (binding, body, valid) in [
+        ("let k=7;", "if x<0{yield();}x+k", true),
+        ("let mut k=7;", "k=k+1;x+k", false),
+        ("let k=8;", "x+k", true),
+    ] {
+        let source = format!(
+            "fn apply(f:fn(i64)->i64,x:i64)->i64{{f(x)}} fn main(){{{binding}let f=|x:i64|->i64{{{body}}};println(apply(f,1));println(apply(f,-1));}}"
         );
         compare_edit(&mut revision, &path, &source, valid);
     }

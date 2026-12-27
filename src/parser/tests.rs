@@ -3463,3 +3463,27 @@ fn call_reference_markers_preserve_spans_and_serialization() {
         assert_eq!(decoded.mode, call.args[index].mode);
     }
 }
+
+#[test]
+fn explicit_receiver_preserves_reference_capability() {
+    let program = parse_ok(
+        "class C { fn read(&self) {} fn write(&mut self, x:i64) {} } interface I { fn write(&mut self, x:i64); }",
+    );
+    let Item::Class(class) = &program.items[0] else {
+        panic!("class")
+    };
+    assert!(!class.methods[0].receiver_mutable);
+    assert!(class.methods[1].receiver_mutable);
+    assert_eq!(class.methods[1].params.len(), 1);
+    let Item::Interface(interface) = &program.items[1] else {
+        panic!("interface")
+    };
+    assert!(interface.methods[0].receiver_mutable);
+    assert_eq!(interface.methods[0].params.len(), 1);
+    for source in [
+        "class C { static fn f(&mut self) {} }",
+        "class C { fn f(&mut x:i64) {} }",
+    ] {
+        assert!(!parse_errors(source).is_empty());
+    }
+}

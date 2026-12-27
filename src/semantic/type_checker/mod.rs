@@ -197,6 +197,7 @@ pub struct TypeChecker {
     pub(crate) generics: generics::Generics,
     // Declaration-epoch caches: cleared before registering each program.
     marker_roots: Option<send_sync::MarkerRoots>,
+    callback_environments: array_access::Environments,
     bound_obligations: ObservedMap<bounds::BoundObligationKey, Option<bounds::Unsatisfied>>,
     bound_obligation_scope: Option<(Option<u64>, u64)>,
     marker_contracts: ObservedMap<String, Option<send_sync::Marker>>,
@@ -502,6 +503,7 @@ impl TypeChecker {
             proofs: Default::default(),
             generics: generics::Generics::new(&journal),
             marker_roots: None,
+            callback_environments: Default::default(),
             bound_obligations: ObservedMap::new("resolution.bound_obligations", &journal),
             bound_obligation_scope: None,
             marker_contracts: ObservedMap::new("resolution.marker_contracts", &journal),
@@ -607,6 +609,7 @@ impl TypeChecker {
         &mut self,
         writes: std::rc::Rc<crate::semantic::field_writes::FieldWrites>,
     ) {
+        self.callback_environments = Default::default();
         self.field_writes = Some(writes);
     }
 
@@ -1173,6 +1176,7 @@ impl TypeChecker {
             methods.insert(
                 method.name.clone(),
                 MethodInfo {
+                    receiver_mutable: method.receiver_mutable,
                     isolated_body: isolation.map_or_else(
                         || transfer_ownership::isolated_body(&method.body),
                         |i| i.methods[index],
@@ -2823,6 +2827,7 @@ fn imported_class_info_from_decl(
         methods.insert(
             method.name.clone(),
             MethodInfo {
+                receiver_mutable: method.receiver_mutable,
                 isolated_body: transfer_ownership::isolated_body(&method.body),
                 effect_contracts: method.effect_contracts.clone(),
                 array_body_optimization: method.array_body_optimization,

@@ -288,6 +288,8 @@ pub struct StaticPropInfo {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MethodInfo {
+    #[serde(default)]
+    pub receiver_mutable: bool,
     /// Source body has no calls or stores outside its receiver. This fact is
     /// part of declaration fingerprints used by incremental body checking.
     #[serde(default)]
@@ -375,6 +377,8 @@ impl InstantiationType {
 /// A required method signature declared inside an `interface`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InterfaceMethodInfo<N = String> {
+    #[serde(default)]
+    pub receiver_mutable: bool,
     #[serde(default)]
     pub effect_contracts: Vec<crate::parser::ast::EffectContract>,
     pub name: String,
@@ -1138,6 +1142,7 @@ impl InterfaceInfo {
                     (
                         name.clone(),
                         InterfaceMethodInfo {
+                            receiver_mutable: m.receiver_mutable,
                             effect_contracts: m.effect_contracts.clone(),
                             name: m.name.clone(),
                             params: m.params.iter().map(Into::into).collect(),

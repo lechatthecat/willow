@@ -482,17 +482,17 @@ fn async_borrow_unwind_scalar_matrix() {
                 let trigger = match exit {
                     "panic" => "panic(\"borrow-unwind\");",
                     "cancel" => {
-                        "ready.send(1); let hold_until_cancel = Channel<i64>::new(); hold_until_cancel.recv();"
+                        "ready.channel.send(1); let hold_until_cancel = Channel<i64>::new(); hold_until_cancel.recv();"
                     }
                     _ => "yield();",
                 };
                 let join = if exit == "cancel" {
-                    "ready.recv(); scope.cancel(); let _ = scope.finish().join();"
+                    "observer.recv(); scope.cancel(); let _ = scope.finish().join();"
                 } else {
                     "scope.finish().join();"
                 };
                 let source = format!(
-                    "fn worker(x: {mode} {ty}, ready: Channel<i64>) {{\n                        defer match recover() {{ Some(_) => {{}}, None => {{}} }};\n                        defer {{ gc_collect(); println(x); }}\n                        defer {{ gc_collect(); {cleanup} }}\n                        {trigger}\n                    }}\n                    fn main() {{ let mut x = {initial}; let ready = Channel<i64>::new();\n                        let scope = TaskScope::new(); scope.add(spawn worker({mode} x, ready)); {join} println(x); }}"
+                    "class Ready {{ pub channel:Channel<i64>; }} fn worker(x: {mode} {ty}, ready: &mut Ready) {{\n                        defer match recover() {{ Some(_) => {{}}, None => {{}} }};\n                        defer {{ gc_collect(); println(x); }}\n                        defer {{ gc_collect(); {cleanup} }}\n                        {trigger}\n                    }}\n                    fn main() {{ let mut x = {initial}; let mut ready = new Ready(Channel<i64>::new());let observer=ready.channel;\n                        let scope = TaskScope::new(); scope.add(spawn worker({mode} x, &mut ready)); {join} println(x); }}"
                 );
                 let (out, ok) = compile_and_run(&source);
                 assert!(ok, "{ty}/{exit}/{mutable}: {out}");

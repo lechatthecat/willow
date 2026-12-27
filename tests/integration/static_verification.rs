@@ -229,7 +229,7 @@ fn verified_immutable_data_fail_closed_build_gate() {
             "E2610",
         ),
         (
-            "class C {pub x:i64;} fn write(c:C){c.x=2;} @pure @verified fn f(c:C)->i64{return c.x;}",
+            "class C {pub x:i64;} fn write(c:&mut C){c.x=2;} @pure @verified fn f(c:C)->i64{return c.x;}",
             "E2610",
         ),
         (

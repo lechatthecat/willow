@@ -1,5 +1,5 @@
 // Both peers can make progress: seed the request before awaiting the relay.
-fn relay(request: Channel<i64>, reply: Channel<i64>) {
+fn relay(request: &mut Channel<i64>, reply: &mut Channel<i64>) {
     reply.send(request.recv() + 1);
     reply.close();
 }
@@ -7,7 +7,7 @@ fn relay(request: Channel<i64>, reply: Channel<i64>) {
 fn main() {
     let request = Channel<i64>::with_capacity(1);
     let reply = Channel<i64>::with_capacity(1);
-    let worker = spawn relay(request, reply);
+    let worker = spawn (|| { let mut input=request; let mut output=reply; relay(&mut input, &mut output); })();
     request.send(41);
     println(reply.recv());
     worker.join();

@@ -2541,6 +2541,21 @@ impl Storage {
         selected
     }
 
+    // Contents at an observation retain canonical site identity. Consumers
+    // may import these as initial slots and subsequently replay more writes.
+    pub fn snapshot_contents(&self, site: usize, point: usize) -> Vec<(Role, Vec<usize>)> {
+        self.by_site
+            .get(&site)
+            .into_iter()
+            .flatten()
+            .map(|slot| {
+                let mut values = Vec::new();
+                self.live_slots(*slot, point, |id| values.push(id));
+                (self.roles[slot].clone(), values)
+            })
+            .collect()
+    }
+
     pub fn export(
         &self,
         id: usize,
@@ -3576,6 +3591,34 @@ fn call_storage_receiver_pairs_do_not_close_transitively() {
         assert_eq!(graph.sites(out), &[new]);
         assert_eq!(graph.sites(out + 1), &[old]);
         assert_eq!(graph.sites(out + 2).len(), 2);
+    }
+}
+
+#[test]
+fn aliased_binding_cells_keep_concrete_field_slots_distinct() {
+    for role in [Role::Field("field".into()), Role::cell(), Role::Any] {
+        let mut graph = Storage::new(6);
+        graph.site(0);
+        graph.site(1);
+        graph.site(2);
+        graph.copy(0, 3);
+        graph.store(0, Role::cell(), 1);
+        graph.store(3, role.clone(), 2);
+        graph.load(0, Role::cell(), 4);
+        graph.load(3, Role::cell(), 5);
+        graph.solve();
+        for target in [4, 5] {
+            let mut sites = graph.sites(target).to_vec();
+            sites.sort_unstable();
+            assert_eq!(
+                sites,
+                if role == Role::Field("field".into()) {
+                    vec![1]
+                } else {
+                    vec![1, 2]
+                }
+            );
+        }
     }
 }
 

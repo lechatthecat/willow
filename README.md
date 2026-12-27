@@ -492,7 +492,7 @@ println(squared.join().to_string());
 ```willow
 fn square(x: i64) -> i64 { x * x }
 
-fn deposit(balance: Mutex<i64>, amount: i64) {
+fn deposit(balance: &mut Mutex<i64>, amount: i64) {
     lock balance as mut value {
         value = value + amount;
     }
@@ -503,8 +503,8 @@ fn main() {
     let b = square(4);       // ordinary call, same task
     println(a.join() + b);   // 25
 
-    let balance = Mutex::new(100);
-    deposit(balance, 5);
+    let mut balance = Mutex::new(100);
+    deposit(&mut balance, 5);
     lock balance as value { println(value); } // 105
 }
 ```

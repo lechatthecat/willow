@@ -14,7 +14,7 @@
 // the program stops with a runtime deadlock report instead of silently
 // skipping the statement.
 
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     // The value is not available yet, so the select below has nothing to take
     // on its first probe. It must wait for this task rather than give up.
     sleep(1);
@@ -22,7 +22,7 @@ fn producer(ch: Channel<i64>) -> i64 {
     return 0;
 }
 
-fn counter(ch: Channel<i64>, n: i64) -> i64 {
+fn counter(ch: &mut Channel<i64>, n: i64) -> i64 {
     let mut i = 0;
     while i < n {
         sleep(1);
@@ -35,7 +35,7 @@ fn counter(ch: Channel<i64>, n: i64) -> i64 {
 // Blocks until the producer's value arrives.
 fn wait_for_one() {
     let ch = Channel<i64>::new();
-    spawn producer(ch);
+    spawn (|| { let mut input=ch; producer(&mut input) })();
     select {
         let v = ch.recv() => { println("got " + v.to_string()); }
     }
@@ -44,7 +44,7 @@ fn wait_for_one() {
 // A blocking select inside a loop: every iteration waits for its own value.
 fn drain(n: i64) {
     let ch = Channel<i64>::new();
-    spawn counter(ch, n);
+    spawn (|| { let mut output=ch; counter(&mut output, n) })();
     let mut seen = 0;
     while seen < n {
         select {

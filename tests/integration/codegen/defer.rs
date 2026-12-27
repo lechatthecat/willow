@@ -203,7 +203,7 @@ fn dfr_21_reference_arg_rejected() {
 #[test]
 fn dfr_22_spawn_cleanup_runs_at_scope_exit() {
     assert_dfr_runs(
-        "fn cleanup(done: Channel<i64>) { done.send(9); } fn main() { let done = Channel<i64>::new(); if true { defer spawn cleanup(done); println(1); } println(done.recv()); }",
+        "fn cleanup(done: &mut Channel<i64>) { done.send(9); } fn main() { let done = Channel<i64>::new(); if true { defer spawn (|| { let mut local_channel0 = done; cleanup(&mut local_channel0) })(); println(1); } println(done.recv()); }",
         "1\n9\n",
     );
 }
@@ -985,7 +985,7 @@ fn defer_result_19_nested_spawn_cleanup_completes_before_join() {
 fn defer_result_20_async_normal_exit_and_cancel_run_once() {
     assert_dfr_runs(
         &format!(
-            "{DEFER_RESULT_HELPER}\nfn normal() {{ defer {{ match cleanup(false) {{ Ok(_) => {{}}, Err(_) => println(\"normal cleanup\"), }} }} }}\nfn waiting(ready: Channel<i64>, gate: Channel<i64>) {{ defer {{ match cleanup(false) {{ Ok(_) => {{}}, Err(_) => println(\"cancel cleanup\"), }} }} ready.send(1); gate.recv(); }}\nfn main() {{ normal(); let ready = Channel<i64>::new(); let gate = Channel<i64>::new(); let task = spawn waiting(ready, gate); ready.recv(); task.cancel(); task.join_result(); println(task.is_cancelled()); }}"
+            "{DEFER_RESULT_HELPER}\nfn normal() {{ defer {{ match cleanup(false) {{ Ok(_) => {{}}, Err(_) => println(\"normal cleanup\"), }} }} }}\nfn waiting(ready: &mut Channel<i64>, gate: &mut Channel<i64>) {{ defer {{ match cleanup(false) {{ Ok(_) => {{}}, Err(_) => println(\"cancel cleanup\"), }} }} ready.send(1); gate.recv(); }}\nfn main() {{ normal(); let ready = Channel<i64>::new(); let gate = Channel<i64>::new(); let task = spawn (|| {{ let mut local_channel0 = ready; let mut local_channel1 = gate; waiting(&mut local_channel0, &mut local_channel1) }})(); ready.recv(); task.cancel(); task.join_result(); println(task.is_cancelled()); }}"
         ),
         "normal cleanup\ncancel cleanup\ntrue\n",
     );
@@ -994,7 +994,7 @@ fn defer_result_20_async_normal_exit_and_cancel_run_once() {
 #[test]
 fn defer_result_21_async_cancel_body_reads_lexical_value() {
     assert_dfr_runs(
-        "fn waiting(ready: Channel<i64>, gate: Channel<i64>) { let label = \"cleanup\" + \" value\"; defer { println(label); } ready.send(1); gate.recv(); }\nfn main() { let ready = Channel<i64>::new(); let gate = Channel<i64>::new(); let task = spawn waiting(ready, gate); ready.recv(); task.cancel(); task.join_result(); println(task.is_cancelled()); }",
+        "fn waiting(ready: &mut Channel<i64>, gate: &mut Channel<i64>) { let label = \"cleanup\" + \" value\"; defer { println(label); } ready.send(1); gate.recv(); }\nfn main() { let ready = Channel<i64>::new(); let gate = Channel<i64>::new(); let task = spawn (|| { let mut local_channel0 = ready; let mut local_channel1 = gate; waiting(&mut local_channel0, &mut local_channel1) })(); ready.recv(); task.cancel(); task.join_result(); println(task.is_cancelled()); }",
         "cleanup value\ntrue\n",
     );
 }

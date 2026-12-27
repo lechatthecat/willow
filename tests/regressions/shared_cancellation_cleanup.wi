@@ -1,7 +1,7 @@
 // A cancelled synchronous helper unwinds nested defers once, in LIFO order.
 import std::collections::Array;
 
-fn work(ready: Channel<i64>) {
+fn work(ready: &mut Channel<i64>) {
     let values: Array<i64> = [1];
     let label = "shared" + " cleanup";
     defer println("outer cleanup");
@@ -16,14 +16,14 @@ fn work(ready: Channel<i64>) {
     }
 }
 
-fn worker(ready: Channel<i64>) {
+fn worker(ready: &mut Channel<i64>) {
     defer println("async cleanup");
-    work(ready);
+    work(&mut ready);
 }
 
 fn main() {
     let ready = Channel<i64>::new();
-    let task = spawn worker(ready);
+    let task = spawn (|| { let mut local = ready; worker(&mut local); })();
     ready.recv();
     task.cancel();
     task.join_result();

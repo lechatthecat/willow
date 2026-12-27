@@ -165,7 +165,7 @@ fn adfr_15_long_sleeper_cleanup_prompt() {
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
 fn c() { println(1); }
-fn w(ready: Channel<i64>) {
+fn w(ready: &mut Channel<i64>) {
     defer c();
     ready.send(test_current_task());
     sleep(30);
@@ -173,7 +173,7 @@ fn w(ready: Channel<i64>) {
 fn main() {
     test_set_time(0);
     let ready = Channel<i64>::new();
-    let h = spawn w(ready);
+    let h = spawn (|| { let mut local_channel0 = ready; w(&mut local_channel0) })();
     let id = ready.recv();
     while !test_task_parked(id) { yield(); }
     h.cancel();
@@ -210,7 +210,7 @@ fn normal_defer_can_call_a_waiting_function() {
 #[test]
 fn normal_defer_can_publish_an_explicit_task() {
     let (out, ok) = compile_and_run(
-        "fn cleanup(done: Channel<i64>) { done.send(42); }\nfn w(done: Channel<i64>) { defer spawn cleanup(done); }\nfn main() { let done = Channel<i64>::new(); w(done); println(done.recv()); }",
+        "fn cleanup(done: &mut Channel<i64>) { done.send(42); }\nfn w(done: &mut Channel<i64>) { let completion=done; defer spawn (|| { let mut local_channel0 = completion; cleanup(&mut local_channel0) })(); }\nfn main() { let mut done = Channel<i64>::new(); w(&mut done); println(done.recv()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "42\n");

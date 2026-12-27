@@ -162,7 +162,7 @@ fn buffered_strings_bounded(count: i64) -> String {
 // An annotated channel crossing a task boundary. `Channel<String>` is `Sync`
 // only because its element is, which is another thing the resolved element
 // decides.
-fn consume(ch: Channel<String>, count: i64) -> String {
+fn consume(ch: &mut Channel<String>, count: i64) -> String {
     let mut seen = "";
     let mut i = 0;
     while i < count {
@@ -182,6 +182,6 @@ fn main() {
     let ch: Channel<String> = Channel::new();
     ch.send("a");
     ch.send("b");
-    let task = spawn consume(ch, 2);
+    let task = spawn (|| { let mut local = ch; consume(&mut local, 2) })();
     println(task.join());
 }

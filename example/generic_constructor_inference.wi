@@ -6,7 +6,7 @@ class Heap<T> {
     pub items: Array<T>;
     pub before: fn(T, T) -> bool;
 
-    pub fn push(self, x: T) {
+    pub fn push(&mut self, x: &mut T) {
         self.items.push(x);
         let before = self.before;
         let mut i = self.items.len() - 1;
@@ -31,13 +31,16 @@ class Entry<K, V> {
 fn main() {
     // Element type from the array literal, closure parameters from `T`.
     let h = new Heap([5, 9], |a, b| a < b);
-    h.push(1);
+    let mut one = 1;
+    h.push(&mut one);
     println(h.items[0]);
 
     // An empty array is fixed by the typed closure.
     let names = new Heap([], |a: String, b: String| -> bool { return a < b; });
-    names.push("pear");
-    names.push("apple");
+    let mut pear = "pear";
+    let mut apple = "apple";
+    names.push(&mut pear);
+    names.push(&mut apple);
     println(names.items[0]);
 
     // `init` constructors infer every parameter.

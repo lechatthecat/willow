@@ -184,7 +184,7 @@ fn channel_element_08_deep_buffer_across_a_collection() {
 #[test]
 fn channel_element_09_annotated_channel_across_a_task() {
     assert_channels(
-        "fn consume(ch: Channel<String>, count: i64) -> String {\n    let mut out = \"\";\n    let mut i = 0;\n    while i < count {\n        out = out + ch.recv() + \";\";\n        i = i + 1;\n    }\n    return out;\n}\nfn main() {\n    let ch: Channel<String> = Channel::new();\n    ch.send(\"a\" + \"lpha\");\n    ch.send(\"b\" + \"eta\");\n    println(consume(ch, 2));\n}\n",
+        "fn consume(ch: &mut Channel<String>, count: i64) -> String {\n    let mut out = \"\";\n    let mut i = 0;\n    while i < count {\n        out = out + ch.recv() + \";\";\n        i = i + 1;\n    }\n    return out;\n}\nfn main() {\n    let ch: Channel<String> = Channel::new();\n    ch.send(\"a\" + \"lpha\");\n    ch.send(\"b\" + \"eta\");\n    println((match ch { captured_argument0 => match 2 { captured_argument1 => (|| { let mut local_channel0=captured_argument0; consume(&mut local_channel0, captured_argument1) })() } }));\n}\n",
         "alpha;beta;\n",
         &["consume", "main"],
     );
@@ -196,7 +196,7 @@ fn channel_element_09_annotated_channel_across_a_task() {
 #[test]
 fn channel_element_10_annotated_channel_in_a_select() {
     assert_channels(
-        "fn take(ch: Channel<String>) -> String {\n    let mut got = \"none\";\n    select {\n        let v = ch.recv() => { got = v; }\n        default => { got = \"idle\"; }\n    }\n    return got;\n}\nfn main() {\n    let ch: Channel<String> = Channel::new();\n    println(take(ch));\n    ch.send(\"que\" + \"ued\");\n    println(take(ch));\n}\n",
+        "fn take(ch: &mut Channel<String>) -> String {\n    let mut got = \"none\";\n    select {\n        let v = ch.recv() => { got = v; }\n        default => { got = \"idle\"; }\n    }\n    return got;\n}\nfn main() {\n    let ch: Channel<String> = Channel::new();\n    println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; take(&mut local_channel0) })() }));\n    ch.send(\"que\" + \"ued\");\n    println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; take(&mut local_channel0) })() }));\n}\n",
         "idle\nqueued\n",
         &["take", "main"],
     );

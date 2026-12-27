@@ -226,13 +226,13 @@ fn array_argument_access_cli_structured_reasons() {
 
 #[test]
 fn array_method_effects_imported_read_and_write() {
-    let model = "pub class G {pub c:i64;pub fn cost(self)->i64 {return self.c;} pub fn change(self) {self.c=7;}} pub fn write(g:G) {g.c=2;}";
+    let model = "pub class G {pub c:i64;pub fn cost(self)->i64 {return self.c;} pub fn change(&mut self) {self.c=7;}} pub fn write(g:&mut G) {g.c=2;}";
     let (out, ok) = compile_temp_project_and_run(
         &[
             ("model.wi", model),
             (
                 "main.wi",
-                "import std::collections::Array; import model; fn total(gs:Array<model::G>)->i64 {return gs[0].cost();} fn main(){let g=new model::G(3);model::write(g);println(total([g]));}",
+                "import std::collections::Array; import model; fn total(gs:Array<model::G>)->i64 {return gs[0].cost();} fn main(){let mut g=new model::G(3);model::write(&mut g);println(total([g]));}",
             ),
         ],
         "main.wi",

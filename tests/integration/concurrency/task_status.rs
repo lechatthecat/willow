@@ -57,7 +57,7 @@ fn main() {
 fn frame_status_34_repeated_await_does_not_rerun() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-fn work(runs: Channel<i64>) -> i64 {
+fn work(runs: &mut Channel<i64>) -> i64 {
     yield();
     runs.send(1);
     return 7;
@@ -65,7 +65,7 @@ fn work(runs: Channel<i64>) -> i64 {
 
 fn main() {
     let runs = Channel<i64>::with_capacity(8);
-    let t = spawn work(runs);
+    let t = spawn (|| { let mut local_channel0 = runs; work(&mut local_channel0) })();
     println(t.join());
     println(t.join());
     println(t.join());

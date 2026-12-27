@@ -1,6 +1,6 @@
 import std::tasks::group;
 
-fn transfer(from: Mutex<i64>, to: Mutex<i64>, amount: i64) {
+fn transfer(from: &mut Mutex<i64>, to: &mut Mutex<i64>, amount: i64) {
     lock from as mut debit, to as mut credit {
         debit = debit - amount;
         credit = credit + amount;
@@ -12,11 +12,16 @@ fn main() {
     let second = Mutex::new(1000);
     // Twelve ordinary calls, each explicitly spawned and owned by the group.
     // The group waits for every transfer, including on an early body return.
-    match group(|scope: TaskScope| {
+    let mut body: fn(&mut TaskScope) = |scope: &mut TaskScope| {
         for amount in 1..13 {
-            scope.add(spawn transfer(first, second, amount));
+            scope.add(spawn (|| {
+                let mut from = first;
+                let mut to = second;
+                transfer(&mut from, &mut to, amount);
+            })());
         }
-    }) {
+    };
+    match group(&mut body) {
         Ok(done) => {},
         Err(error) => panic("a transfer failed"),
     }

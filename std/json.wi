@@ -58,14 +58,14 @@ class Parser {
         if self.cursor >= self.input.len() { return -1; }
         return self.input.byte_at(self.cursor);
     }
-    pub fn skip_space(self) {
+    pub fn skip_space(&mut self) {
         let mut c = self.peek();
         while c == ' '.to_i64() || c == '\t'.to_i64() || c == '\n'.to_i64() || c == '\r'.to_i64() {
             self.cursor = self.cursor + 1;
             c = self.peek();
         }
     }
-    pub fn hex4(self) -> i64 {
+    pub fn hex4(&mut self) -> i64 {
         let mut value = 0;
         for unused in 0..4 {
             let c = self.peek();
@@ -79,7 +79,7 @@ class Parser {
         }
         return value;
     }
-    pub fn string(self) -> String {
+    pub fn string(&mut self) -> String {
         self.cursor = self.cursor + 1;
         let parts: Array<String> = [];
         let mut start = self.cursor;
@@ -130,7 +130,7 @@ class Parser {
         }
         return "";
     }
-    pub fn digits(self) {
+    pub fn digits(&mut self) {
         let mut c = self.peek();
         if c < '0'.to_i64() || c > '9'.to_i64() { self.failure = "expected digit"; return; }
         while c >= '0'.to_i64() && c <= '9'.to_i64() {
@@ -138,7 +138,7 @@ class Parser {
             c = self.peek();
         }
     }
-    pub fn number(self) -> String {
+    pub fn number(&mut self) -> String {
         let start = self.cursor;
         if self.peek() == '-'.to_i64() { self.cursor = self.cursor + 1; }
         if self.peek() == '0'.to_i64() { self.cursor = self.cursor + 1; }
@@ -158,7 +158,7 @@ class Parser {
         }
         return self.input.slice(start, self.cursor);
     }
-    pub fn literal(self, expected: String) {
+    pub fn literal(&mut self, expected: String) {
         for i in 0..expected.len() {
             if self.peek() != expected.byte_at(i) {
                 self.failure = "invalid literal"; return;
@@ -166,7 +166,7 @@ class Parser {
             self.cursor = self.cursor + 1;
         }
     }
-    pub fn value(self) -> Value {
+    pub fn value(&mut self) -> Value {
         let c = self.peek();
         if c == '"'.to_i64() { return Value::String(self.string()); }
         if c == '['.to_i64() { self.cursor = self.cursor + 1; return Value::Array([]); }
@@ -178,7 +178,7 @@ class Parser {
         self.failure = "expected JSON value";
         return Value::Null;
     }
-    pub fn run(self) -> Result<Value, Error> {
+    pub fn run(&mut self) -> Result<Value, Error> {
         self.skip_space();
         let root = self.value();
         let stack: Array<Frame> = [];

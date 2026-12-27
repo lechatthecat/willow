@@ -1,5 +1,5 @@
 // A release task reports runtime fault coordinates without tracing every call.
-fn read_missing(gate: Channel<i64>) {
+fn read_missing(gate: &mut Channel<i64>) {
     gate.recv();
     defer match recover() {
         Some(info) => println("located=" + (info.file != "" && info.line > 0 && info.column > 0).to_string()),
@@ -11,7 +11,7 @@ fn read_missing(gate: Channel<i64>) {
 
 fn main() {
     let gate = Channel<i64>::with_capacity(1);
-    let reader = spawn read_missing(gate);
+    let reader = spawn (|| { let mut input=gate; read_missing(&mut input); })();
     gate.send(1);
     reader.join();
 }

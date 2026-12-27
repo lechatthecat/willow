@@ -58,7 +58,7 @@ class SortedList<T: Comparable<T>> {
     pub init(self) {
         self.items = [];
     }
-    pub fn add(self, x: T) {
+    pub fn add(&mut self, x: &mut T) {
         let mut i = 0;
         while i < self.items.len() && self.items[i].compare_to(x) <= 0 {
             i = i + 1;
@@ -80,13 +80,18 @@ fn main() {
     println(join([new Version(2, 0), new Version(1, 9), new Version(1, 10)]));
 
     let words = new SortedList<String>();
-    words.add("m");
-    words.add("c");
-    words.add("x");
+    let mut m = "m";
+    let mut c = "c";
+    let mut x = "x";
+    words.add(&mut m);
+    words.add(&mut c);
+    words.add(&mut x);
     println(words.first(), words.items.len());
 
     let versions = new SortedList<Version>();
-    versions.add(new Version(3, 1));
-    versions.add(new Version(0, 7));
+    let mut latest = new Version(3, 1);
+    let mut oldest = new Version(0, 7);
+    versions.add(&mut latest);
+    versions.add(&mut oldest);
     println(versions.first().to_string());
 }

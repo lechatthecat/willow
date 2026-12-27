@@ -88,7 +88,7 @@ fn main() {
 fn lock_lower_34_held_cancellation_commits_releases_then_runs_outer_defer() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-fn victim(m: Mutex<i64>, entered: AtomicBool, contender_entered: AtomicBool) {
+fn victim(m: &mut Mutex<i64>, entered: &mut AtomicBool, contender_entered: &mut AtomicBool) {
     defer {
         while !contender_entered.load() { }
         println("outer");
@@ -106,7 +106,7 @@ fn victim(m: Mutex<i64>, entered: AtomicBool, contender_entered: AtomicBool) {
     }
 }
 
-fn contender(m: Mutex<i64>, entered: AtomicBool) {
+fn contender(m: Mutex<i64>, entered: &mut AtomicBool) {
     lock m as value {
         entered.store(true);
     }
@@ -116,11 +116,11 @@ fn main() {
     let m = Mutex::new(0);
     let victim_entered = AtomicBool::new(false);
     let contender_entered = AtomicBool::new(false);
-    let stopped = spawn victim(m, victim_entered, contender_entered);
+    let stopped = (match m { captured_argument0 => match victim_entered { captured_argument1 => match contender_entered { captured_argument2 => spawn (|| { let mut local_lock=captured_argument0; let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; victim(&mut local_lock, &mut local_channel1, &mut local_channel2) })() } } });
     while !victim_entered.load() {
         yield();
     }
-    let next = spawn contender(m, contender_entered);
+    let next = (match m { captured_argument0 => match contender_entered { captured_argument1 => spawn (|| { let mut local_channel1=captured_argument1; contender(captured_argument0, &mut local_channel1) })() } });
     stopped.cancel();
     match stopped.join_result() {
         Ok(_) => println("unexpected completion"),
@@ -151,7 +151,7 @@ fn lock_lower_35_release_clears_the_protected_gc_frame_slot() {
         r#"
 class Box { pub value: i64; }
 
-fn read_then_stay_alive(m: Mutex<Box>, read_done: AtomicBool, stop: AtomicBool) {
+fn read_then_stay_alive(m: Mutex<Box>, read_done: &mut AtomicBool, stop: &mut AtomicBool) {
     lock m as value {
         let observed = value.value;
     }
@@ -166,7 +166,7 @@ fn main() {
     let m = Mutex::new(new Box(1));
     let read_done = AtomicBool::new(false);
     let stop = AtomicBool::new(false);
-    let reader = spawn read_then_stay_alive(m, read_done, stop);
+    let reader = (match m { captured_argument0 => match read_done { captured_argument1 => match stop { captured_argument2 => spawn (|| { let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; read_then_stay_alive(captured_argument0, &mut local_channel1, &mut local_channel2) })() } } });
     while !read_done.load() {
         yield();
     }
@@ -201,20 +201,20 @@ fn main() {
 fn lock_lower_36_cancel_requested_before_contended_acquire_does_not_spin() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-fn wait_until_acquire(started: AtomicBool, proceed: Channel<i64>) {
+fn wait_until_acquire(started: &mut AtomicBool, proceed: &mut Channel<i64>) {
     started.store(true);
     proceed.recv();
 }
 
-fn holder(m: Mutex<i64>, holding: AtomicBool, release: AtomicBool) {
+fn holder(m: Mutex<i64>, holding: &mut AtomicBool, release: &mut AtomicBool) {
     lock m as value {
         holding.store(true);
         while !release.load() { }
     }
 }
 
-fn contender(m: Mutex<i64>, started: AtomicBool, proceed: Channel<i64>) {
-    wait_until_acquire(started, proceed);
+fn contender(m: Mutex<i64>, started: &mut AtomicBool, proceed: &mut Channel<i64>) {
+    (match started { captured_argument0 => match proceed { captured_argument1 => (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; wait_until_acquire(&mut local_channel0, &mut local_channel1) })() } });
     lock m as value {
         println("unexpected acquisition");
     }
@@ -227,11 +227,11 @@ fn main() {
     let started = AtomicBool::new(false);
     let proceed = Channel<i64>::new();
 
-    let owner = spawn holder(m, holding, release);
+    let owner = (match m { captured_argument0 => match holding { captured_argument1 => match release { captured_argument2 => spawn (|| { let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; holder(captured_argument0, &mut local_channel1, &mut local_channel2) })() } } });
     while !holding.load() {
         yield();
     }
-    let stopped = spawn contender(m, started, proceed);
+    let stopped = (match m { captured_argument0 => match started { captured_argument1 => match proceed { captured_argument2 => spawn (|| { let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; contender(captured_argument0, &mut local_channel1, &mut local_channel2) })() } } });
     while !started.load() {
         yield();
     }
@@ -407,24 +407,26 @@ fn lock_lower_40_unused_waiting_default_does_not_taint_override() {
     let (out, ok) = compile_and_run(
         r#"
 interface Receiver extends Send {
-    fn run(self, ch: Channel<i64>) {
-        let value = ch.recv();
+    fn run(self, ch: &mut Channel<i64>) -> i64 {
+        return ch.recv();
     }
 }
 
 class Impl implements Receiver {
-    pub fn run(self, ch: Channel<i64>) {
-        println(7);
+    pub fn run(self, ch: &mut Channel<i64>) -> i64 {
+        return 7;
     }
 }
 
 fn main() {
     let m = Mutex::new(0);
-    let ch: Channel<i64> = Channel::new();
+    let mut ch: Channel<i64> = Channel::new();
     let receiver: Receiver = new Impl();
+    let mut result=0;
     lock m as value {
-        receiver.run(ch);
+        result=receiver.run(&mut ch);
     }
+    println(result);
 }
 "#,
     );
@@ -476,28 +478,30 @@ fn lock_lower_42_pure_sibling_receiver_stays_legal() {
     let (out, ok) = compile_and_run(
         r#"
 open class Base {
-    pub open fn run(self, ch: Channel<i64>) {}
+    pub open fn run(self, ch: &mut Channel<i64>) -> i64 {0}
 }
 
 class Quiet extends Base {
-    pub override fn run(self, ch: Channel<i64>) {
-        println(7);
+    pub override fn run(self, ch: &mut Channel<i64>) -> i64 {
+        return 7;
     }
 }
 
 class Loud extends Base {
-    pub override fn run(self, ch: Channel<i64>) {
-        let value = ch.recv();
+    pub override fn run(self, ch: &mut Channel<i64>) -> i64 {
+        return ch.recv();
     }
 }
 
 fn main() {
     let m = Mutex::new(0);
-    let ch: Channel<i64> = Channel::new();
+    let mut ch: Channel<i64> = Channel::new();
     let quiet = new Quiet();
+    let mut result=0;
     lock m as value {
-        quiet.run(ch);
+        result=quiet.run(&mut ch);
     }
+    println(result);
 }
 "#,
     );
@@ -559,7 +563,7 @@ fn main() {
 fn lock_lower_44_eager_async_call_does_not_transmit_the_wait() {
     let (out, ok) = compile_and_run(
         r#"
-fn waiter(ch: Channel<i64>) -> i64 {
+fn waiter(ch: &mut Channel<i64>) -> i64 {
     return ch.recv();
 }
 
@@ -569,7 +573,7 @@ fn main() {
     ch.send(4);
     lock m as mut value {
         // Eager: a Task is created here, nothing waits here.
-        let _pending = spawn waiter(ch);
+        let _pending = spawn (|| { let mut local_channel0 = ch; waiter(&mut local_channel0) })();
         value = value + 1;
     }
     println(1);
@@ -610,7 +614,7 @@ fn main() {
 fn lock_lower_46_a_sync_waiting_helper_still_taints_through_a_masked_sibling() {
     assert_compile_error_contains(
         r#"
-fn spawned(ch: Channel<i64>) -> i64 {
+fn spawned(ch: &mut Channel<i64>) -> i64 {
     return ch.recv();
 }
 
@@ -619,7 +623,7 @@ fn blocking(ch: Channel<i64>) -> i64 {
 }
 
 fn mixed(ch: Channel<i64>) -> i64 {
-    let _pending = spawn spawned(ch);
+    let _pending = spawn (|| { let mut local_channel0 = ch; spawned(&mut local_channel0) })();
     return blocking(ch);
 }
 
@@ -894,19 +898,19 @@ fn main() {
 fn rwlock_lower_10_one_worker_progresses_unrelated_task_while_waiter_is_parked() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn hold(r: RwLock<i64>, entered: AtomicI64, progressed: AtomicI64) {
+fn hold(r: &mut RwLock<i64>, entered: &mut AtomicI64, progressed: &mut AtomicI64) {
     lock write r as mut value {
         entered.store(1);
         while progressed.load() == 0 {}
         value = 9;
     }
 }
-fn wait_for_read(r: RwLock<i64>, entered: AtomicI64, ready: Channel<i64>) -> i64 {
+fn wait_for_read(r: RwLock<i64>, entered: &mut AtomicI64, ready: &mut Channel<i64>) -> i64 {
     while entered.load() == 0 { yield(); }
     ready.send(test_current_task());
     lock read r as value { return value; }
 }
-fn unrelated(ready: Channel<i64>, progressed: AtomicI64) {
+fn unrelated(ready: &mut Channel<i64>, progressed: &mut AtomicI64) {
     let waiter = ready.recv();
     while !test_task_parked(waiter) { yield(); }
     progressed.store(1);
@@ -916,9 +920,9 @@ fn main() {
     let entered = AtomicI64::new(0);
     let progressed = AtomicI64::new(0);
     let ready = Channel<i64>::new();
-    let owner = spawn hold(r, entered, progressed);
-    let waiter = spawn wait_for_read(r, entered, ready);
-    let bystander = spawn unrelated(ready, progressed);
+    let owner = (match r { captured_argument0 => match entered { captured_argument1 => match progressed { captured_argument2 => spawn (|| { let mut local_lock=captured_argument0; let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; hold(&mut local_lock, &mut local_channel1, &mut local_channel2) })() } } });
+    let waiter = (match r { captured_argument0 => match entered { captured_argument1 => match ready { captured_argument2 => spawn (|| { let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; wait_for_read(captured_argument0, &mut local_channel1, &mut local_channel2) })() } } });
+    let bystander = (match ready { captured_argument0 => match progressed { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; unrelated(&mut local_channel0, &mut local_channel1) })() } });
     owner.join();
     bystander.join();
     println(progressed.load());
@@ -1027,21 +1031,21 @@ fn lock_gc_handle_05_waiting_and_owned_frames_root_rwlock_during_collection() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
 class Node { pub value: i64; }
-fn hold(r: RwLock<Node>, started: AtomicI64, collected: AtomicBool) {
+fn hold(r: &mut RwLock<Node>, started: &mut AtomicI64, collected: &mut AtomicBool) {
     lock write r as mut node {
         started.store(1);
         while !collected.load() {}
         node = new Node(node.value + 1);
     }
 }
-fn wait_read(r: RwLock<Node>, started: AtomicI64, ready: Channel<i64>) -> i64 {
+fn wait_read(r: RwLock<Node>, started: &mut AtomicI64, ready: &mut Channel<i64>) -> i64 {
     // Spawn order does not guarantee acquisition order. Wait until the writer
     // owns the lock so this read must observe its update after release.
     while started.load() == 0 { yield(); }
     ready.send(test_current_task());
     lock read r as node { return node.value; }
 }
-fn collect_when_held(ready: Channel<i64>, collected: AtomicBool) {
+fn collect_when_held(ready: &mut Channel<i64>, collected: &mut AtomicBool) {
     let waiter = ready.recv();
     while !test_task_parked(waiter) { yield(); }
     gc_collect();
@@ -1052,9 +1056,9 @@ fn main() {
     let started = AtomicI64::new(0);
     let ready = Channel<i64>::new();
     let collected = AtomicBool::new(false);
-    let owner = spawn hold(r, started, collected);
-    let waiter = spawn wait_read(r, started, ready);
-    let collector = spawn collect_when_held(ready, collected);
+    let owner = (match r { captured_argument0 => match started { captured_argument1 => match collected { captured_argument2 => spawn (|| { let mut local_lock=captured_argument0; let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; hold(&mut local_lock, &mut local_channel1, &mut local_channel2) })() } } });
+    let waiter = (match r { captured_argument0 => match started { captured_argument1 => match ready { captured_argument2 => spawn (|| { let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; wait_read(captured_argument0, &mut local_channel1, &mut local_channel2) })() } } });
+    let collector = (match ready { captured_argument0 => match collected { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; collect_when_held(&mut local_channel0, &mut local_channel1) })() } });
     owner.join();
     collector.join();
     println(waiter.join());

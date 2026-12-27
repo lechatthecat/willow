@@ -214,20 +214,19 @@ fn task_start_cli_effects_and_rename_keep_the_spawn_site() {
     // Join already witnesses allocation/panic locally. Give the child a
     // distinct IO effect so its spawn provenance must appear regardless of
     // which equivalent local allocation witness the explainer prefers.
-    let source = "fn notify(c: Channel<i64>) { println(1); c.send(1); }\n\
-        fn start(c: Channel<i64>) { let t = spawn notify(c); t.join(); }\n\
-        fn main() { let c = Channel<i64>::new(); spawn start(c); println(c.recv()); }\n";
+    let source = "class Signals { pub static channel:Channel<i64>=Channel<i64>::new(); } fn notify(c: i64) { println(1); Signals::channel.send(c); }\n\
+        fn start(c: i64) { let t = spawn notify(c); t.join(); }\n\
+        fn main() { let c=1; spawn start(c); println(Signals::channel.recv()); }\n";
     let f = Fixture::new(source);
     let out = f.run(&["effects", "main::start", "--explain"]);
     assert!(out.status.success(), "{}", text(&out));
     let effects = String::from_utf8_lossy(&out.stdout);
     assert!(effects.contains("may-io: may"), "{effects}");
     assert!(effects.contains("task=spawn"), "{effects}");
-    // Column 37 is the `spawn` keyword of `let t = spawn notify(c);`.
+    // Locate the keyword after the migrated scalar signal argument.
     let column = source.lines().nth(1).unwrap().find("spawn notify").unwrap() + 1;
-    assert_eq!(column, 37);
     assert!(
-        effects.contains("task=spawn; task-site=src/main.wi:2:37 "),
+        effects.contains(&format!("task=spawn; task-site=src/main.wi:2:{column} ")),
         "{effects}"
     );
 
@@ -268,10 +267,10 @@ fn task_start_cli_effects_and_rename_keep_the_spawn_site() {
 fn task_start_cli_detach_spawn_and_ordinary_calls_run() {
     let f = Fixture::new(
         "import jobs;\n\
-         fn report(done: Channel<i64>) { done.send(7); }\n\
+         class Signals { pub static done:Channel<i64>=Channel<i64>::new(); } fn report(value: i64) { Signals::done.send(value); }\n\
          fn main() {\n\
-             let done = Channel<i64>::new();\n\
-             spawn report(done);\n\
+             let done = Signals::done;\n\
+             spawn report(7);\n\
              let t = spawn jobs::work(5);\n\
              println(jobs::work(1));\n\
              let g = spawn jobs::tagged<String>(1);\n\

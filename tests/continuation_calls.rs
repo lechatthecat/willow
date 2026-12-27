@@ -167,7 +167,7 @@ runs!(
 );
 runs!(
     channel_recv_resumes_ordinary_caller,
-    "fn producer(ch: Channel<i64>) { ch.send(7); } fn receive(ch: Channel<i64>) -> i64 { return ch.recv(); } fn main() { let ch = Channel<i64>::new(); let t = spawn producer(ch); println(receive(ch)); t.join(); }",
+    "fn producer(ch: &mut Channel<i64>) { ch.send(7); } fn receive(ch: &mut Channel<i64>) -> i64 { return ch.recv(); } fn main() { let ch = Channel<i64>::new(); let t = (match ch { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; producer(&mut local_channel0) })() }); println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; receive(&mut local_channel0) })() })); t.join(); }",
     "7\n"
 );
 runs!(
@@ -177,7 +177,7 @@ runs!(
 );
 runs!(
     select_receive_waits_for_spawned_sender,
-    "fn producer(ch: Channel<i64>) { ch.send(8); } fn main() { let ch = Channel<i64>::new(); let t = spawn producer(ch); select { let value = ch.recv() => { println(value); } } t.join(); }",
+    "fn producer(ch: &mut Channel<i64>) { ch.send(8); } fn main() { let ch = Channel<i64>::new(); let t = (match ch { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; producer(&mut local_channel0) })() }); select { let value = ch.recv() => { println(value); } } t.join(); }",
     "8\n"
 );
 runs!(
@@ -304,20 +304,20 @@ runs!(
 );
 runs!(
     spawned_builtin_receiver_and_arguments_run_once_in_parent_order,
-    "fn receiver(ch: Channel<i64>) -> Channel<i64> { println(1); yield(); return ch; }
+    "fn receiver(ch: &mut Channel<i64>) -> Channel<i64> { println(1); yield(); return ch; }
      fn argument() -> i64 { println(2); yield(); return 7; }
      fn main() {
-         let ch = Channel<i64>::new();
-         let sender = spawn receiver(ch).send(argument());
+         let mut ch = Channel<i64>::new();
+         let sender = spawn receiver(&mut ch).send(argument());
          println(3); println(ch.recv()); sender.join();
      }",
     "1\n2\n3\n7\n"
 );
 runs!(
     spawned_builtin_channel_receive_uses_child_task,
-    "fn receiver(ch: Channel<i64>) -> Channel<i64> { println(1); yield(); return ch; }
+    "fn receiver(ch: &mut Channel<i64>) -> Channel<i64> { println(1); yield(); return ch; }
      fn main() {
-         let ch = Channel<i64>::new(); let reader = spawn receiver(ch).recv();
+         let mut ch = Channel<i64>::new(); let reader = spawn receiver(&mut ch).recv();
          println(2); ch.send(8); println(reader.join());
      }",
     "1\n2\n8\n"
@@ -459,7 +459,7 @@ fn spawned_builtin_copied_default_keeps_each_receiver_body_identity() {
 // Normal-return cleanup lends a native stack when a builtin must wait.
 runs!(
     normal_cleanup_can_join_and_receive,
-    "fn send(ch: Channel<i64>) { ch.send(42); } fn run() { let ch = Channel<i64>::new(); let t = spawn send(ch); defer { println(ch.recv()); t.join(); } } fn main() { run(); println(7); }",
+    "fn send(ch: &mut Channel<i64>) { ch.send(42); } fn run() { let ch = Channel<i64>::new(); let t = (match ch { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; send(&mut local_channel0) })() }); defer { println(ch.recv()); t.join(); } } fn main() { run(); println(7); }",
     "42\n7\n"
 );
 #[test]
@@ -510,12 +510,12 @@ runs!(
 
 runs!(
     deferred_spawn_captures_arguments_before_publication,
-    "fn arg() -> i64 { println(1); yield(); return 42; } fn child(ch: Channel<i64>, value: i64) { ch.send(value); } fn run(ch: Channel<i64>) { defer spawn child(ch, arg()); println(2); } fn main() { let ch = Channel<i64>::new(); run(ch); println(ch.recv()); }",
+    "class Signals { pub static channel:Channel<i64>=Channel<i64>::new(); } fn arg() -> i64 { println(1); yield(); return 42; } fn child(value: i64) { Signals::channel.send(value); } fn run() { defer spawn child(arg()); println(2); } fn main() { run(); println(Signals::channel.recv()); }",
     "1\n2\n42\n"
 );
 runs!(
     normal_cleanup_select_waits_on_explicit_child,
-    "fn child(ch: Channel<i64>) { ch.send(42); } fn run() { let ch = Channel<i64>::new(); let t = spawn child(ch); defer { select { let value = ch.recv() => { println(value); } } t.join(); } } fn main() { run(); println(7); }",
+    "fn child(ch: &mut Channel<i64>) { ch.send(42); } fn run() { let ch = Channel<i64>::new(); let t = (match ch { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; child(&mut local_channel0) })() }); defer { select { let value = ch.recv() => { println(value); } } t.join(); } } fn main() { run(); println(7); }",
     "42\n7\n"
 );
 #[test]
@@ -529,7 +529,7 @@ fn unrecovered_panic_cleanup_rejects_language_waits() {
         "select { let value = channel.recv() => { println(value); } }",
     ] {
         let source = format!(
-            "fn wait() {{ yield(); }} fn child(channel: Channel<i64>) {{ channel.recv(); }} fn bad() {{ let channel = Channel<i64>::new(); let task = spawn child(channel); defer {{ {operation} println(99); }} panic(\"stop\"); }} fn main() {{ bad(); }}"
+            "fn wait() {{ yield(); }} fn child(channel: &mut Channel<i64>) {{ channel.recv(); }} fn bad() {{ let channel = Channel<i64>::new(); let task = (match channel {{ captured_argument0 => spawn (|| {{ let mut local_channel0=captured_argument0; child(&mut local_channel0) }})() }}); defer {{ {operation} println(99); }} panic(\"stop\"); }} fn main() {{ bad(); }}"
         );
         let (out, ok, timed_out) = support::compile_and_run_with_env_timeout(
             &source,
@@ -575,7 +575,7 @@ fn recovered_cleanup_parks_for_join_channel_and_select() {
         for (setup, operation) in [
             ("", "println(channel.recv());"),
             (
-                "let child = spawn receive(channel);",
+                "let captured_channel=channel;let child=spawn (||{let mut local_channel=captured_channel;receive(&mut local_channel)})();",
                 "println(child.join());",
             ),
             (
@@ -585,8 +585,8 @@ fn recovered_cleanup_parks_for_join_channel_and_select() {
         ] {
             let source = format!(
                 r#"
-fn receive(channel: Channel<i64>) -> i64 {{ return channel.recv(); }}
-fn run(channel: Channel<i64>, identity: Channel<i64>, n:i64) {{
+fn receive(channel: &mut Channel<i64>) -> i64 {{ return channel.recv(); }}
+fn run(channel: &mut Channel<i64>, identity: &mut Channel<i64>, n:i64) {{
     let kept = "kept:" + n.to_string();
     {setup}
     identity.send(test_current_task());
@@ -604,7 +604,7 @@ fn run(channel: Channel<i64>, identity: Channel<i64>, n:i64) {{
 fn main() {{
     let channel = Channel<i64>::new();
     let identity = Channel<i64>::new();
-    let task = spawn run(channel, identity, 42);
+    let task = (match channel {{ captured_argument0 => match identity {{ captured_argument1 => match 42 {{ captured_argument2 => spawn (|| {{ let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; run(&mut local_channel0, &mut local_channel1, captured_argument2) }})() }} }} }});
     let id = identity.recv();
     while !test_task_parked(id) {{ yield(); }}
     channel.send(7);
@@ -705,7 +705,7 @@ fn imported_closure_capability_uses_its_source_body() {
 #[test]
 fn recursive_continuations_remain_cancellable_without_reaching_a_wait() {
     let (out, ok, timed_out) = support::compile_and_run_with_env_timeout(
-        "fn descend(n: i64, ready: Channel<i64>) { if n == 8 { ready.send(1); } descend(n + 1, ready); } fn worker(ready: Channel<i64>) { defer println(7); descend(0, ready); } fn main() { let ready = Channel<i64>::new(); let task = spawn worker(ready); ready.recv(); task.cancel(); task.join_result(); println(task.is_cancelled()); }",
+        "fn descend(n: i64, ready: &mut Channel<i64>) { if n == 8 { ready.send(1); } (match n + 1 { captured_argument0 => match ready { captured_argument1 => (|| { let mut local_channel1=captured_argument1; descend(captured_argument0, &mut local_channel1) })() } }); } fn worker(ready: &mut Channel<i64>) { defer println(7); (match 0 { captured_argument0 => match ready { captured_argument1 => (|| { let mut local_channel1=captured_argument1; descend(captured_argument0, &mut local_channel1) })() } }); } fn main() { let ready = Channel<i64>::new(); let task = (match ready { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; worker(&mut local_channel0) })() }); ready.recv(); task.cancel(); task.join_result(); println(task.is_cancelled()); }",
         &[("WILLOW_WORKERS", "1"), ("WILLOW_TASK_BUDGET", "1")],
         std::time::Duration::from_secs(15),
     );
@@ -1041,7 +1041,7 @@ fn scalar_prefix_dispatch_correctness_matrix() {
         ("native main", "fn main(){ println(apply(inc,1)); }", "2\n"),
         (
             "channel function value",
-            "fn main(){ let c=Channel<fn(i64)->i64>::with_capacity(1); c.send(slow); let f=c.recv(); println(apply(f,-1)); }",
+            "fn call_owned(f:&mut fn(i64)->i64,x:i64)->i64{f(x)} fn main(){ let c=Channel<fn(i64)->i64>::with_capacity(1); c.send(slow); let mut f:fn(i64)->i64=c.recv(); println(call_owned(&mut f,-1)); }",
             "0\n",
         ),
         (
@@ -1056,7 +1056,7 @@ fn scalar_prefix_dispatch_correctness_matrix() {
         ),
         (
             "channel wait",
-            "fn read(c:Channel<i64>)->i64 { c.recv() } fn call(f:fn(Channel<i64>)->i64,c:Channel<i64>)->i64 { f(c) } fn send(c:Channel<i64>){ c.send(7); } fn main(){ let c=Channel<i64>::new(); let t=spawn send(c); println(call(read,c)); t.join(); }",
+            "fn read(c:&mut Channel<i64>)->i64 { c.recv() } fn call(f:fn(&mut Channel<i64>)->i64,c:&mut Channel<i64>)->i64 { f(&mut c) } fn send(c:&mut Channel<i64>){ c.send(7); } fn main(){ let c=Channel<i64>::new(); let t=(match c { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; send(&mut local_channel0) })() }); let mut input=c;println(call(read,&mut input)); t.join(); }",
             "7\n",
         ),
         (
@@ -1066,6 +1066,13 @@ fn scalar_prefix_dispatch_correctness_matrix() {
         ),
     ];
     for (name, body, expected) in cases {
+        // Only include the callback helper in cases that supply its targets;
+        // an unresolved by-value callback must not promise read-only effects.
+        let common = if body.contains("apply(") {
+            common.to_owned()
+        } else {
+            common.replace("fn apply(f:fn(i64)->i64,x:i64)->i64 { f(x) }", "")
+        };
         let source = format!("{common} {body}");
         for release in [false, true] {
             let (out, ok) = if release {

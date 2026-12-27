@@ -1131,6 +1131,7 @@ impl TypeChecker {
             methods.insert(
                 m.name.clone(),
                 InterfaceMethodInfo {
+                    receiver_mutable: m.receiver_mutable,
                     effect_contracts: m.effect_contracts.clone(),
                     name: m.name.clone(),
                     type_params: m.type_params.clone(),

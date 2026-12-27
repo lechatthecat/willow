@@ -1,20 +1,20 @@
 // A statically selected non-waiting branch is safe inside a critical section.
-fn receive_if(channel: Channel<i64>, wait: bool) -> i64 {
+fn receive_if(channel: &mut Channel<i64>, wait: bool) -> i64 {
     if wait {
         return channel.recv();
     }
     return 7;
 }
 
-fn forward(channel: Channel<i64>, wait: bool) -> i64 {
-    return receive_if(channel, wait);
+fn forward(channel: &mut Channel<i64>, wait: bool) -> i64 {
+    return receive_if(&mut channel, wait);
 }
 
 fn main() {
-    let channel = Channel<i64>::new();
+    let mut channel = Channel<i64>::new();
     let mutex = Mutex::new(0);
     lock mutex as mut value {
-        value = forward(channel, false);
+        value = forward(&mut channel, false);
     }
     lock mutex as value {
         println(value);

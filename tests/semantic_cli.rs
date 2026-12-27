@@ -759,10 +759,10 @@ fn imported_interface_effects_use_completed_implementation_summaries() {
             ("import pairing::Pairing as Contract;", "Contract"),
         ] {
             let f = Fixture::new();
-            fs::write(f.0.join("src/pairing.wi"), format!("pub interface Pairing {{ fn pairings(self); }} pub class Lottery implements Pairing {{ pub channel: Channel<i64>; pub cell: BlockingCell<i64>; pub fn pairings(self) {{ {body} }} }} fn helper() {{ let n = 1; }}")).unwrap();
+            fs::write(f.0.join("src/pairing.wi"), format!("pub interface Pairing {{ fn pairings(&mut self); }} pub class Lottery implements Pairing {{ pub channel: Channel<i64>; pub cell: BlockingCell<i64>; pub fn pairings(&mut self) {{ {body} }} }} fn helper() {{ let n = 1; }}")).unwrap();
             fs::write(
                 f.0.join("src/main.wi"),
-                format!("{import} fn round(p: {ty}) {{ p.pairings(); }} fn main() {{}}"),
+                format!("{import} fn round(p: &mut {ty}) {{ p.pairings(); }} fn main() {{}}"),
             )
             .unwrap();
             let result = f.json(&["effects", "main::round"], 0);
@@ -823,8 +823,8 @@ fn imported_interface_lock_checks_allow_pure_and_reject_waiting_bodies() {
         } else {
             "let value = 1;"
         };
-        fs::write(f.0.join("src/pairing.wi"), format!("pub interface Pairing extends Send {{ fn pairings(self); }} pub class Lottery implements Pairing {{ pub channel: Channel<i64>; pub fn pairings(self) {{ {body} }} }}")).unwrap();
-        fs::write(f.0.join("src/main.wi"), "import pairing; fn invoke(p: pairing::Pairing) { p.pairings(); } fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); let p = new pairing::Lottery(ch); lock m as n { invoke(p); } }").unwrap();
+        fs::write(f.0.join("src/pairing.wi"), format!("pub interface Pairing extends Send {{ fn pairings(&mut self); }} pub class Lottery implements Pairing {{ pub channel: Channel<i64>; pub fn pairings(&mut self) {{ {body} }} }}")).unwrap();
+        fs::write(f.0.join("src/main.wi"), "import pairing; fn invoke(p: &mut pairing::Pairing) { p.pairings(); } fn main() { let m = Mutex::new(0); let mut ch: Channel<i64> = Channel::new(); let mut p: pairing::Pairing = new pairing::Lottery(ch); lock m as n { invoke(&mut p); } }").unwrap();
         let output = f.run(&["check", "."]);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.success(), !waiting, "{stderr}");
@@ -842,10 +842,10 @@ fn imported_interface_defaults_and_overrides_keep_the_selected_wait_effect() {
     ] {
         let f = Fixture::new();
         let method = override_body.map_or_else(String::new, |body| {
-            format!("pub fn pairings(self, ch: Channel<i64>) {{ {body} }}")
+            format!("pub fn pairings(&mut self, ch: &mut Channel<i64>) {{ {body} }}")
         });
-        fs::write(f.0.join("src/pairing.wi"), format!("pub interface Pairing extends Send {{ fn pairings(self, ch: Channel<i64>) {{ {default} }} }} pub class Lottery implements Pairing {{ {method} }}")).unwrap();
-        fs::write(f.0.join("src/main.wi"), "import pairing; fn invoke(p: pairing::Pairing, ch: Channel<i64>) { p.pairings(ch); } fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); let p = new pairing::Lottery(); lock m as n { invoke(p, ch); } }").unwrap();
+        fs::write(f.0.join("src/pairing.wi"), format!("pub interface Pairing extends Send {{ fn pairings(&mut self, ch: &mut Channel<i64>) {{ {default} }} }} pub class Lottery implements Pairing {{ {method} }}")).unwrap();
+        fs::write(f.0.join("src/main.wi"), "import pairing; fn invoke(p: &mut pairing::Pairing, ch: &mut Channel<i64>) { p.pairings(&mut ch); } fn main() { let m = Mutex::new(0); let mut ch: Channel<i64> = Channel::new(); let mut p: pairing::Pairing = new pairing::Lottery(); lock m as n { invoke(&mut p, &mut ch); } }").unwrap();
         let output = f.run(&["check", "."]);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.success(), !waiting, "{stderr}");
@@ -1026,15 +1026,15 @@ fn default_method_effects_cover_twenty_body_and_call_perspectives() {
     ] {
         let f = Fixture::new();
         fs::write(f.0.join("src/main.wi"), format!(
-            "interface Shape {{ fn probe(self, ch: Channel<i64>, f: fn() -> bool) -> bool {{ {body} }} }}\n\
+            "interface Shape {{ fn probe(&mut self, ch: &mut Channel<i64>, f: &mut fn() -> bool) -> bool {{ {body} }} }}\n\
              open class Base implements Shape {{}}\n\
              open class Middle extends Base {{}}\n\
              class Child extends Middle {{}}\n\
              class Other implements Shape {{}}\n\
-             fn through_interface(s: Shape, ch: Channel<i64>, f: fn() -> bool) -> bool {{ return s.probe(ch, f); }}\n\
-             fn through_concrete(s: Other, ch: Channel<i64>, f: fn() -> bool) -> bool {{ return s.probe(ch, f); }}\n\
-             fn deep(s: Child, ch: Channel<i64>, f: fn() -> bool) -> bool {{ return s.probe(ch, f); }}\n\
-             fn relay(s: Child, ch: Channel<i64>, f: fn() -> bool) -> bool {{ return deep(s, ch, f); }}\n\
+             fn through_interface(s: &mut Shape, ch: &mut Channel<i64>, f: &mut fn() -> bool) -> bool {{ return s.probe(&mut ch, &mut f); }}\n\
+             fn through_concrete(s: &mut Other, ch: &mut Channel<i64>, f: &mut fn() -> bool) -> bool {{ return s.probe(&mut ch, &mut f); }}\n\
+             fn deep(s: &mut Child, ch: &mut Channel<i64>, f: &mut fn() -> bool) -> bool {{ return s.probe(&mut ch, &mut f); }}\n\
+             fn relay(s: &mut Child, ch: &mut Channel<i64>, f: &mut fn() -> bool) -> bool {{ return deep(&mut s, &mut ch, &mut f); }}\n\
              fn main() {{}}\n"
         )).unwrap();
         let mut states = None;
@@ -4158,8 +4158,8 @@ fn effect_precision_select_callable_contexts() {
         &path,
         r#"
 fn enclosing() { || { select { sleep(0) => {} } }; }
-fn recv_case(ch: Channel<i64>) { select { let v = ch.recv() => {} } }
-fn send_case(ch: Channel<i64>) { select { ch.send(1) => {} } }
+fn recv_case(ch: &mut Channel<i64>) { select { let v = ch.recv() => {} } }
+fn send_case(ch: &mut Channel<i64>) { select { ch.send(1) => {} } }
 fn default_case() { select { default => {} } }
 class Selector {
     pub fn wait(self) { select { sleep(0) => {} } }
@@ -5838,7 +5838,7 @@ fn channel_effect_site_counts_scale_linearly() {
         let body = "ch.send(1); ch.recv();".repeat(n);
         fs::write(
             f.0.join("src/main.wi"),
-            format!("fn worker(ch: Channel<i64>) {{ {body} }}\nfn main() {{}}\n"),
+            format!("fn worker(ch: &mut Channel<i64>) {{ {body} }}\nfn main() {{}}\n"),
         )
         .unwrap();
         let value = f.json(&["effects", "main::worker", "--all", "--explain"], 0);
@@ -5873,11 +5873,11 @@ fn channel_effect_types_async_and_nonchannel_controls() {
     fs::write(
         f.0.join("src/main.wi"),
         r#"
-fn boolean(ch: Channel<bool>) { ch.send(true); let v = ch.recv(); }
-fn floating(ch: Channel<f64>) { ch.send(1.0); let v = ch.recv(); }
-fn pointer(ch: Channel<String>, v: String) { ch.send(v); let x = ch.recv(); }
-fn asynchronous(ch: Channel<i64>) { ch.send(1); let x = ch.recv_opt(); }
-fn closed(ch: Channel<i64>) { ch.close(); }
+fn boolean(ch: &mut Channel<bool>) { ch.send(true); let v = ch.recv(); }
+fn floating(ch: &mut Channel<f64>) { ch.send(1.0); let v = ch.recv(); }
+fn pointer(ch: &mut Channel<String>, v: String) { ch.send(v); let x = ch.recv(); }
+fn asynchronous(ch: &mut Channel<i64>) { ch.send(1); let x = ch.recv_opt(); }
+fn closed(ch: &mut Channel<i64>) { ch.close(); }
 class Custom { pub fn recv(self) -> i64 { return 1; } }
 fn custom(c: Custom) -> i64 { return c.recv(); }
 fn main() {}
@@ -5926,8 +5926,8 @@ fn main() {}
 #[test]
 fn channel_effect_imported_generic_sites_are_unique() {
     let f = Fixture::new();
-    fs::write(f.0.join("src/order.wi"), "module order;\npub fn exchange<T>(ch: Channel<i64>, tag: T) { ch.send(1); let x = ch.recv(); }\n").unwrap();
-    fs::write(f.0.join("src/main.wi"), "import order;\nfn main() { let a = Channel<i64>::new(); order::exchange(a, 1); order::exchange(a, true); }\n").unwrap();
+    fs::write(f.0.join("src/order.wi"), "module order;\npub fn exchange<T>(ch: &mut Channel<i64>, tag: T) { ch.send(1); let x = ch.recv(); }\n").unwrap();
+    fs::write(f.0.join("src/main.wi"), "import order;\nfn main() { let mut a = Channel<i64>::new(); order::exchange(&mut a, 1); order::exchange(&mut a, true); }\n").unwrap();
     let value = f.json(&["effects", "order::exchange", "--explain"], 0);
     let sites: Vec<_> = value["result"]["effect_evidence"]
         .as_array()
@@ -6843,7 +6843,7 @@ fn every_effect_evidence_line_has_a_status() {
     // allocation witness is listed on its own line.
     fs::write(
         f.0.join("src/main.wi"),
-        "module main;\nclass Box { pub n: i64; }\nfn make(k: i64) -> Box { return new Box(10 / k); }\nfn worker(out: Channel<Box>, k: i64) {\n    out.send(make(k));\n}\nfn main() { }\n",
+        "module main;\nclass Box { pub n: i64; }\nfn make(k: i64) -> Box { return new Box(10 / k); }\nfn worker(out: &mut Channel<Box>, k: i64) {\n    out.send(make(k));\n}\nfn main() { }\n",
     )
     .unwrap();
     let output = f.run(&["effects", "main::worker", "--verbose"]);
@@ -7684,8 +7684,8 @@ fn task_effect_evidence_keeps_local_sites_and_labels_task_boundaries() {
 #[test]
 fn task_effect_evidence_imports_generics_methods_and_sync_relays() {
     let f = Fixture::new();
-    fs::write(f.0.join("src/order.wi"), "module order;\npub fn send(ch: Channel<i64>) { ch.send(1); ch.send(2); }\npub fn worker<T>(ch: Channel<i64>, tag: T) -> Task<()> { return spawn send(ch); }\npub class Worker { pub fn run(self, ch: Channel<i64>) { ch.send(3); } }\n").unwrap();
-    fs::write(f.0.join("src/main.wi"), "import order;\nfn sync_send(ch: Channel<i64>) { ch.send(4); }\nfn nested(ch: Channel<i64>) { sync_send(ch); }\nfn relay(ch: Channel<i64>) { spawn nested(ch); }\nfn generic(ch: Channel<i64>) { let a = order::worker(ch, 1); let b = order::worker(ch, true); a.join(); b.join(); }\nfn method(w: order::Worker, ch: Channel<i64>) { let task = spawn w.run(ch); task.join(); }\nfn direct(ch: Channel<i64>) { sync_send(ch); }\nfn hop(ch: Channel<i64>) { direct(ch); }\nfn mixed(ch: Channel<i64>) { spawn nested(ch); hop(ch); }\nfn main() {}\n").unwrap();
+    fs::write(f.0.join("src/order.wi"), "module order;\nclass Shared { pub static channel:Channel<i64>=Channel<i64>::new(); } pub fn send(ch: i64) { Shared::channel.send(1); Shared::channel.send(2); }\npub fn worker<T>(ch: i64, tag: T) -> Task<()> { return spawn send(ch); }\npub class Worker { pub fn run(self, ch: i64) { Shared::channel.send(3); } }\n").unwrap();
+    fs::write(f.0.join("src/main.wi"), "import order;\nclass Shared { pub static channel:Channel<i64>=Channel<i64>::new(); } fn sync_send(ch: i64) { Shared::channel.send(4); }\nfn nested(ch: i64) { sync_send(ch); }\nfn relay(ch: i64) { spawn nested(ch); }\nfn generic(ch: i64) { let a = order::worker(ch, 1); let b = order::worker(ch, true); a.join(); b.join(); }\nfn method(w: order::Worker, ch: i64) { let task = spawn w.run(ch); task.join(); }\nfn direct(ch: i64) { sync_send(ch); }\nfn hop(ch: i64) { direct(ch); }\nfn mixed(ch: i64) { spawn nested(ch); hop(ch); }\nfn main() {}\n").unwrap();
     for (name, expected, task) in [
         ("generic", 2, true),
         ("method", 1, true),
@@ -7745,34 +7745,34 @@ fn task_effect_dispatch_candidates_use_explicit_boundary_and_call_location() {
             for spawned in [false, true] {
                 let f = Fixture::new();
                 let contract = if interface {
-                    "interface Reading extends Sync { fn read(self, ch: Channel<i64>) -> void; }"
+                    "interface Reading extends Sync { fn read(self, ch: i64) -> void; }"
                 } else {
-                    "open class Reading { pub open fn read(self, ch: Channel<i64>) -> void { ch.send(10); } }"
+                    "open class Reading { pub open fn read(self, ch: i64) -> void { Shared::channel.send(10); } }"
                 };
                 let sync = if interface {
-                    "class SyncReader implements Reading { pub fn read(self, ch: Channel<i64>) -> void { ch.send(10); } }"
+                    "class SyncReader implements Reading { pub fn read(self, ch: i64) -> void { Shared::channel.send(10); } }"
                 } else {
                     ""
                 };
                 let asynchronous = match (interface, inherited) {
                     (true, false) => {
-                        "class AsyncReader implements Reading { pub fn read(self, ch: Channel<i64>) { ch.send(20); } }"
+                        "class AsyncReader implements Reading { pub fn read(self, ch: i64) { Shared::channel.send(20); } }"
                     }
                     (true, true) => {
-                        "open class Parent { pub fn read(self, ch: Channel<i64>) { ch.send(20); } }\nclass AsyncReader extends Parent implements Reading {}"
+                        "open class Parent { pub fn read(self, ch: i64) { Shared::channel.send(20); } }\nclass AsyncReader extends Parent implements Reading {}"
                     }
                     (false, false) => {
-                        "class AsyncReader extends Reading { pub override fn read(self, ch: Channel<i64>) { ch.send(20); } }"
+                        "class AsyncReader extends Reading { pub override fn read(self, ch: i64) { Shared::channel.send(20); } }"
                     }
                     (false, true) => {
-                        "open class Parent extends Reading { pub override fn read(self, ch: Channel<i64>) { ch.send(20); } }\nclass AsyncReader extends Parent {}"
+                        "open class Parent extends Reading { pub override fn read(self, ch: i64) { Shared::channel.send(20); } }\nclass AsyncReader extends Parent {}"
                     }
                 };
                 let boundary = if spawned { "spawn " } else { "" };
                 let result = if spawned { "Task<()>" } else { "void" };
                 let returning = if spawned { "return " } else { "" };
                 let source = format!(
-                    "fn done() {{}}\n{contract}\n{sync}\n{asynchronous}\nfn invoke(r: Reading, ch: Channel<i64>) -> {result} {{ {returning}{boundary}r.read(ch); }}\nfn main() {{}}\n"
+                    "class Shared {{ pub static channel:Channel<i64>=Channel<i64>::new(); }} fn done() {{}}\n{contract}\n{sync}\n{asynchronous}\nfn invoke(r: &mut Reading, ch: i64) -> {result} {{ {returning}{boundary}r.read(ch); }}\nfn main() {{}}\n"
                 );
                 fs::write(f.0.join("src/main.wi"), &source).unwrap();
                 let line = |needle| {
@@ -7801,7 +7801,7 @@ fn task_effect_dispatch_candidates_use_explicit_boundary_and_call_location() {
                     2,
                     "interface={interface} inherited={inherited}: {value}"
                 );
-                for needle in ["ch.send(10)", "ch.send(20)"] {
+                for needle in ["Shared::channel.send(10)", "Shared::channel.send(20)"] {
                     let site = sites
                         .iter()
                         .find(|site| site["witness"]["cause"]["location"]["line"] == line(needle))
@@ -7843,24 +7843,24 @@ fn task_effect_dispatch_imported_and_keyed_contracts_keep_call_site() {
             let f = Fixture::new();
             let (contract, ty, sync, asynchronous, noise) = match kind {
                 "interface" => (
-                    "pub interface Reading extends Sync { fn read(self, ch: Channel<i64>) -> void; }",
+                    "pub interface Reading extends Sync { fn read(self, ch: i64) -> void; }",
                     "Reading",
-                    "class SyncReader implements order::Reading { pub fn read(self, ch: Channel<i64>) -> void { ch.send(10); } }",
-                    "class AsyncReader implements order::Reading { pub fn read(self, ch: Channel<i64>) { ch.send(20); } }",
+                    "class SyncReader implements order::Reading { pub fn read(self, ch: i64) -> void { Shared::channel.send(10); } }",
+                    "class AsyncReader implements order::Reading { pub fn read(self, ch: i64) { Shared::channel.send(20); } }",
                     "",
                 ),
                 "generic" => (
-                    "pub interface Reading<T> extends Sync { fn read(self, ch: Channel<i64>) -> void; }",
+                    "pub interface Reading<T> extends Sync { fn read(self, ch: i64) -> void; }",
                     "Reading<i64>",
-                    "class SyncReader implements order::Reading<i64> { pub fn read(self, ch: Channel<i64>) -> void { ch.send(10); } }",
-                    "class AsyncReader implements order::Reading<i64> { pub fn read(self, ch: Channel<i64>) { ch.send(20); } }",
+                    "class SyncReader implements order::Reading<i64> { pub fn read(self, ch: i64) -> void { Shared::channel.send(10); } }",
+                    "class AsyncReader implements order::Reading<i64> { pub fn read(self, ch: i64) { Shared::channel.send(20); } }",
                     "",
                 ),
                 _ => (
-                    "pub open class Reading { pub open fn read(self, ch: Channel<i64>) -> void { ch.send(10); } }",
+                    "pub open class Reading { pub open fn read(self, ch: i64) -> void { Shared::channel.send(10); } }",
                     "Reading",
                     "",
-                    "class AsyncReader extends order::Reading { pub override fn read(self, ch: Channel<i64>) { ch.send(20); } }",
+                    "class AsyncReader extends order::Reading { pub override fn read(self, ch: i64) { Shared::channel.send(20); } }",
                     "",
                 ),
             };
@@ -7868,13 +7868,13 @@ fn task_effect_dispatch_imported_and_keyed_contracts_keep_call_site() {
             let result = if spawned_boundary { "Task<()>" } else { "void" };
             let returning = if spawned_boundary { "return " } else { "" };
             let api = format!(
-                "module order;\n{contract}\npub fn invoke(r: {ty}, ch: Channel<i64>) -> {result} {{ {returning}{boundary}r.read(ch); }}\nfn done() {{}}\n"
+                "module order;\nclass Shared {{ pub static channel:Channel<i64>=Channel<i64>::new(); }} {contract}\npub fn invoke(r: &mut {ty}, ch: i64) -> {result} {{ {returning}{boundary}r.read(ch); }}\nfn done() {{}}\n"
             );
             fs::write(f.0.join("src/order.wi"), &api).unwrap();
             fs::write(
             f.0.join("src/main.wi"),
             format!(
-                "import order;\nfn done() {{}}\n{sync}\n{asynchronous}\n{noise}\nfn main() {{}}\n"
+                "import order;\nclass Shared {{ pub static channel:Channel<i64>=Channel<i64>::new(); }} fn done() {{}}\n{sync}\n{asynchronous}\n{noise}\nfn main() {{}}\n"
             ),
         )
         .unwrap();

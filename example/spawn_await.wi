@@ -11,7 +11,7 @@ fn add(a: i64, b: i64) -> i64 {
     return a + b;
 }
 
-fn report(done: Channel<String>) {
+fn report(done: &mut Channel<String>) {
     done.send("detached task finished");
 }
 
@@ -35,6 +35,6 @@ fn main() {
     // `spawn f(args);` as a statement detaches the task on purpose; this
     // one reports back through a channel instead of a handle.
     let done = Channel<String>::new();
-    spawn report(done);
+    spawn (|| { let mut output=done; report(&mut output); })();
     println(done.recv());
 }

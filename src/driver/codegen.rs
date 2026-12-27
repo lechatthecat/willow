@@ -414,6 +414,7 @@ impl ForeignBatch {
                 defaults.insert(
                     body.id,
                     parser::ast::MethodDecl {
+                        receiver_mutable: method.receiver_mutable,
                         effect_contracts: method.effect_contracts.clone(),
                         array_body_optimization: crate::parser::ast::ArrayBodyOptimization::None,
                         constraint: None,

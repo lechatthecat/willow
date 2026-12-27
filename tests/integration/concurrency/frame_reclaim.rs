@@ -252,11 +252,11 @@ fn m2_int_reclamation_failure_outputs_process_local_lifecycle_fields() {
 #[test]
 fn m2_int_cancelled_channel_send_recv_release_frames_within_gc_bound() {
     let source = r#"
-fn receive(channel: Channel<i64>, entered: Channel<i64>) {
+fn receive(channel: &mut Channel<i64>, entered: &mut Channel<i64>) {
     entered.send(test_current_task());
     channel.recv();
 }
-fn send(channel: Channel<i64>, entered: Channel<i64>) {
+fn send(channel: &mut Channel<i64>, entered: &mut Channel<i64>) {
     entered.send(test_current_task());
     channel.send(2);
 }
@@ -265,8 +265,8 @@ fn pair() {
     let full = Channel<i64>::with_capacity(1);
     full.send(1);
     let entered = Channel<i64>::new();
-    let receiver = spawn receive(empty, entered);
-    let sender = spawn send(full, entered);
+    let receiver = spawn (|| { let mut local_channel0 = empty; let mut local_channel1 = entered; receive(&mut local_channel0, &mut local_channel1) })();
+    let sender = spawn (|| { let mut local_channel0 = full; let mut local_channel1 = entered; send(&mut local_channel0, &mut local_channel1) })();
     let first = entered.recv();
     let second = entered.recv();
     while !test_task_parked(first) || !test_task_parked(second) { yield(); }

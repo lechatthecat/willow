@@ -129,8 +129,8 @@ fn prm_regression_004_recovered_defer_parks_on_a_channel_wait() {
     for workers in ["1", "4"] {
         let (out, ok) = compile_and_run_with_test_sync(
             r#"
-fn receive(channel: Channel<i64>) { println(channel.recv()); }
-fn recovering(channel: Channel<i64>, identity: Channel<i64>) {
+fn receive(channel: &mut Channel<i64>) { println(channel.recv()); }
+fn recovering(channel: &mut Channel<i64>, identity: &mut Channel<i64>) {
     identity.send(test_current_task());
     if true {
         defer {
@@ -138,7 +138,7 @@ fn recovering(channel: Channel<i64>, identity: Channel<i64>) {
                 Some(_) => println("recovered"),
                 None => println("none")
             }
-            receive(channel);
+            (match channel { captured_argument0 => (|| { let mut local_channel0=captured_argument0; receive(&mut local_channel0) })() });
         }
         panic("boom");
     }
@@ -147,7 +147,7 @@ fn recovering(channel: Channel<i64>, identity: Channel<i64>) {
 fn main() {
     let channel = Channel<i64>::new();
     let identity = Channel<i64>::new();
-    let task = spawn recovering(channel, identity);
+    let task = spawn (|| { let mut local_channel0 = channel; let mut local_channel1 = identity; recovering(&mut local_channel0, &mut local_channel1) })();
     let id = identity.recv();
     while !test_task_parked(id) { yield(); }
     channel.send(7);
@@ -167,16 +167,16 @@ fn main() {
 fn prm_regression_005_cancellation_cleanup_parks_on_a_channel_wait() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
         r#"
-fn receive(channel: Channel<i64>) { println(channel.recv()); }
-fn waiting(ready: Channel<i64>, channel: Channel<i64>) {
-    defer receive(channel);
+fn receive(channel: &mut Channel<i64>) { println(channel.recv()); }
+fn waiting(ready: &mut Channel<i64>, channel: &mut Channel<i64>) {
+    defer (match channel { captured_argument0 => (|| { let mut local_channel0=captured_argument0; receive(&mut local_channel0) })() });
     ready.send(1);
     let gate = Channel<i64>::new(); gate.recv();
 }
 fn main() {
     let ready = Channel<i64>::new();
     let channel = Channel<i64>::new();
-    let task = spawn waiting(ready, channel);
+    let task = spawn (|| { let mut local_channel0 = ready; let mut local_channel1 = channel; waiting(&mut local_channel0, &mut local_channel1) })();
     ready.recv();
     task.cancel();
     channel.send(9);
@@ -686,7 +686,7 @@ match task_{offset}.join_result() {{
 #[test]
 fn prm_matrix_161_170_cancellation_cleanup_observes_none() {
     let source = r#"
-fn cancel_none(tag: i64, ready: Channel<i64>, gate: Channel<i64>) {
+fn cancel_none(tag: i64, ready: &mut Channel<i64>, gate: &mut Channel<i64>) {
     defer match recover() {
         Some(_) => println("prm-" + tag.to_string() + ":some"),
         None => println("prm-" + tag.to_string() + ":none")
@@ -698,43 +698,43 @@ fn cancel_none(tag: i64, ready: Channel<i64>, gate: Channel<i64>) {
 fn main() {
     let ready = Channel<i64>::new();
     let gate = Channel<i64>::new();
-    let task_0 = spawn cancel_none(161, ready, gate);
+    let task_0 = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; cancel_none(161, &mut local_channel1, &mut local_channel2) })();
     ready.recv();
     task_0.cancel();
     match task_0.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_1 = spawn cancel_none(162, ready, gate);
+    let task_1 = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; cancel_none(162, &mut local_channel1, &mut local_channel2) })();
     ready.recv();
     task_1.cancel();
     match task_1.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_2 = spawn cancel_none(163, ready, gate);
+    let task_2 = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; cancel_none(163, &mut local_channel1, &mut local_channel2) })();
     ready.recv();
     task_2.cancel();
     match task_2.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_3 = spawn cancel_none(164, ready, gate);
+    let task_3 = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; cancel_none(164, &mut local_channel1, &mut local_channel2) })();
     ready.recv();
     task_3.cancel();
     match task_3.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_4 = spawn cancel_none(165, ready, gate);
+    let task_4 = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; cancel_none(165, &mut local_channel1, &mut local_channel2) })();
     ready.recv();
     task_4.cancel();
     match task_4.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_5 = spawn cancel_none(166, ready, gate);
+    let task_5 = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; cancel_none(166, &mut local_channel1, &mut local_channel2) })();
     ready.recv();
     task_5.cancel();
     match task_5.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_6 = spawn cancel_none(167, ready, gate);
+    let task_6 = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; cancel_none(167, &mut local_channel1, &mut local_channel2) })();
     ready.recv();
     task_6.cancel();
     match task_6.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_7 = spawn cancel_none(168, ready, gate);
+    let task_7 = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; cancel_none(168, &mut local_channel1, &mut local_channel2) })();
     ready.recv();
     task_7.cancel();
     match task_7.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_8 = spawn cancel_none(169, ready, gate);
+    let task_8 = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; cancel_none(169, &mut local_channel1, &mut local_channel2) })();
     ready.recv();
     task_8.cancel();
     match task_8.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
-    let task_9 = spawn cancel_none(170, ready, gate);
+    let task_9 = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; cancel_none(170, &mut local_channel1, &mut local_channel2) })();
     ready.recv();
     task_9.cancel();
     match task_9.join_result() { Ok(_) => {}, Err(Cancelled) => {} }
@@ -749,7 +749,7 @@ fn main() {
 #[test]
 fn prm_matrix_171_180_cancellation_cleanup_panic_recovery() {
     let source = r#"
-fn cancel_panic(tag: i64, ready: Channel<i64>) {
+fn cancel_panic(tag: i64, ready: &mut Channel<i64>) {
     defer match recover() {
         Some(info) => println("prm-" + tag.to_string() + ":" + info.message),
         None => println("prm-" + tag.to_string() + ":none")
@@ -761,7 +761,7 @@ fn cancel_panic(tag: i64, ready: Channel<i64>) {
 
 fn run_case(tag: i64) {
     let ready = Channel<i64>::new();
-    let task = spawn cancel_panic(tag, ready);
+    let task = (match tag { captured_argument0 => match ready { captured_argument1 => spawn (|| { let mut local_channel1=captured_argument1; cancel_panic(captured_argument0, &mut local_channel1) })() } });
     ready.recv();
     task.cancel();
     match task.join_result() { Ok(_) => panic("cleanup task completed without cancellation"), Err(Cancelled) => {} }
@@ -880,7 +880,7 @@ fn main() {
 #[test]
 fn prm_matrix_201_210_channel_progress_after_producer_recovery() {
     let mut source = r#"
-fn producer(channel: Channel<i64>, value: i64) {
+fn producer(channel: &mut Channel<i64>, value: i64) {
     if true {
         defer match recover() { Some(_) => {}, None => {} }
         panic("producer-fault");
@@ -897,7 +897,7 @@ fn main() {
         source.push_str(&format!(
             r#"
 let channel_{offset} = Channel<i64>::with_capacity(1);
-let task_{offset} = spawn producer(channel_{offset}, {id});
+let task_{offset} = spawn (|| {{ let mut local = channel_{offset}; producer(&mut local, {id}) }})();
 println(channel_{offset}.recv());
 task_{offset}.join();
 "#,

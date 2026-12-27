@@ -1,11 +1,11 @@
 import std::tasks::Results;
 
 fn value(id: i64) -> i64 { return id; }
-fn gated(gate: Channel<i64>) -> i64 { gate.recv(); return 1; }
+fn gated(gate: &mut Channel<i64>) -> i64 { gate.recv(); return 1; }
 
 fn main() {
-    Results<i64>::group(|results: Results<i64>| {
-        for id in 1..501 { results.add(spawn value(id)); }
+    let mut collect: fn(&mut Results<i64>) = |results: &mut Results<i64>| {
+        for id in 1..501 { let mut registered_task_1 = spawn value(id);  results.add(&mut registered_task_1); }
         let mut total = 0;
         while let Some(result) = results.next() {
             match result {
@@ -14,14 +14,15 @@ fn main() {
             }
         }
         println(total); // 125250
-    });
+    };
+    Results<i64>::group(&mut collect);
 
     // The first task cannot finish until the second result has been collected.
     // No timing assumption or total order among simultaneous finishes is used.
     let gate = Channel<i64>::new();
-    Results<i64>::group(|results: Results<i64>| {
-        results.add(spawn gated(gate));
-        results.add(spawn value(2));
+    let mut ordered: fn(&mut Results<i64>) = |results: &mut Results<i64>| { let mut registered_task_2 = spawn (|| { let mut input=gate; gated(&mut input) })();
+        results.add(&mut registered_task_2); let mut registered_task_3 = spawn value(2);
+        results.add(&mut registered_task_3);
         match results.next() {
             Some(Ok(number)) => println(number), // 2
             _ => panic("missing later completion"),
@@ -32,5 +33,6 @@ fn main() {
             _ => panic("missing first completion"),
         }
         if results.next().is_some() { panic("duplicate result"); }
-    });
+    };
+    Results<i64>::group(&mut ordered);
 }

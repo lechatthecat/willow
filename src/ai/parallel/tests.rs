@@ -564,7 +564,7 @@ fn parallel_query_unknown_memory_is_never_empty_complete() {
             .iter()
             .any(|group| group.rewrite_safety == Proof::Proven)
     );
-    let r = Fixture::new("class Cell {pub x:i64;} fn write(c:Cell){c.x=1;} fn read(c:Cell)->i64{return c.x;} fn test(c:Cell,d:Cell){let a=read(c);let b=read(d);} fn main(){}").report("test");
+    let r = Fixture::new("interface Cell {fn get(self)->i64;} fn read(c:Cell)->i64{return c.get();} fn test(c:Cell,d:Cell){let a=read(c);let b=read(d);} fn main(){}").report("test");
     assert!(!r.coverage.complete, "{r:#?}");
     assert!(groups(&r).is_empty());
     assert!(r.segments.iter().any(|s| matches!(s, Segment::Barrier { operation, .. } if !operation.footprint.complete && operation.footprint.retention == Proof::Unknown)));
@@ -1196,11 +1196,11 @@ fn extended_limits_are_not_safety_evidence() {
 fn extended_assignment_receiver_identity_precedes_value_rebinding() {
     for (source, indexed) in [
         (
-            "class Cell{pub value:i64;} fn replace(slot:&mut Cell,other:Cell)->i64{slot=other;return 7;} fn subject(){let mut current=new Cell(1);let other=new Cell(2);current.value=replace(&mut current,other);}fn main(){}",
+            "class Cell{pub value:i64;} fn replace(slot:&mut Cell,other:&mut Cell)->i64{slot=other;return 7;} fn subject(){let mut current=new Cell(1);let mut other=new Cell(2);current.value=replace(&mut current,&mut other);}fn main(){}",
             false,
         ),
         (
-            "import std::collections::Array; fn replace(slot:&mut Array<i64>,other:Array<i64>)->i64{slot=other;return 7;} fn subject(){let mut current:Array<i64>=[1,2];let other:Array<i64>=[3,4];current[0]=replace(&mut current,other);}fn main(){}",
+            "import std::collections::Array; fn replace(slot:&mut Array<i64>,other:&mut Array<i64>)->i64{slot=other;return 7;} fn subject(){let mut current:Array<i64>=[1,2];let mut other:Array<i64>=[3,4];current[0]=replace(&mut current,&mut other);}fn main(){}",
             true,
         ),
     ] {
@@ -1247,15 +1247,19 @@ fn extended_assignment_receiver_identity_precedes_value_rebinding() {
 
 #[test]
 fn parallel_shared_checked_scaling_and_cache() {
+    // Explicit scalar slots preserve the original disjoint-write graph while
+    // avoiding unsupported object-reference slot/pointee stability proofs.
     for shape in ["adjacent", "chain", "fanout"] {
         for n in [8usize, 32, 128] {
-            let prefix = "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn main(){}";
+            let prefix = "fn put(c:&mut i64){c=7;} fn main(){}";
             let source = match shape {
                 "adjacent" => {
                     let declarations = (0..n)
-                        .map(|i| format!("let a{i}=new Cell(0);"))
+                        .map(|i| format!("let mut a{i}=0;"))
                         .collect::<String>();
-                    let calls = (0..n).map(|i| format!("put(a{i});")).collect::<String>();
+                    let calls = (0..n)
+                        .map(|i| format!("put(&mut a{i});"))
+                        .collect::<String>();
                     format!("{prefix} fn subject(){{{declarations}{calls}}}")
                 }
                 "chain" => {
@@ -1266,19 +1270,19 @@ fn parallel_shared_checked_scaling_and_cache() {
                             } else {
                                 format!("wrap{}", i - 1)
                             };
-                            format!("fn wrap{i}(c:Cell){{{callee}(c);}}")
+                            format!("fn wrap{i}(c:&mut i64){{{callee}(&mut c);}}")
                         })
                         .collect::<String>();
                     format!(
-                        "{prefix} {wrappers} fn subject(){{let a=new Cell(0);let b=new Cell(0);wrap{}(a);wrap{}(b);}}",
+                        "{prefix} {wrappers} fn subject(){{let mut a=0;let mut b=0;wrap{}(&mut a);wrap{}(&mut b);}}",
                         n - 1,
                         n - 1
                     )
                 }
                 _ => {
-                    let calls = "put(c);".repeat(n);
+                    let calls = "put(&mut c);".repeat(n);
                     format!(
-                        "{prefix} fn wide(c:Cell){{{calls}}} fn subject(){{let a=new Cell(0);let b=new Cell(0);wide(a);wide(b);}}"
+                        "{prefix} fn wide(c:&mut i64){{{calls}}} fn subject(){{let mut a=0;let mut b=0;wide(&mut a);wide(&mut b);}}"
                     )
                 }
             };
@@ -1308,7 +1312,8 @@ fn parallel_shared_checked_scaling_and_cache() {
                 extended
                     .opportunities
                     .iter()
-                    .all(|pair| pair.rewrite_safety == Proof::Proven)
+                    .all(|pair| pair.rewrite_safety == Proof::Proven),
+                "{shape} {n}: {cold:#?}"
             );
             let graph = &cold.budget.work;
             let proof = &extended.work;
@@ -1339,7 +1344,7 @@ fn parallel_shared_budget_preserves_known_blockers() {
     // Both calls write the same cell. Panics no longer block a pair because
     // joins keep source order, so the known blocker is a data dependency.
     let source = format!(
-        "class Cell{{pub n:i64;}} fn bump(c:Cell)->i64{{c.n=c.n+1;return c.n;}} fn subject(c:Cell){{let a=bump(c);let b=bump(c);{tail}}} fn main(){{}}"
+        "class Cell{{pub n:i64;}} fn bump(c:&mut Cell)->i64{{c.n=c.n+1;return c.n;}} fn subject(c:&mut Cell){{let a=bump(&mut c);let b=bump(&mut c);{tail}}} fn main(){{}}"
     );
     let report = Fixture::new(&source).report("subject");
     assert!(report.budget.exhausted);
@@ -1662,8 +1667,12 @@ fn parallel_private_storage_safety_controls() {
 fn parallel_private_storage_shared_and_escape_controls() {
     for (label, source) in [
         (
+            "object_reference_slots",
+            "class Cell{pub n:i64;} fn work(c:&mut Cell){c.n=1;} fn subject(){let mut a=new Cell(0);let mut b=new Cell(0);work(&mut a);work(&mut b);}",
+        ),
+        (
             "shared_map",
-            "fn work(m:Map<String,i64>)->i64{m.insert(\"a\",1);return m.len();} fn subject(m:Map<String,i64>){let a=work(m);let b=work(m);let c=work(m);}",
+            "fn work(m:&mut Map<String,i64>)->i64{m.insert(\"a\",1);return m.len();} fn subject(m:&mut Map<String,i64>){let a=work(&mut m);let b=work(&mut m);let c=work(&mut m);}",
         ),
         (
             "returned_map",
@@ -1675,7 +1684,7 @@ fn parallel_private_storage_shared_and_escape_controls() {
         ),
         (
             "nested_array",
-            "fn work(m:Map<String,Array<i64>>)->i64{m.get(\"a\").unwrap()[0]=1;return m.len();} fn subject(m:Map<String,Array<i64>>){let a=work(m);let b=work(m);let c=work(m);}",
+            "fn work(m:&mut Map<String,Array<i64>>)->i64{m.get(\"a\").unwrap()[0]=1;return m.len();} fn subject(m:&mut Map<String,Array<i64>>){let a=work(&mut m);let b=work(&mut m);let c=work(&mut m);}",
         ),
         (
             "parent_io",
@@ -1910,5 +1919,46 @@ fn parallel_private_storage_root_count_boundary() {
                 counts.0, counts.1, counts.2, report.budget.work.region_access_visits
             );
         }
+    }
+}
+
+#[test]
+fn parallel_readonly_collection_loans_use_spawn_eligibility() {
+    for (ty, body) in [
+        ("Array<i64>", "value.len()"),
+        ("Map<String,i64>", "value.len()"),
+        ("Map<String,Array<i64>>", "value.len()"),
+    ] {
+        let source = format!(
+            "import std::collections::Array; import std::collections::Map; fn read(value:{ty})->i64{{{body}}} fn subject(value:{ty}){{let a=read(value);let b=read(value);}} fn main(){{}}"
+        );
+        let fixture = Fixture::new(&source);
+        let session = fixture.session();
+        let inputs = session.parallel.as_ref().unwrap();
+        let function = session
+            .snapshot()
+            .functions
+            .iter()
+            .find(|f| f.name == "read")
+            .unwrap();
+        let summary = &inputs.summaries[&function.id];
+        assert!(
+            summary
+                .regions
+                .reads
+                .contains_key(&regions::Root::ReadOnlyParameter(0)),
+            "{ty}: missing readonly parameter root"
+        );
+        let report = fixture.report("subject");
+        assert!(
+            report
+                .extended
+                .as_ref()
+                .unwrap()
+                .opportunities
+                .iter()
+                .any(|p| p.spans.len() == 2 && p.rewrite_safety == Proof::Proven),
+            "{ty}: {report:#?}"
+        );
     }
 }

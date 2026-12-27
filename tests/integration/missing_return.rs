@@ -446,11 +446,11 @@ fn main() {
 #[test]
 fn missing_return_23_select_and_lock_bodies() {
     assert_missing_return(
-        "fn watch(ch: Channel<i64>) -> i64 {\n    select {\n        let v = ch.recv() => { return v; }\n        sleep(10) => { println(\"late\"); }\n    }\n}\nfn main() {\n    let ch = Channel<i64>::new();\n    ch.send(4);\n    println(watch(ch));\n}\n",
+        "fn watch(ch: &mut Channel<i64>) -> i64 {\n    select {\n        let v = ch.recv() => { return v; }\n        sleep(10) => { println(\"late\"); }\n    }\n}\nfn main() {\n    let ch = Channel<i64>::new();\n    ch.send(4);\n    println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; watch(&mut local_channel0) })() }));\n}\n",
         "`watch`",
     );
     assert_accepted(
-        "fn take(m: Mutex<i64>, amount: i64) -> bool {\n    lock m as mut value {\n        if value < amount {\n            return false;\n        }\n        value = value - amount;\n        return true;\n    }\n}\nfn main() {\n    let m = Mutex<i64>::new(10);\n    println(take(m, 4));\n    println(take(m, 40));\n}\n",
+        "fn take(m: &mut Mutex<i64>, amount: i64) -> bool {\n    lock m as mut value {\n        if value < amount {\n            return false;\n        }\n        value = value - amount;\n        return true;\n    }\n}\nfn main() {\n    let mut m = Mutex<i64>::new(10);\n    println(take(&mut m, 4));\n    println(take(&mut m, 40));\n}\n",
         "true\nfalse\n",
     );
 }

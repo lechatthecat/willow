@@ -1,10 +1,10 @@
 // Reconstructed workload for the scheduler/GC comparison; not historical benchmark source.
-fn producer(ch: Channel<i64>, n: i64) { let mut i = 0; while i < n { ch.send(i); i = i + 1; } }
-fn consumer(ch: Channel<i64>, n: i64) -> i64 { let mut i = 0; let mut sum = 0; while i < n { sum = sum + ch.recv(); i = i + 1; } return sum; }
+fn producer(ch: &mut Channel<i64>, n: i64) { let mut i = 0; while i < n { ch.send(i); i = i + 1; } }
+fn consumer(ch: &mut Channel<i64>, n: i64) -> i64 { let mut i = 0; let mut sum = 0; while i < n { sum = sum + ch.recv(); i = i + 1; } return sum; }
 fn main() {
     let ch = Channel<i64>::with_capacity(64);
     println("@start work");
-    let p = spawn producer(ch, 200000); let c = spawn consumer(ch, 200000);
+    let p = spawn (|| { let mut output=ch; producer(&mut output, 200000); })(); let c = spawn (|| { let mut input=ch; consumer(&mut input, 200000) })();
     p.join(); let sum = c.join();
     println("@end work"); println(sum);
 }

@@ -2780,6 +2780,13 @@ impl TypeChecker {
         {
             match self.bounded_parameter_method(name, m.method.as_str()) {
                 super::bounds::BoundMethod::Found(owner, method) => {
+                    if method.receiver_mutable {
+                        self.local.array_access.require_access(
+                            m.object.id(),
+                            m.span,
+                            super::array_access::AccessReason::MutableReference,
+                        );
+                    }
                     // A bound's method, with the parameter as `Self`. The
                     // reference names the interface declaration, so refs and
                     // rename of the interface method reach this call; each

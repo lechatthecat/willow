@@ -15,12 +15,12 @@ fn task_groups_empty_single_many_dynamic_and_repeated_groups() {
     run(
         r#"
 import std::tasks::group;
-fn add(total: AtomicI64) { yield(); total.add(1); }
+fn add(total: &mut AtomicI64) { yield(); total.add(1); }
 fn batch(n: i64) {
-    let total = AtomicI64::new(0);
-    match group(|scope: TaskScope| {
-        for i in 0..n { scope.add(spawn add(total)); }
-    }) {
+    let total = AtomicI64::new(0); let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| {
+        for i in 0..n { scope.add((match total { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; add(&mut local_channel0) })() })); }
+    };
+    match group(&mut group_body_1) {
         Ok(done) => println(total.load()),
         Err(error) => panic("unexpected failure"),
     }
@@ -48,11 +48,10 @@ fn task_groups_completed_duplicate_alias_and_double_wait() {
     run(
         r#"
 import std::tasks::group;
-fn add(total: AtomicI64) { total.add(1); }
+fn add(total: &mut AtomicI64) { total.add(1); }
 fn main() {
-    let total = AtomicI64::new(0);
-    group(|scope: TaskScope| {
-        let task = spawn add(total);
+    let total = AtomicI64::new(0); let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| {
+        let task = (match total { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; add(&mut local_channel0) })() });
         task.join();
         let alias = scope;
         scope.add(task);
@@ -61,7 +60,8 @@ fn main() {
         let second = alias.finish();
         first.join(); second.join();
         task.join();
-    });
+    };
+    group(&mut group_body_1);
     println(total.load());
 }
 "#,
@@ -75,16 +75,16 @@ fn task_groups_early_body_return_and_caller_return_drain() {
     run(
         r#"
 import std::tasks::{group, GroupError};
-fn add(total: AtomicI64) { yield(); total.add(1); }
-fn launch(total: AtomicI64) -> Result<void, GroupError> {
-    return group(|scope: TaskScope| {
-        for i in 0..12 { scope.add(spawn add(total)); }
+fn add(total: &mut AtomicI64) { yield(); total.add(1); }
+fn launch(total: &mut AtomicI64) -> Result<void, GroupError> { let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| {
+        for i in 0..12 { scope.add((match total { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; add(&mut local_channel0) })() })); }
         return;
-    });
+    };
+    return group(&mut group_body_1);
 }
 fn main() {
     let total = AtomicI64::new(0);
-    launch(total);
+    (match total { captured_argument0 => (|| { let mut local_channel0=captured_argument0; launch(&mut local_channel0) })() });
     println(total.load());
 }
 "#,
@@ -94,7 +94,7 @@ fn main() {
 }
 
 const WAITING_WORKER: &str = r#"
-fn work(done: AtomicI64, ready: AtomicI64, gate: Channel<i64>) {
+fn work(done: &mut AtomicI64, ready: &mut AtomicI64, gate: &mut Channel<i64>) {
     defer done.add(1);
     ready.add(1);
     gate.recv();
@@ -110,14 +110,14 @@ import std::tasks::group;
 {WAITING_WORKER}
 fn main() {{
     let done = AtomicI64::new(0); let ready = AtomicI64::new(0);
-    let gate = Channel<i64>::new();
-    match group(|scope: TaskScope| {{
-        let first = scope.add(spawn work(done, ready, Channel<i64>::new()));
-        for i in 0..12 {{ scope.add(spawn work(done, ready, gate)); }}
+    let gate = Channel<i64>::new(); let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| {{
+        let first = scope.add((match done {{ captured_done => match ready {{ captured_ready => match Channel<i64>::new() {{ captured_gate => spawn (||{{let mut local_done=captured_done;let mut local_ready=captured_ready;let mut local_gate=captured_gate;work(&mut local_done,&mut local_ready,&mut local_gate);}})() }} }} }}));
+        for i in 0..12 {{ scope.add((match done {{ captured_done => match ready {{ captured_ready => match gate {{ captured_gate => spawn (||{{let mut local_done=captured_done;let mut local_ready=captured_ready;let mut local_gate=captured_gate;work(&mut local_done,&mut local_ready,&mut local_gate);}})() }} }} }})); }}
         while ready.load() < 13 {{ yield(); }}
         first.cancel();
         for i in 0..12 {{ gate.send(1); }}
-    }}) {{
+    }};
+    match group(&mut group_body_1) {{
         Ok(done) => panic("lost child cancellation"),
         Err(error) => println(done.load()),
     }}
@@ -138,12 +138,12 @@ import std::tasks::group;
 {WAITING_WORKER}
 fn main() {{
     let done = AtomicI64::new(0); let ready = AtomicI64::new(0);
-    let token = CancellationToken::new();
-    match group(|scope: TaskScope| {{
-        for i in 0..12 {{ scope.add(token.attach(spawn work(done, ready, Channel<i64>::new()))); }}
+    let token = CancellationToken::new(); let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| {{
+        for i in 0..12 {{ scope.add(token.attach((match done {{ captured_done => match ready {{ captured_ready => match Channel<i64>::new() {{ captured_gate => spawn (||{{let mut local_done=captured_done;let mut local_ready=captured_ready;let mut local_gate=captured_gate;work(&mut local_done,&mut local_ready,&mut local_gate);}})() }} }} }}))); }}
         while ready.load() < 12 {{ yield(); }}
         token.cancel();
-    }}) {{
+    }};
+    match group(&mut group_body_1) {{
         Ok(done) => panic("lost token cancellation"),
         Err(error) => println(done.load()),
     }}
@@ -163,18 +163,18 @@ fn task_groups_caller_cancel_during_body_or_join_drains_before_notification() {
                 r#"
 import std::tasks::group;
 {WAITING_WORKER}
-fn parent(done: AtomicI64, ready: AtomicI64, entered: Channel<i64>) {{
-    group(|scope: TaskScope| {{
-        for i in 0..12 {{ scope.add(spawn work(done, ready, Channel<i64>::new())); }}
+fn parent(done: &mut AtomicI64, ready: &mut AtomicI64, entered: &mut Channel<i64>) {{ let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| {{
+        for i in 0..12 {{ scope.add((match done {{ captured_done => match ready {{ captured_ready => match Channel<i64>::new() {{ captured_gate => spawn (||{{let mut local_done=captured_done;let mut local_ready=captured_ready;let mut local_gate=captured_gate;work(&mut local_done,&mut local_ready,&mut local_gate);}})() }} }} }})); }}
         while ready.load() < 12 {{ yield(); }}
         entered.send(test_current_task());
         if {during_body} {{ let gate = Channel<i64>::new(); gate.recv(); }}
-    }});
+    }};
+    group(&mut group_body_1);
 }}
 fn main() {{
     let done = AtomicI64::new(0); let ready = AtomicI64::new(0);
     let entered = Channel<i64>::new();
-    let parent = spawn parent(done, ready, entered);
+    let parent = (match done {{ captured_argument0 => match ready {{ captured_argument1 => match entered {{ captured_argument2 => spawn (|| {{ let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; parent(&mut local_channel0, &mut local_channel1, &mut local_channel2) }})() }} }} }});
     let id = entered.recv();
     while !test_task_parked(id) {{ yield(); }}
     parent.cancel();
@@ -200,12 +200,12 @@ fn task_groups_body_panic_drains_before_error_and_preserves_location() {
 import std::tasks::{{group, GroupError}};
 {WAITING_WORKER}
 fn main() {{
-    let done = AtomicI64::new(0); let ready = AtomicI64::new(0);
-    match group(|scope: TaskScope| {{
-            for i in 0..12 {{ scope.add(spawn work(done, ready, Channel<i64>::new())); }}
+    let done = AtomicI64::new(0); let ready = AtomicI64::new(0); let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| {{
+            for i in 0..12 {{ scope.add((match done {{ captured_done => match ready {{ captured_ready => match Channel<i64>::new() {{ captured_gate => spawn (||{{let mut local_done=captured_done;let mut local_ready=captured_ready;let mut local_gate=captured_gate;work(&mut local_done,&mut local_ready,&mut local_gate);}})() }} }} }})); }}
             while ready.load() < 12 {{ yield(); }}
             panic("body failed");
-        }}) {{
+        }};
+    match group(&mut group_body_1) {{
         Err(GroupError::Panicked(info)) => {{
             gc_collect();
             if !info.file.contains("willow_timeout_test") || info.line <= 0 || info.column <= 0 {{
@@ -229,14 +229,14 @@ fn task_groups_child_recovered_panic_completes_normally() {
     run(
         r#"
 import std::tasks::group;
-fn work(done: AtomicI64) {
+fn work(done: &mut AtomicI64) {
     defer done.add(1);
     defer match recover() { Some(info) => {}, None => {} }
     panic("handled by child");
 }
 fn main() {
-    let done = AtomicI64::new(0);
-    match group(|scope: TaskScope| { scope.add(spawn work(done)); }) {
+    let done = AtomicI64::new(0); let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| { scope.add((match done { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; work(&mut local_channel0) })() })); };
+    match group(&mut group_body_1) {
         Ok(value) => println(done.load()),
         Err(error) => panic("unexpected failure"),
     }
@@ -251,11 +251,11 @@ fn main() {
 fn task_groups_child_panic_is_retained_until_join_and_recovered_by_group() {
     let source = r#"
 import std::tasks::{group, GroupError};
-fn bad(done: AtomicI64) { defer done.add(1); panic("group child failed"); }
+fn bad(done: &mut AtomicI64) { defer done.add(1); panic("group child failed"); }
 fn main() {
     let done = AtomicI64::new(0);
-    let task = spawn bad(done);
-    match group(|scope: TaskScope| { scope.add(task); }) {
+    let task = (match done { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; bad(&mut local_channel0) })() }); let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| { scope.add(task); };
+    match group(&mut group_body_1) {
         Ok(_) => println("scope finished", done.load()),
         Err(_) => panic("scope completion must not raise a child panic"),
     }
@@ -263,12 +263,12 @@ fn main() {
         defer match recover() { Some(info) => println(info.message), None => {} }
         task.join_result();
         println("unreachable after failed join");
-    }
-    match group(|scope: TaskScope| {
-        let child = scope.add(spawn bad(done));
+    } let mut group_body_2: fn(&mut TaskScope) = |scope: &mut TaskScope| {
+        let child = scope.add((match done { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; bad(&mut local_channel0) })() }));
         child.join();
         println("unreachable in callback");
-    }) {
+    };
+    match group(&mut group_body_2) {
         Err(GroupError::Panicked(info)) => println(info.message, done.load()),
         _ => panic("joined child panic must reach the group boundary"),
     }
@@ -289,14 +289,14 @@ fn task_groups_nested_scopes_and_nested_groups() {
     run(
         r#"
 import std::tasks::group;
-fn add(total: AtomicI64) { total.add(1); }
+fn add(total: &mut AtomicI64) { total.add(1); }
 fn main() {
-    let total = AtomicI64::new(0);
-    group(|parent: TaskScope| {
+    let total = AtomicI64::new(0); let mut group_body_1: fn(&mut TaskScope) = |parent: &mut TaskScope| {
         let child = parent.child();
-        for i in 0..12 { child.add(spawn add(total)); }
-        group(|inner: TaskScope| { inner.add(spawn add(total)); });
-    });
+        for i in 0..12 { child.add((match total { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; add(&mut local_channel0) })() })); } let mut group_body_2: fn(&mut TaskScope) = |inner: &mut TaskScope| { inner.add((match total { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; add(&mut local_channel0) })() })); };
+        group(&mut group_body_2);
+    };
+    group(&mut group_body_1);
     println(total.load());
 }
 "#,
@@ -311,15 +311,15 @@ fn task_groups_cancelled_scope_rejects_late_registration_without_losing_handle()
         r#"
 import std::tasks::group;
 fn work() { let gate = Channel<i64>::new(); gate.recv(); }
-fn main() {
-    group(|scope: TaskScope| {
+fn main() { let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| {
         scope.finish().join();
         let late = scope.add(spawn work());
         match late.join_result() {
             Ok(done) => panic("late task was accepted"),
             Err(Cancelled) => println("late rejected"),
         }
-    });
+    };
+    group(&mut group_body_1);
 }
 "#,
         &[],
@@ -332,18 +332,18 @@ fn task_groups_gc_keeps_unbound_frames_and_captured_values() {
     run(
         r#"
 import std::tasks::group;
-fn work(text: String, done: AtomicI64) {
+fn work(text: String, done: &mut AtomicI64) {
     yield(); gc_collect();
     if text != "kept!" { panic("lost capture"); }
     done.add(1);
 }
 fn main() {
     let done = AtomicI64::new(0);
-    for batch in 0..4 {
-        group(|scope: TaskScope| {
-            for i in 0..24 { scope.add(spawn work("kept" + "!", done)); }
+    for batch in 0..4 { let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| {
+            for i in 0..24 { scope.add((match "kept" + "!" { captured_argument0 => match done { captured_argument1 => spawn (|| { let mut local_channel1=captured_argument1; work(captured_argument0, &mut local_channel1) })() } })); }
             gc_collect();
-        });
+        };
+        group(&mut group_body_1);
         gc_collect();
     }
     println(done.load());
@@ -357,14 +357,14 @@ fn main() {
 #[test]
 fn task_groups_wait_effect_direct_helper_deferred_and_function_value_rejected() {
     for expression in [
-        "group(body);",
+        "let mut callback: fn(&mut TaskScope) = body; group(&mut callback);",
         "helper();",
-        "defer { group(body); }",
+        "defer { let mut callback: fn(&mut TaskScope) = body; group(&mut callback); }",
         "let wait = group; wait(body);",
         "let s = TaskScope::new(); s.finish().join();",
     ] {
         let source = format!(
-            "import std::tasks::group;\nfn body(s: TaskScope) {{}}\nfn helper() {{ group(body); }}\nfn main() {{ let m = Mutex::new(0); lock m as value {{ {expression} }} }}"
+            "import std::tasks::group;\nfn body(s: &mut TaskScope) {{}}\nfn helper() {{ let mut callback: fn(&mut TaskScope) = body; group(&mut callback); }}\nfn main() {{ let m = Mutex::new(0); lock m as value {{ {expression} }} }}"
         );
         let (ok, stderr) = compile_with_compiler_env(&source, &[]);
         assert!(!ok && stderr.contains("E2604"), "{expression}: {stderr}");
@@ -383,8 +383,8 @@ fn task_groups_wait_outside_lock_and_body_only_lock_are_accepted() {
 import std::tasks::group;
 fn main() {
     let m = Mutex::new(0);
-    lock m as mut value { value = 1; }
-    group(|s: TaskScope| { lock m as mut value { value = value + 1; } });
+    lock m as mut value { value = 1; } let mut group_body_1: fn(&mut TaskScope) = |s: &mut TaskScope| { lock m as mut value { value = value + 1; } };
+    group(&mut group_body_1);
     lock m as value { println(value); }
 }
 "#,
@@ -402,7 +402,7 @@ fn task_groups_borrowed_callback_local_cannot_escape_or_be_released_by_alias() {
     ] {
         let (ok, stderr) = compile_with_compiler_env(
             &format!(
-                "import std::tasks::group; fn borrow(x: &mut i64) {{ yield(); }} fn main() {{ group(|scope: TaskScope| {{ {body} }}); }}"
+                "import std::tasks::group; fn borrow(x: &mut i64) {{ yield(); }} fn main() {{ let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| {{ {body} }};  group(&mut group_body_1); }}"
             ),
             &[],
         );
@@ -416,14 +416,14 @@ fn task_groups_borrowed_task_with_local_explicit_join_is_accepted() {
         r#"
 import std::tasks::group;
 fn borrow(x: &mut i64) { x = 42; }
-fn main() {
-    group(|scope: TaskScope| {
+fn main() { let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| {
         let mut x = 0;
         let task = spawn borrow(&mut x);
         task.join();
         scope.add(task);
         println(x);
-    });
+    };
+    group(&mut group_body_1);
 }
 "#,
         &[],
@@ -438,18 +438,18 @@ fn task_groups_result_propagation_occurs_after_cleanup() {
             r#"
 import std::tasks::{{group, GroupError}};
 {WAITING_WORKER}
-fn run(done: AtomicI64) -> Result<i64, GroupError> {{
-    let ready = AtomicI64::new(0);
-    group(|scope: TaskScope| {{
-        scope.add(spawn work(done, ready, Channel<i64>::new()));
+fn run(done: &mut AtomicI64) -> Result<i64, GroupError> {{
+    let ready = AtomicI64::new(0); let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| {{
+        scope.add((match done {{ captured_done => match ready {{ captured_ready => match Channel<i64>::new() {{ captured_gate => spawn (||{{let mut local_done=captured_done;let mut local_ready=captured_ready;let mut local_gate=captured_gate;work(&mut local_done,&mut local_ready,&mut local_gate);}})() }} }} }}));
         while ready.load() < 1 {{ yield(); }}
         scope.cancel();
-    }})?;
+    }};
+    group(&mut group_body_1)?;
     return Ok(-1);
 }}
 fn main() {{
     let done = AtomicI64::new(0);
-    match run(done) {{ Ok(value) => panic("lost failure"), Err(GroupError::Cancelled) => println(done.load()), _ => panic("wrong failure"), }}
+    match (match done {{ captured_argument0 => (|| {{ let mut local_channel0=captured_argument0; run(&mut local_channel0) }})() }}) {{ Ok(value) => panic("lost failure"), Err(GroupError::Cancelled) => println(done.load()), _ => panic("wrong failure"), }}
 }}
 "#
         ),
@@ -464,21 +464,21 @@ fn task_groups_void_results_forward_bindings_and_evaluate_arguments_once() {
         let source = r#"
 enum Failure { Bad(String) }
 enum UnitValue { Unit(void) }
-fn mark(count: AtomicI64) { yield(); count.add(1); }
-fn scalar(count: AtomicI64) -> Result<void, i64> { return Ok(mark(count)); }
-fn heap(count: AtomicI64) -> Result<void, Failure> { return Ok(mark(count)); }
-fn cfg(count: AtomicI64, flag: bool) -> Result<void, Failure> {
-    return Ok(if flag { mark(count) } else { mark(count) });
+fn mark(count: &mut AtomicI64) { yield(); count.add(1); }
+fn scalar(count: &mut AtomicI64) -> Result<void, i64> { return Ok((match count { captured_argument0 => (|| { let mut local_channel0=captured_argument0; mark(&mut local_channel0) })() })); }
+fn heap(count: &mut AtomicI64) -> Result<void, Failure> { return Ok((match count { captured_argument0 => (|| { let mut local_channel0=captured_argument0; mark(&mut local_channel0) })() })); }
+fn cfg(count: &mut AtomicI64, flag: bool) -> Result<void, Failure> {
+    return Ok(if flag { (match count { captured_argument0 => (|| { let mut local_channel0=captured_argument0; mark(&mut local_channel0) })() }) } else { (match count { captured_argument0 => (|| { let mut local_channel0=captured_argument0; mark(&mut local_channel0) })() }) });
 }
 fn forward(value: Result<void, i64>) -> Result<void, Failure> {
     match value { Ok(done) => return Ok(done), Err(error) => return Err(Failure::Bad("bad")), }
 }
 fn main() {
     let count = AtomicI64::new(0);
-    forward(scalar(count)); heap(count); cfg(count, true); cfg(count, false);
-    let optional: Option<void> = Some(mark(count));
+    forward((match count { captured_argument0 => (|| { let mut local_channel0=captured_argument0; scalar(&mut local_channel0) })() })); (match count { captured_argument0 => (|| { let mut local_channel0=captured_argument0; heap(&mut local_channel0) })() }); (match count { captured_argument0 => match true { captured_argument1 => (|| { let mut local_channel0=captured_argument0; cfg(&mut local_channel0, captured_argument1) })() } }); (match count { captured_argument0 => match false { captured_argument1 => (|| { let mut local_channel0=captured_argument0; cfg(&mut local_channel0, captured_argument1) })() } });
+    let optional: Option<void> = Some((match count { captured_argument0 => (|| { let mut local_channel0=captured_argument0; mark(&mut local_channel0) })() }));
     match optional { Some(unit) => { let again: Option<void> = Some(unit); }, None => panic("missing unit"), }
-    let unit = UnitValue::Unit(mark(count));
+    let unit = UnitValue::Unit((match count { captured_argument0 => (|| { let mut local_channel0=captured_argument0; mark(&mut local_channel0) })() }));
     match unit { UnitValue::Unit(done) => { let again = UnitValue::Unit(done); }, }
     println(count.load());
 }
@@ -523,9 +523,9 @@ fn task_groups_release_frames_and_scope_roots_after_success_failure_and_cancel()
             _ => "entered.send(test_current_task()); let gate = Channel<i64>::new(); gate.recv();",
         };
         let batch = if mode == "cancel" {
-            "let parent = spawn parent(done, entered); let id = entered.recv(); while !test_task_parked(id) { yield(); } parent.cancel(); parent.join_result();"
+            "let captured_done=done;let parent=spawn (||{let mut local_done=captured_done;let mut local_entered=entered;parent(&mut local_done,&mut local_entered);})(); let id = entered.recv(); while !test_task_parked(id) { yield(); } parent.cancel(); parent.join_result();"
         } else {
-            "parent(done, entered);"
+            "let mut local_done=done;let mut local_entered=entered;parent(&mut local_done,&mut local_entered);"
         };
         let expected = 8 * (13 + usize::from(mode == "cancel"));
         let (out, ok) = compile_and_run_with_virtual_time(
@@ -533,20 +533,20 @@ fn task_groups_release_frames_and_scope_roots_after_success_failure_and_cancel()
                 r#"
 import std::tasks::group;
 import std::time;
-fn work(done: AtomicI64) {{ yield(); done.add(1); }}
-fn parent(done: AtomicI64, entered: Channel<i64>) {{
-    group(|scope: TaskScope| {{
-        for i in 0..12 {{ scope.add(spawn work(done)); }}
+fn work(done: &mut AtomicI64) {{ yield(); done.add(1); }}
+fn parent(done: &mut AtomicI64, entered: &mut Channel<i64>) {{ let mut group_body_1: fn(&mut TaskScope) = |scope: &mut TaskScope| {{
+        for i in 0..12 {{ scope.add((match done {{ captured_argument0 => spawn (|| {{ let mut local_channel0=captured_argument0; work(&mut local_channel0) }})() }})); }}
         {action}
-    }});
+    }};
+    group(&mut group_body_1);
 }}
-fn batch(done: AtomicI64) {{
+fn batch(done: &mut AtomicI64) {{
     let entered = Channel<i64>::new();
     {batch}
 }}
 fn main() {{
     let done = AtomicI64::new(0);
-    for i in 0..8 {{ batch(done); }}
+    for i in 0..8 {{ (match done {{ captured_argument0 => (|| {{ let mut local_channel0=captured_argument0; batch(&mut local_channel0) }})() }}); }}
     // No new tasks are created below. Keep only main's own live frame.
     let target = test_frames_created() - 1;
     let deadline = time::now_ns() + 30000000000;

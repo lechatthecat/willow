@@ -210,7 +210,7 @@ fn guarded(fail: bool) -> String {
 // popped when the case ends. A `defer` block is the one place that stays shut:
 // the unwinder replays it with no bracket, so only assignment is emittable
 // there, which is exactly what `guarded` above relies on.
-fn drain(ch: Channel<i64>) -> String {
+fn drain(ch: &mut Channel<i64>) -> String {
     let mut label = "empty";
     select {
         let v = ch.recv() => {
@@ -244,8 +244,8 @@ fn main() {
     println(guarded(false));
     println(guarded(true));
 
-    let ch = Channel<i64>::new();
-    println(drain(ch));
+    let mut ch = Channel<i64>::new();
+    println(drain(&mut ch));
     ch.send(21);
-    println(drain(ch));
+    println(drain(&mut ch));
 }

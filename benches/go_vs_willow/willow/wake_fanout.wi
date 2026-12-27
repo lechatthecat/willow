@@ -1,6 +1,6 @@
 import std::collections::Array;
 
-fn parked_worker(wake: Channel<i64>, done: Channel<i64>) {
+fn parked_worker(wake: &mut Channel<i64>, done: &mut Channel<i64>) {
     wake.recv();
     done.send(1);
 }
@@ -22,7 +22,7 @@ fn main() {
     while i < count {
         let wake = Channel<i64>::with_capacity(1);
         wakes.push(wake);
-        spawn parked_worker(wake, done);
+        spawn (|| { let mut channel0=wake; let mut channel1=done; parked_worker(&mut channel0, &mut channel1); })();
         i = i + 1;
     }
 

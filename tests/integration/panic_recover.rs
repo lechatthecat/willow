@@ -1022,7 +1022,7 @@ fn main() {
 fn panic_recover_47_cancellation_only_defer_observes_none() {
     let (out, ok) = compile_and_run(
         r#"
-fn waiting(ready: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>) {
     defer match recover() {
         Some(_) => println("wrong"),
         None => println("cancel-none")
@@ -1032,7 +1032,7 @@ fn waiting(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::new();
-    let task = spawn waiting(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; waiting(&mut local_channel0) })();
     ready.recv();
     task.cancel();
     let _ = task.join_result();
@@ -1048,7 +1048,7 @@ fn main() {
 fn panic_recover_48_older_cancel_defer_recovers_newer_cleanup_panic_once() {
     let (out, ok) = compile_and_run(
         r#"
-fn waiting(ready: Channel<i64>, hold: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>, hold: &mut Channel<i64>) {
     defer match recover() {
         Some(info) => println("recovered:" + info.message),
         None => println("none")
@@ -1060,7 +1060,7 @@ fn waiting(ready: Channel<i64>, hold: Channel<i64>) {
 fn main() {
     let ready = Channel<i64>::new();
     let hold = Channel<i64>::new();
-    let task = spawn waiting(ready, hold);
+    let task = spawn (|| { let mut local_channel0 = ready; let mut local_channel1 = hold; waiting(&mut local_channel0, &mut local_channel1) })();
     ready.recv();
     task.cancel();
     task.join_result();
@@ -1078,10 +1078,10 @@ fn main() {
 fn panic_recover_49_channel_wait_is_allowed_on_return_and_rejected_during_unwind() {
     let (out, ok) = compile_and_run(
         r#"
-fn send(channel: Channel<i64>) { channel.send(42); }
+fn send(channel: &mut Channel<i64>) { channel.send(42); }
 fn main() {
     let channel = Channel<i64>::new();
-    let task = spawn send(channel);
+    let task = (match channel { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; send(&mut local_channel0) })() });
     defer { println(channel.recv()); task.join(); }
 }
 "#,
@@ -1126,7 +1126,7 @@ fn main() { middle(); }
 fn panic_recover_51_unhandled_cancellation_cleanup_panic_runs_older_defer() {
     let (out, ok) = compile_and_run_check_exit(
         r#"
-fn waiting(ready: Channel<i64>, gate: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>, gate: &mut Channel<i64>) {
     defer println("older-cleanup");
     defer panic("cancel-unhandled");
     ready.send(1);
@@ -1135,7 +1135,7 @@ fn waiting(ready: Channel<i64>, gate: Channel<i64>) {
 fn main() {
     let ready = Channel<i64>::new();
     let gate = Channel<i64>::new();
-    let task = spawn waiting(ready, gate);
+    let task = spawn (|| { let mut local_channel0 = ready; let mut local_channel1 = gate; waiting(&mut local_channel0, &mut local_channel1) })();
     ready.recv();
     task.cancel();
     task.join_result();
@@ -1196,7 +1196,7 @@ fn panic_recover_54_consumed_async_defer_is_not_rerun_by_later_cancel() {
     // guarantee either event on a busy worker pool.
     let (out, ok) = compile_and_run(
         r#"
-fn work(ready: Channel<i64>) {
+fn work(ready: &mut Channel<i64>) {
     if true {
         defer match recover() { Some(_) => println("once"), None => println("wrong") }
         panic("handled");
@@ -1206,7 +1206,7 @@ fn work(ready: Channel<i64>) {
 }
 fn main() {
     let ready = Channel<i64>::new();
-    let task = spawn work(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; work(&mut local_channel0) })();
     ready.recv();
     task.cancel();
     let _ = task.join_result();

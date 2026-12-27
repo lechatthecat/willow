@@ -1347,6 +1347,7 @@ fn inject_default_interface_methods(
                 chosen.push((
                     iface_name.to_string(),
                     MethodDecl {
+                        receiver_mutable: dm.receiver_mutable,
                         effect_contracts: dm.effect_contracts.clone(),
                         array_body_optimization: crate::parser::ast::ArrayBodyOptimization::None,
                         constraint: None,
@@ -1625,6 +1626,7 @@ mod tests {
                     };
                     let methods = if depth == 7_999 {
                         vec![parser::ast::InterfaceMethodDecl {
+                            receiver_mutable: false,
                             effect_contracts: Vec::new(),
                             name: "answer".into(),
                             type_params: Vec::new(),

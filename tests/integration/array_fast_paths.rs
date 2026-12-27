@@ -87,16 +87,16 @@ fn array_fast_paths_native_loop_remains_cancellable() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
 import std::collections::Array;
-fn spin(ready: Channel<i64>) {
+fn spin(ready: &mut Channel<i64>) {
     let xs = [1];
     defer println("cleanup");
     ready.send(1);
     while true { xs[0] = xs[0] + xs.len(); }
 }
-fn worker(ready: Channel<i64>) { spin(ready); }
+fn worker(ready: &mut Channel<i64>) { spin(&mut ready); }
 fn main() {
     let ready = Channel<i64>::new();
-    let task = spawn worker(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; worker(&mut local_channel0) })();
     ready.recv();
     task.cancel();
     task.join_result();
@@ -199,7 +199,7 @@ fn spin(ready: AtomicBool) {
 }
 fn worker(ready: AtomicBool) {
     defer println("cleanup");
-    spin(ready);
+    spin(&mut ready);
 }
 fn main() {
     let ready = AtomicBool::new(false);

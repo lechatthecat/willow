@@ -66,7 +66,7 @@ fn require(value: Option<i64>) -> i64 {
     return result;
 }
 
-fn produce(channel: Channel<i64>) -> i64 {
+fn produce(channel: &mut Channel<i64>) -> i64 {
     sleep(1);
     channel.send(99);
     return 0;
@@ -93,7 +93,7 @@ fn main() {
     // scheduler may be driven, exactly as before the panic.
     println("after recovery:");
     let channel = Channel<i64>::new();
-    spawn produce(channel);
+    spawn (|| { let mut output=channel; produce(&mut output) })();
     select {
         let value = channel.recv() => { println("  received " + value.to_string()); }
     }

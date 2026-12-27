@@ -196,13 +196,13 @@ fn parallel_suggestions_safety_perspectives() {
         ),
         (
             "channel",
-            "fn f(c:Channel<i64>)->i64{return c.recv();} fn subject(c:Channel<i64>){let a=f(c);let b=f(c);}",
+            "fn f(c:&mut Channel<i64>)->i64{return c.recv();} fn subject(c:&mut Channel<i64>){let a=f(&mut c);let b=f(&mut c);}",
             false,
             "WAIT_PROTOCOL",
         ),
         (
             "callback",
-            "fn subject(f:fn(i64)->i64){let a=f(1);let b=id(2);}",
+            "fn subject(f:&mut fn(i64)->i64){let a=f(1);let b=id(2);}",
             false,
             "UNSUPPORTED_PATTERN",
         ),
@@ -225,10 +225,10 @@ fn parallel_suggestions_safety_perspectives() {
             "LIFETIME_CHANGE",
         ),
         (
-            "mutable_record",
-            "class R{pub value:i64;} fn write(r:R){r.value=4;} fn f(r:R)->i64{return r.value;} fn subject(r:R){let a=f(r);let b=f(r);}",
-            false,
-            "ALIAS_UNKNOWN",
+            "readonly_record_with_unused_writer",
+            "class R{pub value:i64;} fn write(r:&mut R){r.value=4;} fn f(r:R)->i64{return r.value;} fn subject(r:R){let a=f(r);let b=f(r);}",
+            true,
+            "PROVEN",
         ),
         (
             "atomic",
@@ -1018,7 +1018,7 @@ fn parallel_suggestions_constants_and_resolved_function_values() {
         ),
         (
             "unknown_fn",
-            "fn subject(f:fn(i64)->i64){let a=f(3);let b=f(5);}",
+            "fn subject(f:&mut fn(i64)->i64){let a=f(3);let b=f(5);}",
             false,
             "UNSUPPORTED_PATTERN",
         ),
@@ -1572,7 +1572,7 @@ const QUALIFIED_CALLABLE_CASES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "unknown_callable",
-        r#"fn id(x:i64)->i64{return x;} fn run(f:fn(i64)->i64,x:i64)->i64{return f(x);} fn subject(f:fn(i64)->i64){let a=run(f,1);let b=run(f,2);} fn main(){}"#,
+        r#"fn id(x:i64)->i64{return x;} fn run(f:fn(i64)->i64,x:i64)->i64{return f(x);} fn subject(f:&mut fn(i64)->i64){let a=run(f,1);let b=run(f,2);} fn main(){}"#,
         1,
         "TASK_ESCAPE",
     ),

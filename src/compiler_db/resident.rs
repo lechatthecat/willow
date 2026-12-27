@@ -1594,6 +1594,30 @@ impl RetainedFrontend {
         edit: &mut source::Edit,
         failed_waits: &mut Option<crate::semantic::permanent_wait::RetainedWaits>,
     ) -> Result<Option<BodyDiagnostics>> {
+        // Source rejection can return before concrete evaluation. Invalidate
+        // changed capability evidence before either path observes old callers.
+        let writes = &self.frontend.db.field_writes;
+        if writes.array_methods_used.get() {
+            let changed = |span: Span, body: &crate::parser::ast::Block| {
+                writes.array_method_inputs.get(&(span.file_id, span.start))
+                    != Some(&crate::semantic::array_method_effects::Raw::collect(body))
+            };
+            if edit.program.items.iter().any(|item| match item {
+                Item::Function(f) => changed(f.span, &f.body),
+                Item::Class(c) => {
+                    c.constructors.iter().any(|m| changed(m.span, &m.body))
+                        || c.methods.iter().any(|m| changed(m.span, &m.body))
+                }
+                Item::Interface(i) => i.methods.iter().any(|m| {
+                    m.default_body
+                        .as_ref()
+                        .is_some_and(|body| changed(m.span, body))
+                }),
+                _ => false,
+            }) {
+                return Err(topology_change("array method effect evidence changed"));
+            }
+        }
         if !edit.generics.is_empty()
             || self.sources[&unit]
                 .templates
@@ -2226,28 +2250,6 @@ impl RetainedFrontend {
         providers: &ProviderPatch,
         typed: Option<&TypedBody>,
     ) -> Result<EditedRegion> {
-        let writes = &self.frontend.db.field_writes;
-        if writes.array_methods_used.get() {
-            let changed = |span: Span, body: &crate::parser::ast::Block| {
-                writes.array_method_inputs.get(&(span.file_id, span.start))
-                    != Some(&crate::semantic::array_method_effects::Raw::collect(body))
-            };
-            if edit.program.items.iter().any(|item| match item {
-                Item::Function(f) => changed(f.span, &f.body),
-                Item::Class(c) => {
-                    c.constructors.iter().any(|m| changed(m.span, &m.body))
-                        || c.methods.iter().any(|m| changed(m.span, &m.body))
-                }
-                Item::Interface(i) => i.methods.iter().any(|m| {
-                    m.default_body
-                        .as_ref()
-                        .is_some_and(|body| changed(m.span, body))
-                }),
-                _ => false,
-            }) {
-                return Err(topology_change("array method effect evidence changed"));
-            }
-        }
         let id = self.sources[&unit].id(edit);
         let mut region = self.evaluate_tree(
             unit,

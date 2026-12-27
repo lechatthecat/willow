@@ -276,7 +276,7 @@ fn pair_44_deterministic_allocation_scaling() {
 #[test]
 fn pair_45_bounded_channel_send_survives_retry() {
     let (out, ok) = super::support::compile_and_run_with_test_sync(
-        "fn send(channel: Channel<Option<i64>>, ready: Channel<i64>) { let value: Option<i64> = Some(2); ready.send(test_current_task()); channel.send(value); } fn main() { let channel = Channel<Option<i64>>::with_capacity(1); let ready = Channel<i64>::new(); let first: Option<i64> = Some(1); channel.send(first); let task = spawn send(channel, ready); let sender = ready.recv(); while !test_task_parked(sender) { yield(); } gc_collect(); println(channel.recv().unwrap()); task.join(); println(channel.recv().unwrap()); }",
+        "fn send(channel: &mut Channel<Option<i64>>, ready: &mut Channel<i64>) { let value: Option<i64> = Some(2); ready.send(test_current_task()); channel.send(value); } fn main() { let channel = Channel<Option<i64>>::with_capacity(1); let ready = Channel<i64>::new(); let first: Option<i64> = Some(1); channel.send(first); let task = (match channel { captured_argument0 => match ready { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; send(&mut local_channel0, &mut local_channel1) })() } }); let sender = ready.recv(); while !test_task_parked(sender) { yield(); } gc_collect(); println(channel.recv().unwrap()); task.join(); println(channel.recv().unwrap()); }",
         &[],
     );
     assert!(ok, "{out}");

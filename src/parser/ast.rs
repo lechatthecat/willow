@@ -454,6 +454,8 @@ pub struct EffectContract {
     reason = "Retain interface metadata for type checking and serialization"
 )] // fields consumed by the interface type checker
 pub struct InterfaceMethodDecl {
+    #[serde(default)]
+    pub receiver_mutable: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effect_contracts: Vec<EffectContract>,
     pub name: String,
@@ -619,6 +621,8 @@ pub enum ArrayBodyOptimization {
 
 declaration! {
     pub struct MethodDecl {
+        #[serde(default)]
+        pub receiver_mutable: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub effect_contracts: Vec<EffectContract>,
         #[serde(default)]

@@ -1,11 +1,11 @@
 class Counter {
     value: i64;
 
-    pub fn inc(self) {
+    pub fn inc(&mut self) {
         self.value = self.value + 1;
     }
 
-    pub fn add(self, n: i64) {
+    pub fn add(&mut self, n: i64) {
         self.value = self.value + n;
     }
 
@@ -39,7 +39,7 @@ class Dog extends Animal {
         return 1 + self.bonus;
     }
 
-    pub fn set_bonus(self, b: i64) {
+    pub fn set_bonus(&mut self, b: i64) {
         self.bonus = b;
     }
 }

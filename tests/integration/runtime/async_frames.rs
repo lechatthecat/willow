@@ -373,10 +373,10 @@ fn main() { f(); }
 fn async_frame_20_channel_local_not_traced_across_await() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-fn producer(ch: Channel<i64>) { ch.send(11); ch.close(); }
+fn producer(ch: &mut Channel<i64>) { ch.send(11); ch.close(); }
 fn f() -> i64 {
     let ch = Channel<i64>::new();
-    let h = spawn producer(ch);
+    let h = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     sleep(1);
     let v = ch.recv();
     h.join();

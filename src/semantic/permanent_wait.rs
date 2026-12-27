@@ -16,6 +16,9 @@ use crate::semantic::intrinsics::{BuiltinCalls, Intrinsic};
 #[derive(Default, Debug)]
 pub(crate) struct Counts {
     pub syntax: usize,
+    pub lexical_syntax: usize,
+    pub summary_slots: usize,
+    pub capture_entries: usize,
     pub operations: usize,
     pub tasks: usize,
     pub channels: usize,
@@ -31,7 +34,15 @@ pub(crate) struct Analysis {
     pub retained: Option<RetainedWaits>,
 }
 
+mod lexical;
+
 type Slot = usize;
+
+#[derive(Clone, Copy, serde::Serialize)]
+enum Target {
+    Named(usize),
+    Local(usize),
+}
 #[derive(Clone, Copy)]
 enum Value {
     Unknown,
@@ -64,12 +75,12 @@ enum Op {
     },
     Spawn {
         out: Slot,
-        function: usize,
+        function: Target,
         args: Vec<Slot>,
         span: Span,
     },
     Call {
-        function: usize,
+        function: Target,
         args: Vec<Slot>,
     },
     Escape(Slot),
@@ -77,6 +88,7 @@ enum Op {
 
 #[derive(serde::Serialize)]
 struct Summary {
+    locals: Vec<Option<Summary>>,
     // Retained witnesses use the current start of this declaration. Offsets
     // and identities do not participate in semantic change detection.
     #[serde(skip)]
@@ -97,10 +109,6 @@ fn tracked(e: &Expr, types: &IdMap<ExprId, Type>) -> bool {
         .is_some_and(|t| matches!(t.id, B::Channel | B::Task | B::TaskResult))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Keep the exhaustive expression dispatch and its source-order behavior together; named AST fields expand the patterns"
-)]
 fn summarize(
     f: &FunctionDecl,
     functions: &impl Fn(&str) -> Option<usize>,
@@ -117,39 +125,165 @@ fn summarize(
     {
         return None;
     }
+    let lexical = lexical::Lexical::collect(f);
+    counts.lexical_syntax += lexical.syntax;
+    counts.capture_entries += lexical
+        .callables
+        .iter()
+        .map(|c| c.captures.len())
+        .sum::<usize>();
+    let mut summary = summarize_body(
+        AstEvent::Block(&f.body),
+        f.params.iter().map(|p| p.name.as_str()).collect(),
+        f.span,
+        &lexical,
+        functions,
+        types,
+        owners,
+        builtin_calls,
+        resolved_calls,
+        counts,
+    )?;
+    for callable in &lexical.callables {
+        let root = match &callable.data.body {
+            LambdaBody::Block(b) => AstEvent::Block(b),
+            LambdaBody::Expr(e) => AstEvent::Expr(e),
+        };
+        let names = callable
+            .data
+            .params
+            .iter()
+            .map(|p| p.name.as_str())
+            .chain(
+                callable
+                    .captures
+                    .iter()
+                    .map(|&id| lexical.bindings[id].name),
+            )
+            .collect();
+        summary.locals.push(if callable.uncertain {
+            None
+        } else {
+            summarize_body(
+                root,
+                names,
+                f.span,
+                &lexical,
+                functions,
+                types,
+                owners,
+                builtin_calls,
+                resolved_calls,
+                counts,
+            )
+        });
+    }
+    Some(summary)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared borrowed inputs for named and lexical summaries"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Shared exhaustive operation dispatch"
+)]
+fn summarize_body<'a>(
+    root: AstEvent<'a>,
+    parameters: Vec<&'a str>,
+    span: Span,
+    lexical: &lexical::Lexical<'a>,
+    functions: &impl Fn(&str) -> Option<usize>,
+    types: &IdMap<ExprId, Type>,
+    owners: &IdMap<ExprId, TypeId>,
+    builtin_calls: &BuiltinCalls,
+    resolved_calls: &IdMap<ExprId, Option<FunctionId>>,
+    counts: &mut Counts,
+) -> Option<Summary> {
     let mut summary = Summary {
+        locals: Vec::new(),
         owner: None,
-        params: f.params.len(),
-        slots: f.params.len() + 1,
+        params: parameters.len(),
+        slots: parameters.len() + 1,
         ops: vec![],
         leaf: true,
-        span: f.span,
+        span,
     };
     // Slot zero represents untracked scalar values, never a known handle.
-    let mut names: HashMap<&str, Slot> = f
-        .params
+    let mut names: HashMap<&str, Slot> = parameters
         .iter()
         .enumerate()
-        .map(|(i, p)| (p.name.as_str(), i + 1))
+        .map(|(i, n)| (*n, i + 1))
         .collect();
+    type Callable = std::rc::Rc<(usize, Vec<Slot>)>;
+    type SavedBinding<'a> = (&'a str, Option<Slot>, Option<Callable>);
+    let mut callable_values: HashMap<ExprId, Callable> = HashMap::new();
+    let mut callable_names: HashMap<&str, Callable> = HashMap::new();
+    let mut scopes: Vec<Vec<SavedBinding<'_>>> = vec![Vec::new()];
+    let mut patterns = HashMap::new();
     let mut values = HashMap::new();
     // Only zero, one and many sends matter. Keep the first two per identity;
     // later sends cannot restore unique delivery or introduce an earlier
     // closed/bounded-send barrier. Argument ASTs are still fully traversed.
     let mut sends: HashMap<Slot, u8> = HashMap::new();
-    let walk = AstWalk::new(AstEvent::Block(&f.body));
-    for event in walk {
+    let mut walk = AstWalk::new(root);
+    while let Some(event) = walk.next() {
         counts.syntax += 1;
         match event {
+            AstEvent::EnterScope => scopes.push(Vec::new()),
+            AstEvent::ExitScope => {
+                for (name, old, callable) in scopes.pop()?.into_iter().rev() {
+                    if let Some(value) = old {
+                        names.insert(name, value);
+                    } else {
+                        names.remove(name);
+                    }
+                    if let Some(value) = callable {
+                        callable_names.insert(name, value);
+                    } else {
+                        callable_names.remove(name);
+                    }
+                }
+            }
+            AstEvent::Pattern(pattern) => {
+                if let Some(&source) = patterns.get(&pattern.id()) {
+                    let Pattern::Binding { name, .. } = pattern else {
+                        return None;
+                    };
+                    let old = names.insert(name, *values.get(&source)?);
+                    let previous = callable_names.remove(name.as_str());
+                    if let Some(callable) = callable_values.get(&source) {
+                        callable_names.insert(name, callable.clone());
+                    }
+                    scopes.last_mut()?.push((name, old, previous));
+                }
+            }
             AstEvent::Stmt(stmt)
                 if !matches!(stmt, Stmt::Let(_) | Stmt::Expr(_) | Stmt::Return(_)) =>
             {
                 return None;
             }
+            AstEvent::Lambda(_) => walk.skip_children(),
             AstEvent::ExitStmt(Stmt::Let(s)) => {
+                let previous = callable_names.remove(s.name.as_str());
+                let old = names.get(s.name.as_str()).copied();
+                scopes.last_mut()?.push((&s.name, old, previous));
+                if let Some(callable) = callable_values.get(&s.init.id()) {
+                    if s.mutable {
+                        return None;
+                    }
+                    callable_names.insert(&s.name, callable.clone());
+                }
                 names.insert(&s.name, *values.get(&s.init.id())?);
             }
             AstEvent::ExitStmt(Stmt::Return(s)) => {
+                if s.value
+                    .as_ref()
+                    .is_some_and(|e| callable_values.contains_key(&e.id()))
+                {
+                    return None;
+                }
                 if let Some(e) = &s.value
                     && tracked(e, types)
                 {
@@ -158,6 +292,29 @@ fn summarize(
                 break; // Unreachable suffixes cannot send, cancel or wait.
             }
             AstEvent::Expr(e) => {
+                if let ExprKind::Match { data } = &e.kind {
+                    let [arm] = data.arms.as_slice() else {
+                        return None;
+                    };
+                    if !arm.guard.is_empty() || !matches!(arm.pattern, Pattern::Binding { .. }) {
+                        return None;
+                    }
+                    patterns.insert(arm.pattern.id(), data.scrutinee.id());
+                    continue;
+                }
+                if let ExprKind::Lambda { .. } = &e.kind {
+                    let id = lexical.by_expr[&e.id()];
+                    let callable = &lexical.callables[id - 1];
+                    let captures = callable
+                        .captures
+                        .iter()
+                        .map(|&binding| names.get(lexical.bindings[binding].name).copied())
+                        .collect::<Option<Vec<_>>>()?;
+                    callable_values.insert(e.id(), std::rc::Rc::new((id - 1, captures)));
+                    values.insert(e.id(), 0);
+                    walk.skip_children();
+                    continue;
+                }
                 if !matches!(
                     e,
                     Expr {
@@ -206,9 +363,33 @@ fn summarize(
                 };
                 match e {
                     Expr {
+                        kind: ExprKind::Match { data },
+                        ..
+                    } => {
+                        let body = match &data.arms[0].body {
+                            MatchBody::Expr(body) => body.as_ref(),
+                            MatchBody::Block(block) if data.block_arm_tail => {
+                                let Some(Stmt::Expr(tail)) = block.stmts.last() else {
+                                    return None;
+                                };
+                                &tail.expr
+                            }
+                            _ => return None,
+                        };
+                        out = *values.get(&body.id())?;
+                        if let Some(callable) = callable_values.get(&body.id()) {
+                            callable_values.insert(e.id(), callable.clone());
+                        }
+                    }
+                    Expr {
                         kind: ExprKind::Var { name },
                         ..
-                    } => out = *names.get(name.as_str())?,
+                    } => {
+                        out = *names.get(name.as_str())?;
+                        if let Some(callable) = callable_names.get(name.as_str()) {
+                            callable_values.insert(e.id(), callable.clone());
+                        }
+                    }
                     Expr {
                         kind: ExprKind::Call { .. },
                         ..
@@ -311,18 +492,34 @@ fn summarize(
                         kind: ExprKind::Call { data: c },
                         span: _c_span,
                         ..
-                    } if !names.contains_key(c.callee.as_str()) => {
-                        let function = functions(c.callee.as_str())?;
-                        let args = c
+                    } => {
+                        let local = callable_names
+                            .get(c.callee.as_str())
+                            .map(|value| value.as_ref());
+                        let function = if let Some((id, _)) = local {
+                            Target::Local(*id)
+                        } else {
+                            if names.contains_key(c.callee.as_str()) {
+                                return None;
+                            }
+                            Target::Named(functions(c.callee.as_str())?)
+                        };
+                        let mut args = c
                             .args
                             .iter()
                             .map(|a| {
-                                if a.mode != CallArgMode::Value {
+                                if callable_values.contains_key(&a.expr.id()) {
+                                    return None;
+                                }
+                                if a.mode != CallArgMode::Value && e.spawn_keyword().is_some() {
                                     return None;
                                 }
                                 values.get(&a.expr.id()).copied()
                             })
                             .collect::<Option<Vec<_>>>()?;
+                        if let Some((_, captures)) = local {
+                            args.extend(captures);
+                        }
                         if e.spawn_keyword().is_some() {
                             summary.ops.push(Op::Spawn {
                                 out: slot,
@@ -374,6 +571,15 @@ fn summarize(
             _ => {}
         }
     }
+    if let AstEvent::Expr(expr) = root {
+        if callable_values.contains_key(&expr.id()) {
+            return None;
+        }
+        if tracked(expr, types) {
+            summary.ops.push(Op::Escape(*values.get(&expr.id())?));
+        }
+    }
+    counts.summary_slots += summary.slots;
     Some(summary)
 }
 
@@ -416,13 +622,26 @@ impl Region {
             waits: Vec::new(),
         });
         counts.tasks += 1;
-        region.instantiate(summary, &[], 0, &summaries, &locate, counts)?;
+        region.instantiate(
+            summary,
+            &summary.locals,
+            &[],
+            0,
+            &summaries,
+            &locate,
+            counts,
+        )?;
         region.diagnose(counts)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared named/local summary instantiation with owner table and diagnostic mapping"
+    )]
     fn instantiate<'a>(
         &mut self,
         summary: &Summary,
+        locals: &[Option<Summary>],
         args: &[Value],
         task: usize,
         summaries: &impl Fn(usize) -> Option<&'a Summary>,
@@ -500,7 +719,10 @@ impl Region {
                     args,
                     span,
                 } => {
-                    let callee = summaries(*function)?;
+                    let callee = match function {
+                        Target::Named(id) => summaries(*id)?,
+                        Target::Local(id) => locals.get(*id)?.as_ref()?,
+                    };
                     // No recursive expansion: nested/recursive task factories are unknown.
                     if !callee.leaf {
                         return None;
@@ -512,16 +734,35 @@ impl Region {
                         waits: vec![],
                     });
                     counts.tasks += 1;
-                    self.instantiate(callee, &args, child, summaries, locate, counts)?;
+                    self.instantiate(
+                        callee,
+                        &callee.locals,
+                        &args,
+                        child,
+                        summaries,
+                        locate,
+                        counts,
+                    )?;
                     slots[*out] = Value::Task(child);
                 }
                 Op::Call { function, args } => {
-                    let callee = summaries(*function)?;
+                    let callee = match function {
+                        Target::Named(id) => summaries(*id)?,
+                        Target::Local(id) => locals.get(*id)?.as_ref()?,
+                    };
                     if !callee.leaf {
                         return None;
                     }
                     let args: Vec<_> = args.iter().map(|s| slots[*s]).collect();
-                    self.instantiate(callee, &args, task, summaries, locate, counts)?;
+                    self.instantiate(
+                        callee,
+                        &callee.locals,
+                        &args,
+                        task,
+                        summaries,
+                        locate,
+                        counts,
+                    )?;
                 }
                 Op::Escape(value) if !matches!(slots[*value], Value::Unknown) => return None,
                 Op::Escape(_) => {}
@@ -688,6 +929,9 @@ fn check_impl(
             .map(|mut s| {
                 if retain && !s.ops.is_empty() {
                     s.owner = Some(FunctionId::free(&f.name));
+                    for local in s.locals.iter_mut().flatten() {
+                        local.owner = s.owner;
+                    }
                 }
                 s
             })
@@ -730,11 +974,14 @@ fn check_impl(
 }
 
 fn wait_dependencies(summary: &Summary) -> std::collections::HashSet<usize> {
-    summary
-        .ops
-        .iter()
+    std::iter::once(summary)
+        .chain(summary.locals.iter().filter_map(Option::as_ref))
+        .flat_map(|summary| summary.ops.iter())
         .filter_map(|op| match op {
-            Op::Call { function, .. } | Op::Spawn { function, .. } => Some(*function),
+            Op::Call { function, .. } | Op::Spawn { function, .. } => match function {
+                Target::Named(id) => Some(*id),
+                Target::Local(_) => None,
+            },
             _ => None,
         })
         .collect()
@@ -799,6 +1046,9 @@ impl RetainedWaits {
         );
         if let Some(summary) = &mut summary {
             summary.owner = Some(FunctionId::free(&function.name));
+            for local in summary.locals.iter_mut().flatten() {
+                local.owner = summary.owner;
+            }
         }
         let changed = crate::compiler_db::syntax::semantic(&summary)
             != crate::compiler_db::syntax::semantic(&self.summaries[id]);

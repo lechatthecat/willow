@@ -1,39 +1,39 @@
 // Share the lock; transfer channel payloads; lend local objects until terminal join.
 class Counter {
     pub value: i64;
-    pub fn add(self, amount: i64) { self.value += amount; }
+    pub fn add(&mut self, amount: i64) { self.value += amount; }
 }
 
-fn add(shared: Mutex<Counter>, amount: i64) {
-    lock shared as counter { counter.add(amount); }
+fn add(shared: &mut Mutex<Counter>, amount: i64) {
+    lock shared as mut counter { counter.add(amount); }
 }
 
-fn receive(channel: Channel<Counter>) -> i64 {
+fn receive(channel: &mut Channel<Counter>) -> i64 {
     let counter = channel.recv();
     counter.add(1);
     return counter.value;
 }
 
-fn lend(counter: Counter) { counter.add(1); }
+fn lend(counter: &mut Counter) { counter.add(1); }
 
 fn main() {
     let shared = Mutex::new(new Counter(0));
-    let first = spawn add(shared, 1);
-    let second = spawn add(shared, 2);
+    let first = spawn (|| { let mut handle=shared; add(&mut handle, 1); })();
+    let second = spawn (|| { let mut handle=shared; add(&mut handle, 2); })();
     first.join();
     second.join();
     lock shared as counter { println(counter.value); }
 
     let channel: Channel<Counter> = Channel::new();
-    let receiver = spawn receive(channel);
+    let receiver = spawn (|| { let mut input=channel; receive(&mut input) })();
     let outgoing = new Counter(7);
     channel.send(outgoing);
     // outgoing belongs to the receiver now; use its returned scalar result.
     println(receiver.join());
 
-    let local = new Counter(10);
+    let mut local = new Counter(10);
     let alias = local;
-    lend(local);
+    lend(&mut local);
     // All local aliases become available again after the exclusive loan ends.
     println(alias.value);
 }

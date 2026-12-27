@@ -32,7 +32,7 @@ fn read_http(stream: TcpStream, tls: Tls, http: Http, response: bool) -> Result<
     }
     return Err("unreachable");
 }
-fn serve(listener: TcpListener, cert: String, key: String, waiting: Option<Channel<bool>>) -> Result<String, String> {
+fn serve(listener: TcpListener, cert: String, key: String, waiting: &mut Option<Channel<bool>>) -> Result<String, String> {
     let stream = match net::accept_async(listener).join() {
         Ok(value) => value, Err(_) => return Err("accept failed"),
     };
@@ -93,7 +93,7 @@ fn main() {
     if env::arg(2).unwrap_or("") == "cancel" {
         let before = tls_drops();
         let waiting = Channel<bool>::new();
-        let server = spawn serve(listener, cert, key, Some(waiting));
+        let server = spawn (|| { let mut signal:Option<Channel<bool>>=Some(waiting); serve(listener, cert, key, &mut signal) })();
         let client = (net::connect_async(net::local_addr(listener).unwrap()).join()).unwrap();
         select {
             let ready = waiting.recv() => {}
@@ -112,7 +112,7 @@ fn main() {
         println(eof.len() == 0);
         return;
     }
-    let server = spawn serve(listener, cert, key, None);
+    let server = spawn (|| { let mut signal:Option<Channel<bool>>=None; serve(listener, cert, key, &mut signal) })();
     let mode = env::arg(2).unwrap_or("");
     let client = spawn request(net::local_addr(listener).unwrap(), cert, mode);
     if mode != "" {

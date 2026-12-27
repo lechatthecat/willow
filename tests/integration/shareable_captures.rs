@@ -13,13 +13,13 @@ fn shareable_captures_execute_across_tasks_channels_fields_and_returns() {
 #[test]
 fn shareable_captures_survive_gc_after_channel_transfer() {
     let source = r#"
-fn produce(channel: Channel<fn() -> String>) {
+fn produce(channel: &mut Channel<fn() -> String>) {
     let text = "captured " + "string";
     channel.send(|| { gc_collect(); return text; });
 }
 fn main() {
-    let channel = Channel<fn() -> String>::new();
-    produce(channel);
+    let mut channel = Channel<fn() -> String>::new();
+    produce(&mut channel);
     gc_collect();
     let f = channel.recv();
     gc_minor_collect();

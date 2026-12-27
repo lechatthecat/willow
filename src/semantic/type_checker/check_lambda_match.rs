@@ -409,7 +409,7 @@ impl TypeChecker {
         expected_closure: bool,
     ) -> (Type, Vec<String>) {
         let capture_errors_start = self.errors.len();
-        let start = self.begin_array_lambda(l.kind);
+        let start = self.begin_array_lambda(l);
         let previous_body = std::mem::replace(&mut self.local.current_body, lambda_body);
         if let Some(callable) = lambda_callable {
             // A lambda without call sites still owns a graph node; a missing

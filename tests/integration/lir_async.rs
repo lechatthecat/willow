@@ -59,7 +59,7 @@ fn main() {
 fn async_channel_claim_losing_channels_release_values_for_other_receivers() {
     assert_channel_claim_configs(
         r#"
-fn receive(ch: Channel<i64>) -> i64 { return ch.recv(); }
+fn receive(ch: &mut Channel<i64>) -> i64 { return ch.recv(); }
 fn complete() -> i64 { return 7; }
 fn main() {
     let a = Channel<i64>::new();
@@ -78,8 +78,8 @@ fn main() {
             let value = done.join() => { selected = 3; }
             sleep(5000) => { println("timeout"); }
         }
-        if selected != 1 { let task = spawn receive(a); total = total + task.join(); }
-        if selected != 2 { let task = spawn receive(b); total = total + task.join(); }
+        if selected != 1 { let task = spawn (|| { let mut local_channel0 = a; receive(&mut local_channel0) })(); total = total + task.join(); }
+        if selected != 2 { let task = spawn (|| { let mut local_channel0 = b; receive(&mut local_channel0) })(); total = total + task.join(); }
         i = i + 1;
     }
     println(total);
@@ -93,7 +93,7 @@ fn main() {
 fn async_channel_claim_shared_receivers_keep_reference_payloads_across_wakes() {
     assert_channel_claim_configs(
         r#"
-fn receive(ch: Channel<String>) -> i64 {
+fn receive(ch: &mut Channel<String>) -> i64 {
     let mut count = 0;
     let mut i = 0;
     while i < 8 {
@@ -104,17 +104,17 @@ fn receive(ch: Channel<String>) -> i64 {
     }
     return count;
 }
-fn produce(ch: Channel<String>) {
+fn produce(ch: &mut Channel<String>) {
     let mut i = 0;
     while i < 24 { ch.send("payload" + "!"); i = i + 1; }
 }
 fn main() {
     let ch = Channel<String>::with_capacity(1);
-    let a = spawn receive(ch);
-    let b = spawn receive(ch);
-    let c = spawn receive(ch);
+    let a = spawn (|| { let mut local_channel0 = ch; receive(&mut local_channel0) })();
+    let b = spawn (|| { let mut local_channel0 = ch; receive(&mut local_channel0) })();
+    let c = spawn (|| { let mut local_channel0 = ch; receive(&mut local_channel0) })();
     sleep(2);
-    let producer = spawn produce(ch);
+    let producer = spawn (|| { let mut local_channel0 = ch; produce(&mut local_channel0) })();
     let total = a.join() + b.join() + c.join();
     producer.join();
     println(total);
@@ -1185,7 +1185,7 @@ fn pick(ch: Channel<String>) -> Channel<String> {
     println("operand");
     return ch;
 }
-fn produce(ch: Channel<String>) {
+fn produce(ch: &mut Channel<String>) {
     sleep(10);
     ch.send("payload");
 }
@@ -1195,7 +1195,7 @@ fn tag(value: String) -> String {
 }
 fn main() {
     let ch = Channel<String>::new();
-    let producer = spawn produce(ch);
+    let producer = spawn (|| { let mut local_channel0 = ch; produce(&mut local_channel0) })();
     select {
         let value = pick(ch).recv() => { println(tag(value)); }
         sleep(5000) => { println("late"); }
@@ -1261,7 +1261,7 @@ fn async_lir_58_defer_cancel_entry_survives_gc_stress() {
     // Wait for defer registration and cancellation completion explicitly;
     // timer margins can cancel before the worker starts on a loaded runner.
     let source = r#"
-fn worker(entered: Channel<i64>, hold: Channel<i64>) -> i64 {
+fn worker(entered: &mut Channel<i64>, hold: &mut Channel<i64>) -> i64 {
     let value = "a" + "b";
     defer println(value + "!");
     entered.send(1);
@@ -1270,7 +1270,7 @@ fn worker(entered: Channel<i64>, hold: Channel<i64>) -> i64 {
 fn main() {
     let entered = Channel<i64>::new();
     let hold = Channel<i64>::new();
-    let task = spawn worker(entered, hold);
+    let task = spawn (|| { let mut local_channel0 = entered; let mut local_channel1 = hold; worker(&mut local_channel0, &mut local_channel1) })();
     entered.recv();
     task.cancel();
     match task.join_result() {
@@ -1358,13 +1358,13 @@ fn async_lir_62_task_cancellation_methods_use_lir() {
     // The worker parks on a channel nobody sends to, so it can never reach
     // `Completed` first and turn the second probe into a scheduling race.
     let source = r#"
-fn worker(ch: Channel<i64>) -> i64 {
+fn worker(ch: &mut Channel<i64>) -> i64 {
     let value = ch.recv();
     return value;
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let task = spawn worker(ch);
+    let task = spawn (|| { let mut local_channel0 = ch; worker(&mut local_channel0) })();
     println(task.is_cancelled());
     task.cancel();
     println(task.is_cancelled());
@@ -1383,7 +1383,7 @@ fn async_lir_63_task_result_reports_cancellation_as_a_value() {
     // `Cancelled` cannot depend on when the scheduler first polled it.
     let source = r#"
 fn worker(n: i64) -> i64 { return n * 2; }
-fn blocked(ch: Channel<i64>) -> i64 { return ch.recv(); }
+fn blocked(ch: &mut Channel<i64>) -> i64 { return ch.recv(); }
 fn main() {
     let done = spawn worker(21);
     match done.join_result() {
@@ -1391,7 +1391,7 @@ fn main() {
         Err(cancelled) => println("cancelled"),
     }
     let ch = Channel<i64>::new();
-    let stopped = spawn blocked(ch);
+    let stopped = spawn (|| { let mut local_channel0 = ch; blocked(&mut local_channel0) })();
     stopped.cancel();
     match stopped.join_result() {
         Ok(value) => println(value),
@@ -1517,7 +1517,7 @@ fn async_lir_67_a_parked_select_probe_does_not_consume_a_rotation() {
     // BOTH cases ready, so its picks are decided purely by the rotation counter
     // and expose any extra call the parked probe made.
     let source = r#"
-fn late(ch: Channel<i64>) -> i64 {
+fn late(ch: &mut Channel<i64>) -> i64 {
     sleep(5);
     ch.send(7);
     return 0;
@@ -1525,7 +1525,7 @@ fn late(ch: Channel<i64>) -> i64 {
 
 fn main() {
     let slow = Channel<i64>::new();
-    let waiter = spawn late(slow);
+    let waiter = spawn (|| { let mut local_channel0 = slow; late(&mut local_channel0) })();
     select {
         let v = slow.recv() => { println("woke " + v.to_string()); }
     }
@@ -1971,7 +1971,7 @@ fn main() { println(run()); }
 fn async_lir_81_recovery_reached_from_a_channel_resume_state() {
     assert_recovery(
         r#"
-fn feed(ch: Channel<i64>) -> i64 {
+fn feed(ch: &mut Channel<i64>) -> i64 {
     sleep(1);
     ch.send(5);
     return 0;
@@ -1979,7 +1979,7 @@ fn feed(ch: Channel<i64>) -> i64 {
 fn run(fail: bool) -> i64 {
     let mut seen = -1;
     let ch = Channel<i64>::new();
-    let producer = spawn feed(ch);
+    let producer = spawn (|| { let mut local_channel0 = ch; feed(&mut local_channel0) })();
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
@@ -2006,7 +2006,7 @@ fn main() {
 fn async_lir_82_recovery_reached_from_a_select_resume_state() {
     assert_recovery(
         r#"
-fn feed(ch: Channel<i64>) -> i64 {
+fn feed(ch: &mut Channel<i64>) -> i64 {
     sleep(1);
     ch.send(9);
     return 0;
@@ -2014,7 +2014,7 @@ fn feed(ch: Channel<i64>) -> i64 {
 fn run(fail: bool) -> i64 {
     let mut seen = -1;
     let ch = Channel<i64>::new();
-    let producer = spawn feed(ch);
+    let producer = spawn (|| { let mut local_channel0 = ch; feed(&mut local_channel0) })();
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
@@ -2112,7 +2112,7 @@ fn async_lir_85_cancelling_a_task_with_an_open_recovery_scope_runs_its_defer_onc
     // margin instead would leave the order to the scheduler.
     assert_recovery(
         r#"
-fn slow(entered: Channel<i64>) -> i64 {
+fn slow(entered: &mut Channel<i64>) -> i64 {
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
@@ -2126,7 +2126,7 @@ fn slow(entered: Channel<i64>) -> i64 {
 }
 fn main() {
     let entered = Channel<i64>::new();
-    let t = spawn slow(entered);
+    let t = spawn (|| { let mut local_channel0 = entered; slow(&mut local_channel0) })();
     entered.recv();
     t.cancel();
     match t.join_result() {
@@ -2149,7 +2149,7 @@ fn async_lir_86_a_defer_consumed_by_the_recovery_is_not_rerun_by_a_later_cancel(
     // open, which printed `d: clean` on macos-15.
     assert_recovery(
         r#"
-fn run(recovered: Channel<i64>, hold: Channel<i64>) -> i64 {
+fn run(recovered: &mut Channel<i64>, hold: &mut Channel<i64>) -> i64 {
     if true {
         defer match recover() {
             Some(info) => println("d: " + info.message),
@@ -2164,7 +2164,7 @@ fn run(recovered: Channel<i64>, hold: Channel<i64>) -> i64 {
 fn main() {
     let recovered = Channel<i64>::new();
     let hold = Channel<i64>::new();
-    let t = spawn run(recovered, hold);
+    let t = spawn (|| { let mut local_channel0 = recovered; let mut local_channel1 = hold; run(&mut local_channel0, &mut local_channel1) })();
     recovered.recv();
     t.cancel();
     match t.join_result() {

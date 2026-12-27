@@ -2429,12 +2429,12 @@ fn parallel_std_builtin_effects_remain_visible() {
         ),
         (
             "atomic",
-            "fn leaf(a:AtomicI64){a.store(1);} fn subject(a:AtomicI64){leaf(a);leaf(a);}",
+            "fn leaf(a:&mut AtomicI64){a.store(1);} fn subject(a:&mut AtomicI64){leaf(&mut a);leaf(&mut a);}",
             Some("sync.atomic"),
         ),
         (
             "channel",
-            "fn leaf(c:Channel<i64>){c.send(1);} fn subject(c:Channel<i64>){leaf(c);leaf(c);}",
+            "fn leaf(c:&mut Channel<i64>){c.send(1);} fn subject(c:&mut Channel<i64>){leaf(&mut c);leaf(&mut c);}",
             Some("sync.channel"),
         ),
     ];
@@ -2469,7 +2469,31 @@ fn parallel_std_builtin_effects_remain_visible() {
             );
             continue;
         };
-        assert_ne!(pairs[0]["rewrite_safety"], "proven", "{name}: {report}");
+        if matches!(
+            name,
+            "substring" | "byte_at" | "repeat" | "replace" | "nested_panic"
+        ) {
+            // Pure child panics are observed by joins in source order.
+            assert_eq!(pairs[0]["rewrite_safety"], "proven", "{name}: {report}");
+            let rewritten = source.replace(
+                "leaf(x);leaf(x);",
+                "let first=spawn leaf(x);let second=spawn leaf(x);first.join();second.join();",
+            );
+            assert_ne!(rewritten, source);
+            fs::write(
+                fixture.0.join("main.wi"),
+                format!("{rewritten} fn main(){{}}"),
+            )
+            .unwrap();
+            let checked = fixture.run(&["check", "main.wi"]);
+            assert!(
+                checked.status.success(),
+                "{}",
+                String::from_utf8_lossy(&checked.stderr)
+            );
+        } else {
+            assert_ne!(pairs[0]["rewrite_safety"], "proven", "{name}: {report}");
+        }
         assert!(
             has_code(&report, reason)
                 || pairs[0]["obligations"]

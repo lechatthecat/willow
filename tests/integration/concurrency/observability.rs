@@ -6,7 +6,7 @@ use crate::support::*;
 fn observability_01_scheduler_trace_reports_lifecycle_and_timer_events() {
     let (out, trace, ok) = compile_and_run_with_virtual_time_output(
         r#"
-fn work(ready: Channel<i64>) -> i64 {
+fn work(ready: &mut Channel<i64>) -> i64 {
     ready.send(test_current_task());
     sleep(2);
     return 42;
@@ -14,7 +14,7 @@ fn work(ready: Channel<i64>) -> i64 {
 fn main() {
     test_set_time(0);
     let ready = Channel<i64>::new();
-    let task = spawn work(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; work(&mut local_channel0) })();
     let id = ready.recv();
     while !test_task_parked(id) { yield(); }
     // The sleep is registered at 0; advancing to 3 makes its 2ms deadline due.

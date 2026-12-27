@@ -3,12 +3,12 @@ use super::*;
 #[test]
 fn joined_panic_source_order_and_repeated_recovery() {
     let source = r#"
-fn first(gate: Channel<i64>) -> i64 { gate.recv(); panic("first"); }
-fn second(gate: Channel<i64>) -> i64 { gate.send(1); panic("second"); }
+fn first(gate: &mut Channel<i64>) -> i64 { gate.recv(); panic("first"); }
+fn second(gate: &mut Channel<i64>) -> i64 { gate.send(1); panic("second"); }
 fn main() {
     let gate = Channel<i64>::with_capacity(1);
-    let a = spawn first(gate);
-    let b = spawn second(gate);
+    let a = spawn (|| { let mut local_channel0 = gate; first(&mut local_channel0) })();
+    let b = spawn (|| { let mut local_channel0 = gate; second(&mut local_channel0) })();
     if true {
         defer match recover() { Some(info) => println(info.message), None => {} }
         println(a.join());
@@ -107,13 +107,13 @@ fn main() {
 #[test]
 fn joined_panic_later_task_finishes_first_and_survives_gc() {
     let source = r#"
-fn first(gate:Channel<i64>)->i64 { gate.recv(); panic("first"); }
-fn second(ready:Channel<i64>)->i64 { ready.send(test_current_task()); panic("second"); }
+fn first(gate:&mut Channel<i64>)->i64 { gate.recv(); panic("first"); }
+fn second(ready:&mut Channel<i64>)->i64 { ready.send(test_current_task()); panic("second"); }
 fn main() {
     let gate=Channel<i64>::with_capacity(1);
     let ready=Channel<i64>::with_capacity(1);
-    let a=spawn first(gate);
-    let b=spawn second(ready);
+    let a=spawn (|| { let mut local_channel0 = gate; first(&mut local_channel0) })();
+    let b=spawn (|| { let mut local_channel0 = ready; second(&mut local_channel0) })();
     let id=ready.recv();
     while !test_task_finished(id) { yield(); }
     for i in 0..32 { let noise="allocation-"+i.to_string(); }
@@ -142,7 +142,7 @@ fn main() {
 fn joined_panic_local_task_and_cancelled_result() {
     let source = r#"
 fn fail()->i64 { panic("local"); }
-fn wait(gate:Channel<i64>)->i64 { gate.recv(); return 1; }
+fn wait(gate:&mut Channel<i64>)->i64 { gate.recv(); return 1; }
 fn main() {
     local {
         if true {
@@ -151,7 +151,7 @@ fn main() {
         }
     }
     let gate=Channel<i64>::new();
-    let t=spawn wait(gate); t.cancel();
+    let t=spawn (|| { let mut local_channel0 = gate; wait(&mut local_channel0) })(); t.cancel();
     match t.join_result() { Ok(v)=>println(v), Err(_)=>println("cancelled") }
 }
 "#;
@@ -208,7 +208,7 @@ fn main() {
 #[test]
 fn joined_panic_cancellation_cleanup_is_observed_at_join() {
     let source = r#"
-fn work(ready:Channel<i64>, gate:Channel<i64>)->i64 {
+fn work(ready:&mut Channel<i64>, gate:&mut Channel<i64>)->i64 {
     defer panic("cleanup");
     ready.send(test_current_task());
     gate.recv();
@@ -216,7 +216,7 @@ fn work(ready:Channel<i64>, gate:Channel<i64>)->i64 {
 }
 fn main() {
     let ready=Channel<i64>::new(); let gate=Channel<i64>::new();
-    let t=spawn work(ready,gate);
+    let t=spawn (|| { let mut local_channel0 = ready; let mut local_channel1 = gate; work(&mut local_channel0, &mut local_channel1) })();
     let id=ready.recv();
     while !test_task_parked(id) { yield(); }
     t.cancel();

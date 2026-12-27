@@ -15,11 +15,11 @@ class Gradients {
     return Ok(new Gradients(values, steps));
 }
 
-fn publish(@sending batch: Array<i64>, out: Channel<Array<i64>>) {
+fn publish(@sending batch: Array<i64>, out: &mut Channel<Array<i64>>) {
     out.send(batch);
 }
 
-fn worker(out: Channel<Gradients>) {
+fn worker(out: &mut Channel<Gradients>) {
     match compute(3) {
         Ok(g) => { out.send(g); }
         Err(_) => { out.close(); }
@@ -28,14 +28,14 @@ fn worker(out: Channel<Gradients>) {
 
 fn main() {
     let results: Channel<Gradients> = Channel::new();
-    let task = spawn worker(results);
+    let task = spawn (|| { let mut output=results; worker(&mut output); })();
     let g = results.recv();
     println(g.steps);
     println(g.values.len());
     task.join();
 
-    let batches: Channel<Array<i64>> = Channel::new();
+    let mut batches: Channel<Array<i64>> = Channel::new();
     let batch = [4, 5];
-    publish(batch, batches);
+    publish(batch, &mut batches);
     println(batches.recv()[1]);
 }

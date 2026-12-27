@@ -281,12 +281,12 @@ fn test_await_returns_when_target_completes_not_draining_all() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
 fn a_task() -> i64 { return 1; }
-fn b_task(gate: Channel<i64>, ready: Channel<i64>) -> i64 { println(91); ready.send(test_current_task()); gate.recv(); println(92); return 2; }
+fn b_task(gate: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { println(91); ready.send(test_current_task()); gate.recv(); println(92); return 2; }
 fn main() {
     let a = spawn a_task();
     let gate = Channel<i64>::new();
     let ready = Channel<i64>::new();
-    let b = spawn b_task(gate, ready);
+    let b = spawn (|| { let mut local_channel0 = gate; let mut local_channel1 = ready; b_task(&mut local_channel0, &mut local_channel1) })();
     let id = ready.recv();
     while !test_task_parked(id) { yield(); }
     println(a.join());
@@ -358,7 +358,7 @@ fn test_await_does_not_hang_on_unrelated_long_task() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
 fn quick() -> i64 { yield(); return 42; }
-fn slow(gate: Channel<i64>, ready: Channel<i64>) -> i64 {
+fn slow(gate: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 {
     ready.send(test_current_task());
     return gate.recv();
 }
@@ -366,7 +366,7 @@ fn main() {
     let a = spawn quick();
     let gate = Channel<i64>::new();
     let ready = Channel<i64>::new();
-    let b = spawn slow(gate, ready);
+    let b = spawn (|| { let mut local_channel0 = gate; let mut local_channel1 = ready; slow(&mut local_channel0, &mut local_channel1) })();
     let id = ready.recv();
     while !test_task_parked(id) { yield(); }
     println(a.join());

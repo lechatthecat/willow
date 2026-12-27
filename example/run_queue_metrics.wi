@@ -2,7 +2,7 @@
 // assuming a fixed schedule or a transaction across several getters. Each spawn
 // is published once, to the spawning worker's local queue or to the global
 // queue, so only the sum of both push counters has a fixed lower bound.
-fn measured_worker(done: Channel<i64>) {
+fn measured_worker(done: &mut Channel<i64>) {
     yield();
     done.send(1);
 }
@@ -12,7 +12,7 @@ fn main() {
     let done = Channel<i64>::new();
     let mut i = 0;
     while i < 16 {
-        spawn measured_worker(done);
+        spawn (|| { let mut channel0=done; measured_worker(&mut channel0); })();
         i = i + 1;
     }
     i = 0;

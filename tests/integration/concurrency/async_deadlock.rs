@@ -3,13 +3,13 @@ use super::*;
 #[test]
 fn async_deadlock_reports_both_mutually_waiting_tasks() {
     let source = r#"fn inbox() -> Channel<i64> { return Channel<i64>::new(); }
-fn counterpart(request: Channel<i64>, reply: Channel<i64>) {
+fn counterpart(request: &mut Channel<i64>, reply: &mut Channel<i64>) {
     reply.send(request.recv());
 }
 fn main() {
     let request = inbox();
     let reply = inbox();
-    let peer = spawn counterpart(request, reply);
+    let peer = spawn (|| { let mut local_channel0 = request; let mut local_channel1 = reply; counterpart(&mut local_channel0, &mut local_channel1) })();
     request.send(reply.recv());
     peer.join();
 }
@@ -29,7 +29,7 @@ fn main() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{stderr}");
         assert_eq!(stderr.matches("\n  task ").count(), 2, "{stderr}");
-        for (name, line) in [("main", 9), ("counterpart", 3)] {
+        for (name, line) in [("main", 9), ("$lambda.0", 3)] {
             let task = stderr
                 .split("\n  task ")
                 .skip(1)
@@ -51,20 +51,20 @@ fn async_deadlock_reports_every_join_in_a_mutual_task_cycle() {
     // The sending contracts keep spawned handles independent of borrowed
     // inputs. Transfer each handle once; main waits for a completion message
     // instead of trying to join a handle it has already transferred.
-    let source = r#"fn inbox() -> Channel<Task<void>> { return Channel<Task<void>>::new(); }
-@sending fn left(incoming: Channel<Task<void>>, done: Channel<i64>) {
-    incoming.recv().join();
-    done.send(1);
+    let source = r#"class Queues { pub static a: Channel<Task<void>> = Channel<Task<void>>::new(); pub static b: Channel<Task<void>> = Channel<Task<void>>::new(); pub static done: Channel<i64> = Channel<i64>::new(); }
+@sending fn left() {
+    Queues::a.recv().join();
+    Queues::done.send(1);
 }
-@sending fn right(incoming: Channel<Task<void>>) {
-    incoming.recv().join();
+@sending fn right() {
+    Queues::b.recv().join();
 }
 fn main() {
-    let a = inbox();
-    let b = inbox();
-    let done = Channel<i64>::new();
-    let x = spawn left(a, done);
-    let y = spawn right(b);
+    let a = Queues::a;
+    let b = Queues::b;
+    let done = Queues::done;
+    let x = spawn left();
+    let y = spawn right();
     a.send(y);
     b.send(x);
     done.recv();
@@ -119,10 +119,10 @@ fn main() {
 fn async_deadlock_reports_unfinished_main() {
     let cases = [
         r#"
-fn worker(c: Channel<i64>) -> i64 { return c.recv(); }
+fn worker(c: &mut Channel<i64>) -> i64 { return c.recv(); }
 fn main() {
     let c = Channel<i64>::new();
-    let t = spawn worker(c);
+    let t = spawn (|| { let mut local_channel0 = c; worker(&mut local_channel0) })();
     println("waiting");
     println(t.join());
     println("UNREACHABLE");
@@ -152,10 +152,10 @@ fn main() {
 
 "#,
         r#"
-fn relay(x: Channel<i64>, y: Channel<i64>) { y.send(x.recv()); }
+fn relay(x: &mut Channel<i64>, y: &mut Channel<i64>) { y.send(x.recv()); }
 fn main() {
     let x = Channel<i64>::new(); let y = Channel<i64>::new();
-    let a = spawn relay(x, y); let b = spawn relay(y, x);
+    let a = spawn (|| { let mut local_channel0 = x; let mut local_channel1 = y; relay(&mut local_channel0, &mut local_channel1) })(); let b = spawn (|| { let mut local_channel0 = y; let mut local_channel1 = x; relay(&mut local_channel0, &mut local_channel1) })();
     a.join(); b.join();
     println("UNREACHABLE");
 }
@@ -175,10 +175,10 @@ fn main() {
 }
 "#,
         r#"
-fn receiver(c: Channel<i64>) { c.recv(); }
-fn middle(c: Channel<i64>) { let t = spawn receiver(c); t.join(); }
+fn receiver(c: &mut Channel<i64>) { c.recv(); }
+fn middle(c: &mut Channel<i64>) { let captured=c;let t = spawn (|| { let mut local_channel0 = captured; receiver(&mut local_channel0) })(); t.join(); }
 fn main() {
-    let c = Channel<i64>::new(); let t = spawn middle(c); t.join();
+    let c = Channel<i64>::new(); let t = spawn (|| { let mut local_channel0 = c; middle(&mut local_channel0) })(); t.join();
     println("UNREACHABLE");
 }
 "#,
@@ -190,10 +190,10 @@ fn main() {
 }
 "#,
         r#"
-fn receiver(c: Channel<i64>) { c.recv(); }
+fn receiver(c: &mut Channel<i64>) { c.recv(); }
 fn main() {
     let a = Channel<i64>::new(); let b = Channel<i64>::new();
-    let t = spawn receiver(a);
+    let t = spawn (|| { let mut local_channel0 = a; receiver(&mut local_channel0) })();
     select { let x = t.join() => {} let y = b.recv() => {} }
     println("UNREACHABLE");
 }
@@ -398,9 +398,9 @@ fn async_deadlock_preserves_wake_sources_and_detached_exit() {
         // runnable tasks to finish. Observe the actual peer state before returning.
         (
             r#"
-fn blocked(c: Channel<i64>, ready: Channel<i64>) { ready.send(test_current_task()); c.recv(); }
+fn blocked(c: &mut Channel<i64>, ready: &mut Channel<i64>) { ready.send(test_current_task()); c.recv(); }
 fn main() {
-    let c = Channel<i64>::new(); let ready = Channel<i64>::new(); let t = spawn blocked(c, ready);
+    let c = Channel<i64>::new(); let ready = Channel<i64>::new(); let t = spawn (|| { let mut local_channel0 = c; let mut local_channel1 = ready; blocked(&mut local_channel0, &mut local_channel1) })();
     let id = ready.recv(); while !test_task_parked(id) { yield(); } println(42);
 }
 "#,
@@ -408,24 +408,24 @@ fn main() {
         ),
         (
             r#"
-fn later(ready: Channel<i64>) { ready.send(test_current_task()); sleep(30); println("UNREACHABLE"); }
-fn main() { test_set_time(0); let ready = Channel<i64>::new(); let t = spawn later(ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } println(42); }
+fn later(ready: &mut Channel<i64>) { ready.send(test_current_task()); sleep(30); println("UNREACHABLE"); }
+fn main() { test_set_time(0); let ready = Channel<i64>::new(); let t = spawn (|| { let mut local_channel0 = ready; later(&mut local_channel0) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } println(42); }
 "#,
             "42\n",
         ),
         (
             r#"
-fn spin(started: AtomicBool) { started.store(true); while true { yield(); } }
-fn main() { let started = AtomicBool::new(false); let _t = spawn spin(started); while !started.load() { yield(); } println(42); }
+fn spin(started: &mut AtomicBool) { started.store(true); while true { yield(); } }
+fn main() { let started = AtomicBool::new(false); let _t = spawn (|| {let mut local=started;spin(&mut local);})(); while !started.load() { yield(); } println(42); }
 "#,
             "42\n",
         ),
         // A timer can make another task runnable, which then wakes main.
         (
             r#"
-fn producer(c: Channel<i64>, caller: i64) { while !test_task_parked(caller) { yield(); } sleep(10); c.send(42); }
+fn producer(c: &mut Channel<i64>, caller: i64) { while !test_task_parked(caller) { yield(); } sleep(10); c.send(42); }
 fn main() {
-    let c = Channel<i64>::new(); let t = spawn producer(c, test_current_task());
+    let c = Channel<i64>::new(); let t = (match c { captured_argument0 => match test_current_task() { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; producer(&mut local_channel0, captured_argument1) })() } });
     println(c.recv()); t.join();
 }
 "#,

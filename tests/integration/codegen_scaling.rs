@@ -342,7 +342,7 @@ fn scaling_12_async_cancellation_runs_a_suspending_cleanup_region() {
     return Err("cleanup failed");
 }
 fn normal() { defer { match cleanup(false) { Ok(_) => {}, Err(_) => println("normal cleanup"), } } }
-fn waiting(ready: Channel<i64>, hold: Channel<i64>) {
+fn waiting(ready: &mut Channel<i64>, hold: &mut Channel<i64>) {
     defer { match cleanup(false) { Ok(_) => {}, Err(_) => println("cancel cleanup"), } }
     ready.send(1);
     hold.recv();
@@ -351,7 +351,7 @@ fn main() {
     normal();
     let ready = Channel<i64>::new();
     let hold = Channel<i64>::new();
-    let task = spawn waiting(ready, hold);
+    let task = spawn (|| { let mut local_channel0 = ready; let mut local_channel1 = hold; waiting(&mut local_channel0, &mut local_channel1) })();
     ready.recv();
     task.cancel();
     match task.join_result() { Ok(_) => println("unexpected completion"), Err(Cancelled) => {} }

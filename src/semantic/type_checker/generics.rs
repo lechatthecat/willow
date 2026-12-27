@@ -673,6 +673,7 @@ pub(crate) fn class_signature(class: &ClassDecl) -> ClassDecl {
             .methods
             .iter()
             .map(|m| MethodDecl {
+                receiver_mutable: m.receiver_mutable,
                 effect_contracts: m.effect_contracts.clone(),
                 array_body_optimization: m.array_body_optimization,
                 constraint: m.constraint.clone(),
@@ -1193,6 +1194,9 @@ impl TypeChecker {
         checker.generics.abstract_check = true;
         checker.prechecks = self.prechecks.clone();
         checker.precheck_state = self.precheck_state.fork_context();
+        // Declaration-scoped storage evidence is equally valid for symbolic
+        // bodies. Dropping it makes generic callers lose known callback plans.
+        checker.field_writes = self.field_writes.clone();
         checker
     }
 

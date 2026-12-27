@@ -51,7 +51,7 @@ fn ppol_05_format_args() {
 #[test]
 fn ppol_06_unjoined_task_panic_is_retained() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn t(ready: Channel<i64>) { ready.send(test_current_task()); panic(\"orphan\"); }\nfn main() { let ready = Channel<i64>::with_capacity(1); let h = spawn t(ready); let id=ready.recv(); while !test_task_finished(id) { yield(); } println(9); }",
+        "fn t(ready: &mut Channel<i64>) { ready.send(test_current_task()); panic(\"orphan\"); }\nfn main() { let ready = Channel<i64>::with_capacity(1); let h = spawn (|| { let mut local_channel0 = ready; t(&mut local_channel0) })(); let id=ready.recv(); while !test_task_finished(id) { yield(); } println(9); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -88,7 +88,7 @@ fn ppol_09_message_exactly_once() {
 #[test]
 fn ppol_10_panic_while_siblings_sleep() {
     let (out, ok) = compile_and_run_with_virtual_time(
-        "fn sleeper(ready: Channel<i64>) { ready.send(test_current_task()); sleep(30); }\nfn bad() { yield(); panic(\"among-workers\"); }\nfn main() { test_set_time(0); let ready = Channel<i64>::new(); let a = spawn sleeper(ready); let b = spawn sleeper(ready); let first = ready.recv(); let second = ready.recv(); while !test_task_parked(first) || !test_task_parked(second) { yield(); } let c = spawn bad(); c.join(); }",
+        "fn sleeper(ready: &mut Channel<i64>) { ready.send(test_current_task()); sleep(30); }\nfn bad() { yield(); panic(\"among-workers\"); }\nfn main() { test_set_time(0); let ready = Channel<i64>::new(); let a = spawn (|| { let mut local_channel0 = ready; sleeper(&mut local_channel0) })(); let b = spawn (|| { let mut local_channel0 = ready; sleeper(&mut local_channel0) })(); let first = ready.recv(); let second = ready.recv(); while !test_task_parked(first) || !test_task_parked(second) { yield(); } let c = spawn bad(); c.join(); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(!ok);

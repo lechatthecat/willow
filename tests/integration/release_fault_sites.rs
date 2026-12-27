@@ -248,11 +248,11 @@ fn main() { println(work()); }
 fn rfs_09_release_task_row_carries_no_stale_site() {
     let out = assert_release_fault_located(
         r#"
-fn boom(ch: Channel<i64>) -> i64 { return ch.recv(); }
+fn boom(ch: &mut Channel<i64>) -> i64 { return ch.recv(); }
 fn work() -> i64 {
     let ch = Channel<i64>::new();
     ch.close();
-    return boom(ch);
+    return (match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; boom(&mut local_channel0) })() });
 }
 fn main() { println(work()); }
 "#,

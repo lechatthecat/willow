@@ -38,7 +38,7 @@ use super::*;
 fn close_aware_01_async_drain_until_closed() {
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     let mut i = 1;
     while i <= 3 {
         yield();
@@ -48,7 +48,7 @@ fn producer(ch: Channel<i64>) -> i64 {
     ch.close();
     return 0;
 }
-fn drain(ch: Channel<i64>) -> i64 {
+fn drain(ch: &mut Channel<i64>) -> i64 {
     let mut total = 0;
     while true {
         match ch.recv_opt() {
@@ -60,8 +60,8 @@ fn drain(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
-    println(drain(ch));
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
+    println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; drain(&mut local_channel0) })() }));
     p.join();
 }
 "#,
@@ -74,7 +74,7 @@ fn main() {
 fn close_aware_02_sync_drain_then_none() {
     let (out, ok) = compile_and_run(
         r#"
-fn drain(ch: Channel<String>) -> i64 {
+fn drain(ch: &mut Channel<String>) -> i64 {
     let mut n = 0;
     while true {
         match ch.recv_opt() {
@@ -89,7 +89,7 @@ fn main() {
     ch.send("a");
     ch.send("b");
     ch.close();
-    println(drain(ch));
+    println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; drain(&mut local_channel0) })() }));
 }
 "#,
     );
@@ -235,7 +235,7 @@ fn main() {
 fn close_aware_09_string_payload_under_gc_stress() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-fn producer(ch: Channel<String>) -> i64 {
+fn producer(ch: &mut Channel<String>) -> i64 {
     let mut i = 0;
     while i < 4 {
         yield();
@@ -247,7 +247,7 @@ fn producer(ch: Channel<String>) -> i64 {
 }
 fn main() {
     let ch = Channel<String>::new();
-    let p = spawn producer(ch);
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     while true {
         match ch.recv_opt() {
             Some(s) => { println(s); }
@@ -266,14 +266,14 @@ fn main() {
 fn close_aware_10_parked_receiver_woken_by_close() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn consumer(ch: Channel<i64>, ready: Channel<i64>) -> bool {
+fn consumer(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> bool {
     ready.send(test_current_task());
     return ch.recv_opt().is_none();
 }
 fn main() {
     let ch = Channel<i64>::new();
     let ready = Channel<i64>::new();
-    let c = spawn consumer(ch, ready);
+    let c = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; consumer(&mut local_channel0, &mut local_channel1) })();
     let id = ready.recv();
     while !test_task_parked(id) { yield(); }
     ch.close();
@@ -290,7 +290,7 @@ fn main() {
 fn close_aware_11_every_parked_receiver_woken_by_close() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn consumer(ch: Channel<i64>, ready: Channel<i64>, consumed: AtomicI64) -> i64 {
+fn consumer(ch: &mut Channel<i64>, ready: &mut Channel<i64>, consumed: &mut AtomicI64) -> i64 {
     ready.send(test_current_task());
     let mut n = 0;
     while true {
@@ -305,9 +305,9 @@ fn main() {
     let ch = Channel<i64>::new();
     let ready = Channel<i64>::new();
     let consumed = AtomicI64::new(0);
-    let a = spawn consumer(ch, ready, consumed);
-    let b = spawn consumer(ch, ready, consumed);
-    let c = spawn consumer(ch, ready, consumed);
+    let a = (match ch { captured_argument0 => match ready { captured_argument1 => match consumed { captured_argument2 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; consumer(&mut local_channel0, &mut local_channel1, &mut local_channel2) })() } } });
+    let b = (match ch { captured_argument0 => match ready { captured_argument1 => match consumed { captured_argument2 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; consumer(&mut local_channel0, &mut local_channel1, &mut local_channel2) })() } } });
+    let c = (match ch { captured_argument0 => match ready { captured_argument1 => match consumed { captured_argument2 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; consumer(&mut local_channel0, &mut local_channel1, &mut local_channel2) })() } } });
     let first = ready.recv();
     let second = ready.recv();
     let third = ready.recv();
@@ -331,7 +331,7 @@ fn main() {
 fn close_aware_12_bounded_channel_drain() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn producer(ch: Channel<i64>, ready: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 {
     ready.send(test_current_task());
     let mut i = 1;
     while i <= 5 {
@@ -345,7 +345,7 @@ fn main() {
     let ch = Channel<i64>::with_capacity(1);
     let ready = Channel<i64>::new();
     ch.send(0);
-    let p = spawn producer(ch, ready);
+    let p = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; producer(&mut local_channel0, &mut local_channel1) })();
     let id = ready.recv();
     while !test_task_parked(id) { yield(); }
     ch.recv();
@@ -373,7 +373,7 @@ fn close_aware_13_recv_opt_as_call_argument() {
 fn or_zero(v: Option<i64>, bias: i64) -> i64 {
     return match v { Some(x) => x + bias, None => bias };
 }
-fn feed(ch: Channel<i64>, rounds: Channel<i64>) -> i64 {
+fn feed(ch: &mut Channel<i64>, rounds: &mut Channel<i64>) -> i64 {
     let first = rounds.recv();
     while !test_task_parked(first) { yield(); }
     ch.send(40);
@@ -386,7 +386,7 @@ fn main() {
     let ch = Channel<i64>::new();
     let rounds = Channel<i64>::new();
     let id = test_current_task();
-    let f = spawn feed(ch, rounds);
+    let f = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = rounds; feed(&mut local_channel0, &mut local_channel1) })();
     let bias = 2;
     rounds.send(id);
     println(or_zero(ch.recv_opt(), bias));
@@ -465,14 +465,14 @@ fn main() {
 fn close_aware_17_select_waits_for_close() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn closer(ch: Channel<i64>, selecting: i64) -> i64 {
+fn closer(ch: &mut Channel<i64>, selecting: i64) -> i64 {
     while !test_task_parked(selecting) { yield(); }
     ch.close();
     return 0;
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let c = spawn closer(ch, test_current_task());
+    let c = (match ch { captured_argument0 => match test_current_task() { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; closer(&mut local_channel0, captured_argument1) })() } });
     let mut seen = 0;
     while true {
         let mut done = false;
@@ -521,7 +521,7 @@ fn main() {
 fn close_aware_19_sync_select_observes_close() {
     let (out, ok) = compile_and_run_check_exit(
         r#"
-fn poll(ch: Channel<i64>) -> String {
+fn poll(ch: &mut Channel<i64>) -> String {
     select {
         let v = ch.recv_opt() => {
             return match v { Some(x) => x.to_string(), None => "closed" };
@@ -532,11 +532,11 @@ fn poll(ch: Channel<i64>) -> String {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    println(poll(ch));
+    println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; poll(&mut local_channel0) })() }));
     ch.send(5);
-    println(poll(ch));
+    println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; poll(&mut local_channel0) })() }));
     ch.close();
-    println(poll(ch));
+    println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; poll(&mut local_channel0) })() }));
 }
 "#,
     );

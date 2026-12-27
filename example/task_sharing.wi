@@ -4,7 +4,7 @@
 // ordinary same-task calls do not introduce a concurrent capture boundary.
 // Here two tasks share an atomic counter and report their ids on a channel.
 
-fn worker(counter: AtomicI64, results: Channel<i64>, id: i64) -> i64 {
+fn worker(counter: &mut AtomicI64, results: &mut Channel<i64>, id: i64) -> i64 {
     let mut i = 0;
     while i < 3 {
         counter.add(1);
@@ -19,8 +19,8 @@ fn main() {
     let counter = AtomicI64::new(0);
     let results = Channel<i64>::new();
 
-    let a = spawn worker(counter, results, 1);
-    let b = spawn worker(counter, results, 2);
+    let a = spawn (|| { let mut count=counter; let mut output=results; worker(&mut count, &mut output, 1) })();
+    let b = spawn (|| { let mut count=counter; let mut output=results; worker(&mut count, &mut output, 2) })();
     a.join();
     b.join();
 

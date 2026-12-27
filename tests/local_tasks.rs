@@ -81,13 +81,14 @@ fn main() { local { let t = spawn inner(40); println(t.join());
 fn local_executor_cancel_and_join_result() {
     runs(
         r#"
-fn child(ready: Channel<i64>, gate: Channel<i64>, done: Channel<i64>) {
+class Signals { pub static ready:Channel<i64>=Channel<i64>::new(); pub static gate:Channel<i64>=Channel<i64>::new(); pub static done:Channel<i64>=Channel<i64>::new(); }
+fn child() { let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
     defer { done.send(9); }
     ready.send(1); gate.recv();
 }
 fn main() {
-    let ready = Channel<i64>::new(); let gate = Channel<i64>::new(); let done = Channel<i64>::new();
-    local { let t = spawn child(ready, gate, done); ready.recv(); t.cancel();
+    let ready = Signals::ready; let gate = Signals::gate; let done = Signals::done;
+    local { let t = spawn child(); ready.recv(); t.cancel();
         println(match t.join_result() { Ok(_) => 0, Err(Cancelled) => 1 });
         println(t.is_cancelled()); }
     println(done.recv());
@@ -101,13 +102,14 @@ fn main() {
 fn local_executor_exit_drains_started_children() {
     runs(
         r#"
-fn child(ready: Channel<i64>, gate: Channel<i64>, done: Channel<i64>) {
+class Signals { pub static ready:Channel<i64>=Channel<i64>::new(); pub static gate:Channel<i64>=Channel<i64>::new(); pub static done:Channel<i64>=Channel<i64>::new(); }
+fn child() { let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
     defer { yield(); done.send(9); }
     ready.send(1); gate.recv();
 }
 fn main() {
-    let ready = Channel<i64>::new(); let gate = Channel<i64>::new(); let done = Channel<i64>::new();
-    local { let t = spawn child(ready, gate, done); ready.recv(); }
+    let ready = Signals::ready; let gate = Signals::gate; let done = Signals::done;
+    local { let t = spawn child(); ready.recv(); }
     println(done.recv());
 }
 "#,
@@ -119,19 +121,20 @@ fn main() {
 fn local_executor_early_return_break_and_continue_cleanup() {
     runs(
         r#"
-fn child(ready: Channel<i64>, gate: Channel<i64>, done: Channel<i64>) {
+class Signals { pub static ready:Channel<i64>=Channel<i64>::new(); pub static gate:Channel<i64>=Channel<i64>::new(); pub static done:Channel<i64>=Channel<i64>::new(); }
+fn child() { let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
     defer { done.send(1); } ready.send(1); gate.recv();
 }
-fn early(ready: Channel<i64>, gate: Channel<i64>, done: Channel<i64>) {
-    local { let t = spawn child(ready, gate, done); ready.recv(); return; }
+fn early() { let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
+    local { let t = spawn child(); ready.recv(); return; }
 }
 fn main() {
-    let ready = Channel<i64>::new(); let gate = Channel<i64>::new(); let done = Channel<i64>::new();
-    early(ready, gate, done); println(done.recv());
+    let ready = Signals::ready; let gate = Signals::gate; let done = Signals::done;
+    early(); println(done.recv());
     let mut n = 0;
-    while n < 2 { n = n + 1; local { let t = spawn child(ready, gate, done); ready.recv(); continue; } }
+    while n < 2 { n = n + 1; local { let t = spawn child(); ready.recv(); continue; } }
     println(done.recv()); println(done.recv());
-    while true { local { let t = spawn child(ready, gate, done); ready.recv(); break; } }
+    while true { local { let t = spawn child(); ready.recv(); break; } }
     println(done.recv());
 }
 "#,
@@ -143,14 +146,15 @@ fn main() {
 fn local_executor_panic_exit_preserves_recovery_and_drains() {
     runs(
         r#"
-fn child(ready: Channel<i64>, gate: Channel<i64>, done: Channel<i64>) {
+class Signals { pub static ready:Channel<i64>=Channel<i64>::new(); pub static gate:Channel<i64>=Channel<i64>::new(); pub static done:Channel<i64>=Channel<i64>::new(); }
+fn child() { let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
     defer { yield(); done.send(9); } ready.send(1); gate.recv();
 }
 fn main() {
-    let ready = Channel<i64>::new(); let gate = Channel<i64>::new(); let done = Channel<i64>::new();
+    let ready = Signals::ready; let gate = Signals::gate; let done = Signals::done;
     if true {
         defer match recover() { Some(info) => println(info.message), None => {} };
-        local { let t = spawn child(ready, gate, done); ready.recv(); panic("owner"); }
+        local { let t = spawn child(); ready.recv(); panic("owner"); }
     }
     println(done.recv());
 }
@@ -163,15 +167,16 @@ fn main() {
 fn local_executor_parent_cancellation_drains_children() {
     runs(
         r#"
-fn child(ready: Channel<i64>, gate: Channel<i64>, done: Channel<i64>) {
+class Signals { pub static ready:Channel<i64>=Channel<i64>::new(); pub static gate:Channel<i64>=Channel<i64>::new(); pub static done:Channel<i64>=Channel<i64>::new(); }
+fn child() { let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
     defer { yield(); done.send(9); } ready.send(1); gate.recv();
 }
-fn parent(ready: Channel<i64>, gate: Channel<i64>, done: Channel<i64>) {
-    local { let t = spawn child(ready, gate, done); gate.recv(); }
+fn parent() { let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
+    local { let t = spawn child(); gate.recv(); }
 }
 fn main() {
-    let ready = Channel<i64>::new(); let gate = Channel<i64>::new(); let done = Channel<i64>::new();
-    let p = spawn parent(ready, gate, done); ready.recv(); p.cancel(); p.join_result(); println(done.recv());
+    let ready = Signals::ready; let gate = Signals::gate; let done = Signals::done;
+    let p = spawn parent(); ready.recv(); p.cancel(); p.join_result(); println(done.recv());
 }
 "#,
         "9\n",
@@ -474,21 +479,19 @@ fn main() { println(Value::n); let v = new Value(); println(v.n); }
 fn local_executor_child_recovery_and_propagation_cleanup() {
     runs(
         r#"
-fn recovered(f: fn() -> i64) {
-    defer { match recover() { Some(_) => { println(f()); }, None => {} } }
-    panic("child");
-}
-fn fallible(ready: Channel<i64>, gate: Channel<i64>, done: Channel<i64>) -> Result<i64, String> {
-    local { let t = spawn child(ready, gate, done); ready.recv();
+fn fallible() -> Result<i64, String> { let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
+    local { let t = spawn child(); ready.recv();
         let value: Result<i64, String> = Err("stop"); return Ok(value?); }
 }
-fn child(ready: Channel<i64>, gate: Channel<i64>, done: Channel<i64>) {
+class Signals { pub static ready:Channel<i64>=Channel<i64>::new(); pub static gate:Channel<i64>=Channel<i64>::new(); pub static done:Channel<i64>=Channel<i64>::new(); }
+fn child() { let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
     defer { done.send(7); } ready.send(1); gate.recv();
 }
 fn main() { let mut count = 40; let f = || { count = count + 1; return count; };
-    local { let t = spawn recovered(f); t.join(); } println(count);
-    let ready = Channel<i64>::new(); let gate = Channel<i64>::new(); let done = Channel<i64>::new();
-    println(match fallible(ready, gate, done) { Ok(_) => "bad", Err(s) => s }); println(done.recv());
+    let recovered=||{defer {match recover(){Some(_)=>{println(f());},None=>{}}} panic("child");};
+    local { let t = spawn recovered(); t.join(); } println(count);
+    let ready = Signals::ready; let gate = Signals::gate; let done = Signals::done;
+    println(match fallible() { Ok(_) => "bad", Err(s) => s }); println(done.recv());
 }
 "#,
         "41\n41\nstop\n7\n",

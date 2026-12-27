@@ -34,7 +34,7 @@ fn cancel_02_while_parked_on_timer() {
     // The virtual clock stays at zero; only cancellation can release this timer.
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
-fn t(ready: Channel<i64>) -> i64 {
+fn t(ready: &mut Channel<i64>) -> i64 {
     ready.send(test_current_task());
     sleep(30);
     return 1;
@@ -42,7 +42,7 @@ fn t(ready: Channel<i64>) -> i64 {
 fn main() {
     test_set_time(0);
     let ready = Channel<i64>::new();
-    let h = spawn t(ready);
+    let h = spawn (|| { let mut local_channel0 = ready; t(&mut local_channel0) })();
     let id = ready.recv();
     while !test_task_parked(id) { yield(); }
     h.cancel();
@@ -173,7 +173,7 @@ fn cancel_15_long_sleeper_finishes_fast() {
     // cancelling. Virtual time stays frozen, so completion must come from cancel.
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
-fn t(ready: Channel<i64>) -> i64 {
+fn t(ready: &mut Channel<i64>) -> i64 {
     ready.send(test_current_task());
     sleep(30);
     return 1;
@@ -181,7 +181,7 @@ fn t(ready: Channel<i64>) -> i64 {
 fn main() {
     test_set_time(0);
     let ready = Channel<i64>::new();
-    let h = spawn t(ready);
+    let h = spawn (|| { let mut local_channel0 = ready; t(&mut local_channel0) })();
     let id = ready.recv();
     while !test_task_parked(id) { yield(); }
     h.cancel();
@@ -204,7 +204,7 @@ fn cancel_16_gc_stress() {
     for started in [false, true] {
         let source = format!(
             r#"
-fn t(ready: AtomicBool, gate: Channel<i64>) -> String {{
+fn t(ready: &mut AtomicBool, gate: &mut Channel<i64>) -> String {{
     yield();
     ready.store(true);
     gate.recv();
@@ -213,7 +213,7 @@ fn t(ready: AtomicBool, gate: Channel<i64>) -> String {{
 fn main() {{
     let gate = Channel<i64>::new();
     let ready = AtomicBool::new(false);
-    let h = spawn t(ready, gate);
+    let h = (match ready {{ captured_argument0 => match gate {{ captured_argument1 => spawn (|| {{ let mut local_ready=captured_argument0;let mut local_channel1=captured_argument1; t(&mut local_ready, &mut local_channel1) }})() }} }});
     if {started} {{ while !ready.load() {{ yield(); }} }}
     h.cancel();
     h.join_result();

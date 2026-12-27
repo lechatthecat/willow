@@ -13,7 +13,7 @@ use super::*;
 fn manywait_29_hundreds_of_consumers_share_one_channel() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn consume(work: Channel<i64>, done: Channel<i64>, ready: Channel<i64>) {
+fn consume(work: &mut Channel<i64>, done: &mut Channel<i64>, ready: &mut Channel<i64>) {
     ready.send(test_current_task());
     let mut total = 0;
     let mut value = work.recv();
@@ -31,7 +31,7 @@ fn main() {
     let ready = Channel<i64>::new();
     let mut spawned = 0;
     while spawned < 200 {
-        spawn consume(work, done, ready);
+        spawn (|| { let mut local_channel0 = work; let mut local_channel1 = done; let mut local_channel2 = ready; consume(&mut local_channel0, &mut local_channel1, &mut local_channel2) })();
         spawned = spawned + 1;
     }
 
@@ -75,12 +75,12 @@ fn main() {
 fn manywait_30_cancelled_waiters_do_not_swallow_wakes() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn park_forever(work: Channel<i64>, ready: Channel<i64>) {
+fn park_forever(work: &mut Channel<i64>, ready: &mut Channel<i64>) {
     ready.send(test_current_task());
     work.recv();
 }
 
-fn take_one(work: Channel<i64>, done: Channel<i64>, ready: Channel<i64>) {
+fn take_one(work: &mut Channel<i64>, done: &mut Channel<i64>, ready: &mut Channel<i64>) {
     ready.send(test_current_task());
     done.send(work.recv());
 }
@@ -91,10 +91,10 @@ fn main() {
 
     // Observe every registration before cancellation, even on a loaded host.
     let ready = Channel<i64>::new();
-    let mut parked = [spawn park_forever(work, ready)];
+    let mut parked = [spawn (|| { let mut local_channel0 = work; let mut local_channel1 = ready; park_forever(&mut local_channel0, &mut local_channel1) })()];
     let mut spawned = 1;
     while spawned < 100 {
-        parked.push(spawn park_forever(work, ready));
+        parked.push(spawn (|| { let mut local_channel0 = work; let mut local_channel1 = ready; park_forever(&mut local_channel0, &mut local_channel1) })());
         spawned = spawned + 1;
     }
     let mut registered = 0;
@@ -111,7 +111,7 @@ fn main() {
     }
 
     // One live consumer must still be woken by the send.
-    let live = spawn take_one(work, done, ready);
+    let live = spawn (|| { let mut local_channel0 = work; let mut local_channel1 = done; let mut local_channel2 = ready; take_one(&mut local_channel0, &mut local_channel1, &mut local_channel2) })();
     let live_id = ready.recv();
     while !test_task_parked(live_id) { yield(); }
     work.send(7);
@@ -131,7 +131,7 @@ fn main() {
 fn manywait_31_many_producers_park_on_one_bounded_channel() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn produce(work: Channel<i64>, ready: Channel<i64>, value: i64) {
+fn produce(work: &mut Channel<i64>, ready: &mut Channel<i64>, value: i64) {
     ready.send(test_current_task());
     work.send(value);
 }
@@ -144,7 +144,7 @@ fn main() {
 
     let mut spawned = 0;
     while spawned < 150 {
-        spawn produce(work, ready, 1);
+        spawn (|| { let mut local_channel0 = work; let mut local_channel1 = ready; produce(&mut local_channel0, &mut local_channel1, 1) })();
         spawned = spawned + 1;
     }
 
@@ -179,7 +179,7 @@ fn main() {
 fn manywait_32_repeated_select_registration_stays_correct() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn feed(ch: Channel<i64>, rounds: Channel<i64>, count: i64) {
+fn feed(ch: &mut Channel<i64>, rounds: &mut Channel<i64>, count: i64) {
     let mut i = 0;
     while i < count {
         let selecting = rounds.recv();
@@ -196,7 +196,7 @@ fn main() {
 
     let rounds = Channel<i64>::new();
     let selecting = test_current_task();
-    let feeder = spawn feed(live, rounds, 200);
+    let feeder = spawn (|| { let mut local_channel0 = live; let mut local_channel1 = rounds; feed(&mut local_channel0, &mut local_channel1, 200) })();
 
     // Every loser iteration re-registers on `idle` and unregisters again.
     let mut taken = 0;

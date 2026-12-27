@@ -1,6 +1,6 @@
 // A channel handle stays live across repeated waits, nested channel transport,
 // optional arguments, collection, and close.
-fn echo(input: Channel<String>, output: Channel<String>) {
+fn echo(input: &mut Channel<String>, output: &mut Channel<String>) {
     let mut i = 0;
     while i < 8 {
         let value = input.recv();
@@ -11,7 +11,7 @@ fn echo(input: Channel<String>, output: Channel<String>) {
     output.close();
 }
 
-fn send_optional(channel: Option<Channel<String>>, value: String) {
+fn send_optional(channel: &mut Option<Channel<String>>, value: String) {
     match channel {
         Option::Some(ch) => ch.send(value),
         Option::None => println("absent")
@@ -25,14 +25,16 @@ fn main() {
     handles.send(request);
     gc_collect();
     let carried = handles.recv();
-    let worker = spawn echo(carried, response);
+    let worker = spawn (|| { let mut input=carried; let mut output=response; echo(&mut input, &mut output); })();
     let mut i = 0;
     while i < 8 {
-        send_optional(Option::Some(request), "pi" + "ng");
+        let mut target=Option::Some(request);
+        send_optional(&mut target, "pi" + "ng");
         println(response.recv());
         i = i + 1;
     }
     worker.join();
     println(response.recv_opt().is_none());
-    send_optional(Option::None, "unused");
+    let mut absent: Option<Channel<String>> = Option::None;
+    send_optional(&mut absent, "unused");
 }

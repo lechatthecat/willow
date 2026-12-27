@@ -121,6 +121,21 @@ impl FreeBuiltin {
         }
     }
 
+    /// These operations neither expose nor rebind caller storage. This is not
+    /// an effect/purity classification: suspension, GC and argument effects remain.
+    pub(crate) fn storage_independent(self) -> bool {
+        matches!(
+            self,
+            Self::Pow
+                | Self::Powf
+                | Self::Sleep
+                | Self::Yield
+                | Self::GcCollect
+                | Self::GcMinorCollect
+                | Self::GcTaskFrameDiagnostics
+        ) || (self.is_stat() && self.fixed_parameters() == Some(&[]))
+    }
+
     pub(crate) fn function_id(self) -> FunctionId {
         FunctionId::method(TypeId::local("$builtin"), self.name())
     }
@@ -158,6 +173,36 @@ mod tests {
             checker.errors
         );
         (program, checker)
+    }
+
+    #[test]
+    fn storage_independent_builtin_catalog_excludes_storage_consumers() {
+        for &builtin in FreeBuiltin::ALL {
+            if builtin.is_stat() {
+                assert_eq!(builtin.fixed_parameters(), Some(&[][..]), "{builtin:?}");
+            }
+            if builtin.storage_independent() {
+                assert!(
+                    builtin
+                        .fixed_parameters()
+                        .unwrap()
+                        .iter()
+                        .all(|t| matches!(t, Type::I64 | Type::F64))
+                );
+                assert!(matches!(
+                    builtin.result(),
+                    Type::Void | Type::I64 | Type::F64
+                ));
+            }
+        }
+        for builtin in [
+            FreeBuiltin::Join,
+            FreeBuiltin::LocalExecutorEnter,
+            FreeBuiltin::LocalExecutorExit,
+            FreeBuiltin::SharedArrayFinish,
+        ] {
+            assert!(!builtin.storage_independent());
+        }
     }
 
     #[test]

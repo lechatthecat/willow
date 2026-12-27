@@ -26,6 +26,7 @@ enum Key {
 pub(super) enum AccessReason {
     MethodWrite(String, Span),
     ElementWrite,
+    CellWrite,
     FieldWrite,
     MutatingMethod(&'static str),
     /// A callee's aggregate operation (such as sort or swap) at this span
@@ -34,11 +35,27 @@ pub(super) enum AccessReason {
     MutableReference,
     UnprovenCall,
     InterfaceDispatch(String),
+    MutatingInterface(String),
     Store,
     Transfer,
 }
 
 impl AccessReason {
+    fn evidence_rank(&self) -> u8 {
+        match self {
+            Self::MethodWrite(..)
+            | Self::ElementWrite
+            | Self::CellWrite
+            | Self::FieldWrite
+            | Self::MutatingMethod(..)
+            | Self::AggregateWrite(..)
+            | Self::MutatingInterface(_) => 3,
+            Self::MutableReference => 2,
+            Self::Store | Self::Transfer => 1,
+            Self::UnprovenCall | Self::InterfaceDispatch(_) => 0,
+        }
+    }
+
     fn diagnostic(&self, span: Span, origin: Span) -> Diagnostic {
         if let Self::MethodWrite(field, write) = self
             && let Some(method) = field.strip_prefix("Array::")
@@ -64,6 +81,11 @@ impl AccessReason {
         }
         let (message, label, help) = match self {
             Self::MethodWrite(..) | Self::AggregateWrite(_) => unreachable!(),
+            Self::CellWrite => (
+                "cannot modify binding state reached through a read-only parameter",
+                "this call writes a captured binding or protected slot".to_owned(),
+                "if modifying the caller's state is intended, declare the callback or parameter as `&mut` and pass a mutable place with `&mut` at its call site",
+            ),
             Self::ElementWrite => (
                 "cannot write through a read-only array argument",
                 "this assignment writes an array element".to_owned(),
@@ -83,7 +105,12 @@ impl AccessReason {
                 "cannot pass a read-only array argument through a mutable reference",
                 "this argument requires a mutable reference; the callee is allowed to write"
                     .to_owned(),
-                "pass an independent mutable copy; if the callee only reads, use a read-only parameter there; require `&mut` on the input only when modifying the caller's data is intended",
+                "pass an independent mutable copy; if the callee only reads, use a read-only parameter there; if modifying the caller's data is intended, declare the input parameter as `&mut` and pass a mutable place with `&mut` at its call site",
+            ),
+            Self::MutatingInterface(implementation) => (
+                "cannot mutate a read-only array argument through interface dispatch",
+                format!("implementation `{implementation}` requires a mutable receiver"),
+                "use a read-only implementation or FrozenArray; if caller-visible mutation is intended, declare the parameter as `&mut` and pass `&mut`",
             ),
             Self::InterfaceDispatch(implementation) => (
                 "cannot establish read-only behavior for interface dispatch on a read-only array argument",
@@ -122,6 +149,8 @@ impl AccessReason {
 
 #[derive(Default)]
 struct Node {
+    // Once a value has an incoming producer it is not an isolated allocation.
+    produced: bool,
     target: Option<Callback>,
     closed_targets: bool,
     users: Vec<usize>,
@@ -157,12 +186,24 @@ struct LambdaStart {
     parameters: bool,
 }
 #[derive(Default)]
+pub(super) struct Environments {
+    contexts: HashMap<(usize, usize), std::rc::Rc<replay::Creator>>,
+}
+
+type ParameterInput = (Span, bool, bool);
+
+#[derive(Default)]
 pub(super) struct Access {
     active: bool,
+    irrelevant_parameters: HashSet<Span>,
+    observations: Vec<Option<(usize, usize)>>,
+    observed_body: Option<usize>,
+    observed_values: Vec<ExprId>,
+    non_array_origins: HashSet<Span>,
     // Callable inputs of the checked declaration, bound only once the
     // check activates. An inactive body never reads array method evidence,
     // so editing it cannot invalidate retained array effect inputs.
-    pending_inputs: Option<(Span, Vec<(Span, bool)>)>,
+    pending_inputs: Option<(Span, Vec<ParameterInput>)>,
     repeats: usize,
     lambda_starts: Vec<LambdaStart>,
     events: Vec<Action>,
@@ -183,14 +224,18 @@ pub(super) struct Access {
     )>,
     cells: HashMap<Span, ExprId>,
     lambda_results: HashMap<Span, ExprId>,
+    lambda_spans: HashMap<ExprId, Span>,
+    non_rebinding_calls: HashSet<ExprId>,
     templates: HashMap<ExprId, Template>,
     captures: Vec<(usize, usize, usize)>,
     // Return and reference outputs of one call share the same allocation map.
     instance: Option<CallInstance>,
     stores: Vec<(usize, usize, Span, Role)>,
     nodes: Vec<Node>,
+    producer_changes: Option<HashSet<usize>>,
     keys: HashMap<Key, usize>,
     required: Vec<(usize, Span, AccessReason, Option<usize>)>,
+    argument_operations: HashMap<Span, Span>,
 
     recorded: IdMap<ExprId, Type>,
     independent: super::send_sync::StorageCache,
@@ -379,6 +424,7 @@ impl Access {
         // Contextually typed arguments can finish directly through the
         // callable checker without an ordinary expression visit.
         self.target(lambda.id, Callback::Lambda(lambda.id, None));
+        self.lambda_spans.insert(lambda.id, lambda.span);
         let closure = self.node(Key::Value(lambda.id));
         let mut captured = HashSet::new();
         for &(_, from, to) in &self.captures[c..] {
@@ -660,6 +706,7 @@ impl Access {
         parent: Option<usize>,
         args: impl IntoIterator<Item = ExprId>,
         result: ExprId,
+        call_span: Span,
     ) {
         #[cfg(test)]
         TEMPLATE_REQUESTS.set(TEMPLATE_REQUESTS.get() + 1);
@@ -718,6 +765,7 @@ impl Access {
             let id = self.nodes.len();
             self.nodes.push(Node {
                 target,
+                produced: node.produced,
                 site: node.site,
                 closed_targets: node.closed_targets,
                 repeated: node.repeated || self.repeats > 0,
@@ -781,10 +829,12 @@ impl Access {
         }
         for i in template.loads {
             let (base, role, child) = self.loads[i].clone();
+            self.note_producer(map(child));
             self.loads.push((map(base), role, map(child)));
         }
         for i in template.deep {
             let (from, to) = self.deep[i];
+            self.note_producer(map(to));
             self.deep.push((map(from), map(to)));
         }
         for i in template.stores {
@@ -793,10 +843,10 @@ impl Access {
             self.stores.push((map(v), map(t), span, role));
         }
         for i in template.required {
-            let (v, span, reason, point) = self.required[i].clone();
+            let (v, _, reason, point) = self.required[i].clone();
             self.required.push((
                 map(v),
-                span,
+                call_span,
                 reason,
                 point.map(|p| start + p.saturating_sub(template.events.start)),
             ));
@@ -904,6 +954,7 @@ impl Access {
         };
         if !ok {
             let id = self.node(Key::Value(source));
+            self.note_producer(id);
             self.nodes[id].external = true;
         }
         if matches!(store.role, Role::Value | Role::Key) && !store.inputs.is_empty() {
@@ -939,6 +990,7 @@ impl Access {
         let to = self.node(to);
         if let Key::BindingContents(span) = from {
             let id = self.node(Key::Binding(span));
+            self.note_producer(to);
             self.deep.push((id, to));
         } else {
             let from = self.node(from);
@@ -946,9 +998,17 @@ impl Access {
         }
     }
     fn link(&mut self, from: usize, to: usize) {
+        self.note_producer(to);
         self.nodes[from].users.push(to);
         if let Some(log) = &mut self.links {
             log.push((from, to));
+        }
+    }
+
+    fn note_producer(&mut self, id: usize) {
+        self.nodes[id].produced = true;
+        if let Some(changes) = &mut self.producer_changes {
+            changes.insert(id);
         }
     }
 
@@ -1007,6 +1067,7 @@ impl Access {
     fn opaque_child(&mut self, parent: ExprId, external: bool) {
         let child = ExprId::fresh();
         let id = self.node(Key::Value(child));
+        self.note_producer(id);
         self.nodes[id].external = external;
         self.store_role(child, child, Role::Any);
         self.store_role(child, parent, Role::Any);
@@ -1029,6 +1090,7 @@ impl Access {
         }
         let target = ExprId::fresh();
         let node = self.node(Key::Value(target));
+        self.note_producer(node);
         self.nodes[node].external = true;
         self.checked_store(value, target, span, Role::Any);
     }
@@ -1041,7 +1103,7 @@ impl Access {
         slot: usize,
     ) {
         if let Some(e) = effect
-            && (e.callback_only && e.order.is_some()
+            && (e.order.is_some()
                 || !e.unknown
                     && (e.write.is_none()
                         || e.written_inputs
@@ -1189,6 +1251,7 @@ impl Access {
                 Term::Select(base, role) => self.select(actuals[&(group, *base)], id, role.clone()),
                 Term::External => {
                     let v = self.node(Key::Value(id));
+                    self.note_producer(v);
                     self.nodes[v].external = true;
                 }
                 Term::Named(span) => self.target(id, Callback::Named(*span)),
@@ -1226,6 +1289,13 @@ impl Access {
     // select its current version, including through another lock alias.
     pub(super) fn protected_binding(&mut self, binding: LockBinding<'_>) {
         if self.active {
+            if binding.mutable {
+                self.require_access(
+                    binding.target.id(),
+                    binding.span,
+                    AccessReason::MutableReference,
+                );
+            }
             self.cells.insert(binding.span, binding.target.id());
         }
     }
@@ -1364,6 +1434,7 @@ impl Access {
     fn select(&mut self, from: ExprId, to: ExprId, role: Role) {
         let parent = self.node(Key::Value(from));
         let child = self.node(Key::Value(to));
+        self.note_producer(child);
         self.events.push(Action::Load(self.loads.len()));
         self.loads.push((parent, role, child));
     }
@@ -1625,6 +1696,7 @@ impl Access {
             for j in 0..self.nodes[i].users.len() {
                 let next = self.nodes[i].users[j];
                 if self.nodes[next].origin.is_none() && !self.nodes[next].checked_store {
+                    self.note_producer(next);
                     self.nodes[next].origin = self.nodes[i].origin;
                     pending.push(next);
                 }
@@ -1638,30 +1710,72 @@ impl Access {
         {
             graph.index_contents();
         }
-        let mut reported = HashSet::new();
-        self.required
-            .into_iter()
-            .filter_map(|(id, span, reason, point)| {
-                self.nodes[id]
-                    .origin
-                    .or_else(|| {
-                        graph.flow.points(point?).find_map(|at| {
-                            graph.current_origin(
-                                id,
-                                at,
-                                |v| self.nodes[v].origin,
-                                |v| self.nodes[v + n].origin,
-                            )
-                        })
-                    })
-                    .filter(|_| reported.insert(span))
-                    .map(|origin| (span, origin, reason))
-            })
-            .collect()
+        let mut reported = HashMap::<Span, usize>::new();
+        let mut diagnostics: Vec<(Span, Span, AccessReason)> = Vec::new();
+        for (id, span, reason, point) in self.required {
+            let origin = self.nodes[id].origin.or_else(|| {
+                graph.flow.points(point?).find_map(|at| {
+                    graph.current_origin(
+                        id,
+                        at,
+                        |v| self.nodes[v].origin,
+                        |v| self.nodes[v + n].origin,
+                    )
+                })
+            });
+            let Some(origin) = origin else { continue };
+            // Coalesce evidence for one call without moving the diagnostic
+            // away from the argument that requires mutable access.
+            let operation = self.argument_operations.get(&span).copied().unwrap_or(span);
+            if let Some(&index) = reported.get(&operation) {
+                let reason = match (&diagnostics[index].2, reason) {
+                    (AccessReason::MutableReference, AccessReason::InterfaceDispatch(name)) => {
+                        AccessReason::MutatingInterface(name)
+                    }
+                    (AccessReason::InterfaceDispatch(name), AccessReason::MutableReference) => {
+                        AccessReason::MutatingInterface(name.clone())
+                    }
+                    (_, reason) => reason,
+                };
+                if reason.evidence_rank() > diagnostics[index].2.evidence_rank() {
+                    diagnostics[index] = (span, origin, reason);
+                }
+            } else {
+                reported.insert(operation, diagnostics.len());
+                diagnostics.push((span, origin, reason));
+            }
+        }
+        diagnostics
     }
 }
 
 impl TypeChecker {
+    pub(super) fn prepare_array_parameters(
+        &mut self,
+        span: Span,
+        params: &[Param],
+        receiver: Option<Span>,
+    ) {
+        let demand = self
+            .array_call_effect(span)
+            .and_then(|e| e.local_capability_demand.clone());
+        let access = &mut self.local.array_access;
+        access.irrelevant_parameters.clear();
+        if let Some(demand) = demand {
+            let demand: HashSet<_> = demand.into_iter().collect();
+            for (slot, param) in params.iter().enumerate() {
+                if !demand.contains(&slot) {
+                    access.irrelevant_parameters.insert(param.span);
+                }
+            }
+            if let Some(receiver) = receiver
+                && !demand.contains(&params.len())
+            {
+                access.irrelevant_parameters.insert(receiver);
+            }
+        }
+    }
+
     pub(super) fn bind_array_inputs(&mut self, f: &FunctionDecl) {
         // An Array parameter of a nested lambda can activate the check
         // after this declaration. Record its callable inputs now and bind
@@ -1677,7 +1791,13 @@ impl TypeChecker {
         let params = f
             .params
             .iter()
-            .map(|p| (p.span, matches!(p.ty, Type::FixedArray(..))))
+            .map(|p| {
+                (
+                    p.span,
+                    matches!(p.ty, Type::FixedArray(..)),
+                    matches!(p.mode, ParamMode::Reference { mutable: true, .. }),
+                )
+            })
             .collect();
         self.local.array_access.pending_inputs = Some((f.span, params));
         if self.local.array_access.active {
@@ -1692,9 +1812,10 @@ impl TypeChecker {
         let Some(inputs) = self.array_call_effect(span).map(|e| e.callbacks.clone()) else {
             return;
         };
+        self.bind_environment_inputs(&inputs, &params);
         let access = &mut self.local.array_access;
         for (slot, targets) in inputs {
-            let (param, elements) = params[slot];
+            let (param, elements, _) = params[slot];
             let id = access.node(Key::Binding(param));
             // Closed elements constrain dispatch only. The array retains
             // its read-only origin and external storage for access checks.
@@ -1713,6 +1834,7 @@ impl TypeChecker {
                         access.bound.push((plan, vec![]));
                         Callback::Bound(i)
                     }
+                    CallableInput::Environment { .. } => continue,
                 };
                 access.target(value, cb);
                 if elements {
@@ -1730,16 +1852,34 @@ impl TypeChecker {
                 .local
                 .array_access
                 .node(Key::Binding(info.declaration_span));
+            self.local.array_access.note_producer(id);
             self.local.array_access.nodes[id].external = true;
         }
-        if name != "self" && info.is_param && !info.mutable && array_element(&info.ty).is_some() {
+        let read_only = info.is_param && !info.mutable;
+        let fresh_receiver = name == "self" && self.local.in_constructor;
+        if read_only
+            && !fresh_receiver
+            && !super::send_sync::is_value_type(&info.ty)
+            && !self
+                .local
+                .array_access
+                .irrelevant_parameters
+                .contains(&info.declaration_span)
+        {
             self.local.array_access.active = true;
             self.bind_pending_inputs();
             let id = self
                 .local
                 .array_access
                 .node(Key::Binding(info.declaration_span));
+            self.local.array_access.note_producer(id);
             self.local.array_access.nodes[id].origin = Some(info.declaration_span);
+            if array_element(&info.ty).is_none() {
+                self.local
+                    .array_access
+                    .non_array_origins
+                    .insert(info.declaration_span);
+            }
         }
     }
 
@@ -1879,9 +2019,8 @@ impl TypeChecker {
                 BuiltinConstructor::resolve(&data.class, &data.method)
                     .is_some_and(BuiltinConstructor::scheduler_lock)
             }
-            ExprKind::New { data } => self
-                .symbols
-                .lookup_class(&data.class_name)
+            ExprKind::New { .. } => self
+                .array_constructor_class(expr)
                 .is_some_and(|c| c.constructor.is_none() && c.base_class.is_none()),
             ExprKind::MethodCall { data } => self
                 .expr_types
@@ -1913,16 +2052,17 @@ impl TypeChecker {
                 && self.symbols.lookup_var(&data.callee).is_none()
                 && self.symbols.lookup_func(&data.callee).is_none());
         if let Some(args) = args {
-            let effect = if builtin_reader {
+            let modeled_array = self.modeled_array_mutator(expr).is_some();
+            let effect = if builtin_reader || modeled_array {
                 None
             } else {
                 self.array_expression_effect(expr, &access)
             };
-            let resolved_callbacks = effect.is_some_and(|e| e.callback_only && e.order.is_some());
+            let ordered_effects = effect.is_some_and(|e| e.order.is_some());
             // A stable local closure has already replayed its body checks
             // with the actuals, even when the result is a scalar.
             let local_closure = matches!(&expr.kind,ExprKind::Call{data} if self.symbols.lookup_var(&data.callee).is_some_and(|var|access.lambda_results.contains_key(&var.declaration_span)));
-            let summary_reads = resolved_callbacks
+            let summary_reads = ordered_effects
                 || builtin_reader
                 || local_closure
                 || effect.is_some_and(|e| !e.unknown && e.write.is_none());
@@ -1940,14 +2080,19 @@ impl TypeChecker {
             } else {
                 None
             };
-            self.record_array_replacements(
-                &mut access,
-                args,
-                expr.span(),
-                effect,
-                receiver,
-                expr.id(),
-            );
+            // Explicit builtin models neither replace borrowed argument
+            // bindings nor retain them. Their callback and element effects
+            // were recorded at the operation itself.
+            if !modeled_array {
+                self.record_array_replacements(
+                    &mut access,
+                    args,
+                    expr.span(),
+                    effect,
+                    receiver,
+                    expr.id(),
+                );
+            }
         }
         self.local.array_access = access;
     }
@@ -1959,15 +2104,23 @@ impl TypeChecker {
         self.local.array_access = access;
     }
 
+    fn array_receiver_type(&self, expression: ExprId) -> Option<&Type> {
+        let ty = self.expr_types.get(&expression)?;
+        if matches!(ty, Type::Named(name) if is_self_type_name(name)) {
+            self.local.self_interface.as_ref().or(Some(ty))
+        } else {
+            Some(ty)
+        }
+    }
+
     fn array_expression_effect(
         &self,
         expr: &Expr,
         access: &Access,
     ) -> Option<&crate::semantic::array_method_effects::Effect> {
         let span = match &expr.kind {
-            ExprKind::New { data } => {
-                self.symbols
-                    .lookup_class(&data.class_name)?
+            ExprKind::New { .. } => {
+                self.array_constructor_class(expr)?
                     .constructor
                     .as_ref()?
                     .declaration_span
@@ -1986,7 +2139,13 @@ impl TypeChecker {
                 }
             }
             ExprKind::StaticCall { data } => {
-                if let Some(f) = self.symbols.lookup_module_func(&data.class, &data.method) {
+                if let Some(f) = self
+                    .generics
+                    .functions
+                    .get(&QualifiedName::join(&data.class, &data.method))
+                {
+                    f.span
+                } else if let Some(f) = self.symbols.lookup_module_func(&data.class, &data.method) {
                     f.declaration_span
                 } else {
                     let owner = self.resolve_static_call_class_quiet(&data.class)?;
@@ -1996,7 +2155,7 @@ impl TypeChecker {
                 }
             }
             ExprKind::MethodCall { data } => {
-                let ty = self.expr_types.get(&data.object.id())?;
+                let ty = self.array_receiver_type(data.object.id())?;
                 let (Type::Named(owner) | Type::Generic(owner, _)) = ty else {
                     return None;
                 };
@@ -2016,6 +2175,19 @@ impl TypeChecker {
         self.array_call_effect(span)
     }
 
+    fn array_constructor_class(&self, expr: &Expr) -> Option<&crate::semantic::symbols::ClassInfo> {
+        let ExprKind::New { data } = &expr.kind else {
+            return None;
+        };
+        let owner = self
+            .generics
+            .objects
+            .get(&expr.id())
+            .map(String::as_str)
+            .unwrap_or(&data.class_name);
+        self.symbols.lookup_class(owner)
+    }
+
     fn array_call_effect(
         &self,
         span: Span,
@@ -2027,6 +2199,23 @@ impl TypeChecker {
             self.symbols.journal.read_method(span, effect);
         }
         effect
+    }
+
+    fn lambda_non_rebinding(&self, access: &Access, id: ExprId) -> bool {
+        let Some(span) = access.lambda_spans.get(&id) else {
+            return false;
+        };
+        let Some(writes) = &self.field_writes else {
+            return false;
+        };
+        writes.array_methods_used.set(true);
+        let Some((verdict, owners)) = writes.non_rebinding_closures.get(span) else {
+            return false;
+        };
+        for &owner in owners {
+            self.array_call_effect(owner);
+        }
+        *verdict
     }
 
     fn record_array_arguments(
@@ -2041,6 +2230,15 @@ impl TypeChecker {
             return;
         }
         for (i, arg) in args.iter().enumerate() {
+            if matches!(
+                arg.mode,
+                CallArgMode::Reference {
+                    mut_span: Some(_),
+                    ..
+                }
+            ) {
+                access.argument_operations.insert(arg.span, span);
+            }
             if let Some(e) = effect {
                 access.require_store(arg.expr.id(), span, e, i);
             }
@@ -2097,7 +2295,13 @@ impl TypeChecker {
             return;
         }
         // A single shared input node avoids multiplying arguments by outputs.
-        let known = effect.filter(|e| !e.unknown);
+        // A complete callback plan replays indirect stores with the actual
+        // callable. Its conservative invocation flag is not evidence that
+        // every mutable argument is replaced by every other input.
+        let known = effect.filter(|e| !e.unknown || e.order.is_some());
+        if known.is_none() && access.non_rebinding_calls.contains(&result) {
+            return;
+        }
         if known.is_none() {
             if let Some(id) = receiver {
                 access.edge(Key::Value(id), Key::CallInputs(span));
@@ -2130,6 +2334,7 @@ impl TypeChecker {
                 // example in static storage, so it outlives this call.
                 let replacement = ExprId::fresh();
                 let id = access.node(Key::Value(replacement));
+                access.note_producer(id);
                 access.nodes[id].external = true;
                 access.alias(replacement, arg.expr.id());
                 access.edge(Key::CallInputs(span), Key::Value(arg.expr.id()));
@@ -2272,6 +2477,7 @@ impl TypeChecker {
                 // aliases, fields and indexed projections share the existing
                 // external-store check without tainting unrelated calls.
                 let node = access.node(result);
+                access.note_producer(node);
                 access.nodes[node].external = true;
             }
             ExprKind::Index { array, .. } => {
@@ -2414,8 +2620,7 @@ impl TypeChecker {
                 let site = access.node(result);
                 access.nodes[site].site = true;
                 let fields = self
-                    .symbols
-                    .lookup_class(&data.class_name)
+                    .array_constructor_class(expr)
                     .filter(|c| c.constructor.is_none() && c.base_class.is_none());
                 if fields.is_none() {
                     access.opaque_child(
@@ -2494,6 +2699,7 @@ impl TypeChecker {
                 || matches!(&expr.kind, ExprKind::Call {data} if effect.is_none() && self.symbols.lookup_var(&data.callee).is_some())
             {
                 let site = access.node(result);
+                access.note_producer(site);
                 access.nodes[site].external = true;
             }
             access.opaque_result(expr.id(), &inputs);
@@ -2517,6 +2723,7 @@ impl TypeChecker {
                 ) {
                     let from = access.node(Key::Value(input));
                     let to = access.node(result);
+                    access.note_producer(to);
                     access.deep.push((from, to));
                 }
             }
@@ -2538,7 +2745,31 @@ impl TypeChecker {
             _ => None,
         }
     }
-    pub(super) fn begin_array_lambda(&mut self, lambda: &LambdaExpr) -> [usize; 8] {
+    pub(super) fn begin_array_lambda(&mut self, expression: Expr<&LambdaExpr>) -> [usize; 8] {
+        let lambda = expression.kind;
+        let certificate = self
+            .field_writes
+            .as_ref()
+            .and_then(|writes| {
+                writes.array_methods_used.set(true);
+                writes.obligation_free_closures.get(&expression.span)
+            })
+            .cloned();
+        if let Some((verdict, owners)) = certificate {
+            // Every contributing context is a retained semantic dependency,
+            // including a negative verdict that prevents pruning.
+            for owner in owners {
+                self.array_call_effect(owner);
+            }
+            #[cfg(test)]
+            let verdict = verdict && !WITHOUT_LAMBDA_DEMAND.get();
+            if verdict {
+                self.local
+                    .array_access
+                    .irrelevant_parameters
+                    .extend(lambda.params.iter().map(|param| param.span));
+            }
+        }
         let forward =
             crate::semantic::array_method_effects::returns::forwarded_closure(lambda, |n| {
                 self.symbols
@@ -2565,7 +2796,9 @@ impl TypeChecker {
             && let Some(var) = self.symbols.lookup_var(name)
             && var.is_param
             && let Some((_, params)) = &self.local.array_access.pending_inputs
-            && params.iter().any(|&(span, _)| span == var.declaration_span)
+            && params
+                .iter()
+                .any(|&(span, _, _)| span == var.declaration_span)
         {
             self.bind_pending_inputs();
         }
@@ -2744,6 +2977,81 @@ impl TypeChecker {
         }
     }
 
+    fn intrinsic_storage_reader(&self, expr: &Expr) -> bool {
+        self.builtin_calls
+            .candidate(&expr.id())
+            .is_some_and(|intrinsic| {
+                intrinsic.storage_effect().0 == crate::semantic::intrinsics::IntrinsicWrite::None
+            })
+    }
+
+    fn modeled_array_mutator(&self, expr: &Expr) -> Option<&'static str> {
+        let ExprKind::MethodCall { data } = &expr.kind else {
+            return None;
+        };
+        let ty = self.expr_types.get(&data.object.id())?;
+        crate::semantic::array_method_effects::builtin_array_mutator(
+            &self.declaration_type_key(ty),
+            data.method.as_str(),
+        )
+    }
+
+    fn record_reader_result(
+        access: &mut Access,
+        receiver: Option<&Type>,
+        data: &MethodCallExpr,
+        name: &str,
+        to: ExprId,
+    ) {
+        let from = data.object.id();
+        match name {
+            "keys" | "values" => access.route(
+                from,
+                to,
+                vec![if name == "keys" {
+                    Role::Key
+                } else {
+                    Role::Value
+                }],
+                vec![Role::Element],
+            ),
+            "entries" => {
+                let pair = ExprId::fresh();
+                access.store_role(pair, to, Role::Element);
+                for (i, role) in [Role::Key, Role::Value].into_iter().enumerate() {
+                    access.route(
+                        from,
+                        pair,
+                        vec![role],
+                        vec![Role::Payload("$tuple".into(), i)],
+                    );
+                }
+            }
+            "get" => access.route(from, to, vec![Role::Value], vec![some()]),
+            "get_or" | "unwrap_or" => Self::record_fallback_access(access, receiver, data, to),
+            "freeze" => {
+                for role in [Role::Key, Role::Value] {
+                    access.route(from, to, vec![role.clone()], vec![role]);
+                }
+            }
+            "join" => access.alias(from, to),
+            "join_result" => access.store_role(from, to, Role::Payload("Ok".into(), 0)),
+            _ => {
+                let role = if receiver
+                    .is_some_and(|ty| builtin_types::is(ty, builtin_types::BuiltinTypeId::Result))
+                {
+                    Role::Payload(
+                        if name == "unwrap_err" { "Err" } else { "Ok" }.to_owned(),
+                        0,
+                    )
+                } else {
+                    some()
+                };
+                access.select(from, to, role);
+            }
+        }
+    }
+
     fn record_array_method(
         &self,
         access: &mut Access,
@@ -2752,7 +3060,20 @@ impl TypeChecker {
         aliases: bool,
         inputs: &mut Vec<ExprId>,
     ) {
-        let receiver = self.expr_types.get(&data.object.id());
+        let receiver = self.array_receiver_type(data.object.id());
+        if self
+            .builtin_calls
+            .candidate(&expr.id())
+            .is_some_and(|intrinsic| {
+                intrinsic.storage_effect().0 != crate::semantic::intrinsics::IntrinsicWrite::None
+            })
+        {
+            access.require_access(
+                data.object.id(),
+                expr.span(),
+                AccessReason::MutableReference,
+            );
+        }
         // A bound method on a type parameter has no implementation at
         // declaration time. Like a callback call taking abstract arguments,
         // every instantiation checks the concrete method in its own body.
@@ -2788,12 +3109,18 @@ impl TypeChecker {
         {
             self.check_comparator(access, data.object.id(), arg);
         }
+        let array_mutator = self.modeled_array_mutator(expr);
         let reader_builtin = receiver
             .is_some_and(|ty| crate::semantic::array_method_effects::builtin_reader(ty, name));
         let method_effect = self.array_expression_effect(expr, access);
         let intrinsic_string =
             name == "to_string" && receiver.and_then(builtin_types::resolve).is_some();
-        if let Some(e) = method_effect {
+        // These resolved builtins have explicit receiver, element-store and
+        // callback models below. A coarse source-body retention summary must
+        // not turn rearrangement of a local container into publication.
+        if array_mutator.is_none()
+            && let Some(e) = method_effect
+        {
             access.require_store(data.object.id(), expr.span(), e, data.args.len());
         }
         let receiver_unwritten = method_effect.is_some_and(|e| {
@@ -2802,7 +3129,9 @@ impl TypeChecker {
                     .as_ref()
                     .is_some_and(|indices| !indices.contains_key(&data.args.len()))
         });
+        let intrinsic_read = self.intrinsic_storage_reader(expr);
         let read = receiver_unwritten
+            || intrinsic_read
             || intrinsic_string
             || method_effect.is_some_and(|effect| !effect.unknown && effect.write.is_none())
             || reader_builtin
@@ -2822,20 +3151,9 @@ impl TypeChecker {
         if !read {
             // Only known array operations justify a mutation claim. An arbitrary
             // user method (even one named `push`) remains an unproven call.
-            let mutator = match name {
-                "push" => Some("push"),
-                "pop" => Some("pop"),
-                "fill" => Some("fill"),
-                "insert" => Some("insert"),
-                "remove" => Some("remove"),
-                "swap" => Some("swap"),
-                "sort" => Some("sort"),
-                "sort_by" => Some("sort_by"),
-                _ => None,
-            };
             if array.is_some() {
                 let reason =
-                    mutator.map_or(AccessReason::UnprovenCall, AccessReason::MutatingMethod);
+                    array_mutator.map_or(AccessReason::UnprovenCall, AccessReason::MutatingMethod);
                 access.require_access(data.object.id(), expr.span(), reason);
             } else {
                 access.require_write(
@@ -2881,54 +3199,7 @@ impl TypeChecker {
                     access.route(arg.expr.id(), to, vec![Role::Element], vec![Role::Element]);
                 }
             } else if reader_builtin {
-                match name {
-                    "keys" | "values" => access.route(
-                        from,
-                        to,
-                        vec![if name == "keys" {
-                            Role::Key
-                        } else {
-                            Role::Value
-                        }],
-                        vec![Role::Element],
-                    ),
-                    "entries" => {
-                        let pair = ExprId::fresh();
-                        access.store_role(pair, to, Role::Element);
-                        for (i, role) in [Role::Key, Role::Value].into_iter().enumerate() {
-                            access.route(
-                                from,
-                                pair,
-                                vec![role],
-                                vec![Role::Payload("$tuple".into(), i)],
-                            );
-                        }
-                    }
-                    "get" => access.route(from, to, vec![Role::Value], vec![some()]),
-                    "get_or" | "unwrap_or" => {
-                        Self::record_fallback_access(access, receiver, data, to)
-                    }
-                    "freeze" => {
-                        for role in [Role::Key, Role::Value] {
-                            access.route(from, to, vec![role.clone()], vec![role]);
-                        }
-                    }
-                    "join" => access.alias(from, to),
-                    "join_result" => access.store_role(from, to, Role::Payload("Ok".into(), 0)),
-                    _ => {
-                        let role = if receiver.is_some_and(|ty| {
-                            builtin_types::is(ty, builtin_types::BuiltinTypeId::Result)
-                        }) {
-                            Role::Payload(
-                                if name == "unwrap_err" { "Err" } else { "Ok" }.to_owned(),
-                                0,
-                            )
-                        } else {
-                            some()
-                        };
-                        access.select(from, to, role);
-                    }
-                }
+                Self::record_reader_result(access, receiver, data, name, to);
             } else if array.is_none() {
                 inputs.extend(data.args.iter().map(|a| a.expr.id()));
                 inputs.push(from);
@@ -2968,9 +3239,21 @@ impl TypeChecker {
         let mut access = std::mem::take(&mut self.local.array_access);
         self.expand_calls(&mut access);
         let transferred = std::mem::take(&mut access.reported_transfers);
+        let non_array_origins = std::mem::take(&mut access.non_array_origins);
         for (span, origin, reason) in access.solve() {
             if !matches!(reason, AccessReason::Transfer) || !transferred.contains(&span) {
-                self.push(reason.diagnostic(span, origin));
+                let mut diagnostic = reason.diagnostic(span, origin);
+                if non_array_origins.contains(&origin) {
+                    diagnostic.message = diagnostic.message.replace("array argument", "parameter");
+                    for label in &mut diagnostic.labels {
+                        label.message = label
+                            .message
+                            .replace("array parameter", "parameter")
+                            .replace("through the array", "through the parameter");
+                    }
+                    diagnostic.helps = vec!["if modifying the caller's data is intended, declare the parameter as `&mut` (or the receiver as `&mut self`) and pass a mutable place with `&mut`; otherwise make an independent copy of the affected data".into()];
+                }
+                self.push(diagnostic);
             }
         }
     }
@@ -2978,6 +3261,7 @@ impl TypeChecker {
 
 #[cfg(test)]
 thread_local! {
+    static WITHOUT_LAMBDA_DEMAND: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static TEMPLATE_REQUESTS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     static TEMPLATE_COUNT:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     static ACCESS_PEAK:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};

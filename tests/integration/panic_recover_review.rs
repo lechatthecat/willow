@@ -199,14 +199,14 @@ fn main() {
 #[test]
 fn prr_07_recovered_cleanup_can_select_without_scheduler_reentry() {
     let source = r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     ch.send(42);
     return 0;
 }
 
 fn main() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     if true {
         defer match recover() {
             Some(info) => {
@@ -236,7 +236,7 @@ fn main() {
 fn prr_08_scheduler_runs_again_after_a_recovered_panic() {
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     sleep(1);
     ch.send(42);
     return 0;
@@ -244,7 +244,7 @@ fn producer(ch: Channel<i64>) -> i64 {
 
 fn main() {
     let ch = Channel<i64>::new();
-    let _p = spawn producer(ch);
+    let _p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     if true {
         defer match recover() {
             Some(info) => { println("recovered:" + info.message); },
@@ -760,7 +760,7 @@ fn release_async_failures_keep_source_coordinates_after_suspension() {
         "let values = [1]; println(values[9]);",
     ] {
         let source = format!(
-            r#"fn worker(gate: Channel<i64>) {{
+            r#"fn worker(gate: &mut Channel<i64>) {{
     gate.recv();
     yield();
     defer match recover() {{
@@ -775,7 +775,7 @@ fn release_async_failures_keep_source_coordinates_after_suspension() {
 }}
 fn main() {{
     let gate = Channel<i64>::with_capacity(1);
-    let task = spawn worker(gate);
+    let task = spawn (|| {{ let mut local_channel0 = gate; worker(&mut local_channel0) }})();
     gate.send(1);
     task.join();
 }}

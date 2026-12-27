@@ -27,7 +27,7 @@ fn channel_handle_cycle_survives_frame_stores_and_collection() {
 fn coop_chan_01_task_producer_consumer() {
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     let mut i = 1;
     while i <= 3 {
         sleep(1);
@@ -38,7 +38,7 @@ fn producer(ch: Channel<i64>) -> i64 {
     ch.close();
     return 0;
 }
-fn consumer(ch: Channel<i64>) -> i64 {
+fn consumer(ch: &mut Channel<i64>) -> i64 {
     let mut total = 0;
     let mut v = ch.recv();
     while v != 0 {
@@ -50,8 +50,8 @@ fn consumer(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
-    let c = spawn consumer(ch);
+    let p = spawn (|| { let mut handle0=ch; producer(&mut handle0) })();
+    let c = spawn (|| { let mut handle0=ch; consumer(&mut handle0) })();
     println(c.join());
     p.join();
 }
@@ -66,7 +66,7 @@ fn main() {
 fn coop_chan_02_task_producer_consumer_gc() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     let mut i = 1;
     while i <= 3 {
         sleep(1);
@@ -77,7 +77,7 @@ fn producer(ch: Channel<i64>) -> i64 {
     ch.close();
     return 0;
 }
-fn consumer(ch: Channel<i64>) -> i64 {
+fn consumer(ch: &mut Channel<i64>) -> i64 {
     let mut total = 0;
     let mut v = ch.recv();
     while v != 0 {
@@ -88,8 +88,8 @@ fn consumer(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
-    let c = spawn consumer(ch);
+    let p = spawn (|| { let mut handle0=ch; producer(&mut handle0) })();
+    let c = spawn (|| { let mut handle0=ch; consumer(&mut handle0) })();
     println(c.join());
     p.join();
 }
@@ -104,7 +104,7 @@ fn main() {
 fn coop_chan_03_recv_let_and_assign() {
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     sleep(1);
     ch.send(7);
     ch.send(8);
@@ -113,12 +113,13 @@ fn producer(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
-    let a = consume_first(ch);
+    let p = spawn (|| { let mut handle0=ch; producer(&mut handle0) })();
+    let mut input=ch;
+    let a = consume_first(&mut input);
     println(a);
     p.join();
 }
-fn consume_first(ch: Channel<i64>) -> i64 {
+fn consume_first(ch: &mut Channel<i64>) -> i64 {
     let x = ch.recv();
     let y = ch.recv();
     return x + y;
@@ -135,14 +136,14 @@ fn consume_first(ch: Channel<i64>) -> i64 {
 fn coop_chan_04_gc_element_channel_traced() {
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-fn producer(ch: Channel<String>, tag: String) -> i64 {
+fn producer(ch: &mut Channel<String>, tag: String) -> i64 {
     sleep(1);
     ch.send(tag + "-1");
     ch.send(tag + "-2");
     ch.close();
     return 0;
 }
-fn consumer(ch: Channel<String>) -> i64 {
+fn consumer(ch: &mut Channel<String>) -> i64 {
     let a = ch.recv();
     let b = ch.recv();
     println(a);
@@ -151,8 +152,8 @@ fn consumer(ch: Channel<String>) -> i64 {
 }
 fn main() {
     let ch = Channel<String>::new();
-    let p = spawn producer(ch, "x");
-    let c = spawn consumer(ch);
+    let p = spawn (|| { let mut handle0=ch; producer(&mut handle0, "x") })();
+    let c = spawn (|| { let mut handle0=ch; consumer(&mut handle0) })();
     c.join();
     p.join();
 }
@@ -166,7 +167,7 @@ fn main() {
 fn coop_chan_05_parked_receiver_frame_survives_gc_before_send() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn producer(ch: Channel<String>, ready: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<String>, ready: &mut Channel<i64>) -> i64 {
     let consumer = ready.recv();
     while !test_task_parked(consumer) { yield(); }
     gc_collect();
@@ -174,7 +175,7 @@ fn producer(ch: Channel<String>, ready: Channel<i64>) -> i64 {
     ch.close();
     return 0;
 }
-fn consumer(ch: Channel<String>, prefix: String, ready: Channel<i64>) -> String {
+fn consumer(ch: &mut Channel<String>, prefix: String, ready: &mut Channel<i64>) -> String {
     let kept = prefix + "-keep";
     ready.send(test_current_task());
     let v = ch.recv();
@@ -184,8 +185,8 @@ fn consumer(ch: Channel<String>, prefix: String, ready: Channel<i64>) -> String 
 fn main() {
     let ch = Channel<String>::new();
     let ready = Channel<i64>::new();
-    let p = spawn producer(ch, ready);
-    let c = spawn consumer(ch, "rx", ready);
+    let p = spawn (|| { let mut handle0=ch; let mut handle1=ready; producer(&mut handle0, &mut handle1) })();
+    let c = spawn (|| { let mut handle0=ch; let mut handle2=ready; consumer(&mut handle0, "rx", &mut handle2) })();
     gc_collect();
     println(c.join());
     p.join();
@@ -202,21 +203,21 @@ fn coop_chan_06_gc_stress_all_scheduler_boundaries() {
     let (out, ok) = compile_and_run_gc_stress_all(
         r#"
 class Box { pub text: String; }
-fn producer(ch: Channel<Box>) -> i64 {
+fn producer(ch: &mut Channel<Box>) -> i64 {
     sleep(1);
     ch.send(new Box("v" + "1"));
     ch.close();
     return 0;
 }
-fn consumer(ch: Channel<Box>, prefix: String) -> String {
+fn consumer(ch: &mut Channel<Box>, prefix: String) -> String {
     let kept = prefix + "-keep";
     let b = ch.recv();
     return kept + ":" + b.text;
 }
 fn main() {
     let ch = Channel<Box>::new();
-    let p = spawn producer(ch);
-    let c = spawn consumer(ch, "rx");
+    let p = spawn (|| { let mut handle0=ch; producer(&mut handle0) })();
+    let c = spawn (|| { let mut handle0=ch; consumer(&mut handle0, "rx") })();
     println(c.join());
     p.join();
 }
@@ -266,26 +267,26 @@ fn mutate_local(seed: i64) -> i64 {
     sleep(1);
     return value;
 }
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     sleep(1);
     ch.send(10);
     ch.send(20);
     ch.close();
     return 0;
 }
-fn consumer(ch: Channel<i64>) -> i64 {
+fn consumer(ch: &mut Channel<i64>) -> i64 {
     let a = ch.recv();
     let b = ch.recv();
     return a + b;
 }
-fn string_producer(ch: Channel<String>, prefix: String) -> i64 {
+fn string_producer(ch: &mut Channel<String>, prefix: String) -> i64 {
     sleep(1);
     ch.send(prefix + "-a");
     ch.send(prefix + "-b");
     ch.close();
     return 0;
 }
-fn string_consumer(ch: Channel<String>) -> String {
+fn string_consumer(ch: &mut Channel<String>) -> String {
     let a = ch.recv();
     let b = ch.recv();
     return a + b;
@@ -372,13 +373,13 @@ fn part1() {
 
 fn part2() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
-    let c = spawn consumer(ch);
+    let p = spawn (|| { let mut handle0=ch; producer(&mut handle0) })();
+    let c = spawn (|| { let mut handle0=ch; consumer(&mut handle0) })();
     println(c.join());
     p.join();
     let sch = Channel<String>::new();
-    let sp = spawn string_producer(sch, "m");
-    let sc = spawn string_consumer(sch);
+    let sp = spawn (|| { let mut handle0=sch; string_producer(&mut handle0, "m") })();
+    let sc = spawn (|| { let mut handle0=sch; string_consumer(&mut handle0) })();
     println(sc.join());
     sp.join();
     let buffered = Channel<i64>::new();
@@ -513,8 +514,8 @@ class Box {
 // mutable state crosses tasks only inside a Mutex.
 class Acc {
     pub total: i64;
-    pub fn add(self, n: i64) { self.total = self.total + n; }
-    pub fn set(self, n: i64) { self.total = n; }
+    pub fn add(&mut self, n: i64) { self.total = self.total + n; }
+    pub fn set(&mut self, n: i64) { self.total = n; }
 }
 class Note { pub body: String; }
 class Slot { pub item: Option<Box>; }
@@ -531,20 +532,20 @@ class Dog extends Animal { pub bonus: i64; pub override fn score(self) -> i64 { 
 
 fn read_value(b: Box) -> i64 { sleep(1); return b.v; }
 fn read_method(b: Box) -> i64 { sleep(1); return b.get(); }
-fn add_after(b: Mutex<Acc>, n: i64) -> i64 { sleep(1); lock b as acc { acc.add(n); return acc.total; } }
-fn set_after(b: Mutex<Acc>, n: i64) -> i64 { sleep(1); lock b as acc { acc.set(n); return acc.total; } }
+fn add_after(b: &mut Mutex<Acc>, n: i64) -> i64 { sleep(1); lock b as mut acc { acc.add(n); return acc.total; } }
+fn set_after(b: &mut Mutex<Acc>, n: i64) -> i64 { sleep(1); lock b as mut acc { acc.set(n); return acc.total; } }
 fn make_box(v: i64) -> Box { sleep(1); return new Box(v); }
 fn same_box(b: Box) -> Box { sleep(1); return b; }
 fn copy_after(b: Box) -> Box { sleep(1); return b.copy(); }
 fn plus_i64(a: i64, b: i64) -> i64 { sleep(1); return a + b; }
 fn holder_text(h: Holder) -> String { sleep(1); return h.text; }
-fn update_note(note: Mutex<Note>, suffix: String) -> String { sleep(1); lock note as n { n.body = n.body + suffix; return n.body; } }
+fn update_note(note: &mut Mutex<Note>, suffix: String) -> String { sleep(1); lock note as mut n { n.body = n.body + suffix; return n.body; } }
 fn child_value(h: Holder) -> i64 { sleep(1); return match h.child { Some(child) => child.v, None => 0 }; }
 fn pair_sum(p: Pair) -> i64 { sleep(1); return p.left.v + p.right.v; }
 fn array_sum(a: Box, b: Box, c: Box) -> i64 { let xs: Array<Box> = [a, b, c]; let mut total = 0; for x in xs { sleep(1); total = total + x.v; } return total; }
 fn array_sum_gc(a: Box, b: Box) -> i64 { let xs: Array<Box> = [a, b]; gc_collect(); let mut total = 0; for x in xs { sleep(1); gc_collect(); total = total + x.v; } return total; }
-fn box_producer(ch: Channel<Box>) -> i64 { sleep(1); ch.send(new Box(9)); ch.send(new Box(10)); ch.close(); return 0; }
-fn box_consumer(ch: Channel<Box>) -> i64 { let a = ch.recv(); let b = ch.recv(); return a.v + b.v; }
+fn box_producer(ch: &mut Channel<Box>) -> i64 { sleep(1); ch.send(new Box(9)); ch.send(new Box(10)); ch.close(); return 0; }
+fn box_consumer(ch: &mut Channel<Box>) -> i64 { let a = ch.recv(); let b = ch.recv(); return a.v + b.v; }
 fn return_boxes() -> Array<Box> { sleep(1); return [new Box(9), new Box(11)]; }
 fn gc_box_value(b: Box) -> i64 { gc_collect(); sleep(1); gc_collect(); return b.v; }
 fn gc_holder_text(h: Holder) -> String { gc_collect(); sleep(1); gc_collect(); return h.text; }
@@ -562,8 +563,8 @@ fn flag_value(f: FlagBox) -> bool { sleep(1); return f.ok; }
 fn float_half(f: FloatBox) -> f64 { sleep(1); return f.v / 2.0; }
 fn make_holder(text: String, value: i64) -> Holder { sleep(1); return new Holder(text, Some(new Box(value))); }
 fn holder_child_copy_value(h: Holder) -> i64 { sleep(1); return match h.child { Some(child) => child.copy().v, None => 0 }; }
-fn user_producer(ch: Channel<User>) -> i64 { sleep(1); ch.send(new User("chan")); ch.close(); return 0; }
-fn user_consumer(ch: Channel<User>) -> String { let u = ch.recv(); return u.name(); }
+fn user_producer(ch: &mut Channel<User>) -> i64 { sleep(1); ch.send(new User("chan")); ch.close(); return 0; }
+fn user_consumer(ch: &mut Channel<User>) -> String { let u = ch.recv(); return u.name(); }
 fn nested_box(v: i64) -> Box { return make_box(v); }
 
 // Split into parts: one async fn holding all 50 cases would need more
@@ -578,24 +579,24 @@ fn main() {
 fn part1() {
     println(read_value(new Box(1)));
     println(read_method(new Box(2)));
-    let b3 = Mutex::new(new Acc(3));
-    println(add_after(b3, 1));
+    let mut b3 = Mutex::new(new Acc(3));
+    println(add_after(&mut b3, 1));
     lock b3 as acc { println(acc.total); }
     let b5 = make_box(5);
     println(b5.v);
     let b6 = same_box(b5);
     println(b6.v);
-    let alias = b3;
-    println(add_after(alias, 3));
+    let mut alias = b3;
+    println(add_after(&mut alias, 3));
     lock b3 as acc { println(acc.total); }
-    println(set_after(b3, 9));
+    println(set_after(&mut b3, 9));
     let mut snapshot = 0;
     lock b3 as acc { snapshot = acc.total; }
     println(snapshot);
     let h = new Holder("a", Some(new Box(snapshot)));
     println(holder_text(h));
-    let note = Mutex::new(new Note("a"));
-    println(update_note(note, "b"));
+    let mut note = Mutex::new(new Note("a"));
+    println(update_note(&mut note, "b"));
     lock note as n { println(n.body); }
     println(child_value(h));
     let empty = new Holder("empty", None);
@@ -610,8 +611,8 @@ fn part2() {
     arr[1] = make_box(18);
     println(arr[1].v);
     let ch = Channel<Box>::new();
-    let p = spawn box_producer(ch);
-    let c = spawn box_consumer(ch);
+    let p = spawn (|| { let mut handle0=ch; box_producer(&mut handle0) })();
+    let c = spawn (|| { let mut handle0=ch; box_consumer(&mut handle0) })();
     println(c.join());
     p.join();
     let boxes = return_boxes();
@@ -665,8 +666,8 @@ fn part4() {
     println(child_value(h44));
     println(holder_child_copy_value(h44));
     let user_ch = Channel<User>::new();
-    let up = spawn user_producer(user_ch);
-    let uc = spawn user_consumer(user_ch);
+    let up = spawn (|| { let mut handle0=user_ch; user_producer(&mut handle0) })();
+    let uc = spawn (|| { let mut handle0=user_ch; user_consumer(&mut handle0) })();
     println(uc.join());
     up.join();
     let jh = spawn make_holder("j", 47);
@@ -741,7 +742,7 @@ fn async_method_instance_static_and_gc_values() {
         r#"
 class Counter {
     pub value: i64;
-    pub fn add_after(self, n: i64) -> i64 {
+    pub fn add_after(&mut self, n: i64) -> i64 {
         sleep(1);
         self.value = self.value + n;
         return self.value;
@@ -760,7 +761,7 @@ class Label {
     }
 }
 fn main() {
-    let c = new Counter(10);
+    let mut c = new Counter(10);
     let first = c.add_after(5);
     println(first);
     let task = spawn c.add_after(7);
@@ -833,4 +834,22 @@ fn main() {}
 "#,
         &["error[E0201]", "Task<i64>"],
     );
+}
+
+#[test]
+fn channel_void_tail_calls_execute_once_before_cleanup() {
+    for cleanup in ["", "defer println(9);"] {
+        for invocation in ["let task = spawn work(); task.join();", "work();"] {
+            let source = format!(
+                "fn send(c:&mut Channel<i64>){{c.send(7);}} fn main(){{let c=Channel<i64>::new();let work=||{{{cleanup}let mut local=c;send(&mut local)}};{invocation}println(c.recv());}}"
+            );
+            let (output, ok) = compile_and_run(&source);
+            assert!(ok, "{source}: {output}");
+            assert_eq!(
+                output,
+                if cleanup.is_empty() { "7\n" } else { "9\n7\n" },
+                "{source}"
+            );
+        }
+    }
 }

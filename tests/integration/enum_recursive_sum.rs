@@ -239,18 +239,18 @@ enum Chain { Link(i64, Chain), End }
 fn forever(c: Chain) -> i64 {
     return match c { Chain::Link(v, rest) => v + forever(c), Chain::End => 0 };
 }
-fn run(ready: Channel<i64>) {
+fn run(ready: &mut Channel<i64>) {
     defer println("sync cleanup");
     ready.send(1);
     println(forever(Chain::Link(1, Chain::End)));
 }
-fn worker(ready: Channel<i64>) {
+fn worker(ready: &mut Channel<i64>) {
     defer println("async cleanup");
-    run(ready);
+    run(&mut ready);
 }
 fn main() {
     let ready = Channel<i64>::new();
-    let task = spawn worker(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; worker(&mut local_channel0) })();
     ready.recv();
     task.cancel();
     task.join_result();

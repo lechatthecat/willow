@@ -1,0 +1,24 @@
+import std::collections::Map;
+
+class Ledger {
+    pub totals: Map<String, i64>;
+    pub fn add(&mut self, name: String, value: i64) {
+        self.totals.insert(name, value);
+    }
+    pub fn count(self) -> i64 { self.totals.len() }
+}
+
+fn add_entry(ledger: &mut Ledger) { ledger.add("second", 2); }
+fn count_entries(ledger: Ledger) -> i64 { ledger.count() }
+
+fn main() {
+    let mut ledger = new Ledger(Map<String, i64>::new());
+    ledger.add("first", 1);
+    add_entry(&mut ledger);
+    println(count_entries(ledger));
+    let values = [1, 2];
+    let independent = values.slice(0, values.len());
+    independent[0] = 9;
+    println(values[0]);
+    println(independent[0]);
+}

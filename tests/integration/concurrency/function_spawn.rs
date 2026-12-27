@@ -145,7 +145,7 @@ fn main() {
 fn test_channel_target_producer_spawn_example_compiles_and_runs() {
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) {
+fn producer(ch: &mut Channel<i64>) {
     ch.send(10);
     ch.send(20);
     ch.close();
@@ -153,7 +153,7 @@ fn producer(ch: Channel<i64>) {
 
 fn main() {
     let ch = Channel<i64>::new();
-    let h = spawn producer(ch);
+    let h = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     println(ch.recv());
     println(ch.recv());
     h.join();

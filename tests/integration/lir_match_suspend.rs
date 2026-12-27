@@ -391,7 +391,7 @@ fn main() {{
 #[test]
 fn lir_suspend_22_the_arm_really_parks() {
     assert_suspends(
-        "fn produce(channel: Channel<i64>, n: i64) {\n    match n {\n        1 => {\n            channel.send(7);\n            println(\"sent\");\n        }\n        _ => { println(\"skipped\"); }\n    }\n}\nfn consume(channel: Channel<i64>, n: i64) -> i64 {\n    match n {\n        1 => {\n            let value = channel.recv();\n            return value;\n        }\n        _ => { return 0; }\n    }\n}\nfn main() {\n    let channel = Channel<i64>::new();\n    let producer = spawn produce(channel, 1);\n    let consumer = spawn consume(channel, 1);\n    producer.join();\n    println(consumer.join());\n}\n",
+        "fn produce(channel: &mut Channel<i64>, n: i64) {\n    match n {\n        1 => {\n            channel.send(7);\n            println(\"sent\");\n        }\n        _ => { println(\"skipped\"); }\n    }\n}\nfn consume(channel: &mut Channel<i64>, n: i64) -> i64 {\n    match n {\n        1 => {\n            let value = channel.recv();\n            return value;\n        }\n        _ => { return 0; }\n    }\n}\nfn main() {\n    let channel = Channel<i64>::new();\n    let producer = spawn (|| { let mut local_channel0 = channel; produce(&mut local_channel0, 1) })();\n    let consumer = spawn (|| { let mut local_channel0 = channel; consume(&mut local_channel0, 1) })();\n    producer.join();\n    println(consumer.join());\n}\n",
         "sent\n7\n",
         &["produce", "consume", "main"],
     );

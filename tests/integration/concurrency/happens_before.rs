@@ -9,7 +9,7 @@ use super::*;
 fn test_dgwo6_channel_send_recv_value_and_order() {
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     let mut x = 0;
     x = 41;
     x = x + 1;        // write happens-before the send
@@ -20,7 +20,7 @@ fn producer(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     println(ch.recv());   // 42 — the pre-send write is visible
     println(ch.recv());   // 100 — order preserved
     p.join();

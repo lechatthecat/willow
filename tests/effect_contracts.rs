@@ -432,7 +432,7 @@ fn effect_contract_mixed_waits_survive_driver_body_queries() {
                 root
             };
             let fixture = Fixture::new(&format!(
-                "fn leaf(c: BlockingCell<i64>, ch: Channel<i64>) {{ {body} }} fn middle(c: BlockingCell<i64>, ch: Channel<i64>) {{ leaf(c, ch); }} @effects({contract}) fn f(c: BlockingCell<i64>, ch: Channel<i64>) {{ middle(c, ch); }} fn main() {{}}"
+                "fn leaf(c: BlockingCell<i64>, ch: &mut Channel<i64>) {{ {body} }} fn middle(c: BlockingCell<i64>, ch: &mut Channel<i64>) {{ leaf(c, &mut ch); }} @effects({contract}) fn f(c: BlockingCell<i64>, ch: &mut Channel<i64>) {{ middle(c, &mut ch); }} fn main() {{}}"
             ));
             let output = fixture.command("check");
             let text = String::from_utf8_lossy(&output.stderr);

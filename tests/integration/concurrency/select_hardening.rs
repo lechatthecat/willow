@@ -256,14 +256,14 @@ fn sel_to_06_timeout_fires_while_other_tasks_keep_progressing() {
     // Its lifetime is independent of how quickly the host runs a fixed loop.
     let (out, ok) = compile_and_run(
         r#"
-fn chatty(stop: AtomicBool, ticks: AtomicI64) -> i64 {
+fn chatty(stop: AtomicBool, ticks: &mut AtomicI64) -> i64 {
     while !stop.load() { ticks.add(1); yield(); }
     return ticks.load();
 }
 fn main() {
     let stop = AtomicBool::new(false);
     let ticks = AtomicI64::new(0);
-    let t = spawn chatty(stop, ticks);
+    let t = (match stop { captured_argument0 => match ticks { captured_argument1 => spawn (|| { let mut local_channel1=captured_argument1; chatty(captured_argument0, &mut local_channel1) })() } });
     while ticks.load() < 1 { yield(); }
     select {
         let v = t.join() => { println(v); }
@@ -284,20 +284,20 @@ fn sel_gc_01_send_value_survives_collection_during_the_probe_loop() {
     // every probe iteration — including the scheduler drives that collect.
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn drainer(ch: Channel<String>, owner: i64) -> String {
+fn drainer(ch: &mut Channel<String>, owner: i64) -> String {
     while !test_task_parked(owner) { yield(); }
     gc_collect();
     return ch.recv();
 }
 
-fn value(calls: AtomicI64) -> String { calls.add(1); return "second" + "!"; }
+fn value(calls: &mut AtomicI64) -> String { calls.add(1); return "second" + "!"; }
 fn main() {
     let calls = AtomicI64::new(0);
     let ch = Channel<String>::with_capacity(1);
     ch.send("first");
-    let d = spawn drainer(ch, test_current_task());
+    let d = (match ch { captured_argument0 => match test_current_task() { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; drainer(&mut local_channel0, captured_argument1) })() } });
     select {
-        ch.send(value(calls)) => { println("sent"); }
+        ch.send((match calls { captured_argument0 => (|| { let mut local_channel0=captured_argument0; value(&mut local_channel0) })() })) => { println("sent"); }
     }
     if calls.load() != 1 { panic("send operand evaluated again"); }
     println(d.join());
@@ -419,7 +419,7 @@ fn main() {
 fn sel_gc_06_reference_bindings_round_trip_under_gc_stress() {
     let (out, ok) = compile_and_run_gc_stress_all(
         r#"
-fn producer(ch: Channel<String>) -> String {
+fn producer(ch: &mut Channel<String>) -> String {
     yield();
     ch.send("payload" + "-1");
     return "produced";
@@ -427,7 +427,7 @@ fn producer(ch: Channel<String>) -> String {
 
 fn main() {
     let ch = Channel<String>::with_capacity(2);
-    let p = spawn producer(ch);
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     select {
         let v = ch.recv() => { println(v); }
         sleep(60000) => { println("timeout"); }
@@ -446,13 +446,13 @@ fn sel_cancel_01_cancelled_task_waiter_does_not_strand_the_awaitee() {
     // gated until cancellation cleanup finishes, then still delivers its value.
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn target(ch: Channel<i64>, gate: Channel<i64>) -> i64 {
+fn target(ch: &mut Channel<i64>, gate: &mut Channel<i64>) -> i64 {
     gate.recv();
     ch.send(7);
     return 7;
 }
-fn watcher(ch: Channel<i64>, gate: Channel<i64>) -> i64 {
-    let t = spawn target(ch, gate);
+fn watcher(ch: &mut Channel<i64>, gate: &mut Channel<i64>) -> i64 {
+    let child_ch=ch;let child_gate=gate;let t = spawn (|| { let mut local_channel0 = child_ch; let mut local_channel1 = child_gate; target(&mut local_channel0, &mut local_channel1) })();
     select {
         let v = t.join() => { return v; }
         sleep(60000) => { panic("select waiter timed out"); }
@@ -463,7 +463,7 @@ fn main() {
     let ch = Channel<i64>::new();
     let gate = Channel<i64>::new();
     test_observe_next_task();
-    let w = spawn watcher(ch, gate);
+    let w = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = gate; watcher(&mut local_channel0, &mut local_channel1) })();
     let id = test_observed_task();
     if id <= 0 { panic("watcher did not spawn"); }
     while !test_task_parked(id) { yield(); }
@@ -688,7 +688,7 @@ fn selroot_02_temporary_channel_still_delivers_its_value() {
     // the select must probe the SAME object it stashed for the value to arrive.
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn feed(ch: Channel<String>) -> i64 {
+fn feed(ch: &mut Channel<String>) -> i64 {
     while test_channel_waits() < 1 { yield(); }
     gc_collect();
     ch.send("fed" + "-value");
@@ -697,7 +697,7 @@ fn feed(ch: Channel<String>) -> i64 {
 
 fn make() -> Channel<String> {
     let ch = Channel<String>::with_capacity(2);
-    spawn feed(ch);
+    spawn (|| { let mut local_channel0 = ch; feed(&mut local_channel0) })();
     return ch;
 }
 
@@ -870,7 +870,7 @@ fn chroot_01_sync_send_of_a_computed_string_into_a_full_bounded_channel() {
     // the runtime call.
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
-fn drain(ch: Channel<String>, done: Channel<i64>) -> i64 {
+fn drain(ch: &mut Channel<String>, done: &mut Channel<i64>) -> i64 {
     let mut n = 0;
     while n < 3 {
         if n < 2 {
@@ -889,7 +889,7 @@ fn drain(ch: Channel<String>, done: Channel<i64>) -> i64 {
 fn main() {
     let ch = Channel<String>::with_capacity(1);
     let done = Channel<i64>::with_capacity(1);
-    spawn drain(ch, done);
+    spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = done; drain(&mut local_channel0, &mut local_channel1) })();
     let mut i = 0;
     while i < 3 {
         ch.send("item" + "-x");
@@ -926,7 +926,7 @@ fn main() {
 fn chroot_03_sync_recv_that_blocks_keeps_a_temporary_channel_alive() {
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
-fn feed(ch: Channel<String>) -> i64 {
+fn feed(ch: &mut Channel<String>) -> i64 {
     while test_sync_recv_waits() < 1 { yield(); }
     gc_collect();
     ch.send("late" + "-payload");
@@ -935,7 +935,7 @@ fn feed(ch: Channel<String>) -> i64 {
 
 fn make() -> Channel<String> {
     let ch = Channel<String>::with_capacity(1);
-    spawn feed(ch);
+    spawn (|| { let mut local_channel0 = ch; feed(&mut local_channel0) })();
     return ch;
 }
 
@@ -955,7 +955,7 @@ fn chroot_04_i64_elements_round_trip_through_the_same_blocking_path() {
     // an unbalanced pop here would corrupt the shadow stack.
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
-fn drain(ch: Channel<i64>, done: Channel<i64>) -> i64 {
+fn drain(ch: &mut Channel<i64>, done: &mut Channel<i64>) -> i64 {
     let mut total = 0;
     let mut n = 0;
     while n < 4 {
@@ -975,7 +975,7 @@ fn drain(ch: Channel<i64>, done: Channel<i64>) -> i64 {
 fn main() {
     let ch = Channel<i64>::with_capacity(1);
     let done = Channel<i64>::with_capacity(1);
-    spawn drain(ch, done);
+    spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = done; drain(&mut local_channel0, &mut local_channel1) })();
     let mut i = 1;
     while i < 5 {
         ch.send(i);
@@ -1005,7 +1005,7 @@ class Item {
     }
 }
 
-fn drain(ch: Channel<Item>, done: Channel<i64>) -> i64 {
+fn drain(ch: &mut Channel<Item>, done: &mut Channel<i64>) -> i64 {
     let mut n = 0;
     while n < 2 {
         if n < 1 {
@@ -1025,7 +1025,7 @@ fn drain(ch: Channel<Item>, done: Channel<i64>) -> i64 {
 fn main() {
     let ch = Channel<Item>::with_capacity(1);
     let done = Channel<i64>::with_capacity(1);
-    spawn drain(ch, done);
+    spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = done; drain(&mut local_channel0, &mut local_channel1) })();
     let mut i = 0;
     while i < 2 {
         ch.send(Item::new("boxed" + "-item"));

@@ -407,82 +407,83 @@ impl<'r> Builder<'r> {
             HirStmt::Return { value, .. } => {
                 // The returned value is computed BEFORE the defers run: a
                 // deferred body can mutate what the expression reads.
-                let value = if self.defer_depth == 0 {
-                    if let Some(value) = value.as_ref() {
-                        {
-                            let destination = if value.ty == Type::Void {
-                                None
-                            } else {
+                let value =
+                    if let Some(value) = value.as_ref().filter(|value| value.ty == Type::Void) {
+                        // Void operands still execute (and may suspend), but never
+                        // occupy a return slot, with or without pending cleanup.
+                        if self.lower_root_suspend(value, None).is_none() {
+                            let evaluated = self
+                                .lower_nested_suspend(value)
+                                .unwrap_or_else(|| value.clone());
+                            self.push(SourceInst::Expr(evaluated));
+                        }
+                        None
+                    } else if self.defer_depth == 0 {
+                        if let Some(value) = value.as_ref() {
+                            {
+                                let destination = if value.ty == Type::Void {
+                                    None
+                                } else {
+                                    let name = self.synthetic_name("return");
+                                    Some(self.declare_local(
+                                        name,
+                                        value.ty.clone(),
+                                        None,
+                                        LocalOptions {
+                                            synthetic: true,
+                                            parameter: false,
+                                        },
+                                    ))
+                                };
+                                match self.lower_root_suspend(value, destination) {
+                                    Some(Some(value)) => Some(value),
+                                    // A `void` operand that lowering already turned
+                                    // into blocks — `return await sleep(1);`, a `void`
+                                    // `match` — has nothing left to return. Re-reading
+                                    // the operand here would put the suspension back
+                                    // into the terminator.
+                                    Some(None) => None,
+                                    None => Some(
+                                        self.lower_nested_suspend(value)
+                                            .unwrap_or_else(|| value.clone()),
+                                    ),
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        if let Some(value) = value.as_ref() {
+                            {
                                 let name = self.synthetic_name("return");
-                                Some(self.declare_local(
-                                    name,
+                                let destination = self.declare_local(
+                                    name.clone(),
                                     value.ty.clone(),
                                     None,
                                     LocalOptions {
                                         synthetic: true,
                                         parameter: false,
                                     },
-                                ))
-                            };
-                            match self.lower_root_suspend(value, destination) {
-                                Some(Some(value)) => Some(value),
-                                // A `void` operand that lowering already turned
-                                // into blocks — `return await sleep(1);`, a `void`
-                                // `match` — has nothing left to return. Re-reading
-                                // the operand here would put the suspension back
-                                // into the terminator.
-                                Some(None) => None,
-                                None => Some(
-                                    self.lower_nested_suspend(value)
-                                        .unwrap_or_else(|| value.clone()),
-                                ),
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    if let Some(value) = value.as_ref() {
-                        'returned: {
-                            if value.ty == Type::Void {
-                                if self.lower_root_suspend(value, None).is_none() {
-                                    let value = self
+                                );
+                                if self.lower_root_suspend(value, Some(destination)).is_none() {
+                                    let evaluated = self
                                         .lower_nested_suspend(value)
                                         .unwrap_or_else(|| value.clone());
-                                    self.push(SourceInst::Expr(value));
+                                    self.push_existing_let(
+                                        destination,
+                                        name,
+                                        false,
+                                        value.ty.clone(),
+                                        evaluated,
+                                        None,
+                                    );
                                 }
-                                break 'returned None;
+                                Some(self.local_expr(destination, value.span))
                             }
-
-                            let name = self.synthetic_name("return");
-                            let destination = self.declare_local(
-                                name.clone(),
-                                value.ty.clone(),
-                                None,
-                                LocalOptions {
-                                    synthetic: true,
-                                    parameter: false,
-                                },
-                            );
-                            if self.lower_root_suspend(value, Some(destination)).is_none() {
-                                let evaluated = self
-                                    .lower_nested_suspend(value)
-                                    .unwrap_or_else(|| value.clone());
-                                self.push_existing_let(
-                                    destination,
-                                    name,
-                                    false,
-                                    value.ty.clone(),
-                                    evaluated,
-                                    None,
-                                );
-                            }
-                            Some(self.local_expr(destination, value.span))
+                        } else {
+                            None
                         }
-                    } else {
-                        None
-                    }
-                };
+                    };
                 self.flush_defers_down_to(0);
                 self.terminate(SourceTerminator::Return(value));
                 // Anything after a return is unreachable; give it a fresh

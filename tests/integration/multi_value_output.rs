@@ -112,15 +112,15 @@ fn main() {
 #[test]
 fn multi_output_concurrent_lines_are_atomic() {
     let source = r#"
-fn worker(id: i64, ready: Channel<i64>, gate: Channel<i64>) {
+fn worker(id: i64, ready: &mut Channel<i64>, gate: &mut Channel<i64>) {
     ready.send(id); gate.recv();
     let mut n = 0;
     while n < 40 { println("begin", id, n, true, 2.0, "end"); n = n + 1; }
 }
 fn main() {
     let ready = Channel<i64>::new(); let gate = Channel<i64>::new();
-    let a = spawn worker(0, ready, gate); let b = spawn worker(1, ready, gate);
-    let c = spawn worker(2, ready, gate); let d = spawn worker(3, ready, gate);
+    let a = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; worker(0, &mut local_channel1, &mut local_channel2) })(); let b = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; worker(1, &mut local_channel1, &mut local_channel2) })();
+    let c = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; worker(2, &mut local_channel1, &mut local_channel2) })(); let d = spawn (|| { let mut local_channel1 = ready; let mut local_channel2 = gate; worker(3, &mut local_channel1, &mut local_channel2) })();
     ready.recv(); ready.recv(); ready.recv(); ready.recv();
     gate.send(1); gate.send(1); gate.send(1); gate.send(1);
     a.join(); b.join(); c.join(); d.join();

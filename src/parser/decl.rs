@@ -732,8 +732,13 @@ impl Parser {
         })
     }
 
-    async fn parse_method_params(&mut self, is_static: bool) -> Result<Vec<Param>, Diagnostic> {
+    async fn parse_method_params(
+        &mut self,
+        is_static: bool,
+    ) -> Result<(bool, Vec<Param>), Diagnostic> {
         self.expect(TokenKind::LParen)?;
+        let reference = self.eat(TokenKind::Ampersand);
+        let receiver_mutable = reference && self.eat(TokenKind::Mut);
         let has_self = self.check(TokenKind::SelfKw);
         if has_self && is_static {
             let span = self.current_span();
@@ -745,7 +750,7 @@ impl Parser {
             .with_label(Label::primary(span, "`self` in a static method"))
             .with_help("remove `self`, or make this an instance method by dropping `static`"));
         }
-        if !has_self && !is_static {
+        if !has_self && (!is_static || reference) {
             return Err(Diagnostic::new(
                 Severity::Error,
                 ErrorCode::E0550,
@@ -769,7 +774,7 @@ impl Parser {
                 && (has_self || (!self.check(TokenKind::RParen) && !self.at_eof()));
         }
         self.expect(TokenKind::RParen)?;
-        Ok(params)
+        Ok((receiver_mutable, params))
     }
 
     pub(super) fn parse_interface_method(
@@ -801,7 +806,7 @@ impl Parser {
         }
         let (type_params, mut bounds) = self.parse_type_parameters_within(enclosing)?;
         self.default_import_usage.type_parameters(&type_params);
-        let params = self.parse_method_params(false).await?;
+        let (receiver_mutable, params) = self.parse_method_params(false).await?;
 
         let return_type = if self.eat(TokenKind::Arrow) {
             self.parse_type_cont().await?
@@ -830,6 +835,7 @@ impl Parser {
         let span = start.to(end);
 
         Ok(InterfaceMethodDecl {
+            receiver_mutable,
             effect_contracts: Vec::new(),
             name,
             type_params,
@@ -1016,7 +1022,7 @@ impl Parser {
             ));
         }
         let (type_params, mut bounds) = self.parse_type_parameters_within(enclosing)?;
-        let params = self
+        let (receiver_mutable, params) = self
             .parse_method_params(modifiers.contains(Modifiers::STATIC))
             .await?;
         let return_type = if self.eat(TokenKind::Arrow) {
@@ -1030,6 +1036,7 @@ impl Parser {
         let span = start.to(body.span);
 
         Ok(MethodDecl {
+            receiver_mutable,
             effect_contracts: Vec::new(),
             array_body_optimization: crate::parser::ast::ArrayBodyOptimization::None,
             constraint,

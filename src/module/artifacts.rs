@@ -859,6 +859,7 @@ impl UnitArtifacts {
             &self.array_methods,
             Some(dependencies),
         );
+        result.index_non_rebinding_closures();
         result
     }
 

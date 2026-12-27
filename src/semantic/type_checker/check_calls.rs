@@ -1650,7 +1650,10 @@ impl TypeChecker {
         let mut place = place;
         self.record_array_access(&arg.expr, &place.ty);
         if require_mutable {
-            self.local.array_access.require_deep_access(
+            // Place permission and reachable-storage permission are distinct.
+            // Ordered effects check nested writes and escapes; opaque calls
+            // retain conservative deep checks in the shared argument path.
+            self.local.array_access.require_access(
                 arg.expr.id(),
                 arg.span,
                 AccessReason::MutableReference,

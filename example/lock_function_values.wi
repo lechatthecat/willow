@@ -4,22 +4,22 @@
 // rejects a lock-held indirect call (E2604) when any function value with the
 // same parameter count may suspend or block. Pure function values stay usable:
 fn inc(x: i64) -> i64 { return x + 1; }
-fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }
+fn apply(f: &mut fn(i64) -> i64, x: i64) -> i64 { return f(x); }
 
 // A waiting function value is fine outside the lock. It takes two parameters,
 // so it never matches the one-parameter calls made under the lock below.
-fn drain(ch: Channel<i64>, extra: i64) -> i64 { return ch.recv() + extra; }
+fn drain(ch: &mut Channel<i64>, extra: i64) -> i64 { return ch.recv() + extra; }
 
 fn main() {
     let counter = Mutex::new(40);
-    let op = inc;
+    let mut op: fn(i64) -> i64 = inc;
     lock counter as value {
-        println(apply(op, value));
+        println(apply(&mut op, value));
         println(Option::Some(value).map(|x: i64| x + 2).unwrap_or(0));
     }
-    let ch = Channel<i64>::with_capacity(1);
+    let mut ch = Channel<i64>::with_capacity(1);
     ch.send(1);
-    let wait = drain;
-    println(wait(ch, 99));
-    // Rejected with E2604: `lock counter as value { wait(ch, 0); }`
+    let mut wait = drain;
+    println(wait(&mut ch, 99));
+    // Rejected with E2604: `lock counter as value { wait(&mut ch, 0); }`
 }

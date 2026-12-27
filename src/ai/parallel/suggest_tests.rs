@@ -431,13 +431,15 @@ fn suggestions_private_region_scaling_and_cost_order() {
     };
     for shape in ["adjacent", "chain", "fanout"] {
         for n in [8usize, 32, 128] {
-            let prefix = "class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn main(){}";
+            let prefix = "fn put(c:&mut i64){c=7;} fn main(){}";
             let source = match shape {
                 "adjacent" => {
                     let declarations = (0..n)
-                        .map(|i| format!("let a{i}=new Cell(0);"))
+                        .map(|i| format!("let mut a{i}=0;"))
                         .collect::<String>();
-                    let calls = (0..n).map(|i| format!("put(a{i});")).collect::<String>();
+                    let calls = (0..n)
+                        .map(|i| format!("put(&mut a{i});"))
+                        .collect::<String>();
                     format!("{prefix} fn subject(){{{declarations}{calls}}}")
                 }
                 "chain" => {
@@ -448,19 +450,19 @@ fn suggestions_private_region_scaling_and_cost_order() {
                             } else {
                                 format!("wrap{}", i - 1)
                             };
-                            format!("fn wrap{i}(c:Cell){{{callee}(c);}}")
+                            format!("fn wrap{i}(c:&mut i64){{{callee}(&mut c);}}")
                         })
                         .collect::<String>();
                     format!(
-                        "{prefix} {wrappers} fn subject(){{let a=new Cell(0);let b=new Cell(0);wrap{}(a);wrap{}(b);}}",
+                        "{prefix} {wrappers} fn subject(){{let mut a=0;let mut b=0;wrap{}(&mut a);wrap{}(&mut b);}}",
                         n - 1,
                         n - 1
                     )
                 }
                 _ => {
-                    let calls = "put(c);".repeat(n);
+                    let calls = "put(&mut c);".repeat(n);
                     format!(
-                        "{prefix} fn wide(c:Cell){{{calls}}} fn subject(){{let a=new Cell(0);let b=new Cell(0);wide(a);wide(b);}}"
+                        "{prefix} fn wide(c:&mut i64){{{calls}}} fn subject(){{let mut a=0;let mut b=0;wide(&mut a);wide(&mut b);}}"
                     )
                 }
             };
@@ -521,16 +523,12 @@ fn suggestions_branch_and_declared_loan_work_scales() {
                 format!("fn nop(x:&mut i64){{}} fn subject(){{{bindings}{calls}}} fn main(){{}}")
             } else {
                 let branches = if shape == "nested" {
-                    format!(
-                        "{}c.value=7;{}",
-                        "if flag{".repeat(n),
-                        "}else{c.value=8;}".repeat(n)
-                    )
+                    format!("{}c=7;{}", "if flag{".repeat(n), "}else{c=8;}".repeat(n))
                 } else {
-                    "if flag{c.value=7;}else{c.value=8;}".repeat(n)
+                    "if flag{c=7;}else{c=8;}".repeat(n)
                 };
                 format!(
-                    "class Cell{{pub value:i64;}} fn put(c:Cell,flag:bool){{{branches}}} fn subject(){{let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);}} fn main(){{}}"
+                    "fn put(c:&mut i64,flag:bool){{{branches}}} fn subject(){{let mut a=1;let mut b=2;put(&mut a,true);put(&mut b,false);}} fn main(){{}}"
                 )
             };
             std::fs::write(&path, source).unwrap();
@@ -580,7 +578,7 @@ fn suggestions_conditional_boundaries_and_budget() {
     ));
     for (source, eligible, budget) in [
         ("fn id(x:i64)->i64{return x;} fn subject(flag:bool){id(1);if flag{id(2);id(3);}id(4);id(5);} fn main(){}".to_owned(), 2, false),
-        (format!("class Cell{{pub value:i64;}} fn put(c:Cell,flag:bool){{if flag{{{}}}}} fn subject(){{let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);}} fn main(){{}}", "c.value=7;".repeat(OP_LIMIT+1)), 0, true),
+        (format!("fn put(c:&mut i64,flag:bool){{if flag{{{}}}}} fn subject(){{let mut a=1;let mut b=2;put(&mut a,true);put(&mut b,false);}} fn main(){{}}", "c=7;".repeat(OP_LIMIT+1)), 0, true),
     ] {
         std::fs::write(&path, &source).unwrap();
         let (snapshot, mut inputs) = CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
@@ -658,9 +656,9 @@ fn suggestions_generic_and_field_work_scales() {
                 let declarations = (0..n)
                     .map(|i| format!("let x{i}=new Cell<i64>(0);"))
                     .collect::<String>();
-                let calls = (0..n).map(|i| format!("put(x{i});")).collect::<String>();
+                let calls = (0..n).map(|i| format!("x{i}.put();")).collect::<String>();
                 format!(
-                    "class Cell<T>{{pub value:T;}} fn put(c:Cell<i64>){{c.value=7;}} fn subject(){{{declarations}{calls}}} fn main(){{}}"
+                    "class Cell<T>{{pub value:T;pub fn put(&mut self) where T:i64{{self.value=7;}}}} fn subject(){{{declarations}{calls}}} fn main(){{}}"
                 )
             } else {
                 let fields = (0..n)
@@ -675,9 +673,11 @@ fn suggestions_generic_and_field_work_scales() {
                         "class Wide{{{fields}}} fn set(x:&mut i64){{x=7;}} fn subject(){{let x=new Wide({arguments});{calls}}} fn main(){{}}"
                     )
                 } else {
-                    let writes = (0..n).map(|i| format!("x.field{i}=7;")).collect::<String>();
+                    let writes = (0..n)
+                        .map(|i| format!("self.field{i}=7;"))
+                        .collect::<String>();
                     format!(
-                        "class Wide{{{fields}}} fn put(x:Wide){{{writes}}} fn subject(){{let a=new Wide({arguments});let b=new Wide({arguments});put(a);put(b);}} fn main(){{}}"
+                        "class Wide{{{fields}pub fn put(&mut self){{{writes}}}}} fn subject(){{let a=new Wide({arguments});let b=new Wide({arguments});a.put();b.put();}} fn main(){{}}"
                     )
                 }
             };
@@ -694,7 +694,8 @@ fn suggestions_generic_and_field_work_scales() {
             );
             assert!(report.work.candidate_pairs <= 2 * n + 4);
             assert!(report.work.expressions <= 8 * n + 16);
-            assert!(report.work.footprint_instantiations <= 8 * n + 16);
+            // Mutable receivers add receiver reads to the field-write footprint.
+            assert!(report.work.footprint_instantiations <= 16 * n + 32);
             assert!(report.work.region_access_visits <= 24 * n + 24);
             eprintln!(
                 "field shape={shape} n={n} expressions={} windows={} instantiations={} accesses={}",
@@ -726,10 +727,10 @@ fn suggestions_storage_slot_and_assignment_work_scales() {
                 )
             } else {
                 let versions = (0..n)
-                    .map(|i| format!("let old{i}=a;a=new Cell(0);put(old{i});put(a);"))
+                    .map(|i| format!("let old{i}=a;a=new Cell(0);old{i}.put();a.put();"))
                     .collect::<String>();
                 format!(
-                    "class Cell{{pub value:i64;}} fn put(c:Cell){{c.value=7;}} fn subject(){{let mut a=new Cell(0);{versions}}} fn main(){{}}"
+                    "class Cell{{pub value:i64;pub fn put(&mut self){{self.value=7;}}}} fn subject(){{let mut a=new Cell(0);{versions}}} fn main(){{}}"
                 )
             };
             std::fs::write(&path, source).unwrap();
@@ -745,7 +746,8 @@ fn suggestions_storage_slot_and_assignment_work_scales() {
             );
             assert!(report.work.candidate_pairs <= 4 * n + 4);
             assert!(report.work.expressions <= 10 * n + 16);
-            assert!(report.work.footprint_instantiations <= 8 * n + 16);
+            // Mutable receivers add receiver reads to the field-write footprint.
+            assert!(report.work.footprint_instantiations <= 16 * n + 32);
             assert!(report.work.region_access_visits <= 24 * n + 24);
             eprintln!(
                 "storage shape={shape} n={n} expressions={} windows={} instantiations={} accesses={}",
@@ -771,29 +773,29 @@ fn suggestions_constructor_work_scales() {
                 (0..n)
                     .map(|i| {
                         if i + 1 == n {
-                            format!("fn helper{i}(c:Cell){{c.value=2;}}")
+                            format!("fn helper{i}(c:&mut i64){{c=2;}}")
                         } else {
-                            format!("fn helper{i}(c:Cell){{helper{}(c);}}", i + 1)
+                            format!("fn helper{i}(c:&mut i64){{helper{}(&mut c);}}", i + 1)
                         }
                     })
                     .collect::<String>()
             } else {
-                "fn helper0(c:Cell){c.value=2;}".to_owned()
+                "fn helper0(c:&mut i64){c=2;}".to_owned()
             };
             let init = if shape == "fanout" {
-                "helper0(self);".repeat(n)
+                "helper0(&mut self.value);".repeat(n)
             } else {
-                "helper0(self);".to_owned()
+                "helper0(&mut self.value);".to_owned()
             };
             let count = if shape == "allocations" { n } else { 2 };
             let declarations = (0..count)
                 .map(|i| format!("let x{i}=new Cell(0);"))
                 .collect::<String>();
             let calls = (0..count)
-                .map(|i| format!("put(x{i});"))
+                .map(|i| format!("x{i}.put();"))
                 .collect::<String>();
             let source = format!(
-                "class Cell{{pub value:i64;pub init(self,n:i64){{self.value=n;{init}}}}} {helpers} fn put(c:Cell){{c.value=7;}} fn subject(){{{declarations}{calls}}} fn main(){{}}"
+                "class Cell{{pub value:i64;pub fn put(&mut self){{self.value=7;}}pub init(self,n:i64){{self.value=n;{init}}}}} {helpers} fn subject(){{{declarations}{calls}}} fn main(){{}}"
             );
             std::fs::write(&path, source).unwrap();
             let (snapshot, mut inputs) =
@@ -831,11 +833,11 @@ fn suggestions_argument_snapshot_work_scales() {
     for shape in ["arguments", "versions", "loans"] {
         for n in [8_usize, 32, 128] {
             let body=match shape {
-                "arguments"=>format!("let mut a=new Cell(0);let b=new Cell(1);early(a,{});put(b);",(0..n).map(|_|"replace(&mut a,b)").collect::<Vec<_>>().join(" & ")),
-                "versions"=>(0..n).map(|i|format!("let mut a{i}=new Cell(0);let b{i}=new Cell(1);early(a{i},replace(&mut a{i},b{i}));put(b{i});")).collect(),
-                _=>(0..n).map(|i|format!("let a{i}=new Cell(0);hold(a{i});let v{i}=id(a{i}.value);")).collect(),
+                "arguments"=>format!("let mut a=new Cell(0);let mut b=new Cell(1);a.early({});b.put();",(0..n).map(|_|"b.replace(&mut a)").collect::<Vec<_>>().join(" & ")),
+                "versions"=>(0..n).map(|i|format!("let mut a{i}=new Cell(0);let mut b{i}=new Cell(1);a{i}.early(b{i}.replace(&mut a{i}));b{i}.put();")).collect(),
+                _=>(0..n).map(|i|format!("let mut a{i}=new Cell(0);hold(&mut a{i});let v{i}=id(a{i}.value);")).collect(),
             };
-            std::fs::write(&path,format!("class Cell{{pub value:i64;}} fn replace(x:&mut Cell,y:Cell)->i64{{x=y;return 0;}} fn early(x:Cell,n:i64){{x.value=8;}} fn put(x:Cell){{x.value=7;}} fn hold(x:Cell){{}} fn id(n:i64)->i64{{return n;}} fn subject(){{{body}}} fn main(){{}}" )).unwrap();
+            std::fs::write(&path,format!("class Cell{{pub value:i64;pub fn replace(&mut self,x:&mut Cell)->i64{{x=self;return 0;}}pub fn early(&mut self,n:i64){{self.value=8;}}pub fn put(&mut self){{self.value=7;}}}} fn hold(x:&mut Cell){{}} fn id(n:i64)->i64{{return n;}} fn subject(){{{body}}} fn main(){{}}" )).unwrap();
             capture::ARGUMENT_SNAPSHOTS.with(|n| n.set(0));
             let (snapshot, mut inputs) =
                 CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
@@ -895,9 +897,9 @@ fn suggestions_sparse_root_invalidation_work_scales() {
                         ));
                     }
                 }
-                body.push_str("let left=new Cell(1);let right=new Cell(2);put(left);put(right);");
+                body.push_str("let left=new Cell(1);let right=new Cell(2);left.put();right.put();");
                 let source = format!(
-                    "class Cell{{pub value:i64;}} fn put(c:Cell){{c.value=7;}} fn opaque()->Cell{{return new Cell(0);}} fn subject(){{{body}}} fn invalidated_alias(){{let values=[[1]];let a=new Cell(1);let alias=a;values[0];put(a);put(alias);}} fn main(){{}}"
+                    "class Cell{{pub value:i64;pub fn put(&mut self){{self.value=7;}}}} fn opaque()->Cell{{return new Cell(0);}} fn subject(){{{body}}} fn invalidated_alias(){{let values=[[1]];let a=new Cell(1);let alias=a;values[0];a.put();alias.put();}} fn main(){{}}"
                 );
                 std::fs::write(&path, source).unwrap();
                 capture::ROOT_INVALIDATIONS.with(|counts| counts.set((0, 0)));
@@ -947,15 +949,15 @@ fn suggestions_structured_loop_work_scales_without_unrolling() {
         let mut previous = None;
         for n in [8_usize, 32, 128] {
             let body = match shape {
-                "nested" => format!("{}c.value=7;{}", "for i in 0..8{".repeat(n), "}".repeat(n)),
-                "wide" => "for i in 0..8{c.value=i;}".repeat(n),
+                "nested" => format!("{}c=7;{}", "for i in 0..8{".repeat(n), "}".repeat(n)),
+                "wide" => "for i in 0..8{c=i;}".repeat(n),
                 _ => format!(
-                    "{}c.value=7;{}",
+                    "{}c=7;{}",
                     "for i in 0..8{if i>0{".repeat(n),
-                    "}else{c.value=8;}}".repeat(n)
+                    "}else{c=8;}}".repeat(n)
                 ),
             };
-            std::fs::write(&path, format!("class Cell{{pub value:i64;}} fn put(c:Cell){{{body}}} fn subject(){{let a=new Cell(1);let b=new Cell(2);put(a);put(b);}} fn main(){{}}")).unwrap();
+            std::fs::write(&path, format!("fn put(c:&mut i64){{{body}}} fn subject(){{let mut a=1;let mut b=2;put(&mut a);put(&mut b);}} fn main(){{}}")).unwrap();
             let (snapshot, mut inputs) =
                 CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
                     .suggest_parallel_with_emitter(&mut HumanEmitter)

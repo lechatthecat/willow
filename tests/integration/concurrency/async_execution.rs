@@ -429,14 +429,14 @@ fn main() {
 #[test]
 fn preempt_await_channel_and_allocation_statements_resume() {
     let source = r#"
-fn producer(ch: Channel<String>, ready: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<String>, ready: &mut Channel<i64>) -> i64 {
     let consumer = ready.recv();
     while !test_task_parked(consumer) { yield(); }
     let value = "pre" + "empt";
     ch.send(value);
     return 0;
 }
-fn consumer(ch: Channel<String>, ready: Channel<i64>) -> String {
+fn consumer(ch: &mut Channel<String>, ready: &mut Channel<i64>) -> String {
     ready.send(test_current_task());
     let value = ch.recv();
     return value;
@@ -444,8 +444,8 @@ fn consumer(ch: Channel<String>, ready: Channel<i64>) -> String {
 fn main() {
     let ch = Channel<String>::new();
     let ready = Channel<i64>::new();
-    let p = spawn producer(ch, ready);
-    let c = spawn consumer(ch, ready);
+    let p = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; producer(&mut local_channel0, &mut local_channel1) })();
+    let c = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; consumer(&mut local_channel0, &mut local_channel1) })();
     println(c.join());
     p.join();
 }

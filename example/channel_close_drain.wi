@@ -9,7 +9,7 @@
 // In `select`, `let v = ch.recv_opt() =>` binds `v: Option<T>`; the case is
 // ready when a value is available or the channel is closed.
 
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     let mut i = 1;
     while i <= 3 {
         sleep(1);
@@ -23,7 +23,7 @@ fn producer(ch: Channel<i64>) -> i64 {
 fn main() {
     // Drain until the producer closes the channel — no sentinel value needed.
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
+    let p = spawn (|| { let mut output=ch; producer(&mut output) })();
     let mut total = 0;
     while true {
         match ch.recv_opt() {

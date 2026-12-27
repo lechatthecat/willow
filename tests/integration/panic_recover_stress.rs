@@ -626,14 +626,14 @@ fn main() {
 #[test]
 fn psr_21_strict_await_of_cancelled_task_is_recoverable_under_stress() {
     let source = r#"
-fn slow(gate: Channel<i64>) -> i64 {
+fn slow(gate: &mut Channel<i64>) -> i64 {
     gate.recv();
     return 1;
 }
 
 fn main() {
     let gate = Channel<i64>::new();
-    let task = spawn slow(gate);
+    let task = spawn (|| { let mut local_channel0 = gate; slow(&mut local_channel0) })();
     task.cancel();
     if true {
         defer match recover() {
@@ -657,7 +657,7 @@ fn main() {
 #[test]
 fn psr_22_cancel_cleanup_stays_non_panic_beside_a_recovering_task() {
     let source = r#"
-fn cleaned(ready: Channel<i64>, gate: Channel<i64>) {
+fn cleaned(ready: &mut Channel<i64>, gate: &mut Channel<i64>) {
     defer println("cleaned");
     ready.send(1);
     gate.recv();
@@ -680,7 +680,7 @@ fn recovering() -> i64 {
 fn main() {
     let ready = Channel<i64>::new();
     let gate = Channel<i64>::new();
-    let task = spawn cleaned(ready, gate);
+    let task = spawn (|| { let mut local_channel0 = ready; let mut local_channel1 = gate; cleaned(&mut local_channel0, &mut local_channel1) })();
     let peer = spawn recovering();
     ready.recv();
     task.cancel();
@@ -702,7 +702,7 @@ fn main() {
 #[test]
 fn psr_23_channel_peer_progresses_after_the_producer_recovers() {
     let source = r#"
-fn producer(ch: Channel<i64>) {
+fn producer(ch: &mut Channel<i64>) {
     if true {
         defer match recover() {
             Some(_) => {},
@@ -720,7 +720,7 @@ fn producer(ch: Channel<i64>) {
 
 fn main() {
     let ch = Channel<i64>::with_capacity(1);
-    let task = spawn producer(ch);
+    let task = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     let mut total = 0;
     let mut received = 0;
     while received < 3 {

@@ -20,7 +20,9 @@ fn runs(source: &str, expected: &str) {
 }
 
 const CHILD: &str = r#"
-fn child(xs:Array<i64>, ready:Channel<i64>, gate:Channel<i64>, done:Channel<i64>) {
+class Signals { pub static ready:Channel<i64>=Channel<i64>::new(); pub static gate:Channel<i64>=Channel<i64>::new(); pub static done:Channel<i64>=Channel<i64>::new(); }
+fn child(xs:Array<i64>) {
+    let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
     let n=xs.len();defer { done.send(n); }
     ready.send(1); gate.recv();let after=xs.len();
 }
@@ -31,17 +33,18 @@ fn shared_array_cleanup_early_return_break_continue_and_scope_exit() {
     runs(
         &format!(
             r#"{CHILD}
-fn early(xs:Array<i64>, ready:Channel<i64>, gate:Channel<i64>, done:Channel<i64>) {{
-    let t=spawn child(xs,ready,gate,done); ready.recv(); return;
+fn early(xs:Array<i64>) {{
+    let ready=Signals::ready;
+    let t=spawn child(xs); ready.recv(); return;
 }}
 fn main() {{
-    let ready=Channel<i64>::new();let gate=Channel<i64>::new();let done=Channel<i64>::new();
-    let xs=[1,2,3];early(xs,ready,gate,done);println(done.recv());
-    if true {{ let t=spawn child(xs,ready,gate,done);ready.recv(); }}
+    let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
+    let xs=[1,2,3];early(xs);println(done.recv());
+    if true {{ let t=spawn child(xs);ready.recv(); }}
     println(done.recv());xs.push(4);
-    for i in 0..2 {{let ys=[i];let t=spawn child(ys,ready,gate,done);ready.recv();continue;}}
+    for i in 0..2 {{let ys=[i];let t=spawn child(ys);ready.recv();continue;}}
     println(done.recv());println(done.recv());
-    while true {{let ys=[1,2];let t=spawn child(ys,ready,gate,done);ready.recv();break;}}
+    while true {{let ys=[1,2];let t=spawn child(ys);ready.recv();break;}}
     println(done.recv());
 }}
 "#
@@ -56,12 +59,12 @@ fn shared_array_cleanup_parent_panic_preserves_message() {
         &format!(
             r#"{CHILD}
 fn main() {{
-    let ready=Channel<i64>::new();let gate=Channel<i64>::new();let done=Channel<i64>::new();
+    let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
     let xs=[1,2,3];
     if true {{
         defer match recover() {{Some(info)=>println(info.message),None=>{{}}}}
-        let a=spawn child(xs,ready,gate,done);ready.recv();
-        let b=spawn child(xs,ready,gate,done);ready.recv();panic("owner");
+        let a=spawn child(xs);ready.recv();
+        let b=spawn child(xs);ready.recv();panic("owner");
     }}
     println(done.recv());println(done.recv());xs.push(4);println(xs.len());
 }}
@@ -76,12 +79,13 @@ fn shared_array_cleanup_parent_cancellation_drains_children() {
     runs(
         &format!(
             r#"{CHILD}
-fn parent(xs:Array<i64>,ready:Channel<i64>,gate:Channel<i64>,done:Channel<i64>) {{
-    let a=spawn child(xs,ready,gate,done);gate.recv();
+fn parent(xs:Array<i64>) {{
+    let gate=Signals::gate;
+    let a=spawn child(xs);gate.recv();
 }}
 fn main() {{
-    let ready=Channel<i64>::new();let gate=Channel<i64>::new();let done=Channel<i64>::new();let xs=[1,2,3];
-    let p=spawn parent(xs,ready,gate,done);ready.recv();p.cancel();
+    let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;let xs=[1,2,3];
+    let p=spawn parent(xs);ready.recv();p.cancel();
     println(match p.join_result() {{Ok(_)=>0,Err(Cancelled)=>1}});
     println(done.recv());xs.push(4);println(xs.len());
 }}
@@ -139,16 +143,17 @@ fn shared_array_cleanup_later_argument_panic_and_cpu_reader() {
             r#"{CHILD}
 fn fail()->i64{{panic("argument");return 0;}}
 fn later(xs:Array<i64>,n:i64)->i64{{return xs.len()+n;}}
-fn spin(xs:Array<i64>,ready:Channel<i64>,done:Channel<i64>){{
+fn spin(xs:Array<i64>){{
+    let ready=Signals::ready;let done=Signals::done;
     let n=xs.len();defer {{done.send(n);}}ready.send(1);
     while true{{let observed=xs.len();}}
 }}
 fn main(){{
-    let ready=Channel<i64>::new();let gate=Channel<i64>::new();let done=Channel<i64>::new();let xs=[1,2];
+    let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;let xs=[1,2];
     if true{{defer match recover(){{Some(info)=>println(info.message),None=>{{}}}}
-        let a=spawn child(xs,ready,gate,done);ready.recv();let b=spawn later(xs,fail());b.join();
+        let a=spawn child(xs);ready.recv();let b=spawn later(xs,fail());b.join();
     }}println(done.recv());
-    if true{{let a=spawn spin(xs,ready,done);ready.recv();}}println(done.recv());
+    if true{{let a=spawn spin(xs);ready.recv();}}println(done.recv());
     xs.push(3);println(xs.len());
 }}
 "#
@@ -163,8 +168,8 @@ fn shared_array_cleanup_lambda_parameter_and_underscore_binding() {
         &format!(
             r#"{CHILD}
 fn main(){{
-    let ready=Channel<i64>::new();let gate=Channel<i64>::new();let done=Channel<i64>::new();
-    let run=|xs:Array<i64>|{{let _=spawn child(xs,ready,gate,done);ready.recv();}};
+    let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
+    let run=|xs:Array<i64>|{{let _=spawn child(xs);ready.recv();}};
     run([1,2]);println(done.recv());
 }}
 "#
@@ -180,14 +185,14 @@ fn shared_array_cleanup_match_and_select_arms() {
             r#"{CHILD}
 fn seed()->i64{{return 4;}}
 fn main(){{
-    let ready=Channel<i64>::new();let gate=Channel<i64>::new();let done=Channel<i64>::new();
-    match 1{{1=>{{let xs=[1];let t=spawn child(xs,ready,gate,done);ready.recv();}} _=>{{}}}}
+    let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;
+    match 1{{1=>{{let xs=[1];let t=spawn child(xs);ready.recv();}} _=>{{}}}}
     println(done.recv());
     ready.send(2);
-    select{{let n=ready.recv()=>{{let xs=[n,n];let t=spawn child(xs,ready,gate,done);ready.recv();}}}}
+    select{{let n=ready.recv()=>{{let xs=[n,n];let t=spawn child(xs);ready.recv();}}}}
     println(done.recv());
     let seed_task=spawn seed();
-    select{{let n=seed_task.join()=>{{let xs=[n,n,n];let t=spawn child(xs,ready,gate,done);ready.recv();}}}}
+    select{{let n=seed_task.join()=>{{let xs=[n,n,n];let t=spawn child(xs);ready.recv();}}}}
     println(done.recv());
 }}
 "#
@@ -203,8 +208,8 @@ fn shared_array_cleanup_captures_original_rebound_handle() {
             r#"{CHILD}
 fn empty(){{}}
 fn main(){{
-    let ready=Channel<i64>::new();let gate=Channel<i64>::new();let done=Channel<i64>::new();let xs=[1,2];
-    if true{{let mut task=spawn child(xs,ready,gate,done);ready.recv();task=spawn empty();task.join();}}
+    let ready=Signals::ready;let gate=Signals::gate;let done=Signals::done;let xs=[1,2];
+    if true{{let mut task=spawn child(xs);ready.recv();task=spawn empty();task.join();}}
     println(done.recv());xs.push(3);println(xs.len());
 }}
 "#

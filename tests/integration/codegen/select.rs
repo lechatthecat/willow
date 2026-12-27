@@ -5,7 +5,7 @@ fn coop_select_deferred_closed_fanout_delivers_all_results_under_gc_stress() {
     let (out, ok) = super::super::support::compile_and_run_with_test_sync(
         r#"
 import std::collections::Array;
-fn receiver(ch: Channel<String>, ready: Channel<i64>) -> i64 {
+fn receiver(ch: &mut Channel<String>, ready: &mut Channel<i64>) -> i64 {
     let mut count = 0;
     ready.send(test_current_task());
     select {
@@ -20,7 +20,7 @@ fn main() {
     let ready = Channel<i64>::with_capacity(65);
     let tasks: Array<Task<i64>> = [];
     let mut i = 0;
-    while i < 65 { tasks.push(spawn receiver(ch, ready)); i = i + 1; }
+    while i < 65 { tasks.push(spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; receiver(&mut local_channel0, &mut local_channel1) })()); i = i + 1; }
     i = 0;
     while i < 65 {
         let receiver = ready.recv();
@@ -111,14 +111,14 @@ fn select_03_recv_drives_scheduler_until_producer() {
     // No default: select drives the scheduler until a spawned producer sends.
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     sleep(1);
     ch.send(99);
     return 0;
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     select {
         let v = ch.recv() => { println(v); }
     }
@@ -209,14 +209,14 @@ fn main() {
 fn coop_gc_06_timer_parked_frame_survives_concurrent_gc() {
     let (out, ok) = super::super::support::compile_and_run_with_virtual_time(
         r#"
-fn sleeper(ready: Channel<i64>) -> i64 {
+fn sleeper(ready: &mut Channel<i64>) -> i64 {
     let s = "kept-across-timer-park";
     ready.send(test_current_task());
     sleep(5);
     println(s);
     return 0;
 }
-fn collector(ready: Channel<i64>) -> i64 {
+fn collector(ready: &mut Channel<i64>) -> i64 {
     let sleeper = ready.recv();
     while !test_task_parked(sleeper) { yield(); }
     gc_collect();
@@ -228,8 +228,8 @@ fn collector(ready: Channel<i64>) -> i64 {
 fn main() {
     test_set_time(0);
     let ready = Channel<i64>::new();
-    let a = spawn sleeper(ready);
-    let b = spawn collector(ready);
+    let a = spawn (|| { let mut local_channel0 = ready; sleeper(&mut local_channel0) })();
+    let b = spawn (|| { let mut local_channel0 = ready; collector(&mut local_channel0) })();
     a.join();
     b.join();
 }
@@ -268,16 +268,16 @@ fn main() {
 fn coop_select_01_single_recv_parks_and_wakes() {
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) -> i64 { sleep(1); ch.send(42); return 0; }
-fn consumer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 { sleep(1); ch.send(42); return 0; }
+fn consumer(ch: &mut Channel<i64>) -> i64 {
     let mut total = 0;
     select { let v = ch.recv() => { total = v; } }
     return total;
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
-    let c = spawn consumer(ch);
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
+    let c = spawn (|| { let mut local_channel0 = ch; consumer(&mut local_channel0) })();
     println(c.join()); p.join();
 }
 "#,
@@ -290,13 +290,13 @@ fn main() {
 fn coop_select_02_while_loop_sum() {
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     sleep(1); ch.send(10);
     sleep(1); ch.send(20);
     sleep(1); ch.send(30);
     return 0;
 }
-fn consumer(ch: Channel<i64>) -> i64 {
+fn consumer(ch: &mut Channel<i64>) -> i64 {
     let mut total = 0;
     let mut i = 0;
     while i < 3 {
@@ -307,8 +307,8 @@ fn consumer(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
-    let c = spawn consumer(ch);
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
+    let c = spawn (|| { let mut local_channel0 = ch; consumer(&mut local_channel0) })();
     println(c.join()); p.join();
 }
 "#,
@@ -324,13 +324,13 @@ fn coop_select_03_multi_channel_parks_on_both() {
     // channel keeps the second iteration correct.
     let (out, ok) = super::super::support::compile_and_run_with_test_sync(
         r#"
-fn produce(ch: Channel<i64>, ready: Channel<i64>, value: i64) -> i64 {
+fn produce(ch: &mut Channel<i64>, ready: &mut Channel<i64>, value: i64) -> i64 {
     let consumer = ready.recv();
     while !test_task_parked(consumer) { yield(); }
     ch.send(value);
     return 0;
 }
-fn consumer(a: Channel<i64>, b: Channel<i64>, first: Channel<i64>, second: Channel<i64>) -> i64 {
+fn consumer(a: &mut Channel<i64>, b: &mut Channel<i64>, first: &mut Channel<i64>, second: &mut Channel<i64>) -> i64 {
     let mut total = 0;
     let mut n = 0;
     while n < 2 {
@@ -349,9 +349,9 @@ fn main() {
     let b = Channel<i64>::new();
     let first = Channel<i64>::new();
     let second = Channel<i64>::new();
-    let x = spawn produce(a, first, 100);
-    let y = spawn produce(b, second, 200);
-    let c = spawn consumer(a, b, first, second);
+    let x = spawn (|| { let mut local_channel0 = a; let mut local_channel1 = first; produce(&mut local_channel0, &mut local_channel1, 100) })();
+    let y = spawn (|| { let mut local_channel0 = b; let mut local_channel1 = second; produce(&mut local_channel0, &mut local_channel1, 200) })();
+    let c = spawn (|| { let mut local_channel0 = a; let mut local_channel1 = b; let mut local_channel2 = first; let mut local_channel3 = second; consumer(&mut local_channel0, &mut local_channel1, &mut local_channel2, &mut local_channel3) })();
     println(c.join()); x.join(); y.join();
 }
 "#,
@@ -365,7 +365,7 @@ fn main() {
 fn coop_select_04_default_when_empty() {
     let (out, ok) = compile_and_run(
         r#"
-fn worker(ch: Channel<i64>) -> i64 {
+fn worker(ch: &mut Channel<i64>) -> i64 {
     sleep(1);
     let mut hit = 0;
     select {
@@ -376,7 +376,7 @@ fn worker(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let w = spawn worker(ch);
+    let w = spawn (|| { let mut local_channel0 = ch; worker(&mut local_channel0) })();
     println(w.join());
 }
 "#,
@@ -389,7 +389,7 @@ fn main() {
 fn coop_select_05_default_skipped_when_ready() {
     let (out, ok) = compile_and_run(
         r#"
-fn worker(ch: Channel<i64>) -> i64 {
+fn worker(ch: &mut Channel<i64>) -> i64 {
     ch.send(5);
     sleep(1);
     let mut hit = 0;
@@ -401,7 +401,7 @@ fn worker(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let w = spawn worker(ch);
+    let w = spawn (|| { let mut local_channel0 = ch; worker(&mut local_channel0) })();
     println(w.join());
 }
 "#,
@@ -414,16 +414,16 @@ fn main() {
 fn coop_select_06_send_case() {
     let (out, ok) = compile_and_run(
         r#"
-fn sender(ch: Channel<i64>) -> i64 {
+fn sender(ch: &mut Channel<i64>) -> i64 {
     sleep(1);
     select { ch.send(7) => { } }
     return 0;
 }
-fn consumer(ch: Channel<i64>) -> i64 { let v = ch.recv(); return v; }
+fn consumer(ch: &mut Channel<i64>) -> i64 { let v = ch.recv(); return v; }
 fn main() {
     let ch = Channel<i64>::new();
-    let s = spawn sender(ch);
-    let c = spawn consumer(ch);
+    let s = spawn (|| { let mut local_channel0 = ch; sender(&mut local_channel0) })();
+    let c = spawn (|| { let mut local_channel0 = ch; consumer(&mut local_channel0) })();
     println(c.join()); s.join();
 }
 "#,
@@ -437,13 +437,13 @@ fn coop_select_07_string_binding_gc_safe() {
     // Perspectives 8, 18: the recv binding's frame slot is GC-traced.
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-fn producer(ch: Channel<String>) -> i64 {
+fn producer(ch: &mut Channel<String>) -> i64 {
     sleep(1);
     let s = "hello-" + "world";
     ch.send(s);
     return 0;
 }
-fn consumer(ch: Channel<String>) -> i64 {
+fn consumer(ch: &mut Channel<String>) -> i64 {
     let mut out = "empty";
     select { let v = ch.recv() => { out = v; } }
     gc_collect();
@@ -452,8 +452,8 @@ fn consumer(ch: Channel<String>) -> i64 {
 }
 fn main() {
     let ch = Channel<String>::new();
-    let p = spawn producer(ch);
-    let c = spawn consumer(ch);
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
+    let c = spawn (|| { let mut local_channel0 = ch; consumer(&mut local_channel0) })();
     c.join(); p.join();
 }
 "#,
@@ -468,16 +468,16 @@ fn coop_select_08_send_then_close_wakes_and_drains_value() {
     // buffered value instead of observing closed-empty.
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) -> i64 { sleep(1); ch.send(0); ch.close(); return 0; }
-fn consumer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 { sleep(1); ch.send(0); ch.close(); return 0; }
+fn consumer(ch: &mut Channel<i64>) -> i64 {
     let mut got = 99;
     select { let v = ch.recv() => { got = v; } }
     return got;
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
-    let c = spawn consumer(ch);
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
+    let c = spawn (|| { let mut local_channel0 = ch; consumer(&mut local_channel0) })();
     println(c.join()); p.join();
 }
 "#,
@@ -492,12 +492,12 @@ fn coop_select_09_case_body_nested_suspend() {
     // second recv) after binding; the binding and locals survive those suspends.
     let (out, ok) = compile_and_run_gc_stress(
         r#"
-fn producer(ch: Channel<i64>) -> i64 {
+fn producer(ch: &mut Channel<i64>) -> i64 {
     sleep(1); ch.send(11);
     sleep(1); ch.send(22);
     return 0;
 }
-fn consumer(ch: Channel<i64>) -> i64 {
+fn consumer(ch: &mut Channel<i64>) -> i64 {
     let mut total = 0;
     select {
         let v = ch.recv() => {
@@ -510,8 +510,8 @@ fn consumer(ch: Channel<i64>) -> i64 {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let p = spawn producer(ch);
-    let c = spawn consumer(ch);
+    let p = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
+    let c = spawn (|| { let mut local_channel0 = ch; consumer(&mut local_channel0) })();
     println(c.join()); p.join();
 }
 "#,
@@ -531,7 +531,7 @@ fn coop_select_10_fair_pick_among_ready() {
     // every time.
     let (out, ok) = compile_and_run(
         r#"
-fn round(a: Channel<i64>, b: Channel<i64>) -> i64 {
+fn round(a: &mut Channel<i64>, b: &mut Channel<i64>) -> i64 {
     a.send(1);
     b.send(2);
     sleep(1);
@@ -555,7 +555,7 @@ fn main() {
     let mut saw_second = false;
     let mut i = 0;
     while i < 20 {
-        let w = spawn round(a, b);
+        let w = spawn (|| { let mut local_channel0 = a; let mut local_channel1 = b; round(&mut local_channel0, &mut local_channel1) })();
         let picked = w.join();
         if picked == 10 { saw_first = true; }
         if picked == 2 { saw_second = true; }

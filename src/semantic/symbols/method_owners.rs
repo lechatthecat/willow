@@ -141,6 +141,7 @@ mod tests {
                     (
                         name.to_string(),
                         MethodInfo {
+                            receiver_mutable: false,
                             isolated_body: false,
                             effect_contracts: vec![],
                             array_body_optimization:

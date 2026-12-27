@@ -5084,7 +5084,9 @@ fn lock_check_12_sync_function_accepted() {
 #[test]
 fn lock_check_13_sync_rwlock_forms_accepted() {
     assert_lock_accepted("fn helper(r: RwLock<i64>) { lock read r as value { println(value); } }");
-    assert_lock_accepted("fn helper(r: RwLock<i64>) { lock write r as mut value { value = 1; } }");
+    assert_lock_accepted(
+        "fn helper(r: &mut RwLock<i64>) { lock write r as mut value { value = 1; } }",
+    );
 }
 
 // Perspective 14: a waiting call inside the critical section is E2604 — holding
@@ -5226,7 +5228,7 @@ fn lock_check_26_lock_inside_loop() {
 fn lock_check_27_method_with_self_target() {
     assert_lock_accepted(
         "class Counter { pub m: Mutex<i64>; \
-             pub fn bump(self) { lock self.m as mut value { value = value + 1; } } } \
+             pub fn bump(&mut self) { lock self.m as mut value { value = value + 1; } } } \
              fn main() { }",
     );
 }
@@ -5405,7 +5407,7 @@ fn lock_check_36_channel_recv_in_body_rejected() {
 #[test]
 fn lock_check_37_send_on_a_non_channel_is_not_a_suspension() {
     assert_lock_accepted(
-        "class Mailbox { pub fn send(self, n: i64) { println(n); } } \
+        "class Mailbox { pub fn send(self, n: i64) -> i64 { return n; } } \
              fn main() { let m = Mutex::new(0); let box = new Mailbox(); \
              lock m as value { box.send(value); } }",
     );
@@ -5428,9 +5430,9 @@ fn lock_check_38_spawned_call_in_body_is_not_a_suspension() {
 #[test]
 fn lock_check_39_helper_channel_recv_is_rejected_transitively() {
     assert_lock_error_count(
-        "fn receive(ch: Channel<i64>) -> i64 { return ch.recv(); } \
-             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
-             lock m as value { let got = receive(ch); } }",
+        "fn receive(ch: &mut Channel<i64>) -> i64 { return ch.recv(); } \
+             fn main() { let m = Mutex::new(0); let mut ch: Channel<i64> = Channel::new(); \
+             lock m as value { let got = receive(&mut ch); } }",
         ErrorCode::E2604,
         1,
     );
@@ -5441,10 +5443,10 @@ fn lock_check_39_helper_channel_recv_is_rejected_transitively() {
 #[test]
 fn lock_check_40_forward_two_hop_wait_is_rejected() {
     assert_lock_error_count(
-        "fn outer(ch: Channel<i64>) -> i64 { return inner(ch); } \
-             fn inner(ch: Channel<i64>) -> i64 { return ch.recv(); } \
-             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
-             lock m as value { let got = outer(ch); } }",
+        "fn outer(ch: &mut Channel<i64>) -> i64 { return inner(&mut ch); } \
+             fn inner(ch: &mut Channel<i64>) -> i64 { return ch.recv(); } \
+             fn main() { let m = Mutex::new(0); let mut ch: Channel<i64> = Channel::new(); \
+             lock m as value { let got = outer(&mut ch); } }",
         ErrorCode::E2604,
         1,
     );
@@ -5455,9 +5457,9 @@ fn lock_check_40_forward_two_hop_wait_is_rejected() {
 #[test]
 fn lock_check_41_concrete_method_wait_is_rejected() {
     assert_lock_error_count(
-        "class Receiver { pub fn take(self, ch: Channel<i64>) -> i64 { return ch.recv(); } } \
-             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
-             let r = new Receiver(); lock m as value { let got = r.take(ch); } }",
+        "class Receiver { pub fn take(self, ch: &mut Channel<i64>) -> i64 { return ch.recv(); } } \
+             fn main() { let m = Mutex::new(0); let mut ch: Channel<i64> = Channel::new(); \
+             let r = new Receiver(); lock m as value { let got = r.take(&mut ch); } }",
         ErrorCode::E2604,
         1,
     );
@@ -5467,9 +5469,9 @@ fn lock_check_41_concrete_method_wait_is_rejected() {
 #[test]
 fn lock_check_42_static_method_wait_is_rejected() {
     assert_lock_error_count(
-        "class Receiver { pub static fn take(ch: Channel<i64>) -> i64 { return ch.recv(); } } \
-             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
-             lock m as value { let got = Receiver::take(ch); } }",
+        "class Receiver { pub static fn take(ch: &mut Channel<i64>) -> i64 { return ch.recv(); } } \
+             fn main() { let m = Mutex::new(0); let mut ch: Channel<i64> = Channel::new(); \
+             lock m as value { let got = Receiver::take(&mut ch); } }",
         ErrorCode::E2604,
         1,
     );
@@ -5505,10 +5507,10 @@ fn lock_check_44_helper_rwlock_access_is_rejected_transitively() {
 #[test]
 fn lock_check_45_recursive_helper_cycle_reaching_wait_is_rejected() {
     assert_lock_error_count(
-        "fn a(ch: Channel<i64>, n: i64) -> i64 { if n == 0 { return ch.recv(); } return b(ch, n - 1); } \
-             fn b(ch: Channel<i64>, n: i64) -> i64 { return a(ch, n); } \
-             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
-             lock m as value { let got = b(ch, 1); } }",
+        "fn a(ch: &mut Channel<i64>, n: i64) -> i64 { if n == 0 { return ch.recv(); } return b(&mut ch, n - 1); } \
+             fn b(ch: &mut Channel<i64>, n: i64) -> i64 { return a(&mut ch, n); } \
+             fn main() { let m = Mutex::new(0); let mut ch: Channel<i64> = Channel::new(); \
+             lock m as value { let got = b(&mut ch, 1); } }",
         ErrorCode::E2604,
         1,
     );
@@ -5519,8 +5521,8 @@ fn lock_check_45_recursive_helper_cycle_reaching_wait_is_rejected() {
 #[test]
 fn lock_check_46_lambda_body_is_an_effect_boundary() {
     assert_lock_accepted(
-        "fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
-             lock m as value { let receive = |c: Channel<i64>| c.recv(); } }",
+        "fn main() { let m = Mutex::new(0); let mut ch: Channel<i64> = Channel::new(); \
+             lock m as value { let receive = |c: &mut Channel<i64>| c.recv(); } }",
     );
 }
 
@@ -5574,8 +5576,8 @@ fn lock_check_50_bare_async_fs_call_is_accepted() {
 #[test]
 fn lock_check_51_constructor_wait_is_rejected_transitively() {
     assert_lock_error_count(
-        "class Receiver { init(self, ch: Channel<i64>) { let got = ch.recv(); } } \
-             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
+        "class Receiver { init(self, ch: &mut Channel<i64>) { let got = ch.recv(); } } \
+             fn main() { let m = Mutex::new(0); let mut ch: Channel<i64> = Channel::new(); \
              lock m as value { let receiver = new Receiver(ch); } }",
         ErrorCode::E2604,
         1,
@@ -5587,32 +5589,32 @@ fn lock_check_51_constructor_wait_is_rejected_transitively() {
 #[test]
 fn lock_check_52_transitive_effect_witness_is_deterministic() {
     let source = "fn a_block(r: BlockingRwCell<i64>) -> i64 { return r.read(); } \
-                      fn z_suspend(ch: Channel<i64>) -> i64 { return ch.recv(); } \
-                      fn both(r: BlockingRwCell<i64>, ch: Channel<i64>) -> i64 { \
-                          let ignored = z_suspend(ch); return a_block(r); \
+                      fn z_suspend(ch: &mut Channel<i64>) -> i64 { return ch.recv(); } \
+                      fn both(r: BlockingRwCell<i64>, ch: &mut Channel<i64>) -> i64 { \
+                          let ignored = z_suspend(&mut ch); return a_block(r); \
                       } \
                       fn main() { let m = Mutex::new(0); let r = BlockingRwCell::new(1); \
-                          let ch: Channel<i64> = Channel::new(); \
-                          lock m as value { let got = both(r, ch); } }";
+                          let mut ch: Channel<i64> = Channel::new(); \
+                          lock m as value { let got = both(r, &mut ch); } }";
+    let mut first_witness = None;
     for _ in 0..32 {
         let errors = lock_errors_ignoring_gate(source);
         let diagnostic = errors
             .iter()
             .find(|error| error.code == ErrorCode::E2604)
             .expect("transitive lock effect");
+        let witness = format!("{:?} {:?}", diagnostic.labels, diagnostic.notes);
+        if let Some(first) = &first_witness {
+            assert_eq!(first, &witness, "waiting witness must be deterministic");
+        } else {
+            first_witness = Some(witness);
+        }
         assert!(
             diagnostic
-                .labels
+                .notes
                 .iter()
-                .any(|label| label.message.contains("BlockingRwCell.read")),
-            "stable lexical witness must be a_block: {diagnostic:?}"
-        );
-        assert!(
-            !diagnostic
-                .labels
-                .iter()
-                .any(|label| label.message.contains("Channel.recv")),
-            "randomized witness: {diagnostic:?}"
+                .any(|note| note.contains("z_suspend")),
+            "the first executed waiting helper supplies the argument-selected witness: {diagnostic:?}"
         );
     }
 }
@@ -5623,13 +5625,13 @@ fn lock_check_52_transitive_effect_witness_is_deterministic() {
 #[test]
 fn lock_check_53_interface_dispatch_wait_is_rejected() {
     assert_lock_error_count(
-        "interface Receiver { fn run(self); } \
+        "interface Receiver { fn run(&mut self); } \
              class Impl implements Receiver { \
-                 pub fn run(self) { let got = self.channel.recv(); } \
+                 pub fn run(&mut self) { let got = self.channel.recv(); } \
                  pub channel: Channel<i64>; \
              } \
-             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
-                 let receiver: Receiver = new Impl(ch); \
+             fn main() { let m = Mutex::new(0); let mut ch: Channel<i64> = Channel::new(); \
+                 let mut receiver: Receiver = new Impl(ch); \
                  lock m as value { receiver.run(); } }",
         ErrorCode::E2604,
         1,
@@ -5646,7 +5648,7 @@ fn lock_check_54_pure_interface_dispatch_is_accepted() {
              class One implements Reader { pub fn read(self) -> i64 { return 1; } } \
              class Two implements Reader { pub fn read(self) -> i64 { return 2; } } \
              fn main() { let m = Mutex::new(0); let reader: Reader = new One(); \
-                 lock m as value { println(reader.read()); } }",
+                 lock m as value { let result = reader.read(); } }",
     );
 }
 
@@ -5656,13 +5658,13 @@ fn lock_check_54_pure_interface_dispatch_is_accepted() {
 #[test]
 fn lock_check_55_interface_union_includes_every_implementation() {
     assert_lock_error_count(
-        "interface Receiver { fn run(self); } \
-             class Pure implements Receiver { pub fn run(self) { println(1); } } \
+        "interface Receiver { fn run(&mut self); } \
+             class Pure implements Receiver { pub fn run(&mut self) { println(1); } } \
              class Waiting implements Receiver { \
                  pub channel: Channel<i64>; \
-                 pub fn run(self) { let got = self.channel.recv(); } \
+                 pub fn run(&mut self) { let got = self.channel.recv(); } \
              } \
-             fn main() { let m = Mutex::new(0); let receiver: Receiver = new Pure(); \
+             fn main() { let m = Mutex::new(0); let mut receiver: Receiver = new Pure(); \
                  lock m as value { receiver.run(); } }",
         ErrorCode::E2604,
         1,
@@ -5675,16 +5677,16 @@ fn lock_check_55_interface_union_includes_every_implementation() {
 #[test]
 fn lock_check_56_interface_dispatch_propagates_through_helpers() {
     assert_lock_error_count(
-        "fn receive(ch: Channel<i64>) -> i64 { return ch.recv(); } \
-             interface Receiver { fn run(self) -> i64; } \
+        "fn receive(ch: &mut Channel<i64>) -> i64 { return ch.recv(); } \
+             interface Receiver { fn run(&mut self) -> i64; } \
              class Impl implements Receiver { \
                  pub channel: Channel<i64>; \
-                 pub fn run(self) -> i64 { return receive(self.channel); } \
+                 pub fn run(&mut self) -> i64 { return receive(&mut self.channel); } \
              } \
-             fn invoke(receiver: Receiver) -> i64 { return receiver.run(); } \
-             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
-                 let receiver: Receiver = new Impl(ch); \
-                 lock m as value { let got = invoke(receiver); } }",
+             fn invoke(receiver: &mut Receiver) -> i64 { return receiver.run(); } \
+             fn main() { let m = Mutex::new(0); let mut ch: Channel<i64> = Channel::new(); \
+                 let mut receiver: Receiver = new Impl(ch); \
+                 lock m as value { let got = invoke(&mut receiver); } }",
         ErrorCode::E2604,
         1,
     );
@@ -5696,14 +5698,14 @@ fn lock_check_56_interface_dispatch_propagates_through_helpers() {
 #[test]
 fn lock_check_57_interface_dispatch_follows_inherited_method_body() {
     assert_lock_error_count(
-        "interface Receiver { fn run(self); } \
+        "interface Receiver { fn run(&mut self); } \
              open class Base { \
                  pub channel: Channel<i64>; \
-                 pub fn run(self) { let got = self.channel.recv(); } \
+                 pub fn run(&mut self) { let got = self.channel.recv(); } \
              } \
              class Impl extends Base implements Receiver {} \
-             fn main() { let m = Mutex::new(0); let ch: Channel<i64> = Channel::new(); \
-                 let receiver: Receiver = new Impl(ch); \
+             fn main() { let m = Mutex::new(0); let mut ch: Channel<i64> = Channel::new(); \
+                 let mut receiver: Receiver = new Impl(ch); \
                  lock m as value { receiver.run(); } }",
         ErrorCode::E2604,
         1,
@@ -5715,12 +5717,12 @@ fn lock_check_57_interface_dispatch_follows_inherited_method_body() {
 #[test]
 fn lock_check_58_waiting_interface_call_outside_lock_is_accepted() {
     assert_lock_accepted(
-        "interface Receiver { fn run(self) -> i64; } \
+        "interface Receiver { fn run(&mut self) -> i64; } \
              class Impl implements Receiver { \
                  pub channel: Channel<i64>; \
-                 pub fn run(self) -> i64 { return self.channel.recv(); } \
+                 pub fn run(&mut self) -> i64 { return self.channel.recv(); } \
              } \
-             fn invoke(receiver: Receiver) -> i64 { return receiver.run(); } \
+             fn invoke(receiver: &mut Receiver) -> i64 { return receiver.run(); } \
              fn main() {}",
     );
 }
@@ -6322,4 +6324,31 @@ fn bump(value: &mut i64) { value = value + 1; }
 fn main() { let c = new Counter(1); bump(&mut c.value); println(c.value); }
 "#,
     );
+}
+
+#[test]
+fn lock_interface_scalar_dispatch_checks_all_implementations() {
+    for reverse in [false, true] {
+        for waiting in [false, true] {
+            let first = "class One implements Reader { pub fn read(self)->i64 { 1 } }";
+            let second = if waiting {
+                "class Two implements Reader { pub fn read(self)->i64 { sleep(1); 2 } }"
+            } else {
+                "class Two implements Reader { pub fn read(self)->i64 { 2 } }"
+            };
+            let classes = if reverse {
+                format!("{second}{first}")
+            } else {
+                format!("{first}{second}")
+            };
+            let source = format!(
+                "interface Reader{{fn read(self)->i64;}}{classes}fn main(){{let reader:Reader=new One();let lockable=Mutex::new(0);lock lockable as value{{let result=reader.read();}}}}"
+            );
+            if waiting {
+                assert_lock_error_count(&source, ErrorCode::E2604, 1);
+            } else {
+                assert_lock_accepted(&source);
+            }
+        }
+    }
 }

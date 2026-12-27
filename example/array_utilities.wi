@@ -17,6 +17,7 @@ fn main() {
 
     let orders = [new Order(30, "third"), new Order(10, "first"), new Order(20, "second")];
     let ascending = true;
-    orders.sort_by(|a, b| { return ascending && a.price < b.price; });
+    let mut less: fn(Order, Order) -> bool = |a, b| { return ascending && a.price < b.price; };
+    orders.sort_by(&mut less);
     for order in orders { println(order.name); }
 }

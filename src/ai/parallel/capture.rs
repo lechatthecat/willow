@@ -379,10 +379,10 @@ pub(super) fn capture_mode(
                 .filter(|p| !matches!(p.mode, ParamMode::Value))
                 .map(|p| p.name.as_str())
                 .collect();
-            builder.read_array_parameters = params
+            builder.readonly_loan_parameters = params
                 .iter()
                 .filter(|p| {
-                    matches!(p.mode, ParamMode::Value) && !p.sending && builder.read_array(&p.ty)
+                    matches!(p.mode, ParamMode::Value) && !p.sending && builder.readonly_loan(&p.ty)
                 })
                 .map(|p| p.name.as_str())
                 .collect();
@@ -761,7 +761,7 @@ struct Builder<'a, 'b> {
     owner: &'a str,
     path: &'a str,
     reference_params: std::collections::HashSet<&'a str>,
-    read_array_parameters: std::collections::HashSet<&'a str>,
+    readonly_loan_parameters: std::collections::HashSet<&'a str>,
     roots: im::HashMap<String, Root>,
     array_lengths: im::HashMap<Root, usize>,
     escaped_roots: im::HashSet<Root>,
@@ -791,7 +791,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             owner: &function.id,
             path: &function.module,
             reference_params: Default::default(),
-            read_array_parameters: Default::default(),
+            readonly_loan_parameters: Default::default(),
             roots: im::HashMap::new(),
             array_lengths: im::HashMap::new(),
             escaped_roots: Default::default(),
@@ -1054,7 +1054,7 @@ impl Builder<'_, '_> {
                     .parameters
                     .get(symbol.name.as_str())
                     .map_or(Root::Unknown, |i| {
-                        if self.read_array_parameters.contains(symbol.name.as_str()) {
+                        if self.readonly_loan_parameters.contains(symbol.name.as_str()) {
                             Root::ReadOnlyParameter(*i)
                         } else {
                             Root::Parameter(*i)
@@ -1347,7 +1347,7 @@ impl Builder<'_, '_> {
         }
         self.roots.insert(symbol.id.clone(), root);
     }
-    fn shared_array_provenance(&self, op: &mut RawOperation, argument: &Expr) {
+    fn shared_loan_provenance(&self, op: &mut RawOperation, argument: &Expr) {
         let fact = self.checked.and_then(|f| f.array_loans.get(&argument.id()));
         if fact == Some(&None) {
             return;
@@ -1361,17 +1361,19 @@ impl Builder<'_, '_> {
             .iter_mut()
             .find(|reason| reason.code == "ownership.capture")
         {
-            reason.detail = Some("Shared array task loan conflicts with borrowed or retained storage in this function.".into());
+            reason.detail = Some(
+                "Shared task loan conflicts with borrowed or retained storage in this function."
+                    .into(),
+            );
             reason.origin = Some(location(self.path, argument.span()));
         }
     }
 
-    fn read_array(&self, ty: &Type) -> bool {
-        crate::semantic::builtin_types::unary_arg(
-            ty,
-            crate::semantic::builtin_types::BuiltinTypeId::Array,
-        )
-        .is_some_and(|element| self.immutable(element))
+    fn readonly_loan(&self, ty: &Type) -> bool {
+        // Reuse spawn's checked Send/loan eligibility for every collection and
+        // object; the ordered ownership facts still decide overlap safety.
+        self.checked
+            .is_some_and(|facts| facts.loan_types.contains(ty))
     }
     fn immutable(&self, ty: &Type) -> bool {
         self.checked.map_or_else(
@@ -1763,7 +1765,6 @@ impl Builder<'_, '_> {
                 crate::semantic::intrinsics::Intrinsic::MapInsert
                     | crate::semantic::intrinsics::Intrinsic::MapGet
                     | crate::semantic::intrinsics::Intrinsic::MapContains
-                    | crate::semantic::intrinsics::Intrinsic::MapLen
             ) || receiver
                 .and_then(|e| self.ty(e))
                 .is_some_and(|ty| self.value_map(ty)))
@@ -1936,7 +1937,15 @@ impl Builder<'_, '_> {
                 .and_then(|f| f.reference_arg_modes.get(&argument.id()))
             {
                 let root = values.get(&argument.id()).cloned().unwrap_or(Root::Unknown);
-                if self.ty(argument).is_some_and(|ty| self.read_array(ty)) {
+                if self.ty(argument).is_some_and(|ty| {
+                    crate::semantic::builtin_types::resolve(ty).is_some_and(|ty| {
+                        matches!(
+                            ty.id,
+                            crate::semantic::builtin_types::BuiltinTypeId::Array
+                                | crate::semantic::builtin_types::BuiltinTypeId::Map
+                        )
+                    })
+                }) {
                     self.reason(op, "ownership.loan", Certainty::Policy, argument.span());
                     if let Some(reason) = op
                         .value
@@ -1946,9 +1955,9 @@ impl Builder<'_, '_> {
                     {
                         reason.detail = Some(
                             if mode.mutable {
-                                "Conflicting &mut array borrow at this argument."
+                                "Conflicting &mut borrow at this argument."
                             } else {
-                                "Array reference argument needs a supported task representation."
+                                "Reference argument needs a supported task representation."
                             }
                             .into(),
                         );
@@ -1993,12 +2002,12 @@ impl Builder<'_, '_> {
                 }
                 Some(ty) if self.immutable(ty) => {}
                 Some(ty)
-                    if self.read_array(ty)
+                    if self.readonly_loan(ty)
                         && matches!(argument.kind, ExprKind::Var { .. })
                         && receiver.is_none_or(|object| object.id() != argument.id()) =>
                 {
                     if retain_arguments {
-                        self.shared_array_provenance(op, argument);
+                        self.shared_loan_provenance(op, argument);
                     }
                     let root = values.get(&argument.id()).cloned().unwrap_or(Root::Unknown);
                     if !root.private() && !matches!(root, Root::ReadOnlyParameter(_)) {
@@ -2009,7 +2018,7 @@ impl Builder<'_, '_> {
                             .iter_mut()
                             .find(|r| r.code == "ownership.loan")
                         {
-                            reason.detail = Some("This array may be reached through shared mutable or escaped storage at this site.".into());
+                            reason.detail = Some("This value may be reached through shared mutable or escaped storage at this site.".into());
                         }
                     }
                     let loans = if retain_arguments {
@@ -2025,7 +2034,10 @@ impl Builder<'_, '_> {
                     if self.checked.is_some_and(|f| f.loan_types.contains(ty))
                         || self.value_map(ty) =>
                 {
-                    if self.read_array(ty) && retain_arguments {
+                    if self.readonly_loan(ty)
+                        && retain_arguments
+                        && receiver.is_none_or(|object| object.id() != argument.id())
+                    {
                         // This is a task-rewrite restriction, not an effect of
                         // executing an ordinary callee's internal array reads.
                         self.reason(op, "ownership.capture", Certainty::Policy, argument.span());
@@ -2035,7 +2047,7 @@ impl Builder<'_, '_> {
                             .iter_mut()
                             .find(|r| r.code == "ownership.capture")
                         {
-                            reason.detail = Some("Shared array task loans require a direct variable argument at this site.".into());
+                            reason.detail = Some("Shared task loans require a direct variable argument at this site.".into());
                         }
                     }
                     let loans = if retain_arguments {

@@ -54,7 +54,7 @@ fn query_db(stream: TcpStream, tls: Tls, pg: Pg, sql: String, params: Params) ->
 }
 // One Task owns one connection and its complete transaction. No session escapes
 // this scope: errors and Task cancellation close TLS, codec and socket together.
-fn database(address: String, cert: String, user: String, password: String, db: String, value: String, mode: String, waiting: Option<Channel<bool>>) -> Result<String, String> {
+fn database(address: String, cert: String, user: String, password: String, db: String, value: String, mode: String, waiting: &mut Option<Channel<bool>>) -> Result<String, String> {
     let stream = match net::connect_async(address).join() { Ok(s) => s, Err(_) => return Err("database connect failed"), };
     defer { net::shutdown(stream); }
     match net::write_bytes_async(stream, Pg::ssl_request()).join() { Ok(_) => {}, Err(_) => return Err("SSLRequest write failed"), }
@@ -141,7 +141,8 @@ fn serve_db(listener: TcpListener, cert: String, key: String, address: String, u
     use http = Http::new();
     let body = (read_http(stream, tls, http, false))?;
     if (http).route()? != "POST /echo" { return Err("route not found"); }
-    let result = (database(address, cert, user, password, db, body, "", None))?;
+    let mut signal:Option<Channel<bool>>=None;
+    let result = (database(address, cert, user, password, db, body, "", &mut signal))?;
     let output = (tls).send(Http::encode(result, true)?)?;
     match net::write_bytes_async(stream, output).join() { Ok(_) => {}, Err(_) => return Err("HTTP write failed"), }
     return Ok("served PostgreSQL result over HTTPS");
@@ -169,7 +170,7 @@ fn main() {
         let pg_before = pg_drops();
         let params_before = param_drops();
         let waiting = Channel<bool>::new();
-        let task = spawn database(address, cert, user, password, db, "", mode, Some(waiting));
+        let task = spawn (|| { let mut signal:Option<Channel<bool>>=Some(waiting); database(address, cert, user, password, db, "", mode, &mut signal) })();
         select {
             let ready = waiting.recv() => {}
             let result = task.join() => {
@@ -185,11 +186,13 @@ fn main() {
         println(tls_drops() == before + 1);
         println(pg_drops() == pg_before + 1);
         println(param_drops() == params_before + 1);
-        println((database(address, cert, user, password, db, "after cancel", "", None)).unwrap());
+        let mut signal:Option<Channel<bool>>=None;
+        println((database(address, cert, user, password, db, "after cancel", "", &mut signal)).unwrap());
         return;
     }
     if mode != "" {
-        let result = database(address, cert, user, password, db, "hello", mode, None);
+        let mut signal:Option<Channel<bool>>=None;
+        let result = database(address, cert, user, password, db, "hello", mode, &mut signal);
         if mode == "sql-error" || mode == "transactions" { println(result.unwrap()); }
         else { println(result.is_err()); }
         return;

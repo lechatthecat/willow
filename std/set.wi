@@ -24,7 +24,7 @@ pub class HashSet<T> {
 
     // Returns true when value was not already present. Panics on NaN, which
     // equals no value.
-    pub fn insert(self, value: T) -> bool where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 | bool | String {
+    pub fn insert(&mut self, value: T) -> bool where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 | bool | String {
         if value != value { panic("HashSet element must not be NaN"); }
         if self.slots.contains(value) { return false; }
         self.slots.insert(value, self.elements.len());
@@ -39,7 +39,7 @@ pub class HashSet<T> {
     }
 
     // Returns true when value was present; false for NaN.
-    pub fn remove(self, value: T) -> bool where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 | bool | String {
+    pub fn remove(&mut self, value: T) -> bool where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 | bool | String {
         if value != value { return false; }
         if let Some(slot) = self.slots.remove(value) {
             let last = self.elements.pop();
@@ -52,7 +52,7 @@ pub class HashSet<T> {
         return false;
     }
 
-    pub fn clear(self) {
+    pub fn clear(&mut self) {
         self.elements = Array::new();
         self.slots = Map::new();
     }

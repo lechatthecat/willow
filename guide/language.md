@@ -98,7 +98,8 @@ imported module owes its caller a result like any other function.
 
 ## Classes and methods
 
-Every instance method declares bare `self` as its first parameter. This applies
+Every instance method declares `self`, `&self` or `&mut self` as its first
+parameter. `self` and `&self` are read-only; mutation requires `&mut self`. This applies
 to class methods, interface declarations and default bodies, overrides and
 generic classes. Omitting it is an error (E0550), even when the body does not
 use the receiver. Calls supply the receiver before the dot, not as an argument.
@@ -108,7 +109,7 @@ interface Value { fn get(self) -> i64; }
 class Counter implements Value {
     pub value: i64;
     pub fn get(self) -> i64 { self.value }
-    pub fn add(self, amount: i64) { self.value += amount; }
+    pub fn add(&mut self, amount: i64) { self.value += amount; }
     pub static fn zero() -> Counter { new Counter(0) }
 }
 fn main() {
@@ -209,6 +210,26 @@ table is needed.
 
 ## Reference arguments and storage permissions
 
+By-value parameters grant read-only access to everything reachable from them.
+This applies to maps, sets, arrays, objects, enum payloads and nested fields,
+including scalar fields of an object. Writes to caller-visible storage require
+`&mut`. Aliasing, rebinding, container storage and shallow outer copies preserve
+the restriction; an independent copy can be modified. Values returned by getters
+retain the provenance of their shared children.
+
+Synchronized handles obey the same rule: cancelling a task or token, creating
+child tokens or scopes, registering tasks, and finishing or consuming a scope’s
+completion queue require writable provenance. Cancellation-status queries and
+repeatable task joins remain readable. `std::tasks::group` passes its callback
+a mutable scope (`fn(&mut TaskScope)`).
+
+Instance receivers follow the same rule. Constructor `self` initializes fresh
+storage, while borrowed constructor inputs retain their permissions. Interface
+implementations and overrides must preserve the declared receiver mode. E0301
+identifies the original parameter and suggests the declaration and call-site
+changes needed for mutable borrowing. See the
+[runnable parameter-access example](../example/readonly_parameters.wi).
+
 The parameter signature determines the callee's access. An `&mut T` parameter
 requires `&mut place`; an `&T` parameter accepts `&place` or `&mut place` and
 reborrows it read-only. A plain argument cannot satisfy a reference parameter.
@@ -222,6 +243,16 @@ Callable signatures retain reference modes: `fn(&i64) -> i64` and
 `fn(&mut i64)` are distinct types. Lambdas can declare `|x: &mut i64|`,
 and inferred lambda parameters retain the expected callable mode. See the
 [runnable reference-call example](../example/explicit_reference_calls.wi).
+
+Invoking a callback with unknown captured-storage effects requires a mutable
+callable parameter such as `callback: &mut fn()`, with `&mut callback` at the
+call site. Proven readers can remain by value. Mutable callable access never
+grants writes through captures derived from read-only parameters.
+
+Synchronized handles obey these permissions too: atomic writes and mutable lock
+access need writable provenance. Read-only collections may be lent to concurrent
+readers, with overlapping writes excluded until the readers finish. Scoped loans
+do not make mutable collection types intrinsically `Sync`.
 
 Rebinding a local and mutating the storage it refers to are distinct operations.
 `let mut` permits rebinding; it does not grant write access to read-only shared

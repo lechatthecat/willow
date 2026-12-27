@@ -79,7 +79,7 @@ fn seval_03_sync_select_fair_pick() {
     // (review fix: only the cooperative form was fair). Both cases must win
     // at least once across 20 rounds.
     let (out, ok) = compile_and_run(
-        "fn round(a: Channel<i64>, b: Channel<i64>) -> i64 { a.send(1); b.send(2); let mut picked = 0; select { let _ = a.recv() => { picked = 10; } let v = b.recv() => { picked = v; } } select { let _ = a.recv() => { } let _ = b.recv() => { } default => { } } return picked; }\nfn main() { let a = Channel<i64>::new(); let b = Channel<i64>::new(); let mut saw_first = false; let mut saw_second = false; let mut i = 0; while i < 20 { let picked = round(a, b); if picked == 10 { saw_first = true; } if picked == 2 { saw_second = true; } i = i + 1; } println(saw_first); println(saw_second); }",
+        "fn round(a: &mut Channel<i64>, b: &mut Channel<i64>) -> i64 { a.send(1); b.send(2); let mut picked = 0; select { let _ = a.recv() => { picked = 10; } let v = b.recv() => { picked = v; } } select { let _ = a.recv() => { } let _ = b.recv() => { } default => { } } return picked; }\nfn main() { let a = Channel<i64>::new(); let b = Channel<i64>::new(); let mut saw_first = false; let mut saw_second = false; let mut i = 0; while i < 20 { let picked = (match a { captured_argument0 => match b { captured_argument1 => (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; round(&mut local_channel0, &mut local_channel1) })() } }); if picked == 10 { saw_first = true; } if picked == 2 { saw_second = true; } i = i + 1; } println(saw_first); println(saw_second); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "true\ntrue\n");

@@ -226,8 +226,8 @@ fn incremental_codegen_relocations_and_dependency_edits() {
         ),
         (
             "channel",
-            "fn send(ch: Channel<i64>) { ch.send(1); } fn main() { let ch = Channel<i64>::new(); let task = spawn send(ch); println(ch.recv()); task.join(); }",
-            "fn send(ch: Channel<i64>) { ch.send(2); } fn main() { let ch = Channel<i64>::new(); let task = spawn send(ch); println(ch.recv()); task.join(); }",
+            "fn send(ch: &mut Channel<i64>) { ch.send(1); } fn main() { let ch = Channel<i64>::new(); let task = (match ch { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; send(&mut local_channel0) })() }); println(ch.recv()); task.join(); }",
+            "fn send(ch: &mut Channel<i64>) { ch.send(2); } fn main() { let ch = Channel<i64>::new(); let task = (match ch { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; send(&mut local_channel0) })() }); println(ch.recv()); task.join(); }",
             "2\n",
         ),
         (

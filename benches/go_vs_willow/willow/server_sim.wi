@@ -20,7 +20,7 @@ class ClientResult {
     pub delay: i64;
 }
 
-fn handler(requests: Channel<Request>, responses: Channel<Response>, rounds: i64, served: Mutex<i64>, spawned: i64) -> i64 {
+fn handler(requests: &mut Channel<Request>, responses: &mut Channel<Response>, rounds: i64, served: &mut Mutex<i64>, spawned: i64) -> i64 {
     let started = time::now_ns();
     let delay = started - spawned;
     let mut i = 0;
@@ -38,7 +38,7 @@ fn handler(requests: Channel<Request>, responses: Channel<Response>, rounds: i64
     return delay;
 }
 
-fn client(conn: i64, requests: Channel<Request>, responses: Channel<Response>, rounds: i64, spawned: i64) -> ClientResult {
+fn client(conn: i64, requests: &mut Channel<Request>, responses: &mut Channel<Response>, rounds: i64, spawned: i64) -> ClientResult {
     let started = time::now_ns();
     let delay = started - spawned;
     let latencies: Array<i64> = [];
@@ -114,9 +114,14 @@ fn main() {
         let requests = Channel<Request>::with_capacity(1);
         let responses = Channel<Response>::with_capacity(1);
         let handler_spawned = time::now_ns();
-        handlers.push(spawn handler(requests, responses, rounds, served, handler_spawned));
+        handlers.push(spawn (|| {
+            let mut counter = served;
+            let mut input=requests; let mut output=responses;
+            handler(&mut input, &mut output, rounds, &mut counter, handler_spawned)
+        })());
         let client_spawned = time::now_ns();
-        clients.push(spawn client(i, requests, responses, rounds, client_spawned));
+        let connection=i;
+        clients.push(spawn (|| { let mut output=requests; let mut input=responses; client(connection, &mut output, &mut input, rounds, client_spawned) })());
         i = i + 1;
     }
     let results: Array<ClientResult> = [];

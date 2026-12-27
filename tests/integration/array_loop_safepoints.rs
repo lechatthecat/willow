@@ -189,7 +189,7 @@ fn array_read_loop_on_task_stack_remains_cancellable() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
 import std::collections::Array;
-fn spin(ready: Channel<i64>) -> i64 {
+fn spin(ready: &mut Channel<i64>) -> i64 {
     let xs = [1, 2, 3];
     defer println("cleanup");
     ready.send(1);
@@ -201,10 +201,10 @@ fn spin(ready: Channel<i64>) -> i64 {
     }
     return total;
 }
-fn worker(ready: Channel<i64>) { spin(ready); }
+fn worker(ready: &mut Channel<i64>) { spin(&mut ready); }
 fn main() {
     let ready = Channel<i64>::new();
-    let task = spawn worker(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; worker(&mut local_channel0) })();
     ready.recv();
     task.cancel();
     task.join_result();
@@ -248,7 +248,7 @@ fn main() {
 fn main_thread_array_loop_stops_for_collections() {
     let source = r#"
 import std::collections::Array;
-fn churn(start: Channel<i64>, ready: Channel<i64>) -> i64 {
+fn churn(start: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 {
     ready.send(1);
     start.recv();
     let mut k: i64 = 0;
@@ -264,7 +264,7 @@ fn main() {
     let start = Channel<i64>::new();
     let ready = Channel<i64>::new();
     let xs: Array<i64> = [1, 2, 3, 4];
-    let task = spawn churn(start, ready);
+    let task = spawn (|| { let mut local_channel0 = start; let mut local_channel1 = ready; churn(&mut local_channel0, &mut local_channel1) })();
     ready.recv();
     let before = gc_major_collections();
     start.send(1);

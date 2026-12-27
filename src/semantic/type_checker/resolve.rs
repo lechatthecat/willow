@@ -240,6 +240,7 @@ impl TypeChecker {
         param_map: &HashMap<String, Type>,
     ) -> InterfaceMethodInfo {
         InterfaceMethodInfo {
+            receiver_mutable: m.receiver_mutable,
             effect_contracts: m.effect_contracts.clone(),
             name: m.name.clone(),
             params: m
@@ -624,6 +625,7 @@ impl TypeChecker {
             let instantiated = Self::instantiate_interface(&iface, type_args, obj_ty);
             return self.resolve_interface_method(
                 &instantiated,
+                receiver.id(),
                 call.id,
                 (method_name, &call.type_args),
                 args,
@@ -647,6 +649,7 @@ impl TypeChecker {
             };
             return self.resolve_interface_method(
                 &iface,
+                receiver.id(),
                 call.id,
                 (method_name, &call.type_args),
                 args,
@@ -708,6 +711,7 @@ impl TypeChecker {
             }
             return self.resolve_interface_method(
                 &iface,
+                receiver.id(),
                 call.id,
                 (method_name, &call.type_args),
                 args,
@@ -785,6 +789,13 @@ impl TypeChecker {
                 Type::Void
             }
             Some((owner, mi)) => {
+                if mi.receiver_mutable {
+                    self.local.array_access.require_access(
+                        receiver.id(),
+                        span,
+                        super::array_access::AccessReason::MutableReference,
+                    );
+                }
                 let generic = !mi.type_params.is_empty();
                 if !generic {
                     if self.reject_method_type_args(method_name, &call.type_args, span) {
@@ -902,6 +913,7 @@ impl TypeChecker {
     pub(super) fn resolve_interface_method(
         &mut self,
         iface: &InterfaceInfo,
+        receiver: ExprId,
         call: ExprId,
         method: (&str, &[Type]),
         args: &[CallArg],
@@ -928,6 +940,13 @@ impl TypeChecker {
             return Type::Void;
         };
 
+        if m.receiver_mutable {
+            self.local.array_access.require_access(
+                receiver,
+                span,
+                super::array_access::AccessReason::MutableReference,
+            );
+        }
         self.resolve_declared_interface_method(&iface.name, m, call, method, args, span)
     }
 

@@ -122,7 +122,6 @@ mod tests {
     use super::*;
 
     const DECLS: &str = "import std::collections::Array;
-fn run(f: fn() -> i64) -> i64 { return f(); }
 fn identity(f: fn() -> i64) -> fn() -> i64 { return f; }
 fn make(a: Array<i64>) -> fn() -> i64 { return || a.len(); }
 class Holder { pub f: fn() -> i64; }
@@ -133,7 +132,9 @@ fn one() -> i64 { return 1; }
 ";
 
     fn check(body: &str) -> Vec<Diagnostic> {
-        let source = format!("{DECLS}\nfn main() {{ {body} }}");
+        let source = format!(
+            "{DECLS}\nfn run(f: fn() -> i64) -> i64 {{ return f(); }}\nfn main() {{ {body} }}"
+        );
         check_source(&source)
     }
 
@@ -600,7 +601,9 @@ fn one() -> i64 { return 1; }
             let body = format!(
                 "let a = [1]; let b = [2]; let c = [3]; let mut f = || a.len(); let choice = true; let channel = Channel<i64>::new(); {body}"
             );
-            let source = format!("{DECLS}\nfn main() {{ {body} }}");
+            let source = format!(
+                "{DECLS}\nfn run(f: fn() -> i64) -> i64 {{ return f(); }}\nfn main() {{ {body} }}"
+            );
             let errors = check(&body);
             assert!(
                 errors
@@ -635,25 +638,25 @@ fn one() -> i64 { return 1; }
     #[test]
     fn shareable_captures_cross_async_and_channel_boundaries() {
         for body in [
-            "let n = 4; let _ = spawn run(|| n);",
-            "let n = 4; let f = || n; let _ = spawn run(f);",
-            "let s = \"hello\"; let _ = spawn run(|| s.len());",
-            "let a = [1, 2].freeze(); let _ = spawn run(|| a.len());",
-            "let a = AtomicI64::new(4); let _ = spawn run(|| a.load());",
-            "let v = new Value(4); let _ = spawn run(|| v.n);",
-            "let f = one; let _ = spawn run(|| f());",
-            "let n = 4; let f = || n; let g = || f(); let _ = spawn run(g);",
-            "let n = 4; let f: fn() -> i64 = || n; let _ = spawn run(f);",
-            "let n = 4; let h = new Holder(|| n); let _ = spawn run(h.f);",
-            "let n = 4; let h = new SharedHolder(|| n); let _ = spawn run(h.f);",
+            "let n = 4; let _ = spawn (|| n)();",
+            "let n = 4; let f = || n; let _ = spawn (f)();",
+            "let s = \"hello\"; let _ = spawn (|| s.len())();",
+            "let a = [1, 2].freeze(); let _ = spawn (|| a.len())();",
+            "let a = AtomicI64::new(4); let _ = spawn (|| a.load())();",
+            "let v = new Value(4); let _ = spawn (|| v.n)();",
+            "let f = one; let _ = spawn (|| f())();",
+            "let n = 4; let f = || n; let g = || f(); let _ = spawn (g)();",
+            "let n = 4; let f: fn() -> i64 = || n; let _ = spawn (f)();",
+            "let n = 4; let h = new Holder(|| n); let _ = spawn (h.f)();",
+            "let n = 4; let h = new SharedHolder(|| n); let _ = spawn (h.f)();",
             "let n = 4; let c = Channel<fn() -> i64>::new(); c.send(|| n);",
             "let n = 4; let c = Channel<fn() -> i64>::new(); let f = || n; c.send(f);",
             "let a = [1].freeze(); let c = Channel<fn() -> i64>::new(); c.send(|| a.len());",
             "let n = 4; let c = Channel<fn() -> i64>::new(); select { c.send(|| n) => {} }",
-            "let n = 4; let c = Channel<fn() -> i64>::new(); c.send(|| n); let f = c.recv(); let _ = spawn run(f);",
-            "let n = 4; let f = if true { || n } else { one }; let _ = spawn run(f);",
+            "let n = 4; let c = Channel<fn() -> i64>::new(); c.send(|| n); let f = c.recv(); let _ = spawn (f)();",
+            "let n = 4; let f = if true { || n } else { one }; let _ = spawn (f)();",
         ] {
-            let errors = check(body);
+            let errors = check_source(&format!("{DECLS} fn main() {{ {body} }}"));
             assert!(errors.is_empty(), "{body}: {errors:?}");
         }
     }
@@ -725,7 +728,9 @@ fn one() -> i64 { return 1; }
             ("let a = [1]; let _ = new SharedHolder(|| a.len());", "a"),
         ] {
             let errors = check(body);
-            let source = format!("{DECLS}\nfn main() {{ {body} }}");
+            let source = format!(
+                "{DECLS}\nfn run(f: fn() -> i64) -> i64 {{ return f(); }}\nfn main() {{ {body} }}"
+            );
             assert!(
                 errors
                     .iter()
@@ -893,7 +898,9 @@ fn one() -> i64 { return 1; }
             let body = format!(
                 "let a = [1]; let b = [2]; let c = [3]; let mut f = || a.len(); let choice = true; let channel = Channel<i64>::new(); {body}"
             );
-            let source = format!("{DECLS}\nfn main() {{ {body} }}");
+            let source = format!(
+                "{DECLS}\nfn run(f: fn() -> i64) -> i64 {{ return f(); }}\nfn main() {{ {body} }}"
+            );
             let errors = check(&body);
             assert!(
                 errors

@@ -11,7 +11,7 @@ fn seval_01_coop_select_single_eval_across_wakeup() {
     // pick() logs each evaluation. The select parks (empty channel), a later
     // send wakes it — the resume must NOT re-run pick(): exactly one "e".
     let (out, ok) = compile_and_run_with_test_sync(
-        "class Src { pub ch: Channel<i64>; pub fn pick(self) -> Channel<i64> { println(\"e\"); return self.ch; } }\nfn worker(s: Src) -> i64 { let mut got = 0; select { let v = s.pick().recv() => { got = v; } } return got; }\nfn produce(ch: Channel<i64>, id: i64) { while !test_task_parked(id) { yield(); } ch.send(5); }\nfn main() { let ch = Channel<i64>::new(); let s = new Src(ch); test_observe_next_task(); let w = spawn worker(s); let p = spawn produce(ch, test_observed_task()); println(w.join()); p.join(); }",
+        "class Src { pub ch: Channel<i64>; pub fn pick(self) -> Channel<i64> { println(\"e\"); return self.ch; } }\nfn worker(s: &mut Src) -> i64 { let mut got = 0; select { let v = s.pick().recv() => { got = v; } } return got; }\nfn produce(ch: &mut Channel<i64>, id: i64) { while !test_task_parked(id) { yield(); } ch.send(5); }\nfn main() { let ch = Channel<i64>::new(); let mut s = new Src(ch); test_observe_next_task(); let w = spawn worker(&mut s); let p = (match ch { captured_argument0 => match test_observed_task() { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; produce(&mut local_channel0, captured_argument1) })() } }); println(w.join()); p.join(); }",
         &[],
     );
     assert!(ok, "{out}");
@@ -23,7 +23,7 @@ fn seval_02_sync_select_single_eval_across_retries() {
     // Sync select without default retries by driving the scheduler; the
     // channel expression must still be evaluated only once.
     let (out, ok) = compile_and_run_with_test_sync(
-        "class Src { pub ch: Channel<i64>; pub fn pick(self) -> Channel<i64> { println(\"e\"); return self.ch; } }\nfn produce(ch: Channel<i64>, id: i64) { while test_channel_waits() <= id { yield(); } ch.send(9); }\nfn exercise() { let ch = Channel<i64>::new(); let s = new Src(ch); test_observe_next_task(); let p = spawn produce(ch, test_channel_waits()); let mut got = 0; select { let v = s.pick().recv() => { got = v; } } println(got); }\nfn main() { exercise(); }",
+        "class Src { pub ch: Channel<i64>; pub fn pick(self) -> Channel<i64> { println(\"e\"); return self.ch; } }\nfn produce(ch: &mut Channel<i64>, id: i64) { while test_channel_waits() <= id { yield(); } ch.send(9); }\nfn exercise() { let ch = Channel<i64>::new(); let s = new Src(ch); test_observe_next_task(); let p = (match ch { captured_argument0 => match test_channel_waits() { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; produce(&mut local_channel0, captured_argument1) })() } }); let mut got = 0; select { let v = s.pick().recv() => { got = v; } } println(got); }\nfn main() { exercise(); }",
         &[],
     );
     assert!(ok, "{out}");
@@ -128,7 +128,7 @@ class Source {
     pub channel: Channel<i64>;
     pub fn pick(self) -> Channel<i64> { println("evaluated"); return self.channel; }
 }
-fn receive(source: Source) -> i64 {
+fn receive(source: &mut Source) -> i64 {
     let mut answer = 0;
     select {
         let value = source.pick().recv() => { answer = value; }
@@ -138,15 +138,16 @@ fn receive(source: Source) -> i64 {
     }
     return answer;
 }
-fn send(channel: Channel<i64>, receiver: i64) {
+fn send(channel: &mut Channel<i64>, receiver: i64) {
     while !test_task_parked(receiver) { yield(); }
     channel.send(9);
 }
 fn main() {
     let channel = Channel<i64>::new();
     test_observe_next_task();
-    let receiver = spawn receive(new Source(channel));
-    let producer = spawn send(channel, test_observed_task());
+    let mut source = new Source(channel);
+    let receiver = spawn receive(&mut source);
+    let producer = (match channel { captured_argument0 => match test_observed_task() { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; send(&mut local_channel0, captured_argument1) })() } });
     println(receiver.join());
     producer.join();
 }

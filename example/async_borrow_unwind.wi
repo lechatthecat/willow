@@ -2,11 +2,12 @@
 // Panic/cancel never roll back completed writes. The referenced storage stays
 // alive through the last observing defer; joining waits for that cleanup.
 // Cancellation requests do not discharge a borrow: join the scope first.
-fn cancelled(x: &mut i64, ready: Channel<i64>) {
+class Ready { pub channel: Channel<i64>; }
+fn cancelled(x: &mut i64, ready: &mut Ready) {
     defer { gc_collect(); println(x); }
     defer { x = x + 1; }
     x = 40;
-    ready.send(1);
+    ready.channel.send(1);
     let hold_until_cancel = Channel<i64>::new();
     hold_until_cancel.recv();
 }
@@ -20,10 +21,12 @@ fn panicked(x: &mut i64) {
 }
 fn main() {
     let mut x = 0;
-    let ready = Channel<i64>::new();
+    let mut ready = new Ready(Channel<i64>::new());
     let scope = TaskScope::new();
-    scope.add(spawn cancelled(&mut x, ready));
-    ready.recv();
+    let observer=ready.channel;
+    let task = spawn cancelled(&mut x, &mut ready);
+    scope.add(task);
+    observer.recv();
     scope.cancel();
     scope.finish().join();
     println(x);

@@ -37,35 +37,35 @@ pub class StringBuilder {
         return builder;
     }
 
-    pub fn append(self, text: String) {
+    pub fn append(&mut self, text: String) {
         if text.len() == 0 { return; }
         self.pieces.push(text);
         self.byte_len = self.byte_len + text.len();
     }
 
-    pub fn append_line(self, text: String) {
+    pub fn append_line(&mut self, text: String) {
         self.append(text);
         self.append("\n");
     }
 
-    pub fn append_i64(self, value: i64) { self.append(value.to_string()); }
-    pub fn append_f64(self, value: f64) { self.append(value.to_string()); }
-    pub fn append_bool(self, value: bool) { self.append(value.to_string()); }
+    pub fn append_i64(&mut self, value: i64) { self.append(value.to_string()); }
+    pub fn append_f64(&mut self, value: f64) { self.append(value.to_string()); }
+    pub fn append_bool(&mut self, value: bool) { self.append(value.to_string()); }
 
     // Appends one Unicode scalar value; panics on a surrogate or out-of-range
     // value, like text::from_scalar.
-    pub fn append_scalar(self, scalar: i64) { self.append(text::from_scalar(scalar)); }
+    pub fn append_scalar(&mut self, scalar: i64) { self.append(text::from_scalar(scalar)); }
 
     // Length in UTF-8 bytes, like String::len().
     pub fn len(self) -> i64 { return self.byte_len; }
     pub fn is_empty(self) -> bool { return self.byte_len == 0; }
 
-    pub fn clear(self) {
+    pub fn clear(&mut self) {
         self.pieces = Array::new();
         self.byte_len = 0;
     }
 
-    pub fn to_string(self) -> String {
+    pub fn to_string(&mut self) -> String {
         if self.pieces.len() == 0 { return ""; }
         if self.pieces.len() > 1 {
             let joined = self.pieces.join("");

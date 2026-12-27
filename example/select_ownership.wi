@@ -1,4 +1,4 @@
-fn produce(out: Channel<i64>, value: i64) {
+fn produce(out: &mut Channel<i64>, value: i64) {
     let mut count = 0;
     while count < 100 {
         out.send(value);
@@ -11,10 +11,10 @@ fn main() {
     let second = Channel<i64>::with_capacity(1);
     let third = Channel<i64>::with_capacity(1);
     let fourth = Channel<i64>::with_capacity(1);
-    let p0 = spawn produce(first, 1);
-    let p1 = spawn produce(second, 2);
-    let p2 = spawn produce(third, 3);
-    let p3 = spawn produce(fourth, 4);
+    let p0 = spawn (|| { let mut output=first; produce(&mut output, 1); })();
+    let p1 = spawn (|| { let mut output=second; produce(&mut output, 2); })();
+    let p2 = spawn (|| { let mut output=third; produce(&mut output, 3); })();
+    let p3 = spawn (|| { let mut output=fourth; produce(&mut output, 4); })();
     let mut received = 0;
     let mut sum = 0;
     while received < 400 {

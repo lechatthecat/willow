@@ -5,7 +5,7 @@
 
 interface Container<T> {
     fn get(self) -> T;
-    fn replace(self, value: T) -> T;
+    fn replace(&mut self, value: T) -> T;
 }
 
 class IntBox implements Container<i64> {
@@ -16,7 +16,7 @@ class IntBox implements Container<i64> {
     pub fn get(self) -> i64 {
         return self.value;
     }
-    pub fn replace(self, value: i64) -> i64 {
+    pub fn replace(&mut self, value: i64) -> i64 {
         let old = self.value;
         self.value = value;
         return old;
@@ -31,7 +31,7 @@ class TextBox implements Container<String> {
     pub fn get(self) -> String {
         return self.value;
     }
-    pub fn replace(self, value: String) -> String {
+    pub fn replace(&mut self, value: String) -> String {
         let old = self.value;
         self.value = value;
         return old;

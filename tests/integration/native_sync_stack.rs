@@ -267,15 +267,15 @@ fn fib(n: i64) -> i64 {
     if n < 2 { return n; }
     return fib(n - 1) + fib(n - 2);
 }
-fn run(ready: Channel<i64>) {
+fn run(ready: &mut Channel<i64>) {
     defer { println("sync cleanup"); }
     ready.send(1);
     println(fib(40));
 }
-fn worker(ready: Channel<i64>) { defer { println("async cleanup"); } run(ready); }
+fn worker(ready: &mut Channel<i64>) { defer { println("async cleanup"); } run(&mut ready); }
 fn main() {
     let ready = Channel<i64>::new();
-    let task = spawn worker(ready);
+    let task = spawn (|| { let mut local_channel0 = ready; worker(&mut local_channel0) })();
     ready.recv();
     task.cancel();
     task.join_result();

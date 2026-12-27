@@ -74,13 +74,13 @@ fn spawn_cfg_gc_arguments_survive_conditional_evaluation() {
 fn multi_join_later_operand_panic_preserves_started_task_and_capture() {
     let (out, ok) = support::compile_and_run_gc_stress(
         r#"
-fn first(payload: String, ready: Channel<i64>, gate: Channel<i64>, done: Channel<String>) -> String {
+fn first(payload: String, ready: &mut Channel<i64>, gate: &mut Channel<i64>, done: &mut Channel<String>) -> String {
     ready.send(1);
     gate.recv();
     done.send(payload);
     return payload;
 }
-fn later(ready: Channel<i64>) -> Task<i64> {
+fn later(ready: &mut Channel<i64>) -> Task<i64> {
     ready.recv();
     yield();
     panic("later operand");
@@ -91,7 +91,7 @@ fn main() {
     let done = Channel<String>::new();
     if true {
         defer match recover() { Some(info) => println(info.message), None => {} };
-        let (text, number) = join(spawn first("kept:" + 7.to_string(), ready, gate, done), later(ready));
+        let (text, number) = join((match "kept:" + 7.to_string() { captured_argument0 => match ready { captured_argument1 => match gate { captured_argument2 => match done { captured_argument3 => spawn (|| { let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; let mut local_channel3=captured_argument3; first(captured_argument0, &mut local_channel1, &mut local_channel2, &mut local_channel3) })() } } } }), (match ready { captured_argument0 => (|| { let mut local_channel0=captured_argument0; later(&mut local_channel0) })() }));
         println(text);
         println(number);
     }
@@ -109,13 +109,13 @@ fn main() {
 fn multi_join_suspending_later_operand_finishes_before_waiting() {
     runs(
         r#"
-fn first(payload: String, ready: Channel<i64>, gate: Channel<i64>) -> String {
+fn first(payload: String, ready: &mut Channel<i64>, gate: &mut Channel<i64>) -> String {
     ready.send(1);
     gate.recv();
     return payload;
 }
 fn second() -> i64 { yield(); return 42; }
-fn later(ready: Channel<i64>, gate: Channel<i64>) -> Task<i64> {
+fn later(ready: &mut Channel<i64>, gate: &mut Channel<i64>) -> Task<i64> {
     ready.recv();
     yield();
     gate.send(1);
@@ -124,7 +124,7 @@ fn later(ready: Channel<i64>, gate: Channel<i64>) -> Task<i64> {
 fn main() {
     let ready = Channel<i64>::new();
     let gate = Channel<i64>::new();
-    let (text, number) = join(spawn first("kept:" + 7.to_string(), ready, gate), later(ready, gate));
+    let (text, number) = join((match "kept:" + 7.to_string() { captured_argument0 => match ready { captured_argument1 => match gate { captured_argument2 => spawn (|| { let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; first(captured_argument0, &mut local_channel1, &mut local_channel2) })() } } }), (match ready { captured_argument0 => match gate { captured_argument1 => (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; later(&mut local_channel0, &mut local_channel1) })() } }));
     println(text);
     println(number);
 }

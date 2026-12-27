@@ -8,52 +8,52 @@ import std::sequence as seq;
 import std::sequence::{map as transform, filter as keep, fold as reduce};
 import std::strings::{lines as rows};
 class Box { pub value: i64; }
-fn nested<T>(values: Array<T>) -> i64 {
-    return seq::fold(seq::map(values, |v| 1), 0, |a, b| a + b);
+fn nested<T>(values: Array<T>) -> i64 { let mut sequence_callback_1: fn(i64, i64) -> i64 = |a, b| a + b; let mut sequence_callback_2: fn(T) -> i64 = |v| 1;
+    return seq::fold(seq::map(values, &mut sequence_callback_2), 0, &mut sequence_callback_1);
 }
 fn main() {
-    let empty: Array<i64> = [];
-    println(transform(empty, |v| -> String { panic("empty map"); }).len());
-    println(keep(empty, |v| -> bool { panic("empty filter"); }).len());
-    println(reduce(empty, "initial", |a, v| -> String { panic("empty fold"); }));
+    let empty: Array<i64> = []; let mut sequence_callback_3: fn(i64) -> String = |v: i64| -> String { panic("empty map"); };
+    println(transform(empty, &mut sequence_callback_3).len()); let mut sequence_callback_4: fn(i64) -> bool = |v: i64| -> bool { panic("empty filter"); };
+    println(keep(empty, &mut sequence_callback_4).len()); let mut sequence_callback_5: fn(String, i64) -> String = |a: String,v: i64| -> String { panic("empty fold"); };
+    println(reduce(empty, "initial", &mut sequence_callback_5));
     let visits: Array<i64> = [];
-    let input = [3, 1, 2];
-    let mapped = transform(input, |v| { visits.push(v); return v.to_string(); });
+    let input = [3, 1, 2]; let mut sequence_callback_6: fn(i64) -> String = |v: i64| { visits.push(v); return v.to_string(); };
+    let mapped = transform(input, &mut sequence_callback_6);
     println(mapped.join(",")); println(visits.content_equals(input));
-    visits.fill(0);
-    let selected = keep(input, |v| { visits.push(v); return v != 1; });
+    visits.fill(0); let mut sequence_callback_7: fn(i64) -> bool = |v: i64| { visits.push(v); return v != 1; };
+    let selected = keep(input, &mut sequence_callback_7);
     println(selected.to_string());
-    println(visits.slice(3, 6).content_equals(input));
-    println(reduce(input, 10, |a, v| a - v));
-    println(keep(input, |v| false).len());
-    let copy = keep(input, |v| true); copy[0] = 99;
-    println(input[0]); println(transform([7], |v| v + 1)[0]);
-    let bytes: Array<u8> = [0, 255];
-    let byte_copy = seq::map(bytes, |v| v);
-    println(byte_copy.content_equals(bytes));
-    println(seq::filter(bytes, |v| v != 0).len());
-    println(seq::fold(bytes, 0, |a, v| a + 1));
-    let mut boxes = [new Box(4)];
-    let aliases = seq::filter_mut(&mut boxes, |b| true);
-    aliases[0].value = 8; println(boxes[0].value);
-    let projected = seq::map_mut(&mut boxes, |b| b); projected[0].value = 9;
-    println(boxes[0].value);
-    let parsed = seq::map(["12", "bad"], |s| i64::parse(s));
+    println(visits.slice(3, 6).content_equals(input)); let mut sequence_callback_8: fn(i64, i64) -> i64 = |a: i64,v: i64| a - v;
+    println(reduce(input, 10, &mut sequence_callback_8)); let mut sequence_callback_9: fn(i64) -> bool = |v: i64| false;
+    println(keep(input, &mut sequence_callback_9).len()); let mut sequence_callback_10: fn(i64) -> bool = |v: i64| true;
+    let copy = keep(input, &mut sequence_callback_10); copy[0] = 99;
+    println(input[0]); let mut sequence_callback_11: fn(i64) -> i64 = |v: i64| v + 1;  println(transform([7], &mut sequence_callback_11)[0]);
+    let bytes: Array<u8> = [0, 255]; let mut sequence_callback_12: fn(u8) -> u8 = |v: u8| v;
+    let byte_copy = seq::map(bytes, &mut sequence_callback_12);
+    println(byte_copy.content_equals(bytes)); let mut sequence_callback_13: fn(u8) -> bool = |v: u8| v != 0;
+    println(seq::filter(bytes, &mut sequence_callback_13).len()); let mut sequence_callback_14: fn(i64, u8) -> i64 = |a: i64,v: u8| a + 1;
+    println(seq::fold(bytes, 0, &mut sequence_callback_14));
+    let mut boxes = [new Box(4)]; let mut sequence_callback_15: fn(&mut Box) -> bool = |b: &mut Box| true;
+    let aliases = seq::filter_mut(&mut boxes, &mut sequence_callback_15);
+    aliases[0].value = 8; println(boxes[0].value); let mut sequence_callback_16: fn(&mut Box) -> Box = |b: &mut Box| b;
+    let projected = seq::map_mut(&mut boxes, &mut sequence_callback_16); projected[0].value = 9;
+    println(boxes[0].value); let mut sequence_callback_17: fn(String) -> Result<i64, ParseIntError> = |s: String| i64::parse(s);
+    let parsed = seq::map(["12", "bad"], &mut sequence_callback_17);
     println(parsed[0].unwrap()); println(parsed[1].is_err());
     let initial: Result<i64, String> = Ok(0);
-    let calls = [0];
-    let failed = seq::fold(input, initial, |acc, value| -> Result<i64, String> {
+    let calls = [0]; let mut sequence_callback_18: fn(Result<i64, String>, i64) -> Result<i64, String> = |acc: Result<i64, String>,value: i64| -> Result<i64, String> {
         calls[0] = calls[0] + 1;
         let sum = acc?;
         if value == 1 { return Err("invalid"); }
         return Ok(sum + value);
-    });
+    };
+    let failed = seq::fold(input, initial, &mut sequence_callback_18);
     println(failed.unwrap_err()); println(calls[0]);
-    println(nested(["a", "b"]));
-    let positive = seq::filter([1.5, -2.0, 3.0], |v| v > 0.0);
-    println(seq::fold(positive, 0.0, |a, v| a + v));
-    println(seq::map([true, false], |v| !v).to_string());
-    let nested_arrays = seq::map([1, 2], |v| [v, v]);
+    println(nested(["a", "b"])); let mut sequence_callback_19: fn(f64) -> bool = |v: f64| v > 0.0;
+    let positive = seq::filter([1.5, -2.0, 3.0], &mut sequence_callback_19); let mut sequence_callback_20: fn(f64, f64) -> f64 = |a: f64,v: f64| a + v;
+    println(seq::fold(positive, 0.0, &mut sequence_callback_20)); let mut sequence_callback_21: fn(bool) -> bool = |v: bool| !v;
+    println(seq::map([true, false], &mut sequence_callback_21).to_string()); let mut sequence_callback_22: fn(i64) -> Array<i64> = |v: i64| [v, v];
+    let nested_arrays = seq::map([1, 2], &mut sequence_callback_22);
     gc_collect(); println(nested_arrays[1][1]);
     println(rows("é\r\n日本\n😀").join("|"));
 }
@@ -116,10 +116,10 @@ fn sequence_text_line_boundaries_match_reference() {
 fn sequence_text_callbacks_can_suspend_in_current_task() {
     let source = r#"
 import std::sequence as seq;
-fn work() -> i64 {
-    let values = seq::map([1, 2, 3], |v| { yield(); return v * 2; });
-    let selected = seq::filter(values, |v| { yield(); return v > 2; });
-    return seq::fold(selected, 0, |sum, v| { yield(); return sum + v; });
+fn work() -> i64 { let mut sequence_callback_1: fn(i64) -> i64 = |v: i64| { yield(); return v * 2; };
+    let values = seq::map([1, 2, 3], &mut sequence_callback_1); let mut sequence_callback_2: fn(i64) -> bool = |v: i64| { yield(); return v > 2; };
+    let selected = seq::filter(values, &mut sequence_callback_2); let mut sequence_callback_3: fn(i64, i64) -> i64 = |sum: i64,v: i64| { yield(); return sum + v; };
+    return seq::fold(selected, 0, &mut sequence_callback_3);
 }
 fn main() { let task = spawn work(); println(task.join()); }
 "#;
@@ -131,9 +131,9 @@ fn main() { let task = spawn work(); println(task.join()); }
 #[test]
 fn sequence_text_callback_panics_propagate() {
     for call in [
-        "seq::map([1], |v| -> i64 { panic(\"callback sentinel\"); })",
-        "seq::filter([1], |v| -> bool { panic(\"callback sentinel\"); })",
-        "seq::fold([1], 0, |a, v| -> i64 { panic(\"callback sentinel\"); })",
+        " let mut sequence_callback_1: fn(i64) -> i64 = |v: i64| -> i64 { panic(\"callback sentinel\"); }; seq::map([1], &mut sequence_callback_1)",
+        " let mut sequence_callback_1: fn(i64) -> bool = |v: i64| -> bool { panic(\"callback sentinel\"); }; seq::filter([1], &mut sequence_callback_1)",
+        " let mut sequence_callback_1: fn(i64, i64) -> i64 = |a: i64,v: i64| -> i64 { panic(\"callback sentinel\"); }; seq::fold([1], 0, &mut sequence_callback_1)",
     ] {
         let source = format!(
             "import std::sequence as seq; fn main() {{ defer {{ if let Some(info) = recover() {{ println(info.message); }} }} {call}; panic(\"callback did not panic\"); }}"
@@ -149,7 +149,7 @@ fn sequence_text_imports_and_effect_checks() {
     let files = [
         (
             "helper.wi",
-            "import std::sequence as s; import std::strings as t; pub fn run() -> i64 { return s::fold(s::filter(s::map(t::lines(\"a\\nb\"), |v| v.len()), |v| v > 0), 0, |a, b| a + b); }",
+            "import std::sequence as s; import std::strings as t; pub fn run() -> i64 { let mut sequence_callback_1: fn(i64, i64) -> i64 = |a: i64,b: i64| a + b; let mut sequence_callback_2: fn(i64) -> bool = |v: i64| v > 0; let mut sequence_callback_3: fn(String) -> i64 = |v: String| v.len();    return s::fold(s::filter(s::map(t::lines(\"a\\nb\"), &mut sequence_callback_3), &mut sequence_callback_2), 0, &mut sequence_callback_1); }",
         ),
         (
             "main.wi",
@@ -170,9 +170,9 @@ fn main() { let m = Mutex<i64>::new(0); lock m as mut v { v = pure(); } println(
     assert!(ok, "{out}");
     assert_eq!(out, "2\n");
     for call in [
-        "s::map([1], |v| { println(v); return v; })",
-        "s::filter([1], |v| { println(v); return true; })",
-        "s::fold([1], 0, |a, v| { println(v); return a; })",
+        " let mut sequence_callback_1: fn(i64) -> i64 = |v: i64| { println(v); return v; }; s::map([1], &mut sequence_callback_1)",
+        " let mut sequence_callback_1: fn(i64) -> bool = |v: i64| { println(v); return true; }; s::filter([1], &mut sequence_callback_1)",
+        " let mut sequence_callback_1: fn(i64, i64) -> i64 = |a: i64,v: i64| { println(v); return a; }; s::fold([1], 0, &mut sequence_callback_1)",
     ] {
         let source = format!(
             "import std::sequence as s; @effects(no_io) fn bad() {{ {call}; }} fn main() {{ bad(); }}"
@@ -181,9 +181,9 @@ fn main() { let m = Mutex<i64>::new(0); lock m as mut v { v = pure(); } println(
         assert!(err.contains("error[") && err.contains("no_io"), "{err}");
     }
     for call in [
-        "s::map([1], |v| { yield(); return v; })",
-        "s::filter([1], |v| { yield(); return true; })",
-        "s::fold([1], 0, |a, v| { yield(); return a; })",
+        " let mut sequence_callback_1: fn(i64) -> i64 = |v: i64| { yield(); return v; }; s::map([1], &mut sequence_callback_1)",
+        " let mut sequence_callback_1: fn(i64) -> bool = |v: i64| { yield(); return true; }; s::filter([1], &mut sequence_callback_1)",
+        " let mut sequence_callback_1: fn(i64, i64) -> i64 = |a: i64,v: i64| { yield(); return a; }; s::fold([1], 0, &mut sequence_callback_1)",
     ] {
         let source = format!(
             "import std::sequence as s; fn main() {{ let m = Mutex<i64>::new(0); lock m as mut v {{ {call}; }} }}"
@@ -192,9 +192,9 @@ fn main() { let m = Mutex<i64>::new(0); lock m as mut v { v = pure(); } println(
         assert!(err.contains("error["), "{err}");
     }
     for source in [
-        "import std::sequence::map; fn main() { map([1], |v: String| v); }",
-        "import std::sequence::filter; fn main() { filter([1], |v| v); }",
-        "import std::sequence::fold; fn main() { fold([1], 0, |a, v| true); }",
+        "import std::sequence::map; fn main() { let mut sequence_callback_1: fn(String) -> String = |v: String| v;  map([1], &mut sequence_callback_1); }",
+        "import std::sequence::filter; fn main() { let mut sequence_callback_1: fn(i64) -> i64 = |v: i64| v;  filter([1], &mut sequence_callback_1); }",
+        "import std::sequence::fold; fn main() { let mut sequence_callback_1: fn(i64, i64) -> bool = |a: i64,v: i64| true;  fold([1], 0, &mut sequence_callback_1); }",
         "import std::strings::lines; fn main() { lines(1); }",
     ] {
         assert!(compile_error_stderr(source).contains("error["));
@@ -249,26 +249,32 @@ fn sequence_text_operation_counts_scale_linearly() {
             "import std::text;",
             "import std::text;\nimport std::sequence as seq;",
         )
-        .replace("lines(text: String)", "lines(text: String, stats: Counts)")
-        .replace("text.byte_at(cursor)", "observe(text, cursor, stats)")
-        .replace("text.byte_at(end - 1)", "observe(text, end - 1, stats)")
+        .replace(
+            "lines(text: String)",
+            "lines(text: String, stats: &mut Counts)",
+        )
+        .replace("text.byte_at(cursor)", "observe(text, cursor, &mut stats)")
+        .replace(
+            "text.byte_at(end - 1)",
+            "observe(text, end - 1, &mut stats)",
+        )
         .replace(
             "text.slice(start, end)",
-            "copy_range(text, start, end, stats)",
+            "copy_range(text, start, end, &mut stats)",
         )
         .replace(
             "text.slice(start, text.len())",
-            "copy_range(text, start, text.len(), stats)",
+            "copy_range(text, start, text.len(), &mut stats)",
         );
     assert_eq!(source.matches("observe(").count(), 2);
     assert_eq!(source.matches("copy_range(").count(), 2);
     source.push_str(r#"
 class Counts { pub reads: i64; pub bytes: i64; pub slices: i64; }
-fn observe(text: String, index: i64, stats: Counts) -> i64 {
+fn observe(text: String, index: i64, stats: &mut Counts) -> i64 {
     stats.reads = stats.reads + 1;
     return text.byte_at(index);
 }
-fn copy_range(text: String, start: i64, end: i64, stats: Counts) -> String {
+fn copy_range(text: String, start: i64, end: i64, stats: &mut Counts) -> String {
     stats.bytes = stats.bytes + end - start;
     stats.slices = stats.slices + 1;
     return text.slice(start, end);
@@ -276,22 +282,22 @@ fn copy_range(text: String, start: i64, end: i64, stats: Counts) -> String {
 fn main() {
     for n in [0, 1, 32, 128, 512, 8192] {
         let values = Array<i64>::with_len(n, 1);
-        let calls = [0];
-        let mapped = seq::map(values, |v| { calls[0] = calls[0] + 1; return v + 1; });
+        let calls = [0]; let mut sequence_callback_1: fn(i64) -> i64 = |v: i64| { calls[0] = calls[0] + 1; return v + 1; };
+        let mapped = seq::map(values, &mut sequence_callback_1);
         if calls[0] != n || mapped.len() != n { panic("map work"); }
         for selected in [true, false] {
-            calls[0] = 0;
-            let filtered = seq::filter(values, |v| { calls[0] = calls[0] + 1; return selected; });
+            calls[0] = 0; let mut sequence_callback_2: fn(i64) -> bool = |v: i64| { calls[0] = calls[0] + 1; return selected; };
+            let filtered = seq::filter(values, &mut sequence_callback_2);
             if calls[0] != n { panic("filter work"); }
             if selected && filtered.len() != n { panic("filter all"); }
             if !selected && filtered.len() != 0 { panic("filter none"); }
         }
-        calls[0] = 0;
-        let sum = seq::fold(values, 0, |a, v| { calls[0] = calls[0] + 1; return a + v; });
+        calls[0] = 0; let mut sequence_callback_3: fn(i64, i64) -> i64 = |a: i64,v: i64| { calls[0] = calls[0] + 1; return a + v; };
+        let sum = seq::fold(values, 0, &mut sequence_callback_3);
         if calls[0] != n || sum != n { panic("fold work"); }
         for text in ["x".repeat(n), "\n".repeat(n), "é\r\n".repeat(n), "日本😀".repeat(n), "\r".repeat(n)] {
-            let stats = new Counts(0, 0, 0);
-            let rows = lines(text, stats);
+            let mut stats = new Counts(0, 0, 0);
+            let rows = lines(text, &mut stats);
             if stats.reads < text.len() || stats.reads > text.len() + rows.len() { panic("scanner work"); }
             if stats.bytes > text.len() || stats.slices != rows.len() { panic("copy work"); }
             println(format("{} {} {} {} {}", n, text.len(), stats.reads, stats.bytes, stats.slices));
@@ -307,7 +313,7 @@ fn main() {
 
 #[test]
 fn sequence_text_semantic_cli_sees_each_public_api() {
-    let source = "import std::sequence as s;\nimport std::strings as t;\nfn main() {\n let rows = t::lines(\"a\\nb\");\n let mapped = s::map(rows, |v| v.len());\n let kept = s::filter(mapped, |v| v > 0);\n println(s::fold(kept, 0, |a, b| a + b));\n}\n";
+    let source = "import std::sequence as s;\nimport std::strings as t;\nfn main() {\n let rows = t::lines(\"a\\nb\"); let mut sequence_callback_1: fn(String) -> i64 = |v: String| v.len(); \n let mapped = s::map(rows, &mut sequence_callback_1); let mut sequence_callback_2: fn(i64) -> bool = |v: i64| v > 0; \n let kept = s::filter(mapped, &mut sequence_callback_2); let mut sequence_callback_3: fn(i64, i64) -> i64 = |a: i64,b: i64| a + b; \n println(s::fold(kept, 0, &mut sequence_callback_3));\n}\n";
     let path = temp_path(format!("willow_sequence_queries_{}.wi", unique_test_id()));
     fs::write(&path, source).unwrap();
     for (name, module) in [
@@ -392,30 +398,30 @@ fn main() {
         let mut values: Array<Box> = [];
         let mut i = 0;
         while i < n { values.push(new Box(i)); i = i + 1; }
-        let visits: Array<i64> = [];
-        let mapped = seq::map_mut(&mut values, |v| {
+        let visits: Array<i64> = []; let mut sequence_callback_1: fn(&mut Box) -> Box = |v: &mut Box| {
             visits.push(v.value); yield(); v.value = v.value + 1; return v;
-        });
+        };
+        let mapped = seq::map_mut(&mut values, &mut sequence_callback_1);
         if visits.len() != n || mapped.len() != n { panic("map count"); }
         i = 0;
         while i < n {
             if visits[i] != i || values[i].value != i + 1 { panic("map order/alias"); }
             i = i + 1;
         }
-        while visits.len() > 0 { visits.pop(); }
-        let selected = seq::filter_mut(&mut values, |v| {
+        while visits.len() > 0 { visits.pop(); } let mut sequence_callback_2: fn(&mut Box) -> bool = |v: &mut Box| {
             visits.push(v.value); yield(); return true;
-        });
+        };
+        let selected = seq::filter_mut(&mut values, &mut sequence_callback_2);
         if visits.len() != n || selected.len() != n { panic("filter count"); }
-        while visits.len() > 0 { visits.pop(); }
-        let none = seq::filter_mut(&mut values, |v| {
+        while visits.len() > 0 { visits.pop(); } let mut sequence_callback_3: fn(&mut Box) -> bool = |v: &mut Box| {
             visits.push(v.value); return false;
-        });
+        };
+        let none = seq::filter_mut(&mut values, &mut sequence_callback_3);
         if visits.len() != n || none.len() != 0 { panic("filter none"); }
-        while visits.len() > 0 { visits.pop(); }
-        let sum = seq::fold_mut(&mut values, 0, |sum, v| {
+        while visits.len() > 0 { visits.pop(); } let mut sequence_callback_4: fn(i64, &mut Box) -> i64 = |sum: i64,v: &mut Box| {
             visits.push(v.value); yield(); v.value = v.value + 1; return sum + v.value;
-        });
+        };
+        let sum = seq::fold_mut(&mut values, 0, &mut sequence_callback_4);
         if visits.len() != n || sum != n * (n + 3) / 2 { panic("fold count"); }
         gc_collect();
         if n > 0 {
@@ -442,9 +448,9 @@ fn main() {
 #[test]
 fn sequence_mutable_callbacks_preserve_panic_and_effect_checks() {
     for call in [
-        "seq::map_mut(&mut values, |v| -> i64 { panic(\"callback sentinel\"); })",
-        "seq::filter_mut(&mut values, |v| -> bool { panic(\"callback sentinel\"); })",
-        "seq::fold_mut(&mut values, 0, |a, v| -> i64 { panic(\"callback sentinel\"); })",
+        " let mut sequence_callback_1: fn(&mut i64) -> i64 = |v: &mut i64| -> i64 { panic(\"callback sentinel\"); }; seq::map_mut(&mut values, &mut sequence_callback_1)",
+        " let mut sequence_callback_1: fn(&mut i64) -> bool = |v: &mut i64| -> bool { panic(\"callback sentinel\"); }; seq::filter_mut(&mut values, &mut sequence_callback_1)",
+        " let mut sequence_callback_1: fn(i64, &mut i64) -> i64 = |a: i64,v: &mut i64| -> i64 { panic(\"callback sentinel\"); }; seq::fold_mut(&mut values, 0, &mut sequence_callback_1)",
     ] {
         let source = format!(
             "import std::sequence as seq; fn main() {{ let mut values = [1]; defer {{ if let Some(info) = recover() {{ println(info.message); }} }} {call}; panic(\"callback did not panic\"); }}"
@@ -454,9 +460,9 @@ fn sequence_mutable_callbacks_preserve_panic_and_effect_checks() {
         assert_eq!(out, "callback sentinel\n");
     }
     for call in [
-        "s::map_mut(&mut values, |v| { println(v); return v; })",
-        "s::filter_mut(&mut values, |v| { println(v); return true; })",
-        "s::fold_mut(&mut values, 0, |a, v| { println(v); return a; })",
+        " let mut sequence_callback_1: fn(&mut i64) -> i64 = |v: &mut i64| { println(v); return v; }; s::map_mut(&mut values, &mut sequence_callback_1)",
+        " let mut sequence_callback_1: fn(&mut i64) -> bool = |v: &mut i64| { println(v); return true; }; s::filter_mut(&mut values, &mut sequence_callback_1)",
+        " let mut sequence_callback_1: fn(i64, &mut i64) -> i64 = |a: i64,v: &mut i64| { println(v); return a; }; s::fold_mut(&mut values, 0, &mut sequence_callback_1)",
     ] {
         let source = format!(
             "import std::sequence as s; @effects(no_io) fn bad() {{ let mut values = [1]; {call}; }} fn main() {{ bad(); }}"
@@ -469,9 +475,9 @@ fn sequence_mutable_callbacks_preserve_panic_and_effect_checks() {
 #[test]
 fn sequence_mutable_variants_cannot_upgrade_readonly_inputs() {
     for call in [
-        "s::map_mut(&mut values, |v| v)",
-        "s::filter_mut(&mut values, |v| true)",
-        "s::fold_mut(&mut values, 0, |a, v| a + v)",
+        " let mut sequence_callback_1: fn(&mut i64) -> i64 = |v: &mut i64| v; s::map_mut(&mut values, &mut sequence_callback_1)",
+        " let mut sequence_callback_1: fn(&mut i64) -> bool = |v: &mut i64| true; s::filter_mut(&mut values, &mut sequence_callback_1)",
+        " let mut sequence_callback_1: fn(i64, &mut i64) -> i64 = |a: i64,v: &mut i64| a + v; s::fold_mut(&mut values, 0, &mut sequence_callback_1)",
     ] {
         let source = format!(
             "import std::collections::Array; import std::sequence as s; fn bad(values: Array<i64>) {{ {call}; }} fn main() {{ bad([1]); }}"

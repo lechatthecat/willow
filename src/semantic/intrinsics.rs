@@ -668,7 +668,7 @@ impl Intrinsic {
             | StringFind => (IntrinsicWrite::None, true),
             MapRemove => (IntrinsicWrite::Receiver, true),
             MapIncrement => (IntrinsicWrite::Receiver, false),
-            ChannelRecvOpt => (IntrinsicWrite::External, true),
+            ChannelRecvOpt => (IntrinsicWrite::Receiver, true),
             TaskJoin
             | TaskJoinResult
             | I64ToString
@@ -716,9 +716,15 @@ impl Intrinsic {
             | FrozenMapContains
             | FrozenMapLen => (IntrinsicWrite::None, false),
             TaskCancel | TokenCancel | TokenChild | TokenAttach | ScopeCancel | ScopeChild
-            | ScopeAdd | ScopeFinish | ScopeTrack | ScopeNextIndex | ChannelSend | ChannelRecv
-            | ChannelClose => (IntrinsicWrite::External, false),
-            AtomicStore
+            | ScopeAdd | ScopeFinish | ScopeTrack | ScopeNextIndex => {
+                // These mutate the receiver and may also affect registered tasks.
+                // Retain the external-effect barrier for optimizer consumers.
+                (IntrinsicWrite::External, false)
+            }
+            ChannelSend
+            | ChannelRecv
+            | ChannelClose
+            | AtomicStore
             | AtomicSwap
             | AtomicCompareExchange
             | AtomicAdd

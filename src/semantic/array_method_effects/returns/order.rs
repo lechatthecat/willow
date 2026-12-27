@@ -2,6 +2,8 @@
 //! Body-local node numbers address all outputs, stores and reads together.
 use super::*;
 use storage::{Boundary, ControlStream};
+pub(crate) mod getters;
+mod inputs;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Step {
@@ -35,6 +37,8 @@ pub(crate) struct Program {
     pub exits: Vec<Id>,
     pub alternatives: Vec<Id>,
     pub closures: Vec<Closure>,
+    #[serde(default)]
+    pub binding_stable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -139,11 +143,176 @@ fn forwarding(
     result
 }
 
+pub(crate) struct BodyArena {
+    programs: Vec<Program>,
+    summaries: std::sync::OnceLock<getters::Analysis>,
+}
+impl From<Vec<Program>> for BodyArena {
+    fn from(programs: Vec<Program>) -> Self {
+        Self {
+            programs,
+            summaries: Default::default(),
+        }
+    }
+}
+impl std::ops::Deref for BodyArena {
+    type Target = Vec<Program>;
+    fn deref(&self) -> &Self::Target {
+        &self.programs
+    }
+}
+impl std::fmt::Debug for BodyArena {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.programs.fmt(f)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
     pub root: Id,
     pub entry_panic: bool,
-    pub bodies: Arc<Vec<Program>>,
+    pub bodies: Arc<BodyArena>,
+    pub write_labels: Arc<HashMap<Span, Option<String>>>,
+}
+
+// Shared source spans can represent several complete generic/dispatch contexts.
+// Join their executions in one arena rather than discarding ordered evidence.
+pub(crate) fn join_orders(facts: &mut [Effect], entries: &[(Span, usize)]) {
+    let mut indices = HashMap::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for &(span, index) in entries {
+        let group = *indices.entry(span).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(index);
+    }
+    let mut arena: Option<Arc<BodyArena>> = None;
+    let mut wrappers = Vec::new();
+    let mut assignments = Vec::new();
+    for group in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        let Some(first) = facts[group[0]].order.as_ref() else {
+            continue;
+        };
+        if group.iter().any(|&i| {
+            facts[i]
+                .order
+                .as_ref()
+                .is_none_or(|p| !Arc::ptr_eq(&p.bodies, &first.bodies))
+        }) {
+            continue;
+        }
+        let mut roots: Vec<_> = group
+            .iter()
+            .map(|&i| facts[i].order.as_ref().expect("complete plan group").root)
+            .collect();
+        let mut seen = HashSet::new();
+        roots.retain(|root| seen.insert(*root));
+        let panic = group.iter().any(|&i| {
+            facts[i]
+                .order
+                .as_ref()
+                .expect("complete plan group")
+                .entry_panic
+        });
+        let root = if roots.len() == 1 {
+            roots[0]
+        } else {
+            if arena
+                .as_ref()
+                .is_some_and(|a| !Arc::ptr_eq(a, &first.bodies))
+            {
+                continue;
+            }
+            arena.get_or_insert_with(|| first.bodies.clone());
+            let root = first.bodies.len() + wrappers.len();
+            wrappers.push(Program {
+                binding_stable: roots.iter().all(|i| first.bodies[*i].binding_stable),
+                alternatives: roots,
+                ..Default::default()
+            });
+            root
+        };
+        assignments.push((group, root, panic));
+    }
+    if let Some(old) = arena {
+        // Exactly one arena copy, shared by every exported plan. Internal edges
+        // are indices; callback environment arenas remain separate namespaces.
+        let mut bodies = old.programs.clone();
+        bodies.extend(wrappers);
+        let bodies: Arc<BodyArena> = Arc::new(bodies.into());
+        for fact in facts.iter_mut() {
+            if let Some(plan) = &mut fact.order
+                && Arc::ptr_eq(&plan.bodies, &old)
+            {
+                plan.bodies = bodies.clone();
+            }
+            for input in fact.callbacks.values_mut().flatten() {
+                let plan = match input {
+                    CallableInput::Closure(plan) | CallableInput::Environment { plan, .. } => plan,
+                    CallableInput::Named(_) => continue,
+                };
+                if Arc::ptr_eq(&plan.bodies, &old) {
+                    plan.bodies = bodies.clone();
+                }
+            }
+        }
+    }
+    for (group, root, panic) in assignments {
+        let mut labels = facts[group[0]]
+            .order
+            .as_ref()
+            .expect("complete order group")
+            .write_labels
+            .clone();
+        for index in &group {
+            let other = &facts[*index]
+                .order
+                .as_ref()
+                .expect("complete order group")
+                .write_labels;
+            if !Arc::ptr_eq(&labels, other) {
+                for (at, label) in other.iter() {
+                    Arc::make_mut(&mut labels)
+                        .entry(*at)
+                        .and_modify(|old| {
+                            if old != label {
+                                *old = None;
+                            }
+                        })
+                        .or_insert_with(|| label.clone());
+                }
+            }
+        }
+        for index in group {
+            let plan = facts[index].order.as_mut().expect("complete plan group");
+            plan.root = root;
+            plan.entry_panic = panic;
+            plan.write_labels = labels.clone();
+        }
+    }
+}
+
+fn environment_arena(
+    inputs: &[ClosedInput],
+    programs: &[Program],
+    extra: &[Program],
+) -> Arc<BodyArena> {
+    Arc::new(
+        if inputs.iter().any(|(_, _, actuals)| {
+            actuals
+                .iter()
+                .any(|(_, target)| matches!(target, Err((_, Some(_)))))
+        }) {
+            programs.iter().chain(extra).cloned().collect()
+        } else {
+            Vec::new()
+        }
+        .into(),
+    )
 }
 
 // Number only the bodies reachable from the artifact's ordered roots.
@@ -151,8 +320,11 @@ pub(crate) struct Plan {
 // Neither these addresses nor unrelated declaration numbers are encoded.
 #[derive(Default)]
 struct Programs {
-    ids: HashMap<(*const Vec<Program>, Id), Id>,
+    ids: HashMap<(*const BodyArena, Id), Id>,
     bodies: Vec<Program>,
+    write_labels: std::collections::BTreeMap<Span, Option<String>>,
+    label_arenas: HashSet<*const HashMap<Span, Option<String>>>,
+    used_writes: HashSet<Span>,
 }
 #[cfg(test)]
 thread_local! {
@@ -160,6 +332,18 @@ thread_local! {
 }
 impl Programs {
     fn insert(&mut self, plan: &Plan) -> (Id, bool) {
+        if self.label_arenas.insert(Arc::as_ptr(&plan.write_labels)) {
+            for (at, label) in plan.write_labels.iter() {
+                self.write_labels
+                    .entry(*at)
+                    .and_modify(|old| {
+                        if old != label {
+                            *old = None;
+                        }
+                    })
+                    .or_insert_with(|| label.clone());
+            }
+        }
         let arena = Arc::as_ptr(&plan.bodies);
         let mut todo = VecDeque::new();
         let link = |id, ids: &mut HashMap<_, _>, todo: &mut VecDeque<_>| {
@@ -174,6 +358,11 @@ impl Programs {
             #[cfg(test)]
             JOURNAL_BODIES.set(JOURNAL_BODIES.get() + 1);
             let mut p = plan.bodies[i].clone();
+            for step in &p.steps {
+                if let Step::Write(_, _, _, Some(at)) = step {
+                    self.used_writes.insert(*at);
+                }
+            }
             let mut bind = |id: &mut Id| *id = link(*id, &mut self.ids, &mut todo);
             for node in &mut p.nodes {
                 if let Node::Call(id, _) = node {
@@ -211,7 +400,10 @@ pub(crate) fn method_fingerprint(
                             .into_iter()
                             .map(|input| match input {
                                 CallableInput::Named(span) => Ok(span),
-                                CallableInput::Closure(plan) => Err(table.insert(&plan)),
+                                CallableInput::Closure(plan) => Err((table.insert(&plan), None)),
+                                CallableInput::Environment { plan, value, call } => {
+                                    Err((table.insert(&plan), Some((value, call))))
+                                }
                             })
                             .collect();
                         (slot, values)
@@ -250,19 +442,38 @@ pub(crate) fn method_fingerprint(
             })
         })
         .collect();
-    serde_json::to_value((roots, table.bodies, nodes)).expect("call dependencies")
+    serde_json::to_value((
+        roots,
+        table.bodies,
+        nodes,
+        table
+            .write_labels
+            .into_iter()
+            .filter(|(at, _)| table.used_writes.contains(at))
+            .collect::<Vec<_>>(),
+    ))
+    .expect("call dependencies")
 }
 impl Plan {
-    fn local(&self) -> Vec<Program> {
+    fn local(&self) -> (Vec<Program>, Vec<(Span, Option<String>)>) {
         let mut table = Programs::default();
         table.insert(self);
-        table.bodies
+        (
+            table.bodies,
+            table
+                .write_labels
+                .into_iter()
+                .filter(|(at, _)| table.used_writes.contains(at))
+                .collect(),
+        )
     }
 }
 impl PartialEq for Plan {
     fn eq(&self, other: &Self) -> bool {
         self.entry_panic == other.entry_panic
-            && (Arc::ptr_eq(&self.bodies, &other.bodies) && self.root == other.root
+            && (Arc::ptr_eq(&self.bodies, &other.bodies)
+                && Arc::ptr_eq(&self.write_labels, &other.write_labels)
+                && self.root == other.root
                 || self.local() == other.local())
     }
 }
@@ -274,11 +485,13 @@ impl serde::Serialize for Plan {
 }
 impl<'de> serde::Deserialize<'de> for Plan {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (entry_panic, bodies) = <(bool, Vec<Program>)>::deserialize(d)?;
+        let (entry_panic, (bodies, labels)) =
+            <(bool, (Vec<Program>, Vec<(Span, Option<String>)>))>::deserialize(d)?;
         Ok(Self {
             root: 0,
             entry_panic,
-            bodies: Arc::new(bodies),
+            bodies: Arc::new(bodies.into()),
+            write_labels: Arc::new(labels.into_iter().collect()),
         })
     }
 }
@@ -1311,7 +1524,7 @@ impl<'a> Projection<'a> {
 
     fn result(&mut self, id: Id, parent: usize, f: Id, args: &[Id], pending: &mut Vec<(Id, Id)>) {
         let frame = &self.callees.frames[f];
-        if frame.reads_only
+        if (frame.reads_only || frame.confined && frame.complete_result(self.callees.arena))
             && let Some(root) = frame.result
         {
             let env = self.enter(parent, args, &self.callees.arena.nodes);
@@ -1513,9 +1726,12 @@ impl FoldState {
         // value can expose an installation. Its demand already flows from
         // the caller's exits and stores to the call and its operands.
         let direct = graph.body.steps.iter().all(|s| match *s {
-            Step::Write(base, ..) => matches!(graph.body.nodes[base], Node::Site(..)),
+            Step::Write(base, ..) => fresh_outer(&graph.body.nodes, base, graph.callees.frames),
             Step::Eval(id) => match graph.body.nodes[id] {
-                Node::Call(f, _) => graph.callees.frames[f].direct_writes(),
+                Node::Call(f, _) => {
+                    let frame = &graph.callees.frames[f];
+                    frame.direct_writes() || frame.confined
+                }
                 _ => true,
             },
             _ => true,
@@ -3708,6 +3924,7 @@ struct FrameEffects {
     stable: bool,
     confined: bool,
     fresh: bool,
+    outer_fresh: bool,
     // Canonical producer and operand positions for an untouched result.
     // Only used by the visibility projection. Replay keeps every step.
     producer: Option<(Id, Vec<Option<usize>>)>,
@@ -4060,6 +4277,16 @@ enum ResultUse {
     Local,
 }
 
+// The allocation owns its outer fields only. Selected children require
+// destination resolution even when their holder came from a fresh factory.
+fn fresh_outer(nodes: &[Node], base: Id, frames: &[FrameEffects]) -> bool {
+    match nodes[base] {
+        Node::Site(..) => true,
+        Node::Call(f, _) => frames[f].outer_fresh,
+        _ => false,
+    }
+}
+
 impl WriteSites {
     fn confined(&self, body: &Program, callees: Callees<'_>) -> bool {
         if !self.roots.is_empty() {
@@ -4072,10 +4299,7 @@ impl WriteSites {
         self.steps.iter().all(|&(index, _)| {
             let step = &body.steps[index];
             match *step {
-                Step::Write(base, ..) if matches!(body.nodes[base], Node::Site(..)) => return true,
-                // A fresh result owns its outer slots. A write through a
-                // selection still needs the full installation graph below.
-                Step::Write(base, ..) if matches!(body.nodes[base], Node::Call(f, _) if callees.frames[f].fresh) => return true,
+                Step::Write(base, ..) if fresh_outer(&body.nodes, base, callees.frames) => return true,
                 Step::Eval(id) if matches!(body.nodes[id], Node::Call(f, _) if callees.frames[f].confined) => return true,
                 _ => {}
             }
@@ -4100,6 +4324,10 @@ impl WriteSites {
 }
 
 impl FrameEffects {
+    fn complete_result(&self, arena: &Arena) -> bool {
+        self.result
+            .is_some_and(|root| arena.summaries[root].complete)
+    }
     fn direct_writes(&self) -> bool {
         self.reads_only || self.written.as_ref().is_some_and(|w| w.direct)
     }
@@ -4133,18 +4361,20 @@ impl FrameEffects {
                     .as_ref()
                     .is_some_and(|sites| sites.confined(program, callees));
         if self.confined
-            && self.fresh
+            && self.outer_fresh
             && let [v] = program.exits.as_slice()
             && let Node::Call(f, args) = &program.nodes[*v]
             && callees.frames[*f].confined
-            && callees.frames[*f].fresh
+            && callees.frames[*f].outer_fresh
             && callees.frames[*f].written.is_some()
             && !program
                 .storage_operands(true, None, |f| !callees.frames[f].reads_only)
                 .contains(v)
         {
             // Other confined calls may have arbitrary private effects.
-            // They cannot install anything into this unobserved export.
+            // They cannot install anything into this unobserved export or
+            // modify its borrowed children through incoming storage. Only
+            // the outer allocation needs to be fresh for producer identity.
             let child = &callees.frames[*f].producer;
             let parameter = |v: Id| match program.nodes[v] {
                 Node::Parameter(i) => Some(Some(i)),
@@ -5016,6 +5246,40 @@ impl Program {
         })
     }
 
+    // This certificate concerns allocation identity only, never its contents.
+    // The caller constructs frames only for completed non-rebinding programs.
+    fn fresh_outer_result(&self, frames: &[FrameEffects]) -> bool {
+        if self.exits.is_empty() {
+            return false;
+        }
+        let mut states = HashMap::new();
+        let mut pending: Vec<_> = self.exits.iter().map(|&id| (id, false)).collect();
+        while let Some((id, finished)) = pending.pop() {
+            #[cfg(test)]
+            OUTER_PROOF_STEPS.set(OUTER_PROOF_STEPS.get() + 1);
+            if finished {
+                states.insert(id, true);
+                continue;
+            }
+            match states.get(&id) {
+                Some(true) => continue,
+                Some(false) => return false,
+                None => {}
+            }
+            states.insert(id, false);
+            pending.push((id, true));
+            match &self.nodes[id] {
+                Node::Site(..) => {}
+                Node::Call(f, _) if frames[*f].outer_fresh => {}
+                Node::Join(arms) if !arms.is_empty() => {
+                    pending.extend(arms.iter().map(|&id| (id, false)))
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     fn frame_effects(
         &self,
         frames: &[FrameEffects],
@@ -5056,6 +5320,7 @@ impl Program {
             stable: false,
             confined: false,
             fresh: effect.fresh_container && effect.summary.is_some(),
+            outer_fresh: self.fresh_outer_result(frames),
             producer: None,
             contents: effect.fresh_container && effect.summary.is_some(),
             deterministic: false,
@@ -5332,15 +5597,28 @@ impl Program {
                 calls.push(k);
             }
         }
+        if self.exclusive_steps(&calls) {
+            calls
+        } else {
+            Vec::new()
+        }
+    }
+
+    // Certify occurrences, not node IDs: repeated evaluations of the same
+    // term must not collapse into a single allocation subscription.
+    pub(crate) fn exclusive_steps(&self, calls: &[usize]) -> bool {
+        if !self.alternatives.is_empty() {
+            return false;
+        }
         if calls.is_empty() {
-            return calls;
+            return true;
         }
         let flow = self.normal_flow();
         let mut blocks = HashSet::new();
-        for &k in &calls {
+        for &k in calls {
             for at in flow.points(k + 1) {
                 if !blocks.insert(flow.at[at]) {
-                    return Vec::new();
+                    return false;
                 }
             }
         }
@@ -5351,13 +5629,13 @@ impl Program {
         let mut seen = HashSet::new();
         while let Some(b) = next.pop() {
             if blocks.contains(&b) {
-                return Vec::new();
+                return false;
             }
             if seen.insert(b) {
                 next.extend(&flow.next[b]);
             }
         }
-        calls
+        true
     }
 
     // Observing a field may panic but does not make the receiver escape.
@@ -5715,6 +5993,155 @@ impl Program {
                 *capture = map(*capture);
             }
         }
+    }
+
+    // A nonescaping, unwritten local slot has its initializer's identity.
+    // Classify all uses before rewriting: a projection must not conceal a
+    // second use that exposes the wrapper to a callee or captured closure.
+    fn private_sites(&self, allow_writes: bool, initializer: impl Fn(Id) -> bool) -> Vec<bool> {
+        let mut sites = vec![false; self.nodes.len()];
+        let mut roles = HashSet::new();
+        for (id, node) in self.nodes.iter().enumerate() {
+            if let Node::Site(false, fields) = node {
+                sites[id] = true;
+                roles.extend(fields.iter().map(|(role, _)| (id, role.clone())));
+            }
+        }
+        for node in &self.nodes {
+            if let Node::Select(base, role) = node {
+                if !roles.contains(&(*base, role.clone())) {
+                    sites[*base] = false;
+                }
+            } else {
+                node.each(|id| sites[id] = false);
+            }
+        }
+        for &exit in &self.exits {
+            sites[exit] = false;
+        }
+        for closure in &self.closures {
+            sites[closure.value] = false;
+            for &capture in &closure.captures {
+                sites[capture] = false;
+            }
+        }
+        for step in &self.steps {
+            match step {
+                Step::Eval(_) | Step::Control(_) | Step::Exit(_) => {}
+                Step::CallEdge(id) => {
+                    if !initializer(*id) || !matches!(self.nodes[*id], Node::Site(false, _)) {
+                        sites[*id] = false;
+                    }
+                }
+                Step::Writable(id) => sites[*id] = false,
+                Step::Write(base, role, value, _) => {
+                    if !allow_writes || !roles.contains(&(*base, role.clone())) {
+                        sites[*base] = false;
+                    }
+                    sites[*value] = false;
+                }
+                Step::Invoke(target, args, result) => {
+                    sites[*target] = false;
+                    sites[*result] = false;
+                    for &arg in args {
+                        sites[arg] = false;
+                    }
+                }
+            }
+        }
+        sites
+    }
+
+    fn extracted_bindings_safe(&self) -> bool {
+        let private = self.private_sites(true, |_| false);
+        self.nodes
+            .iter()
+            .all(|node| !matches!(node, Node::Unknown | Node::External))
+            && self.steps.iter().all(|step| {
+                !matches!(step, Step::Writable(_))
+                    && !matches!(step, Step::Write(base, role, _, _)
+                        if matches!(role, Role::Any | Role::All)
+                            || (*role == Role::cell() && !private[*base]))
+            })
+    }
+
+    fn private_slots(&self, allow_writes: bool) -> Vec<Option<(Role, Id)>> {
+        self.private_sites(allow_writes, |_| false)
+            .into_iter()
+            .zip(&self.nodes)
+            .map(|(private, node)| match node {
+                Node::Site(false, fields) if private => match fields.as_slice() {
+                    [(role, value)]
+                        if allow_writes || matches!(role, Role::Field(_) | Role::Payload(..)) =>
+                    {
+                        Some((role.clone(), *value))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn stable_slot_aliases(&self) -> Vec<Id> {
+        let slots = self.private_slots(false);
+        let mut aliases: Vec<_> = (0..self.nodes.len()).collect();
+        for (id, node) in self.nodes.iter().enumerate() {
+            let value = match node {
+                Node::Select(base, _) => slots[*base].as_ref().map(|(_, value)| *value),
+                Node::Join(values) if values.len() == 1 => Some(values[0]),
+                _ => None,
+            };
+            if let Some(value) = value.filter(|&value| value < id) {
+                aliases[id] = aliases[value];
+            }
+        }
+        aliases
+    }
+
+    fn forward_stable_slots(&mut self, keys: &mut Subscripts) -> bool {
+        let slots = self.private_slots(false);
+        let mut changed = false;
+        let mut aliases: Vec<_> = (0..self.nodes.len()).collect();
+        for (id, node) in self.nodes.iter_mut().enumerate() {
+            if let Node::Select(base, _) = node
+                && let Some((_, value)) = slots[*base]
+                && value < id
+            {
+                changed = true;
+                aliases[id] = aliases[value];
+                *node = Node::Join(vec![aliases[id]]);
+            }
+        }
+        if changed {
+            keys.remap_operands(&aliases);
+        }
+        // Use the initializer at every consumer, including writes, rather
+        // than leaving a projection alias that hides the private site.
+        for node in &mut self.nodes {
+            node.remap(|id| aliases[id]);
+        }
+        // The forwarded read is now a pure identity. Its initializer was
+        // already evaluated; retain all separate panic/control events.
+        self.steps
+            .retain(|step| !matches!(step, Step::Eval(id) if aliases[*id] != *id));
+        for step in &mut self.steps {
+            // Evaluating the projection must not reevaluate its initializer
+            // (which may itself be a time-sensitive storage load).
+            if !matches!(step, Step::Eval(_) | Step::CallEdge(_)) {
+                step.remap(|id| aliases[id]);
+            }
+        }
+        for exit in &mut self.exits {
+            *exit = aliases[*exit];
+        }
+        for closure in &mut self.closures {
+            closure.value = aliases[closure.value];
+            for capture in &mut closure.captures {
+                *capture = aliases[*capture];
+            }
+        }
+        changed
     }
 
     // Keep an exact store-to-load edge for a private array while literal
@@ -6124,8 +6551,478 @@ impl Payloads {
     }
 }
 
-fn bind_closures(g: &mut Payloads, start: usize, extra: &mut Vec<Program>) -> Vec<Closure> {
+struct ClosureProof {
+    owner: usize,
+    spans: Vec<Span>,
+    arity: usize,
+    references: HashSet<Id>,
+    panic_only: HashSet<Id>,
+    obligation_free: bool,
+    source_safe: bool,
+    immutable_carriers: HashSet<Id>,
+    children: Vec<Id>,
+}
+
+struct CallProof {
+    independent: Vec<bool>,
+    good: Vec<bool>,
+    obligation_free: Vec<bool>,
+    users: Vec<Vec<Id>>,
+}
+
+impl CallProof {
+    fn dependency_users(
+        edges: &[Vec<Id>],
+        good: &mut [bool],
+        extracted: std::ops::Range<usize>,
+    ) -> Vec<Vec<Id>> {
+        let components = super::super::super::effects::strongly_connected_components(edges);
+        for id in extracted {
+            if edges[id]
+                .iter()
+                .any(|&dep| components[id] == components[dep])
+            {
+                good[id] = false;
+            }
+        }
+        // CallableFlow marks ungrounded value cycles unknown separately.
+        let mut users = vec![Vec::new(); edges.len()];
+        for (id, deps) in edges.iter().enumerate() {
+            for &dep in deps {
+                users[dep].push(id);
+            }
+        }
+        users
+    }
+    fn independent_entries(
+        mut values: Vec<bool>,
+        users: &[Vec<Id>],
+        proofs: &[ClosureProof],
+        sources: &[Payloads],
+        originals: usize,
+    ) -> Vec<bool> {
+        for (id, proof) in proofs.iter().enumerate() {
+            values[originals + id] &= proof.source_safe
+                && sources
+                    .get(proof.owner)
+                    .is_some_and(|source| source.replacements.is_empty());
+        }
+        let failed = (0..values.len()).filter(|&id| !values[id]).collect();
+        Self::invalidate(&mut values, users, failed);
+        values
+    }
+    fn invalidate(values: &mut [bool], users: &[Vec<Id>], mut queue: VecDeque<Id>) {
+        while let Some(id) = queue.pop_front() {
+            values[id] = false;
+            for &user in &users[id] {
+                if std::mem::replace(&mut values[user], false) {
+                    queue.push_back(user);
+                }
+            }
+        }
+    }
+    fn propagate(&mut self, queue: VecDeque<Id>) {
+        Self::invalidate(&mut self.obligation_free, &self.users, queue.clone());
+        Self::invalidate(&mut self.independent, &self.users, queue.clone());
+        Self::invalidate(&mut self.good, &self.users, queue);
+    }
+}
+
+// Callable descriptors are body identities, not storage identities. Capture
+// environments remain conjunctive in the execution proof and ordered replay.
+struct CallableFlow {
+    facts: Vec<HashSet<Id>>,
+    users: Vec<HashSet<Id>>,
+    invokes: Vec<Vec<Id>>,
+    returns: Vec<Id>,
+    carriers: HashMap<Id, HashMap<Role, Vec<Id>>>,
+    projections: Vec<Vec<(Role, Id)>>,
+    queue: VecDeque<(Id, Id)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CALLABLE_FLOW_FACTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CALLABLE_FLOW_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CALLABLE_FLOW_STATE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl CallableFlow {
+    fn insert(&mut self, port: Id, target: Id) {
+        if self.facts[port].insert(target) {
+            #[cfg(test)]
+            CALLABLE_FLOW_FACTS.set(CALLABLE_FLOW_FACTS.get() + 1);
+            self.queue.push_back((port, target));
+        }
+    }
+
+    fn edge(&mut self, from: Id, to: Id) {
+        if self.users[from].insert(to) {
+            #[cfg(test)]
+            CALLABLE_FLOW_EDGES.set(CALLABLE_FLOW_EDGES.get() + 1);
+            let targets: Vec<_> = self.facts[from].iter().copied().collect();
+            for target in targets {
+                self.insert(to, target);
+            }
+        }
+    }
+
+    fn drain(&mut self) {
+        while let Some((port, target)) = self.queue.pop_front() {
+            let users: Vec<_> = self.users[port].iter().copied().collect();
+            for user in users {
+                self.insert(user, target);
+            }
+            let projections = self.projections[port].clone();
+            for (role, result) in projections {
+                if let Some(children) = self
+                    .carriers
+                    .get(&target)
+                    .and_then(|slots| slots.get(&role))
+                    .cloned()
+                {
+                    for child in children {
+                        self.edge(child, result);
+                    }
+                } else {
+                    self.insert(result, self.returns.len());
+                }
+            }
+            let results = self.invokes[port].clone();
+            for result in results {
+                if let Some(&returned) = self.returns.get(target) {
+                    self.edge(returned, result);
+                } else {
+                    self.insert(result, self.returns.len());
+                }
+            }
+        }
+    }
+
+    fn build(
+        bodies: &[&Program],
+        offsets: &[Id],
+        size: usize,
+        named: &HashMap<Span, Id>,
+        actuals: &HashMap<(Id, usize), Vec<Id>>,
+        immutable_carriers: &HashSet<Id>,
+    ) -> Vec<HashSet<Id>> {
+        let unknown = bodies.len();
+        let mut flow = Self {
+            facts: vec![HashSet::new(); size + bodies.len()],
+            users: vec![HashSet::new(); size + bodies.len()],
+            invokes: vec![Vec::new(); size + bodies.len()],
+            returns: (size..size + bodies.len()).collect(),
+            carriers: HashMap::new(),
+            projections: vec![Vec::new(); size + bodies.len()],
+            queue: VecDeque::new(),
+        };
+        for (i, body) in bodies.iter().enumerate() {
+            let offset = offsets[i];
+            let returned = flow.returns[i];
+            for &exit in &body.exits {
+                flow.edge(offset + exit, returned);
+            }
+            for &alternative in &body.alternatives {
+                if let Some(&source) = flow.returns.get(alternative) {
+                    flow.edge(source, returned);
+                } else {
+                    flow.insert(returned, unknown);
+                }
+            }
+            if body.exits.is_empty() && body.alternatives.is_empty() {
+                flow.insert(returned, unknown);
+            }
+            let mut results = HashSet::new();
+            for step in &body.steps {
+                if let Step::Invoke(target, _, result) = step {
+                    flow.invokes[offset + target].push(offset + result);
+                    results.insert(*result);
+                }
+            }
+            let closures: HashMap<_, _> = body.closures.iter().map(|c| (c.value, c.body)).collect();
+            let slots = body.private_slots(true);
+            let mut stores = vec![Vec::new(); body.nodes.len()];
+            for step in &body.steps {
+                if let Step::Write(base, _, value, _) = step {
+                    stores[*base].push(*value);
+                }
+            }
+            for (id, node) in body.nodes.iter().enumerate() {
+                let out = offset + id;
+                match node {
+                    Node::Named(span) => {
+                        flow.insert(out, named.get(span).copied().unwrap_or(unknown))
+                    }
+                    Node::Join(parts) if !parts.is_empty() => {
+                        for &part in parts {
+                            flow.edge(offset + part, out);
+                        }
+                    }
+                    Node::Select(base, role) => {
+                        if let Some((slot, value)) = &slots[*base]
+                            && slot == role
+                        {
+                            flow.edge(offset + value, out);
+                            for &value in &stores[*base] {
+                                flow.edge(offset + value, out);
+                            }
+                        } else {
+                            flow.projections[offset + base].push((role.clone(), out));
+                        }
+                    }
+                    Node::Site(false, fields)
+                        if immutable_carriers.contains(&out)
+                            && fields
+                                .iter()
+                                .all(|(role, _)| matches!(role, Role::Payload(..))) =>
+                    {
+                        let token = unknown + 1 + out;
+                        let mut slots = HashMap::<Role, Vec<Id>>::new();
+                        for (role, child) in fields {
+                            slots.entry(role.clone()).or_default().push(offset + child);
+                        }
+                        flow.carriers.insert(token, slots);
+                        flow.insert(out, token);
+                    }
+                    Node::Parameter(p) => {
+                        if let Some(values) = actuals.get(&(i, *p)) {
+                            for &value in values {
+                                flow.edge(value, out);
+                            }
+                        } else {
+                            flow.insert(out, unknown);
+                        }
+                    }
+                    Node::Call(callee, _) => {
+                        if let Some(&source) = flow.returns.get(*callee) {
+                            flow.edge(source, out);
+                        } else {
+                            flow.insert(out, unknown);
+                        }
+                    }
+                    Node::Plain if results.contains(&id) => (),
+                    _ => flow.insert(
+                        out,
+                        closures
+                            .get(&id)
+                            .copied()
+                            .filter(|&id| id < unknown)
+                            .unwrap_or(unknown),
+                    ),
+                }
+            }
+        }
+        flow.drain();
+        // An ungrounded return cycle or missing producer is not evidence of
+        // an empty callable set. Preserve that uncertainty through joins.
+        for port in bodies.len()..flow.facts.len() {
+            if flow.facts[port].is_empty() {
+                flow.insert(port, unknown);
+            }
+        }
+        flow.drain();
+        #[cfg(test)]
+        CALLABLE_FLOW_STATE.set(
+            flow.facts.len()
+                + flow.facts.iter().map(HashSet::len).sum::<usize>()
+                + flow.users.iter().map(HashSet::len).sum::<usize>()
+                + flow.projections.iter().map(Vec::len).sum::<usize>()
+                + flow
+                    .carriers
+                    .values()
+                    .map(|slots| {
+                        slots
+                            .values()
+                            .map(|children| 1 + children.len())
+                            .sum::<usize>()
+                    })
+                    .sum::<usize>(),
+        );
+        flow.facts.truncate(size);
+        for facts in &mut flow.facts {
+            if facts.iter().any(|&fact| fact > unknown) {
+                facts.retain(|&fact| fact <= unknown);
+                facts.insert(unknown);
+            }
+        }
+        flow.facts
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn callable_return_flow_preserves_unknowns_and_scales_by_dimension() {
+    fn run(programs: &[Program]) -> (Vec<HashSet<Id>>, Vec<Id>) {
+        let mut size = programs.len();
+        let offsets = programs
+            .iter()
+            .map(|body| {
+                let offset = size;
+                size += body.nodes.len();
+                offset
+            })
+            .collect::<Vec<_>>();
+        CALLABLE_FLOW_FACTS.set(0);
+        CALLABLE_FLOW_EDGES.set(0);
+        let facts = CallableFlow::build(
+            &programs.iter().collect::<Vec<_>>(),
+            &offsets,
+            size,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        (facts, offsets)
+    }
+    for grounded in [false, true] {
+        let mut bodies = vec![
+            Program {
+                nodes: vec![Node::Call(0, vec![])],
+                exits: vec![0],
+                ..Default::default()
+            },
+            Program::default(),
+        ];
+        if grounded {
+            bodies[0]
+                .nodes
+                .extend([Node::Plain, Node::Join(vec![0, 1])]);
+            bodies[0].closures.push(Closure {
+                value: 1,
+                body: 1,
+                captures: vec![],
+            });
+            bodies[0].exits = vec![2];
+        }
+        let (facts, offsets) = run(&bodies);
+        assert_eq!(
+            facts[offsets[0]],
+            HashSet::from([if grounded { 1 } else { bodies.len() }])
+        );
+    }
+    for approved in [false, true] {
+        let bodies = [
+            Program {
+                nodes: vec![Node::Parameter(0)],
+                exits: vec![0],
+                ..Default::default()
+            },
+            Program {
+                nodes: vec![Node::Plain],
+                closures: vec![Closure {
+                    value: 0,
+                    body: 1,
+                    captures: vec![],
+                }],
+                ..Default::default()
+            },
+        ];
+        let actuals = if approved {
+            HashMap::from([((0, 0), vec![3])])
+        } else {
+            HashMap::new()
+        };
+        let facts = CallableFlow::build(
+            &bodies.iter().collect::<Vec<_>>(),
+            &[2, 3],
+            4,
+            &HashMap::new(),
+            &actuals,
+            &HashSet::new(),
+        );
+        assert_eq!(facts[2], HashSet::from([if approved { 1 } else { 2 }]));
+    }
+    for depth in [4, 8, 16, 32] {
+        let mut bodies = (0..depth)
+            .map(|i| {
+                if i % 2 == 0 {
+                    Program {
+                        nodes: vec![Node::Call(i + 1, vec![])],
+                        exits: vec![0],
+                        ..Default::default()
+                    }
+                } else {
+                    Program {
+                        nodes: vec![Node::Plain, Node::Plain],
+                        exits: vec![1],
+                        steps: vec![Step::Invoke(0, vec![], 1)],
+                        closures: vec![Closure {
+                            value: 0,
+                            body: i + 1,
+                            captures: vec![],
+                        }],
+                        ..Default::default()
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        bodies.push(Program {
+            nodes: vec![Node::Plain],
+            exits: vec![0],
+            closures: vec![Closure {
+                value: 0,
+                body: depth + 1,
+                captures: vec![],
+            }],
+            ..Default::default()
+        });
+        bodies.push(Program::default());
+        let (facts, offsets) = run(&bodies);
+        assert_eq!(facts[offsets[0]], HashSet::from([depth + 1]));
+        assert!(CALLABLE_FLOW_FACTS.get() <= 4 * (depth + 2));
+        assert!(CALLABLE_FLOW_EDGES.get() <= 3 * (depth + 2));
+        assert!(CALLABLE_FLOW_STATE.get() <= 16 * (depth + 2));
+        println!(
+            "callable return depth={depth} facts={} edges={} state={}",
+            CALLABLE_FLOW_FACTS.get(),
+            CALLABLE_FLOW_EDGES.get(),
+            CALLABLE_FLOW_STATE.get()
+        );
+    }
+    for width in [4, 8, 16, 32] {
+        let mut bodies = vec![Program::default(); width + 1];
+        bodies[0] = Program {
+            nodes: vec![Node::Plain; width + 2],
+            exits: vec![width],
+            ..Default::default()
+        };
+        for i in 0..width {
+            bodies[0].closures.push(Closure {
+                value: i,
+                body: i + 1,
+                captures: vec![],
+            });
+        }
+        bodies[0].nodes[width] = Node::Join((0..width).collect());
+        bodies[0].nodes[width + 1] = Node::Unknown;
+        let (facts, offsets) = run(&bodies);
+        assert_eq!(facts[offsets[0] + width].len(), width);
+        assert!(CALLABLE_FLOW_FACTS.get() <= 5 * (width + 2));
+        assert!(CALLABLE_FLOW_EDGES.get() <= 2 * (width + 2));
+        assert!(CALLABLE_FLOW_STATE.get() <= 12 * (width + 2));
+        println!(
+            "callable return width={width} facts={} edges={} state={}",
+            CALLABLE_FLOW_FACTS.get(),
+            CALLABLE_FLOW_EDGES.get(),
+            CALLABLE_FLOW_STATE.get()
+        );
+        bodies[0].nodes[width] = Node::Join((0..width).chain([width + 1]).collect());
+        let (facts, offsets) = run(&bodies);
+        assert!(facts[offsets[0] + width].contains(&bodies.len()));
+        assert_eq!(facts[offsets[0] + width].len(), width + 1);
+    }
+}
+
+fn bind_closures(
+    g: &mut Payloads,
+    start: usize,
+    extra: &mut Vec<Program>,
+    owner: usize,
+    proofs: &mut Vec<ClosureProof>,
+) -> Vec<Closure> {
     let mut bindings: Vec<(Id, Closure)> = vec![];
+    let capability_arguments: HashSet<_> = g.capability_arguments.iter().copied().collect();
     for (value, (root, steps)) in std::mem::take(&mut g.lambda_steps) {
         let arity = g.arities[&value];
         if let Some(result) = g.subscripts.lambda_results.remove(&value) {
@@ -6241,6 +7138,46 @@ fn bind_closures(g: &mut Payloads, start: usize, extra: &mut Vec<Program>) -> Ve
         body.exits.push(0);
         body.nodes
             .extend((0..captures.len()).map(|i| Node::Parameter(arity + i)));
+        let references = sources
+            .iter()
+            .enumerate()
+            .filter_map(|(local, source)| g.reference_calls.remove(source).then_some(local))
+            .collect();
+        let panic_only: HashSet<_> = sources
+            .iter()
+            .enumerate()
+            .filter_map(|(local, source)| g.panic_only.remove(source).then_some(local))
+            .collect();
+        let source_safe = !g.capability_opaque
+            && !g.unsupported
+            && !g.opaque
+            && sources
+                .iter()
+                .chain(&captures)
+                .all(|id| !capability_arguments.contains(id));
+        let obligation_free = source_safe
+            && body.obligation_free(&panic_only, |child| {
+                child
+                    .checked_sub(start)
+                    .and_then(|id| proofs.get(id))
+                    .is_some_and(|proof| proof.obligation_free)
+            });
+        let immutable_carriers = sources
+            .iter()
+            .enumerate()
+            .filter_map(|(local, source)| g.immutable_carriers.remove(source).then_some(local))
+            .collect();
+        proofs.push(ClosureProof {
+            immutable_carriers,
+            source_safe,
+            children: body.closures.iter().map(|child| child.body).collect(),
+            obligation_free,
+            owner,
+            spans: g.lambda_spans.remove(&value).unwrap_or_default(),
+            arity,
+            references,
+            panic_only,
+        });
         let index = start + extra.len();
         extra.push(body);
         g.nodes[value] = Node::Plain;
@@ -6340,9 +7277,278 @@ impl CallbackSlot {
     }
 }
 
-type ClosedInput = (Id, usize, Vec<(Id, Result<Span, Id>)>);
+type ClosedInput = (Id, usize, Vec<(Id, Result<Span, (Id, Option<(Id, Id)>)>)>);
+
+struct PreparedOrder {
+    write_labels: Arc<HashMap<Span, Option<String>>>,
+    programs: Vec<Program>,
+    extra: Vec<Program>,
+    closure_proofs: Vec<ClosureProof>,
+    closure_occurrences: Vec<HashMap<Span, usize>>,
+    complete: Vec<bool>,
+    references: HashMap<Id, Vec<(Id, Id)>>,
+    lexical_readers: Vec<bool>,
+    needs_order: Vec<bool>,
+    users: Vec<Vec<usize>>,
+    missing: Vec<usize>,
+}
 
 impl Proofs {
+    #[cfg(test)]
+    fn closure_non_rebinding(extra: &[Program], start: usize) -> Vec<bool> {
+        (0..extra.len())
+            .map(|target| {
+                let mut proof = Self::new(start, HashMap::new());
+                proof.bodies[0].reference_calls.insert(1);
+                let mut programs = vec![Program::default(); start];
+                programs[0] = Program {
+                    nodes: vec![Node::Plain, Node::Plain],
+                    steps: vec![Step::Invoke(0, vec![], 1)],
+                    closures: vec![Closure {
+                        value: 0,
+                        body: start + target,
+                        captures: vec![],
+                    }],
+                    ..Default::default()
+                };
+                let metadata: Vec<_> = extra
+                    .iter()
+                    .map(|_| ClosureProof {
+                        obligation_free: false,
+                        source_safe: false,
+                        immutable_carriers: HashSet::new(),
+                        children: vec![],
+                        owner: 0,
+                        spans: Vec::new(),
+                        arity: 0,
+                        references: HashSet::new(),
+                        panic_only: HashSet::new(),
+                    })
+                    .collect();
+                let mut complete = vec![true; start];
+                proof.non_rebinding_calls(
+                    &programs,
+                    extra,
+                    &metadata,
+                    &HashMap::new(),
+                    &mut complete,
+                );
+                complete[0]
+            })
+            .collect()
+    }
+
+    // Prove only the absence of formal rebinding. Value dependencies are
+    // conjunctive, so no per-value set of callable targets is materialized.
+    fn non_rebinding_calls(
+        &self,
+        programs: &[Program],
+        extra: &[Program],
+        closure_proofs: &[ClosureProof],
+        references: &HashMap<Id, Vec<(Id, Id)>>,
+        complete: &mut [bool],
+    ) -> CallProof {
+        let originals = programs.len();
+        let bodies: Vec<_> = programs.iter().chain(extra).collect();
+        let n = bodies.len();
+        let mut offsets = Vec::with_capacity(n);
+        let mut size = n;
+        for body in &bodies {
+            offsets.push(size);
+            size += body.nodes.len();
+        }
+        let mut edges = vec![Vec::new(); size];
+        let mut good = vec![true; size];
+        good[..originals].copy_from_slice(complete);
+        let mut actuals = HashMap::<(Id, usize), Vec<Id>>::new();
+        for (&callee, sites) in references {
+            let (span, count, slots) = &self.closed[&callee];
+            if sites.len() != *count || self.escaped.contains(span) {
+                continue;
+            }
+            for slot in slots {
+                if !matches!(slot, CallbackSlot::Direct(_)) {
+                    continue;
+                }
+                let mut values = Vec::new();
+                let valid = sites.iter().all(|&(caller, at)| {
+                    let Some(ids) = slot.actuals(&self.bodies[caller], &programs[caller], at)
+                    else {
+                        return false;
+                    };
+                    values.extend(ids.iter().map(|id| offsets[caller] + id));
+                    true
+                });
+                if valid && !values.is_empty() {
+                    actuals.insert((callee, slot.index()), values);
+                }
+            }
+        }
+        for (parent, body) in bodies.iter().enumerate() {
+            for closure in &body.closures {
+                let Some(proof) = closure
+                    .body
+                    .checked_sub(originals)
+                    .and_then(|id| closure_proofs.get(id))
+                else {
+                    good[parent] = false;
+                    continue;
+                };
+                for (port, capture) in closure.captures.iter().enumerate() {
+                    actuals
+                        .entry((closure.body, proof.arity + port))
+                        .or_default()
+                        .push(offsets[parent] + capture);
+                }
+            }
+        }
+        inputs::lexical_actuals(&bodies, &offsets, originals, closure_proofs, &mut actuals);
+        let mut immutable_carriers = HashSet::new();
+        for (owner, source) in self.bodies.iter().enumerate() {
+            immutable_carriers.extend(
+                source
+                    .immutable_carriers
+                    .iter()
+                    .map(|id| offsets[owner] + id),
+            );
+        }
+        for (id, proof) in closure_proofs.iter().enumerate() {
+            immutable_carriers.extend(
+                proof
+                    .immutable_carriers
+                    .iter()
+                    .map(|local| offsets[originals + id] + local),
+            );
+        }
+        let callable_targets = CallableFlow::build(
+            &bodies,
+            &offsets,
+            size,
+            &self.named,
+            &actuals,
+            &immutable_carriers,
+        );
+        for (i, body) in bodies.iter().enumerate() {
+            let offset = offsets[i];
+            if i >= originals {
+                for closure in &body.closures {
+                    if closure.body < n {
+                        edges[i].push(closure.body);
+                    } else {
+                        good[i] = false;
+                    }
+                }
+            }
+            if i >= originals {
+                good[i] &= body.extracted_bindings_safe();
+            }
+            for (id, node) in body.nodes.iter().enumerate() {
+                let out = offset + id;
+                for &target in &callable_targets[out] {
+                    if target < n {
+                        edges[out].push(target);
+                    } else {
+                        good[out] = false;
+                    }
+                }
+                if let Node::Call(callee, _) = node {
+                    edges[i].push(*callee);
+                }
+            }
+            edges[i].extend(&body.alternatives);
+            {
+                let reference_calls = if i < originals {
+                    self.bodies.get(i).map(|g| &g.reference_calls)
+                } else {
+                    closure_proofs.get(i - originals).map(|p| &p.references)
+                };
+                let invokes: HashMap<_, _> = body
+                    .steps
+                    .iter()
+                    .filter_map(|step| {
+                        if let Step::Invoke(target, _, out) = step {
+                            Some((*out, *target))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if i >= originals {
+                    for &target in invokes.values() {
+                        edges[i].push(offset + target);
+                    }
+                    for step in &body.steps {
+                        if let Step::CallEdge(id) = step
+                            && !matches!(body.nodes.get(*id), Some(Node::Call(..)))
+                            && !invokes.contains_key(id)
+                            && !closure_proofs[i - originals].panic_only.contains(id)
+                        {
+                            good[i] = false;
+                        }
+                    }
+                }
+                for &id in reference_calls.into_iter().flatten() {
+                    if matches!(body.nodes.get(id), Some(Node::Call(..))) {
+                        continue;
+                    }
+                    if let Some(&target) = invokes.get(&id) {
+                        edges[i].push(offset + target);
+                    } else {
+                        good[i] = false;
+                    }
+                }
+            }
+        }
+        // Extracted bodies have no separate declaration-completeness pass.
+        // A recursive extracted dependency cannot certify itself.
+        let users = CallProof::dependency_users(&edges, &mut good, originals..n);
+        // An independent callable needs its own complete executable body,
+        // not completeness of unrelated operations in its creator. Preserve
+        // the creator gate for the existing rebinding/context certificates.
+        let independent = CallProof::independent_entries(
+            good.clone(),
+            &users,
+            closure_proofs,
+            &self.bodies,
+            originals,
+        );
+        for (id, proof) in closure_proofs.iter().enumerate() {
+            good[originals + id] &= complete[proof.owner];
+        }
+        let queue: VecDeque<_> = (0..size).filter(|&id| !good[id]).collect();
+        let mut obligation_free = good.clone();
+        for (i, body) in bodies.iter().enumerate() {
+            let (source_safe, panic_only) = if i < originals {
+                let Some(source) = self.bodies.get(i) else {
+                    obligation_free[i] = false;
+                    continue;
+                };
+                (
+                    !source.capability_opaque
+                        && source.capability_arguments.is_empty()
+                        && source.writes.is_empty(),
+                    &source.panic_only,
+                )
+            } else {
+                let proof = &closure_proofs[i - originals];
+                (proof.source_safe, &proof.panic_only)
+            };
+            obligation_free[i] &= source_safe && body.obligation_seed(panic_only, i >= originals);
+        }
+        let mut proof = CallProof {
+            independent,
+            good,
+            obligation_free,
+            users,
+        };
+        let failed = (0..size).filter(|&id| !proof.obligation_free[id]).collect();
+        CallProof::invalidate(&mut proof.obligation_free, &proof.users, failed);
+        CallProof::invalidate(&mut proof.obligation_free, &proof.users, queue.clone());
+        CallProof::invalidate(&mut proof.good, &proof.users, queue);
+        complete.copy_from_slice(&proof.good[..originals]);
+        proof
+    }
+
     fn closed_inputs(
         &self,
         programs: &[Program],
@@ -6350,72 +7556,7 @@ impl Proofs {
         start: usize,
         references: HashMap<Id, Vec<(Id, Id)>>,
     ) -> Vec<ClosedInput> {
-        // Recursive and opaque components keep the conservative weak summary.
-        // Save actual identities before normalizing equivalent calls.
-        // Capturing lambdas require their creating frame and remain open
-        // here. At an invocation the bound plan carries that environment.
-        // An eta-expanded closure `|a, b| f(a, b)` behaves exactly like the
-        // captured callable `f`: classify that captured value instead.
-        let mut inputs = Vec::new();
-        let mut independent = HashMap::new();
-        let mut forwarders = HashMap::new();
-        if !references.is_empty() {
-            for (caller, p) in programs.iter().enumerate() {
-                for c in &p.closures {
-                    if c.captures.iter().all(|&v| v == PLAIN) {
-                        independent.insert((caller, c.value), c.body);
-                    } else if let Some(k) = c
-                        .body
-                        .checked_sub(start)
-                        .and_then(|i| extra.get(i))
-                        .and_then(|body| body.forwarded_capture(c.captures.len()))
-                    {
-                        forwarders.insert((caller, c.value), c.captures[k]);
-                    }
-                }
-            }
-        }
-        for (callee, sites) in references {
-            let (span, count, slots) = &self.closed[&callee];
-            if sites.len() != *count || self.escaped.contains(span) {
-                continue;
-            }
-            'slot: for input in slots {
-                let mut actuals = Vec::new();
-                let mut named = HashSet::new();
-                for &(caller, at) in &sites {
-                    let body = &programs[caller];
-                    let Some(values) = input.actuals(&self.bodies[caller], body, at) else {
-                        continue 'slot;
-                    };
-                    for &v in values {
-                        let mut v = v;
-                        while let Some(&captured) = forwarders.get(&(caller, v)) {
-                            v = captured;
-                        }
-                        // A recursive call that forwards this same formal
-                        // unchanged adds no target beyond the other callers.
-                        if caller == callee
-                            && matches!(input, CallbackSlot::Direct(_))
-                            && matches!(body.nodes[v], Node::Parameter(i) if i == input.index())
-                        {
-                            continue;
-                        }
-                        if let Node::Named(span) = body.nodes[v] {
-                            if named.insert(span) {
-                                actuals.push((caller, Ok(span)));
-                            }
-                        } else if let Some(&id) = independent.get(&(caller, v)) {
-                            actuals.push((caller, Err(id)));
-                        } else {
-                            continue 'slot;
-                        }
-                    }
-                }
-                inputs.push((callee, input.index(), actuals));
-            }
-        }
-        inputs
+        inputs::collect(self, programs, extra, start, references)
     }
 
     fn summary(&mut self, i: Id, body: &Program, frames: &[FrameEffects]) -> Option<Summary> {
@@ -6437,7 +7578,7 @@ impl Proofs {
         users: &[Vec<Id>],
         missing: &mut [usize],
         complete: &mut [bool],
-        writes: &mut [bool],
+        needs_order: &mut [bool],
         entry: &[bool],
     ) {
         let n = programs.len();
@@ -6450,7 +7591,7 @@ impl Proofs {
             for i in 0..n {
                 if missing[i] != 0 {
                     if users[i].iter().any(|&j| components[i] == components[j]) {
-                        writes[i] |= programs[i].exits.iter().any(|&exit| !matches!(programs[i].nodes[exit],Node::Call(f,_) if components[f]==components[i]))
+                        needs_order[i] |= programs[i].exits.iter().any(|&exit| !matches!(programs[i].nodes[exit],Node::Call(f,_) if components[f]==components[i]))
                             || programs[i]
                                 .steps
                                 .iter()
@@ -6466,9 +7607,12 @@ impl Proofs {
             }
             while let Some(i) = queue.pop_front() {
                 for &caller in &users[i] {
-                    let next = (complete[caller] && complete[i], writes[caller] || writes[i]);
-                    if next != (complete[caller], writes[caller]) {
-                        (complete[caller], writes[caller]) = next;
+                    let next = (
+                        complete[caller] && complete[i],
+                        needs_order[caller] || needs_order[i],
+                    );
+                    if next != (complete[caller], needs_order[caller]) {
+                        (complete[caller], needs_order[caller]) = next;
                         queue.push_back(caller);
                     }
                 }
@@ -6519,30 +7663,37 @@ impl Proofs {
             })
             .collect()
     }
-    pub(in crate::semantic::array_method_effects) fn publish_order(
-        &mut self,
-        effects: &mut [Effect],
-        arena: &Arena,
-        shared: &mut HashMap<(Id, Span), Span>,
-    ) {
-        if !self.bodies.iter().any(|g| {
-            !g.lambda_steps.is_empty()
-                || g.steps
-                    .iter()
-                    .any(|s| matches!(s, Step::Write(..) | Step::Invoke(..)))
-        }) {
-            return;
+    fn prepare_order(&mut self, effects: &[Effect]) -> PreparedOrder {
+        let mut write_labels = HashMap::new();
+        for body in &self.bodies {
+            for (at, write) in &body.writes {
+                let label = Some(write.label.clone());
+                write_labels
+                    .entry(*at)
+                    .and_modify(|old| {
+                        if *old != label {
+                            *old = None;
+                        }
+                    })
+                    .or_insert(label);
+            }
         }
+        let write_labels = Arc::new(write_labels);
         let n = effects.len();
         let mut programs = Vec::with_capacity(n);
         let mut extra = Vec::new();
+        let mut closure_proofs = Vec::new();
+        let mut closure_occurrences = vec![HashMap::<Span, usize>::new(); n];
         let mut complete = vec![true; n];
         let mut references = HashMap::<Id, Vec<(Id, Id)>>::new();
         let mut lexical_readers = vec![false; n];
-        let mut writes = vec![false; n];
+        let mut needs_order = vec![false; n];
         let mut users = vec![Vec::new(); n];
         let mut missing = vec![0; n];
         for (i, g) in self.bodies.iter_mut().enumerate() {
+            for &span in g.lambda_spans.values().flatten() {
+                *closure_occurrences[i].entry(span).or_default() += 1;
+            }
             for (id, node) in g.ordered.drain() {
                 g.nodes[id] = node;
             }
@@ -6550,6 +7701,10 @@ impl Proofs {
             for (id, callee, args) in g.observers_at.drain(..) {
                 g.nodes[id] = Node::Call(callee, args);
             }
+            // Mutable arguments alone do not make an ordered call opaque.
+            // Every such edge must resolve to a complete callee; the reverse
+            // graph below also rejects transitive formal replacements.
+            // Coarse result summaries retain their separate opaque flag.
 
             for (id, node) in g.nodes.iter().enumerate() {
                 g.unstable |= matches!(node, Node::External);
@@ -6563,7 +7718,10 @@ impl Proofs {
             }
             // Collection installations, like field assignments, need
             // the actual receiver to distinguish local and external stores.
-            writes[i] = !g.lambda_steps.is_empty()
+            // Reference calls deliberately have no coarse return summary.
+            // Demand the same ordered proof even when they only return aliases;
+            // capture this before closure extraction moves reference-call IDs.
+            needs_order[i] = !g.reference_calls.is_empty() || !g.lambda_steps.is_empty()
                 || g.steps.iter().any(|s| {
                     matches!(
                         s,
@@ -6588,8 +7746,9 @@ impl Proofs {
                 }
             }
             lexical_readers[i] = !effects[i].unknown && g.lexical_reader();
-            let closures = bind_closures(g, n, &mut extra);
+            let closures = bind_closures(g, n, &mut extra, i, &mut closure_proofs);
             programs.push(Program {
+                binding_stable: false,
                 closures,
                 nodes: std::mem::take(&mut g.nodes),
                 steps: std::mem::take(&mut g.steps),
@@ -6616,7 +7775,73 @@ impl Proofs {
                 ..Default::default()
             });
         }
+        #[cfg(test)]
+        {
+            ORDER_INPUT_NODES.set(
+                ORDER_INPUT_NODES.get() + programs.iter().map(|p| p.nodes.len()).sum::<usize>(),
+            );
+            ORDER_INPUT_STEPS.set(
+                ORDER_INPUT_STEPS.get() + programs.iter().map(|p| p.steps.len()).sum::<usize>(),
+            );
+            ORDER_INPUT_EDGES
+                .set(ORDER_INPUT_EDGES.get() + users.iter().map(Vec::len).sum::<usize>());
+        }
+        PreparedOrder {
+            write_labels,
+            programs,
+            extra,
+            closure_proofs,
+            closure_occurrences,
+            complete,
+            references,
+            lexical_readers,
+            needs_order,
+            users,
+            missing,
+        }
+    }
+
+    pub(in crate::semantic::array_method_effects) fn publish_order(
+        &mut self,
+        effects: &mut [Effect],
+        arena: &Arena,
+        shared: &mut HashMap<(Id, Span), Span>,
+    ) {
+        if !self.bodies.iter().any(|g| {
+            !g.reference_calls.is_empty()
+                || !g.lambda_steps.is_empty()
+                || g.steps
+                    .iter()
+                    .any(|s| matches!(s, Step::Write(..) | Step::Invoke(..)))
+        }) {
+            return;
+        }
+        let n = effects.len();
+        let PreparedOrder {
+            write_labels,
+            mut programs,
+            mut extra,
+            closure_proofs,
+            closure_occurrences,
+            mut complete,
+            references,
+            mut lexical_readers,
+            mut needs_order,
+            users,
+            mut missing,
+        } = self.prepare_order(effects);
+        let mut forwarded_slots = HashSet::new();
+        let mut call_proof = self.non_rebinding_calls(
+            &programs,
+            &extra,
+            &closure_proofs,
+            &references,
+            &mut complete,
+        );
         let inputs = self.closed_inputs(&programs, &extra, n, references);
+        // Preserve observation identities before normalization renumbers values
+        // and folds call edges. All observations share this immutable arena.
+        let input_bodies = environment_arena(&inputs, &programs, &extra);
         let mut ready: Vec<_> = (0..n).filter(|&i| missing[i] == 0).collect();
         let mut canonical: Vec<_> = (0..n).collect();
         let mut entry = vec![false; n];
@@ -6628,8 +7853,11 @@ impl Proofs {
         while let Some(i) = ready.pop() {
             programs[i].resolve_edges(&entry, &complete);
             if complete[i]
-                && let Some(g) = self.bodies.get(i)
+                && let Some(g) = self.bodies.get_mut(i)
             {
+                if programs[i].forward_stable_slots(&mut g.subscripts) {
+                    forwarded_slots.insert(i);
+                }
                 programs[i].forward_elements(&g.subscripts);
             }
             let summary = self.summary(i, &programs[i], &frames);
@@ -6647,7 +7875,7 @@ impl Proofs {
                 programs: &programs,
                 arena,
             };
-            if complete[i] && writes[i] && body.exits.iter().any(|&v| body.indirect(v)) {
+            if complete[i] && needs_order[i] && body.exits.iter().any(|&v| body.indirect(v)) {
                 body.forward_results(&frames, arena);
             }
             fold_alternatives(&mut body, indices, storage, callees, |a, b| {
@@ -6687,7 +7915,7 @@ impl Proofs {
                     lexical_readers[caller] &= frames[i].preserves_inputs();
                 }
                 complete[caller] &= complete[i];
-                writes[caller] |= writes[i];
+                needs_order[caller] |= needs_order[i];
                 missing[caller] -= 1;
                 if missing[caller] == 0 {
                     ready.push(caller);
@@ -6699,9 +7927,44 @@ impl Proofs {
             &users,
             &mut missing,
             &mut complete,
-            &mut writes,
+            &mut needs_order,
             &entry,
         );
+        call_proof.propagate(
+            (0..n)
+                .filter(|&i| !complete[i] || missing[i] != 0)
+                .collect(),
+        );
+        publish_closure_verdicts(
+            effects,
+            &closure_proofs,
+            closure_occurrences,
+            &call_proof,
+            &complete,
+            &missing,
+            n,
+        );
+        // The source proof includes replacement hazards that normalization
+        // may no longer represent as executable steps. Canonical bodies meet
+        // every source context; newly synthesized bodies default to unproved.
+        let mut stable = vec![true; programs.len()];
+        let mut represented = vec![false; programs.len()];
+        for i in 0..n {
+            let target = canonical[i];
+            represented[target] = true;
+            stable[target] &= call_proof.good[i] && complete[i] && missing[i] == 0;
+        }
+        for (i, program) in programs.iter_mut().enumerate() {
+            program.binding_stable = represented[i] && stable[i];
+        }
+        for (i, program) in extra.iter_mut().enumerate() {
+            let owner = closure_proofs[i].owner;
+            program.binding_stable =
+                call_proof.good[n + i] && complete[owner] && missing[owner] == 0;
+        }
+        let mut independent_exports = std::mem::take(&mut call_proof.independent);
+        independent_exports.truncate(n + closure_proofs.len());
+        drop(call_proof);
         for p in &mut extra {
             p.resolve_edges(&entry, &complete);
             for node in &mut p.nodes {
@@ -6723,14 +7986,28 @@ impl Proofs {
         }
         programs.extend(extra);
         Self::bind_callbacks(&mut programs);
-        let bodies = Arc::new(programs);
-        Self::publish_callbacks(effects, inputs, &complete, &missing, &bodies);
+        // Scalar observation indexes are no longer consumed. Remove dead
+        // storage wrappers before replay, including plans with no foldable
+        // branches; their initializer edges must not look like escapes.
+        for i in forwarded_slots {
+            programs[i].compact(Vec::new());
+        }
+        let bodies: Arc<BodyArena> = Arc::new(programs.into());
+        Self::publish_callbacks(
+            effects,
+            inputs,
+            (&complete, &missing, &independent_exports),
+            &bodies,
+            &input_bodies,
+            &write_labels,
+        );
         for i in 0..n {
-            if missing[i] == 0 && complete[i] && writes[i] {
+            if missing[i] == 0 && complete[i] && needs_order[i] {
                 effects[i].order = Some(Plan {
                     root: canonical[i],
                     entry_panic: entry[i],
                     bodies: bodies.clone(),
+                    write_labels: write_labels.clone(),
                 });
             }
         }
@@ -6747,28 +8024,48 @@ impl Proofs {
     fn publish_callbacks(
         effects: &mut [Effect],
         inputs: Vec<ClosedInput>,
-        complete: &[bool],
-        missing: &[usize],
-        bodies: &Arc<Vec<Program>>,
+        validity: (&[bool], &[usize], &[bool]),
+        bodies: &Arc<BodyArena>,
+        input_bodies: &Arc<BodyArena>,
+        write_labels: &Arc<HashMap<Span, Option<String>>>,
     ) {
+        let (complete, missing, independent) = validity;
         for (callee, slot, actuals) in inputs {
-            if actuals.iter().any(|(caller, target)| {
-                target.is_err() && (!complete[*caller] || missing[*caller] != 0)
+            if actuals.iter().any(|(caller, target)| match target {
+                Ok(_) => false,
+                Err((root, None)) => !independent.get(*root).copied().unwrap_or(false),
+                Err((_, Some(_))) => !complete[*caller] || missing[*caller] != 0,
             }) {
                 continue;
             }
             let targets = actuals
                 .into_iter()
                 .map(|(_, target)| match target {
-                    Ok(span) => CallableInput::Named(span),
-                    Err(root) => CallableInput::Closure(Plan {
-                        root,
-                        entry_panic: false,
-                        bodies: bodies.clone(),
-                    }),
+                    Ok(span) => Some(CallableInput::Named(span)),
+                    Err((root, value)) => {
+                        let plan = Plan {
+                            root,
+                            entry_panic: false,
+                            bodies: bodies.clone(),
+                            write_labels: write_labels.clone(),
+                        };
+                        match value {
+                            Some((value, call)) => Some(CallableInput::Environment {
+                                plan: Plan {
+                                    bodies: input_bodies.clone(),
+                                    ..plan
+                                },
+                                value,
+                                call,
+                            }),
+                            None => Some(CallableInput::Closure(plan)),
+                        }
+                    }
                 })
-                .collect();
-            effects[callee].callbacks.insert(slot, targets);
+                .collect::<Option<Vec<_>>>();
+            if let Some(targets) = targets {
+                effects[callee].callbacks.insert(slot, targets);
+            }
         }
     }
 }
@@ -6776,6 +8073,10 @@ impl Proofs {
 #[cfg(test)]
 thread_local! {
     pub(crate) static WITHOUT_PROOFS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(crate) static ORDER_INPUT_NODES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub(crate) static ORDER_INPUT_STEPS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub(crate) static ORDER_INPUT_EDGES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    static LAMBDA_DEMAND_WORK: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(crate) static LEXICAL_WRITES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
 }
 
@@ -7436,4 +8737,970 @@ mod projection_tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ordered_mutation_witnesses_survive_serialization_and_joins() {
+    let at = Span::new(10, 14, 1, 11);
+    let bodies: Arc<BodyArena> = Arc::new(
+        vec![Program {
+            nodes: vec![Node::Parameter(0), Node::Plain],
+            steps: vec![Step::Write(0, Role::Element, 1, Some(at))],
+            ..Default::default()
+        }]
+        .into(),
+    );
+    let plan = |name: &str| Plan {
+        root: 0,
+        entry_panic: false,
+        bodies: bodies.clone(),
+        write_labels: Arc::new(HashMap::from([(at, Some(name.into()))])),
+    };
+    let original = plan("Array::sort");
+    let serialized = serde_json::to_string(&original).unwrap();
+    let restored: Plan = serde_json::from_str(&serialized).unwrap();
+    let before = method_fingerprint(
+        [Some(Effect {
+            order: Some(original.clone()),
+            ..Default::default()
+        })]
+        .into_iter(),
+    );
+    getters::Analysis::get(&original);
+    assert!(original.bodies.summaries.get().is_some());
+    assert!(restored.bodies.summaries.get().is_none());
+    assert_eq!(serde_json::to_string(&original).unwrap(), serialized);
+    assert_eq!(
+        method_fingerprint(
+            [Some(Effect {
+                order: Some(original.clone()),
+                ..Default::default()
+            })]
+            .into_iter()
+        ),
+        before
+    );
+    assert_eq!(original, restored);
+    assert_ne!(original, plan("Array::swap"));
+    let effect = |plan| Effect {
+        order: Some(plan),
+        ..Default::default()
+    };
+    assert_ne!(
+        method_fingerprint([Some(effect(original.clone()))].into_iter()),
+        method_fingerprint([Some(effect(plan("Array::swap")))].into_iter())
+    );
+    let mut facts = vec![effect(original), effect(plan("Array::swap"))];
+    join_orders(&mut facts, &[(at, 0), (at, 1)]);
+    for fact in &facts {
+        assert_eq!(
+            fact.order
+                .as_ref()
+                .expect("complete order group")
+                .write_labels
+                .get(&at),
+            Some(&None)
+        );
+    }
+    assert!(Arc::ptr_eq(
+        &facts[0]
+            .order
+            .as_ref()
+            .expect("complete order group")
+            .write_labels,
+        &facts[1]
+            .order
+            .as_ref()
+            .expect("complete order group")
+            .write_labels
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn complete_plan_joins_share_arena_and_preserve_incomplete_contexts() {
+    for n in [2, 16, 64] {
+        let bodies: Arc<BodyArena> = Arc::new(vec![Program::default(); n].into());
+        let source = Span::new(0, 1, 1, 1);
+        let make = |i| Effect {
+            order: Some(Plan {
+                root: i,
+                entry_panic: i == 1,
+                bodies: bodies.clone(),
+                write_labels: Arc::default(),
+            }),
+            ..Default::default()
+        };
+        let mut facts: Vec<_> = (0..n).map(make).collect();
+        facts[0].callbacks.insert(
+            0,
+            vec![CallableInput::Closure(Plan {
+                root: 0,
+                entry_panic: false,
+                bodies: bodies.clone(),
+                write_labels: Arc::default(),
+            })],
+        );
+        let entries: Vec<_> = (0..n).map(|i| (source, i)).collect();
+        join_orders(&mut facts, &entries);
+        let joined = facts[0].order.as_ref().unwrap();
+        assert_eq!(joined.bodies.len(), n + 1);
+        assert_eq!(
+            joined.bodies[joined.root].alternatives,
+            (0..n).collect::<Vec<_>>()
+        );
+        assert!(joined.entry_panic);
+        assert!(
+            facts
+                .iter()
+                .all(|f| Arc::ptr_eq(&f.order.as_ref().unwrap().bodies, &joined.bodies))
+        );
+        let CallableInput::Closure(callback) = &facts[0].callbacks[&0][0] else {
+            panic!("closure")
+        };
+        assert!(Arc::ptr_eq(&callback.bodies, &joined.bodies));
+        let mut incomplete = vec![make(0), Effect::default()];
+        join_orders(&mut incomplete, &[(source, 0), (source, 1)]);
+        assert!(incomplete[1].order.is_none());
+        assert!(Arc::ptr_eq(
+            &incomplete[0].order.as_ref().unwrap().bodies,
+            &bodies
+        ));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stable_local_slots_preserve_identity_and_exposed_uses() {
+    for exposed in 0..6 {
+        let role = Role::Field("slot".into());
+        let mut program = Program {
+            nodes: vec![
+                Node::Site(false, vec![]),
+                Node::Site(false, vec![(role.clone(), 0)]),
+                Node::Select(1, role.clone()),
+                Node::Select(1, role.clone()),
+            ],
+            steps: vec![
+                Step::Eval(0),
+                Step::Eval(2),
+                Step::Control(Boundary::Panic),
+                Step::Eval(3),
+            ],
+            ..Default::default()
+        };
+        match exposed {
+            0 => {}
+            1 => program.nodes.push(Node::Call(0, vec![1])),
+            2 => program.closures.push(Closure {
+                value: 3,
+                body: 0,
+                captures: vec![1],
+            }),
+            3 => program.exits.push(1),
+            4 => program.steps.push(Step::Write(1, role, 0, None)),
+            5 => program.nodes.push(Node::Join(vec![1])),
+            _ => unreachable!(),
+        }
+        let steps = program.steps.clone();
+        let mut keys = Subscripts::default();
+        keys.loads
+            .insert(3, ScalarLoad::Projection(2, Role::Element));
+        keys.operations.push((
+            Operator::Index,
+            [Subscript::Value(2), Subscript::Literal(0)],
+        ));
+        keys.outputs.push(Subscript::Observation(2));
+        program.forward_stable_slots(&mut keys);
+        let expected = if exposed == 0 { 0 } else { 2 };
+        assert_eq!(
+            keys.loads.get(&3),
+            Some(&ScalarLoad::Projection(expected, Role::Element))
+        );
+        assert_eq!(keys.operations[0].1[0], Subscript::Value(expected));
+        assert_eq!(keys.outputs, vec![Subscript::Observation(expected)]);
+        if exposed == 0 {
+            assert_eq!(
+                program.steps,
+                vec![Step::Eval(0), Step::Control(Boundary::Panic)]
+            );
+        } else {
+            assert_eq!(program.steps, steps);
+        }
+        assert_eq!(program.nodes[0], Node::Site(false, vec![]));
+        for id in [2, 3] {
+            if exposed == 0 {
+                assert_eq!(program.nodes[id], Node::Join(vec![0]));
+            } else {
+                assert!(matches!(program.nodes[id], Node::Select(1, _)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn closure_binding_certificates_reject_nested_hazards() {
+    let leaf = Program {
+        nodes: vec![Node::Plain],
+        ..Default::default()
+    };
+    let parent = Program {
+        nodes: vec![Node::Plain],
+        closures: vec![Closure {
+            value: 0,
+            body: 10,
+            captures: vec![0],
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        Proofs::closure_non_rebinding(&[leaf.clone(), parent.clone()], 10),
+        vec![true, true]
+    );
+    for node in [Node::Unknown, Node::External, Node::Call(0, vec![])] {
+        let mut bad = leaf.clone();
+        bad.nodes.push(node);
+        assert_eq!(
+            Proofs::closure_non_rebinding(&[bad, parent.clone()], 10),
+            vec![false, false]
+        );
+    }
+    for step in [
+        Step::Write(0, Role::cell(), 0, None),
+        Step::Write(0, Role::Any, 0, None),
+        Step::Write(0, Role::All, 0, None),
+        Step::Writable(0),
+        Step::CallEdge(0),
+        Step::Invoke(0, vec![], 0),
+    ] {
+        let mut bad = leaf.clone();
+        bad.steps.push(step);
+        assert_eq!(
+            Proofs::closure_non_rebinding(&[bad, parent.clone()], 10),
+            vec![false, false]
+        );
+    }
+    for body in [0, 11, usize::MAX] {
+        let mut bad = parent.clone();
+        bad.closures[0].body = body;
+        assert_eq!(
+            Proofs::closure_non_rebinding(&[leaf.clone(), bad], 10),
+            vec![true, false]
+        );
+    }
+    let mut field = leaf;
+    field
+        .steps
+        .push(Step::Write(0, Role::Field("x".into()), 0, None));
+    assert_eq!(
+        Proofs::closure_non_rebinding(&[field, parent], 10),
+        vec![true, true]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn callable_slot_certificates_preserve_rebinding_and_escape_boundaries() {
+    for role in [
+        Role::Field("slot".into()),
+        Role::Element,
+        Role::Payload("Box".into(), 0),
+    ] {
+        let base = Program {
+            nodes: vec![
+                Node::Plain,
+                Node::Site(false, vec![(role.clone(), 0)]),
+                Node::Select(1, role.clone()),
+            ],
+            steps: vec![Step::Write(1, role.clone(), 0, None)],
+            ..Default::default()
+        };
+        assert!(base.private_slots(true)[1].is_some());
+        assert!(base.private_slots(false)[1].is_none());
+        assert_eq!(base.stable_slot_aliases()[2], 2);
+        for escape in 0..5 {
+            let mut body = base.clone();
+            match escape {
+                0 => body.nodes.push(Node::Join(vec![1])),
+                1 => body.steps.push(Step::Invoke(0, vec![1], 0)),
+                2 => body.exits.push(1),
+                3 => body.closures.push(Closure {
+                    value: 0,
+                    body: 0,
+                    captures: vec![1],
+                }),
+                4 => body.steps.push(Step::Write(1, Role::Any, 0, None)),
+                _ => unreachable!(),
+            }
+            assert!(body.private_slots(true)[1].is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn allocation_subscription_requires_exclusive_occurrences() {
+    let mut body = Program {
+        nodes: vec![Node::Call(0, vec![]), Node::Call(0, vec![])],
+        steps: vec![Step::Eval(0), Step::Eval(1)],
+        ..Default::default()
+    };
+    assert!(!body.exclusive_steps(&[0, 1]));
+    body.steps[1] = Step::Eval(0);
+    assert!(!body.exclusive_steps(&[0, 1]));
+    body.steps = vec![
+        Step::Control(Boundary::Fork),
+        Step::Eval(0),
+        Step::Control(Boundary::Arm),
+        Step::Eval(1),
+        Step::Control(Boundary::Join),
+    ];
+    assert!(body.exclusive_steps(&[1, 3]));
+    body.steps = vec![
+        Step::Control(Boundary::While),
+        Step::Eval(0),
+        Step::Control(Boundary::Done),
+    ];
+    assert!(!body.exclusive_steps(&[1]));
+}
+
+#[cfg(test)]
+#[test]
+fn outer_allocation_proof_preserves_borrowed_children_and_unknowns() {
+    let frames = [
+        FrameEffects {
+            outer_fresh: true,
+            ..Default::default()
+        },
+        FrameEffects::default(),
+    ];
+    let nodes = vec![
+        Node::Parameter(0),
+        Node::Site(false, vec![(Role::Element, 0)]),
+        Node::Select(1, Role::Element),
+        Node::Call(0, vec![0]),
+        Node::Call(1, vec![0]),
+        Node::Join(vec![1, 3]),
+        Node::Join(vec![1, 0]),
+        Node::Join(vec![]),
+        Node::Join(vec![8]),
+        Node::Join(vec![1, 1]),
+        Node::Unknown,
+    ];
+    for (root, expected) in [
+        (0, false),
+        (1, true),
+        (2, false),
+        (3, true),
+        (4, false),
+        (5, true),
+        (6, false),
+        (7, false),
+        (8, false),
+        (9, true),
+        (10, false),
+    ] {
+        let body = Program {
+            nodes: nodes.clone(),
+            exits: vec![root],
+            ..Default::default()
+        };
+        assert_eq!(body.fresh_outer_result(&frames), expected, "root {root}");
+    }
+    assert!(!frames[0].contents);
+    assert!(frames[0].result.is_none());
+}
+
+#[cfg(test)]
+thread_local! {
+    static OUTER_PROOF_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[test]
+fn outer_allocation_proof_depth_and_fanout_share_completed_nodes() {
+    for depth in [4, 16, 64, 256] {
+        for width in [2, 8, 32] {
+            let mut body = Program {
+                nodes: vec![Node::Site(false, vec![])],
+                ..Default::default()
+            };
+            for level in 1..=depth {
+                body.nodes.push(Node::Join(vec![level - 1; width]));
+            }
+            body.exits = vec![depth];
+            OUTER_PROOF_STEPS.set(0);
+            assert!(body.fresh_outer_result(&[]));
+            let work = OUTER_PROOF_STEPS.get();
+            assert_eq!(work, depth * width + depth + 2);
+            println!(
+                "outer proof depth={depth} width={width} work={work} nodes={}",
+                body.nodes.len()
+            );
+            body.nodes[0] = Node::Parameter(0);
+            assert!(!body.fresh_outer_result(&[]));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn producer_identity_forwards_borrowed_children_only_when_unobserved() {
+    let role = Role::Field("row".into());
+    let leaf = Program {
+        nodes: vec![Node::Parameter(0), Node::Site(false, vec![])],
+        steps: vec![Step::Write(1, role.clone(), 0, None)],
+        exits: vec![1],
+        ..Default::default()
+    };
+    let arena = Arena::default();
+    let mut frame = leaf.frame_effects(&[], &Effect::default(), &arena);
+    frame.set_summary(
+        None,
+        0,
+        None,
+        &leaf,
+        Callees {
+            frames: &[],
+            programs: &[],
+            arena: &arena,
+        },
+    );
+    assert!(frame.confined && frame.outer_fresh && !frame.fresh);
+    let frames = [frame];
+    let programs = [leaf];
+    let callees = Callees {
+        frames: &frames,
+        programs: &programs,
+        arena: &arena,
+    };
+    for modification in 0..5 {
+        let mut parent = Program {
+            nodes: vec![
+                Node::Parameter(0),
+                Node::Call(0, vec![0]),
+                Node::Select(1, role.clone()),
+            ],
+            steps: vec![Step::Eval(1)],
+            exits: vec![1],
+            ..Default::default()
+        };
+        match modification {
+            0 => (),
+            1 => parent.steps.push(Step::Write(1, role.clone(), 0, None)),
+            2 => parent.steps.push(Step::Write(2, Role::Element, 0, None)),
+            3 => parent
+                .steps
+                .insert(0, Step::Write(2, Role::Element, 0, None)),
+            4 => parent.steps.push(Step::Write(0, Role::Element, 1, None)),
+            _ => unreachable!(),
+        }
+        let mut frame = parent.frame_effects(&frames, &Effect::default(), &arena);
+        frame.set_summary(None, 0, None, &parent, callees);
+        assert_eq!(
+            frame.producer,
+            (modification == 0).then_some((0, vec![Some(0)])),
+            "modification {modification}"
+        );
+    }
+}
+
+impl Program {
+    fn obligation_free(&self, panic_only: &HashSet<Id>, child: impl Fn(Id) -> bool) -> bool {
+        let mut targets = HashSet::new();
+        for closure in &self.closures {
+            #[cfg(test)]
+            LAMBDA_DEMAND_WORK.set(LAMBDA_DEMAND_WORK.get() + 1);
+            if !child(closure.body) {
+                return false;
+            }
+            targets.insert(closure.value);
+        }
+        let mut outputs = HashSet::new();
+        for step in &self.steps {
+            #[cfg(test)]
+            LAMBDA_DEMAND_WORK.set(LAMBDA_DEMAND_WORK.get() + 1);
+            if let Step::Invoke(target, _, output) = step {
+                if !targets.contains(target) {
+                    return false;
+                }
+                outputs.insert(*output);
+            }
+        }
+        self.alternatives.is_empty()
+            && self.nodes.iter().all(|node| {
+                #[cfg(test)]
+                LAMBDA_DEMAND_WORK.set(LAMBDA_DEMAND_WORK.get() + 1);
+                matches!(
+                    node,
+                    Node::Plain
+                        | Node::Diverge
+                        | Node::Parameter(_)
+                        | Node::Site(..)
+                        | Node::Select(..)
+                        | Node::Join(_)
+                )
+            })
+            && self.steps.iter().all(|step| {
+                #[cfg(test)]
+                LAMBDA_DEMAND_WORK.set(LAMBDA_DEMAND_WORK.get() + 1);
+                match step {
+                    Step::Eval(_) | Step::Exit(_) | Step::Invoke(..) => true,
+                    Step::CallEdge(id) => panic_only.contains(id) || outputs.contains(id),
+                    Step::Control(
+                        Boundary::Enter
+                        | Boundary::Leave
+                        | Boundary::Fork
+                        | Boundary::Arm
+                        | Boundary::Join
+                        | Boundary::Panic,
+                    ) => true,
+                    _ => false,
+                }
+            })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn closure_capability_demand_rejects_hidden_effects() {
+    let base = Program {
+        nodes: vec![
+            Node::Parameter(0),
+            Node::Site(false, vec![(Role::Element, 0)]),
+            Node::Select(1, Role::Element),
+        ],
+        steps: vec![Step::Eval(2)],
+        exits: vec![2],
+        ..Default::default()
+    };
+    assert!(base.obligation_free(&HashSet::new(), |_| false));
+    for node in [Node::Unknown, Node::External, Node::Call(0, vec![0])] {
+        let mut body = base.clone();
+        body.nodes.push(node);
+        assert!(!body.obligation_free(&HashSet::new(), |_| false));
+    }
+    for step in [
+        Step::Write(0, Role::Element, 1, None),
+        Step::Writable(0),
+        Step::Invoke(0, vec![1], 2),
+        Step::CallEdge(1),
+        Step::Control(Boundary::RegisterRecovery),
+    ] {
+        let mut body = base.clone();
+        body.steps.push(step);
+        assert!(!body.obligation_free(&HashSet::new(), |_| false));
+    }
+    let mut packaging = base;
+    packaging.steps.push(Step::CallEdge(1));
+    assert!(packaging.obligation_free(&HashSet::from([1]), |_| false));
+}
+
+#[cfg(test)]
+#[test]
+fn closure_capability_demand_depth_and_fanout_share_child_proofs() {
+    for depth in [4, 16, 64, 256] {
+        for width in [2, 8, 32] {
+            let mut proofs = vec![true];
+            LAMBDA_DEMAND_WORK.set(0);
+            for level in 0..depth {
+                let body = Program {
+                    nodes: vec![Node::Plain; 2 * width],
+                    closures: (0..width)
+                        .map(|value| Closure {
+                            value,
+                            body: level,
+                            captures: vec![],
+                        })
+                        .collect(),
+                    steps: (0..width)
+                        .flat_map(|value| {
+                            [
+                                Step::CallEdge(width + value),
+                                Step::Invoke(value, vec![], width + value),
+                            ]
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                let result = body.obligation_free(&HashSet::new(), |child| {
+                    proofs.get(child).copied().unwrap_or(false)
+                });
+                assert!(result);
+                proofs.push(result);
+            }
+            assert_eq!(LAMBDA_DEMAND_WORK.get(), 7 * depth * width);
+            let missing = Program {
+                nodes: vec![Node::Plain],
+                closures: vec![Closure {
+                    value: 0,
+                    body: proofs.len(),
+                    captures: vec![],
+                }],
+                ..Default::default()
+            };
+            assert!(!missing.obligation_free(&HashSet::new(), |child| {
+                proofs.get(child).copied().unwrap_or(false)
+            }));
+        }
+    }
+}
+
+impl Program {
+    // Calls and exact invocation outputs are covered by the shared proof
+    // dependency graph; mutation and unknown source operations seed failure.
+    // Named bodies may retain unused arena sentinels. Only values in the
+    // executable operand closure can make this proof incomplete.
+    fn known_obligation_inputs(&self) -> bool {
+        let mut pending = self.exits.clone();
+        for step in &self.steps {
+            step.inputs(&mut pending);
+            match step {
+                Step::CallEdge(id) | Step::Invoke(_, _, id) => pending.push(*id),
+                _ => {}
+            }
+        }
+        for closure in &self.closures {
+            pending.push(closure.value);
+            pending.extend(&closure.captures);
+        }
+        let mut visited = vec![false; self.nodes.len()];
+        while let Some(id) = pending.pop() {
+            let Some(seen) = visited.get_mut(id) else {
+                return false;
+            };
+            if std::mem::replace(seen, true) {
+                continue;
+            }
+            let node = &self.nodes[id];
+            if matches!(node, Node::Unknown | Node::External) {
+                return false;
+            }
+            node.each(|child| pending.push(child));
+        }
+        true
+    }
+
+    fn obligation_seed(&self, panic_only: &HashSet<Id>, lexical: bool) -> bool {
+        let invokes: HashSet<_> = self
+            .steps
+            .iter()
+            .filter_map(|step| {
+                if let Step::Invoke(_, _, output) = step {
+                    Some(*output)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.known_obligation_inputs()
+            && self.steps.iter().all(|step| match step {
+                Step::Eval(_) | Step::Exit(_) => true,
+                Step::Invoke(..) => lexical,
+                Step::CallEdge(id) => {
+                    panic_only.contains(id)
+                        || invokes.contains(id)
+                        || matches!(self.nodes.get(*id), Some(Node::Call(..)))
+                }
+                Step::Control(
+                    Boundary::Enter
+                    | Boundary::Leave
+                    | Boundary::Fork
+                    | Boundary::Arm
+                    | Boundary::Join
+                    | Boundary::Panic,
+                ) => true,
+                _ => false,
+            })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn callable_carriers_preserve_provenance_and_scale_across_dimensions() {
+    for depth in [1, 4, 16] {
+        for width in [1, 4, 8] {
+            for targets in [1, 4, 8] {
+                for unknown in [false, true] {
+                    let mut bodies = Vec::<Program>::new();
+                    let mut marks = Vec::new();
+                    let mut leaf = Program::default();
+                    for target in 0..targets {
+                        leaf.nodes
+                            .push(Node::Named(Span::new(target, target + 1, 1, 1)));
+                    }
+                    let missing = leaf.nodes.len();
+                    leaf.nodes.push(Node::Unknown);
+                    let mut exits = Vec::new();
+                    for _ in 0..width {
+                        let id = leaf.nodes.len();
+                        let mut slots: Vec<_> = (0..targets)
+                            .map(|target| (Role::Payload("Packet".into(), 0), target))
+                            .collect();
+                        slots.push((Role::Payload("Packet".into(), 1), missing));
+                        if unknown {
+                            slots.push((Role::Payload("Packet".into(), 0), missing));
+                        }
+                        leaf.nodes.push(Node::Site(false, slots));
+                        marks.push((0, id));
+                        exits.push(id);
+                    }
+                    leaf.exits = exits;
+                    bodies.push(leaf);
+                    for level in 0..depth {
+                        let mut layer = Program {
+                            nodes: vec![Node::Call(level, vec![])],
+                            ..Default::default()
+                        };
+                        for _ in 0..width {
+                            let id = layer.nodes.len();
+                            layer.nodes.push(Node::Site(
+                                false,
+                                vec![(Role::Payload("Layer".into(), 0), 0)],
+                            ));
+                            marks.push((bodies.len(), id));
+                            layer.exits.push(id);
+                        }
+                        bodies.push(layer);
+                    }
+                    let query = bodies.len();
+                    let mut consumer = Program {
+                        nodes: vec![Node::Call(query - 1, vec![])],
+                        ..Default::default()
+                    };
+                    for id in 0..depth {
+                        consumer
+                            .nodes
+                            .push(Node::Select(id, Role::Payload("Layer".into(), 0)));
+                    }
+                    consumer
+                        .nodes
+                        .push(Node::Select(depth, Role::Payload("Packet".into(), 0)));
+                    bodies.push(consumer);
+                    let target_start = bodies.len();
+                    bodies.extend((0..targets).map(|_| Program::default()));
+                    let named: HashMap<_, _> = (0..targets)
+                        .map(|target| (Span::new(target, target + 1, 1, 1), target_start + target))
+                        .collect();
+                    let mut size = bodies.len();
+                    let offsets: Vec<_> = bodies
+                        .iter()
+                        .map(|body| {
+                            let offset = size;
+                            size += body.nodes.len();
+                            offset
+                        })
+                        .collect();
+                    let carriers: HashSet<_> =
+                        marks.iter().map(|&(body, id)| offsets[body] + id).collect();
+                    CALLABLE_FLOW_FACTS.set(0);
+                    CALLABLE_FLOW_EDGES.set(0);
+                    let facts = CallableFlow::build(
+                        &bodies.iter().collect::<Vec<_>>(),
+                        &offsets,
+                        size,
+                        &named,
+                        &HashMap::new(),
+                        &carriers,
+                    );
+                    let mut expected: HashSet<_> = (target_start..target_start + targets).collect();
+                    if unknown {
+                        expected.insert(bodies.len());
+                    }
+                    assert_eq!(facts[offsets[query] + depth + 1], expected);
+                    let input = (depth + 1) * (width + 1) * (targets + 1);
+                    assert!(CALLABLE_FLOW_FACTS.get() <= 32 * input);
+                    assert!(CALLABLE_FLOW_EDGES.get() <= 16 * input);
+                    assert!(CALLABLE_FLOW_STATE.get() <= 64 * input);
+                    let unmarked = CallableFlow::build(
+                        &bodies.iter().collect::<Vec<_>>(),
+                        &offsets,
+                        size,
+                        &named,
+                        &HashMap::new(),
+                        &HashSet::new(),
+                    );
+                    assert_eq!(
+                        unmarked[offsets[query] + depth + 1],
+                        HashSet::from([bodies.len()])
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn obligation_inputs_ignore_unreachable_slots_but_preserve_unknowns() {
+    let base = Program {
+        nodes: vec![
+            Node::Unknown,
+            Node::External,
+            Node::Parameter(0),
+            Node::Join(vec![3, 0]),
+        ],
+        exits: vec![2],
+        ..Default::default()
+    };
+    assert!(base.known_obligation_inputs());
+    for id in [0, 1, 3, 99] {
+        let mut body = base.clone();
+        body.exits.push(id);
+        assert!(!body.known_obligation_inputs());
+        body.exits.pop();
+        body.steps.push(Step::Invoke(2, vec![], id));
+        assert!(!body.known_obligation_inputs());
+        body.steps.clear();
+        body.closures.push(Closure {
+            value: 2,
+            body: 0,
+            captures: vec![id],
+        });
+        assert!(!body.known_obligation_inputs());
+    }
+    for node in [
+        Node::Select(0, Role::Element),
+        Node::Site(false, vec![(Role::Element, 1)]),
+        Node::Call(0, vec![0]),
+    ] {
+        let mut body = base.clone();
+        body.nodes.push(node);
+        body.exits = vec![4];
+        assert!(!body.known_obligation_inputs());
+    }
+}
+
+fn publish_closure_verdicts(
+    effects: &mut [Effect],
+    closure_proofs: &[ClosureProof],
+    closure_occurrences: Vec<HashMap<Span, usize>>,
+    call_proof: &CallProof,
+    complete: &[bool],
+    missing: &[usize],
+    n: usize,
+) {
+    let mut verdicts = HashMap::<(usize, Span), (bool, bool, usize)>::new();
+    let mut demand_verdicts = vec![false; closure_proofs.len()];
+    for (id, proof) in closure_proofs.iter().enumerate() {
+        let verdict = call_proof.good[n + id] && complete[proof.owner] && missing[proof.owner] == 0;
+        demand_verdicts[id] = verdict
+            && (proof.obligation_free || call_proof.obligation_free[n + id])
+            && proof.children.iter().all(|child| {
+                child
+                    .checked_sub(n)
+                    .is_some_and(|child| child < id && demand_verdicts[child])
+            });
+        for &span in &proof.spans {
+            let entry = verdicts
+                .entry((proof.owner, span))
+                .or_insert((true, true, 0));
+            entry.0 &= verdict;
+            entry.1 &= demand_verdicts[id];
+            entry.2 += 1;
+        }
+    }
+    for (owner, occurrences) in closure_occurrences.into_iter().enumerate() {
+        for (span, count) in occurrences {
+            let verdict = verdicts
+                .get(&(owner, span))
+                .is_some_and(|&(good, _, found)| good && found == count);
+            effects[owner].non_rebinding_closures.push((span, verdict));
+            let empty = verdicts
+                .get(&(owner, span))
+                .is_some_and(|&(_, empty, found)| empty && found == count);
+            effects[owner].obligation_free_closures.push((span, empty));
+        }
+    }
+    for effect in effects.iter_mut() {
+        effect.non_rebinding_closures.sort_by_key(|&(span, _)| span);
+        effect
+            .obligation_free_closures
+            .sort_by_key(|&(span, _)| span);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn independent_callable_exports_require_complete_body_dependencies() {
+    for mode in 0..13 {
+        let proof = Proofs::new(1, HashMap::new());
+        let programs = [Program::default()];
+        let mut body = Program {
+            nodes: vec![Node::Plain],
+            ..Default::default()
+        };
+        match mode {
+            0 => {}
+            1 => body.nodes[0] = Node::Unknown,
+            2 => body.steps.push(Step::Writable(0)),
+            3 => body.steps.push(Step::CallEdge(0)),
+            4 => body.nodes[0] = Node::Call(0, vec![]),
+            5 => body.steps.push(Step::Write(0, Role::cell(), 0, None)),
+            6 => {}
+            7..=12 => {
+                body.nodes
+                    .push(Node::Site(mode == 11, vec![(Role::cell(), 0)]));
+                body.steps.push(Step::Write(1, Role::cell(), 0, None));
+                match mode {
+                    8 => body.nodes.push(Node::Call(0, vec![1])),
+                    9 => body.closures.push(Closure {
+                        value: 0,
+                        body: 0,
+                        captures: vec![1],
+                    }),
+                    10 => body.exits.push(1),
+                    12 => body.steps.push(Step::Write(1, Role::Any, 0, None)),
+                    _ => {}
+                }
+            }
+            _ => unreachable!(),
+        }
+        let metadata = [ClosureProof {
+            owner: 0,
+            spans: vec![],
+            arity: 0,
+            references: HashSet::new(),
+            panic_only: HashSet::new(),
+            obligation_free: false,
+            source_safe: mode != 6,
+            immutable_carriers: HashSet::new(),
+            children: vec![],
+        }];
+        let mut complete = [false];
+        let result = proof.non_rebinding_calls(
+            &programs,
+            &[body],
+            &metadata,
+            &HashMap::new(),
+            &mut complete,
+        );
+        assert_eq!(result.independent[1], matches!(mode, 0 | 7), "mode={mode}");
+        assert!(!result.good[1]);
+    }
+    let proof = Proofs::new(1, HashMap::new());
+    let programs = [Program::default()];
+    let extra = [Program {
+        nodes: vec![Node::Call(0, vec![])],
+        ..Default::default()
+    }];
+    let metadata = [ClosureProof {
+        owner: 0,
+        spans: vec![],
+        arity: 0,
+        references: HashSet::new(),
+        panic_only: HashSet::new(),
+        obligation_free: false,
+        source_safe: true,
+        immutable_carriers: HashSet::new(),
+        children: vec![],
+    }];
+    let mut complete = [true];
+    let mut result =
+        proof.non_rebinding_calls(&programs, &extra, &metadata, &HashMap::new(), &mut complete);
+    assert!(result.independent[1]);
+    result.propagate(VecDeque::from([0]));
+    assert!(!result.independent[1]);
 }

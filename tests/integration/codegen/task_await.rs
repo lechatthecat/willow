@@ -57,7 +57,7 @@ fn main() {
 fn coop_spawn_03_channel_producer_consumer() {
     let (out, ok) = compile_and_run(
         r#"
-fn producer(ch: Channel<i64>) {
+fn producer(ch: &mut Channel<i64>) {
     ch.send(1);
     ch.send(2);
     ch.send(3);
@@ -65,7 +65,7 @@ fn producer(ch: Channel<i64>) {
 }
 fn main() {
     let ch = Channel<i64>::new();
-    let h = spawn producer(ch);
+    let h = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     println(ch.recv());
     println(ch.recv());
     println(ch.recv());

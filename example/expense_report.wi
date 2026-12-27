@@ -8,19 +8,23 @@ import std::env;
 
 fn report(input: String, output: String) -> Result<i64, String> {
     let source = fs::read_to_string(input).map_err(|e| "cannot read input")?;
-    let cleaned = seq::map(lines(source), |line| line.trim());
-    let records = seq::filter(cleaned, |line| line != "" && !line.starts_with("#"));
+    let mut clean: fn(String) -> String = |line: String| line.trim();
+    let cleaned = seq::map(lines(source), &mut clean);
+    let mut keep: fn(String) -> bool = |line: String| line != "" && !line.starts_with("#");
+    let records = seq::filter(cleaned, &mut keep);
     // Keep parsing failures as Results; never silently drop malformed data.
-    let parsed = seq::map(records, |line| i64::parse(line));
+    let mut parse: fn(String) -> Result<i64, ParseIntError> = |line: String| i64::parse(line);
+    let parsed = seq::map(records, &mut parse);
     let initial: Result<i64, String> = Ok(0);
-    let total = seq::fold(parsed, initial, |sum: Result<i64, String>, amount| -> Result<i64, String> {
+    let mut sum: fn(Result<i64, String>, Result<i64, ParseIntError>) -> Result<i64, String> = |sum: Result<i64, String>, amount: Result<i64, ParseIntError>| -> Result<i64, String> {
         let current = sum?;
         let value = amount.map_err(|e| "invalid integer")?;
         match current.checked_add(value) {
             Some(next) => return Ok(next),
             None => return Err("total overflow"),
         }
-    })?;
+    };
+    let total = seq::fold(parsed, initial, &mut sum)?;
     let out = new StringBuilder();
     out.append_line("Expense report");
     out.append("count="); out.append_i64(records.len()); out.append_line("");

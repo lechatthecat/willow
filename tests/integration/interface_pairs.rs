@@ -162,7 +162,7 @@ perspective!(
 
 perspective!(
     iface_pair_23_async_channel_blocked_send,
-    r#"fn send(ch: Channel<Value>) { let v: Value = new Number(109); ch.send(v); } fn main() { let ch: Channel<Value> = Channel::with_capacity(1); let first: Value = new Number(107); ch.send(first); let task = spawn send(ch); sleep(1); gc_collect(); println(ch.recv().get()); task.join(); println(ch.recv().get()); }"#,
+    r#"fn send(ch: &mut Channel<Value>) { let v: Value = new Number(109); ch.send(v); } fn main() { let ch: Channel<Value> = Channel::with_capacity(1); let first: Value = new Number(107); ch.send(first); let task = (match ch { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; send(&mut local_channel0) })() }); sleep(1); gc_collect(); println(ch.recv().get()); task.join(); println(ch.recv().get()); }"#,
     "107\n109\n"
 );
 

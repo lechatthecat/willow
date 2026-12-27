@@ -7,7 +7,7 @@ class Counter {
     pub fn len(self) -> i64 { return self.value + 1; }
 }
 
-fn round_trip(channel: Channel<i64>, counter: Counter) -> i64 {
+fn round_trip(channel: &mut Channel<i64>, counter: Counter) -> i64 {
     channel.send(counter.send(2));
     return channel.recv() + counter.recv() + counter.len();
 }
@@ -25,6 +25,6 @@ fn main() {
     println(entries.len().to_string());
     println("abc".find("b").unwrap_or(-1).to_string());
     let channel = Channel<i64>::with_capacity(1);
-    let task = spawn round_trip(channel, new Counter(5));
+    let task = spawn (|counter: Counter| { let mut handle=channel; round_trip(&mut handle, counter) })(new Counter(5));
     println(task.join());
 }

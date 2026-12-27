@@ -8,7 +8,7 @@ fn queue_of(capacity: i64) -> Channel<String> {
     return Channel<String>::with_capacity(capacity);
 }
 
-fn drain(ch: Channel<String>, done: Channel<i64>) {
+fn drain(ch: &mut Channel<String>, done: &mut Channel<i64>) {
     let mut n = 0;
     while n < 3 {
         // Slow consumer: the producer parks on the full buffer every time.
@@ -31,7 +31,7 @@ fn main() {
     // the caller and drives the scheduler with a freshly built string in flight.
     let ch = queue_of(1);
     let done = Channel<i64>::with_capacity(1);
-    spawn drain(ch, done);
+    spawn (|| { let mut local = ch; let mut completion = done; drain(&mut local, &mut completion); })();
 
     let mut i = 0;
     while i < 3 {

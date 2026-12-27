@@ -37,11 +37,9 @@ fn analyze(source: &str) -> Analysis {
     result
 }
 
-const WORKER: &str =
-    "fn waiter(inbox: Channel<Task<void>>) { let task = inbox.recv(); task.join(); }";
 fn self_wait(suffix: &str) -> String {
     format!(
-        "{WORKER} fn main() {{ let ch = Channel<Task<void>>::new(); let t = spawn waiter(ch); ch.send(t); {suffix} }}"
+        "fn main() {{ let ch = Channel<Task<void>>::new(); let t = spawn (|| {{ let task = ch.recv(); task.join(); }})(); ch.send(t); {suffix} }}"
     )
 }
 
@@ -88,24 +86,24 @@ case!(self_await, self_wait("t.join();"), 1);
 case!(self_result_await, self_wait("t.join_result();"), 1);
 case!(
     worker_result_view,
-    "fn waiter(ch: Channel<Task<void>>) { let t = ch.recv(); let view = t; view.join_result(); } fn main() { let c = Channel<Task<void>>::new(); let t = spawn waiter(c); c.send(t); t.join(); }",
+    "fn main() { let c = Channel<Task<void>>::new(); let t = spawn (|| { let t = c.recv(); let view = t; view.join_result(); })(); c.send(t); t.join(); }",
     1
 );
 case!(
     cyclic_await,
     format!(
-        "{WORKER} fn main() {{ let a = Channel<Task<void>>::new(); let b = Channel<Task<void>>::new(); let x = spawn waiter(a); let y = spawn waiter(b); a.send(y); b.send(x); x.join(); }}"
+        "fn main() {{ let a = Channel<Task<void>>::new(); let b = Channel<Task<void>>::new(); let x = spawn (|| {{ let task = a.recv(); task.join(); }})(); let y = spawn (|| {{ let task = b.recv(); task.join(); }})(); a.send(y); b.send(x); x.join(); }}"
     ),
     1
 );
 case!(
     awaited_worker_without_sender,
-    "fn worker(ch: Channel<i64>) { ch.recv(); } fn main() { let ch = Channel<i64>::new(); let t = spawn worker(ch); t.join(); }",
+    "fn main() { let ch = Channel<i64>::new(); let t = spawn (|| { ch.recv(); })(); t.join(); }",
     1
 );
 case!(
     sender_in_other_task,
-    "fn producer(ch: Channel<i64>) { ch.send(1); } fn main() { let ch = Channel<i64>::new(); let p = spawn producer(ch); println(ch.recv()); p.join(); }",
+    "fn main() { let ch = Channel<i64>::new(); let p = spawn (|| { ch.send(1); })(); println(ch.recv()); p.join(); }",
     0
 );
 case!(
@@ -130,7 +128,7 @@ case!(
 );
 case!(
     close_in_other_task,
-    "fn closer(ch: Channel<i64>) { ch.close(); } fn main() { let ch = Channel<i64>::new(); let t = spawn closer(ch); ch.recv_opt(); t.join(); }",
+    "fn main() { let ch = Channel<i64>::new(); let t = spawn (|| { ch.close(); })(); ch.recv_opt(); t.join(); }",
     0
 );
 case!(
@@ -152,12 +150,12 @@ case!(cancelled_task, self_wait("t.cancel(); t.join_result();"), 0);
 case!(detached_cycle, self_wait(""), 0);
 case!(
     unknown_parameter,
-    "fn receive(ch: Channel<i64>) { ch.recv(); } fn main() {}",
+    "fn receive(ch: &mut Channel<i64>) { ch.recv(); } fn main() {}",
     0
 );
 case!(
     escaped_to_function,
-    "fn consume(ch: Channel<i64>) { ch.send(1); } fn main() { let ch = Channel<i64>::new(); consume(ch); ch.recv(); }",
+    "fn consume(ch: &mut Channel<i64>) { ch.send(1); } fn main() { let mut ch = Channel<i64>::new(); consume(&mut ch); ch.recv(); }",
     0
 );
 case!(
@@ -167,7 +165,7 @@ case!(
 );
 case!(
     function_value,
-    "fn produce(ch: Channel<i64>) { ch.send(1); } fn main() { let ch = Channel<i64>::new(); let f = produce; f(ch); ch.recv(); }",
+    "fn produce(ch: &mut Channel<i64>) { ch.send(1); } fn main() { let mut ch = Channel<i64>::new(); let mut f = produce; f(&mut ch); ch.recv(); }",
     0
 );
 case!(
@@ -209,10 +207,10 @@ case!(
 #[test]
 fn linear_operation_counts_for_channels_tasks_and_wait_edges() {
     for n in [8, 32, 128, 512] {
-        let mut source = format!("{WORKER} fn main() {{");
+        let mut source = "fn main() {".to_owned();
         for i in 0..n {
             source.push_str(&format!(
-                "let c{i} = Channel<Task<void>>::new(); let t{i} = spawn waiter(c{i});"
+                "let c{i} = Channel<Task<void>>::new(); let t{i} = spawn (|| {{ let task = c{i}.recv(); task.join(); }})();"
             ));
         }
         for i in 0..n {
@@ -233,13 +231,13 @@ fn linear_operation_counts_for_channels_tasks_and_wait_edges() {
 #[test]
 fn repeated_calls_do_not_repeat_scalar_body_walks() {
     for n in [8, 32, 128] {
-        let mut source = "fn leaf(ch: Channel<i64>) {".to_owned();
+        let mut source = "fn main() { let ch=Channel<i64>::new(); let leaf=|| {".to_owned();
         for i in 0..n {
             source.push_str(&format!("let x{i} = 1;"));
         }
-        source.push_str("ch.send(1); } fn main() { let ch = Channel<i64>::new();");
+        source.push_str("ch.send(1); }; ");
         for i in 0..n {
-            source.push_str(&format!("let t{i} = spawn leaf(ch);"));
+            source.push_str(&format!("let t{i} = spawn leaf();"));
         }
         source.push_str("ch.recv(); }");
         let result = analyze(&source);
@@ -257,7 +255,7 @@ case!(
 );
 case!(
     bounded_send_before_cycle,
-    "fn waiter(ch: Channel<Task<void>>) { let t = ch.recv(); t.join(); } fn main() { let c = Channel<Task<void>>::with_capacity(1); let t = spawn waiter(c); c.send(t); t.join(); }",
+    "fn main() { let c = Channel<Task<void>>::with_capacity(1); let t = spawn (|| { let t = c.recv(); t.join(); })(); c.send(t); t.join(); }",
     0
 );
 
@@ -306,7 +304,7 @@ case!(
 );
 case!(
     worker_timeout_breaks_cycle,
-    "fn waiter(ch: Channel<Task<void>>) { let t = ch.recv(); select { let v = t.join() => {} sleep(1) => {} } } fn main() { let c = Channel<Task<void>>::new(); let t = spawn waiter(c); c.send(t); t.join(); }",
+    "fn main() { let c = Channel<Task<void>>::new(); let t = spawn (|| { let t = c.recv(); select { let v = t.join() => {} sleep(1) => {} } })(); c.send(t); t.join(); }",
     0
 );
 
@@ -340,7 +338,7 @@ case!(
 );
 case!(
     peer_close_may_prevent_later_wait,
-    "fn closer(ch: Channel<i64>) { ch.close(); } fn main() { let closed = Channel<i64>::new(); let _t = spawn closer(closed); closed.send(1); let empty = Channel<i64>::new(); empty.recv(); }",
+    "fn main() { let closed = Channel<i64>::new(); let _t = spawn (|| { closed.close(); })(); closed.send(1); let empty = Channel<i64>::new(); empty.recv(); }",
     0
 );
 case!(
@@ -376,7 +374,7 @@ case!(
 );
 case!(
     sync_return_receive,
-    "fn receive(ch: Channel<i64>) -> i64 { return ch.recv(); } fn main() { let ch = Channel<i64>::new(); println(receive(ch)); }",
+    "fn receive(ch: &mut Channel<i64>) -> i64 { return ch.recv(); } fn main() { let mut ch = Channel<i64>::new(); println(receive(&mut ch)); }",
     1
 );
 
@@ -410,11 +408,11 @@ fn imported_main_is_not_a_process_root() {
 fn repeated_send_summaries_saturate_before_instantiation() {
     for tasks in [8, 32, 128] {
         for sends in [8, 32, 128] {
-            let mut source = "fn producer(ch: Channel<i64>) {".to_owned();
+            let mut source = "fn main() { let ch=Channel<i64>::new(); let producer=|| {".to_owned();
             source.push_str(&"ch.send(1);".repeat(sends));
-            source.push_str("} fn main() { let ch = Channel<i64>::new();");
+            source.push_str("}; ");
             for i in 0..tasks {
-                source.push_str(&format!("let t{i} = spawn producer(ch);"));
+                source.push_str(&format!("let t{i} = spawn producer();"));
             }
             source.push_str("ch.recv(); }");
             let result = analyze(&source);
@@ -458,7 +456,7 @@ fn resolved_output_preserves_wait_arguments_and_shadowing() {
     }
     for name in ["print", "println"] {
         let source = format!(
-            "fn {name}(ch: Channel<i64>) {{ ch.send(1); }} fn main() {{ let ch = Channel<i64>::new(); {name}(ch); ch.recv(); }}"
+            "fn {name}(ch: &mut Channel<i64>) {{ ch.send(1); }} fn main() {{ let mut ch = Channel<i64>::new(); {name}(&mut ch); ch.recv(); }}"
         );
         let result = analyze(&source);
         assert!(result.diagnostics.is_empty(), "{source}");
@@ -467,13 +465,13 @@ fn resolved_output_preserves_wait_arguments_and_shadowing() {
             "the shadowing function must execute"
         );
         let source = format!(
-            "fn producer(ch: Channel<i64>) {{ ch.send(1); }} fn main() {{ let ch = Channel<i64>::new(); let {name} = producer; {name}(ch); ch.recv(); }}"
+            "fn producer(ch: &mut Channel<i64>) {{ ch.send(1); }} fn main() {{ let mut ch = Channel<i64>::new(); let mut {name} = producer; {name}(&mut ch); ch.recv(); }}"
         );
         assert!(analyze(&source).diagnostics.is_empty(), "{source}");
     }
-    let source = "import std::io::println as line; fn producer(ch: Channel<i64>) { ch.send(1); } fn main() { let ch = Channel<i64>::new(); let line = producer; line(ch); ch.recv(); }";
+    let source = "import std::io::println as line; fn producer(ch: &mut Channel<i64>) { ch.send(1); } fn main() { let mut ch = Channel<i64>::new(); let mut line = producer; line(&mut ch); ch.recv(); }";
     assert!(analyze(source).diagnostics.is_empty());
-    let source = "import std::io::println as line; fn receive(ch: Channel<i64>) -> i64 { ch.recv() } fn main() { let ch = Channel<i64>::new(); line(receive(ch)); }";
+    let source = "import std::io::println as line; fn receive(ch: &mut Channel<i64>) -> i64 { ch.recv() } fn main() { let mut ch = Channel<i64>::new(); line(receive(&mut ch)); }";
     assert_eq!(analyze(source).diagnostics.len(), 1);
 }
 
@@ -496,4 +494,251 @@ fn resolved_output_summary_work_is_linear() {
             result.counts
         );
     }
+}
+
+#[test]
+fn lexical_task_bindings_preserve_wait_cycles_and_unknown_controls() {
+    for task in [
+        "spawn (|| { let value=c.recv(); value.join(); })()",
+        "spawn work()",
+        "spawn (match work { selected => selected })()",
+    ] {
+        let declaration = if task.contains("work") {
+            "let work=|| { let value=c.recv(); value.join(); };"
+        } else {
+            ""
+        };
+        for (suffix, expected) in [("task.join();", 1), ("c.close();task.join();", 0), ("", 0)] {
+            let source = format!(
+                "fn main() {{ let c=Channel<Task<void>>::new(); {declaration} let task={task};c.send(task);{suffix} }}"
+            );
+            assert_eq!(analyze(&source).diagnostics.len(), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn lexical_wait_capture_depth_and_fanout_are_independent() {
+    for depth in [1, 8, 32, 128] {
+        let mut body = "c.recv();".to_owned();
+        for _ in 1..depth {
+            body = format!("let unused=||{{{body}}};c.recv();");
+        }
+        let source = format!(
+            "fn main(){{let c=Channel<i64>::new();let task=spawn (||{{{body}}})();task.join();}}"
+        );
+        let result = analyze(&source);
+        assert_eq!(result.diagnostics.len(), 1);
+        assert_eq!(result.counts.capture_entries, depth);
+        assert_eq!(result.counts.waits, 2);
+        assert!(result.counts.summary_slots <= 4 * depth + 4);
+        println!("lexical depth={depth}: {:?}", result.counts);
+    }
+    for width in [1, 8, 32, 128] {
+        let declarations = (0..width)
+            .map(|i| format!("let c{i}=Channel<i64>::new();"))
+            .collect::<String>();
+        let body = (0..width)
+            .map(|i| format!("c{i}.recv();"))
+            .collect::<String>();
+        let source =
+            format!("fn main(){{{declarations}let task=spawn (||{{{body}}})();task.join();}}");
+        let result = analyze(&source);
+        assert_eq!(result.diagnostics.len(), 1);
+        assert_eq!(result.counts.capture_entries, width);
+        assert_eq!(result.counts.waits, width + 1);
+        assert!(result.counts.summary_slots <= 4 * width + 4);
+        println!("lexical width={width}: {:?}", result.counts);
+    }
+}
+
+#[test]
+fn lexical_wait_retained_edits_match_cold_diagnostics() {
+    fn typed(source: &str) -> (Program, TypeChecker) {
+        let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut checker = TypeChecker::new();
+        checker.check_program(&program);
+        assert!(
+            checker.errors.iter().all(|d| d.code == ErrorCode::E2607),
+            "{:?}",
+            checker.errors
+        );
+        (program, checker)
+    }
+    let source =
+        "fn main(){let c=Channel<i64>::new();let work=||{c.recv();};let t=spawn work();t.join();}";
+    let (program, checker) = typed(source);
+    let mut retained = check_retained(
+        &program,
+        &checker.expr_types,
+        &checker.static_call_classes,
+        &checker.builtin_calls,
+        &checker.analysis_calls,
+    )
+    .retained
+    .unwrap();
+    for source in [
+        format!("\n\n{source}"),
+        source.replace("let work=", "let ignored=||{c.close();};let work="),
+        source.replace("c.recv();", "c.close();c.recv();"),
+        source.replace(
+            "let work=||{c.recv();};let t=spawn work();",
+            "let t=spawn (||{c.recv();})();",
+        ),
+        source.to_owned(),
+    ] {
+        let (program, checker) = typed(&source);
+        let mut positions = HashMap::new();
+        for item in &program.items {
+            if let Item::Function(f) = item {
+                retained.reserve(&f.name);
+                if !source.starts_with('\n') {
+                    retained.update(
+                        f,
+                        &checker.expr_types,
+                        &checker.static_call_classes,
+                        &checker.builtin_calls,
+                        &checker.analysis_calls,
+                    );
+                }
+                positions.insert(FunctionId::free(&f.name), f.span);
+            }
+        }
+        let hot = retained
+            .diagnostic(|id| positions.get(&id).copied())
+            .unwrap();
+        let cold = check(
+            &program,
+            &checker.expr_types,
+            &checker.static_call_classes,
+            &checker.builtin_calls,
+            &checker.analysis_calls,
+        )
+        .diagnostics
+        .pop();
+        assert_eq!(format!("{hot:?}"), format!("{cold:?}"), "{source}");
+    }
+}
+
+#[test]
+fn lexical_wait_scope_and_reference_controls() {
+    for (source, expected) in [
+        (
+            "fn main(){let c=Channel<i64>::new();let other=Channel<i64>::new();other.send(1);match other{c=>c.recv()};let work=||{c.recv();};let t=spawn work();t.join();}",
+            1,
+        ),
+        (
+            "fn main(){let mut c=Channel<i64>::new();let work=||{c.recv();};let t=spawn work();t.join();}",
+            0,
+        ),
+        (
+            "fn main(){let c=Channel<i64>::new();let mut work=||{c.recv();};let t=spawn work();t.join();}",
+            0,
+        ),
+        (
+            "fn exchange(a:&mut Channel<i64>,b:&mut Channel<i64>){a.send(1);b.recv();}fn main(){let mut a=Channel<i64>::new();let mut b=a;exchange(&mut a,&mut b);}",
+            0,
+        ),
+        (
+            "fn exchange(a:&mut Channel<i64>,b:&mut Channel<i64>){a.send(1);b.recv();}fn main(){let mut a=Channel<i64>::new();let mut b=Channel<i64>::new();exchange(&mut a,&mut b);}",
+            1,
+        ),
+        (
+            "fn replace(a:&mut Channel<i64>){a=Channel<i64>::new();a.recv();}fn main(){let mut a=Channel<i64>::new();replace(&mut a);}",
+            0,
+        ),
+    ] {
+        assert_eq!(analyze(source).diagnostics.len(), expected, "{source}");
+    }
+}
+
+#[test]
+fn lexical_wait_capture_forwarding_product_is_explicit() {
+    for depth in [1, 8, 32] {
+        for width in [1, 8, 32] {
+            let declarations = (0..width)
+                .map(|i| format!("let c{i}=Channel<i64>::new();"))
+                .collect::<String>();
+            let reads = (0..width)
+                .map(|i| format!("c{i}.recv();"))
+                .collect::<String>();
+            let mut body = reads.clone();
+            for _ in 1..depth {
+                body = format!("let unused=||{{{body}}};{reads}");
+            }
+            let source =
+                format!("fn main(){{{declarations}let task=spawn (||{{{body}}})();task.join();}}");
+            let result = analyze(&source);
+            assert_eq!(result.diagnostics.len(), 1);
+            assert_eq!(result.counts.capture_entries, depth * width);
+            assert_eq!(result.counts.waits, width + 1);
+            assert!(result.counts.summary_slots <= 4 * depth * width + 4);
+            println!("lexical depth={depth} width={width}: {:?}", result.counts);
+        }
+    }
+}
+
+#[test]
+fn lexical_wait_retained_local_dependencies_and_recycled_slots() {
+    let source =
+        "fn main(){let c=Channel<i64>::new();let work=||{c.recv();};let t=spawn work();t.join();}";
+    let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
+    assert!(errors.is_empty());
+    let mut checker = TypeChecker::new();
+    checker.check_program(&program);
+    let mut retained = check_retained(
+        &program,
+        &checker.expr_types,
+        &checker.static_call_classes,
+        &checker.builtin_calls,
+        &checker.analysis_calls,
+    )
+    .retained
+    .unwrap();
+    retained.reserve("old");
+    let recycled = retained.slot("old").unwrap();
+    retained.retire("old");
+    retained.reserve("helper");
+    assert_eq!(retained.slot("helper"), Some(recycled));
+    let edited = "fn helper(){let c=Channel<i64>::new();c.close();}fn main(){let c=Channel<i64>::new();let ignored=||{helper();};let work=||{c.recv();};let t=spawn work();t.join();}";
+    let (program, errors) = Parser::new(Lexer::new(edited).tokenize().unwrap()).parse();
+    assert!(errors.is_empty());
+    let mut checker = TypeChecker::new();
+    checker.check_program(&program);
+    for item in program.items.iter().rev() {
+        if let Item::Function(f) = item {
+            retained.update(
+                f,
+                &checker.expr_types,
+                &checker.static_call_classes,
+                &checker.builtin_calls,
+                &checker.analysis_calls,
+            );
+        }
+    }
+    assert!(
+        retained.reads.contains(&recycled),
+        "named dependency in unused lexical body must be retained"
+    );
+    let hot = retained
+        .diagnostic(|id| {
+            program.items.iter().find_map(|item| match item {
+                Item::Function(f) if FunctionId::free(&f.name) == id => Some(f.span),
+                _ => None,
+            })
+        })
+        .unwrap();
+    let cold = check(
+        &program,
+        &checker.expr_types,
+        &checker.static_call_classes,
+        &checker.builtin_calls,
+        &checker.analysis_calls,
+    )
+    .diagnostics
+    .pop();
+    assert_eq!(format!("{hot:?}"), format!("{cold:?}"));
+    retained.retire("helper");
+    assert!(retained.summaries[recycled].is_none());
 }

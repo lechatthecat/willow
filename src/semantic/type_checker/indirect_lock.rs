@@ -391,38 +391,7 @@ impl TypeChecker {
             summary.entry = summary.control(Control::Dispatch { targets, arguments });
             summaries.insert(owner, summary);
         }
-        // Injected defaults own no lexical body: forward their parameter slots
-        // to the canonical interface body recorded by checked declaration edges.
-        for item in &program.items {
-            if let crate::parser::ast::Item::Class(class) = item {
-                for method in class
-                    .methods
-                    .iter()
-                    .filter(|method| method.is_default_injected)
-                {
-                    let owner = FunctionId::method(
-                        crate::semantic::ids::TypeId::local(&class.name),
-                        &method.name,
-                    );
-                    if let Some(targets) = self
-                        .effect_inputs
-                        .edges
-                        .get(&owner)
-                        .filter(|targets| !targets.is_empty())
-                    {
-                        let mut summary = Summary::new(method.params.len());
-                        let arguments = (0..method.params.len())
-                            .map(|slot| summary.terms.push(Term::Formal(slot)))
-                            .collect();
-                        summary.entry = summary.control(Control::Dispatch {
-                            targets: targets.iter().copied().collect(),
-                            arguments,
-                        });
-                        summaries.insert(owner, summary);
-                    }
-                }
-            }
-        }
+        self.add_declaration_wait_unions(program, &mut summaries);
         for value in &self.indirect_lock.values {
             if let Some(target) = value.target
                 && !summaries.contains_key(&target)
@@ -441,6 +410,61 @@ impl TypeChecker {
             .to_string()
         });
         self.judge_scalar_lock_sites(summaries, sites, advice_domains, anchors, retain);
+    }
+
+    fn add_declaration_wait_unions(
+        &self,
+        program: &crate::parser::ast::Program,
+        summaries: &mut HashMap<FunctionId, Summary>,
+    ) {
+        // Declaration-built unions share one dispatch summary across all
+        // call sites. This covers injected defaults and interface dispatch
+        // without copying every implementation edge into every call.
+        let mut add_union = |owner, width| {
+            if let Some(targets) = self
+                .effect_inputs
+                .edges
+                .get(&owner)
+                .filter(|targets| !targets.is_empty())
+            {
+                let mut summary = Summary::new(width);
+                let arguments = (0..width)
+                    .map(|slot| summary.terms.push(Term::Formal(slot)))
+                    .collect();
+                let mut targets: Vec<_> = targets.iter().copied().collect();
+                targets.sort_unstable();
+                summary.entry = summary.control(Control::Dispatch { targets, arguments });
+                summaries.insert(owner, summary);
+            }
+        };
+        for item in &program.items {
+            if let crate::parser::ast::Item::Class(class) = item {
+                for method in class
+                    .methods
+                    .iter()
+                    .filter(|method| method.is_default_injected)
+                {
+                    add_union(
+                        FunctionId::method(
+                            crate::semantic::ids::TypeId::local(&class.name),
+                            &method.name,
+                        ),
+                        method.params.len(),
+                    );
+                }
+            }
+        }
+        for interface in self.symbols.interfaces.values() {
+            for (name, method) in &interface.methods {
+                add_union(
+                    FunctionId::method(
+                        crate::semantic::ids::TypeId::from_source_name(&interface.name),
+                        name,
+                    ),
+                    method.params.len(),
+                );
+            }
+        }
     }
 
     fn wait_pattern_constant(
@@ -665,18 +689,11 @@ impl TypeChecker {
             })
             .collect();
         if let ExprKind::MethodCall { data } = &expression.kind {
-            let Some(Type::Named(class) | Type::Generic(class, _)) =
-                self.expr_types.get(&data.object.id())
-            else {
+            let Some(receiver) = self.expr_types.get(&data.object.id()) else {
                 return Control::Wait;
             };
-            return Control::Dispatch {
-                targets: self
-                    .effect_index
-                    .hierarchy
-                    .dispatch_targets(class, data.method.as_str()),
-                arguments,
-            };
+            let targets = self.method_effect_ids(receiver, data.method.as_str());
+            return Control::Dispatch { targets, arguments };
         }
         let target = if let Some(&target) = terms.callees.get(&expression.id()) {
             target

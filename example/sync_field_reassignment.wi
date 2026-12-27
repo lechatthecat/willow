@@ -8,7 +8,7 @@
 // class non-`Sync`, and sharing it across an explicit spawn is rejected (E2402):
 //
 //   class Counter { pub n: i64; }
-//   fn bump(c: Counter) { c.n = c.n + 1; }   // E2402 at `spawn bump(c)`:
+//   fn bump(c: &mut Counter) { c.n = c.n + 1; }   // E2402 at `spawn bump(c)`:
 //                                                  // field `n` is reassigned
 //
 // The shared-state remedies are an atomic field, a lock field, or a lock
@@ -38,15 +38,24 @@ class Stats {
 // A plain mutable class: not `Sync`, but `Send`, so `Mutex<Tally>` is `Sync`.
 class Tally {
     pub n: i64;
-    pub fn add(self, k: i64) { self.n = self.n + k; }
+    pub fn add(&mut self, k: i64) { self.n = self.n + k; }
 }
 
-fn work(cfg: Config, stats: Stats, tally: Mutex<Tally>, rounds: i64) -> i64 {
+// The shared handles are global. Passing them by value to a worker would
+// grant only read access, including access to their protected values.
+class Shared {
+    pub static stats: Stats = new Stats(AtomicI64::new(0), Mutex::new(0));
+    pub static tally: Mutex<Tally> = Mutex::new(new Tally(0));
+}
+
+fn work(cfg: Config, rounds: i64) -> i64 {
+    let stats = Shared::stats;
+    let tally = Shared::tally;
     let mut i = 0;
     while i < rounds {
         stats.hits.add(1);
         lock stats.total as mut t { t = t + cfg.step; }
-        lock tally as tl { tl.add(cfg.step); }
+        lock tally as mut tl { tl.add(cfg.step); }
         sleep(0);
         i = i + 1;
     }
@@ -55,10 +64,10 @@ fn work(cfg: Config, stats: Stats, tally: Mutex<Tally>, rounds: i64) -> i64 {
 
 fn main() {
     let cfg = new Config(2);
-    let stats = new Stats(AtomicI64::new(0), Mutex::new(0));
-    let tally = Mutex::new(new Tally(0));
+    let stats = Shared::stats;
+    let tally = Shared::tally;
     let tasks: Array<Task<i64>> = [];
-    for i in 0..8 { tasks.push(spawn work(cfg, stats, tally, 100)); }
+    for i in 0..8 { tasks.push(spawn work(cfg, 100)); }
     for t in tasks { t.join(); }
     println(cfg.labels[0] + " " + stats.hits.load().to_string());
     lock stats.total as t { println(cfg.labels[1] + " " + t.to_string()); }

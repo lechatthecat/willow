@@ -213,7 +213,7 @@ fn closed_send_example_recovers_and_drains() {
 fn closed_send_sync_helper_propagates_and_runs_defers_once() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
-fn send(ch: Channel<i64>) {
+fn send(ch: &mut Channel<i64>) {
     defer println("inner defer");
     ch.send(1);
     println("bad helper continuation");
@@ -222,9 +222,9 @@ fn main() {
     let ch = Channel<i64>::new();
     ch.close();
     if true {
-        defer match recover() { Some(info) => println(info.message), None => {} }
+        defer match recover() { Some(info) => println(info.message), None => {} };
         defer println("outer defer");
-        send(ch);
+        (match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; send(&mut local_channel0) })() });
         println("bad caller continuation");
     }
     println("done");
@@ -244,13 +244,13 @@ fn main() {
 fn closed_send_select_entry_closes_channel_and_evaluates_value_once() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
-fn value(ch: Channel<i64>) -> i64 { println("value"); ch.close(); return 2; }
+fn value(ch: &mut Channel<i64>) -> i64 { println("value"); ch.close(); return 2; }
 fn main() {
     let ch = Channel<i64>::new();
     if true {
-        defer match recover() { Some(info) => println(info.message), None => {} }
+        defer match recover() { Some(info) => println(info.message), None => {} };
         select {
-            ch.send(value(ch)) => { println("bad arm"); }
+            ch.send((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; value(&mut local_channel0) })() })) => { println("bad arm"); }
             default => { println("bad default"); }
         }
     }
@@ -287,7 +287,7 @@ fn main() {
 #[test]
 fn closed_send_many_producers_recover_on_close() {
     let source = r#"
-fn sender(ch: Channel<String>, started: Channel<i64>, done: Channel<i64>) {
+fn sender(ch: &mut Channel<String>, started: &mut Channel<i64>, done: &mut Channel<i64>) {
     if true {
     defer match recover() { Some(info) => { if info.message != "send on closed channel" { println("wrong panic"); } }, None => println("missing panic") }
     started.send(1);
@@ -301,9 +301,9 @@ fn main() {
     ch.send("kept");
     let started = Channel<i64>::new();
     let done = Channel<i64>::new();
-    let a = spawn sender(ch, started, done);
-    let b = spawn sender(ch, started, done);
-    let c = spawn sender(ch, started, done);
+    let a = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = started; let mut local_channel2 = done; sender(&mut local_channel0, &mut local_channel1, &mut local_channel2) })();
+    let b = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = started; let mut local_channel2 = done; sender(&mut local_channel0, &mut local_channel1, &mut local_channel2) })();
+    let c = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = started; let mut local_channel2 = done; sender(&mut local_channel0, &mut local_channel1, &mut local_channel2) })();
     println(started.recv() + started.recv() + started.recv());
     ch.close();
     println(done.recv() + done.recv() + done.recv());
@@ -378,7 +378,7 @@ fn main() {
     let closed = Channel<i64>::new();
     closed.close();
     if true {
-        defer match recover() { Some(info) => println(info.message), None => {} }
+        defer match recover() { Some(info) => println(info.message), None => {} };
         select {
             full.send(22) => { println("bad full"); }
             let v = empty.recv() => { println(v); }
@@ -403,11 +403,11 @@ fn main() {
 fn closed_send_sync_blocked_helper_is_woken_by_close() {
     let (out, ok) = compile_and_run_with_runtime_env(
         r#"
-fn closer(ch: Channel<String>, started: Channel<i64>) {
+fn closer(ch: &mut Channel<String>, started: &mut Channel<i64>) {
     started.recv();
     ch.close();
 }
-fn send(ch: Channel<String>, started: Channel<i64>) {
+fn send(ch: &mut Channel<String>, started: &mut Channel<i64>) {
     started.send(1);
     ch.send("rejected" + 7.to_string());
     println("bad helper");
@@ -416,10 +416,10 @@ fn main() {
     let ch = Channel<String>::with_capacity(1);
     ch.send("kept");
     let started = Channel<i64>::new();
-    let task = spawn closer(ch, started);
+    let task = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = started; closer(&mut local_channel0, &mut local_channel1) })();
     if true {
-        defer match recover() { Some(info) => println(info.message), None => {} }
-        send(ch, started);
+        defer match recover() { Some(info) => println(info.message), None => {} };
+        (match ch { captured_argument0 => match started { captured_argument1 => (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; send(&mut local_channel0, &mut local_channel1) })() } });
         println("bad caller");
     }
     task.join();

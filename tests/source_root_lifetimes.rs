@@ -163,7 +163,9 @@ fn payload() -> String {{
     for i in 0..20 {{ value = value + value; }}
     return value;
 }}
-fn consume(value: String, ready: Channel<i64>, hold: Channel<i64>) {{
+class Signals {{ pub ready:Channel<i64>; pub hold:Channel<i64>; }}
+fn consume(value: String, signals:&mut Signals) {{
+    let ready=signals.ready;let hold=signals.hold;
     {use_value}
     ready.send(1);
     hold.recv();
@@ -172,7 +174,8 @@ fn main() {{
     let ready = Channel<i64>::new();
     let hold = Channel<i64>::new();
     let indirect = consume;
-    let task = spawn {call}(payload(), ready, hold);
+    let mut signals=new Signals(ready,hold);
+    let task = spawn {call}(payload(), &mut signals);
     ready.recv();
     gc_collect(); gc_collect();
     println(gc_allocated_bytes() < 65536);
@@ -195,7 +198,7 @@ fn main() {{
 fn gc_parameter_cleanup_borrows_and_reused_captures_remain_live() {
     for body in [
         "defer { println(value.len()); } ready.send(1); hold.recv();",
-        "let task = spawn reader(&value, ready, hold); task.join();",
+        "let mut child_signals=new Signals(ready,hold);let task = spawn reader(&value, &mut child_signals); task.join();",
     ] {
         let source = format!(
             r#"
@@ -204,14 +207,18 @@ fn payload() -> String {{
     for i in 0..20 {{ value = value + value; }}
     return value;
 }}
-fn reader(value: &String, ready: Channel<i64>, hold: Channel<i64>) {{
+fn reader(value: &String, signals:&mut Signals) {{
+    let ready=signals.ready;let hold=signals.hold;
     ready.send(1); hold.recv(); println(value.len());
 }}
-fn consume(value: String, ready: Channel<i64>, hold: Channel<i64>) {{ {body} }}
+class Signals {{ pub ready:Channel<i64>; pub hold:Channel<i64>; }}
+fn consume(value: String, signals:&mut Signals) {{
+    let ready=signals.ready;let hold=signals.hold; {body} }}
 fn main() {{
     let ready = Channel<i64>::new();
     let hold = Channel<i64>::new();
-    let task = spawn consume(payload(), ready, hold);
+    let mut signals=new Signals(ready,hold);
+    let task = spawn consume(payload(), &mut signals);
     ready.recv();
     gc_collect(); gc_collect();
     println(gc_allocated_bytes() >= 1048576);

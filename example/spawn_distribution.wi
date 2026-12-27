@@ -1,6 +1,6 @@
 import std::collections::Array;
 
-fn leaf(request: Channel<i64>, response: Channel<i64>) {
+fn leaf(request: &mut Channel<i64>, response: &mut Channel<i64>) {
     response.send(request.recv() + 1);
 }
 
@@ -11,7 +11,7 @@ fn burst(count: i64) -> i64 {
     while i < count {
         let request = Channel<i64>::with_capacity(1);
         let response = Channel<i64>::with_capacity(1);
-        tasks.push(spawn leaf(request, response));
+        tasks.push(spawn (|| { let mut channel0=request; let mut channel1=response; leaf(&mut channel0, &mut channel1); })());
         responses.push(response);
         request.send(i);
         i = i + 1;

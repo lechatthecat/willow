@@ -515,13 +515,23 @@ fn panic_allocation_contract_matrix() {
             Some(ErrorCode::E2610),
         ),
         (
-            "uncalled callback parameter panic",
-            "@effects(no_panic) fn f(g:fn()) { g(); }",
+            "unresolved mutable callback panic",
+            "@effects(no_panic) fn f(g:&mut fn()) { g(); }",
+            Some(ErrorCode::E2610),
+        ),
+        (
+            "unused mutable callback no_panic",
+            "@effects(no_panic) fn f(g:&mut fn()) {}",
             None,
         ),
         (
-            "uncalled callback parameter allocation",
-            "@effects(no_alloc) fn f(g:fn()) { g(); }",
+            "unresolved mutable callback allocation",
+            "@effects(no_alloc) fn f(g:&mut fn()) { g(); }",
+            Some(ErrorCode::E2610),
+        ),
+        (
+            "unused mutable callback no_alloc",
+            "@effects(no_alloc) fn f(g:&mut fn()) {}",
             None,
         ),
         (
@@ -800,8 +810,13 @@ fn io_contract_permission_matrix() {
             Some(ErrorCode::E2610),
         ),
         (
-            "uncalled callback parameter",
-            "@effects(no_io) fn f(cb:fn()) { cb(); }",
+            "unresolved mutable callback",
+            "@effects(no_io) fn f(cb:&mut fn()) { cb(); }",
+            Some(ErrorCode::E2610),
+        ),
+        (
+            "unused mutable callback no_io",
+            "@effects(no_io) fn f(cb:&mut fn()) {}",
             None,
         ),
         (

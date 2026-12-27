@@ -618,7 +618,7 @@ fn async_gc_reference_panic_and_cancel() {
             "s.finish().join();"
         };
         let source = format!(
-            "fn work(x: &mut String, ready: Channel<i64>) {{\n            defer match recover() {{ Some(_) => {{}}, None => {{}} }};\n            defer {{ x = \"cleanup\" + \" value\"; gc_collect(); println(x); }}\n            yield(); {trigger}\n        }} fn main() {{ let mut x = \"old\"; let ready = Channel<i64>::new();\n            let s = TaskScope::new(); s.add(spawn work(&mut x, ready)); {join} println(x); }}"
+            "class Signals {{ pub ready:Channel<i64>; }} fn work(x: &mut String, signals: &mut Signals) {{\n            defer match recover() {{ Some(_) => {{}}, None => {{}} }};\n            defer {{ x = \"cleanup\" + \" value\"; gc_collect(); println(x); }}\n            let ready=signals.ready; yield(); {trigger}\n        }} fn main() {{ let mut x = \"old\"; let ready = Channel<i64>::new();\n            let s = TaskScope::new(); let mut signals=new Signals(ready); s.add(spawn work(&mut x, &mut signals)); {join} println(x); }}"
         );
         let (out, ok) = compile_and_run_gc_stress_mode(&source, "relocate");
         assert!(ok, "cancel={cancel}: {out}");

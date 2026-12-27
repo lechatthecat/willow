@@ -93,7 +93,7 @@ value_case!(
 );
 value_case!(
     future_value_21_cancel,
-    "fn blocked() { let gate = Channel<i64>::new(); gate.recv(); } fn work(ready: Channel<i64>) { let f = spawn blocked(); ready.send(1); f.join(); println(\"bad\"); } fn main() { let ready = Channel<i64>::new(); let task = spawn work(ready); ready.recv(); task.cancel(); let _ = task.join_result(); if task.is_cancelled() { println(\"ok\"); } }"
+    "fn blocked() { let gate = Channel<i64>::new(); gate.recv(); } fn work(ready: &mut Channel<i64>) { let f = spawn blocked(); ready.send(1); f.join(); println(\"bad\"); } fn main() { let ready = Channel<i64>::new(); let task = spawn (|| { let mut local_channel0 = ready; work(&mut local_channel0) })(); ready.recv(); task.cancel(); let _ = task.join_result(); if task.is_cancelled() { println(\"ok\"); } }"
 );
 
 #[test]

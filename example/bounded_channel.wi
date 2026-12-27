@@ -5,7 +5,7 @@
 // backpressure: a fast producer cannot outrun a slow consumer and grow the
 // queue without bound.
 
-fn produce(ch: Channel<i64>, count: i64) {
+fn produce(ch: &mut Channel<i64>, count: i64) {
     let mut i = 0;
     while i < count {
         // Parks here whenever the two-slot buffer is full.
@@ -18,7 +18,7 @@ fn produce(ch: Channel<i64>, count: i64) {
 fn main() {
     let ch = Channel<i64>::with_capacity(2);
 
-    let producer = spawn produce(ch, 5);
+    let producer = spawn (|| { let mut channel0=ch; produce(&mut channel0, 5); })();
 
     // Give the producer a head start. It can only ever get 2 values ahead of
     // us, so it is parked on a full buffer by the time we start draining.

@@ -522,7 +522,7 @@ fn closure_effects_foreign_candidates_visit_each_edge_once() {
 fn closure_effects_foreign_sync_wrapper_tracks_spawn_transition() {
     for (asynchronous, depth) in [(false, 1), (true, 1), (true, 8), (true, 32), (true, 128)] {
         let mut source = format!(
-            "fn apply(f: fn(Channel<i64>) -> i64, ch: Channel<i64>) -> i64 {{ return f(ch); }}\nfn worker(ch: Channel<i64>) {{ ch.send(1); }}\nfn wrapper(ch: Channel<i64>) -> i64 {{ {}worker(ch); return 1; }}\nfn main() {{ apply(relay_0, Channel<i64>::with_capacity(1)); }}",
+            "fn apply(f: fn(i64) -> i64, ch: i64) -> i64 {{ return f(ch); }}\nfn worker(ch: i64) {{ let queue=Channel<i64>::with_capacity(1);queue.send(ch); }}\nfn wrapper(ch: i64) -> i64 {{ {}worker(ch); return 1; }}\nfn main() {{ apply(relay_0, 1); }}",
             if asynchronous { "spawn " } else { "" }
         );
         for i in 0..depth {
@@ -532,7 +532,7 @@ fn closure_effects_foreign_sync_wrapper_tracks_spawn_transition() {
                 format!("relay_{}", i + 1)
             };
             source.push_str(&format!(
-                "\nfn relay_{i}(ch: Channel<i64>) -> i64 {{ return {next}(ch); }}"
+                "\nfn relay_{i}(ch: i64) -> i64 {{ return {next}(ch); }}"
             ));
         }
         let snapshot = snapshot(&source, &format!("foreign-task-{asynchronous}"));

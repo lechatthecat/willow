@@ -41,7 +41,7 @@ const ASYNC_CAPTURE_SHARING_NOTE: &str = "a spawned task shares reference argume
 /// Value (non-GC, by-copy) types: scalars and the unit-like types. Everything
 /// else (String, Array, Map, classes, enums, Channel, Mutex, Task, …) is a
 /// heap/GC reference that is shared when passed to a task.
-fn is_value_type(ty: &Type) -> bool {
+pub(super) fn is_value_type(ty: &Type) -> bool {
     matches!(
         ty,
         Type::I8
@@ -338,11 +338,17 @@ impl TypeChecker {
     pub(super) fn task_loan_candidate(&self, ty: &Type) -> bool {
         crate::semantic::builtin_types::resolve(ty)
             .is_some_and(|ty| matches!(ty.id, Builtin::Array | Builtin::Map))
-            || matches!(ty, Type::Named(name) if self.symbols.lookup_class(name).is_some())
+            || matches!(ty, Type::Named(name) | Type::Generic(name, _) if self.symbols.lookup_class(name).is_some())
     }
 
     pub(super) fn task_loan_type(&self, ty: &Type, markers: &mut MarkerCache) -> bool {
         self.task_loan_candidate(ty) && self.marker_cached(ty, Marker::Send, markers)
+    }
+
+    /// Scoped shared loans rely on the declaration's read-only capability
+    /// and the ownership graph's write exclusion, not intrinsic Sync.
+    pub(super) fn readonly_task_loan_type(&self, ty: &Type, markers: &mut MarkerCache) -> bool {
+        self.task_loan_type(ty, markers)
     }
 
     pub(super) fn task_loan_failure(&self, ty: &Type, span: Span, reason: &str) -> Diagnostic {
@@ -638,13 +644,17 @@ impl TypeChecker {
             Type::Closure(_, _) | Type::Reference(_, _) => false,
 
             Type::Generic(name, args) => match Builtin::from_name(name) {
-                // Locks and blocking cells keep a replaceable slot whose
-                // current value is handed out by reference. A channel is
-                // different: `send` requires a transferable (owned) value and
-                // `recv` removes it, so no payload stays shared with the
-                // channel's holder.
+                // Synchronized handles retain mutable caller-visible state.
+                // Channel payloads transfer ownership on receive, but the
+                // queue and closed state still belong to the shared handle.
+                // Storage provenance is distinct from Send/Sync eligibility.
                 Some(
-                    Builtin::Mutex
+                    Builtin::Channel
+                    | Builtin::Task
+                    | Builtin::JoinHandle
+                    | Builtin::Future
+                    | Builtin::TaskResult
+                    | Builtin::Mutex
                     | Builtin::RwLock
                     | Builtin::BlockingCell
                     | Builtin::BlockingRwCell,
@@ -693,6 +703,14 @@ impl TypeChecker {
             },
 
             Type::Named(name) => match Builtin::from_name(name) {
+                // Synchronized atomics and task controls still share writable
+                // storage when their handles are copied.
+                Some(
+                    Builtin::AtomicI64
+                    | Builtin::AtomicBool
+                    | Builtin::CancellationToken
+                    | Builtin::TaskScope,
+                ) if visiting.storage => false,
                 Some(
                     Builtin::AtomicI64
                     | Builtin::AtomicBool

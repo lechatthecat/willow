@@ -20,7 +20,7 @@ use super::*;
 #[test]
 fn rrecv_01_value() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(42); println(h.join()); }",
+        "fn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(42); println(h.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -30,7 +30,7 @@ fn rrecv_01_value() {
 #[test]
 fn rrecv_02_parks_and_cancellable() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); println(h.is_cancelled()); }",
+        "fn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); println(h.is_cancelled()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -40,7 +40,7 @@ fn rrecv_02_parks_and_cancellable() {
 #[test]
 fn rrecv_03_clean_exit_unawaited() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<i64>, ready: Channel<i64>, done: AtomicI64) -> i64 { defer done.add(1); ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let done = AtomicI64::new(0); let h = spawn c(ch, ready, done); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); while done.load() < 1 { yield(); } println(7); }",
+        "fn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>, done: &mut AtomicI64) -> i64 { defer done.add(1); ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let done = AtomicI64::new(0); let h = (match ch { captured_argument0 => match ready { captured_argument1 => match done { captured_argument2 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; let mut local_channel2=captured_argument2; c(&mut local_channel0, &mut local_channel1, &mut local_channel2) })() } } }); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); while done.load() < 1 { yield(); } println(7); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -50,7 +50,7 @@ fn rrecv_03_clean_exit_unawaited() {
 #[test]
 fn rrecv_04_close_wakes_then_closed_empty_panics() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.close(); println(h.join()); }",
+        "fn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.close(); println(h.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(!ok, "{out}");
@@ -60,7 +60,7 @@ fn rrecv_04_close_wakes_then_closed_empty_panics() {
 #[test]
 fn rrecv_05_string_channel() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<String>, ready: Channel<i64>) -> String { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<String>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(\"hi\"); println(h.join()); }",
+        "fn c(ch: &mut Channel<String>, ready: &mut Channel<i64>) -> String { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<String>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(\"hi\"); println(h.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -70,7 +70,7 @@ fn rrecv_05_string_channel() {
 #[test]
 fn rrecv_06_f64_channel() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<f64>, ready: Channel<i64>) -> f64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<f64>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(2.5); println(h.join()); }",
+        "fn c(ch: &mut Channel<f64>, ready: &mut Channel<i64>) -> f64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<f64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(2.5); println(h.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -80,7 +80,7 @@ fn rrecv_06_f64_channel() {
 #[test]
 fn rrecv_07_bool_channel() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<bool>, ready: Channel<i64>) -> bool { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<bool>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(true); println(h.join()); }",
+        "fn c(ch: &mut Channel<bool>, ready: &mut Channel<i64>) -> bool { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<bool>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(true); println(h.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -90,7 +90,7 @@ fn rrecv_07_bool_channel() {
 #[test]
 fn rrecv_08_two_sequential_consumers() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let a = spawn c(ch, ready); let b = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } let second_id = ready.recv(); while !test_task_parked(second_id) { yield(); } ch.send(1); ch.send(2); println(a.join() + b.join()); }",
+        "fn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let a = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let b = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } let second_id = ready.recv(); while !test_task_parked(second_id) { yield(); } ch.send(1); ch.send(2); println(a.join() + b.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -100,7 +100,7 @@ fn rrecv_08_two_sequential_consumers() {
 #[test]
 fn rrecv_09_through_async_chain() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn outer(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); let v = c(ch, ready); return v * 2; }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn outer(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } let second_id = ready.recv(); while !test_task_parked(second_id) { yield(); } ch.send(21); println(h.join()); }",
+        "fn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn outer(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); let v = (match ch { captured_argument0 => match ready { captured_argument1 => (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; c(&mut local_channel0, &mut local_channel1) })() } }); return v * 2; }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; outer(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } let second_id = ready.recv(); while !test_task_parked(second_id) { yield(); } ch.send(21); println(h.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -110,7 +110,7 @@ fn rrecv_09_through_async_chain() {
 #[test]
 fn rrecv_10_defer_flushes() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn cl() { println(1); }\nfn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); defer cl(); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(5); println(h.join()); }",
+        "fn cl() { println(1); }\nfn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); defer cl(); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(5); println(h.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -120,7 +120,7 @@ fn rrecv_10_defer_flushes() {
 #[test]
 fn rrecv_11_mixed_positions() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); let a = ch.recv(); ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(1); let next_id = ready.recv(); while !test_task_parked(next_id) { yield(); } ch.send(9); println(h.join()); }",
+        "fn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); let a = ch.recv(); ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(1); let next_id = ready.recv(); while !test_task_parked(next_id) { yield(); } ch.send(9); println(h.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -130,7 +130,7 @@ fn rrecv_11_mixed_positions() {
 #[test]
 fn rrecv_12_producer_roundtrip() {
     let (out, ok) = compile_and_run(
-        "fn produce(ch: Channel<i64>) { ch.send(3); ch.send(4); ch.close(); }\nfn consume(ch: Channel<i64>) -> i64 { return ch.recv(); }\nfn main() { let ch = Channel<i64>::new(); let p = spawn produce(ch); let a = spawn consume(ch); let b = spawn consume(ch); println(a.join() + b.join()); p.join(); }",
+        "fn produce(ch: &mut Channel<i64>) { ch.send(3); ch.send(4); ch.close(); }\nfn consume(ch: &mut Channel<i64>) -> i64 { return ch.recv(); }\nfn main() { let ch = Channel<i64>::new(); let p = spawn (|| { let mut local_channel0 = ch; produce(&mut local_channel0) })(); let a = spawn (|| { let mut local_channel0 = ch; consume(&mut local_channel0) })(); let b = spawn (|| { let mut local_channel0 = ch; consume(&mut local_channel0) })(); println(a.join() + b.join()); p.join(); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "7\n");
@@ -139,7 +139,7 @@ fn rrecv_12_producer_roundtrip() {
 #[test]
 fn rrecv_13_gc_stress() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<String>, ready: Channel<i64>) -> String { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<String>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(\"a\" + \"b\"); println(h.join()); }",
+        "fn c(ch: &mut Channel<String>, ready: &mut Channel<i64>) -> String { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<String>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(\"a\" + \"b\"); println(h.join()); }",
         &[("WILLOW_WORKERS", "5"), ("WILLOW_GC_STRESS", "alloc")],
     );
     assert!(ok, "{out}");
@@ -149,7 +149,7 @@ fn rrecv_13_gc_stress() {
 #[test]
 fn rrecv_14_cancel_while_parked() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); println(h.is_cancelled()); }",
+        "fn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); println(h.is_cancelled()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -160,7 +160,7 @@ fn rrecv_14_cancel_while_parked() {
 fn rrecv_15_idle_cancel_prompt() {
     // Nothing else runs: a block-driving recv would hang or abort here.
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); println(2); }",
+        "fn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); println(2); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -170,7 +170,7 @@ fn rrecv_15_idle_cancel_prompt() {
 #[test]
 fn rrecv_16_sync_fn_unchanged() {
     let (out, ok) = compile_and_run(
-        "fn produce(ch: Channel<i64>) { ch.send(6); }\nfn take(ch: Channel<i64>) -> i64 { return ch.recv(); }\nfn main() { let ch = Channel<i64>::new(); let p = spawn produce(ch); println(take(ch)); p.join(); }",
+        "fn produce(ch: &mut Channel<i64>) { ch.send(6); }\nfn take(ch: &mut Channel<i64>) -> i64 { return ch.recv(); }\nfn main() { let ch = Channel<i64>::new(); let p = spawn (|| { let mut local_channel0 = ch; produce(&mut local_channel0) })(); println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; take(&mut local_channel0) })() })); p.join(); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "6\n");
@@ -179,7 +179,7 @@ fn rrecv_16_sync_fn_unchanged() {
 #[test]
 fn rrecv_17_await_returns_delivered_value() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(8); println(h.join()); }",
+        "fn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(8); println(h.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -189,7 +189,7 @@ fn rrecv_17_await_returns_delivered_value() {
 #[test]
 fn rrecv_18_await_result_err_on_cancel() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); match h.join_result() { Ok(v) => println(v), Err(e) => println(9), } }",
+        "fn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); match h.join_result() { Ok(v) => println(v), Err(e) => println(9), } }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -199,7 +199,7 @@ fn rrecv_18_await_result_err_on_cancel() {
 #[test]
 fn rrecv_19_send_before_first_poll() {
     let (out, ok) = compile_and_run(
-        "fn c(ch: Channel<i64>) -> i64 { return ch.recv(); }\nfn main() { let ch = Channel<i64>::new(); ch.send(55); let h = spawn c(ch); println(h.join()); }",
+        "fn c(ch: &mut Channel<i64>) -> i64 { return ch.recv(); }\nfn main() { let ch = Channel<i64>::new(); ch.send(55); let h = spawn (|| { let mut local_channel0 = ch; c(&mut local_channel0) })(); println(h.join()); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "55\n");
@@ -208,7 +208,7 @@ fn rrecv_19_send_before_first_poll() {
 #[test]
 fn rrecv_20_two_channels() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let x = Channel<i64>::new(); let y = Channel<i64>::new(); let a = spawn c(x, ready); let b = spawn c(y, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } let second_id = ready.recv(); while !test_task_parked(second_id) { yield(); } x.send(1); y.send(2); println(a.join()); println(b.join()); }",
+        "fn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); return ch.recv(); }\nfn main() { let ready = Channel<i64>::new(); let x = Channel<i64>::new(); let y = Channel<i64>::new(); let a = spawn (|| { let mut local_channel0 = x; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let b = spawn (|| { let mut local_channel0 = y; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } let second_id = ready.recv(); while !test_task_parked(second_id) { yield(); } x.send(1); y.send(2); println(a.join()); println(b.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -271,7 +271,7 @@ fn rrecv_23_user_recv_expr_position() {
 #[test]
 fn rrecv_24_channel_and_user_recv_coexist() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "class Reader { pub b: i64; pub fn recv(self) -> i64 { return self.b; } }\nfn c(ch: Channel<i64>, ready: Channel<i64>, r: Reader) -> i64 { ready.send(test_current_task()); let a = ch.recv(); return a + r.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn c(ch, ready, new Reader(2)); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(40); println(h.join()); }",
+        "class Reader { pub b: i64; pub fn recv(self) -> i64 { return self.b; } }\nfn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>, r: Reader) -> i64 { ready.send(test_current_task()); let a = ch.recv(); return a + r.recv(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = (match ch { captured_argument0 => match ready { captured_argument1 => match new Reader(2) { captured_argument2 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; c(&mut local_channel0, &mut local_channel1, captured_argument2) })() } } }); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(40); println(h.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -308,7 +308,7 @@ fn rrecv_25_channel_consumer_example_is_repeatable_with_five_workers() {
 #[test]
 fn rrecv_26_nested_arithmetic_and_call_argument_suspend() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn add(a: i64, b: i64) -> i64 { return a + b; }\nfn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); return 1 + add(ch.recv(), 2) * 3; }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(4); println(h.join()); }",
+        "fn add(a: i64, b: i64) -> i64 { return a + b; }\nfn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); return 1 + add(ch.recv(), 2) * 3; }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(4); println(h.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -318,7 +318,7 @@ fn rrecv_26_nested_arithmetic_and_call_argument_suspend() {
 #[test]
 fn rrecv_27_short_circuit_does_not_probe_unselected_recv() {
     let (out, ok, timed_out) = compile_and_run_with_env_timeout(
-        "fn c(ch: Channel<bool>) -> bool { return false && ch.recv(); }\nfn main() { let ch = Channel<bool>::new(); println(c(ch)); }",
+        "fn c(ch: &mut Channel<bool>) -> bool { return false && ch.recv(); }\nfn main() { let ch = Channel<bool>::new(); println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; c(&mut local_channel0) })() })); }",
         &[("WILLOW_WORKERS", "5")],
         std::time::Duration::from_secs(3),
     );
@@ -330,7 +330,7 @@ fn rrecv_27_short_circuit_does_not_probe_unselected_recv() {
 #[test]
 fn rrecv_28_ternary_only_suspends_selected_branch() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(use_left: bool, left: Channel<i64>, right: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); return use_left ? left.recv() : right.recv(); }\nfn main() { let ready = Channel<i64>::new(); let a = Channel<i64>::new(); let b = Channel<i64>::new(); let h = spawn c(false, a, b, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } b.send(8); println(h.join()); }",
+        "fn c(use_left: bool, left: &mut Channel<i64>, right: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); return use_left ? left.recv() : right.recv(); }\nfn main() { let ready = Channel<i64>::new(); let a = Channel<i64>::new(); let b = Channel<i64>::new(); let h = spawn (|| { let mut local_channel1 = a; let mut local_channel2 = b; let mut local_channel3 = ready; c(false, &mut local_channel1, &mut local_channel2, &mut local_channel3) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } b.send(8); println(h.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -340,7 +340,7 @@ fn rrecv_28_ternary_only_suspends_selected_branch() {
 #[test]
 fn rrecv_29_while_condition_recv_is_rechecked_after_each_wake() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn c(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); let mut n = 0; while ch.recv() > 0 { n = n + 1; ready.send(test_current_task()); } return n; }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn c(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(1); let second_id = ready.recv(); while !test_task_parked(second_id) { yield(); } ch.send(1); let third_id = ready.recv(); while !test_task_parked(third_id) { yield(); } ch.send(0); println(h.join()); }",
+        "fn c(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); let mut n = 0; while ch.recv() > 0 { n = n + 1; ready.send(test_current_task()); } return n; }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; c(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } ch.send(1); let second_id = ready.recv(); while !test_task_parked(second_id) { yield(); } ch.send(1); let third_id = ready.recv(); while !test_task_parked(third_id) { yield(); } ch.send(0); println(h.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -350,7 +350,7 @@ fn rrecv_29_while_condition_recv_is_rechecked_after_each_wake() {
 #[test]
 fn rrecv_30_await_inside_poll_parks_and_is_cancellable() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn child(ch: Channel<i64>) -> i64 { return ch.recv(); }\nfn parent(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); let h = spawn child(ch); return 1 + h.join(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn parent(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); println(h.is_cancelled()); }",
+        "fn child(ch: &mut Channel<i64>) -> i64 { return ch.recv(); }\nfn parent(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); let child_channel=ch; let h = spawn (|| { let mut local_channel0 = child_channel; child(&mut local_channel0) })(); return 1 + h.join(); }\nfn main() { let ready = Channel<i64>::new(); let ch = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; parent(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); println(h.is_cancelled()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -360,7 +360,7 @@ fn rrecv_30_await_inside_poll_parks_and_is_cancellable() {
 #[test]
 fn rrecv_31_select_inside_poll_parks_and_wakes() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn choose(a: Channel<i64>, b: Channel<i64>, ready: Channel<i64>) { ready.send(test_current_task()); select { let v = a.recv() => { println(v); } let v = b.recv() => { println(v + 1); } } }\nfn main() { let ready = Channel<i64>::new(); let a = Channel<i64>::new(); let b = Channel<i64>::new(); let h = spawn choose(a, b, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } b.send(41); h.join(); }",
+        "fn choose(a: &mut Channel<i64>, b: &mut Channel<i64>, ready: &mut Channel<i64>) { ready.send(test_current_task()); select { let v = a.recv() => { println(v); } let v = b.recv() => { println(v + 1); } } }\nfn main() { let ready = Channel<i64>::new(); let a = Channel<i64>::new(); let b = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = a; let mut local_channel1 = b; let mut local_channel2 = ready; choose(&mut local_channel0, &mut local_channel1, &mut local_channel2) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } b.send(41); h.join(); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -370,7 +370,7 @@ fn rrecv_31_select_inside_poll_parks_and_wakes() {
 #[test]
 fn rrecv_32_parked_select_is_cancellable() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn choose(a: Channel<i64>, b: Channel<i64>, ready: Channel<i64>) { ready.send(test_current_task()); select { let v = a.recv() => { println(v); } let v = b.recv() => { println(v); } } }\nfn main() { let ready = Channel<i64>::new(); let a = Channel<i64>::new(); let b = Channel<i64>::new(); let h = spawn choose(a, b, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); println(h.is_cancelled()); }",
+        "fn choose(a: &mut Channel<i64>, b: &mut Channel<i64>, ready: &mut Channel<i64>) { ready.send(test_current_task()); select { let v = a.recv() => { println(v); } let v = b.recv() => { println(v); } } }\nfn main() { let ready = Channel<i64>::new(); let a = Channel<i64>::new(); let b = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = a; let mut local_channel1 = b; let mut local_channel2 = ready; choose(&mut local_channel0, &mut local_channel1, &mut local_channel2) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); println(h.is_cancelled()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");

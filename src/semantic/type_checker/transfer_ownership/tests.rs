@@ -3,7 +3,7 @@ use crate::{lexer::Lexer, parser::Parser};
 
 fn check(body: &str, extra: &str) -> Vec<Diagnostic> {
     let source = format!(
-        "import std::collections::Array; class Box {{ pub n: i64; pub fn set(self, n: i64) {{ self.n = n; }} }} {extra} fn main() {{ {body} }}"
+        "import std::collections::Array; import std::collections::Map; class Box {{ pub n: i64; pub fn set(&mut self, n: i64) {{ self.n = n; }} }} {extra} fn main() {{ {body} }}"
     );
     let (program, errors) = Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
     assert!(errors.is_empty(), "{source}: {errors:?}");
@@ -1354,5 +1354,31 @@ fn shared_array_query_provenance_shares_component_retention_and_scales() {
                 blocked[0].retainers.len()
             );
         }
+    }
+}
+
+#[test]
+fn readonly_collection_task_loans_share_and_exclude_writes() {
+    let extra = "fn read(m:Map<i64,i64>)->i64{m.len()} fn write(m:&mut Map<i64,i64>){m.insert(0,1);} fn borrowed(m:Map<i64,i64>){let a=spawn read(m);let b=spawn read(m);a.join();b.join();}";
+    for (body, valid) in [
+        (
+            "let m=Map<i64,i64>::new();let a=spawn read(m);let b=spawn read(m);a.join();b.join();",
+            true,
+        ),
+        (
+            "let mut m=Map<i64,i64>::new();let a=spawn read(m);a.join();write(&mut m);",
+            true,
+        ),
+        (
+            "let mut m=Map<i64,i64>::new();let a=spawn read(m);write(&mut m);a.join();",
+            false,
+        ),
+        (
+            "let m=Map<i64,i64>::new();let alias=m;let a=spawn read(m);alias.insert(0,1);a.join();",
+            false,
+        ),
+    ] {
+        let diagnostics = check(body, extra);
+        assert_eq!(diagnostics.is_empty(), valid, "{body}: {diagnostics:?}");
     }
 }

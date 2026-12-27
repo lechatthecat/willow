@@ -15,7 +15,7 @@ use super::*;
 #[test]
 fn cnl2_01_cancelled_consumer_no_lost_wakeup() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn consumer(ch: Channel<i64>, ready: Channel<i64>, tag: i64) -> i64 { ready.send(test_current_task()); let v = ch.recv(); println(tag); return v; }\nfn main() { let ch = Channel<i64>::new(); let ready = Channel<i64>::new(); let dead = spawn consumer(ch, ready, 1); let dead_id = ready.recv(); while !test_task_parked(dead_id) { yield(); } dead.cancel(); dead.join_result(); let live = spawn consumer(ch, ready, 2); let live_id = ready.recv(); while !test_task_parked(live_id) { yield(); } ch.send(42); println(live.join()); }",
+        "fn consumer(ch: &mut Channel<i64>, ready: &mut Channel<i64>, tag: i64) -> i64 { ready.send(test_current_task()); let v = ch.recv(); println(tag); return v; }\nfn main() { let ch = Channel<i64>::new(); let ready = Channel<i64>::new(); let dead = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; consumer(&mut local_channel0, &mut local_channel1, 1) })(); let dead_id = ready.recv(); while !test_task_parked(dead_id) { yield(); } dead.cancel(); dead.join_result(); let live = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; consumer(&mut local_channel0, &mut local_channel1, 2) })(); let live_id = ready.recv(); while !test_task_parked(live_id) { yield(); } ch.send(42); println(live.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -25,7 +25,7 @@ fn cnl2_01_cancelled_consumer_no_lost_wakeup() {
 #[test]
 fn cnl2_02_await_cancelled_is_located_panic() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn slow(gate: Channel<i64>) -> i64 { gate.recv(); return 5; }\nfn main() { let gate = Channel<i64>::new(); let t = spawn slow(gate); t.cancel(); t.join_result(); println(t.join()); }",
+        "fn slow(gate: &mut Channel<i64>) -> i64 { gate.recv(); return 5; }\nfn main() { let gate = Channel<i64>::new(); let t = spawn (|| { let mut local_channel0 = gate; slow(&mut local_channel0) })(); t.cancel(); t.join_result(); println(t.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(!ok);
@@ -35,7 +35,7 @@ fn cnl2_02_await_cancelled_is_located_panic() {
 #[test]
 fn cnl2_03_cancel_recv_parked_exits_cleanly() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn consumer(ch: Channel<i64>, ready: Channel<i64>) -> i64 { ready.send(test_current_task()); let v = ch.recv(); return v; }\nfn main() { let ch = Channel<i64>::new(); let ready = Channel<i64>::new(); let h = spawn consumer(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); println(h.is_cancelled()); }",
+        "fn consumer(ch: &mut Channel<i64>, ready: &mut Channel<i64>) -> i64 { ready.send(test_current_task()); let v = ch.recv(); return v; }\nfn main() { let ch = Channel<i64>::new(); let ready = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; consumer(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); println(h.is_cancelled()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -45,7 +45,7 @@ fn cnl2_03_cancel_recv_parked_exits_cleanly() {
 #[test]
 fn cnl2_04_close_after_cancel_releases_live() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn consumer(ch: Channel<i64>, ready: Channel<i64>, tag: i64) -> i64 { ready.send(test_current_task()); let v = ch.recv(); println(tag); return v; }\nfn main() { let ch = Channel<i64>::new(); let ready = Channel<i64>::new(); let dead = spawn consumer(ch, ready, 1); let dead_id = ready.recv(); while !test_task_parked(dead_id) { yield(); } dead.cancel(); dead.join_result(); let live = spawn consumer(ch, ready, 2); let live_id = ready.recv(); while !test_task_parked(live_id) { yield(); } ch.send(0); ch.close(); println(live.join()); }",
+        "fn consumer(ch: &mut Channel<i64>, ready: &mut Channel<i64>, tag: i64) -> i64 { ready.send(test_current_task()); let v = ch.recv(); println(tag); return v; }\nfn main() { let ch = Channel<i64>::new(); let ready = Channel<i64>::new(); let dead = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; consumer(&mut local_channel0, &mut local_channel1, 1) })(); let dead_id = ready.recv(); while !test_task_parked(dead_id) { yield(); } dead.cancel(); dead.join_result(); let live = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; consumer(&mut local_channel0, &mut local_channel1, 2) })(); let live_id = ready.recv(); while !test_task_parked(live_id) { yield(); } ch.send(0); ch.close(); println(live.join()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -55,7 +55,7 @@ fn cnl2_04_close_after_cancel_releases_live() {
 #[test]
 fn cnl2_05_cancelled_consumer_side_effects_never_run() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn consumer(ch: Channel<i64>, ready: Channel<i64>) { ready.send(test_current_task()); let v = ch.recv(); println(999); }\nfn main() { let ch = Channel<i64>::new(); let ready = Channel<i64>::new(); let h = spawn consumer(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); ch.send(1); println(0); }",
+        "fn consumer(ch: &mut Channel<i64>, ready: &mut Channel<i64>) { ready.send(test_current_task()); let v = ch.recv(); println(999); }\nfn main() { let ch = Channel<i64>::new(); let ready = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; consumer(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); ch.send(1); println(0); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");
@@ -65,7 +65,7 @@ fn cnl2_05_cancelled_consumer_side_effects_never_run() {
 #[test]
 fn cnl2_06_value_survives_for_later_recv() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn consumer(ch: Channel<i64>, ready: Channel<i64>) { ready.send(test_current_task()); ch.recv(); println(9); }\nfn main() { let ch = Channel<i64>::new(); let ready = Channel<i64>::new(); let h = spawn consumer(ch, ready); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); ch.send(77); println(ch.recv()); }",
+        "fn consumer(ch: &mut Channel<i64>, ready: &mut Channel<i64>) { ready.send(test_current_task()); ch.recv(); println(9); }\nfn main() { let ch = Channel<i64>::new(); let ready = Channel<i64>::new(); let h = spawn (|| { let mut local_channel0 = ch; let mut local_channel1 = ready; consumer(&mut local_channel0, &mut local_channel1) })(); let id = ready.recv(); while !test_task_parked(id) { yield(); } h.cancel(); h.join_result(); ch.send(77); println(ch.recv()); }",
         &[("WILLOW_WORKERS", "5")],
     );
     assert!(ok, "{out}");

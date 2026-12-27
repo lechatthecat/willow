@@ -1674,9 +1674,7 @@ impl TypeChecker {
             state.graph.loan_payload[id] = self.task_loan_type(ty, &mut state.sync);
             state.graph.loan_unsupported[id] = !state.graph.loan_payload[id];
             state.graph.values.insert(expr.id(), id);
-            if builtin_types::unary_arg(ty, B::Array)
-                .is_some_and(|element| self.is_sync_cached(element, &mut state.sync))
-            {
+            if self.readonly_task_loan_type(ty, &mut state.sync) {
                 state.array_loan_values.push((expr.id(), id, expr.span()));
             }
         }
@@ -1949,8 +1947,7 @@ impl TypeChecker {
                     && self
                         .expr_types
                         .get(&value.id())
-                        .and_then(|ty| builtin_types::unary_arg(ty, B::Array))
-                        .is_some_and(|element| self.is_sync_cached(element, &mut state.sync));
+                        .is_some_and(|ty| self.readonly_task_loan_type(ty, &mut state.sync));
                 if shared {
                     state.shared_reads.insert(value.span());
                     if self.shared_array_spawns.insert(expr.id()) {
@@ -2036,8 +2033,7 @@ impl TypeChecker {
                         && self
                             .expr_types
                             .get(&expr.id())
-                            .and_then(|ty| builtin_types::unary_arg(ty, B::Array))
-                            .is_some_and(|element| self.is_sync_cached(element, &mut state.sync))
+                            .is_some_and(|ty| self.readonly_task_loan_type(ty, &mut state.sync))
                     {
                         let id = state.graph.lookup(name);
                         state.graph.unshareable_borrow[id] = false;

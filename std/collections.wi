@@ -12,7 +12,7 @@ pub class Array<T> {
         result.__abi_init(length, value);
         return result;
     }
-    pub fn fill(self, value: T) {
+    pub fn fill(&mut self, value: T) {
         for index in 0..self.__abi_len() { self[index] = value; }
     }
     // Scalar/string value equality; returns the first matching index, or None.
@@ -54,7 +54,7 @@ pub class Array<T> {
         }
         return true;
     }
-    pub fn insert(self, index: i64, value: T) {
+    pub fn insert(&mut self, index: i64, value: T) {
         let length = self.__abi_len();
         if index < 0 || index > length { panic("array insert out of bounds"); }
         self.__abi_resize(length + 1);
@@ -65,7 +65,7 @@ pub class Array<T> {
         }
         self[index] = value;
     }
-    pub fn remove(self, index: i64) -> T {
+    pub fn remove(&mut self, index: i64) -> T {
         let length = self.__abi_len();
         if index < 0 || index >= length { panic("array remove out of bounds"); }
         let value = self[index];
@@ -73,19 +73,20 @@ pub class Array<T> {
         self.__abi_resize(length - 1);
         return value;
     }
-    pub fn swap(self, first: i64, second: i64) {
+    pub fn swap(&mut self, first: i64, second: i64) {
         let value = self[first];
         let other = self[second];
         self[first] = other;
         self[second] = value;
     }
     // Unstable ascending numeric sort; NaNs follow all numbers.
-    pub fn sort(self) where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 {
-        self.sort_by(|a: T, b: T| -> bool { return a < b || (a == a && b != b); });
+    pub fn sort(&mut self) where T: i8 | i16 | i32 | u16 | u32 | u64 | char | u8 | i64 | f64 {
+        let mut less: fn(T, T) -> bool = |a: T, b: T| -> bool { return a < b || (a == a && b != b); };
+        self.sort_by(&mut less);
     }
     // less(a, b) must define a strict weak ordering and must not mutate self.
     // In-place heapsort: O(n log n) comparisons, O(1) auxiliary storage.
-    pub fn sort_by(self, less: fn(T, T) -> bool) {
+    pub fn sort_by(&mut self, less: &mut fn(T, T) -> bool) {
         let mut end = self.__abi_len();
         let mut start = end / 2;
         while end > 1 {
@@ -113,12 +114,12 @@ pub class Array<T> {
             }
         }
     }
-    pub fn push(self, value: T) {
+    pub fn push(&mut self, value: T) {
         let index = self.__abi_len();
         self.__abi_resize(index + 1);
         self[index] = value;
     }
-    pub fn pop(self) -> T {
+    pub fn pop(&mut self) -> T {
         let length = self.__abi_len();
         if length == 0 { panic("cannot pop from an empty array"); }
         let value = self[length - 1];

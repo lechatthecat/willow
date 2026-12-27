@@ -35,7 +35,7 @@ fn stmo_01_coop_timeout_fires() {
 #[test]
 fn stmo_02_coop_recv_beats_timeout() {
     let (out, ok) = compile_and_run_with_test_sync(
-        "fn feed(ch: Channel<i64>, owner: i64) { while !test_task_parked(owner) { yield(); } ch.send(5); }\nfn main() { let ch = Channel<i64>::new(); let f = spawn feed(ch, test_current_task()); select { let v = ch.recv() => { println(v); } sleep(60000) => { println(\"t\"); } } f.join(); }",
+        "fn feed(ch: &mut Channel<i64>, owner: i64) { while !test_task_parked(owner) { yield(); } ch.send(5); }\nfn main() { let ch = Channel<i64>::new(); let f = (match ch { captured_argument0 => match test_current_task() { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; feed(&mut local_channel0, captured_argument1) })() } }); select { let v = ch.recv() => { println(v); } sleep(60000) => { println(\"t\"); } } f.join(); }",
         &[],
     );
     assert!(ok, "{out}");
@@ -179,8 +179,8 @@ fn stmo_15_deadline_fixed_at_entry() {
     // after the driver stops the virtual clock at 30.
     let (out, ok) = compile_and_run_with_virtual_time(
         r#"
-fn delay(calls: AtomicI64) -> i64 { calls.add(1); return 30; }
-fn poke(ch: Channel<i64>, gate: Channel<i64>, owner: i64) {
+fn delay(calls: &mut AtomicI64) -> i64 { calls.add(1); return 30; }
+fn poke(ch: &mut Channel<i64>, gate: &mut Channel<i64>, owner: i64) {
     while test_task_parks(owner) < 1 { yield(); }
     test_set_time(10);
     test_wake_task(owner);
@@ -196,10 +196,10 @@ fn main() {
     let ch = Channel<i64>::new();
     let gate = Channel<i64>::new();
     let calls = AtomicI64::new(0);
-    let p = spawn poke(ch, gate, test_current_task());
+    let p = (match ch { captured_argument0 => match gate { captured_argument1 => match test_current_task() { captured_argument2 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; poke(&mut local_channel0, &mut local_channel1, captured_argument2) })() } } });
     select {
         let v = ch.recv() => { println(v); }
-        sleep(delay(calls)) => { println("t"); }
+        sleep((match calls { captured_argument0 => (|| { let mut local_channel0=captured_argument0; delay(&mut local_channel0) })() })) => { println("t"); }
     }
     if calls.load() != 1 { panic("deadline expression was evaluated again"); }
     gate.send(1);
@@ -247,16 +247,16 @@ fn stmo_19_other_win_unregisters_task_waiter() {
     // then complete the losing task after the select has removed its waiter.
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn slow(gate: Channel<i64>) -> i64 { gate.recv(); return 2; }
-fn feed(ch: Channel<i64>, owner: i64) {
+fn slow(gate: &mut Channel<i64>) -> i64 { gate.recv(); return 2; }
+fn feed(ch: &mut Channel<i64>, owner: i64) {
     while !test_task_parked(owner) { yield(); }
     ch.send(1);
 }
 fn main() {
     let ch = Channel<i64>::new();
     let gate = Channel<i64>::new();
-    let t = spawn slow(gate);
-    let f = spawn feed(ch, test_current_task());
+    let t = spawn (|| { let mut local_channel0 = gate; slow(&mut local_channel0) })();
+    let f = (match ch { captured_argument0 => match test_current_task() { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; feed(&mut local_channel0, captured_argument1) })() } });
     select {
         let v = ch.recv() => { println(v); }
         let w = t.join() => { println(w); }

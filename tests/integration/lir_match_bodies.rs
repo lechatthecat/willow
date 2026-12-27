@@ -650,7 +650,7 @@ fn main() { println(serve()); }
 #[test]
 fn lir_bodies_19_let_in_a_select_case_admitted() {
     assert_bodies(
-        "fn drain(ch: Channel<i64>) -> String {\n    let mut label = \"empty\";\n    select {\n        let v = ch.recv() => {\n            let tag = \"got \" + v.to_string();\n            label = tag;\n        }\n        default => {\n            let idle = \"nothing \" + \"queued\";\n            label = idle;\n        }\n    }\n    return label;\n}\nfn main() {\n    let ch = Channel<i64>::new();\n    println(drain(ch));\n    ch.send(21);\n    println(drain(ch));\n}\n",
+        "fn drain(ch: &mut Channel<i64>) -> String {\n    let mut label = \"empty\";\n    select {\n        let v = ch.recv() => {\n            let tag = \"got \" + v.to_string();\n            label = tag;\n        }\n        default => {\n            let idle = \"nothing \" + \"queued\";\n            label = idle;\n        }\n    }\n    return label;\n}\nfn main() {\n    let ch = Channel<i64>::new();\n    println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; drain(&mut local_channel0) })() }));\n    ch.send(21);\n    println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; drain(&mut local_channel0) })() }));\n}\n",
         "nothing queued\ngot 21\n",
         &["drain", "main"],
     );
@@ -662,7 +662,7 @@ fn lir_bodies_19_let_in_a_select_case_admitted() {
 #[test]
 fn lir_bodies_20_select_case_assigns_outward() {
     assert_bodies(
-        "fn drain(ch: Channel<i64>) -> i64 {\n    let mut seen = 0;\n    select {\n        let v = ch.recv() => { seen = v * 2; }\n        default => { seen = 0 - 1; }\n    }\n    return seen;\n}\nfn main() {\n    let ch = Channel<i64>::new();\n    println(drain(ch).to_string());\n    ch.send(21);\n    println(drain(ch).to_string());\n}\n",
+        "fn drain(ch: &mut Channel<i64>) -> i64 {\n    let mut seen = 0;\n    select {\n        let v = ch.recv() => { seen = v * 2; }\n        default => { seen = 0 - 1; }\n    }\n    return seen;\n}\nfn main() {\n    let ch = Channel<i64>::new();\n    println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; drain(&mut local_channel0) })() }).to_string());\n    ch.send(21);\n    println((match ch { captured_argument0 => (|| { let mut local_channel0=captured_argument0; drain(&mut local_channel0) })() }).to_string());\n}\n",
         "-1\n42\n",
         &["drain", "main"],
     );

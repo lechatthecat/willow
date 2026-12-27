@@ -1,6 +1,7 @@
 //! Storage equations are collected before offloading. A site has one slot
 //! per role, shared by all of its writes and reads. Substitution happens
 //! before selection, so first([row]) and [row][0] select the same origin.
+mod demand;
 use super::*;
 use crate::semantic::intrinsics::StorageFlow;
 use crate::semantic::type_checker::recovery_loans;
@@ -185,10 +186,20 @@ pub(super) struct Payloads {
     nodes: Vec<Node>,
     pending: Vec<Pending>,
     call_sites: HashMap<Id, Span>,
+    reference_calls: HashSet<Id>,
+    capability_arguments: Vec<Id>,
+    capability_opaque: bool,
+    pub(super) capability_candidate: bool,
+    // Explicit resolution evidence: the edge itself is only a panic marker.
+    // Callback and storage effects remain in their own ordered operations.
+    panic_only: HashSet<Id>,
+    // Resolved enum constructors have immutable payload-slot identity.
+    immutable_carriers: HashSet<Id>,
     literal_arguments: HashSet<(Span, usize)>,
     subscripts: Subscripts,
     steps: Vec<Step>,
     lambda_steps: std::collections::BTreeMap<Id, (Id, Vec<Step>)>,
+    lambda_spans: HashMap<Id, Vec<Span>>,
     arities: HashMap<Id, usize>,
     // Scalar formals, current binding values and callable results can be
     // elided by the containment proof. Replay needs their lexical identity.
@@ -215,6 +226,18 @@ pub(super) struct Payloads {
 }
 
 impl Payloads {
+    pub(super) fn require_receiver(&mut self, receiver: Id) {
+        self.capability_arguments.push(receiver);
+    }
+
+    pub(super) fn mark_contract_obligations(&mut self, present: bool) {
+        self.capability_opaque |= present;
+    }
+
+    fn storage_opaque(&self) -> bool {
+        self.opaque || !self.reference_calls.is_empty()
+    }
+
     fn variant(&mut self, id: Id, name: String, payload: Id) {
         self.subscripts.resolve_read(
             id,
@@ -227,7 +250,16 @@ impl Payloads {
             self.subscripts
                 .initialize(id, Initializer::Variant(tag), &[payload]);
         }
-        self.nodes[id] = Node::Site(false, vec![(Role::Payload(name, 0), payload)]);
+        self.variant_site(id, vec![(Role::Payload(name, 0), payload)]);
+    }
+
+    fn variant_site(&mut self, id: Id, slots: Vec<(Role, Id)>) {
+        self.nodes[id] = Node::Site(false, slots);
+        self.immutable_carriers.insert(id);
+        // Constructing a resolved variant only packages its evaluated payloads.
+        // Keep their effects, but do not treat the constructor's call edge as
+        // an unknown mutation when extracting a closure's ordered body.
+        self.panic_only.insert(id);
     }
 
     fn resolve_allocation(
@@ -293,8 +325,8 @@ impl Payloads {
                 .get(&(e, name.as_str()))
                 .is_some_and(|fields| fields.len() == args.len())
         {
-            self.nodes[id] = Node::Site(
-                false,
+            self.variant_site(
+                id,
                 args.into_iter()
                     .enumerate()
                     .map(|(i, v)| (Role::Payload(name.clone(), i), v))
@@ -393,11 +425,13 @@ impl Payloads {
         self.callbacks.insert(span, steps);
         self.nodes[id] = if let Some(name) = contract.wrap {
             slots.push((Role::Payload(name.into(), 0), result));
+            self.immutable_carriers.insert(id);
             Node::Site(false, slots)
         } else if slots.is_empty() {
             Node::Join(vec![result])
         } else {
             let bypass = self.add(Node::Site(false, slots));
+            self.immutable_carriers.insert(bypass);
             Node::Join(vec![result, bypass])
         };
     }
@@ -436,6 +470,16 @@ impl Payloads {
         let slots = match (map, name, args.as_slice()) {
             (true, "insert", [key, value]) => vec![(Role::Key, *key), (Role::Value, *value)],
             (false, "insert" | "push" | "fill", [.., v]) => vec![(Role::Element, *v)],
+            (false, "sort" | "sort_by" | "swap", _) => {
+                // Observe after comparator effects, retaining the element set
+                // while the write invalidates indexed observations.
+                let contents = self.add(Node::Select(target, Role::Element));
+                self.callbacks
+                    .entry(span)
+                    .or_default()
+                    .push(Step::Eval(contents));
+                vec![(Role::Element, contents)]
+            }
             _ => vec![(Role::Any, PLAIN)],
         };
         self.callbacks.entry(span).or_default().extend(
@@ -467,7 +511,19 @@ impl Payloads {
             return false;
         };
         for (slot, arg) in args.iter().enumerate() {
-            self.opaque |= mutable_argument(arg);
+            if mutable_argument(arg) {
+                self.reference_calls.insert(id);
+                self.capability_arguments.push(flow.value(&arg.expr));
+                match &arg.expr.kind {
+                    ExprKind::Index { array, .. } => {
+                        self.capability_arguments.push(flow.value(array))
+                    }
+                    ExprKind::FieldAccess { object, .. } => {
+                        self.capability_arguments.push(flow.value(object))
+                    }
+                    _ => {}
+                }
+            }
             // Storage erases scalar arguments. Save their operand graph
             // before pruning, including constants and computed indices.
             if id > PLAIN && flow.summary_operand(scopes, &arg.expr) {
@@ -1362,6 +1418,67 @@ struct Reader {
 }
 
 impl Subscripts {
+    // Forwarded storage projections also occur as operands in the scalar
+    // observation sidecar. Keep definition IDs (map keys) at their original
+    // evaluations and redirect only uses to the already evaluated value.
+    fn remap_operands(&mut self, aliases: &[Id]) {
+        let remap = |key: &mut Subscript| match key {
+            Subscript::Value(id) | Subscript::Observation(id) | Subscript::Evaluation(_, id) => {
+                *id = aliases[*id];
+            }
+            _ => {}
+        };
+        for key in &mut self.outputs {
+            remap(key);
+        }
+        for (_, args) in self.projected.values_mut() {
+            for id in args {
+                *id = aliases[*id];
+            }
+        }
+        for args in self.actuals.values_mut() {
+            for (_, key) in args {
+                remap(key);
+            }
+        }
+        for inputs in self.writes.values_mut() {
+            for key in inputs.iter_mut().flatten() {
+                remap(key);
+            }
+        }
+        for (_, inputs) in self.initializers.values_mut() {
+            for key in inputs {
+                remap(key);
+            }
+        }
+        for id in self.choices.values_mut() {
+            *id = aliases[*id];
+        }
+        for reader in self.readers.values_mut() {
+            for (_, base, _) in &mut reader.loads {
+                *base = aliases[*base];
+            }
+            remap(&mut reader.result);
+        }
+        for key in self
+            .lambda_results
+            .values_mut()
+            .chain(self.indices.values_mut())
+        {
+            remap(key);
+        }
+        for load in self.loads.values_mut() {
+            match load {
+                ScalarLoad::Projection(base, _) => *base = aliases[*base],
+                ScalarLoad::Read { operands, .. } => remap(operands),
+            }
+        }
+        for (_, args) in &mut self.operations {
+            for key in args {
+                remap(key);
+            }
+        }
+    }
     fn initialize(&mut self, id: Id, kind: Initializer, args: &[Id]) {
         let mut inputs: Vec<_> = args.iter().copied().map(Subscript::Value).collect();
         // Recover constants and computed arguments erased by containment.
@@ -2026,7 +2143,8 @@ impl Origins {
     }
 }
 
-mod order;
+pub(crate) mod order;
+pub(super) use order::join_orders;
 #[cfg(test)]
 pub(crate) use order::{FORWARD_BINDINGS, JOURNAL_BODIES};
 #[cfg(test)]
@@ -2330,6 +2448,28 @@ fn exits_in_arms(expr: &Expr) -> bool {
             if matches!(b.stmts.last(), Some(Stmt::Return(_))))))
 }
 
+impl Origins {
+    fn begin_lambda(
+        &mut self,
+        lambda: Expr<&LambdaExpr>,
+        raw: &mut Raw,
+        bindings: &mut HashMap<String, Id>,
+    ) {
+        let root = raw.payloads.add(Node::Join(Vec::new()));
+        self.starts.push(root);
+        if let Some(ty) = &lambda.kind.return_type {
+            raw.payloads.lambda_returns.insert(root, ty.clone());
+        }
+        self.call_marks
+            .push((raw.payloads.invocations.len(), raw.payloads.steps.len()));
+        self.field_version += 1;
+        // Parameter placeholders immediately follow the exit node.
+        for param in &lambda.kind.params {
+            bindings.insert(param.name.clone(), raw.payloads.add(Node::Unknown));
+        }
+    }
+}
+
 pub(super) fn collect(
     body: &Block,
     assigned: &HashSet<Span>,
@@ -2362,23 +2502,11 @@ pub(super) fn collect(
             scopes.get("recover").is_none()
         });
         if let AstEvent::Expr(e) = event {
+            raw.payloads.capability_opaque |= e.spawn_keyword().is_some();
             plan_operands(e, &mut walk, &display_sites, &mut display_args, &mut joins);
         }
         match event {
-            AstEvent::Lambda(lambda) => {
-                let root = raw.payloads.add(Node::Join(Vec::new()));
-                flow.starts.push(root);
-                if let Some(ty) = &lambda.kind.return_type {
-                    raw.payloads.lambda_returns.insert(root, ty.clone());
-                }
-                flow.call_marks
-                    .push((raw.payloads.invocations.len(), raw.payloads.steps.len()));
-                flow.field_version += 1;
-                // Parameter placeholders immediately follow the exit node.
-                for param in &lambda.kind.params {
-                    bindings.insert(param.name.clone(), raw.payloads.add(Node::Unknown));
-                }
-            }
+            AstEvent::Lambda(lambda) => flow.begin_lambda(lambda, raw, &mut bindings),
             AstEvent::Stmt(Stmt::For(stmt)) => {
                 iterables.insert(stmt.iterable.id(), stmt.name.as_str());
             }
@@ -2493,6 +2621,17 @@ pub(super) fn collect(
                 let edge = raw.payloads.steps.len();
                 let start = raw.payloads.nodes.len();
                 let value = expression(&mut flow, raw, paths, &scopes, e);
+                if let ExprKind::Select { data } = &e.kind {
+                    for case in &data.cases {
+                        if let SelectCaseKind::Send { channel, .. }
+                        | SelectCaseKind::Recv { channel, .. } = &case.kind
+                        {
+                            let receiver = flow.value(channel);
+                            raw.payloads.require_receiver(receiver);
+                        }
+                    }
+                }
+
                 raw.payloads.unstable |= e.spawn_keyword().is_some()
                     || matches!(
                         e.kind,
@@ -2783,7 +2922,15 @@ fn expression(
             id
         }
         ExprKind::MethodCall { data } => method_value(flow, raw, paths, scopes, data, e.span()),
-        ExprKind::Lambda { data } => closure_value(flow, raw, scopes, data),
+        ExprKind::Lambda { data } => {
+            let value = closure_value(flow, raw, scopes, data);
+            raw.payloads
+                .lambda_spans
+                .entry(value)
+                .or_default()
+                .push(e.span());
+            value
+        }
         ExprKind::Call { data }
             if let Some((id, _)) = scopes.get(&data.callee)
                 && let Some(&start) = flow.closures.get(id) =>
@@ -2914,6 +3061,11 @@ pub(super) fn builtin_result(
     let Some(&base) = args.last() else {
         return;
     };
+    // Resolved builtin methods borrow argument values without replacing the
+    // caller's argument bindings. Their storage mutations and callbacks are
+    // represented separately below and in the ordered invocation graph.
+    graph.reference_calls.remove(&id);
+    graph.panic_only.insert(id);
     // Resolved collection mutations are explicit ordered stores. Their
     // destination decides visibility. A comparator can have other inputs.
     graph.unstable |= matches!(method, "sort_by" | "join_result")
@@ -2939,13 +3091,13 @@ pub(super) fn builtin_result(
     };
     graph.nodes[id] = match method {
         "get_or" if map => {
+            // Keep the lookup key, fallback and receiver in call-slot order
+            // for scalar observations; choices below retain alias provenance.
             let mut choices = vec![select(Role::Value, 1)];
             if let [_, fallback, _] = args {
                 choices.push(*fallback);
                 if *fallback > PLAIN {
-                    graph
-                        .subscripts
-                        .initialize(id, Initializer::Fallback, &choices);
+                    graph.subscripts.initialize(id, Initializer::Fallback, args);
                 }
             }
             Node::Join(choices)
@@ -2980,14 +3132,14 @@ pub(super) fn builtin_result(
                 some()
             };
             let mut choices = vec![select(role, usize::from(method == "unwrap_err"))];
+            // Initializer operands use call-site slot order, including the
+            // receiver. Containment alternatives are not argument positions.
             if method == "unwrap_or"
                 && let [fallback, _] = args
             {
                 choices.push(*fallback);
                 if *fallback > PLAIN {
-                    graph
-                        .subscripts
-                        .initialize(id, Initializer::Fallback, &choices);
+                    graph.subscripts.initialize(id, Initializer::Fallback, args);
                 }
             }
             Node::Join(choices)
@@ -3070,6 +3222,7 @@ fn leaf(raw: &mut Raw, paths: &HashMap<ExprId, Arc<Receiver>>, e: &Expr) -> Id {
     id
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CallbackSlot {
     Direct(usize),
     Elements(usize, u64),
@@ -3097,17 +3250,7 @@ impl Proofs {
     pub(super) fn private_inputs(&mut self, decls: &Declarations<'_>, raws: &[Raw]) {
         for (i, f) in decls.functions.iter().enumerate() {
             self.named.insert(f.span, i);
-            if f.public()
-                || !f.params.iter().any(|p| {
-                    matches!(
-                        p.ty,
-                        Type::Array(_)
-                            | Type::FixedArray(..)
-                            | Type::Generic(_, _)
-                            | Type::Named(_)
-                    )
-                })
-            {
+            if f.public() {
                 continue;
             }
             let slots: Vec<_> = f
@@ -3170,9 +3313,11 @@ impl Proofs {
         }
     }
     pub(super) fn retain_hazards(&mut self, caller: Id, g: &Payloads) {
-        self.bodies[caller].unstable = g.unstable || g.opaque || g.unsupported;
+        // A pruned body is not a complete declaration-obligation graph.
+        self.bodies[caller].capability_opaque = true;
+        self.bodies[caller].unstable = g.unstable || g.storage_opaque() || g.unsupported;
         // Keep only the access proof. Scalar bodies have no storage to replay.
-        if !g.opaque
+        if !g.storage_opaque()
             && !g.unsupported
             && let Some(path) = order::Summary::scalar(g)
         {
@@ -3358,9 +3503,12 @@ impl Proofs {
                         graph.nodes[id] = Node::task_outputs(args);
                     } else if name == "panic" {
                         graph.nodes[id] = Node::Diverge;
+                        graph.panic_only.insert(id);
                     } else if matches!(name.as_str(), "Some" | "Ok" | "Err") && args.len() == 1 {
                         graph.variant(id, name, args[0]);
-                    } else if output_call(&decls.function_names, file, &name)
+                    } else if FreeBuiltin::from_name(&name)
+                        .is_some_and(FreeBuiltin::storage_independent)
+                        || output_call(&decls.function_names, file, &name)
                         || matches!(
                             FreeBuiltin::from_name(&name),
                             Some(FreeBuiltin::Format | FreeBuiltin::Recover)
@@ -3368,6 +3516,9 @@ impl Proofs {
                     {
                         graph.unstable = true;
                         graph.nodes[id] = Node::Plain;
+                        // This certificate excludes storage rebinding, not
+                        // runtime effects. Ordered calls and arguments remain.
+                        graph.panic_only.insert(id);
                     } else {
                         graph.opaque = true;
                     }
@@ -3408,10 +3559,6 @@ impl Proofs {
                 }
             }
         }
-    }
-
-    pub(super) fn targets(&self, node: Id) -> &[Id] {
-        &self.families[node]
     }
 
     // The effect and value graphs have different edges (in particular,
@@ -3476,16 +3623,14 @@ impl Proofs {
                 }
             } else if self.plain.contains(&i) {
                 let g = &self.bodies[i];
-                if g.has_actions() {
-                    arena.reduce(g, &results, &mut facts[i]);
-                }
+                arena.reduce(g, &results, &mut facts[i]);
                 if !facts[i].unknown && facts[i].write.is_none() {
                     results[i] = PLAIN;
                 }
             } else if let graph = &self.bodies[i]
                 && !graph.exits.is_empty()
             {
-                let opaque = graph.opaque
+                let opaque = graph.storage_opaque()
                     || graph
                         .observers
                         .iter()
@@ -3512,6 +3657,7 @@ impl Proofs {
                 effect.unknown = true;
             }
         }
+        arena.solve_capability_demands(self, facts);
         Solved { arena }
     }
 }
@@ -3575,6 +3721,8 @@ struct Description {
 
 #[derive(Default)]
 pub(super) struct Arena {
+    demands: HashMap<Id, demand::Mapped>,
+    demand_roots: HashMap<(Id, demand::Mode), Id>,
     outputs: HashMap<(Id, Span), Id>,
     pub(super) roots: HashMap<(Id, Id), Vec<usize>>,
     pub(super) projections: HashMap<(Id, Id), (usize, Vec<Role>)>,
@@ -4050,6 +4198,7 @@ impl Arena {
         g: &'a Payloads,
         results: &[Id],
         uses: &[usize],
+        demand: &demand::Local,
     ) -> std::borrow::Cow<'a, [Node]> {
         let mut nodes = std::borrow::Cow::Borrowed(g.nodes.as_slice());
         let mut groups = HashMap::<(usize, usize, usize), Vec<Id>>::new();
@@ -4088,6 +4237,7 @@ impl Arena {
             return nodes;
         }
         let mut excluded: HashSet<_> = g.actuals.values().copied().collect();
+        excluded.extend(demand.roots());
         for w in g.writes.values() {
             excluded.insert(w.target);
             if !matches!(g.nodes[w.target], Node::Site(..)) {
@@ -4129,12 +4279,14 @@ impl Arena {
         // Count identities needed by the output graph. A read that
         // never contributes storage to an exit or installation still
         // needs its evaluated value, but cannot create a second export.
+        let demand = demand::Local::collect(g);
         let mut uses = vec![0usize; g.nodes.len()];
         let mut pending = Vec::new();
         for &id in g.exits.iter().chain(g.replacements.iter().map(|(_, v)| v)) {
             uses[id] += 1;
             pending.push(id);
         }
+        pending.extend(demand.roots());
         pending.extend(&escaped);
         for write in g.writes.values() {
             pending.push(write.target);
@@ -4149,7 +4301,7 @@ impl Arena {
                 });
             }
         }
-        let nodes = self.factor_inputs(g, results, &uses);
+        let nodes = self.factor_inputs(g, results, &uses, &demand);
         uses.resize(nodes.len(), 1);
         let mut shared_group = None;
         let mut instances = HashMap::new();
@@ -4161,13 +4313,15 @@ impl Arena {
             .actuals
             .values()
             .chain(&escaped)
+            .copied()
+            .chain(demand.roots())
             .chain(
                 g.writes
                     .values()
-                    .flat_map(|w| std::iter::once(&w.target).chain(w.slots.iter().map(|(_, v)| v))),
+                    .flat_map(|w| std::iter::once(w.target).chain(w.slots.iter().map(|(_, v)| *v))),
             )
-            .chain(g.replacements.iter().map(|(_, v)| v))
-            .map(|&id| (id, false, Some(id)))
+            .chain(g.replacements.iter().map(|(_, v)| *v))
+            .map(|id| (id, false, Some(id)))
             .chain(g.exits.iter().map(|&id| (id, false, None)))
             .collect();
         while let Some((id, exit, group)) = work.pop() {
@@ -4229,6 +4383,7 @@ impl Arena {
                 });
             }
         }
+        self.demands.insert(self.caller, demand.map(&mapped));
         for &v in g.actuals.values() {
             let key = (self.caller, v);
             let desc = &self.summaries[mapped[v]];
@@ -4653,7 +4808,7 @@ fn forwarded(
     sources: &[Option<Vec<usize>>],
 ) -> Option<Vec<usize>> {
     let g = &raw.payloads;
-    if g.exits.is_empty() || g.opaque {
+    if g.exits.is_empty() || g.storage_opaque() {
         return None;
     }
     let params: HashMap<_, _> = f

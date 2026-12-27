@@ -9,7 +9,7 @@ use crate::support::*;
 fn structured_01_token_cancels_multiple_tasks_and_runs_defers() {
     let (out, ok) = compile_and_run_with_env(
         r#"
-fn worker(done: AtomicI64, ready: AtomicI64) {
+fn worker(done: &mut AtomicI64, ready: &mut AtomicI64) {
     defer done.add(1);
     yield();
     ready.add(1);
@@ -21,8 +21,8 @@ fn main() {
     let done = AtomicI64::new(0);
     let ready = AtomicI64::new(0);
     let token = CancellationToken::new();
-    let first = token.attach(spawn worker(done, ready));
-    let second = token.attach(spawn worker(done, ready));
+    let first = token.attach((match done { captured_argument0 => match ready { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; worker(&mut local_channel0, &mut local_channel1) })() } }));
+    let second = token.attach((match done { captured_argument0 => match ready { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; worker(&mut local_channel0, &mut local_channel1) })() } }));
     while ready.load() < 2 { yield(); }
     token.cancel();
     match first.join_result() { Ok(value) => println("bad"), Err(Cancelled) => println("first"), }
@@ -96,7 +96,7 @@ fn main() {
 fn structured_05_scope_finish_waits_for_all_children() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn add(total: AtomicI64, value: i64, gate: Channel<i64>) {
+fn add(total: &mut AtomicI64, value: i64, gate: &mut Channel<i64>) {
     gate.recv();
     total.add(value);
 }
@@ -104,8 +104,8 @@ fn main() {
     let total = AtomicI64::new(0);
     let gate = Channel<i64>::new();
     let scope = TaskScope::new();
-    let first = scope.add(spawn add(total, 10, gate));
-    let second = scope.add(spawn add(total, 20, gate));
+    let first = scope.add((match total { captured_argument0 => match 10 { captured_argument1 => match gate { captured_argument2 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel2=captured_argument2; add(&mut local_channel0, captured_argument1, &mut local_channel2) })() } } }));
+    let second = scope.add((match total { captured_argument0 => match 20 { captured_argument1 => match gate { captured_argument2 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel2=captured_argument2; add(&mut local_channel0, captured_argument1, &mut local_channel2) })() } } }));
     test_observe_next_task();
     let finishing = scope.finish();
     let id = test_observed_task();
@@ -128,11 +128,11 @@ fn main() {
 fn structured_06_scope_cancel_finish_returns_cancelled() {
     let (out, ok) = compile_and_run(
         r#"
-fn slow(ready: AtomicBool) { yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }
+fn slow(ready: &mut AtomicBool) { yield(); ready.store(true); let gate = Channel<i64>::new(); gate.recv(); }
 fn main() {
     let ready = AtomicBool::new(false);
     let scope = TaskScope::new();
-    let task = scope.add(spawn slow(ready));
+    let task = scope.add((match ready { captured_argument0 => spawn (|| { let mut local_channel0=captured_argument0; slow(&mut local_channel0) })() }));
     while !ready.load() { yield(); }
     scope.cancel();
     match scope.finish().join() { Ok(value) => println("bad"), Err(Cancelled) => println("cancelled"), }
@@ -149,14 +149,14 @@ fn main() {
 fn structured_07_parent_scope_finish_includes_nested_scope() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn set(value: AtomicI64, gate: Channel<i64>) { gate.recv(); value.add(1); }
+fn set(value: &mut AtomicI64, gate: &mut Channel<i64>) { gate.recv(); value.add(1); }
 fn main() {
     let value = AtomicI64::new(0);
     let gate = Channel<i64>::new();
     let parent = TaskScope::new();
     let child = parent.child();
-    parent.add(spawn set(value, gate));
-    child.add(spawn set(value, gate));
+    parent.add((match value { captured_argument0 => match gate { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; set(&mut local_channel0, &mut local_channel1) })() } }));
+    child.add((match value { captured_argument0 => match gate { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; let mut local_channel1=captured_argument1; set(&mut local_channel0, &mut local_channel1) })() } }));
     test_observe_next_task();
     let finishing = parent.finish();
     let id = test_observed_task();
@@ -195,12 +195,12 @@ fn main() {
 fn structured_09_scope_cancel_cleans_channel_waiter() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn receive(channel: Channel<i64>) -> i64 { return channel.recv(); }
+fn receive(channel: &mut Channel<i64>) -> i64 { return channel.recv(); }
 fn main() {
     let channel = Channel<i64>::new();
     let scope = TaskScope::new();
     test_observe_next_task();
-    scope.add(spawn receive(channel));
+    scope.add(spawn (|| { let mut local_channel0 = channel; receive(&mut local_channel0) })());
     let id = test_observed_task();
     if id <= 0 { panic("channel receiver did not spawn its task"); }
     while !test_task_parked(id) { yield(); }
@@ -326,7 +326,7 @@ fn main() {
 fn structured_15_scope_traces_unbound_completed_task_frames() {
     let (out, ok) = compile_and_run_with_test_sync(
         r#"
-fn text(ready: Channel<i64>) -> String {
+fn text(ready: &mut Channel<i64>) -> String {
     ready.send(test_current_task());
     yield();
     return "kept" + "!";
@@ -334,7 +334,7 @@ fn text(ready: Channel<i64>) -> String {
 fn main() {
     let scope = TaskScope::new();
     let ready = Channel<i64>::new();
-    scope.add(spawn text(ready));
+    scope.add(spawn (|| { let mut local_channel0 = ready; text(&mut local_channel0) })());
     let id = ready.recv();
     while !test_task_finished(id) { yield(); }
     gc_collect();

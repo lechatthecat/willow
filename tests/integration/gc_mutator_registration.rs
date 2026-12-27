@@ -263,7 +263,7 @@ fn gcreg_08_a_channel_across_the_worker_pool() {
     // reaches — a single-mutator scan never sees them.
     assert_env(
         r#"
-fn producer(ch: Channel<String>) {
+fn producer(ch: &mut Channel<String>) {
     let mut index = 0;
     while index < 3 {
         ch.send("item");
@@ -275,7 +275,7 @@ fn producer(ch: Channel<String>) {
 
 fn main() {
     let ch = Channel<String>::new();
-    let handle = spawn producer(ch);
+    let handle = spawn (|| { let mut local_channel0 = ch; producer(&mut local_channel0) })();
     println(ch.recv());
     println(ch.recv());
     println(ch.recv());
@@ -512,7 +512,7 @@ fn double(value: i64) -> i64 {
     return value * 2;
 }
 
-fn feed(ch: Channel<i64>, values: FrozenArray<i64>) {
+fn feed(ch: &mut Channel<i64>, values: FrozenArray<i64>) {
     let mapped = parallel::map(values, double).join();
     let mut index = 0;
     while index < mapped.len() {
@@ -526,7 +526,7 @@ fn feed(ch: Channel<i64>, values: FrozenArray<i64>) {
 fn main() {
     let values: Array<i64> = [1, 2, 3];
     let ch = Channel<i64>::new();
-    let handle = spawn feed(ch, values.freeze());
+    let handle = (match ch { captured_argument0 => match values.freeze() { captured_argument1 => spawn (|| { let mut local_channel0=captured_argument0; feed(&mut local_channel0, captured_argument1) })() } });
     let mut total = 0;
     let mut taken = 0;
     while taken < 3 {

@@ -93,12 +93,12 @@ fn array_utilities_values_and_boundaries() {
         ),
         (
             "descending comparator",
-            "let a = [1, 4, 2, 3]; a.sort_by(|a, b| a > b); println(a.to_string());",
+            "let a = [1, 4, 2, 3]; let mut less: fn(i64,i64)->bool = |a,b| a>b; a.sort_by(&mut less); println(a.to_string());",
             "[4, 3, 2, 1]\n",
         ),
         (
             "boolean comparator",
-            "let a = [true, false, true, false]; a.sort_by(|a, b| !a && b); println(a.to_string());",
+            "let a = [true, false, true, false]; let mut less: fn(bool,bool)->bool = |a,b| !a&&b; a.sort_by(&mut less); println(a.to_string());",
             "[false, false, true, true]\n",
         ),
         (
@@ -192,7 +192,8 @@ fn main() {
     let copied = cells.slice(0, 3);
     cells.insert(1, new Cell(9));
     println(cells.remove(0).value);
-    cells.sort_by(|a, b| { gc_collect(); return a.value < b.value; });
+    let mut cell_less: fn(Cell,Cell)->bool = |a,b| {gc_collect();return a.value<b.value;};
+    cells.sort_by(&mut cell_less);
     cell.value = 8;
     println(copied[2].value);
     println(cells[2].value);
@@ -202,7 +203,8 @@ fn main() {
     println(opts.remove(2).is_none());
     let subset = opts.slice(0, opts.len());
     opts.fill(Some(8));
-    subset.sort_by(|a, b| a.unwrap() < b.unwrap());
+    let mut option_less: fn(Option<i64>,Option<i64>)->bool = |a,b| a.unwrap()<b.unwrap();
+    subset.sort_by(&mut option_less);
     gc_collect();
     println(subset[0].unwrap());
     println(subset[4].unwrap());
@@ -212,14 +214,16 @@ fn main() {
     items.insert(3, new Item(6));
     items.insert(4, new Item(1));
     let snapshot = items.slice(0, items.len());
-    items.sort_by(|a, b| { gc_collect(); return a.key() < b.key(); });
+    let mut key_less: fn(Key,Key)->bool = |a,b| {gc_collect();return a.key()<b.key();};
+    items.sort_by(&mut key_less);
     println(items.remove(0).key());
     println(items[3].key());
     println(snapshot[4].key());
     let strings = Array::with_len(3, "kept" + "!");
     strings.insert(1, "x");
     println(strings.remove(2));
-    strings.sort_by(|a, b| { gc_collect(); return a.len() < b.len(); });
+    let mut string_less: fn(String,String)->bool = |a,b| {gc_collect();return a.len()<b.len();};
+    strings.sort_by(&mut string_less);
     println(strings.slice(0, 3).join(","));
 }
 "#;
@@ -253,7 +257,8 @@ fn main() {
                 if shape == 3 { a[i] = (i * 37) % 11; }
             }
             let count = new Counter(0);
-            a.sort_by(|x, y| { count.value = count.value + 1; return x < y; });
+            let mut counted_less: fn(i64,i64)->bool = |x,y| {count.value=count.value+1;return x<y;};
+            a.sort_by(&mut counted_less);
             for i in 1..n { if a[i - 1] > a[i] { panic("not sorted"); } }
             println(count.value);
         }
