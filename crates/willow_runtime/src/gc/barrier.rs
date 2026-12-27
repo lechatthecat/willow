@@ -1469,7 +1469,7 @@ mod barrier_call_counter_tests {
     }
 }
 
-/// Record initialization of a fresh old reference buffer in one operation.
+/// Record initialization of a fresh reference buffer in one operation.
 ///
 /// # Safety
 /// Both arguments are live reference buffers. The destination's initialized prefix
@@ -1479,7 +1479,15 @@ mod barrier_call_counter_tests {
 pub(crate) unsafe fn record_array_copy(destination: *mut u8, source: *mut u8) {
     let mut state = willow_abi::sync::recover_lock(runtime().heap.lock());
     count_barrier_call(runtime());
-    remember_owner(&mut state, destination as usize);
+    let destination_object = HeapObject::from_payload(
+        GcPayload::from_raw(destination).expect("copy destination is a live reference buffer"),
+    );
+    // Only old owners belong in the remembered set. Young copies are traced
+    // through their roots and may move or be reclaimed with their nursery;
+    // remembering them would leave stale addresses after bulk nursery sweep.
+    if destination_object.generation() == GC_GENERATION_OLD {
+        remember_owner(&mut state, destination as usize);
+    }
     if let Some(cycle) = &state.concurrent_cycle {
         // Normal enqueue handles late/unindexed sources. An already marked source's
         // children are protected by its original scan and subsequent insertion barriers;

@@ -7557,6 +7557,54 @@ fn bulk_array_copy_active_marking_retains_children_and_counts_once() {
 }
 
 #[test]
+fn bulk_array_copy_young_destination_keeps_active_marking_barrier() {
+    use crate::array::{willow_array_copy, willow_array_get, willow_array_new, willow_array_set};
+    let _guard = isolated_runtime();
+    for len in [1, 65, 700, 800] {
+        // SAFETY: No fixture root survives from the previous iteration.
+        unsafe { reset_internal_for_test() };
+        let _owner = RuntimeTlabOwner::enter();
+        // SAFETY: This scalar leaf has no traced fields.
+        let child = unsafe { willow_alloc_with_layout(GcObjectKind::Enum, 0, 8, 0) };
+        let mut retained = None;
+        assert_satb_mutation_retains(child, || {
+            // SAFETY: The initialized reference array and its copy stay rooted.
+            unsafe {
+                let source = GcRootHandle::new(willow_array_new(len, 1));
+                willow_array_set(source.load(), len - 1, child as i64);
+                let copy = GcRootHandle::new(willow_array_copy(source.load()));
+                let buffer = *(copy.load() as *const usize).add(willow_abi::array_layout::H_BUF);
+                let object =
+                    HeapObject::from_payload(GcPayload::from_raw(buffer as *mut u8).unwrap());
+                assert_eq!(object.generation(), GC_GENERATION_YOUNG);
+                assert!(
+                    !runtime()
+                        .heap
+                        .lock()
+                        .unwrap()
+                        .remembered_set
+                        .contains(&buffer)
+                );
+                willow_array_set(source.load(), len - 1, 0);
+                drop(source);
+                retained = Some(copy);
+                // The fixture's final accounting enumerates indexed objects. Retire
+                // this new nursery first; its collector guard excludes collection
+                // during this single-mutator test section.
+                retire_all_tlabs_locked(&mut runtime().heap.lock().unwrap());
+            }
+        });
+        let copy = retained.unwrap();
+        // SAFETY: The copy retains its initialized final reference slot after marking.
+        assert_eq!(
+            // SAFETY: The retained copy contains this initialized reference slot.
+            unsafe { willow_array_get(copy.load(), len - 1) },
+            child as i64
+        );
+    }
+}
+
+#[test]
 fn bulk_array_copy_graph_scaling() {
     use crate::array::{willow_array_copy, willow_array_get, willow_array_set};
     let _guard = isolated_runtime();

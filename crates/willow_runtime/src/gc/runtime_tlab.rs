@@ -615,6 +615,55 @@ mod tests {
     }
 
     #[test]
+    fn freeze_remembers_only_old_destinations_and_keeps_young_copies_movable() {
+        let _guard = isolated_runtime();
+        for len in [0, 1, 64, 700, 800, 4093, 4096, 8192] {
+            // SAFETY: The previous iteration dropped every fixture root.
+            unsafe { reset_internal() };
+            let _owner = RuntimeTlabOwner::enter();
+            // SAFETY: Reference storage is initialized by the constructor.
+            let source = GcRootHandle::new(unsafe { willow_array_new(len, 1) });
+            let child = GcRootHandle::new(crate::string::alloc_native_string("retained child"));
+            if len != 0 {
+                // SAFETY: Both values are rooted and the last reference slot exists.
+                unsafe { willow_array_set(source.load(), len - 1, child.load() as i64) };
+            }
+            // SAFETY: Source is a rooted, initialized array with no conflicting accesses.
+            let copy = GcRootHandle::new(unsafe { crate::array::willow_array_copy(source.load()) });
+            let destination = buffer(copy.load());
+            let object = HeapObject::from_payload(GcPayload::from_raw(destination).unwrap());
+            let was_young = object.generation() == GC_GENERATION_YOUNG;
+            {
+                let state = runtime().heap.lock().unwrap();
+                assert_eq!(
+                    state.remembered_set.contains(&(destination as usize)),
+                    !was_young && len != 0,
+                    "only old nonempty copy buffers belong in the remembered set: len={len}"
+                );
+                assert_eq!(object.remembered(), !was_young && len != 0);
+            }
+            drop(source);
+            drop(child);
+            let _relocation = RelocationSafeScope::enter();
+            willow_gc_minor_collect();
+            if was_young {
+                assert_ne!(buffer(copy.load()), destination, "young copies must move");
+            }
+            willow_gc_collect();
+            // SAFETY: The retained copy owns its initialized slots after both collections.
+            unsafe {
+                assert_eq!(willow_array_len(copy.load()), len);
+                if len != 0 {
+                    assert_eq!(
+                        text(willow_array_get(copy.load(), len - 1) as *mut u8),
+                        "retained child"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn runtime_medium_freeze_relocates_references_and_preserves_snapshot() {
         let _guard = isolated_runtime();
         for len in [800, 1600, 4093] {

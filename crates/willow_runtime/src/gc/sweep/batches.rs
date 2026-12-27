@@ -1489,6 +1489,57 @@ mod tests {
     }
 
     #[test]
+    fn bulk_nursery_sweep_of_dead_freeze_leaves_no_remembered_address() {
+        let _guard = isolated_runtime();
+        // SAFETY: This isolated fixture has no live managed values.
+        unsafe { reset_internal_for_test() };
+        {
+            let mut state = runtime().heap.lock().unwrap();
+            state.pacer.disable_for_test();
+            state.threshold_bytes = usize::MAX;
+            state.nursery_threshold_bytes = usize::MAX;
+        }
+        let destination = {
+            let _owner = crate::gc::runtime_tlab::RuntimeTlabOwner::enter();
+            // SAFETY: The source and child are rooted throughout construction and copy.
+            unsafe {
+                let source = GcRootHandle::new(crate::array::willow_array_new(700, 1));
+                let child = GcRootHandle::new(crate::string::alloc_native_string("dead child"));
+                crate::array::willow_array_set(source.load(), 699, child.load() as i64);
+                let copy = crate::array::willow_array_copy(source.load());
+                let buffer = *(copy as *const usize).add(willow_abi::array_layout::H_BUF);
+                let object =
+                    HeapObject::from_payload(GcPayload::from_raw(buffer as *mut u8).unwrap());
+                assert_eq!(object.generation(), GC_GENERATION_YOUNG);
+                buffer
+            }
+        };
+        let (start, end) = {
+            let state = runtime().heap.lock().unwrap();
+            let chunk = find_tlab_chunk(&state, destination).unwrap();
+            (chunk.base as usize, chunk.base as usize + chunk.capacity)
+        };
+        let mut cursor = closed_cursor();
+        finish(&mut cursor);
+        assert!(cursor.report.bulk_nursery_chunks >= 1);
+        {
+            let state = runtime().heap.lock().unwrap();
+            assert!(find_tlab_chunk(&state, destination).is_none());
+            assert!(
+                state
+                    .remembered_set
+                    .iter()
+                    .all(|address| *address < start || *address >= end),
+                "released nursery storage must not leave remembered owners"
+            );
+        }
+        willow_gc_minor_collect();
+        assert_eq!(willow_gc_allocated_bytes(), 0);
+        // SAFETY: All fixture pointers are dead; this only clears isolated runtime state.
+        unsafe { reset_internal_for_test() };
+    }
+
+    #[test]
     fn bulk_nursery_sweep_keeps_all_live_prefix_unindexed() {
         let _guard = isolated_runtime();
         for count in [32usize, 128, 512] {
