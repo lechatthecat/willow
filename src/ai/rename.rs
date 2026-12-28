@@ -8,6 +8,10 @@ use edit::{EditWork, Patch, Rejection, RejectionLocation};
 use std::collections::HashSet;
 
 pub(super) fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        name != "Self",
+        "`Self` is reserved for the enclosing method type"
+    );
     let tokens = Lexer::new(name)
         .tokenize()
         .map_err(|_| anyhow::anyhow!("invalid identifier"))?;
@@ -812,6 +816,9 @@ impl<'a> Index<'a> {
         for id in &family {
             for reference in self.references.get(id).into_iter().flatten() {
                 work.references_visited += 1;
+                if reference.role == "self-type" {
+                    continue;
+                }
                 let l = &reference.location;
                 let point = (l.path.as_str(), l.start, l.end);
                 if !nominal || !self.alias_points.contains(&point) {

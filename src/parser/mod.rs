@@ -32,6 +32,8 @@ pub struct Parser<'source> {
     /// operand instead of combining it. Nested delimiters reset it.
     in_let_chain: bool,
     type_uses: Vec<TypeUse>,
+    signature_self: Option<std::rc::Rc<Type>>,
+    in_self_signature: bool,
     tokens: Vec<Token>,
     pos: usize,
     /// Consumed brace balance, so recovery never rescans a failed prefix.
@@ -127,6 +129,8 @@ impl<'source> Parser<'source> {
             tail_expressions: None,
             in_let_chain: false,
             type_uses: Vec::new(),
+            signature_self: None,
+            in_self_signature: false,
             tokens,
             pos: 0,
             brace_depth: 0,
@@ -792,3 +796,6 @@ mod rust_migration_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod self_type_tests;

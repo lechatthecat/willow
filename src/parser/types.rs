@@ -63,6 +63,7 @@ impl Parser<'_> {
                     _ => "bool",
                 };
                 self.type_uses.push(TypeUse {
+                    lexical_self: false,
                     name: name.into(),
                     span: type_start,
                 });
@@ -163,6 +164,31 @@ impl Parser<'_> {
                             "`fn(T) -> R` accepts both named functions and capturing lambdas",
                         ));
                 }
+                TokenKind::Ident(ref name) if name == "Self" => {
+                    if !self.in_self_signature {
+                        return Err(self.err(
+                            ErrorCode::E0102,
+                            "`Self` is only valid in method parameter and return types",
+                        ));
+                    }
+                    let owner = self
+                        .signature_self
+                        .clone()
+                        .expect("method signature has an owner");
+                    self.advance();
+                    if matches!(self.peek_kind(), TokenKind::Lt | TokenKind::ColonColon) {
+                        return Err(self.err(ErrorCode::E0102, "`Self` already includes its owner's type arguments and cannot be qualified"));
+                    }
+                    let (Type::Named(name) | Type::Generic(name, _)) = owner.as_ref() else {
+                        unreachable!()
+                    };
+                    self.type_uses.push(TypeUse {
+                        lexical_self: true,
+                        name: name.clone(),
+                        span: type_start,
+                    });
+                    owner.as_ref().clone()
+                }
                 TokenKind::Ident(name) => {
                     self.advance();
                     let mut parts = vec![name];
@@ -171,6 +197,7 @@ impl Parser<'_> {
                     }
                     let name = parts.join("::");
                     self.type_uses.push(TypeUse {
+                        lexical_self: false,
                         name: name.clone(),
                         span: type_start.to(self.tokens[self.pos - 1].span),
                     });
@@ -266,6 +293,29 @@ impl Parser<'_> {
                 }
             }
         }
+    }
+}
+
+impl Parser<'_> {
+    pub(super) fn signature_owner(name: &str, parameters: &[String]) -> std::rc::Rc<Type> {
+        std::rc::Rc::new(if parameters.is_empty() {
+            Type::Named(name.into())
+        } else {
+            Type::Generic(
+                name.into(),
+                parameters.iter().cloned().map(Type::Named).collect(),
+            )
+        })
+    }
+
+    pub(super) fn expect_type_ident(&mut self) -> Result<String, Diagnostic> {
+        if matches!(self.peek_kind(), TokenKind::Ident(name) if name == "Self") {
+            return Err(self.err(
+                ErrorCode::E0102,
+                "`Self` is reserved for the enclosing method's type",
+            ));
+        }
+        self.expect_ident()
     }
 }
 

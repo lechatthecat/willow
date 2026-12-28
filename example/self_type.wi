@@ -1,0 +1,12 @@
+// Self preserves the declaring type's generic arguments.
+class Cell<T> {
+    pub value: T;
+    pub init(self, value: T) { self.value = value; }
+    pub fn choose(self, other: Self) -> Self { other }
+    pub static fn identity(value: Self) -> Self { value }
+}
+fn main() {
+    let first = new Cell(20);
+    let second = new Cell(42);
+    println(Cell<i64>::identity(first.choose(second)).value);
+}

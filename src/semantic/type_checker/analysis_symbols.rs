@@ -56,6 +56,16 @@ impl TypeChecker {
         }
         let mut editable = None;
         for usage in &program.type_uses {
+            if usage.lexical_self {
+                if self.capture_call_sites {
+                    let canonical = self.canonical_type_name(&usage.name);
+                    self.record_type_reference("Self", &Type::Named(canonical), usage.span);
+                    if let Some(reference) = self.analysis_symbols.references.last_mut() {
+                        reference.role = "self-type".into();
+                    }
+                }
+                continue;
+            }
             if let Some(owner) = owners.owner(usage) {
                 if !self.capture_call_sites {
                     continue;

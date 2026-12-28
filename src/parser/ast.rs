@@ -302,6 +302,9 @@ pub struct Program {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypeUse {
+    /// Lexical alias: navigable to its owner, but not an editable owner spelling.
+    #[serde(default)]
+    pub lexical_self: bool,
     pub name: String,
     pub span: Span,
 }

@@ -10621,3 +10621,181 @@ fn task_loan_cascade_is_shared_by_human_and_json_consumers() {
         }
     }
 }
+
+#[test]
+fn self_type_module_execution_navigation_and_rename() {
+    let f = Fixture::new();
+    fs::write(
+        f.0.join("src/order.wi"),
+        "module order;
+pub open class Order {
+ pub qty: i64;
+ pub init(self, qty: i64) { self.qty = qty; }
+ pub fn choose(self, x: Self) -> Self { x }
+}
+",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("src/main.wi"),
+        "import order;
+fn main() { let a = new order::Order(1); let b = new order::Order(42); println(a.choose(b).qty); }
+",
+    )
+    .unwrap();
+    let result = f.json(&["references", "order::Order"], 0);
+    let references = result["result"]["references"].as_array().unwrap();
+    assert_eq!(
+        references
+            .iter()
+            .filter(|r| r["role"] == "self-type")
+            .count(),
+        2,
+        "{result}"
+    );
+    let build = f.run(&["build", ".", "-o", "app.exe"]);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(f.0.join("app.exe")).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
+    f.json(&["rename", "order::Order", "Purchase"], 0);
+    let source = fs::read_to_string(f.0.join("src/order.wi")).unwrap();
+    assert!(source.contains("class Purchase"), "{source}");
+    assert!(source.contains("x: Self) -> Self"), "{source}");
+    let check = f.run(&["check", "."]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[test]
+fn self_type_generic_interface_inheritance_and_negative_controls() {
+    let f = Fixture::new();
+    let source = r#"
+import std::collections::Array;
+interface Identity { fn keep(self, x: Self) -> Self { x } }
+class Impl implements Identity { pub init(self) {} }
+open class Base {
+ pub n: i64;
+ pub init(self, n: i64) { self.n = n; }
+ pub fn keep(self, x: Self) -> Self { x }
+}
+class Child extends Base { pub init(self, n: i64) { super.init(n); } }
+class Pair<A, B> {
+ pub a: A; pub b: B;
+ pub init(self, a: A, b: B) { self.a = a; self.b = b; }
+ pub fn keep<U>(self, x: Self, ignored: U) -> Self { x }
+ pub static fn same(x: Self) -> Self { x }
+}
+fn main() {
+ let i: Identity = new Impl();
+ let j = i.keep(i);
+ let c = new Child(3);
+ let b: Base = c.keep(new Base(42));
+ let p = new Pair(42, true);
+ let q = Pair<i64, bool>::same(p.keep(p, "ok"));
+ let nested = new Pair(p, [p]);
+ let kept = Pair<Pair<i64, bool>, Array<Pair<i64, bool>>>::same(nested.keep(nested, 0));
+ println(b.n + q.a + kept.a.a - 42);
+}
+"#;
+    fs::write(f.0.join("src/main.wi"), source).unwrap();
+    let check = f.run(&["check", "."]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let build = f.run(&["build", ".", "-o", "app.exe"]);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(f.0.join("app.exe")).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "84\n");
+    let explicit = source
+        .replacen("x: Self) -> Self", "x: Identity) -> Identity", 1)
+        .replacen("x: Self) -> Self", "x: Base) -> Base", 1)
+        .replace(
+            "x: Self, ignored: U) -> Self",
+            "x: Pair<A, B>, ignored: U) -> Pair<A, B>",
+        )
+        .replace("same(x: Self) -> Self", "same(x: Pair<A, B>) -> Pair<A, B>");
+    fs::write(f.0.join("src/main.wi"), explicit).unwrap();
+    let build = f.run(&["build", ".", "-o", "explicit.exe"]);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(f.0.join("explicit.exe")).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "84\n");
+    for bad in [
+        source.replace("let b: Base", "let b: Child"),
+        source.replace("p.keep(p,", "p.keep(new Pair(true, 42),"),
+    ] {
+        fs::write(f.0.join("src/main.wi"), bad).unwrap();
+        assert!(!f.run(&["check", "."]).status.success());
+    }
+}
+
+#[test]
+fn self_type_generic_alias_navigation_and_rename_at_use() {
+    let f = Fixture::new();
+    let source = "module order;
+pub class Box<T> {
+ pub value: T;
+ pub init(self, value: T) { self.value = value; }
+ pub fn same(self, x: Self) -> Self { x }
+}
+";
+    fs::write(f.0.join("src/order.wi"), source).unwrap();
+    fs::write(
+        f.0.join("src/main.wi"),
+        "import order::Box as Cell;
+fn main() { let x = new Cell(42); println(x.same(x).value); }
+",
+    )
+    .unwrap();
+    let refs = f.json(&["references", "order::Box"], 0);
+    assert_eq!(
+        refs["result"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["role"] == "self-type")
+            .count(),
+        2,
+        "{refs}"
+    );
+    let col = source.lines().nth(4).unwrap().find("Self").unwrap() + 1;
+    let selector = format!("src/order.wi:5:{col}");
+    f.json(&["rename", &selector, "Container"], 0);
+    let changed = fs::read_to_string(f.0.join("src/order.wi")).unwrap();
+    assert!(changed.contains("class Container<T>"), "{changed}");
+    assert!(changed.contains("x: Self) -> Self"), "{changed}");
+    let check = f.run(&["check", "."]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let parameter_col = changed.lines().nth(1).unwrap().find("<T>").unwrap() + 2;
+    let parameter = format!("src/order.wi:2:{parameter_col}");
+    let reject = f.run(&["rename", &parameter, "Self", "--dry-run"]);
+    assert!(!reject.status.success());
+    assert!(
+        String::from_utf8_lossy(&reject.stdout).contains("reserved")
+            || String::from_utf8_lossy(&reject.stderr).contains("reserved"),
+        "{reject:?}"
+    );
+}

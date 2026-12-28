@@ -1038,7 +1038,11 @@ impl TypeChecker {
         // user classes. Source-backed ABI declarations must nevertheless use
         // the same storage shape as checked values. Their declaration owns
         // this substitution; source access was checked at the written type site.
-        let mut storage = ty.clone();
+        // Checked method signatures can contain compiled instance names while
+        // actual arguments already carry their logical generic structure.
+        // Compare both through the same representation before matching shapes.
+        let mut storage =
+            ty.substitute_names(|name| self.generics.logical_types.get(name).cloned());
         let mut pending = vec![&mut storage];
         while let Some(node) = pending.pop() {
             if let Type::Generic(name, args) = node {

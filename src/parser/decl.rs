@@ -361,7 +361,7 @@ impl Parser<'_> {
         }
         loop {
             let span = self.current_span();
-            let name = self.expect_ident()?;
+            let name = self.expect_type_ident()?;
             #[cfg(test)]
             GENERIC_PARAMETER_LOOKUPS.with(|count| count.set(count.get() + 1));
             if !seen.insert(name.clone()) {
@@ -476,7 +476,7 @@ impl Parser<'_> {
     pub(super) fn parse_enum_decl(&mut self, public: bool) -> Result<EnumDecl, Diagnostic> {
         let start = self.current_span();
         self.expect(TokenKind::Enum)?;
-        let name = self.expect_ident()?;
+        let name = self.expect_type_ident()?;
         let (type_params, bounds) = self.parse_type_parameters()?;
         self.expect(TokenKind::LBrace)?;
         let mut variants = Vec::new();
@@ -521,7 +521,7 @@ impl Parser<'_> {
     pub(super) fn parse_class(&mut self, modifiers: Modifiers) -> Result<ClassDecl, Diagnostic> {
         let start = self.current_span();
         self.expect(TokenKind::Class)?;
-        let name = self.expect_ident()?;
+        let name = self.expect_type_ident()?;
 
         let (type_params, mut bounds) = match self.parse_type_parameters() {
             Ok(params) => params,
@@ -567,6 +567,7 @@ impl Parser<'_> {
         self.parse_where_clause(&type_params, &mut bounds)?;
         self.expect(TokenKind::LBrace)?;
 
+        let self_type = Self::signature_owner(&name, &type_params);
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         let mut constructors = Vec::new();
@@ -590,7 +591,11 @@ impl Parser<'_> {
                     }
                 }
                 MemberHead::Method(modifiers) => {
-                    let mut method = self.parse_method(modifiers, &type_params)?;
+                    let saved = self.signature_self.replace(self_type.clone());
+                    let result = self.parse_method(modifiers, &type_params);
+                    self.signature_self = saved;
+                    self.in_self_signature = false;
+                    let mut method = result?;
                     Self::reject_sending(&contracts, &method.params, "methods")?;
                     method.effect_contracts = contracts;
                     methods.push(method);
@@ -628,14 +633,14 @@ impl Parser<'_> {
     pub(super) fn parse_interface(&mut self, public: bool) -> Result<InterfaceDecl, Diagnostic> {
         let start = self.current_span();
         self.expect(TokenKind::Interface)?;
-        let name = self.expect_ident()?;
+        let name = self.expect_type_ident()?;
         // Optional generic type parameters: `<T>` or `<T, U>`.
         let mut type_params = Vec::new();
         let mut bounds = Vec::new();
         if self.eat(TokenKind::Lt) {
             while !matches!(self.peek_kind(), TokenKind::Gt | TokenKind::Eof) {
                 let span = self.current_span();
-                let parameter = self.expect_ident()?;
+                let parameter = self.expect_type_ident()?;
                 if self.check(TokenKind::Colon) {
                     bounds.push(self.parse_type_bound(parameter.clone(), span)?);
                 }
@@ -653,6 +658,7 @@ impl Parser<'_> {
                 let start = self.current_span();
                 let name = self.parse_module_path()?;
                 self.type_uses.push(TypeUse {
+                    lexical_self: false,
                     name: name.clone(),
                     span: start.to(self.tokens[self.pos - 1].span),
                 });
@@ -690,6 +696,7 @@ impl Parser<'_> {
 
         self.default_import_usage.begin(!type_params.is_empty());
         self.default_import_usage.type_parameters(&type_params);
+        let self_type = Self::signature_owner(&name, &type_params);
         let mut methods = Vec::new();
         while !self.check(TokenKind::RBrace) && !self.at_eof() {
             let contracts = self.parse_effect_contracts()?;
@@ -723,7 +730,11 @@ impl Parser<'_> {
                     self.err_structural("expected an interface method (`fn name(...) -> Type;`)")
                 );
             }
-            let mut method = self.parse_interface_method(&type_params)?;
+            let saved = self.signature_self.replace(self_type.clone());
+            let result = self.parse_interface_method(&type_params);
+            self.signature_self = saved;
+            self.in_self_signature = false;
+            let mut method = result?;
             Self::reject_sending(&contracts, &method.params, "interface methods")?;
             method.effect_contracts = contracts;
             methods.push(method);
@@ -821,6 +832,7 @@ impl Parser<'_> {
         }
         let (type_params, mut bounds) = self.parse_type_parameters_within(enclosing)?;
         self.default_import_usage.type_parameters(&type_params);
+        self.in_self_signature = true;
         let (receiver_mutable, params) = self.parse_method_params(false).await?;
 
         let return_type = if self.eat(TokenKind::Arrow) {
@@ -828,6 +840,7 @@ impl Parser<'_> {
         } else {
             Type::Void
         };
+        self.in_self_signature = false;
         self.parse_method_where_clause(&type_params, enclosing, true, &mut bounds)?;
 
         // A method with a body (`{ ... }`) is a DEFAULT method;
@@ -870,6 +883,7 @@ impl Parser<'_> {
             parts.push(self.expect_ident()?);
         }
         self.type_uses.push(TypeUse {
+            lexical_self: false,
             name: parts.join("::"),
             span: start.to(self.tokens[self.pos - 1].span),
         });
@@ -997,6 +1011,7 @@ impl Parser<'_> {
                 }
                 self.advance();
                 self.type_uses.push(TypeUse {
+                    lexical_self: false,
                     name: parameter.clone(),
                     span: start,
                 });
@@ -1037,6 +1052,7 @@ impl Parser<'_> {
             ));
         }
         let (type_params, mut bounds) = self.parse_type_parameters_within(enclosing)?;
+        self.in_self_signature = true;
         let (receiver_mutable, params) = self
             .parse_method_params(modifiers.contains(Modifiers::STATIC))
             .await?;
@@ -1045,6 +1061,7 @@ impl Parser<'_> {
         } else {
             Type::Void
         };
+        self.in_self_signature = false;
         let constraint =
             self.parse_method_where_clause(&type_params, enclosing, false, &mut bounds)?;
         let body = self.parse_callable_block()?;

@@ -469,3 +469,24 @@ compiled module. A failed check raises a recoverable `integer overflow` panic
 with the source location and runs `defer`. `wrapping_*` and `checked_*`
 methods, division, remainder and array bounds keep their own behavior. See the
 [example](../example/integer_overflow.wi).
+
+### The `Self` type in method signatures
+
+In a class or interface method's parameter and return annotations, `Self` means
+that declaration's type, including its generic parameters. For example,
+`Cell<T>::choose(self, other: Self) -> Self` has the same types as
+`choose(self, other: Cell<T>) -> Cell<T>`. Nested annotations such as
+`Array<Self>`, `Self?`, tuples and callable types use the same rule.
+Static class methods may also use it.
+
+This is a lexical alias: an inherited method keeps its declaring base type.
+In an interface it means the interface type, not the implementing class; an
+implementation can write the interface name explicitly. It does not introduce
+a covariant or dynamically rebound return type. The lowercase `self` receiver
+is unchanged.
+
+`Self` cannot take additional type arguments or path components. It is not
+available in fields, constructors, enum payloads, free functions, method bodies,
+type-parameter bounds or `where` clauses. Type declarations and type parameters
+cannot be named `Self`. Owner renames preserve the `Self` spelling.
+See `example/self_type.wi` for a runnable generic example.

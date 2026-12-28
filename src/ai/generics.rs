@@ -478,7 +478,8 @@ pub(super) fn restore(
                 ));
             // Expanded programs drop their templates, so an annotation such as
             // `Box<i64>` resolves to no checked class; it names the template.
-            let template = (r.role == "type" && kind == SymbolKind::BuiltinType)
+            let template = (matches!(r.role.as_str(), "type" | "self-type")
+                && kind == SymbolKind::BuiltinType)
                 .then(|| {
                     let span = sources.get(&unit)?.class_templates.get(&r.target.name)?;
                     class_declarations.get(span).copied()
