@@ -84,6 +84,77 @@ fn main() {
 }
 
 #[test]
+fn gc_tlab_literals_alone_keep_the_inline_path_supplied() {
+    // Nothing but array literals: their misses alone must refill the block the
+    // inline path reads, so misses follow allocated bytes, not literal count.
+    let src = r#"
+fn churn(count: i64) -> i64 {
+    let mut sum = 0;
+    let mut i = 0;
+    while i < count {
+        let values = [i, 1, 2, 3];
+        sum = sum + values[0];
+        i = i + 1;
+    }
+    return sum;
+}
+fn main() {
+    let slow = gc_tlab_slow_allocations();
+    let refills = gc_tlab_refills();
+    println(churn(20000));
+    println(gc_tlab_slow_allocations() - slow <= 40);
+    println(gc_tlab_refills() - refills <= 40);
+}
+"#;
+    let project = TestProject::new("gc_tlab_literals", &[("main.wi", src)]);
+    assert!(project.compile("main.wi").status.success());
+    let output = project.run_with_env(&[("WILLOW_GC_STRESS", "")]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "199990000\ntrue\ntrue\n"
+    );
+}
+
+#[test]
+fn gc_tlab_linked_list_growth_does_not_promote_into_a_major_cycle() {
+    let src = r#"
+class Node { pub value: i64; pub next: Option<Node>; }
+fn main() {
+    let mut list: Option<Node> = None;
+    let mut i = 0;
+    while i < 100000 { list = Some(new Node(i, list)); i = i + 1; }
+    println(gc_minor_collections() > 0);
+    println(gc_major_collections());
+    let mut sum = 0;
+    let mut current = list;
+    while current.is_some() {
+        let node = current.unwrap();
+        sum = sum + node.value;
+        current = node.next;
+    }
+    println(sum);
+}
+"#;
+    let project = TestProject::new("gc_tlab_linked_list", &[("main.wi", src)]);
+    assert!(project.compile("main.wi").status.success());
+    let output = project.run_with_env(&[("WILLOW_GC_STRESS", "")]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "true\n0\n4999950000\n"
+    );
+}
+
+#[test]
 fn gc_tlab_02_collection_reclaims_fast_and_slow_objects_and_empty_chunk() {
     let src = r#"
 class Box {

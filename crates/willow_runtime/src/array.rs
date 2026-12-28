@@ -362,11 +362,30 @@ pub unsafe extern "C" fn willow_array_new_literal(len: i64, elem_is_ref: i64) ->
     if buffer_bytes(len, elem_is_ref).is_none() {
         crate::failure::fatal_invariant("invalid constant array literal length");
     }
-    let array = allocate_array(len, elem_is_ref);
+    let array = allocate_literal(len, elem_is_ref);
     if array.is_null() {
         crate::failure::resource_exhausted(format_args!("array literal allocation failed"));
     }
     array
+}
+
+/// Literals small enough for the generated inline path refill the block that
+/// path reads; larger ones share the ordinary array allocation.
+fn allocate_literal(len: i64, elem_is_ref: i64) -> *mut u8 {
+    let pair =
+        crate::gc::array_buffer_layout_with_prefix(len, elem_is_ref, len).and_then(|buffer| {
+            crate::gc::alloc_generated_pair_slow(crate::gc::array_handle_layout(), buffer)
+        });
+    let Some([handle, buffer]) = pair else {
+        return allocate_array(len, elem_is_ref);
+    };
+    if buffer.is_null() {
+        return buffer;
+    }
+    // SAFETY: Both fresh allocations have the requested aligned extents. No collection
+    // occurs between the buffer allocation and this initialization.
+    unsafe { init_array_with_prefix(handle, buffer, len, elem_is_ref, len) };
+    handle
 }
 
 // Shared allocation/GC/rooting path. Both callers validate non-negative length;

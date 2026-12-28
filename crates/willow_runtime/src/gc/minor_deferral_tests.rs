@@ -555,6 +555,8 @@ fn minor_deferral_pending_sweep_uses_fixed_runway_then_waits() {
     // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
     // or subsequent access relies on the discarded heap.
     unsafe { reset_internal() };
+    // No minor may run while the fixture fills one chunk's worth of objects.
+    runtime().heap.lock().unwrap().nursery_threshold_bytes = usize::MAX;
     let tls = tlab_state_for_test();
     let payload = (GC_TLAB_MAX_OBJECT_SIZE - GC_HEADER_SIZE) as i64;
     let objects = GC_TLAB_CHUNK_SIZE / GC_TLAB_MAX_OBJECT_SIZE;
