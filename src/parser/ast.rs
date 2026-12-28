@@ -407,6 +407,8 @@ pub enum EffectContractKind {
     NoBlock,
     NoSuspend,
     NoIo,
+    /// No IO except effects of invoked callback parameters.
+    NoIoExceptCallbacks,
     NoPanic,
     NoAlloc,
 }
@@ -422,6 +424,7 @@ impl EffectContractKind {
             Self::NoBlock => "no_block",
             Self::NoSuspend => "no_suspend",
             Self::NoIo => "no_io",
+            Self::NoIoExceptCallbacks => "no_io_except_callbacks",
             Self::NoPanic => "no_panic",
             Self::NoAlloc => "no_alloc",
         }
@@ -434,7 +437,7 @@ impl EffectContractKind {
             Self::NoWait => E::MAY_BLOCK.union(E::MAY_SUSPEND),
             Self::NoBlock => E::MAY_BLOCK,
             Self::NoSuspend => E::MAY_SUSPEND,
-            Self::NoIo => E::MAY_IO,
+            Self::NoIo | Self::NoIoExceptCallbacks => E::MAY_IO,
             Self::NoPanic => E::MAY_PANIC.union(E::MAY_CHECKED_PANIC),
             Self::NoAlloc => E::MAY_ALLOCATE,
         }

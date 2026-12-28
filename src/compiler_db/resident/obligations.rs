@@ -834,7 +834,17 @@ impl Refresh<'_> {
         // binding at an existing witness step also invalidates its path.
         // In either case solve those paths jointly, with the candidate syntax.
         let mut dirty = HashSet::new();
+        // Closed aggregate effects cannot prove an unchanged relative obligation.
+        let relative = paths.is_some_and(|p| {
+            p.roots.iter().any(|&id| {
+                source
+                    .contracts(id)
+                    .iter()
+                    .any(|c| c.kind == EffectContractKind::NoIoExceptCallbacks)
+            })
+        });
         if let Some(paths) = paths
+            && !relative
             && self.sites.is_some()
             && edited.iter().all(|id| {
                 paths.summaries.contains_key(id)
@@ -871,7 +881,7 @@ impl Refresh<'_> {
             demands,
             &mut self.work.edges,
             |id, kind| {
-                if dirty.contains(&id) {
+                if kind == EffectContractKind::NoIoExceptCallbacks || dirty.contains(&id) {
                     return false;
                 }
                 let Some(summary) = paths.and_then(|p| p.summaries.get(&id)) else {

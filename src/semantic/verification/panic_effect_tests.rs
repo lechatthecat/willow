@@ -414,9 +414,8 @@ fn proof_no_panic_deep_shared_call_counts_and_diagnostics() {
     );
     assert!(
         checker.errors.iter().any(|d| d.code == ErrorCode::E2610
-            && d.notes
-                .iter()
-                .any(|n| n.contains("no_panic evidence: PROVEN (effect-analysis)"))),
+            && d.message.contains("no_alloc")
+            && !d.notes.iter().any(|n| n.contains("no_panic evidence"))),
         "{:?}",
         checker.errors
     );

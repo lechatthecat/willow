@@ -646,10 +646,20 @@ fn lost_effect_contracts(report: &SemanticDiff) -> usize {
         .iter()
         .filter(|change| {
             change.contract.as_ref().is_some_and(|contract| {
-                contract_bits(&contract.base) & !contract_bits(&contract.target) != 0
+                contract_guarantees(&contract.base) & !contract_guarantees(&contract.target) != 0
             })
         })
         .count()
+}
+
+// Relative guarantees are not runtime masks: callback effects remain observable.
+fn contract_guarantees(contracts: &BTreeSet<String>) -> u16 {
+    u16::from(contract_bits(contracts))
+        | if contracts.contains("no_io") || contracts.contains("no_io_except_callbacks") {
+            1 << 8
+        } else {
+            0
+        }
 }
 
 fn contract_bits(contracts: &BTreeSet<String>) -> u8 {
@@ -1055,8 +1065,8 @@ fn contract_difference(
     } else if target.is_empty() {
         ContractChange::Removed
     } else {
-        let base_bits = contract_bits(base);
-        let target_bits = contract_bits(target);
+        let base_bits = contract_guarantees(base);
+        let target_bits = contract_guarantees(target);
         if base_bits == target_bits {
             ContractChange::Equivalent
         } else if base_bits & !target_bits == 0 {

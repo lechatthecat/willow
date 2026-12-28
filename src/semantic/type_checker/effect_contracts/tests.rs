@@ -2420,3 +2420,222 @@ fn branching_callback_alias_depth_preserves_identity() {
         }
     }
 }
+
+#[test]
+fn relative_io_contract_body_and_callback_controls() {
+    for prefix in ["", "pub "] {
+        for body in [
+            "return f(x);",
+            "let g = f; return g(x);",
+            "return relay(f, x);",
+            "let g = |v: i64| f(v); return g(x);",
+        ] {
+            for caller in [
+                "",
+                "apply(|v: i64| v, 1);",
+                "apply(|v: i64| { println(v); return v; }, 1);",
+            ] {
+                let source = format!(
+                    "fn relay(f: fn(i64)->i64, x:i64)->i64 {{ return f(x); }} @effects(no_io_except_callbacks) {prefix}fn apply(f:fn(i64)->i64,x:i64)->i64 {{ {body} }} fn main() {{ {caller} }}"
+                );
+                assert!(
+                    contract_errors(&source).is_empty(),
+                    "{source}: {:?}",
+                    contract_errors(&source)
+                );
+                for own in [
+                    format!("println(x); {body}"),
+                    "let value = f(x); println(value); return value;".to_owned(),
+                ] {
+                    let bad = source.replace(body, &own);
+                    let errors = contract_errors(&bad);
+                    assert!(
+                        errors.iter().any(|d| d.code == ErrorCode::E2610),
+                        "{bad}: {errors:?}"
+                    );
+                    assert!(
+                        errors
+                            .iter()
+                            .all(|d| !d.notes.iter().any(|n| n.contains("no_panic evidence"))),
+                        "{errors:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn relative_io_contract_keeps_callsite_effects() {
+    for callback in ["|v:i64|v", "|v:i64|{println(v);return v;}"] {
+        let source = format!(
+            "@effects(no_io_except_callbacks) pub fn apply(f:fn(i64)->i64,x:i64)->i64{{return f(x);}} @effects(no_io) fn user()->i64{{return apply({callback},1);}} fn main(){{user();}}"
+        );
+        assert_eq!(
+            contract_errors(&source).is_empty(),
+            !callback.contains("println"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn relative_io_contract_implication_is_directional() {
+    let contract = |kind| EffectContract {
+        kind,
+        span: Span::dummy(),
+    };
+    assert!(preserves_contract(
+        &[contract(EffectContractKind::NoIo)],
+        EffectContractKind::NoIoExceptCallbacks
+    ));
+    assert!(!preserves_contract(
+        &[contract(EffectContractKind::NoIoExceptCallbacks)],
+        EffectContractKind::NoIo
+    ));
+}
+
+#[test]
+fn relative_io_contract_delegated_values_and_recursion() {
+    for (params, body, valid) in [
+        ("f:fn(fn(i64)->i64)->i64", "return f(|v:i64|v);", true),
+        (
+            "f:fn(fn(i64)->i64)->i64",
+            "return f(|v:i64|{println(v);return v;});",
+            false,
+        ),
+        (
+            "f:fn(fn(i64)->i64)->i64,g:fn(i64)->i64",
+            "return f(g);",
+            true,
+        ),
+        (
+            "f:fn(i64)->i64,x:i64",
+            "if x==0{return f(x);}return apply(f,x-1);",
+            true,
+        ),
+        (
+            "f:fn(i64)->i64,g:fn(i64)->i64,x:i64",
+            "return f(g(x));",
+            true,
+        ),
+        ("f:fn(i64)->i64,x:i64", "let a=[f];return a[0](x);", false),
+    ] {
+        let source = format!(
+            "import std::collections::Array; @effects(no_io_except_callbacks) pub fn apply({params})->i64{{{body}}} fn main(){{}}"
+        );
+        let errors = contract_errors(&source);
+        if body == "return f(g);" {
+            // Passing a read-only callback to an opaque callback has a separate
+            // ownership obligation. Its effect remains parameter-relative.
+            assert!(!errors.is_empty());
+            assert!(
+                errors.iter().all(|d| d.code == ErrorCode::E2408),
+                "{errors:?}"
+            );
+        } else {
+            assert_eq!(errors.is_empty(), valid, "{source}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn relative_io_contract_scaling() {
+    use crate::semantic::param_effects::{
+        JUDGE_STAGE_STATE, JUDGE_STAGE_WORK, JUDGE_STATE, JUDGE_WORK,
+    };
+    for depth in [false, true] {
+        for n in [8, 32, 128] {
+            let mut source = String::new();
+            for i in 0..n {
+                let body = if depth && i > 0 {
+                    format!("h{}(f,x)", i - 1)
+                } else {
+                    "f(x)".into()
+                };
+                source.push_str(&format!("@effects(no_io_except_callbacks) pub fn h{i}(f:fn(i64)->i64,x:i64)->i64{{return {body};}}"));
+            }
+            source.push_str("fn main(){}");
+            JUDGE_WORK.with(|v| v.set(0));
+            JUDGE_STATE.with(|v| v.set(0));
+            JUDGE_STAGE_WORK.with(|v| v.set(0));
+            JUDGE_STAGE_STATE.with(|v| v.set(0));
+            assert!(contract_errors(&source).is_empty());
+            println!(
+                "relative depth={depth} n={n} work={} state={}",
+                JUDGE_WORK.with(|v| v.get()) + JUDGE_STAGE_WORK.with(|v| v.get()),
+                JUDGE_STATE.with(|v| v.get()) + JUDGE_STAGE_STATE.with(|v| v.get())
+            );
+        }
+    }
+}
+
+/// Keep depth fixed while root fans out to N branches that share one callee.
+/// An unrelated IO caller must not contaminate the pure root's substitutions.
+#[test]
+fn relative_io_contract_shared_callee_fanout() {
+    use crate::semantic::param_effects::{
+        JUDGE_STAGE_STATE, JUDGE_STAGE_WORK, JUDGE_STATE, JUDGE_WORK,
+    };
+    for io in [false, true] {
+        for n in [8, 32, 128] {
+            let mut source = String::from(
+                "fn quiet(x:i64)->i64{return x;} fn loud(x:i64)->i64{println(x);return x;} \
+                 @effects(no_io_except_callbacks) pub fn shared(f:fn(i64)->i64,x:i64)->i64{return f(x);}",
+            );
+            for i in 0..n {
+                source.push_str(&format!(
+                    "@effects(no_io_except_callbacks) pub fn branch{i}(f:fn(i64)->i64,x:i64)->i64{{return shared(f,x);}}"
+                ));
+            }
+            source.push_str("@effects(no_io) fn root(){");
+            let callback = if io { "loud" } else { "quiet" };
+            for i in 0..n {
+                source.push_str(&format!("branch{i}({callback},1);"));
+            }
+            source.push_str("} fn unrelated(){shared(loud,1);} fn main(){root();unrelated();}");
+            JUDGE_WORK.with(|v| v.set(0));
+            JUDGE_STATE.with(|v| v.set(0));
+            JUDGE_STAGE_WORK.with(|v| v.set(0));
+            JUDGE_STAGE_STATE.with(|v| v.set(0));
+            let errors = contract_errors(&source);
+            if io {
+                assert_eq!(errors.len(), 1, "n={n}: {errors:?}");
+                assert_eq!(errors[0].code, ErrorCode::E2610);
+                assert!(errors[0].message.contains("`root`"), "{errors:?}");
+                assert!(!errors[0].undetermined, "{errors:?}");
+            } else {
+                assert!(errors.is_empty(), "n={n}: {errors:?}");
+            }
+            println!(
+                "relative shared-callee-fanout io={io} branches={n} work={} state={}",
+                JUDGE_WORK.with(|v| v.get()) + JUDGE_STAGE_WORK.with(|v| v.get()),
+                JUDGE_STATE.with(|v| v.get()) + JUDGE_STAGE_STATE.with(|v| v.get())
+            );
+        }
+    }
+}
+
+#[test]
+fn relative_io_contract_generic_and_method_controls() {
+    for body in ["return f(x);", "println(1); return f(x);"] {
+        for declaration in [
+            format!(
+                "@effects(no_io_except_callbacks) pub fn apply<T>(f:fn(T)->T,x:T)->T{{{body}}} fn main(){{apply(|x:i64|x,1);}}"
+            ),
+            format!(
+                "class C{{@effects(no_io_except_callbacks) pub fn apply(self,f:fn(i64)->i64,x:i64)->i64{{{body}}}}} fn main(){{new C().apply(|v:i64|{{println(v);return v;}},1);}}"
+            ),
+            format!(
+                "interface I{{@effects(no_io_except_callbacks) fn apply(self,f:fn(i64)->i64,x:i64)->i64;}} class C implements I{{pub fn apply(self,f:fn(i64)->i64,x:i64)->i64{{{body}}}}} fn main(){{new C().apply(|v:i64|{{println(v);return v;}},1);}}"
+            ),
+        ] {
+            let errors = contract_errors(&declaration);
+            assert_eq!(
+                errors.is_empty(),
+                !body.contains("println"),
+                "{declaration}: {errors:?}"
+            );
+        }
+    }
+}

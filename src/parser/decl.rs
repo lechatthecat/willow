@@ -4,11 +4,12 @@ use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::lexer::token::TokenKind;
 use crate::parser::ast::ExprKind;
 
-const EFFECT_CONTRACT_NAMES: [&str; 7] = [
+const EFFECT_CONTRACT_NAMES: [&str; 8] = [
     "no_wait",
     "no_block",
     "no_suspend",
     "no_io",
+    "no_io_except_callbacks",
     "no_panic",
     "no_alloc",
     "pure",
@@ -160,8 +161,8 @@ impl Parser {
     /// Resolve the closed set of built-in contract names at declaration time.
     pub(super) fn parse_effect_contracts(&mut self) -> Result<Vec<EffectContract>, Diagnostic> {
         let mut contracts = Vec::<EffectContract>::new();
-        // Contracts form a set. The closed vocabulary bounds this scan to nine
-        // entries, including under arbitrarily repeated attributes.
+        // Contracts form a set. The closed vocabulary bounds this scan,
+        // including under arbitrarily repeated attributes.
         let mut push = |contract: EffectContract| {
             if !contracts.iter().any(|c| {
                 #[cfg(test)]
@@ -212,6 +213,7 @@ impl Parser {
                     "no_block" => EffectContractKind::NoBlock,
                     "no_suspend" => EffectContractKind::NoSuspend,
                     "no_io" => EffectContractKind::NoIo,
+                    "no_io_except_callbacks" => EffectContractKind::NoIoExceptCallbacks,
                     "no_panic" => EffectContractKind::NoPanic,
                     "no_alloc" => EffectContractKind::NoAlloc,
                     _ => {
@@ -1783,6 +1785,7 @@ mod effect_contract_diagnostic_tests {
             ("@pure @effects(pure)", 1),
             ("@effects(pure, pure)", 1),
             ("@effects(pure, no_panic)", 2),
+            ("@effects(pure, no_io_except_callbacks)", 2),
             ("@verified @effects(pure, no_panic)", 3),
             (
                 "@effects(no_wait, no_block, no_suspend, no_io, no_panic, no_alloc, pure) @verified @sending",
@@ -1857,7 +1860,7 @@ mod effect_contract_diagnostic_tests {
                 assert_eq!(
                     error.helps,
                     [format!(
-                        "valid effect contracts: no_wait, no_block, no_suspend, no_io, no_panic, no_alloc, pure; did you mean `{closest}`?"
+                        "valid effect contracts: no_wait, no_block, no_suspend, no_io, no_io_except_callbacks, no_panic, no_alloc, pure; did you mean `{closest}`?"
                     )]
                 );
             }
@@ -1903,7 +1906,7 @@ mod effect_contract_diagnostic_tests {
         for length in [16, 256, 4096] {
             EDIT_CELLS.with(|n| n.set(0));
             closest_effect_contract(&"x".repeat(length));
-            EDIT_CELLS.with(|n| assert_eq!(n.get(), 50 * length));
+            EDIT_CELLS.with(|n| assert_eq!(n.get(), 72 * length));
         }
     }
 }

@@ -5442,3 +5442,40 @@ fn independent_callable_export_retained_edits_match_cold_checks() {
         compare_edit(&mut revision, &path, &source, valid);
     }
 }
+
+#[test]
+fn relative_io_contract_rechecks_masked_own_effect_edits() {
+    for frame in [
+        "@effects(no_io_except_callbacks) pub fn apply(f:fn(i64)->i64,x:i64)->i64{BODY return f(x);} fn main(){apply(|v:i64|{println(v);return v;},1);}",
+        "fn helper(f:fn(i64)->i64,x:i64)->i64{BODY return f(x);} @effects(no_io_except_callbacks) pub fn apply(f:fn(i64)->i64,x:i64)->i64{return helper(f,x);} fn main(){apply(|v:i64|{println(v);return v;},1);}",
+        "interface I{@effects(no_io_except_callbacks) fn apply(self,f:fn(i64)->i64,x:i64)->i64;} class C implements I{pub fn apply(self,f:fn(i64)->i64,x:i64)->i64{BODY return f(x);}} fn main(){new C().apply(|v:i64|{println(v);return v;},1);}",
+    ] {
+        let project = super::super::tests::Project::new();
+        let path = project.0.join("main.wi");
+        let mut revision = CheckingRevision::default();
+        for (body, valid) in [("", true), ("println(x);", false), ("", true)] {
+            compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
+        }
+    }
+}
+
+#[test]
+fn relative_io_contract_call_target_edit_results() {
+    let frame = "fn quiet(x:i64){} fn loud(x:i64){println(x);} @effects(no_io_except_callbacks) pub fn apply(f:fn(i64)->i64,x:i64)->i64{BODY(x);return f(x);} fn main(){apply(|v:i64|{println(v);return v;},1);}";
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    let mut previous = None;
+    for (body, valid) in [("quiet", true), ("loud", false), ("quiet", true)] {
+        compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
+        let state = &revision.accepted.as_ref().unwrap().frontend;
+        let reused = previous
+            .as_ref()
+            .is_some_and(|old| Rc::ptr_eq(old, &state.frontend.db.effects));
+        println!(
+            "relative edit={body} reused={reused} bodies={}",
+            state.work.bodies
+        );
+        previous = Some(Rc::clone(&state.frontend.db.effects));
+    }
+}

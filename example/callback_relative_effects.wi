@@ -1,0 +1,11 @@
+// The wrapper itself performs no IO; callbacks retain their own effects.
+@effects(no_io_except_callbacks)
+pub fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+    return f(x);
+}
+@effects(no_io)
+fn clean() -> i64 { return apply(|v: i64| v + 1, 41); }
+fn main() {
+    println(clean());
+    apply(|v: i64| { println(v); return v; }, 7);
+}

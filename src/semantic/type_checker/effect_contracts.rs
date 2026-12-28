@@ -399,9 +399,17 @@ fn source_span_index(program: &Program) -> HashMap<(u32, usize, usize), Span> {
 fn preserves_contract(declared: &[EffectContract], inherited: EffectContractKind) -> bool {
     if inherited == EffectContractKind::Pure {
         declared.iter().any(|c| c.kind == EffectContractKind::Pure)
+    } else if inherited == EffectContractKind::NoIoExceptCallbacks {
+        declared.iter().any(|c| {
+            matches!(
+                c.kind,
+                EffectContractKind::NoIo | EffectContractKind::NoIoExceptCallbacks
+            )
+        })
     } else {
         declared
             .iter()
+            .filter(|c| c.kind != EffectContractKind::NoIoExceptCallbacks)
             .fold(RuntimeEffects::NONE, |bits, c| {
                 bits.union(c.kind.forbidden())
             })
@@ -1373,7 +1381,7 @@ impl TypeChecker {
         }
         let mut visited = 0usize;
         let mut children: HashMap<String, Vec<String>> = HashMap::new();
-        let mut obligations: HashMap<String, HashMap<String, [Option<EffectContract>; 8]>> =
+        let mut obligations: HashMap<String, HashMap<String, [Option<EffectContract>; 9]>> =
             HashMap::new();
         let mut queue = VecDeque::new();
         let mut types = HashSet::new();
@@ -1457,6 +1465,7 @@ impl TypeChecker {
                 EffectContractKind::NoBlock => 1,
                 EffectContractKind::NoSuspend => 2,
                 EffectContractKind::NoIo => 5,
+                EffectContractKind::NoIoExceptCallbacks => 8,
                 EffectContractKind::NoPanic => 6,
                 EffectContractKind::NoAlloc => 7,
             };
@@ -1945,11 +1954,14 @@ impl TypeChecker {
         let mut paths: HashMap<(usize, usize), WitnessPaths> = HashMap::new();
         let mut span_index = None;
         for (id, contract) in declarations {
-            let judged = self
-                .param_judgment
-                .as_ref()
-                .and_then(|j| j.roots.get(&id).copied())
-                .unwrap_or(id);
+            let judged = if contract.kind == EffectContractKind::NoIoExceptCallbacks {
+                id
+            } else {
+                self.param_judgment
+                    .as_ref()
+                    .and_then(|j| j.roots.get(&id).copied())
+                    .unwrap_or(id)
+            };
             let Some(summary) = solved.open().1.get(&judged) else {
                 self.push(Diagnostic::new(Severity::Error, ErrorCode::E2610,
                         format!("effect contract `{}` cannot be proven for `{id}`: missing verified summary", contract.kind.name()))
@@ -2077,7 +2089,9 @@ impl TypeChecker {
                 }
             }
             let certainty = certainty.label();
-            if let Some(evidence) = self.proofs.panic_evidence().get(&id) {
+            if contract.kind == EffectContractKind::NoPanic
+                && let Some(evidence) = self.proofs.panic_evidence().get(&id)
+            {
                 diagnostic = diagnostic.with_note(format!(
                     "no_panic evidence: {} ({})",
                     evidence.status.as_str(),

@@ -927,6 +927,9 @@ fn effect_contract_removal_policy_matrix() {
         ("no_io", "no_io,no_alloc", false),
         ("no_io", "no_alloc", true),
         ("no_io,no_alloc", "no_alloc,no_io", false),
+        ("no_io", "no_io_except_callbacks", true),
+        ("no_io_except_callbacks", "no_io", false),
+        ("no_io_except_callbacks", "", true),
     ]);
     for (base, target, lost) in cases {
         fs::write(dir.0.join("main.wi"), source(base)).unwrap();
@@ -1033,4 +1036,25 @@ fn approval_projection_invalid_effect_gain_still_rejected() {
     fs::write(dir.0.join("main.wi"), format!("@effects(no_io) {source}")).unwrap();
     assert_ne!(verify(&o, &p).unwrap().exit_code(), 0);
     assert_ne!(super::super::verify(&o).unwrap().exit_code(), 0);
+}
+
+#[test]
+fn relative_io_contract_change_ordering() {
+    for (a, b, expected) in [
+        ("no_io", "no_io_except_callbacks", ContractChange::Weakened),
+        (
+            "no_io_except_callbacks",
+            "no_io",
+            ContractChange::Strengthened,
+        ),
+        (
+            "no_io_except_callbacks",
+            "no_alloc",
+            ContractChange::Changed,
+        ),
+    ] {
+        let a = [a.to_owned()].into_iter().collect();
+        let b = [b.to_owned()].into_iter().collect();
+        assert_eq!(contract_difference(&a, &b, 0, 0).change, expected);
+    }
 }

@@ -2619,3 +2619,31 @@ fn lock_wait_scalar_constructors_and_default_methods() {
         }
     }
 }
+
+#[test]
+fn relative_io_contract_driver_modules() {
+    for own_io in [false, true] {
+        for callback_io in [false, true] {
+            for caller_contract in [false, true] {
+                let fixture = Fixture::new(&format!(
+                    "import helper::apply; {} fn user()->i64{{return apply(|v:i64|{{{} return v;}},1);}} fn main(){{user();}}",
+                    if caller_contract {
+                        "@effects(no_io)"
+                    } else {
+                        ""
+                    },
+                    if callback_io { "println(v);" } else { "" }
+                ));
+                fs::write(fixture.0.join("helper.wi"), format!("@effects(no_io_except_callbacks) pub fn apply(f:fn(i64)->i64,x:i64)->i64{{{} return f(x);}}", if own_io {"println(x);"} else {""})).unwrap();
+                let output = fixture.command("check");
+                assert_eq!(
+                    output.status.success(),
+                    !(own_io || callback_io && caller_contract),
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    }
+}
