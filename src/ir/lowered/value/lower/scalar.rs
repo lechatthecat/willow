@@ -14,7 +14,7 @@ pub(super) fn lower(
     expr: &mut HirExpr,
     emitted: &mut Vec<SourceInst>,
     locals: &mut Vec<LirLocal>,
-    names: &HashMap<String, LirLocalId>,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
     callables: &Callables,
 ) {
     if !needs_lowering(expr) {
@@ -34,7 +34,7 @@ pub(super) fn lower(
             local
         }
     };
-    expr.kind = HirExprKind::Var(locals[local.0 as usize].name.clone());
+    expr.kind = HirExprKind::Storage(local);
 }
 
 pub(super) fn needs_lowering(expr: &HirExpr) -> bool {
@@ -66,7 +66,7 @@ pub(super) fn lower_validated<'d>(
     expr: &'d HirExpr,
     emitted: &mut Vec<SourceInst>,
     locals: &mut Vec<LirLocal>,
-    names: &HashMap<String, LirLocalId>,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
     callables: &'d Callables,
     plan: &mut ScalarPlan<'d>,
 ) -> Result<LirLocalId, LirLocalId> {
@@ -244,7 +244,7 @@ fn callable_params(ty: &Type) -> &[Type] {
 struct ScalarLowering<'a, 'e, 'r> {
     emitted: &'a mut Vec<SourceInst>,
     locals: &'a mut Vec<LirLocal>,
-    names: &'a HashMap<String, LirLocalId>,
+    names: &'a crate::ir::typed_ast::LocalMap<LirLocalId>,
     callables: &'e Callables<'e, 'r>,
     snapshots: bool,
     plan: &'a mut ScalarPlan<'e>,
@@ -462,8 +462,8 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
         LirOperand::Local(self.emit(value, node.ty.clone(), node.span))
     }
 
-    fn finish_var(&mut self, node: &HirExpr, name: &str) -> LirOperand {
-        let source = LirOperand::Local(self.names[name]);
+    fn finish_local(&mut self, node: &HirExpr, local: LirLocalId) -> LirOperand {
+        let source = LirOperand::Local(local);
         if self.snapshots {
             LirOperand::Local(self.emit(LirRvalue::Use(source), node.ty.clone(), node.span))
         } else {
@@ -658,6 +658,7 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
     fn enter_reference_arg(&mut self, node: &'e HirExpr, place: &'e HirExpr) {
         let captured = match &place.kind {
             HirExprKind::Var(name) => LirPlace::Local(self.names[name]),
+            HirExprKind::Storage(id) => LirPlace::Local(*id),
             HirExprKind::FieldAccess { object, field } => {
                 let local = reserve(object.ty.clone(), self.locals, self.names);
                 self.work.push(Work::CaptureField { object, local });
@@ -843,7 +844,14 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
     ) {
         self.prepare_references(node, args, true, || Some(callee));
         if is_local {
-            let source = self.plan.local_callees[&callee];
+            let HirExprKind::Call {
+                binding: HirCallBinding::Local { local, .. },
+                ..
+            } = &node.kind
+            else {
+                unreachable!("local callable plan")
+            };
+            let source = self.plan.local_callees[local];
             let ty = self.locals[source.0 as usize].ty.clone();
             let snapshot = self.emit(LirRvalue::Use(LirOperand::Local(source)), ty, node.span);
             self.work.push(Work::Finish(
@@ -1197,11 +1205,18 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
             HirExprKind::Bool(value) => {
                 self.values.insert(node, LirOperand::Bool(*value));
             }
+            HirExprKind::Storage(id) => {
+                if node.ty == Type::Never {
+                    return Some(*id);
+                }
+                let operand = self.finish_local(node, *id);
+                self.values.insert(node, operand);
+            }
             HirExprKind::Var(name) => {
                 if node.ty == Type::Never {
                     return Some(self.names[name]);
                 }
-                let operand = self.finish_var(node, name);
+                let operand = self.finish_local(node, self.names[name]);
                 self.values.insert(node, operand);
             }
             HirExprKind::Str(value) => {

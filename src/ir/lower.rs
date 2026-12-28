@@ -21,6 +21,7 @@
 //! rather than silently dropping work, so later slices can extend coverage
 //! incrementally without changing behavior.
 
+use super::typed_ast::{LocalArena, LocalId};
 use crate::parser::ast::ExprKind;
 use crate::semantic::ids::is_self_type_name;
 pub(super) mod defer_stability;
@@ -469,6 +470,7 @@ fn lower_program_except_partial(
                                 let return_type = ctx.normalize(&field.ty);
                                 retype_array_literal(&mut value, &return_type);
                                 functions.push(HirFunction {
+                                    locals: ctx.locals,
                                     requires: Vec::new(),
                                     ensures: Vec::new(),
                                     name: crate::semantic::ids::FunctionId::method(
@@ -890,12 +892,14 @@ fn lower_function(
         ctx.push_scope();
         // Resolve the epilogue local lexically, including inside quantifier
         // loops. A predicate binder named result can still shadow it.
+        let result_local = ctx.locals.allocate(CONTRACT_RESULT.into());
+        ctx.locals.contract_result = Some(result_local);
         ctx.scopes.insert(
             "result".into(),
             Binding {
                 storage: BindingStorage::Stable,
                 ty: return_type.clone(),
-                hir_name: CONTRACT_RESULT.into(),
+                hir_name: result_local,
             },
         );
         let clauses = f
@@ -912,6 +916,7 @@ fn lower_function(
     ctx.deferred_callees
         .resolve(&mut body, Some(&ctx.scopes), ctx.tables.symbols);
     Ok(HirFunction {
+        locals: ctx.locals,
         requires,
         ensures,
         name: f.name.clone().into(),
@@ -944,12 +949,13 @@ fn lower_method(
         let self_ty = self_ty
             .cloned()
             .unwrap_or_else(|| ctx.normalize(&Type::Named(class_name.to_string())));
-        ctx.bind("self".to_string(), self_ty.clone());
+        let self_local = ctx.bind("self".to_string(), self_ty.clone());
+        ctx.locals.receiver = Some(self_local);
         if m.is_interface_default {
             ctx.receiver = Some(self_ty.clone());
         }
         params.push(HirParam {
-            name: "self".to_string(),
+            name: self_local,
             ty: self_ty.into(),
             by_reference: false,
             span: m.span,
@@ -970,6 +976,7 @@ fn lower_method(
     ctx.deferred_callees
         .resolve(&mut body, Some(&ctx.scopes), ctx.tables.symbols);
     Ok(HirFunction {
+        locals: ctx.locals,
         requires: Vec::new(),
         ensures: Vec::new(),
         name: m.name.clone().into(),
@@ -993,10 +1000,11 @@ fn lower_constructor(
     let mut ctx = LowerCtx::new(fn_returns, classes, enums, tables);
     ctx.current_class = Some(class_name.to_owned());
     let self_ty = ctx.normalize(&Type::Named(class_name.to_string()));
-    ctx.bind("self".to_string(), self_ty.clone());
+    let self_local = ctx.bind("self".to_string(), self_ty.clone());
+    ctx.locals.receiver = Some(self_local);
     let mut params = Vec::with_capacity(ctor.params.len() + 1);
     params.push(HirParam {
-        name: "self".to_string(),
+        name: self_local,
         ty: self_ty.into(),
         by_reference: false,
         span: ctor.span,
@@ -1015,6 +1023,7 @@ fn lower_constructor(
     ctx.deferred_callees
         .resolve(&mut body, Some(&ctx.scopes), ctx.tables.symbols);
     Ok(HirFunction {
+        locals: ctx.locals,
         requires: Vec::new(),
         ensures: Vec::new(),
         name: "init".into(),
@@ -1031,13 +1040,7 @@ fn lower_constructor(
 struct Binding {
     storage: BindingStorage,
     ty: Type,
-    /// The HIR name. This is the source name for the first binding of that
-    /// name in a function, and `name$n` for every later one. LIR has a single flat namespace
-    /// per function, so
-    /// two source bindings that shadow each other — sibling `for x` loops, a
-    /// `let` over a parameter, a `match` arm binding over an outer `let` —
-    /// must not arrive there under one name.
-    hir_name: String,
+    hir_name: LocalId,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1061,7 +1064,7 @@ impl BindingStorage {
 // The source type stays in Binding; only storage and environment slots use Array<T>.
 fn cell_storage(binding: &Binding, span: Span) -> HirExpr {
     HirExpr {
-        kind: HirExprKind::Var(binding.hir_name.clone()),
+        kind: HirExprKind::Var(binding.hir_name),
         ty: Type::Array(Box::new((&binding.ty).into())),
         span,
     }
@@ -1082,7 +1085,7 @@ fn binding_read(binding: &Binding, ty: crate::semantic::ids::SemanticType, span:
             index: Box::new(cell_index(span)),
         }
     } else {
-        HirExprKind::Var(binding.hir_name.clone())
+        HirExprKind::Var(binding.hir_name)
     };
     HirExpr { kind, ty, span }
 }
@@ -1092,13 +1095,7 @@ fn binding_read(binding: &Binding, ty: crate::semantic::ids::SemanticType, span:
 struct LowerCtx<'a, 'unit> {
     arm_leaves: HashMap<crate::parser::ast::BodyId, bool>,
     scopes: crate::semantic::scopes::Scopes<Binding>,
-    /// Scope depth immediately outside the current function/lambda body.
-    /// Used to distinguish a body-wide callable shadow from a nested one.
-    namespace_scope_base: usize,
-    /// Binding suffix counters, also reserving free callees already used.
-    /// Not popped with a scope: the suffix has to be unique across the whole
-    /// function, not only across the scopes currently open.
-    binds_seen: HashMap<String, usize>,
+    locals: LocalArena,
     next_defer_id: u32,
     in_contract: bool,
     deferred_callees: defer_stability::Callees,
@@ -1122,8 +1119,7 @@ impl<'a, 'unit> LowerCtx<'a, 'unit> {
         Self {
             arm_leaves: HashMap::new(),
             scopes: crate::semantic::scopes::Scopes::with_frame([]),
-            namespace_scope_base: 1,
-            binds_seen: HashMap::new(),
+            locals: LocalArena::default(),
             next_defer_id: 0,
             in_contract: false,
             deferred_callees: Default::default(),
@@ -1172,40 +1168,25 @@ impl<'a, 'unit> LowerCtx<'a, 'unit> {
     /// Bind `name` in the innermost scope and return the name the HIR uses for
     /// it. Callers MUST build their HIR node from the returned name — it is the
     /// source name only when nothing else in this function has claimed it.
-    fn bind(&mut self, name: String, ty: Type) -> String {
+    fn bind(&mut self, name: String, ty: Type) -> LocalId {
         self.bind_with_storage(name, ty, BindingStorage::Stable)
     }
 
-    fn bind_param(&mut self, param: &crate::parser::ast::Param, ty: Type) -> String {
+    fn bind_param(&mut self, param: &crate::parser::ast::Param, ty: Type) -> LocalId {
         // A read-only reference can still observe a write through another
         // alias to its backing field or array element.
         let borrowed = !matches!(param.mode, crate::parser::ast::ParamMode::Value);
         self.bind_with_storage(param.name.clone(), ty, BindingStorage::local(borrowed))
     }
 
-    fn bind_with_storage(&mut self, name: String, ty: Type, storage: BindingStorage) -> String {
-        let seen = self.binds_seen.entry(name.clone()).or_insert(0);
-        *seen += 1;
-        // A nested local function value and a free function also share the
-        // walker's flat lookup namespace. Rename the nested local even on its
-        // first binding so leaving that lexical scope exposes the free function
-        // again. A function-body binding deliberately keeps the source name:
-        // it shadows the free function for the rest of that body.
-        let nested_callable_shadow = self.scopes.len() > self.namespace_scope_base + 1
-            && self.fn_returns.contains_key(&name);
-        let hir_name = if *seen == 1 && !nested_callable_shadow {
-            name.clone()
-        } else {
-            // `$` cannot appear in a source identifier, so a renamed binding
-            // can never collide with one the program wrote.
-            format!("{name}${seen}")
-        };
+    fn bind_with_storage(&mut self, name: String, ty: Type, storage: BindingStorage) -> LocalId {
+        let hir_name = self.locals.allocate(name.clone());
         self.scopes.insert(
             name,
             Binding {
                 storage,
                 ty,
-                hir_name: hir_name.clone(),
+                hir_name,
             },
         );
         hir_name
@@ -1215,13 +1196,10 @@ impl<'a, 'unit> LowerCtx<'a, 'unit> {
         self.scopes.get(name)
     }
 
-    /// The HIR name of a local binding, or `name` itself when nothing in scope
-    /// carries it — a free function, an enum variant, anything lowering
-    /// resolves by its source spelling.
-    fn hir_name(&self, name: &str) -> String {
+    fn hir_name(&self, name: &str) -> LocalId {
         self.lookup(name)
-            .map(|b| b.hir_name.clone())
-            .unwrap_or_else(|| name.to_string())
+            .expect("resolved HIR local binding")
+            .hir_name
     }
 }
 
@@ -1314,24 +1292,21 @@ fn lower_block(
                 ));
             };
             let value = lower_expr(&call.args[0].expr, ctx)?;
-            let counter = ctx.binds_seen.entry("$storage_append".into()).or_default();
-            let prefix = format!("$storage_append{}", *counter);
-            *counter += 1;
-            let receiver_name = format!("{prefix}_receiver");
-            let value_name = format!("{prefix}_value");
-            let index_name = format!("{prefix}_index");
+            let receiver_name = ctx.locals.allocate("storage_append_receiver".into());
+            let value_name = ctx.locals.allocate("storage_append_value".into());
+            let index_name = ctx.locals.allocate("storage_append_index".into());
             let receiver = HirExpr {
-                kind: HirExprKind::Var(receiver_name.clone()),
+                kind: HirExprKind::Var(receiver_name),
                 ty: object.ty.clone(),
                 span: _call_span.to_owned(),
             };
             let argument = HirExpr {
-                kind: HirExprKind::Var(value_name.clone()),
+                kind: HirExprKind::Var(value_name),
                 ty: (**element).clone().into(),
                 span: _call_span.to_owned(),
             };
             let index = HirExpr {
-                kind: HirExprKind::Var(index_name.clone()),
+                kind: HirExprKind::Var(index_name),
                 ty: Type::I64,
                 span: _call_span.to_owned(),
             };
@@ -1440,7 +1415,7 @@ fn shared_array_cleanup(stmt: &Stmt, lowered: &HirStmt, ctx: &mut LowerCtx) -> O
                 callee: crate::semantic::intrinsics::FreeBuiltin::SharedArrayFinish.function_id(),
                 binding: HirCallBinding::Function,
                 args: vec![HirExpr {
-                    kind: HirExprKind::Var(name.clone()),
+                    kind: HirExprKind::Var(*name),
                     ty: ty.clone(),
                     span: *span,
                 }],
@@ -1600,13 +1575,14 @@ fn lower_stmt(stmt: &Stmt, ctx: &mut LowerCtx) -> Result<HirStmt, Diagnostic> {
             let target = lower_expr(&l.target, ctx)?;
             let mut additional = Vec::with_capacity(l.additional.len());
             for member in &l.additional {
-                additional.push(super::typed_ast::HirLockTarget {
-                    mode: member.mode,
-                    target: lower_expr(&member.target, ctx)?,
-                    binding: member.binding.clone(),
-                    mutable: member.mutable,
-                });
+                additional.push((
+                    member.mode,
+                    lower_expr(&member.target, ctx)?,
+                    member.binding.clone(),
+                    member.mutable,
+                ));
             }
+
             let value_type = |target: &HirExpr| match &target.ty {
                 Type::Generic(_, args) if args.len() == 1 => Ok(args[0].clone()),
                 _ => Err(unsupported(l.span, "lock target type")),
@@ -1617,13 +1593,22 @@ fn lower_stmt(stmt: &Stmt, ctx: &mut LowerCtx) -> Result<HirStmt, Diagnostic> {
                 value_type(&target)?.to_source(),
                 BindingStorage::local(l.mutable),
             );
-            for member in &mut additional {
-                member.binding = ctx.bind_with_storage(
-                    member.binding.clone(),
-                    value_type(&member.target)?.to_source(),
-                    BindingStorage::local(member.mutable),
-                );
-            }
+            let additional = additional
+                .into_iter()
+                .map(|(mode, target, name, mutable)| {
+                    let binding = ctx.bind_with_storage(
+                        name,
+                        value_type(&target)?.to_source(),
+                        BindingStorage::local(mutable),
+                    );
+                    Ok(super::typed_ast::HirLockTarget {
+                        mode,
+                        target,
+                        binding,
+                        mutable,
+                    })
+                })
+                .collect::<Result<Vec<_>, Diagnostic>>()?;
             let enclosing_skipped = ctx.deferred_callees.skipped;
             let mut body = Vec::with_capacity(l.body.stmts.len());
             for stmt in &l.body.stmts {

@@ -120,7 +120,8 @@ fn shallow_expr(source: &HirExpr) -> HirExpr {
         HirExprKind::Bool(value) => HirExprKind::Bool(*value),
         HirExprKind::Str(value) => HirExprKind::Str(value.clone()),
         HirExprKind::StaticArray(value) => HirExprKind::StaticArray(value.clone()),
-        HirExprKind::Var(value) => HirExprKind::Var(value.clone()),
+        HirExprKind::Var(value) => HirExprKind::Var(*value),
+        HirExprKind::Storage(value) => HirExprKind::Storage(*value),
         HirExprKind::FnRef(value) => HirExprKind::FnRef(*value),
         HirExprKind::Binary { op, lhs: _, rhs: _ } => HirExprKind::Binary {
             op: op.clone(),
@@ -225,11 +226,13 @@ fn shallow_expr(source: &HirExpr) -> HirExpr {
             inner: Box::new(empty_expr()),
         },
         HirExprKind::Lambda {
+            locals,
             id,
             params,
             captures,
             body,
         } => HirExprKind::Lambda {
+            locals: locals.clone(),
             id: *id,
             params: params.clone(),
             captures: captures.clone(),
@@ -277,7 +280,7 @@ fn shallow_case(source: &HirSelectCaseKind) -> HirSelectCaseKind {
             closed_aware,
             ..
         } => HirSelectCaseKind::Recv {
-            binding: binding.clone(),
+            binding: *binding,
             channel: empty_expr(),
             closed_aware: *closed_aware,
         },
@@ -293,7 +296,7 @@ fn shallow_case(source: &HirSelectCaseKind) -> HirSelectCaseKind {
             cancel_aware,
             ..
         } => HirSelectCaseKind::Join {
-            binding: binding.clone(),
+            binding: *binding,
             task: empty_expr(),
             cancel_aware: *cancel_aware,
         },
@@ -311,7 +314,7 @@ fn shallow_stmt(source: &HirStmt) -> HirStmt {
             value: _,
             span,
         } => HirStmt::Let {
-            name: name.clone(),
+            name: *name,
             mutable: *mutable,
             ty: ty.clone(),
             value: empty_expr(),
@@ -322,7 +325,7 @@ fn shallow_stmt(source: &HirStmt) -> HirStmt {
             value: _,
             span,
         } => HirStmt::Assign {
-            name: name.clone(),
+            name: *name,
             value: empty_expr(),
             span: *span,
         },
@@ -378,13 +381,13 @@ fn shallow_stmt(source: &HirStmt) -> HirStmt {
                 .map(|m| HirLockTarget {
                     mode: m.mode,
                     target: empty_expr(),
-                    binding: m.binding.clone(),
+                    binding: m.binding,
                     mutable: m.mutable,
                 })
                 .collect(),
             mode: *mode,
             target: empty_expr(),
-            binding: binding.clone(),
+            binding: *binding,
             mutable: *mutable,
             body: stmt_slots(body.len()),
             span: *span,
@@ -395,7 +398,7 @@ fn shallow_stmt(source: &HirStmt) -> HirStmt {
             body,
             span,
         } => HirStmt::For {
-            name: name.clone(),
+            name: *name,
             iterable: empty_expr(),
             body: stmt_slots(body.len()),
             span: *span,
@@ -559,6 +562,7 @@ pub(crate) fn visit_expr_children_mut<'a>(
         | HirExprKind::StaticArray(_)
         | HirExprKind::Str(..)
         | HirExprKind::Var(..)
+        | HirExprKind::Storage(..)
         | HirExprKind::FnRef(..)
         | HirExprKind::StaticField { .. } => {}
         HirExprKind::ReferenceArg { place } => {
@@ -641,6 +645,7 @@ fn expr_children(source: &HirExpr) -> Vec<NodeRef<'_>> {
         | HirExprKind::StaticArray(_)
         | HirExprKind::Str(..)
         | HirExprKind::Var(..)
+        | HirExprKind::Storage(..)
         | HirExprKind::FnRef(..)
         | HirExprKind::StaticField { .. } => {}
         HirExprKind::ReferenceArg { place } => {
@@ -972,6 +977,7 @@ mod tests {
                 inner: Box::new(child),
             },
             17 => HirExprKind::Lambda {
+                locals: Default::default(),
                 id: ExprId::fresh(),
                 params: vec![],
                 captures: vec![],
@@ -993,7 +999,7 @@ mod tests {
             19 => HirExprKind::Select {
                 cases: vec![HirSelectCase {
                     kind: HirSelectCaseKind::Recv {
-                        binding: "v".into(),
+                        binding: Some(LocalId(0)),
                         channel: child,
                         closed_aware: false,
                     },
@@ -1021,7 +1027,7 @@ mod tests {
             22 => HirExprKind::Select {
                 cases: vec![HirSelectCase {
                     kind: HirSelectCaseKind::Join {
-                        binding: "v".into(),
+                        binding: Some(LocalId(0)),
                         task: child,
                         cancel_aware: false,
                     },

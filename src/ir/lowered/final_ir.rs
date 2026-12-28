@@ -21,6 +21,7 @@ pub struct LirLambda {
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LirParam {
+    pub local: LirLocalId,
     pub name: String,
     pub ty: Type,
     pub by_reference: bool,
@@ -28,6 +29,7 @@ pub struct LirParam {
 }
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LirFunction {
+    pub abi_environment: Option<LirLocalId>,
     pub name: FunctionId,
     pub params: Vec<LirParam>,
     pub return_type: Type,
@@ -124,6 +126,7 @@ impl Clone for LirFunction {
                         });
                     }
                     let function = LirFunction {
+                        abi_environment: source.abi_environment,
                         name: source.name,
                         params: source.params.clone(),
                         return_type: source.return_type.clone(),
@@ -164,7 +167,7 @@ impl LirDeferBody {
 pub enum LirPattern {
     Wildcard,
     Binding {
-        name: String,
+        name: LirLocalId,
         ty: Type,
     },
     LiteralBool(bool),
@@ -177,11 +180,11 @@ pub enum LirPattern {
     EnumVariantTuple {
         enum_name: TypeId,
         variant: String,
-        bindings: Vec<(String, Type)>,
+        bindings: Vec<(Option<LirLocalId>, Type)>,
     },
     ClassDowncast {
         class_name: TypeId,
-        binding: String,
+        binding: Option<LirLocalId>,
         binding_ty: Type,
     },
 }
@@ -292,22 +295,18 @@ pub enum Terminator {
     CleanupReturn,
 }
 
-impl From<crate::ir::typed_ast::HirParam> for LirParam {
-    fn from(value: crate::ir::typed_ast::HirParam) -> Self {
-        Self {
-            name: value.name,
-            ty: value.ty,
-            by_reference: value.by_reference,
-            span: value.span,
-        }
-    }
-}
-impl From<crate::ir::typed_ast::HirPattern> for LirPattern {
-    fn from(value: crate::ir::typed_ast::HirPattern) -> Self {
+impl LirPattern {
+    fn lower(
+        value: crate::ir::typed_ast::HirPattern,
+        names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
+    ) -> Self {
         use crate::ir::typed_ast::HirPattern as P;
         match value {
             P::Wildcard => Self::Wildcard,
-            P::Binding { name, ty } => Self::Binding { name, ty },
+            P::Binding { name, ty } => Self::Binding {
+                name: names[&name],
+                ty,
+            },
             P::LiteralBool(value) => Self::LiteralBool(value),
             P::LiteralInt(value) => Self::LiteralInt(value),
             P::LiteralString(value) => Self::LiteralString(value),
@@ -319,7 +318,10 @@ impl From<crate::ir::typed_ast::HirPattern> for LirPattern {
             } => Self::EnumVariantTuple {
                 enum_name,
                 variant,
-                bindings,
+                bindings: bindings
+                    .into_iter()
+                    .map(|(id, ty)| (id.map(|id| names[&id]), ty))
+                    .collect(),
             },
             P::ClassDowncast {
                 class_name,
@@ -327,7 +329,7 @@ impl From<crate::ir::typed_ast::HirPattern> for LirPattern {
                 binding_ty,
             } => Self::ClassDowncast {
                 class_name,
-                binding,
+                binding: binding.map(|id| names[&id]),
                 binding_ty,
             },
         }
@@ -340,6 +342,7 @@ fn empty_function() -> LirFunction {
 
 fn empty_function_named(name: FunctionId) -> LirFunction {
     LirFunction {
+        abi_environment: None,
         name,
         params: Vec::new(),
         return_type: Type::Void,
@@ -349,38 +352,9 @@ fn empty_function_named(name: FunctionId) -> LirFunction {
     }
 }
 
-// CFG construction uses a terminal '$' for generated storage. Keep it in
-// the published name only if this graph also contains the source spelling.
-fn finish_local_name(
-    name: &mut String,
-    local: LirLocalId,
-    collisions: &std::collections::HashSet<LirLocalId>,
-) {
-    if name.ends_with('$') && !collisions.contains(&local) {
-        name.pop();
-    }
-}
-
-// Cleanup storage is rebound by name. A binding declared after registration
-// can affect the parent's final spelling while remaining absent in the region.
-fn captured_name_collisions(
-    locals: &[LirLocal],
-    captures: &[LirLocalId],
-    collisions: &std::collections::HashSet<LirLocalId>,
-) -> Vec<String> {
-    if collisions.is_empty() {
-        return Vec::new();
-    }
-    captures
-        .iter()
-        .filter(|id| collisions.contains(id))
-        .map(|id| locals[id.0 as usize].name.clone())
-        .collect()
-}
-
 fn operand(
     expression: &crate::ir::typed_ast::HirExpr,
-    names: &std::collections::HashMap<&str, LirLocalId>,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
     instructions: &mut Vec<LirInst>,
 ) -> Option<LirOperand> {
     use crate::ir::typed_ast::HirExprKind as E;
@@ -394,7 +368,7 @@ fn operand(
                 E::Call { callee, .. } => format!("`{callee}`"),
                 ir_variants!(
                     E;
-                    Int, Float, Bool, StaticArray, Str, Var, FnRef, Binary, Unary, Invoke, Print, Array, Index,
+                    Int, Float, Bool, StaticArray, Str, Var, Storage, FnRef, Binary, Unary, Invoke, Print, Array, Index,
                     Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall,
                     ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
                 ) => "a value operand".into(),
@@ -407,6 +381,7 @@ fn operand(
         }
         let description = match &expression.kind {
             E::Var(name) => format!("unbound local `{name}`"),
+            E::Storage(id) => format!("storage {}", id.0),
             E::Call { callee, .. } => format!("call `{callee}`"),
             E::MethodCall { method, .. } => format!("method `{method}`"),
             E::StaticCall { class, method, .. } => format!("static call `{class}::{method}`"),
@@ -435,7 +410,7 @@ fn operand(
 
 fn finish_terminator(
     terminator: super::SourceTerminator,
-    names: &std::collections::HashMap<&str, LirLocalId>,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
     instrs: &mut Vec<LirInst>,
 ) -> Terminator {
     use super::SourceTerminator as T;
@@ -475,27 +450,8 @@ pub(super) fn finish_program(source: super::SourceProgram) -> LirProgram {
     }
 }
 
-/// Convert cleanup regions in postorder without consuming native stack depth.
-fn local_name_collisions(
-    locals: &[LirLocal],
-    names: &std::collections::HashMap<&str, LirLocalId>,
-    inherited: Vec<String>,
-) -> std::collections::HashSet<LirLocalId> {
-    let mut collisions: std::collections::HashSet<_> = locals
-        .iter()
-        .filter_map(|local| {
-            let base = local.name.strip_suffix('$')?;
-            names.contains_key(base).then_some(local.id)
-        })
-        .collect();
-    for name in inherited {
-        collisions.insert(names[name.as_str()]);
-    }
-    collisions
-}
-
 enum FinishWork {
-    Enter(usize, super::SourceFunction, Vec<String>),
+    Enter(usize, super::SourceFunction),
     Finish(usize, LirFunction, Vec<(usize, usize, usize)>),
 }
 
@@ -518,16 +474,27 @@ fn emit_parameter_clears(
 }
 
 fn assemble_function(
-    mut source: super::SourceFunction,
+    source: super::SourceFunction,
     blocks: Vec<LirBlock>,
-    collisions: &std::collections::HashSet<LirLocalId>,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
 ) -> LirFunction {
-    for local in &mut source.locals {
-        finish_local_name(&mut local.name, local.id, collisions);
-    }
     LirFunction {
+        abi_environment: None,
         name: source.name,
-        params: source.params.into_iter().map(Into::into).collect(),
+        params: source
+            .params
+            .into_iter()
+            .map(|param| {
+                let local = names[&param.name];
+                LirParam {
+                    local,
+                    name: source.locals[local.0 as usize].name.clone(),
+                    ty: param.ty,
+                    by_reference: param.by_reference,
+                    span: param.span,
+                }
+            })
+            .collect(),
         return_type: source.return_type,
         blocks,
         locals: source.locals,
@@ -540,7 +507,7 @@ fn assemble_function(
     reason = "One iterative exhaustive instruction conversion preserves cleanup ownership and source metadata without recursive walks"
 )]
 pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
-    let mut pending = vec![FinishWork::Enter(0, source, Vec::new())];
+    let mut pending = vec![FinishWork::Enter(0, source)];
     let mut finished = std::collections::HashMap::new();
     let mut next_id = 1;
     while let Some(work) = pending.pop() {
@@ -559,15 +526,13 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                 super::static_arrays::hoist(&mut function);
                 finished.insert(id, function);
             }
-            FinishWork::Enter(id, mut source, inherited_collisions) => {
+            FinishWork::Enter(id, mut source) => {
                 use super::SourceInst as I;
-                let names: std::collections::HashMap<_, _> = source
+                let names: crate::ir::typed_ast::LocalMap<_> = source
                     .locals
                     .iter()
-                    .map(|local| (local.name.as_str(), local.id))
+                    .filter_map(|local| local.source_binding.map(|binding| (binding, local.id)))
                     .collect();
-                let collisions =
-                    local_name_collisions(&source.locals, &names, inherited_collisions);
                 let mut blocks = Vec::new();
                 let mut children = Vec::new();
                 let mut child_work = Vec::new();
@@ -588,7 +553,7 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                             }
                             I::Let {
                                 local,
-                                mut name,
+                                name,
                                 mutable,
                                 span,
                                 ty,
@@ -597,7 +562,6 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                                 let Some(value) = operand(&value, &names, &mut instrs) else {
                                     continue;
                                 };
-                                finish_local_name(&mut name, local, &collisions);
                                 LirInst::Let {
                                     local,
                                     name,
@@ -607,16 +571,11 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                                     value,
                                 }
                             }
-                            I::Assign {
-                                local,
-                                mut name,
-                                value,
-                            } => {
+                            I::Assign { local, name, value } => {
                                 let span = value.span;
                                 let Some(value) = operand(&value, &names, &mut instrs) else {
                                     continue;
                                 };
-                                finish_local_name(&mut name, local, &collisions);
                                 LirInst::Assign {
                                     local,
                                     name,
@@ -647,16 +606,7 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                                 let child = next_id;
                                 next_id += 1;
                                 children.push((blocks.len(), instrs.len(), child));
-                                let inherited = captured_name_collisions(
-                                    &source.locals,
-                                    &body.captures,
-                                    &collisions,
-                                );
-                                child_work.push(FinishWork::Enter(
-                                    child,
-                                    *body.function,
-                                    inherited,
-                                ));
+                                child_work.push(FinishWork::Enter(child, *body.function));
                                 LirInst::Defer {
                                     id,
                                     body: LirDeferBody {
@@ -694,7 +644,7 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                                 span,
                             } => LirInst::MatchTest {
                                 scrutinee,
-                                pattern: pattern.into(),
+                                pattern: LirPattern::lower(pattern, &names),
                                 result,
                                 span,
                             },
@@ -705,7 +655,7 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                                 span,
                             } => LirInst::MatchBind {
                                 scrutinee,
-                                pattern: pattern.into(),
+                                pattern: LirPattern::lower(pattern, &names),
                                 bindings,
                                 span,
                             },
@@ -748,7 +698,7 @@ pub(super) fn finish_function(source: super::SourceFunction) -> LirFunction {
                         recovery: block.recovery,
                     });
                 }
-                let function = assemble_function(source, blocks, &collisions);
+                let function = assemble_function(source, blocks, &names);
                 pending.push(FinishWork::Finish(id, function, children));
                 pending.extend(child_work);
             }

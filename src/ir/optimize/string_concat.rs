@@ -125,10 +125,10 @@ struct Accesses {
 
 impl Accesses {
     fn count(function: &SourceFunction) -> Self {
-        let names: HashMap<_, _> = function
+        let names: crate::ir::typed_ast::LocalMap<_> = function
             .locals
             .iter()
-            .map(|local| (local.name.as_str(), local.id))
+            .filter_map(|local| local.source_binding.map(|binding| (binding, local.id)))
             .collect();
         let mut reads = vec![0u32; function.locals.len()];
         let mut writes = vec![0u32; function.locals.len()];
@@ -403,6 +403,8 @@ fn snapshot_crossing_reads(
                 unreachable!("concat nodes are computations");
             };
             locals.push(LirLocal {
+                capture_source: None,
+                source_binding: None,
                 source_scope: None,
                 id: local,
                 // '$' cannot appear in a source identifier.
@@ -1408,13 +1410,13 @@ fn scan_origins<C>(
     use Origin::{Fresh, Unknown};
 
     let names = std::cell::OnceCell::new();
-    let local_named = |name: &str| {
+    let local_named = |name: &crate::ir::typed_ast::LocalId| {
         names
             .get_or_init(|| {
                 function
                     .locals
                     .iter()
-                    .map(|local| (local.name.as_str(), local.id))
+                    .filter_map(|local| local.source_binding.map(|binding| (binding, local.id)))
                     .collect::<HashMap<_, _>>()
             })
             .get(name)
@@ -1457,7 +1459,12 @@ fn scan_origins<C>(
                 ),
                 SourceInst::Let { local, value, .. } | SourceInst::Assign { local, value, .. } => {
                     if let Some(source) = atom_origin(value, |name| {
-                        local_named(name).map_or(Unknown, |id| origins.get(id))
+                        crate::ir::lowered::LirOperand::from_flat_expr(name, local_named)
+                            .and_then(|operand| match operand {
+                                crate::ir::lowered::LirOperand::Local(id) => Some(origins.get(id)),
+                                _ => None,
+                            })
+                            .unwrap_or(Unknown)
                     }) {
                         origins.set(*local, source);
                         (Fresh, Some(*local))
@@ -1501,7 +1508,12 @@ fn scan_origins<C>(
         let term = match &block.terminator {
             SourceTerminator::Return(Some(expr)) => {
                 let origin = atom_origin(expr, |name| {
-                    local_named(name).map_or(Unknown, |id| origins.get(id))
+                    crate::ir::lowered::LirOperand::from_flat_expr(name, local_named)
+                        .and_then(|operand| match operand {
+                            crate::ir::lowered::LirOperand::Local(id) => Some(origins.get(id)),
+                            _ => None,
+                        })
+                        .unwrap_or(Unknown)
                 });
                 returned(origin.unwrap_or(Unknown), b);
                 if origin.is_some() { Fresh } else { Unknown }
@@ -1801,11 +1813,11 @@ fn collect_returned_callees(
 
 fn atom_origin(
     expr: &crate::ir::typed_ast::HirExpr,
-    variable: impl FnOnce(&str) -> Origin,
+    variable: impl FnOnce(&crate::ir::typed_ast::HirExpr) -> Origin,
 ) -> Option<Origin> {
     use crate::ir::typed_ast::HirExprKind as E;
     match &expr.kind {
-        E::Var(name) => Some(variable(name)),
+        E::Var(_) | E::Storage(_) => Some(variable(expr)),
         ir_variants!(E; Int, Float, Bool, StaticArray, Str, FnRef) => Some(Origin::Unknown),
         // A residual compound expression has not been lowered to flat effects.
         ir_variants!(E; Binary, Unary, Call, Invoke, Print, Array, Index, Ternary, New,

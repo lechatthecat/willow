@@ -3,7 +3,9 @@
 use super::async_liveness::{clear_local_scratch, instruction_use_def, terminator_uses};
 use super::liveness::{self, Liveness};
 use super::{LirOperand, LirRvalue, SourceFunction, SourceInst, SourceTerminator};
-use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::collections::HashMap;
+use std::collections::HashSet;
 
 /// Insert last-use root clears into `function` and its defer bodies. Returns
 /// the root body's liveness, so async frame planning
@@ -110,10 +112,10 @@ fn clear_destinations(blocks: &[super::SourceBlock]) -> Vec<usize> {
 }
 
 fn clear_function(function: &mut SourceFunction, debug_bindings: bool) -> Liveness {
-    let names: HashMap<_, _> = function
+    let names: crate::ir::typed_ast::LocalMap<_> = function
         .locals
         .iter()
-        .map(|local| (local.name.as_str(), local.id))
+        .filter_map(|local| local.source_binding.map(|binding| (binding, local.id)))
         .collect();
     // Cleanup reads captured slots even when cancellation has no normal CFG
     // exit (for example, an infinite loop while holding a lock).
@@ -124,7 +126,7 @@ fn clear_function(function: &mut SourceFunction, debug_bindings: bool) -> Livene
         .params
         .iter()
         .filter(|parameter| !parameter.by_reference)
-        .filter_map(|parameter| names.get(parameter.name.as_str()).copied())
+        .filter_map(|parameter| names.get(&parameter.name).copied())
         .collect();
     let mut captured = HashSet::new();
     for instruction in function.blocks.iter().flat_map(|block| &block.instrs) {
@@ -335,7 +337,7 @@ mod tests {
         let names = function
             .locals
             .iter()
-            .map(|local| (local.name.as_str(), local.id))
+            .filter_map(|local| local.source_binding.map(|binding| (binding, local.id)))
             .collect();
         let mut read = HashSet::new();
         let mut written = HashSet::new();
@@ -389,6 +391,8 @@ mod tests {
             let chosen = LirLocalId(width + 1);
             function.locals = (0..=chosen.0)
                 .map(|i| LirLocal {
+                    capture_source: None,
+                    source_binding: None,
                     source_scope: None,
                     id: LirLocalId(i),
                     name: format!("l{i}"),
@@ -722,6 +726,8 @@ mod tests {
         let mut function = super::super::lower_source_program(&hir).functions.remove(0);
         function.locals = (0..2)
             .map(|id| LirLocal {
+                capture_source: None,
+                source_binding: None,
                 source_scope: None,
                 id: LirLocalId(id),
                 name: format!("root{id}"),

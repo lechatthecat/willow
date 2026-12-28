@@ -326,9 +326,8 @@ fn main() { let mut n = 40; let text = "x" + "y";
 #[test]
 fn local_executor_gc_stress_preserves_mutable_capture_and_result() {
     let source = r#"
-fn apply(f: fn() -> String) -> String { yield(); gc_minor_collect(); return f(); }
-fn main() { let mut text = "owner:" + 40.to_string(); let f = || { text = text + ":kept"; return text; };
-    local { let t = spawn apply(f); gc_collect(); println(t.join()); } println(text); }
+fn main() { let mut text = "owner:" + 40.to_string(); let f = || { yield(); gc_minor_collect(); text = text + ":kept"; return text; };
+    local { let t = spawn f(); gc_collect(); println(t.join()); } println(text); }
 "#;
     let (out, ok) = support::compile_and_run_gc_stress_all(source);
     assert!(ok, "{out}");

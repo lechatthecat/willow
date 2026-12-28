@@ -138,7 +138,7 @@ pub(crate) fn fold_expr(expr: &mut HirExpr) {
             // No algebraic identities such as effectful_call() * 0 => 0.
             ir_variants!(
                 HirExprKind;
-                Int, Float, StaticArray, Str, Var, FnRef, Call, Invoke, Print, Array, Index, Ternary, New,
+                Int, Float, StaticArray, Str, Var, Storage, FnRef, Call, Invoke, Print, Array, Index, Ternary, New,
                 FieldAccess, MethodCall, ObjectLiteral, StaticField, StaticCall, ReferenceArg,
                 Range, Spawn, TryPropagate, Lambda, Match, Select
             ) => None,
@@ -169,7 +169,7 @@ thread_local! {
     static FACT_RESET_CAPACITY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn clear_constant_facts(facts: &mut HashMap<String, Constant>) {
+fn clear_constant_facts(facts: &mut HashMap<LirLocalId, Constant>) {
     #[cfg(test)]
     FACT_RESET_CAPACITY.set(FACT_RESET_CAPACITY.get() + facts.capacity());
     // Keep a dense table for the next group of bindings. Release it once
@@ -184,7 +184,11 @@ fn clear_constant_facts(facts: &mut HashMap<String, Constant>) {
 /// Facts never cross block boundaries or an operation that may mutate locals.
 /// Only complete scalar expression trees qualify: reference/address operands,
 /// calls, closures, and scoped expressions are deliberately opaque.
-fn propagate_scalar(expr: &mut HirExpr, facts: &mut HashMap<String, Constant>) {
+fn propagate_scalar(
+    expr: &mut HirExpr,
+    facts: &mut HashMap<LirLocalId, Constant>,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
+) {
     let scalar = expr.walk_postorder(false).all(|node| {
         matches!(
             node.ty,
@@ -203,14 +207,16 @@ fn propagate_scalar(expr: &mut HirExpr, facts: &mut HashMap<String, Constant>) {
             HirExprKind::Int(_)
                 | HirExprKind::Bool(_)
                 | HirExprKind::Var(_)
+                | HirExprKind::Storage(_)
                 | HirExprKind::Unary { .. }
                 | HirExprKind::Binary { .. }
         )
     });
     if scalar {
         expr.visit_mut_preorder(false, |node| {
-            if let HirExprKind::Var(name) = &node.kind
-                && let Some(value) = facts.get(name)
+            if let Some(super::lowered::LirOperand::Local(local)) =
+                super::lowered::LirOperand::from_flat_expr(node, |id| names.get(id).copied())
+                && let Some(value) = facts.get(&local)
             {
                 node.kind = value.kind();
             }
@@ -222,23 +228,27 @@ fn propagate_scalar(expr: &mut HirExpr, facts: &mut HashMap<String, Constant>) {
     fold_expr(expr);
 }
 
-pub(crate) fn fold_blocks(blocks: &mut [SourceBlock]) {
-    let mut regions = vec![blocks];
-    while let Some(blocks) = regions.pop() {
+pub(crate) fn fold_blocks(blocks: &mut [SourceBlock], locals: &[super::lowered::LirLocal]) {
+    let mut regions = vec![(blocks, locals)];
+    while let Some((blocks, locals)) = regions.pop() {
+        let names = locals
+            .iter()
+            .filter_map(|local| local.source_binding.map(|binding| (binding, local.id)))
+            .collect();
         for block in blocks {
             let mut facts = HashMap::new();
             for inst in &mut block.instrs {
                 let assigns = matches!(inst, SourceInst::Assign { .. });
                 match inst {
-                    SourceInst::Let { name, value, .. }
-                    | SourceInst::Assign { name, value, .. } => {
-                        propagate_scalar(value, &mut facts);
+                    SourceInst::Let { local, value, .. }
+                    | SourceInst::Assign { local, value, .. } => {
+                        propagate_scalar(value, &mut facts, &names);
                         // Reference parameters can alias. An assignment may
                         // change another named local through the same address.
                         if assigns {
                             clear_constant_facts(&mut facts);
                         }
-                        facts.remove(name);
+                        facts.remove(local);
                         let constant = match value.kind {
                             HirExprKind::Int(n) if value.ty.integer_layout().is_some() => {
                                 Some(Constant::Int(
@@ -252,17 +262,17 @@ pub(crate) fn fold_blocks(blocks: &mut [SourceBlock]) {
                             HirExprKind::Bool(value) => Some(Constant::Bool(value)),
                             ir_variants!(
                                 HirExprKind;
-                                Int, Float, StaticArray, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print,
+                                Int, Float, StaticArray, Str, Var, Storage, FnRef, Binary, Unary, Call, Invoke, Print,
                                 Array, Index, Ternary, New, FieldAccess, MethodCall,
                                 ObjectLiteral, StaticField, StaticCall, ReferenceArg, Range,
                                 Spawn, TryPropagate, Lambda, Match, Select
                             ) => None,
                         };
                         if let Some(constant) = constant {
-                            facts.insert(name.clone(), constant);
+                            facts.insert(*local, constant);
                         }
                     }
-                    SourceInst::Expr(value) => propagate_scalar(value, &mut facts),
+                    SourceInst::Expr(value) => propagate_scalar(value, &mut facts, &names),
                     ir_variants!(
                         SourceInst;
                         Compute, EnterDeferScope, LeaveDeferScope, FlushDefers, RestoreCallPreparation, ClearScopeRoots,
@@ -292,7 +302,7 @@ pub(crate) fn fold_blocks(blocks: &mut [SourceBlock]) {
                         }
                     }
                     SourceInst::Defer { body, .. } => {
-                        regions.push(body.function.blocks.as_mut_slice())
+                        regions.push((body.function.blocks.as_mut_slice(), &body.function.locals))
                     }
                     SourceInst::Compute { .. }
                     | SourceInst::Let { .. }
@@ -314,8 +324,10 @@ pub(crate) fn fold_blocks(blocks: &mut [SourceBlock]) {
                 }
             }
             match &mut block.terminator {
-                SourceTerminator::Branch { cond, .. } => propagate_scalar(cond, &mut facts),
-                SourceTerminator::Return(Some(value)) => propagate_scalar(value, &mut facts),
+                SourceTerminator::Branch { cond, .. } => propagate_scalar(cond, &mut facts, &names),
+                SourceTerminator::Return(Some(value)) => {
+                    propagate_scalar(value, &mut facts, &names)
+                }
                 SourceTerminator::Jump(_)
                 | SourceTerminator::Suspend { .. }
                 | SourceTerminator::Return(None)
@@ -334,13 +346,8 @@ pub(crate) fn eliminate_dead_values(
 ) {
     // Effects live in Compute. Discarding its typed temporary is inert even
     // for Void/Never; keep unknown or retyped reads for validation to reject.
-    let synthetic: HashMap<_, _> = locals
-        .iter()
-        .filter(|local| local.synthetic)
-        .map(|local| (local.name.as_str(), &local.ty))
-        .collect();
     for block in blocks.iter_mut() {
-        block.instrs.retain(|inst| !matches!(inst, SourceInst::Expr(HirExpr { kind: HirExprKind::Var(name), ty, .. }) if synthetic.get(name.as_str()).is_some_and(|declared| *declared == ty)));
+        block.instrs.retain(|inst| !matches!(inst, SourceInst::Expr(HirExpr { kind: HirExprKind::Storage(id), ty, .. }) if locals.get(id.0 as usize).is_some_and(|local| local.synthetic && local.ty == *ty)));
     }
     scalar_replace_objects(blocks, locals);
     use super::lowered::async_liveness::{
@@ -350,7 +357,7 @@ pub(crate) fn eliminate_dead_values(
     use std::collections::HashSet;
     let names = locals
         .iter()
-        .map(|local| (local.name.as_str(), local.id))
+        .filter_map(|local| local.source_binding.map(|binding| (binding, local.id)))
         .collect();
     // Checked builds test integer `+ - * **` and negation for overflow, so a dead one still
     // reports its fault. An unchecked build keeps a
@@ -427,7 +434,8 @@ pub(crate) fn eliminate_dead_values(
         // A faulting producer remains an effectful instruction below.
         block.instrs.retain(|inst| !matches!(inst, SourceInst::Expr(expr)
             if matches!(expr.ty, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool)
-                && matches!(expr.kind, HirExprKind::Int(_) | HirExprKind::Float(_) | HirExprKind::Bool(_) | HirExprKind::Var(_))));
+                && matches!(expr.kind, HirExprKind::Int(_) | HirExprKind::Float(_) | HirExprKind::Bool(_) | HirExprKind::Var(_)
+                | HirExprKind::Storage(_))));
         for inst in &block.instrs {
             if matches!(inst, SourceInst::Compute { local, .. } if dependencies.contains_key(local))
             {
@@ -497,16 +505,7 @@ pub(crate) fn eliminate_tail_recursion(function: &mut super::lowered::SourceFunc
     {
         return;
     }
-    let leaf = |e: &HirExpr| {
-        scalar(&e.ty)
-            && matches!(
-                e.kind,
-                HirExprKind::Var(_)
-                    | HirExprKind::Int(_)
-                    | HirExprKind::Float(_)
-                    | HirExprKind::Bool(_)
-            )
-    };
+    let leaf = scalar_value_expr;
     for block in &function.blocks {
         if !block.recovery.is_empty()
             || !match &block.terminator {
@@ -546,10 +545,10 @@ pub(crate) fn eliminate_tail_recursion(function: &mut super::lowered::SourceFunc
             }
         }
     }
-    let names: HashMap<_, _> = function
+    let names: crate::ir::typed_ast::LocalMap<_> = function
         .locals
         .iter()
-        .map(|l| (l.name.clone(), l.id))
+        .filter_map(|l| l.source_binding.map(|binding| (binding, l.id)))
         .collect();
     let Some(params) = function
         .params
@@ -561,14 +560,10 @@ pub(crate) fn eliminate_tail_recursion(function: &mut super::lowered::SourceFunc
     };
     let mut sites = Vec::new();
     for block in &function.blocks {
-        let SourceTerminator::Return(Some(HirExpr {
-            kind: HirExprKind::Var(name),
-            ..
-        })) = &block.terminator
-        else {
+        let SourceTerminator::Return(Some(value)) = &block.terminator else {
             continue;
         };
-        let Some(mut returned) = names.get(name).copied() else {
+        let Some(mut returned) = expression_local(value, &names) else {
             continue;
         };
         for (index, inst) in block.instrs.iter().enumerate().rev() {
@@ -611,7 +606,6 @@ pub(crate) fn eliminate_tail_recursion(function: &mut super::lowered::SourceFunc
     // Keep block zero as a one-time entry. The old body becomes a loop header,
     // after the backend's ABI parameter initialization.
     let header = BlockId(function.blocks.len());
-    let mut used_names: std::collections::HashSet<_> = names.into_keys().collect();
     for site in sites {
         let instrs = &mut function.blocks[site.block.0].instrs;
         instrs.truncate(site.index);
@@ -619,11 +613,10 @@ pub(crate) fn eliminate_tail_recursion(function: &mut super::lowered::SourceFunc
         let mut copies = Vec::new();
         for (arg, param) in site.args.into_iter().zip(&params) {
             let id = LirLocalId(function.locals.len() as u32);
-            let mut name = format!("__lir_tail_{}", id.0);
-            while !used_names.insert(name.clone()) {
-                name.push('_');
-            }
+            let name = format!("lir_tail_{}", id.0);
             function.locals.push(LirLocal {
+                capture_source: None,
+                source_binding: None,
                 source_scope: None,
                 storage_kind: LirStorageKind::Value,
                 id,
@@ -707,16 +700,7 @@ pub(crate) fn unroll_scalar_loops(function: &mut super::lowered::SourceFunction)
         | LirOperand::Bool(_) => true,
         LirOperand::Reference { .. } => false,
     };
-    let leaf = |value: &HirExpr| {
-        scalar(&value.ty)
-            && matches!(
-                value.kind,
-                HirExprKind::Var(_)
-                    | HirExprKind::Int(_)
-                    | HirExprKind::Float(_)
-                    | HirExprKind::Bool(_)
-            )
-    };
+    let leaf = scalar_value_expr;
     let instruction = |instruction: &SourceInst| match instruction {
         SourceInst::Compute { value, .. } => match value {
             LirRvalue::Use(value) => operand(value),
@@ -849,6 +833,18 @@ pub(crate) fn unroll_scalar_loops(function: &mut super::lowered::SourceFunction)
     }
 }
 
+fn scalar_value_expr(expr: &HirExpr) -> bool {
+    inline_scalar_type(&expr.ty)
+        && matches!(
+            expr.kind,
+            HirExprKind::Var(_)
+                | HirExprKind::Storage(_)
+                | HirExprKind::Int(_)
+                | HirExprKind::Float(_)
+                | HirExprKind::Bool(_)
+        )
+}
+
 fn inline_scalar_type(ty: &Type) -> bool {
     matches!(
         ty,
@@ -915,11 +911,7 @@ pub(crate) fn inline_scalar_leaves(
         if !block.recovery.is_empty() || block.instrs.len() > 8 {
             return None;
         }
-        let names: HashMap<_, _> = function
-            .locals
-            .iter()
-            .map(|local| (local.name.as_str(), local.id))
-            .collect();
+        let names = local_binding_index(&function.locals);
         let mut operations = Vec::new();
         for instruction in &block.instrs {
             match instruction {
@@ -967,7 +959,7 @@ pub(crate) fn inline_scalar_leaves(
             params: function
                 .params
                 .iter()
-                .map(|param| names.get(param.name.as_str()).copied())
+                .map(|param| names.get(&param.name).copied())
                 .collect::<Option<_>>()?,
             operations,
             result: LirOperand::from_flat_expr(result, |name| names.get(name).copied())?,
@@ -1055,6 +1047,8 @@ pub(crate) fn inline_scalar_leaves(
                             name.push('_');
                         }
                         function.locals.push(super::lowered::LirLocal {
+                            capture_source: None,
+                            source_binding: None,
                             storage_kind: super::lowered::LirStorageKind::Value,
                             id,
                             name,
@@ -1086,10 +1080,30 @@ pub(crate) fn inline_scalar_leaves(
     }
 }
 
+fn local_binding_index(
+    locals: &[super::lowered::LirLocal],
+) -> crate::ir::typed_ast::LocalMap<LirLocalId> {
+    locals
+        .iter()
+        .filter_map(|local| local.source_binding.map(|binding| (binding, local.id)))
+        .collect()
+}
+
+fn expression_local(
+    expr: &HirExpr,
+    bindings: &crate::ir::typed_ast::LocalMap<LirLocalId>,
+) -> Option<LirLocalId> {
+    match &expr.kind {
+        HirExprKind::Var(id) => bindings.get(id).copied(),
+        HirExprKind::Storage(id) => Some(*id),
+        _ => None,
+    }
+}
+
 fn object_alias_target(
     inst: &SourceInst,
     aliases: &HashSet<LirLocalId>,
-    names: &HashMap<&str, LirLocalId>,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
 ) -> Option<LirLocalId> {
     use super::lowered::{LirOperand as O, LirRvalue as V};
     match inst {
@@ -1098,22 +1112,13 @@ fn object_alias_target(
             value: V::Use(O::Local(source)),
             ..
         } if aliases.contains(source) => Some(*local),
-        SourceInst::Let {
-            name,
-            value:
-                HirExpr {
-                    kind: HirExprKind::Var(source),
-                    ..
-                },
-            ..
-        } => names
-            .get(source.as_str())
+        SourceInst::Let { local, value, .. } => expression_local(value, names)
             .filter(|source| aliases.contains(source))
-            .and_then(|_| names.get(name.as_str()).copied()),
+            .map(|_| *local),
         ir_variants!(
             SourceInst;
             Compute, EnterDeferScope, LeaveDeferScope, FlushDefers, RestoreCallPreparation, ClearScopeRoots, Defer,
-            Let, Assign, FieldAssign, IndexAssign, StaticFieldAssign, SuperInit, SelectInit,
+            Assign, FieldAssign, IndexAssign, StaticFieldAssign, SuperInit, SelectInit,
             SelectProbe, SelectPick, SelectUnregister, SelectCommit, ReleaseLock, MatchTest,
             MatchBind, Expr
         ) => None,
@@ -1148,6 +1153,7 @@ pub(crate) fn scalar_replace_objects(
                     | HirExprKind::Float(_)
                     | HirExprKind::Bool(_)
                     | HirExprKind::Var(_)
+                    | HirExprKind::Storage(_)
             )
     };
     if !matches!(&block.terminator, SourceTerminator::Return(None))
@@ -1155,9 +1161,9 @@ pub(crate) fn scalar_replace_objects(
     {
         return;
     }
-    let names: HashMap<_, _> = locals
+    let names: crate::ir::typed_ast::LocalMap<_> = locals
         .iter()
-        .map(|local| (local.name.as_str(), local.id))
+        .filter_map(|local| local.source_binding.map(|binding| (binding, local.id)))
         .collect();
     let mut last_def = HashMap::new();
     let mut counts = HashMap::<LirLocalId, usize>::new();
@@ -1652,6 +1658,8 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
         .into_iter()
         .enumerate()
         .map(|(id, ty)| LirLocal {
+            capture_source: None,
+            source_binding: None,
             storage_kind: super::super::lowered::LirStorageKind::Value,
             id: Id(id as u32),
             name: format!("v{id}"),
@@ -1701,7 +1709,7 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
                 },
             ),
         ];
-        block.terminator = SourceTerminator::Return(Some(var("v4")));
+        block.terminator = SourceTerminator::Return(Some(var(4)));
         (vec![block], locals)
     }
 
@@ -1781,7 +1789,7 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
             span: Span::dummy(),
             ty: locals[1].ty.clone(),
             value: HirExpr {
-                kind: HirExprKind::Var("v0".into()),
+                kind: HirExprKind::Storage(LirLocalId(0)),
                 ty: locals[0].ty.clone(),
                 span: Span::dummy(),
             },
@@ -1798,7 +1806,7 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
             match scenario {
                 0 => {
                     blocks[0].terminator = SourceTerminator::Return(Some(HirExpr {
-                        kind: HirExprKind::Var("v1".into()),
+                        kind: HirExprKind::Storage(LirLocalId(1)),
                         ty: locals[1].ty.clone(),
                         span: Span::dummy(),
                     }))
@@ -2113,18 +2121,18 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
         );
     }
 
-    fn var(name: &str) -> HirExpr {
+    fn var(id: u32) -> HirExpr {
         HirExpr {
-            kind: HirExprKind::Var(name.into()),
+            kind: HirExprKind::Storage(LirLocalId(id)),
             ty: Type::I64,
             span: Span::dummy(),
         }
     }
 
-    fn assign(name: &str, value: HirExpr) -> SourceInst {
+    fn assign(id: u32, value: HirExpr) -> SourceInst {
         SourceInst::Assign {
-            local: super::super::lowered::LirLocalId(0),
-            name: name.into(),
+            local: LirLocalId(id),
+            name: format!("v{id}"),
             value,
         }
     }
@@ -2136,7 +2144,7 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
             terminator: SourceTerminator::Return(Some(value)),
             recovery: vec![],
         }];
-        fold_blocks(&mut blocks);
+        fold_blocks(&mut blocks, &[]);
         let SourceTerminator::Return(Some(value)) = &blocks[0].terminator else {
             panic!()
         };
@@ -2169,22 +2177,19 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
                 Some(SourceInst::ClearScopeRoots { locals: vec![] }),
             ] {
                 let mut instrs: Vec<_> = (0..width).map(|id| binding(id, 42)).collect();
-                let mut last = String::from("v0");
+                let mut last = 0;
                 for i in 0..narrow {
                     if let Some(inst) = &barrier {
                         instrs.push(inst.clone());
                         instrs.push(binding(width + i, i64::from(i)));
-                        last = format!("v{}", width + i);
+                        last = width + i;
                     } else {
-                        instrs.push(assign("v0", int(i64::from(i))));
+                        instrs.push(assign(0, int(i64::from(i))));
                     }
                 }
                 FACT_RESET_CAPACITY.set(0);
-                let result = optimize_return(instrs, bin(BinOp::Add, var("v1"), var(&last)));
-                assert_eq!(
-                    result,
-                    bin(BinOp::Add, var("v1"), int(i64::from(narrow - 1)))
-                );
+                let result = optimize_return(instrs, bin(BinOp::Add, var(1), var(last)));
+                assert_eq!(result, bin(BinOp::Add, var(1), int(i64::from(narrow - 1))));
                 let capacity = FACT_RESET_CAPACITY.get();
                 assert!(capacity >= width as usize);
                 assert!(
@@ -2208,6 +2213,8 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
                 let result = LirLocalId(width + 1);
                 function.locals = (0..=result.0)
                     .map(|i| LirLocal {
+                        capture_source: None,
+                        source_binding: None,
                         source_scope: None,
                         id: LirLocalId(i),
                         name: format!("f{i}"),
@@ -2244,7 +2251,7 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
                         span: Span::dummy(),
                         value: HirExpr {
                             kind: if i % 2 == 0 {
-                                HirExprKind::Var("f0".into())
+                                HirExprKind::Storage(LirLocalId(0))
                             } else {
                                 HirExprKind::FnRef(target)
                             },
@@ -2286,7 +2293,7 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
                         id: BlockId(1),
                         instrs: calls,
                         terminator: SourceTerminator::Return(Some(HirExpr {
-                            kind: HirExprKind::Var("f1".into()),
+                            kind: HirExprKind::Storage(LirLocalId(1)),
                             ty: callable.clone(),
                             span: Span::dummy(),
                         })),
@@ -2350,34 +2357,27 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
     #[test]
     fn propagates_local_exponents_and_reassignments() {
         let value = optimize_return(
-            vec![assign("exponent", int(2))],
-            bin(
-                BinOp::Pow,
-                var("base"),
-                bin(BinOp::Add, var("exponent"), int(1)),
-            ),
+            vec![assign(0, int(2))],
+            bin(BinOp::Pow, var(1), bin(BinOp::Add, var(0), int(1))),
         );
         let HirExprKind::Binary { lhs, rhs, .. } = &value.kind else {
             panic!()
         };
-        assert_eq!(**lhs, var("base"));
+        assert_eq!(**lhs, var(1));
         assert_eq!(**rhs, int(3));
         assert_eq!(
             optimize_return(
                 vec![
-                    assign("x", int(2)),
-                    assign("x", bin(BinOp::Add, var("x"), int(4)))
+                    assign(0, int(2)),
+                    assign(0, bin(BinOp::Add, var(0), int(4)))
                 ],
-                var("x")
+                var(0)
             ),
             int(6)
         );
         assert_eq!(
-            optimize_return(
-                vec![assign("x", int(2)), assign("x", var("unknown"))],
-                var("x")
-            ),
-            var("x")
+            optimize_return(vec![assign(0, int(2)), assign(0, var(1))], var(0)),
+            var(0)
         );
     }
 
@@ -2387,7 +2387,7 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
             vec![],
             vec![HirExpr {
                 kind: HirExprKind::ReferenceArg {
-                    place: Box::new(var("x")),
+                    place: Box::new(var(0)),
                 },
                 ty: Type::I64,
                 span: Span::dummy(),
@@ -2404,33 +2404,27 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
             };
             let mut blocks = vec![SourceBlock {
                 id: super::super::lowered::BlockId(0),
-                instrs: vec![assign("x", int(2)), SourceInst::Expr(call.clone())],
-                terminator: SourceTerminator::Return(Some(var("x"))),
+                instrs: vec![assign(0, int(2)), SourceInst::Expr(call.clone())],
+                terminator: SourceTerminator::Return(Some(var(0))),
                 recovery: vec![],
             }];
-            fold_blocks(&mut blocks);
+            fold_blocks(&mut blocks, &[]);
             assert_eq!(blocks[0].instrs[1], SourceInst::Expr(call));
-            assert_eq!(
-                blocks[0].terminator,
-                SourceTerminator::Return(Some(var("x")))
-            );
+            assert_eq!(blocks[0].terminator, SourceTerminator::Return(Some(var(0))));
         }
     }
 
     #[test]
     fn assignment_invalidates_potentially_aliased_local() {
         assert_eq!(
-            optimize_return(vec![assign("x", int(2)), assign("alias", int(9))], var("x")),
-            var("x")
+            optimize_return(vec![assign(0, int(2)), assign(1, int(9))], var(0)),
+            var(0)
         );
     }
 
     #[test]
     fn propagation_preserves_faulting_arithmetic() {
-        let result = optimize_return(
-            vec![assign("zero", int(0))],
-            bin(BinOp::Div, int(1), var("zero")),
-        );
+        let result = optimize_return(vec![assign(0, int(0))], bin(BinOp::Div, int(1), var(0)));
         assert_eq!(result, bin(BinOp::Div, int(1), int(0)));
     }
 

@@ -68,7 +68,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 let storage = self
                     .locals
                     .vars
-                    .get(&function.locals[id.0 as usize].name)
+                    .get(id)
                     .cloned()
                     .expect("checked local place");
                 match storage {

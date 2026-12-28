@@ -44,7 +44,7 @@ impl FuncGen<'_, '_> {
                         VarStorage::Frame { .. } | VarStorage::FrameReference { .. }
                     )
                 })
-                .map(|(name, storage)| (name.clone(), storage.clone()))
+                .map(|(name, storage)| (name, storage.clone()))
                 .collect()
         } else {
             Vec::new()

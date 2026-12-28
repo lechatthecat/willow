@@ -23,6 +23,8 @@
 
 use crate::semantic::intrinsics::FreeBuiltin;
 mod expressions;
+mod local_bindings;
+use local_bindings::LocalBindings;
 mod statements;
 
 use crate::diagnostics::Span;
@@ -36,7 +38,7 @@ use std::collections::HashMap;
 
 use super::typed_ast::{
     HirCallBinding, HirCapture, HirDeferBody, HirDeferId, HirExpr, HirExprKind, HirFunction,
-    HirGuard, HirParam, HirPattern, HirProgram, HirStmt,
+    HirGuard, HirParam, HirPattern, HirProgram, HirStmt, LocalArena, LocalId, LocalMap,
 };
 
 pub mod async_liveness;
@@ -113,12 +115,10 @@ pub(crate) struct ParameterClear {
 /// One slot of a lifted lambda's closure environment.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LirCapture {
-    /// The local this slot binds inside the lifted body.
+    pub local: LirLocalId,
+    /// Source spelling for diagnostics, never environment slot selection.
     pub name: String,
     pub ty: Type,
-    /// The name the value is read from in the ENCLOSING function when the
-    /// environment is built.
-    pub source: String,
 }
 
 impl SourceFunction {
@@ -177,35 +177,10 @@ impl SourceFunction {
         }
     }
 
-    /// Local names are unique within a function, so resolving a
-    /// `HirExprKind::Var` by name yields exactly one [`LirLocalId`].
-    ///
-    /// Two independent things rely on this: `Builder::local_by_name` resolves
-    /// assignment targets without a scope stack, and `async_liveness` maps
-    /// names back to ids when it decides what the async frame must hold. If a
-    /// name ever covered two locals, the second would win in both maps and the
-    /// first local's frame slot would be aliased — a value of one type read
-    /// through another's slot, including through the GC trace mask.
-    ///
-    /// Source shadowing does not break it because `LowerCtx::bind` already
-    /// alpha-renames shadowing bindings to `name$n`, and LIR's own temporaries
-    /// come from `Builder::synthetic_name`, which is counter-driven. This is a
-    /// debug assertion rather than a type-level guarantee because the fix, if
-    /// it ever fires, belongs in whichever of those two allocators regressed.
-    fn assert_unique_local_names(&self) {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-        let mut seen = std::collections::HashSet::with_capacity(self.locals.len());
-        for local in &self.locals {
-            assert!(
-                seen.insert(local.name.as_str()),
-                "LIR function `{}` has two locals named `{}` ({:?} and a later one); \
-                 HIR alpha-renaming or synthetic-name allocation regressed",
-                self.name,
-                local.name,
-                local.id,
-            );
+    /// Every storage slot is addressed by its dense index. Names may repeat.
+    fn assert_dense_local_ids(&self) {
+        for (index, local) in self.locals.iter().enumerate() {
+            assert_eq!(local.id.0 as usize, index, "dense LIR storage identity");
         }
     }
 }
@@ -240,6 +215,9 @@ pub enum LirStorageKind {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LirLocal {
+    /// Parent storage captured by an extracted cleanup region.
+    pub capture_source: Option<LirLocalId>,
+    pub source_binding: Option<LocalId>,
     pub storage_kind: LirStorageKind,
     pub id: LirLocalId,
     pub name: String,
@@ -256,7 +234,8 @@ impl LirLocal {
     /// optimizer identity but carry both a declaration and a visibility extent.
     /// Compiler-only temporaries never carry both pieces of source identity.
     pub fn is_debug_binding(&self) -> bool {
-        !self.synthetic || (self.source_span.is_some() && self.source_scope.is_some())
+        self.source_binding.is_some()
+            && (!self.synthetic || (self.source_span.is_some() && self.source_scope.is_some()))
     }
 
     pub fn is_gc_owner(&self) -> bool {
@@ -877,6 +856,7 @@ fn collect_lambda<'r>(
     resolution: &'r LoweringDeclarations<'r>,
 ) {
     if let HirExprKind::Lambda {
+        locals: hir_locals,
         id,
         params,
         captures,
@@ -889,12 +869,28 @@ fn collect_lambda<'r>(
         let (Type::Fn(_, ret) | Type::Closure(_, ret)) = &expr.ty else {
             return;
         };
-        let mut b = Builder::new_lambda(params, captures, resolution);
+        let mut b = Builder::new_lambda(
+            params,
+            captures,
+            std::rc::Rc::new(hir_locals.clone()),
+            resolution,
+        );
         b.return_type = (**ret).clone();
         // A lifted lambda owns a function scope just like a named function.
         // Lowering only its statements would leave top-level defer sites
         // without the scope metadata that assigns their stable identities.
         b.lower_scope(body);
+        let captures = captures
+            .iter()
+            .map(|capture| {
+                let local = b.local_by_name.resolve(&capture.name);
+                LirCapture {
+                    local,
+                    name: b.locals[local.0 as usize].name.clone(),
+                    ty: capture.ty.clone(),
+                }
+            })
+            .collect();
         let (blocks, locals) = b.finish();
         let function = SourceFunction {
             parameter_clears: HashMap::new(),
@@ -903,16 +899,9 @@ fn collect_lambda<'r>(
             return_type: (**ret).clone(),
             blocks,
             locals,
-            captures: captures
-                .iter()
-                .map(|c| LirCapture {
-                    name: c.name.clone(),
-                    ty: c.ty.clone(),
-                    source: c.source.clone(),
-                })
-                .collect(),
+            captures,
         };
-        function.assert_unique_local_names();
+        function.assert_dense_local_ids();
         out.push(SourceLambda {
             id: *id,
             span: expr.span,
@@ -933,7 +922,8 @@ pub(crate) fn reference_place_name(place: &HirExpr) -> String {
     let mut suffixes = Vec::new();
     let mut out = loop {
         match &current.kind {
-            HirExprKind::Var(name) => break name.clone(),
+            HirExprKind::Var(name) => break name.to_string(),
+            HirExprKind::Storage(id) => break format!("storage%{}", id.0),
             HirExprKind::FieldAccess { object, field } => {
                 suffixes.push((Some(field.as_str()), None));
                 current = object;
@@ -958,7 +948,8 @@ pub(crate) fn reference_place_name(place: &HirExpr) -> String {
             out.push('[');
             match &index.kind {
                 HirExprKind::Int(value) => out.push_str(&value.to_string()),
-                HirExprKind::Var(name) => out.push_str(name),
+                HirExprKind::Var(name) => out.push_str(&name.to_string()),
+                HirExprKind::Storage(id) => out.push_str(&format!("storage%{}", id.0)),
                 ir_variants!(
                     HirExprKind;
                     Float, Bool, StaticArray, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Index,
@@ -1443,12 +1434,12 @@ fn cleanup_captures(
     // Region-local IDs in the input prefix map directly to the caller's ordered IDs.
     let names = locals[..inputs.len()]
         .iter()
-        .map(|local| {
+        .filter_map(|local| {
             #[cfg(test)]
             CAPTURE_DISCOVERY_VISITS.set(CAPTURE_DISCOVERY_VISITS.get() + 1);
-            (local.name.as_str(), local.id)
+            local.source_binding.map(|binding| (binding, local.id))
         })
-        .collect::<HashMap<_, _>>();
+        .collect::<LocalMap<_>>();
     let mut seen = vec![0; inputs.len().div_ceil(64)];
     #[cfg(test)]
     CAPTURE_DISCOVERY_STORAGE.set((names.len(), seen.len()));
@@ -1495,7 +1486,7 @@ fn lower_function<'r>(
 ) -> SourceFunction {
     // Build ordinary source control flow first. Solved suspension effects
     // later select native bodies or explicit compiler-frame continuations.
-    let mut b = Builder::new(&f.params, resolution);
+    let mut b = Builder::new(&f.params, std::rc::Rc::new(f.locals.clone()), resolution);
     b.return_type = f.return_type.clone();
     for clause in &f.requires {
         b.lower_stmt(&contract_check(clause.clone(), false));
@@ -1520,7 +1511,7 @@ fn lower_function<'r>(
         locals,
         captures: Vec::new(),
     };
-    function.assert_unique_local_names();
+    function.assert_dense_local_ids();
     function
 }
 
@@ -1596,13 +1587,10 @@ struct Builder<'r> {
     /// The currently open lexical scopes, outermost first.
     scope_starts: Vec<LirScopeMark>,
     scope_roots: Vec<LirLocalId>,
-    /// Flat rather than a scope stack, because HIR names are already unique
-    /// within a function: `LowerCtx::bind` alpha-renames every shadowing
-    /// binding to `name$n` before lowering runs. That invariant is what lets a
-    /// `HirExprKind::Var` node resolve to exactly one [`LirLocalId`] here and
-    /// in `async_liveness`; without it two frame slots would silently alias.
-    /// [`SourceFunction::assert_unique_local_names`] pins it.
-    local_by_name: std::collections::HashMap<String, LirLocalId>,
+    /// Indexed source identities in this region; nested regions share a scoped workspace.
+    local_by_name: LocalBindings,
+    hir_locals: std::rc::Rc<LocalArena>,
+    storage_remap: std::rc::Rc<std::cell::RefCell<Vec<Option<LirLocalId>>>>,
     /// Open critical sections, outermost first. Early exits release every
     /// section they leave after running that section's own deferred cleanup.
     active_locks: Vec<ActiveLock>,
@@ -1624,20 +1612,23 @@ struct ActiveLock {
 /// Void payloads have no physical field, but their unit-valued bindings can be
 /// forwarded into another void result. The emitter materializes those bindings
 /// without reading the enum's storage.
-fn pattern_bindings(pattern: &HirPattern) -> Vec<(String, Type)> {
+fn pattern_bindings(pattern: &HirPattern) -> Vec<(LocalId, Type)> {
     match pattern {
         HirPattern::Wildcard
         | HirPattern::LiteralBool(_)
         | HirPattern::LiteralString(_)
         | HirPattern::LiteralInt(_)
         | HirPattern::EnumVariant { .. } => Vec::new(),
-        HirPattern::Binding { name, ty } => vec![(name.clone(), ty.clone())],
-        HirPattern::EnumVariantTuple { bindings, .. } => bindings.clone(),
+        HirPattern::Binding { name, ty } => vec![(*name, ty.clone())],
+        HirPattern::EnumVariantTuple { bindings, .. } => bindings
+            .iter()
+            .filter_map(|(id, ty)| id.map(|id| (id, ty.clone())))
+            .collect(),
         HirPattern::ClassDowncast {
             binding,
             binding_ty,
             ..
-        } => vec![(binding.clone(), binding_ty.clone())],
+        } => binding.iter().map(|id| (*id, binding_ty.clone())).collect(),
     }
 }
 
@@ -1697,7 +1688,20 @@ fn expression_needs_cfg(expr: &HirExpr) -> bool {
     lower_value_into
 )]
 impl<'r> Builder<'r> {
-    fn new(params: &[HirParam], resolution: &'r LoweringDeclarations<'r>) -> Self {
+    fn new(
+        params: &[HirParam],
+        hir_locals: std::rc::Rc<LocalArena>,
+        resolution: &'r LoweringDeclarations<'r>,
+    ) -> Self {
+        let bindings = LocalBindings::new(hir_locals.names.len());
+        Self::with_bindings(params, hir_locals, bindings, resolution)
+    }
+    fn with_bindings(
+        params: &[HirParam],
+        hir_locals: std::rc::Rc<LocalArena>,
+        bindings: LocalBindings,
+        resolution: &'r LoweringDeclarations<'r>,
+    ) -> Self {
         let mut builder = Self {
             return_type: Type::Void,
             resolution,
@@ -1716,11 +1720,13 @@ impl<'r> Builder<'r> {
             cleanup_name: None,
             scope_starts: Vec::new(),
             scope_roots: Vec::new(),
-            local_by_name: std::collections::HashMap::new(),
+            local_by_name: bindings,
+            hir_locals,
+            storage_remap: Default::default(),
         };
         for param in params {
-            let local = builder.declare_local(
-                param.name.clone(),
+            let local = builder.declare_binding(
+                param.name,
                 param.ty.clone(),
                 Some(param.span),
                 LocalOptions {
@@ -1745,12 +1751,13 @@ impl<'r> Builder<'r> {
     fn new_lambda(
         params: &[HirParam],
         captures: &[HirCapture],
+        hir_locals: std::rc::Rc<LocalArena>,
         resolution: &'r LoweringDeclarations<'r>,
     ) -> Self {
-        let mut builder = Self::new(&[], resolution);
+        let mut builder = Self::new(&[], hir_locals, resolution);
         for capture in captures {
-            builder.declare_local(
-                capture.name.clone(),
+            builder.declare_binding(
+                capture.name,
                 capture.ty.clone(),
                 None,
                 LocalOptions {
@@ -1760,8 +1767,8 @@ impl<'r> Builder<'r> {
             );
         }
         for param in params {
-            let local = builder.declare_local(
-                param.name.clone(),
+            let local = builder.declare_binding(
+                param.name,
                 param.ty.clone(),
                 Some(param.span),
                 LocalOptions {
@@ -1782,10 +1789,19 @@ impl<'r> Builder<'r> {
         recovery_capable: bool,
         inputs: &[LirLocalId],
         nested_access: defer_captures::NestedAccess,
+        remap_storage: bool,
     ) -> SourceDeferBody {
-        let mut region = Self::new(&[], self.resolution);
+        let mut region = Self::with_bindings(
+            &[],
+            std::rc::Rc::clone(&self.hir_locals),
+            self.local_by_name.child(),
+            self.resolution,
+        );
         let name = self.cleanup_name.unwrap_or_else(|| {
-            if let Some(receiver) = self.local_by_name.get("self")
+            if let Some(receiver) = self
+                .hir_locals
+                .receiver
+                .and_then(|id| self.local_by_name.get(&id))
                 && let Type::Named(owner) = self.locals[receiver.0 as usize].ty
             {
                 FunctionId::method(owner, "$defer")
@@ -1793,24 +1809,54 @@ impl<'r> Builder<'r> {
                 FunctionId::free("$defer")
             }
         });
+        region.storage_remap = std::rc::Rc::clone(&self.storage_remap);
         region.cleanup_name = Some(name);
         region.nested_defer_access = nested_access;
         region.locals = inputs
             .iter()
-            .map(|id| self.locals[id.0 as usize].clone())
-            .collect();
-        region.local_by_name = region
-            .locals
-            .iter_mut()
-            .enumerate()
-            .map(|(index, local)| {
-                local.id = LirLocalId(index as u32);
-                local.parameter = true;
-                (local.name.clone(), local.id)
+            .map(|id| {
+                let mut local = self.locals[id.0 as usize].clone();
+                local.capture_source = Some(*id);
+                local
             })
             .collect();
+        for (index, local) in region.locals.iter_mut().enumerate() {
+            local.id = LirLocalId(index as u32);
+            local.parameter = true;
+            if let Some(binding) = local.source_binding {
+                region.local_by_name.insert(binding, local.id);
+            }
+        }
         region.suspend_counter = self.suspend_counter;
         region.for_counter = self.for_counter;
+        let mut remapped;
+        let stmts = if remap_storage {
+            let mut remap = self.storage_remap.borrow_mut();
+            if remap.len() < self.locals.len() {
+                remap.resize(self.locals.len(), None);
+            }
+            for (child, parent) in inputs.iter().enumerate() {
+                remap[parent.0 as usize] = Some(LirLocalId(child as u32));
+            }
+            remapped = stmts.to_vec();
+            for statement in &mut remapped {
+                let HirStmt::Expr(expression) = statement else {
+                    unreachable!("frozen defer expression")
+                };
+                expression.visit_mut_preorder(false, |expression| {
+                    if let HirExprKind::Storage(local) = &mut expression.kind {
+                        *local = remap[local.0 as usize].expect("captured parent storage");
+                    }
+                    true
+                });
+            }
+            for parent in inputs {
+                remap[parent.0 as usize] = None;
+            }
+            remapped.as_slice()
+        } else {
+            stmts
+        };
         region.lower_scope(stmts);
         for (_, terminator) in &mut region.blocks {
             if terminator.is_none() {
@@ -1834,6 +1880,31 @@ impl<'r> Builder<'r> {
         }
     }
 
+    fn existing_storage(&self, expression: &HirExpr) -> Option<LirLocalId> {
+        match &expression.kind {
+            HirExprKind::Var(binding) => self.local_by_name.get(binding),
+            HirExprKind::Storage(local) => Some(*local),
+            _ => None,
+        }
+    }
+
+    fn declare_binding(
+        &mut self,
+        binding: LocalId,
+        ty: Type,
+        source_span: Option<Span>,
+        options: LocalOptions,
+    ) -> LirLocalId {
+        let name = self.hir_locals.name(binding).to_owned();
+        let local = self.declare_local(name, ty, source_span, options);
+        self.locals[local.0 as usize].source_binding = Some(binding);
+        assert!(
+            self.local_by_name.insert(binding, local).is_none(),
+            "duplicate HIR binding"
+        );
+        local
+    }
+
     fn declare_local(
         &mut self,
         name: String,
@@ -1847,6 +1918,8 @@ impl<'r> Builder<'r> {
         } = options;
         let id = LirLocalId(self.locals.len() as u32);
         self.locals.push(LirLocal {
+            capture_source: None,
+            source_binding: None,
             storage_kind: LirStorageKind::Value,
             id,
             name: name.clone(),
@@ -1862,7 +1935,6 @@ impl<'r> Builder<'r> {
         if !synthetic && !parameter && !self.scope_starts.is_empty() {
             self.scope_roots.push(id);
         }
-        self.local_by_name.insert(name, id);
         id
     }
 
@@ -1931,18 +2003,17 @@ impl<'r> Builder<'r> {
         )
     }
 
-    // A terminal '$' is private to CFG storage. Source shadow suffixes end in a
-    // number. Final LIR chooses the printable spelling once all locals exist.
+    // Storage identity is the allocated LIR index; this label is diagnostic only.
     fn synthetic_name(&mut self, role: &str) -> String {
         let n = self.suspend_counter;
         self.suspend_counter += 1;
-        format!("__async_{role}_{n}$")
+        format!("async_{role}_{n}")
     }
 
     fn local_expr(&self, local: LirLocalId, span: Span) -> HirExpr {
         let local = &self.locals[local.0 as usize];
         HirExpr {
-            kind: HirExprKind::Var(local.name.clone()),
+            kind: HirExprKind::Storage(local.id),
             ty: local.ty.clone(),
             span,
         }
@@ -1971,13 +2042,7 @@ impl<'r> Builder<'r> {
         }
         let capture =
             |this: &mut Self, role: &str, value: HirExpr, inputs: &mut Vec<LirLocalId>| {
-                let mut name = format!("__defer{}_{}$", id.0, role);
-                // Each cleanup region restarts its site IDs but inherits its
-                // parent's locals. Distinguish a new capture of the same role.
-                if this.local_by_name.contains_key(&name) {
-                    use std::fmt::Write;
-                    write!(name, "{}$", this.locals.len()).expect("writing to a String");
-                }
+                let name = format!("defer_{}_{}", id.0, role);
                 let span = value.span;
                 let local = this.push_synth_let(&name, false, value);
                 inputs.push(local);
@@ -2007,10 +2072,14 @@ impl<'r> Builder<'r> {
             }
             HirExprKind::Call {
                 callee,
-                binding: HirCallBinding::Local { may_change: true },
+                binding:
+                    HirCallBinding::Local {
+                        local,
+                        may_change: true,
+                    },
                 args,
             } => {
-                let slot = self.local_by_name[callee.name().as_ref()];
+                let slot = self.local_by_name.resolve(local);
                 invoke(
                     self,
                     *callee,
@@ -2024,8 +2093,8 @@ impl<'r> Builder<'r> {
                 binding,
                 args,
             } => {
-                if binding.is_local() {
-                    inputs.push(self.local_by_name[callee.name().as_ref()]);
+                if let HirCallBinding::Local { local, .. } = binding {
+                    inputs.push(self.local_by_name.resolve(local));
                 }
                 HirExprKind::Call {
                     callee: *callee,
@@ -2069,7 +2138,7 @@ impl<'r> Builder<'r> {
             },
             ir_variants!(
                 HirExprKind;
-                Int, Float, Bool, StaticArray, Str, Var, FnRef, Binary, Unary, Array, Index, Ternary, New,
+                Int, Float, Bool, StaticArray, Str, Var, Storage, FnRef, Binary, Unary, Array, Index, Ternary, New,
                 FieldAccess, ObjectLiteral, StaticField, ReferenceArg, Range, Spawn,
                 TryPropagate, Lambda, Match, Select
             ) => return (expr.clone(), None),
@@ -2122,7 +2191,7 @@ impl<'r> Builder<'r> {
                 recovery: std::mem::take(&mut recovery[i]),
             })
             .collect();
-        super::optimize::fold_blocks(&mut blocks);
+        super::optimize::fold_blocks(&mut blocks, &locals);
         value::lower_blocks(&mut blocks, &mut locals);
         super::optimize::simplify_cfg(&mut blocks);
         let mut blocks = prune_unreachable(blocks);
@@ -2425,6 +2494,9 @@ mod tests;
 #[cfg(test)]
 mod prune_and_corpus_tests;
 
+#[cfg(test)]
+mod local_identity_tests;
+
 mod final_ir;
 pub use final_ir::{
     LirBlock, LirDeferBody, LirFunction, LirInst, LirLambda, LirParam, LirPattern, LirProgram,
@@ -2522,8 +2594,10 @@ impl Builder<'_> {
         use super::lower::CONTRACT_RESULT;
 
         let result = (f.return_type != Type::Void).then(|| {
-            self.declare_local(
-                CONTRACT_RESULT.into(),
+            self.declare_binding(
+                self.hir_locals
+                    .contract_result
+                    .expect("postcondition result binding"),
                 f.return_type.clone(),
                 None,
                 LocalOptions {

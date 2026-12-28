@@ -177,6 +177,8 @@ mod tests {
         let mut f = LirFunction::empty_artifact_region();
         f.locals = (0..count)
             .map(|id| LirLocal {
+                capture_source: None,
+                source_binding: None,
                 id: LirLocalId(id as u32),
                 name: format!("v{id}"),
                 ty: Type::String,

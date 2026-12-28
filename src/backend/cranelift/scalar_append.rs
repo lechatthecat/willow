@@ -409,12 +409,11 @@ pub(super) fn fixed_loop_owner(f: &LirFunction, body: usize) -> Option<LirLocalI
 impl FuncGen<'_, '_> {
     pub(super) fn prepare_append_loop(
         &mut self,
-        f: &LirFunction,
+        _f: &LirFunction,
         owner: LirLocalId,
         fixed: bool,
     ) -> Option<Cached> {
-        let VarStorage::Stack { slot, .. } = self.locals.vars[&f.locals[owner.0 as usize].name]
-        else {
+        let VarStorage::Stack { slot, .. } = self.locals.vars[&owner] else {
             return None;
         };
         let ptr = reference_type(self.module.target_config());

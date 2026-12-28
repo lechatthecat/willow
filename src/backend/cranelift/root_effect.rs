@@ -518,7 +518,7 @@ mod tests {
         function.captures = vec![crate::ir::lowered::LirCapture {
             name: "p".to_string(),
             ty: Type::String,
-            source: "p".to_string(),
+            local: crate::ir::lowered::LirLocalId(0),
         }];
         assert!(is_safepoint_free_leaf(&function, true.into()));
         function.blocks[0].terminator = Terminator::Suspend {

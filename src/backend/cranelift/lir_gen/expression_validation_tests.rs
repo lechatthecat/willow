@@ -2,6 +2,7 @@
 //! Production eligibility operates on lowered LIR in `validation`.
 
 use super::*;
+use crate::ir::typed_ast::LocalId;
 use crate::ir::typed_ast::{HirCallBinding, HirGuard};
 
 /// Compiler-known waiting operations in this HIR oracle. Production call
@@ -141,7 +142,7 @@ pub(super) fn lir_hoistable_around(node: &HirExpr, target: &HirExpr, seen: &mut 
 pub(super) fn expr_rejection<'e>(
     e: &'e HirExpr,
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'e str, Cow<'e, Type>>,
+    names: &HashMap<LocalId, Cow<'e, Type>>,
 ) -> Option<String> {
     let node = minimal_unsupported_expr(e, ctx, names)?;
     let what = describe_expr(node);
@@ -169,7 +170,7 @@ pub(super) fn expr_rejection<'e>(
 pub(super) fn minimal_unsupported_expr<'e>(
     e: &'e HirExpr,
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'e str, Cow<'e, Type>>,
+    names: &HashMap<LocalId, Cow<'e, Type>>,
 ) -> Option<&'e HirExpr> {
     validate_expr(e, ctx, names, true).1
 }
@@ -179,7 +180,7 @@ pub(super) fn minimal_unsupported_expr<'e>(
 fn minimal_unsupported_scoped_expr<'e>(
     e: &'e HirExpr,
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'e str, Cow<'e, Type>>,
+    names: &HashMap<LocalId, Cow<'e, Type>>,
 ) -> Option<&'e HirExpr> {
     match &e.kind {
         HirExprKind::Lambda { .. } => Some(e),
@@ -242,6 +243,7 @@ fn describe_expr(e: &HirExpr) -> String {
             "a literal".to_string()
         }
         HirExprKind::Str(_) => "a string literal".to_string(),
+        HirExprKind::Storage(_) => "a lowered storage operand".to_string(),
         HirExprKind::Var(name) => format!("the variable `{name}`"),
         HirExprKind::FnRef(name) => format!("the function value `{name}`"),
         HirExprKind::Binary { op, .. } => format!("the `{}` operator", binop_str(op)),
@@ -285,7 +287,7 @@ fn supported_pattern<'n>(
     pattern: &'n HirPattern,
     scrutinee_ty: &Type,
     ctx: &LirTypeCtx<'_>,
-    names: &mut HashMap<&'n str, Cow<'n, Type>>,
+    names: &mut HashMap<LocalId, Cow<'n, Type>>,
 ) -> bool {
     // The variant lookup every enum pattern needs: the scrutinee must BE this
     // enum (a pattern naming another enum is a checker bug, not something to
@@ -311,7 +313,7 @@ fn supported_pattern<'n>(
             if !ctx.same_repr(ty, scrutinee_ty) || !ctx.supported_type(ty) {
                 return false;
             }
-            names.insert(name.as_str(), Cow::Borrowed(ty));
+            names.insert(*name, Cow::Borrowed(ty));
             true
         }
         HirPattern::LiteralBool(_) => *scrutinee_ty == Type::Bool,
@@ -342,7 +344,9 @@ fn supported_pattern<'n>(
                 && bindings.iter().all(|(_, ty)| matches!(ty, Type::Void))
             {
                 for (name, ty) in bindings {
-                    names.insert(name.as_str(), Cow::Borrowed(ty));
+                    if let Some(name) = name {
+                        names.insert(*name, Cow::Borrowed(ty));
+                    }
                 }
                 return true;
             }
@@ -356,7 +360,9 @@ fn supported_pattern<'n>(
                 if !ctx.same_repr(ty, slot) || !ctx.supported_type(ty) {
                     return false;
                 }
-                names.insert(name.as_str(), Cow::Borrowed(ty));
+                if let Some(name) = name {
+                    names.insert(*name, Cow::Borrowed(ty));
+                }
             }
             true
         }
@@ -383,7 +389,9 @@ fn supported_pattern<'n>(
             {
                 return false;
             }
-            names.insert(binding.as_str(), Cow::Borrowed(binding_ty));
+            if let Some(binding) = binding {
+                names.insert(*binding, Cow::Borrowed(binding_ty));
+            }
             true
         }
     }
@@ -447,7 +455,7 @@ pub(super) fn format_operands(args: &[HirExpr]) -> Option<&[HirExpr]> {
 pub(super) fn supported_panic<'e>(
     e: &'e HirExpr,
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'e str, Cow<'e, Type>>,
+    names: &HashMap<LocalId, Cow<'e, Type>>,
 ) -> bool {
     let HirExprKind::Call {
         callee,
@@ -614,7 +622,7 @@ fn supported_match<'n>(
     scrutinee: &'n HirExpr,
     arms: &'n [HirMatchArm],
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'n str, Cow<'n, Type>>,
+    names: &HashMap<LocalId, Cow<'n, Type>>,
     position: MatchPosition,
 ) -> bool {
     // An arm-less match has no value to produce and the checker should
@@ -726,7 +734,7 @@ pub(super) enum BodyScope {
 fn supported_body_stmt<'n>(
     stmt: &'n HirStmt,
     ctx: &LirTypeCtx<'_>,
-    names: &mut HashMap<&'n str, Cow<'n, Type>>,
+    names: &mut HashMap<LocalId, Cow<'n, Type>>,
     scope: BodyScope,
 ) -> bool {
     match stmt {
@@ -736,7 +744,7 @@ fn supported_body_stmt<'n>(
         // A name that is not in scope here is one the walker cannot resolve — a
         // bare enum variant, a function used as a value — not a missing binding.
         HirStmt::Assign { name, value, .. } => {
-            let Some(declared) = names.get(name.as_str()).cloned() else {
+            let Some(declared) = names.get(name).cloned() else {
                 return false;
             };
             !lir_expr_suspends(value)
@@ -819,7 +827,7 @@ fn supported_body_stmt<'n>(
             // Shadowing is not a concern: HIR lowering renames a binding that
             // shadows another in the same function (`LowerCtx::bind`), so this
             // name is unique function-wide and cannot displace an outer one.
-            names.insert(name.as_str(), Cow::Borrowed(ty));
+            names.insert(*name, Cow::Borrowed(ty));
             true
         }
         // A body kept as an HIR island gets its branches here rather than from
@@ -878,7 +886,7 @@ fn supported_body_stmt<'n>(
                 return false;
             }
             let mut body_names = names.clone();
-            body_names.insert(name.as_str(), Cow::Borrowed(element));
+            body_names.insert(*name, Cow::Borrowed(element));
             supported_effect_body(body, ctx, &body_names, scope)
         }
         _ => false,
@@ -895,7 +903,7 @@ fn supported_body_stmt<'n>(
 fn supported_branch_body<'n>(
     body: &'n [HirStmt],
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'n str, Cow<'n, Type>>,
+    names: &HashMap<LocalId, Cow<'n, Type>>,
     scope: BodyScope,
 ) -> bool {
     if supported_effect_body(body, ctx, names, scope) {
@@ -914,7 +922,7 @@ fn supported_branch_body<'n>(
 fn supported_effect_body<'n>(
     body: &'n [HirStmt],
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'n str, Cow<'n, Type>>,
+    names: &HashMap<LocalId, Cow<'n, Type>>,
     scope: BodyScope,
 ) -> bool {
     let mut names = names.clone();
@@ -935,7 +943,7 @@ fn supported_effect_body<'n>(
 fn supported_select<'n>(
     cases: &'n [HirSelectCase],
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'n str, Cow<'n, Type>>,
+    names: &HashMap<LocalId, Cow<'n, Type>>,
 ) -> bool {
     !cases.is_empty()
         && cases.iter().all(|case| {
@@ -949,13 +957,13 @@ fn supported_select<'n>(
                     let Some(elem) = channel_element_type_ref(&channel.ty) else {
                         return false;
                     };
-                    if binding != "_" {
+                    if let Some(binding) = binding {
                         let bound = if *closed_aware {
                             Cow::Owned(B::Option.apply(vec![elem.clone()]))
                         } else {
                             Cow::Borrowed(elem)
                         };
-                        case_names.insert(binding.as_str(), bound);
+                        case_names.insert(*binding, bound);
                     }
                     supported_expr(channel, ctx, names)
                 }
@@ -988,8 +996,10 @@ fn supported_select<'n>(
                     if !ctx.supported_type(&bound) {
                         return false;
                     }
-                    if binding != "_" && bound != Type::Void {
-                        case_names.insert(binding.as_str(), Cow::Owned(bound));
+                    if let Some(binding) = binding
+                        && bound != Type::Void
+                    {
+                        case_names.insert(*binding, Cow::Owned(bound));
                     }
                     supported_expr(task, ctx, names)
                 }
@@ -1055,7 +1065,7 @@ pub(super) fn body_diverges(body: &[HirStmt]) -> bool {
 fn supported_divergent_body<'n>(
     body: &'n [HirStmt],
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'n str, Cow<'n, Type>>,
+    names: &HashMap<LocalId, Cow<'n, Type>>,
     scope: BodyScope,
 ) -> bool {
     let Some((last, leading)) = body.split_last() else {
@@ -1095,7 +1105,7 @@ fn supported_divergent_body<'n>(
 pub(super) fn supported_divergent_expr<'n>(
     e: &'n HirExpr,
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'n str, Cow<'n, Type>>,
+    names: &HashMap<LocalId, Cow<'n, Type>>,
 ) -> bool {
     if supported_panic(e, ctx, names) {
         return true;
@@ -1115,7 +1125,7 @@ pub(super) fn supported_divergent_expr<'n>(
 pub(super) fn supported_expr<'n>(
     e: &'n HirExpr,
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'n str, Cow<'n, Type>>,
+    names: &HashMap<LocalId, Cow<'n, Type>>,
 ) -> bool {
     validate_expr(e, ctx, names, false).0
 }
@@ -1129,7 +1139,7 @@ pub(super) fn supported_expr<'n>(
 fn validate_expr<'n>(
     e: &'n HirExpr,
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'n str, Cow<'n, Type>>,
+    names: &HashMap<LocalId, Cow<'n, Type>>,
     diagnose: bool,
 ) -> (bool, Option<&'n HirExpr>) {
     let mut pending = vec![(e, false)];
@@ -1171,18 +1181,19 @@ fn validate_expr<'n>(
 fn supported_expr_node<'n>(
     e: &'n HirExpr,
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'n str, Cow<'n, Type>>,
+    names: &HashMap<LocalId, Cow<'n, Type>>,
     child_supported: &impl Fn(&'n HirExpr) -> bool,
 ) -> bool {
     if !ctx.supported_type(&e.ty) && !is_fresh_empty_map(e) {
         return false;
     }
     match &e.kind {
+        HirExprKind::Storage(_) => false,
         HirExprKind::StaticArray(value) => value.ty() == e.ty.to_source(),
         HirExprKind::Int(_) | HirExprKind::Float(_) | HirExprKind::Bool(_) => true,
         HirExprKind::Str(_) => true,
         HirExprKind::Var(name) => names
-            .get(name.as_str())
+            .get(name)
             .is_some_and(|bound| ctx.same_repr(bound, &e.ty)),
         HirExprKind::ReferenceArg { place } => {
             ctx.same_repr(&place.ty, &e.ty)
@@ -1209,7 +1220,7 @@ fn supported_expr_node<'n>(
                 .is_some_and(|ty| ctx.same_callable(&ty, &e.ty))
                 && captures.iter().all(|c| {
                     names
-                        .get(c.source.as_str())
+                        .get(&c.source)
                         .is_some_and(|bound| ctx.repr_compatible(&c.ty, bound))
                 })
         }
@@ -1290,8 +1301,8 @@ fn supported_expr_node<'n>(
             binding,
             args,
         } => {
-            if binding.is_local() {
-                let Some(local) = names.get(callee.name().as_ref()) else {
+            if let HirCallBinding::Local { local, .. } = binding {
+                let Some(local) = names.get(local) else {
                     return false;
                 };
                 // Either callable value: a `closure` is called through the code
@@ -1434,7 +1445,7 @@ fn supported_expr_node<'n>(
             }
             let mut seen: HashSet<&str> = HashSet::new();
             fields.iter().all(|(name, value)| {
-                seen.insert(name.as_str())
+                seen.insert(name)
                     && layout
                         .iter()
                         .find(|(n, _)| n == name)
@@ -1918,7 +1929,7 @@ pub(super) fn lir_reference_place_name(place: &HirExpr) -> String {
     let mut suffixes = Vec::new();
     let mut out = loop {
         match &current.kind {
-            HirExprKind::Var(name) => break name.clone(),
+            HirExprKind::Var(name) => break name.to_string(),
             HirExprKind::FieldAccess { object, field } => {
                 suffixes.push((Some(field.as_str()), None));
                 current = object;
@@ -1946,7 +1957,7 @@ pub(super) fn lir_reference_place_name(place: &HirExpr) -> String {
 fn lir_reference_index_name(index: &HirExpr) -> String {
     match &index.kind {
         HirExprKind::Int(value) => value.to_string(),
-        HirExprKind::Var(name) => name.clone(),
+        HirExprKind::Var(name) => name.to_string(),
         _ => "<expr>".to_string(),
     }
 }
@@ -1956,12 +1967,12 @@ fn lir_reference_index_name(index: &HirExpr) -> String {
 fn supported_reference_place<'n>(
     place: &'n HirExpr,
     ctx: &LirTypeCtx<'_>,
-    names: &HashMap<&'n str, Cow<'n, Type>>,
+    names: &HashMap<LocalId, Cow<'n, Type>>,
     child_supported: &impl Fn(&'n HirExpr) -> bool,
 ) -> bool {
     match &place.kind {
         HirExprKind::Var(name) => names
-            .get(name.as_str())
+            .get(name)
             .is_some_and(|bound| ctx.same_repr(bound, &place.ty)),
         HirExprKind::FieldAccess { object, field } => {
             ctx.class_layout_of(&object.ty).is_some_and(|layout| {
@@ -1983,10 +1994,10 @@ fn supported_reference_place<'n>(
 
 #[test]
 fn suspension_oracle_keeps_spawn_operands_in_parent_evaluation_order() {
-    let join = |name: &str, line: usize| HirExpr {
+    let join = |name: LocalId, line: usize| HirExpr {
         kind: HirExprKind::MethodCall {
             object: Box::new(HirExpr {
-                kind: HirExprKind::Var(name.into()),
+                kind: HirExprKind::Var(name),
                 ty: B::Task.apply(vec![Type::I64]),
                 span: Span::new(0, 1, line, 1),
             }),
@@ -2006,7 +2017,7 @@ fn suspension_oracle_keeps_spawn_operands_in_parent_evaluation_order() {
                 kind: HirExprKind::Call {
                     callee: "work".into(),
                     binding: HirCallBinding::Function,
-                    args: vec![join("first", 1), join("second", 2)],
+                    args: vec![join(LocalId(0), 1), join(LocalId(1), 2)],
                 },
                 ty: Type::I64,
                 span: Span::new(0, 1, 3, 1),
@@ -2036,7 +2047,7 @@ fn suspension_oracle_uses_resolved_channel_and_task_operations() {
         let expr = HirExpr {
             kind: HirExprKind::MethodCall {
                 object: Box::new(HirExpr {
-                    kind: HirExprKind::Var("receiver".into()),
+                    kind: HirExprKind::Var(LocalId(0)),
                     ty: receiver,
                     span: Span::dummy(),
                 }),

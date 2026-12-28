@@ -650,9 +650,7 @@ impl FuncGen<'_, '_> {
         plan: Plan,
         induction: bool,
     ) -> CachedHeader {
-        let VarStorage::Stack { slot, .. } =
-            self.locals.vars[&f.locals[plan.owner.0 as usize].name]
-        else {
+        let VarStorage::Stack { slot, .. } = self.locals.vars[&plan.owner] else {
             unreachable!()
         };
         let ptr = reference_type(self.module.target_config());
@@ -707,7 +705,7 @@ impl FuncGen<'_, '_> {
         let id = plan
             .index
             .filter(|id| plan.unit_step && self.reuse.lir_nonnegative.contains(&O::Local(*id)))?;
-        let VarStorage::Value { var } = self.locals.vars[&f.locals[id.0 as usize].name] else {
+        let VarStorage::Value { var } = self.locals.vars[&id] else {
             return None;
         };
         Some((var, self.builder.declare_var(types::I64)))

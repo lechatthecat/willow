@@ -51,10 +51,10 @@ pub(crate) fn devirtualize_function_values(
     direct: &HashMap<FunctionId, usize>,
 ) {
     use super::super::lowered::async_liveness::{clear_local_scratch, instruction_use_def};
-    let names: HashMap<_, _> = function
+    let names: crate::ir::typed_ast::LocalMap<_> = function
         .locals
         .iter()
-        .map(|local| (local.name.as_str(), local.id))
+        .filter_map(|local| local.source_binding.map(|binding| (binding, local.id)))
         .collect();
     use super::super::lowered::async_liveness::terminator_uses;
     let mut definitions = vec![0u32; function.locals.len()];
@@ -121,8 +121,9 @@ pub(crate) fn devirtualize_function_values(
                 } => {
                     let def = match &value.kind {
                         HirExprKind::FnRef(function) => Def::Function(*function),
+                        HirExprKind::Storage(id) => Def::Copy(*id),
                         HirExprKind::Var(name) => names
-                            .get(name.as_str())
+                            .get(name)
                             .map_or(Def::Opaque, |source| Def::Copy(*source)),
                         ir_variants!(
                             HirExprKind;

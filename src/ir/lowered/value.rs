@@ -128,10 +128,11 @@ impl LirOperand {
     /// Read an immediate or resolve a local without lowering an expression tree.
     pub(in crate::ir) fn from_flat_expr(
         expr: &HirExpr,
-        local: impl FnOnce(&str) -> Option<LirLocalId>,
+        local: impl FnOnce(&crate::ir::typed_ast::LocalId) -> Option<LirLocalId>,
     ) -> Option<Self> {
         match &expr.kind {
             HirExprKind::Var(name) => local(name).map(Self::Local),
+            HirExprKind::Storage(id) => Some(Self::Local(*id)),
             HirExprKind::Int(value) => Some(Self::integer(*value, &expr.ty)),
             HirExprKind::Float(value) => Some(Self::Float(*value)),
             HirExprKind::Bool(value) => Some(Self::Bool(*value)),
@@ -862,6 +863,8 @@ mod tests {
 
     fn value_local(id: u32, ty: Type) -> LirLocal {
         LirLocal {
+            capture_source: None,
+            source_binding: None,
             source_scope: None,
             storage_kind: super::super::LirStorageKind::Value,
             id: LirLocalId(id),
@@ -1192,6 +1195,8 @@ mod tests {
             value_local(0, Type::Array(Box::new(Type::I64))),
             value_local(1, Type::I64),
             LirLocal {
+                capture_source: None,
+                source_binding: None,
                 storage_kind: super::super::LirStorageKind::GcOwner,
                 ..value_local(2, Type::Void)
             },
@@ -1365,7 +1370,7 @@ mod tests {
         assert!(function.blocks.iter().any(|block| matches!(
             &block.terminator,
             SourceTerminator::Return(Some(HirExpr {
-                kind: HirExprKind::Var(_),
+                kind: HirExprKind::Storage(_),
                 ..
             }))
         )));
@@ -1377,6 +1382,8 @@ mod opaque_owner_tests {
     #[test]
     fn an_opaque_owner_is_not_a_language_operand() {
         let local = super::LirLocal {
+            capture_source: None,
+            source_binding: None,
             storage_kind: super::super::LirStorageKind::GcOwner,
             id: super::LirLocalId(0),
             name: "owner".into(),

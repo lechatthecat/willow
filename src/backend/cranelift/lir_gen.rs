@@ -695,6 +695,12 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     /// panic/defer state. CleanupReturn rejoins this replay's continuation.
     pub(super) fn emit_lir_cleanup_region(&mut self, region: &LirFunction) {
         let vars = self.locals.vars.clone();
+        // Every cleanup owns an independent storage-ID arena. Include borrows
+        // in descendant cleanups before allocating this region's local slots.
+        let address_taken = std::mem::replace(
+            &mut self.locals.address_taken,
+            super::lir_address_taken_locals(region),
+        );
         let roots = self.roots.gc_root_count;
         let active_roots = self
             .roots
@@ -708,11 +714,16 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let before_exit = self.cleanup.lir_cleanup_exit;
         let exit = self.builder.create_block();
         self.cleanup.lir_cleanup_exit = Some((exit, roots, false));
-        // Region temporaries can share a spelling with a subsequently declared
-        // outer temporary; their lifetimes and storage are independent.
-        for local in region.locals.iter().filter(|local| !local.parameter) {
-            self.locals.vars.remove(&local.name);
-        }
+        self.locals.vars = region
+            .locals
+            .iter()
+            .filter_map(|local| {
+                let parent = local.capture_source?;
+                vars.get(&parent)
+                    .cloned()
+                    .map(|storage| (local.id, storage))
+            })
+            .collect();
         self.emit_lir_function_inner(region, None);
         let reached = self
             .cleanup
@@ -721,6 +732,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .2;
         self.cleanup.lir_cleanup_exit = before_exit;
         self.locals.vars = vars;
+        self.locals.address_taken = address_taken;
         self.roots.gc_root_count = roots;
         self.cleanup.defer_stack = defers;
         self.cleanup.panic_scopes = panic_scopes;
@@ -917,7 +929,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 && poll_blocks[header]
                 && !poll_blocks[plan.body]
                 && matches!(
-                    self.locals.vars.get(&f.locals[plan.owner.0 as usize].name),
+                    self.locals.vars.get(&plan.owner),
                     Some(VarStorage::Stack { .. })
                 )
             {
@@ -1019,10 +1031,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                         .reuse
                         .lir_nonnegative
                         .contains(&crate::ir::lowered::LirOperand::Local(plan.index))
-                    || !matches!(
-                        self.locals.vars[&f.locals[plan.index.0 as usize].name],
-                        VarStorage::Value { .. }
-                    )
+                    || !matches!(self.locals.vars[&plan.index], VarStorage::Value { .. })
                 {
                     continue;
                 }
@@ -1392,7 +1401,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             if let Some(offset) = self.suspension.lir_frame_offsets.get(&local.id).copied() {
                 self.locals
                     .vars
-                    .insert(local.name.clone(), VarStorage::async_local(local, offset));
+                    .insert(local.id, VarStorage::async_local(local, offset));
             }
         }
     }
@@ -1405,13 +1414,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         if let Some(&source) = self.reuse.root_aliases.get(&local) {
             return self.load_lir_local(function, source);
         }
-        let name = &function.locals[local.0 as usize].name;
+        let name = &local;
         let storage = self
             .locals
             .vars
             .get(name)
             .cloned()
-            .unwrap_or_else(|| panic!("LIR local `{name}` has no storage"));
+            .unwrap_or_else(|| panic!("LIR local {name:?} has no storage"));
         // Inside a GC-free run an array root slot still holds the owner the
         // run last read from it.
         let reusable = match storage {
@@ -1481,13 +1490,13 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         if let Some(reuse) = &mut self.reuse.lir_reuse {
             reuse.scalars.remove(&local);
         }
-        let name = &function.locals[local.0 as usize].name;
+        let name = &local;
         let storage = self
             .locals
             .vars
             .get(name)
             .cloned()
-            .unwrap_or_else(|| panic!("LIR local `{name}` has no storage"));
+            .unwrap_or_else(|| panic!("LIR local {name:?} has no storage"));
         if function.locals[local.0 as usize].is_gc_owner() {
             match storage {
                 VarStorage::Stack { slot, .. } => {
@@ -1520,8 +1529,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 (!local.parameter
                     && (self.module.debug.is_none() || !local.is_debug_binding())
                     && !unrooted.contains(&local.id)
-                    && !self.locals.vars.contains_key(local.name.as_str())
-                    && !self.locals.address_taken.contains(local.name.as_str())
+                    && !self.locals.vars.contains_key(&local.id)
+                    && !self.locals.address_taken.contains(&local.id)
                     && (local.is_gc_owner() || is_gc_managed(&local.ty, self.enum_infos)))
                 .then(|| self.clif_type(&local.ty).bytes().max(8))
             })
@@ -1529,14 +1538,14 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let mut null = None;
         for group in super::stack_slots::groups(f, &widths) {
             let first = &f.locals[group[0].0 as usize];
-            self.bind_lir_rooted_slot(&first.name, &first.ty, &mut null);
-            let VarStorage::Stack { slot, .. } = self.locals.vars[&first.name] else {
+            self.bind_lir_rooted_slot(&first.id, &first.ty, &mut null);
+            let VarStorage::Stack { slot, .. } = self.locals.vars[&first.id] else {
                 unreachable!("new rooted slot");
             };
             for id in &group[1..] {
                 let local = &f.locals[id.0 as usize];
                 self.locals.vars.insert(
-                    local.name.clone(),
+                    local.id,
                     VarStorage::Stack {
                         slot,
                         ty: local.ty.clone(),
@@ -1555,19 +1564,16 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let mut null = None;
         for block in &f.blocks {
             for inst in &block.instrs {
-                let LirInst::Let {
-                    local, name, ty, ..
-                } = inst
-                else {
+                let LirInst::Let { local, ty, .. } = inst else {
                     continue;
                 };
                 if !is_gc_managed(ty, self.enum_infos) || unrooted.contains(local) {
                     continue;
                 }
-                if self.locals.vars.contains_key(name) {
+                if self.locals.vars.contains_key(local) {
                     continue;
                 }
-                self.bind_lir_rooted_slot(name, ty, &mut null);
+                self.bind_lir_rooted_slot(local, ty, &mut null);
             }
         }
     }
@@ -1578,7 +1584,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     /// bindings need seeding.
     fn bind_lir_rooted_slot(
         &mut self,
-        name: &str,
+        name: &LirLocalId,
         ty: &Type,
         null: &mut Option<cranelift_codegen::ir::Value>,
     ) {
@@ -1596,7 +1602,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         self.emit_push_root_slot(slot);
         self.track_coop_binding_root(slot);
         self.locals.vars.insert(
-            name.to_string(),
+            *name,
             VarStorage::Stack {
                 slot,
                 ty: ty.clone(),
@@ -1632,7 +1638,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         let roots: Vec<Root> = locals
             .iter()
             .filter_map(|local| function.locals.get(local.0 as usize))
-            .filter_map(|local| match self.locals.vars.get(local.name.as_str()) {
+            .filter_map(|local| match self.locals.vars.get(&local.id) {
                 Some(VarStorage::Stack { slot, ty })
                     if local.is_gc_owner() || is_gc_managed(ty, self.enum_infos) =>
                 {
@@ -1691,7 +1697,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .iter()
             .filter(|local| local.is_debug_binding())
         {
-            let Some(mut storage) = self.locals.vars.get(&local.name).cloned() else {
+            let Some(mut storage) = self.locals.vars.get(&local.id).cloned() else {
                 continue;
             };
             if let VarStorage::Value { var } = storage {
@@ -1713,7 +1719,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     slot,
                     ty: local.ty.clone(),
                 };
-                self.locals.vars.insert(local.name.clone(), storage.clone());
+                self.locals.vars.insert(local.id, storage.clone());
             }
             use super::debug_info::StorageAddress;
             let (address, cell) = match storage {
@@ -1782,9 +1788,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     LirInst::Compute { value, .. } => {
                         for operand in value.operands() {
                             if let Some(id) = operand.borrowed_local() {
-                                self.locals
-                                    .address_taken
-                                    .insert(f.locals[id.0 as usize].name.clone());
+                                self.locals.address_taken.insert(id);
                             }
                         }
                     }
@@ -1802,7 +1806,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         }
         let mut null = None;
         for local in &f.locals {
-            if local.parameter || self.locals.vars.contains_key(local.name.as_str()) {
+            if local.parameter || self.locals.vars.contains_key(&local.id) {
                 continue;
             }
             // See `transient_roots`: no GC point can move these referents
@@ -1810,10 +1814,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             if (local.is_gc_owner() || is_gc_managed(&local.ty, self.enum_infos))
                 && !unrooted.contains(&local.id)
             {
-                self.bind_lir_rooted_slot(&local.name, &local.ty, &mut null);
+                self.bind_lir_rooted_slot(&local.id, &local.ty, &mut null);
                 continue;
             }
-            if self.locals.address_taken.contains(local.name.as_str()) {
+            if self.locals.address_taken.contains(&local.id) {
                 // Give an address-taken local its definitive slot at function
                 // entry so no `&` use inserts path-local promotion, and so the
                 // one slot is the same one whichever block writes it first.
@@ -1824,7 +1828,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                     self.emit_zero(clif)
                 };
                 let storage = self.create_local_stack_slot(&local.ty, zero);
-                self.locals.vars.insert(local.name.clone(), storage);
+                self.locals.vars.insert(local.id, storage);
                 continue;
             }
             // Seeded so a path that reads the local without having run its
@@ -1839,9 +1843,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 ty => self.emit_zero(ty),
             };
             self.builder.def_var(var, zero);
-            self.locals
-                .vars
-                .insert(local.name.clone(), VarStorage::Value { var });
+            self.locals.vars.insert(local.id, VarStorage::Value { var });
         }
     }
 }
@@ -2050,10 +2052,9 @@ impl FuncGen<'_, '_> {
         for id in task_boundary_locals(function, local, value) {
             let binding = &function.locals[id.0 as usize];
             let offset = self.suspension.lir_frame_offsets[&id];
-            self.locals.vars.insert(
-                binding.name.clone(),
-                VarStorage::async_local(binding, offset),
-            );
+            self.locals
+                .vars
+                .insert(binding.id, VarStorage::async_local(binding, offset));
             #[cfg(test)]
             super::async_codegen::count_callback_binding();
         }

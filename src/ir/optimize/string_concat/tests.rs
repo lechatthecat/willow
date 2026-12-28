@@ -265,6 +265,8 @@ fn hand_built(sources: u32, temps: u32, instrs: Vec<SourceInst>) -> SourceFuncti
         .unwrap();
     function.locals = (0..sources + temps)
         .map(|id| LirLocal {
+            capture_source: None,
+            source_binding: None,
             source_scope: None,
             storage_kind: LirStorageKind::GcOwner,
             id: LirLocalId(id),
@@ -317,7 +319,7 @@ fn fused(instrs: Vec<SourceInst>, sources: u32, temps: u32) -> SourceFunction {
 fn return_local(id: u32) -> SourceTerminator {
     use crate::ir::typed_ast::{HirExpr, HirExprKind};
     SourceTerminator::Return(Some(HirExpr {
-        kind: HirExprKind::Var(format!("l{id}")),
+        kind: HirExprKind::Storage(crate::ir::lowered::LirLocalId(id)),
         ty: Type::String,
         span: Span::dummy(),
     }))

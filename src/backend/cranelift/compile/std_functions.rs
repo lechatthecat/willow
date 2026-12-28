@@ -78,12 +78,13 @@ impl UnitCodegenContext<'_> {
             };
             self.declare_function_symbol(&name, &name, &f, target, false)?;
             self.declare_string_literal(&name)?;
+            let mut locals = crate::ir::typed_ast::LocalArena::default();
             let params: Vec<_> = entry
                 .params
                 .iter()
                 .enumerate()
                 .map(|(i, ty)| HirParam {
-                    name: format!("a{i}"),
+                    name: locals.allocate(format!("a{i}")),
                     ty: ty.clone(),
                     by_reference: false,
                     span,
@@ -97,7 +98,7 @@ impl UnitCodegenContext<'_> {
                     args: params
                         .iter()
                         .map(|p| HirExpr {
-                            kind: HirExprKind::Var(p.name.clone()),
+                            kind: HirExprKind::Var(p.name),
                             ty: p.ty.clone(),
                             span,
                         })
@@ -110,6 +111,7 @@ impl UnitCodegenContext<'_> {
             resolution.namespaces.insert(class, module.to_owned());
             let program = HirProgram {
                 functions: vec![HirFunction {
+                    locals,
                     requires: Vec::new(),
                     ensures: Vec::new(),
                     name: target,

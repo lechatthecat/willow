@@ -1,0 +1,10 @@
+// Shadowed bindings retain their own values through closures, tasks and cleanup.
+fn main() {
+    let text = "out" + "er";
+    let read = || text;
+    defer { println(text); }
+    let task = spawn (|| { yield(); gc_collect(); return text; })();
+    if true { let text = "inner"; println(text); }
+    println(read());
+    println(task.join());
+}

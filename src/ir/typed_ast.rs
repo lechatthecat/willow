@@ -17,6 +17,103 @@ pub fn static_initializer_name(class: &str, field: &str) -> String {
     QualifiedName::join(class, format_args!("$static_init.{field}"))
 }
 
+/// A binding index in the metadata arena of one HIR callable.
+/// Moving a reference across callable boundaries requires an explicit remap.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct LocalId(pub u32);
+
+impl std::fmt::Display for LocalId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "%{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LocalArena {
+    pub receiver: Option<LocalId>,
+    pub contract_result: Option<LocalId>,
+    pub names: Vec<String>,
+}
+
+impl LocalArena {
+    pub fn allocate(&mut self, name: String) -> LocalId {
+        let id = LocalId(u32::try_from(self.names.len()).expect("HIR local index overflow"));
+        self.names.push(name);
+        id
+    }
+
+    pub fn name(&self, id: LocalId) -> &str {
+        &self.names[id.0 as usize]
+    }
+}
+
+/// Dense per-callable side table. Empty slots mean the binding has not been
+/// materialized by this pass, never a fallback to its diagnostic name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalMap<T> {
+    slots: Vec<Option<T>>,
+}
+
+impl<T> Default for LocalMap<T> {
+    fn default() -> Self {
+        Self { slots: Vec::new() }
+    }
+}
+
+impl<T> LocalMap<T> {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.iter().count()
+    }
+    pub fn get(&self, id: &LocalId) -> Option<&T> {
+        self.slots.get(id.0 as usize).and_then(Option::as_ref)
+    }
+    pub fn get_mut(&mut self, id: &LocalId) -> Option<&mut T> {
+        self.slots.get_mut(id.0 as usize).and_then(Option::as_mut)
+    }
+    pub fn insert(&mut self, id: LocalId, value: T) -> Option<T> {
+        let index = id.0 as usize;
+        if index >= self.slots.len() {
+            self.slots.resize_with(index + 1, || None);
+        }
+        self.slots[index].replace(value)
+    }
+    pub fn remove(&mut self, id: &LocalId) -> Option<T> {
+        self.slots.get_mut(id.0 as usize).and_then(Option::take)
+    }
+    pub fn contains_key(&self, id: &LocalId) -> bool {
+        self.get(id).is_some()
+    }
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (LocalId, &T)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, value)| value.as_ref().map(|value| (LocalId(i as u32), value)))
+    }
+}
+
+impl<T> FromIterator<(LocalId, T)> for LocalMap<T> {
+    fn from_iter<I: IntoIterator<Item = (LocalId, T)>>(items: I) -> Self {
+        let mut result = Self::default();
+        for (id, value) in items {
+            result.insert(id, value);
+        }
+        result
+    }
+}
+
+impl<T> std::ops::Index<&LocalId> for LocalMap<T> {
+    type Output = T;
+    fn index(&self, id: &LocalId) -> &T {
+        self.get(id).expect("materialized local binding")
+    }
+}
+
 /// A whole program lowered to typed HIR. Slice 1 only carries free functions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirProgram {
@@ -235,6 +332,7 @@ pub struct HirClass {
 /// type, and a typed statement body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirFunction {
+    pub locals: LocalArena,
     pub requires: Vec<HirExpr>,
     pub ensures: Vec<HirExpr>,
     pub name: FunctionId,
@@ -249,7 +347,7 @@ pub struct HirFunction {
 /// to reach back into the AST for the parameter mode.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirParam {
-    pub name: String,
+    pub name: LocalId,
     pub ty: Type,
     pub by_reference: bool,
     pub span: Span,
@@ -258,17 +356,15 @@ pub struct HirParam {
 /// One value a lambda body reads from the enclosing function, lifted into the
 /// closure environment.
 ///
-/// The two names are the SAME source variable seen from the two sides of the
-/// lift: `source` is what the enclosing function calls it, `name` is what the
-/// lifted body calls it. They differ whenever shadowing renamed one of them,
-/// because the lifted body restarts the flat namespace.
+/// The source and destination IDs belong to different callable arenas.
+/// Their relationship is explicit even when their numeric indices coincide.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirCapture {
-    /// The binding's name inside the lifted lambda body.
-    pub name: String,
-    /// The binding's name in the enclosing function, which is where the value
+    /// The binding ID inside the lifted lambda body.
+    pub name: LocalId,
+    /// The binding ID in the enclosing function, which is where the value
     /// is read from when the environment is built.
-    pub source: String,
+    pub source: LocalId,
     pub ty: Type,
 }
 
@@ -292,7 +388,7 @@ pub enum HirDeferBody {
 pub struct HirLockTarget {
     pub mode: LockMode,
     pub target: HirExpr,
-    pub binding: String,
+    pub binding: LocalId,
     pub mutable: bool,
 }
 
@@ -304,7 +400,7 @@ pub enum HirStmt {
     /// initialiser (`let a: Animal = new Dog();`), so a consumer that stores or
     /// reloads the variable must use `ty`, not `value.ty`.
     Let {
-        name: String,
+        name: LocalId,
         mutable: bool,
         ty: Type,
         value: HirExpr,
@@ -312,7 +408,7 @@ pub enum HirStmt {
     },
     /// `name = value;`
     Assign {
-        name: String,
+        name: LocalId,
         value: HirExpr,
         span: Span,
     },
@@ -349,7 +445,7 @@ pub enum HirStmt {
         additional: Vec<HirLockTarget>,
         mode: LockMode,
         target: HirExpr,
-        binding: String,
+        binding: LocalId,
         mutable: bool,
         body: Vec<HirStmt>,
         span: Span,
@@ -358,7 +454,7 @@ pub enum HirStmt {
     Expr(HirExpr),
     /// `for name in iterable { .. }`; `iterable` is an array or range.
     For {
-        name: String,
+        name: LocalId,
         iterable: HirExpr,
         body: Vec<HirStmt>,
         span: Span,
@@ -463,6 +559,7 @@ impl HirExpr {
             | HirExprKind::StaticArray(_)
             | HirExprKind::Str(_)
             | HirExprKind::Var(_)
+            | HirExprKind::Storage(_)
             | HirExprKind::FnRef(_)
             | HirExprKind::StaticField { .. } => Vec::new(),
             HirExprKind::Binary { lhs, rhs, .. } => vec![lhs, rhs],
@@ -719,7 +816,7 @@ impl HirStmt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HirCallBinding {
     Function,
-    Local { may_change: bool },
+    Local { local: LocalId, may_change: bool },
 }
 
 impl HirCallBinding {
@@ -737,7 +834,9 @@ pub enum HirExprKind {
     Str(String),
     StaticArray(crate::parser::ast::ConstValue),
     /// A variable read; its [`HirExpr::ty`] is the type it was bound with.
-    Var(String),
+    Var(LocalId),
+    /// A resolved storage reference, private to CFG construction.
+    Storage(crate::ir::lowered::LirLocalId),
     /// A named top-level function used as a VALUE rather than called —
     /// `apply(10, double)`. Spelled as a bare identifier in
     /// source, so it is only distinguishable from [`HirExprKind::Var`] by what
@@ -849,6 +948,7 @@ pub enum HirExprKind {
     /// shareable and of the task-local kind (`Type::Closure`) otherwise. An
     /// expression body is represented as a single `Return` statement.
     Lambda {
+        locals: LocalArena,
         id: ExprId,
         params: Vec<HirParam>,
         /// What the body reads from the enclosing function, in environment-slot
@@ -877,7 +977,7 @@ pub struct HirSelectCase {
 pub enum HirSelectCaseKind {
     /// `closed_aware`: `ch.recv_opt()` binds `Option<T>`.
     Recv {
-        binding: String,
+        binding: Option<LocalId>,
         channel: HirExpr,
         closed_aware: bool,
     },
@@ -891,7 +991,7 @@ pub enum HirSelectCaseKind {
     /// `let v = t.join()` binds `T`; `t.join_result()` (`cancel_aware`)
     /// binds `Result<T, Cancelled>`.
     Join {
-        binding: String,
+        binding: Option<LocalId>,
         task: HirExpr,
         cancel_aware: bool,
     },
@@ -965,7 +1065,7 @@ pub enum HirPattern {
     Wildcard,
     /// Binds the whole scrutinee under `name`.
     Binding {
-        name: String,
+        name: LocalId,
         ty: Type,
     },
     LiteralBool(bool),
@@ -981,7 +1081,7 @@ pub enum HirPattern {
     EnumVariantTuple {
         enum_name: TypeId,
         variant: String,
-        bindings: Vec<(String, Type)>,
+        bindings: Vec<(Option<LocalId>, Type)>,
     },
     /// `Class(c)` — interface downcast binding `c: Class`. The binding's type
     /// is recorded next to it, as `EnumVariantTuple` records its payloads': a
@@ -989,7 +1089,7 @@ pub enum HirPattern {
     /// from `class_name` and hope the two agree.
     ClassDowncast {
         class_name: TypeId,
-        binding: String,
+        binding: Option<LocalId>,
         binding_ty: Type,
     },
 }

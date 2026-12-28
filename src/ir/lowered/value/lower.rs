@@ -308,7 +308,7 @@ struct ScalarPlan<'a> {
     // callables have had their chance to resolve the name.
     builtin_panic: Option<FunctionId>,
     // A named function already carries its ID in HIR. Only local calls need a slot.
-    local_callees: HashMap<FunctionId, LirLocalId>,
+    local_callees: crate::ir::typed_ast::LocalMap<LirLocalId>,
     identities: Option<HashMap<*const HirExpr, IdentitySide>>,
     coercions: Option<HashMap<*const HirExpr, Parameter<'a>>>,
     formats: Option<HashMap<*const HirExpr, crate::interpolate::CheckedTemplate<'a>>>,
@@ -319,7 +319,7 @@ struct ScalarPlan<'a> {
 fn exits_before_conversion(arg: &HirExpr, builtin_panic: Option<FunctionId>) -> bool {
     matches!(arg.ty, Type::Never)
         && match &arg.kind {
-            HirExprKind::Var(_) => true,
+            HirExprKind::Var(_) | HirExprKind::Storage(_) => true,
             HirExprKind::Call {
                 callee,
                 binding: HirCallBinding::Function,
@@ -332,17 +332,12 @@ fn exits_before_conversion(arg: &HirExpr, builtin_panic: Option<FunctionId>) -> 
 impl<'a> ScalarPlan<'a> {
     fn local_callee(
         &mut self,
-        callee: FunctionId,
-        names: &HashMap<String, LirLocalId>,
+        local: crate::ir::typed_ast::LocalId,
+        names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
     ) -> Option<LirLocalId> {
-        use std::collections::hash_map::Entry;
-        match self.local_callees.entry(callee) {
-            Entry::Occupied(slot) => Some(*slot.get()),
-            Entry::Vacant(slot) => {
-                let id = *names.get(callee.name().as_ref())?;
-                Some(*slot.insert(id))
-            }
-        }
+        let storage = *names.get(&local)?;
+        self.local_callees.insert(local, storage);
+        Some(storage)
     }
 
     fn method_parameters(
@@ -421,14 +416,14 @@ impl<'a> ScalarPlan<'a> {
 
 fn scalar<'e>(
     expr: &'e HirExpr,
-    names: &HashMap<String, LirLocalId>,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
     locals: &[LirLocal],
     callables: &'e Callables,
     plan: &mut ScalarPlan<'e>,
 ) -> bool {
     plan.snapshots = false;
     expr.walk_postorder(false).all(|node| match &node.kind {
-        HirExprKind::ReferenceArg { place } => matches!(place.kind, HirExprKind::Var(_) | HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. }),
+        HirExprKind::ReferenceArg { place } => matches!(place.kind, HirExprKind::Var(_) | HirExprKind::Storage(_) | HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. }),
         HirExprKind::New { class, args } => {
             plan.snapshots = true;
             constructor_supported(class, args, callables, plan)
@@ -454,6 +449,7 @@ fn scalar<'e>(
             | HirExprKind::Str(_) | HirExprKind::FnRef(_) | HirExprKind::Index { .. } | HirExprKind::FieldAccess { .. } | HirExprKind::Range { .. } => true,
         HirExprKind::Unary { .. } => matches!(node.ty, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool),
         HirExprKind::Var(name) => names.contains_key(name),
+        HirExprKind::Storage(id) => (id.0 as usize) < locals.len(),
         HirExprKind::Lambda { captures, .. } => captures.iter().all(|capture| names.contains_key(&capture.source)),
         HirExprKind::Print { values, .. } => values.iter().all(|value| matches!(value.ty, Type::I8 | Type::I16 | Type::I32 | Type::U16 | Type::U32 | Type::U64 | Type::Char | Type::U8 | Type::I64 | Type::F64 | Type::Bool | Type::String | Type::Never)),
         HirExprKind::MethodCall { object, method, args, super_class, builtin } => {
@@ -475,8 +471,8 @@ fn scalar<'e>(
             // source headers have been indexed by lower_calls.
             if callables.defer_named_calls { return false; }
             plan.snapshots = true;
-            if binding.is_local() {
-                let Some(local) = plan.local_callee(*callee, names) else { return false };
+            if let HirCallBinding::Local { local, .. } = binding {
+                let Some(local) = plan.local_callee(*local, names) else { return false };
                 matches!(&locals[local.0 as usize].ty, Type::Fn(params, result) | Type::Closure(params, result)
                     if **result == node.ty && params.len() == args.len()
                         && params.iter().zip(args).all(|(ty, arg)| matches!(ty, Type::Reference(..)) == matches!(arg.kind, HirExprKind::ReferenceArg { .. }) && argument_coercible(ty.parameter_value_type(), arg, callables.resolution)))
@@ -517,7 +513,7 @@ fn append_format(
     values: &mut HashMap<*const HirExpr, LirOperand>,
     emitted: &mut Vec<SourceInst>,
     locals: &mut Vec<LirLocal>,
-    names: &HashMap<String, LirLocalId>,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
 ) {
     let key = std::ptr::from_ref(node);
     let result = if let Some(previous) = values.get(&key) {
@@ -561,18 +557,15 @@ fn push_compute(emitted: &mut Vec<SourceInst>, local: LirLocalId, value: LirRval
 fn reserve(
     ty: Type,
     locals: &mut Vec<LirLocal>,
-    names: &HashMap<String, LirLocalId>,
+    _names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
 ) -> LirLocalId {
     #[cfg(test)]
     RESERVED_LOCALS.set(RESERVED_LOCALS.get() + 1);
     let local = LirLocalId(locals.len() as u32);
-    // Scalar results reference each other by ID. Their numeric names are unique
-    // within this pass and only need to avoid names present at entry.
-    let mut name = format!("__lir_value_{}", local.0);
-    while names.contains_key(&name) {
-        name.push('_');
-    }
+    let name = format!("lir_value_{}", local.0);
     locals.push(LirLocal {
+        capture_source: None,
+        source_binding: None,
         source_scope: None,
         storage_kind: super::super::LirStorageKind::Value,
         id: local,
@@ -591,7 +584,7 @@ fn emit(
     span: Span,
     emitted: &mut Vec<SourceInst>,
     locals: &mut Vec<LirLocal>,
-    names: &HashMap<String, LirLocalId>,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
 ) -> LirLocalId {
     let local = reserve(ty, locals, names);
     push_compute(emitted, local, value, span);
@@ -659,7 +652,7 @@ fn lower_store(
     inst: &SourceInst,
     emitted: &mut Vec<SourceInst>,
     locals: &mut Vec<LirLocal>,
-    names: &HashMap<String, LirLocalId>,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
     callables: &Callables,
 ) -> bool {
     let mut plan = ScalarPlan::default();
@@ -800,7 +793,7 @@ fn lower_blocks_with(
 ) {
     let names = locals
         .iter()
-        .map(|local| (local.name.clone(), local.id))
+        .filter_map(|local| local.source_binding.map(|binding| (binding, local.id)))
         .collect();
     for block in blocks {
         let mut emitted = Vec::new();
@@ -834,20 +827,20 @@ fn lower_blocks_with(
                 SourceInst::Let {
                     value: HirExpr {
                         ty: Type::Never,
-                        kind: HirExprKind::Var(_),
+                        kind: HirExprKind::Var(_) | HirExprKind::Storage(_),
                         ..
                     },
                     ..
                 } | SourceInst::Assign {
                     value: HirExpr {
                         ty: Type::Never,
-                        kind: HirExprKind::Var(_),
+                        kind: HirExprKind::Var(_) | HirExprKind::Storage(_),
                         ..
                     },
                     ..
                 } | SourceInst::Expr(HirExpr {
                     ty: Type::Never,
-                    kind: HirExprKind::Var(_),
+                    kind: HirExprKind::Var(_) | HirExprKind::Storage(_),
                     ..
                 })
             ) {
@@ -860,7 +853,9 @@ fn lower_blocks_with(
                 // Early lowering may defer a call until declaration signatures
                 // are installed. Only discard the operand after its effects
                 // were emitted and it became the resulting Never temporary.
-                if cond.ty == Type::Never && matches!(cond.kind, HirExprKind::Var(_)) {
+                if cond.ty == Type::Never
+                    && matches!(cond.kind, HirExprKind::Var(_) | HirExprKind::Storage(_))
+                {
                     block.terminator = SourceTerminator::Return(None);
                 }
             }
@@ -911,7 +906,7 @@ mod tests {
                                     parameter_clears: HashMap::new(),
                                     name,
                                     params: vec![HirParam {
-                                        name: "x".into(),
+                                        name: crate::ir::typed_ast::LocalId(0),
                                         ty: ty.clone(),
                                         by_reference: false,
                                         span: Span::dummy(),
@@ -1058,7 +1053,7 @@ mod tests {
     #[test]
     fn scheduler_builtin_sleep_requires_void_and_duration() {
         let duration = HirExpr {
-            kind: HirExprKind::Var("duration".into()),
+            kind: HirExprKind::Var(crate::ir::typed_ast::LocalId(0)),
             ty: Type::I64,
             span: Span::dummy(),
         };
@@ -1081,7 +1076,7 @@ mod tests {
     fn scheduler_builtin_yield_requires_void_and_no_arguments() {
         check_scheduler_builtin_results("yield", &[]);
         let argument = HirExpr {
-            kind: HirExprKind::Var("argument".into()),
+            kind: HirExprKind::Var(crate::ir::typed_ast::LocalId(0)),
             ty: Type::I64,
             span: Span::dummy(),
         };
@@ -1142,7 +1137,7 @@ mod tests {
                 SourceInst::Assign {
                     value: HirExpr {
                         ty: Type::Never,
-                        kind: HirExprKind::Var(_),
+                        kind: HirExprKind::Var(_) | HirExprKind::Storage(_),
                         ..
                     },
                     ..

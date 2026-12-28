@@ -558,11 +558,24 @@ fn spawned_builtin_thunk(mut call: HirExpr, id: ExprId, ctx: &LowerCtx) -> HirEx
     let result = call.ty.clone();
     let mut params = Vec::new();
     let mut args = Vec::new();
+    let mut locals = LocalArena::default();
+    // Moving compiler-generated join bindings into a thunk changes their arena.
+    // Initializer operands still belong to the caller and are parameterized below.
+    let mut moved = super::super::typed_ast::LocalMap::default();
+    if join && let HirExprKind::Match { arms, .. } = &mut call.kind {
+        for statement in &mut arms[0].body {
+            if let HirStmt::Let { name, .. } = statement {
+                let destination = locals.allocate(ctx.locals.name(*name).to_owned());
+                moved.insert(*name, destination);
+                *name = destination;
+            }
+        }
+    }
     let mut parameterize = |value: &mut HirExpr| {
-        let name = format!("$spawn_{id}_{}", params.len());
+        let name = locals.allocate(format!("spawn_arg_{}", params.len()));
         let ty = value.ty.clone();
         let replacement = HirExpr {
-            kind: HirExprKind::Var(name.clone()),
+            kind: HirExprKind::Var(name),
             ty: ty.clone(),
             span: value.span,
         };
@@ -602,6 +615,36 @@ fn spawned_builtin_thunk(mut call: HirExpr, id: ExprId, ctx: &LowerCtx) -> HirEx
         }
         _ => unreachable!("classified builtin spawn"),
     }
+    // Caller operands have now been extracted. Remap every remaining scoped
+    // use in this callable, stopping at independently owned lambda bodies.
+    call.visit_mut_preorder(true, |expression| {
+        match &mut expression.kind {
+            HirExprKind::Var(local) => {
+                if let Some(mapped) = moved.get(local) {
+                    *local = *mapped;
+                }
+            }
+            HirExprKind::Call {
+                binding: HirCallBinding::Local { local, .. },
+                ..
+            } => {
+                if let Some(mapped) = moved.get(local) {
+                    *local = *mapped;
+                }
+            }
+            HirExprKind::Lambda { captures, .. } => {
+                for capture in captures {
+                    if let Some(mapped) = moved.get(&capture.source) {
+                        capture.source = *mapped;
+                    }
+                }
+                return false;
+            }
+            _ => {}
+        }
+        true
+    });
+
     let callable = Type::Fn(
         params.iter().map(|param| param.ty.to_source()).collect(),
         Box::new(result.to_source()),
@@ -620,6 +663,7 @@ fn spawned_builtin_thunk(mut call: HirExpr, id: ExprId, ctx: &LowerCtx) -> HirEx
             callee: Box::new(HirExpr {
                 kind: HirExprKind::Lambda {
                     id,
+                    locals,
                     params,
                     captures: Vec::new(),
                     body,
@@ -994,7 +1038,7 @@ fn lower_call_expr(
             let task_type = task.ty.clone();
             let name = ctx.bind(format!("$join_{}_{}", c.id, index), task_type.to_source());
             body.push(HirStmt::Let {
-                name: name.clone(),
+                name,
                 mutable: false,
                 ty: task_type.clone(),
                 value: task,
@@ -1073,7 +1117,7 @@ fn lower_call_expr(
         let value = value?;
         let span = c.span;
         let universal = c.callee == "forall";
-        let variable = |name: &str, ty: Type| lit(HirExprKind::Var(name.to_owned()), ty, span);
+        let variable = |name: &LocalId, ty: Type| lit(HirExprKind::Var(*name), ty, span);
         let condition = lit(
             HirExprKind::Binary {
                 op: BinOp::Lt,
@@ -1107,7 +1151,7 @@ fn lower_call_expr(
         // index < limit <= i64::MAX establishes that this increment cannot overflow.
         let statements = vec![
             HirStmt::Let {
-                name: index.clone(),
+                name: index,
                 mutable: true,
                 ty: Type::I64,
                 value: lo,
@@ -1121,7 +1165,7 @@ fn lower_call_expr(
                 span,
             },
             HirStmt::Let {
-                name: result.clone(),
+                name: result,
                 mutable: true,
                 ty: Type::Bool,
                 value: lit(HirExprKind::Bool(universal), Type::Bool, span),
@@ -1134,7 +1178,7 @@ fn lower_call_expr(
                         decisive,
                         vec![
                             HirStmt::Assign {
-                                name: result.clone(),
+                                name: result,
                                 value: lit(HirExprKind::Bool(!universal), Type::Bool, span),
                                 span,
                             },
@@ -1234,17 +1278,14 @@ fn lower_call_expr(
         _ => None,
     }) {
         (
-            b.hir_name.as_str().into(),
+            c.callee.as_str().into(),
             HirCallBinding::Local {
+                local: b.hir_name,
                 may_change: b.storage == BindingStorage::MayChange,
             },
             ctx.normalize(checked_type.as_ref().unwrap_or(ret)),
         )
     } else {
-        // Reserve the free name before lowering a later shadowing binding.
-        if !ctx.binds_seen.contains_key(&c.callee) {
-            ctx.binds_seen.insert(c.callee.clone(), 1);
-        }
         // Imported functions may exist only in the checker's tables.
         let ty = checked_type
             .as_ref()
@@ -1673,7 +1714,7 @@ fn lower_method_call_expr(
             return Err(unsupported(*span, "`super` outside an instance method"));
         };
         let object = HirExpr {
-            kind: HirExprKind::Var(binding.hir_name.to_string()),
+            kind: HirExprKind::Var(binding.hir_name),
             ty: (&binding.ty).into(),
             span: *span,
         };
@@ -2076,7 +2117,7 @@ fn lower_select_expr(
                     elem_ty
                 };
                 ctx.push_scope();
-                let binding = ctx.bind(binding.clone(), binding_ty);
+                let binding = (binding != "_").then(|| ctx.bind(binding.clone(), binding_ty));
                 let enclosing_skipped = ctx.deferred_callees.skipped;
                 let mut body = Vec::with_capacity(case.body.stmts.len());
                 for stmt in &case.body.stmts {
@@ -2124,7 +2165,8 @@ fn lower_select_expr(
                     result_ty
                 };
                 ctx.push_scope();
-                let binding = ctx.bind(binding.clone(), (binding_ty).to_source());
+                let binding =
+                    (binding != "_").then(|| ctx.bind(binding.clone(), binding_ty.to_source()));
                 let enclosing_skipped = ctx.deferred_callees.skipped;
                 let mut body = Vec::with_capacity(case.body.stmts.len());
                 for stmt in &case.body.stmts {
@@ -2247,7 +2289,7 @@ fn lower_lambda_expr(
     // scope below, `n` means the lambda's own copy.
     struct CaptureSource {
         source_name: String,
-        source: String,
+        source: LocalId,
         ty: Type,
         cell: bool,
     }
@@ -2265,20 +2307,10 @@ fn lower_lambda_expr(
     let mut params = Vec::with_capacity(l.params.len());
 
     ctx.push_scope();
-    // A lambda body is lifted into a LirFunction of its own, so its
-    // flat namespace is its own too and the shadow suffixes restart
-    // here. Without this a lambda parameter could
-    // arrive renamed after an unrelated binding of the same name in the
-    // enclosing function — and the backend, which binds the lifted
-    // parameters by their source names, would never bind it.
-    let outer_binds = std::mem::take(&mut ctx.binds_seen);
+    // Lifted callables own independent dense binding arenas.
+    let outer_locals = std::mem::take(&mut ctx.locals);
     let outer_callees = std::mem::take(&mut ctx.deferred_callees);
-    let outer_namespace_scope_base = ctx.namespace_scope_base;
-    ctx.namespace_scope_base = ctx.scopes.len();
-    // Bind the captures BEFORE anything else in the lambda's fresh
-    // namespace. They are the first names it sees, so a body-local
-    // rebinding of a captured name gets the shadow suffix and the two
-    // stay distinct locals in the lifted function.
+    // Captures precede parameters and body bindings in the child arena.
     let captures: Vec<HirCapture> = capture_sources
         .into_iter()
         .map(
@@ -2306,6 +2338,10 @@ fn lower_lambda_expr(
             },
         )
         .collect();
+    ctx.locals.receiver = captures
+        .iter()
+        .find(|capture| Some(capture.source) == outer_locals.receiver)
+        .map(|capture| capture.name);
     for (i, p) in l.params.iter().enumerate() {
         let Some(ty) =
             p.ty.as_ref()
@@ -2313,8 +2349,8 @@ fn lower_lambda_expr(
         else {
             ctx.pop_scope();
             ctx.deferred_callees = outer_callees;
-            ctx.binds_seen = outer_binds;
-            ctx.namespace_scope_base = outer_namespace_scope_base;
+            ctx.locals = outer_locals;
+
             return Err(unsupported(p.span, "unannotated lambda parameter"));
         };
         let borrowed = matches!(ty, Type::Reference(..));
@@ -2339,8 +2375,8 @@ fn lower_lambda_expr(
                 Err(err) => {
                     ctx.pop_scope();
                     ctx.deferred_callees = outer_callees;
-                    ctx.binds_seen = outer_binds;
-                    ctx.namespace_scope_base = outer_namespace_scope_base;
+                    ctx.locals = outer_locals;
+
                     return Err(err);
                 }
             };
@@ -2366,8 +2402,8 @@ fn lower_lambda_expr(
             let Some(ret) = declared_ret.map(|ty| ctx.normalize(ty)) else {
                 ctx.pop_scope();
                 ctx.deferred_callees = outer_callees;
-                ctx.binds_seen = outer_binds;
-                ctx.namespace_scope_base = outer_namespace_scope_base;
+                ctx.locals = outer_locals;
+
                 return Err(unsupported(
                     l.span,
                     "block-bodied lambda without a return type annotation",
@@ -2379,8 +2415,8 @@ fn lower_lambda_expr(
                 Err(err) => {
                     ctx.pop_scope();
                     ctx.deferred_callees = outer_callees;
-                    ctx.binds_seen = outer_binds;
-                    ctx.namespace_scope_base = outer_namespace_scope_base;
+                    ctx.locals = outer_locals;
+
                     return Err(err);
                 }
             }
@@ -2390,8 +2426,8 @@ fn lower_lambda_expr(
         .resolve(&mut body, Some(&ctx.scopes), ctx.tables.symbols);
     ctx.pop_scope();
     ctx.deferred_callees = outer_callees;
-    ctx.binds_seen = outer_binds;
-    ctx.namespace_scope_base = outer_namespace_scope_base;
+    let locals = std::mem::replace(&mut ctx.locals, outer_locals);
+
     // The checker's kind (shareable or task-local) only constrains where
     // the value may flow; every function value has the same representation.
     let ty = ctx.result_type(checked_type, || {
@@ -2403,6 +2439,7 @@ fn lower_lambda_expr(
     Ok(HirExpr {
         kind: HirExprKind::Lambda {
             id: l.id,
+            locals,
             params,
             captures,
             body,
@@ -2601,7 +2638,7 @@ fn lower_match(
 /// A nested payload pattern whose test still has to be emitted: the payload
 /// is bound to the synthetic local `local` of type `ty`.
 struct PendingPattern<'p> {
-    local: String,
+    local: LocalId,
     ty: Type,
     pattern: &'p crate::parser::ast::Pattern,
     span: Span,
@@ -2627,7 +2664,7 @@ fn drain_nested_patterns<'p>(
     let mut next = 0;
     while next < nested.len() {
         let pending = &mut nested[next];
-        let local = std::mem::take(&mut pending.local);
+        let local = pending.local;
         let ty = std::mem::replace(&mut pending.ty, Type::Void);
         let (pattern, span) = (pending.pattern, pending.span);
         next += 1;
@@ -2772,11 +2809,8 @@ fn lower_flat_pattern<'p>(
                 let Type::Named(canonical_class) = &binding_ty else {
                     return Err(unsupported(span, "non-class downcast target"));
                 };
-                let binding = if binding == "_" {
-                    binding.clone()
-                } else {
-                    ctx.bind(binding.clone(), binding_ty.clone())
-                };
+                let binding =
+                    (binding != "_").then(|| ctx.bind(binding.clone(), binding_ty.clone()));
                 HirPattern::ClassDowncast {
                     class_name: canonical_class.clone().into(),
                     binding,
@@ -2816,25 +2850,25 @@ fn bind_variant_tuple<'p>(
     let mut bindings = Vec::with_capacity(arity);
     for (index, payload_ty) in payload.into_iter().enumerate() {
         let name = match fields {
-            PayloadFields::Name(name) if name == "_" => name.clone(),
-            PayloadFields::Name(name) => ctx.bind(name.clone(), payload_ty.clone()),
+            PayloadFields::Name(name) if name == "_" => None,
+            PayloadFields::Name(name) => Some(ctx.bind(name.clone(), payload_ty.clone())),
             PayloadFields::Patterns(fields) => match &fields[index] {
-                Pattern::Wildcard(_, _) => "_".to_string(),
+                Pattern::Wildcard(_, _) => None,
                 Pattern::Binding { name, .. }
                     if !(infer_variant && infers_fieldless_variant(ctx, &payload_ty, name)) =>
                 {
-                    ctx.bind(name.clone(), payload_ty.clone())
+                    Some(ctx.bind(name.clone(), payload_ty.clone()))
                 }
                 sub => {
                     // `$` cannot appear in a source identifier.
                     let local = ctx.bind("$pat".to_string(), payload_ty.clone());
                     nested.push(PendingPattern {
-                        local: local.clone(),
+                        local,
                         ty: payload_ty.clone(),
                         pattern: sub,
                         span,
                     });
-                    local
+                    Some(local)
                 }
             },
         };

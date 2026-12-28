@@ -107,10 +107,14 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         scrutinee: cranelift_codegen::ir::Value,
         scrutinee_ty: &Type,
         pattern: &crate::ir::lowered::LirPattern,
-    ) -> Vec<(String, Type, cranelift_codegen::ir::Value)> {
+    ) -> Vec<(
+        crate::ir::lowered::LirLocalId,
+        Type,
+        cranelift_codegen::ir::Value,
+    )> {
         match pattern {
             crate::ir::lowered::LirPattern::Binding { name, ty } => {
-                vec![(name.clone(), ty.clone(), scrutinee)]
+                vec![(*name, ty.clone(), scrutinee)]
             }
             crate::ir::lowered::LirPattern::EnumVariantTuple {
                 enum_name,
@@ -129,14 +133,11 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 if payload_types.is_empty() {
                     return bindings
                         .iter()
-                        .map(|(name, ty)| {
+                        .filter_map(|(name, ty)| {
+                            let name = (*name)?;
                             debug_assert_eq!(*ty, Type::Void);
                             let clif_ty = self.clif_type(ty);
-                            (
-                                name.clone(),
-                                ty.clone(),
-                                self.builder.ins().iconst(clif_ty, 0),
-                            )
+                            Some((name, ty.clone(), self.builder.ins().iconst(clif_ty, 0)))
                         })
                         .collect();
                 }
@@ -147,6 +148,10 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 for (i, ((name, _), payload_ty)) in
                     bindings.iter().zip(payload_types.iter()).enumerate()
                 {
+                    let Some(name) = name else {
+                        payload_word += 1 + i32::from(self.is_inline_pair(payload_ty));
+                        continue;
+                    };
                     let clif_ty = self.clif_type(payload_ty);
                     // In the niche the scrutinee IS the payload — there is no
                     // heap object to load word 1 from.
@@ -179,7 +184,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                         raw
                     };
                     payload_word += 1 + i32::from(self.is_inline_pair(payload_ty));
-                    out.push((name.clone(), payload_ty.clone(), val));
+                    out.push((*name, payload_ty.clone(), val));
                 }
                 out
             }
@@ -191,8 +196,11 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 binding_ty,
                 ..
             } => {
+                let Some(binding) = binding else {
+                    return Vec::new();
+                };
                 let (obj, _) = self.builder.ins().isplit(scrutinee);
-                vec![(binding.clone(), binding_ty.clone(), obj)]
+                vec![(*binding, binding_ty.clone(), obj)]
             }
             crate::ir::lowered::LirPattern::Wildcard
             | crate::ir::lowered::LirPattern::LiteralBool(_)
@@ -547,7 +555,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 // Heap-frame fields and borrowed storage do not pin an SSA alias.
                 let receiver_rooted = match receiver {
                     crate::ir::lowered::LirOperand::Local(id) => matches!(
-                        self.locals.vars.get(&function.locals[id.0 as usize].name),
+                        self.locals.vars.get(id),
                         Some(VarStorage::Stack { ty, .. })
                             if is_gc_managed(ty, self.enum_infos)
                     ),

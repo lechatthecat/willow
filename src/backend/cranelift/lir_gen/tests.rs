@@ -4,6 +4,7 @@ use crate::backend::cranelift::type_index::TypeMap;
 use crate::id_collections::IdMap;
 use crate::ir::lowered::LirRvalue;
 use crate::ir::typed_ast::HirCallBinding;
+use crate::ir::typed_ast::LocalId;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
 use crate::parser::ast::ExprKind;
@@ -687,7 +688,7 @@ fn flat_pattern_validation_does_not_copy_unrelated_locals() {
             function.blocks[0].instrs.push(LirInst::MatchBind {
                 scrutinee: parameter.id,
                 pattern: LirPattern::Binding {
-                    name: "x".into(),
+                    name: parameter.id,
                     ty: Type::I64,
                 },
                 bindings: vec![parameter.id],
@@ -704,7 +705,7 @@ fn flat_pattern_validation_does_not_copy_unrelated_locals() {
         // An empty binding scratch still enforces representation checks.
         if let LirInst::MatchBind { pattern, .. } = function.blocks[0].instrs.last_mut().unwrap() {
             *pattern = LirPattern::Binding {
-                name: "x".into(),
+                name: parameter.id,
                 ty: Type::Bool,
             };
         }
@@ -1256,7 +1257,7 @@ fn may_allocate_preserves_twenty_wrapper_perspectives() {
     for kind in [
         HirExprKind::Float(1.0),
         HirExprKind::Bool(true),
-        HirExprKind::Var("x".into()),
+        HirExprKind::Var(LocalId(0)),
     ] {
         assert!(!may_allocate(&node(kind)));
     }
@@ -1270,6 +1271,7 @@ fn may_allocate_preserves_twenty_wrapper_perspectives() {
     assert!(may_allocate(&node(HirExprKind::Str("literal".into()))));
     for closure in [false, true] {
         let mut lambda = node(HirExprKind::Lambda {
+            locals: Default::default(),
             id: crate::parser::ast::ExprId::fresh(),
             params: vec![],
             captures: vec![],
@@ -1415,7 +1417,7 @@ fn reference_names_match_ast_and_hir_for_twenty_shapes() {
                         span,
                         id: ExprId::fresh(),
                     },
-                    HirExprKind::Var("root".into()),
+                    HirExprKind::Var(LocalId(0)),
                     "root",
                 ),
                 1 => (
@@ -1424,7 +1426,7 @@ fn reference_names_match_ast_and_hir_for_twenty_shapes() {
                         span,
                         id: ExprId::fresh(),
                     },
-                    HirExprKind::Var("名".into()),
+                    HirExprKind::Var(LocalId(0)),
                     "名",
                 ),
                 2 => (
@@ -1486,7 +1488,7 @@ fn reference_names_match_ast_and_hir_for_twenty_shapes() {
                         span,
                         id: ExprId::fresh(),
                     },
-                    HirExprKind::Var("i".into()),
+                    HirExprKind::Var(LocalId(0)),
                     "i",
                 ),
                 3 => (
@@ -1506,7 +1508,7 @@ fn reference_names_match_ast_and_hir_for_twenty_shapes() {
                         span,
                         id: ExprId::fresh(),
                     },
-                    HirExprKind::Var("添字".into()),
+                    HirExprKind::Var(LocalId(0)),
                     "添字",
                 ),
             };
@@ -1527,7 +1529,16 @@ fn reference_names_match_ast_and_hir_for_twenty_shapes() {
             );
             let expected = format!("{expected}.field[{index_name}]");
             assert_eq!(super::super::reference_place_name(&ast), expected);
-            assert_eq!(lir_reference_place_name(&hir), expected);
+            let hir_expected = format!(
+                "{}.field[{}]",
+                if root < 2 { "%0" } else { "<expression>" },
+                if matches!(suffix, 2 | 4) {
+                    "%0"
+                } else {
+                    index_name
+                }
+            );
+            assert_eq!(lir_reference_place_name(&hir), hir_expected);
         }
     }
 }
@@ -1546,7 +1557,7 @@ fn reference_names_use_a_one_megabyte_stack() {
                 span,
                 id: ExprId::fresh(),
             };
-            let mut hir = eligibility_node(HirExprKind::Var("root".into()), Type::I64);
+            let mut hir = eligibility_node(HirExprKind::Var(LocalId(0)), Type::I64);
             let mut expected = String::from("root");
             for depth in 0..50_000 {
                 if depth % 2 == 0 {
@@ -1594,7 +1605,7 @@ fn reference_names_use_a_one_megabyte_stack() {
             drop(ast);
             drop(hir);
             assert_eq!(ast_name, expected);
-            assert_eq!(hir_name, expected);
+            assert_eq!(hir_name, expected.replacen("root", "%0", 1));
         })
         .unwrap()
         .join()
@@ -1651,15 +1662,12 @@ fn divergence_nested_if_and_match_use_a_one_megabyte_stack() {
 #[test]
 fn eligibility_nonoperator_twenty_operand_perspectives() {
     let tables = eligibility_wrapper_tables();
-    let names = HashMap::from([("value", Cow::Owned(Type::I64))]);
+    let names = HashMap::from([(LocalId(0), Cow::Owned(Type::I64))]);
     // Each operand position must accept a visible local and blame the same
     // leaf when its binding is absent, through all intervening wrappers.
     for position in 0..10 {
         for known in [false, true] {
-            let leaf = eligibility_node(
-                HirExprKind::Var(if known { "value" } else { "missing" }.into()),
-                Type::I64,
-            );
+            let leaf = eligibility_node(HirExprKind::Var(LocalId(u32::from(!known))), Type::I64);
             let expr = eligibility_wrapper(leaf, position);
             tables.with_ctx(|ctx| {
                 assert_eq!(
@@ -1672,7 +1680,7 @@ fn eligibility_nonoperator_twenty_operand_perspectives() {
                     assert!(rejected.is_none(), "position={position}");
                 } else {
                     assert!(
-                        matches!(&rejected.unwrap().kind, HirExprKind::Var(n) if n == "missing"),
+                        matches!(&rejected.unwrap().kind, HirExprKind::Var(n) if *n == LocalId(1)),
                         "position={position}"
                     );
                 }
@@ -1688,12 +1696,12 @@ fn eligibility_mixed_nonoperator_chains_use_a_one_megabyte_stack() {
         .spawn(|| {
             let tables = eligibility_wrapper_tables();
             for known in [false, true] {
-                let mut expr = eligibility_node(HirExprKind::Var("value".into()), Type::I64);
+                let mut expr = eligibility_node(HirExprKind::Var(LocalId(0)), Type::I64);
                 for depth in 0..50_000 {
                     expr = eligibility_wrapper(expr, depth % 9);
                 }
                 let names = if known {
-                    HashMap::from([("value", Cow::Owned(Type::I64))])
+                    HashMap::from([(LocalId(0), Cow::Owned(Type::I64))])
                 } else {
                     HashMap::new()
                 };
@@ -1725,7 +1733,7 @@ fn eligibility_deep_scoped_match_and_select_use_one_megabyte() {
             let tables = eligibility_wrapper_tables();
             for select in [false, true] {
                 for known in [false, true] {
-                    let mut expr = eligibility_node(HirExprKind::Var("value".into()), Type::I64);
+                    let mut expr = eligibility_node(HirExprKind::Var(LocalId(0)), Type::I64);
                     for _ in 0..512 {
                         let span = expr.span;
                         expr = if select {
@@ -1759,7 +1767,7 @@ fn eligibility_deep_scoped_match_and_select_use_one_megabyte() {
                         };
                     }
                     let names = if known {
-                        HashMap::from([("value", Cow::Owned(Type::I64))])
+                        HashMap::from([(LocalId(0), Cow::Owned(Type::I64))])
                     } else {
                         HashMap::new()
                     };
@@ -1800,8 +1808,8 @@ fn eligibility_operator_positions_preserve_leaf_validation() {
             let leaf = HirExpr {
                 kind: match leaf_case {
                     0 => HirExprKind::Int(1),
-                    1 => HirExprKind::Var("bound".into()),
-                    2 => HirExprKind::Var("missing".into()),
+                    1 => HirExprKind::Var(LocalId(0)),
+                    2 => HirExprKind::Var(LocalId(1)),
                     _ => HirExprKind::FnRef("missing_function".into()),
                 },
                 ty: Type::I64,
@@ -1846,7 +1854,7 @@ fn eligibility_operator_positions_preserve_leaf_validation() {
                 ty: Type::I64,
                 span,
             };
-            let names = HashMap::from([("bound", Cow::Owned(Type::I64))]);
+            let names = HashMap::from([(LocalId(0), Cow::Owned(Type::I64))]);
             assert_eq!(
                 tables.with_ctx(|ctx| supported_expr(&expr, ctx, &names)),
                 leaf_case < 2,
@@ -1859,7 +1867,7 @@ fn eligibility_operator_positions_preserve_leaf_validation() {
                 assert!(
                     matches!(
                         &rejected.unwrap().kind,
-                        HirExprKind::Var(name) if name == "missing"
+                        HirExprKind::Var(name) if *name == LocalId(1)
                     ) || matches!(
                         &rejected.unwrap().kind,
                         HirExprKind::FnRef(name) if name.is_free_named("missing_function")
@@ -1884,7 +1892,7 @@ fn operator_rejection_preserves_first_child_and_parent_fallback() {
     for missing in [None, Some(0), Some(1), Some(2)] {
         let child = |position, ty| HirExpr {
             kind: if missing.is_some_and(|first| position >= first) {
-                HirExprKind::Var(format!("missing{position}"))
+                HirExprKind::Var(LocalId(position))
             } else if ty == Type::Bool {
                 HirExprKind::Bool(true)
             } else {
@@ -1908,9 +1916,7 @@ fn operator_rejection_preserves_first_child_and_parent_fallback() {
             .with_ctx(|ctx| minimal_unsupported_expr(&expr, ctx, &names))
             .unwrap();
         if let Some(first) = missing {
-            assert!(
-                matches!(&rejected.kind, HirExprKind::Var(name) if name == &format!("missing{first}"))
-            );
+            assert!(matches!(&rejected.kind, HirExprKind::Var(name) if *name == LocalId(first)));
         } else {
             assert!(std::ptr::eq(rejected, &expr));
         }
@@ -1933,7 +1939,7 @@ fn eligibility_operator_chains_use_a_one_megabyte_stack() {
             let span = Span::new(0, 0, 1, 1);
             for known in [false, true] {
                 let mut expr = HirExpr {
-                    kind: HirExprKind::Var("value".into()),
+                    kind: HirExprKind::Var(LocalId(0)),
                     ty: Type::I64,
                     span,
                 };
@@ -1973,7 +1979,7 @@ fn eligibility_operator_chains_use_a_one_megabyte_stack() {
                     };
                 }
                 let names = if known {
-                    HashMap::from([("value", Cow::Owned(Type::I64))])
+                    HashMap::from([(LocalId(0), Cow::Owned(Type::I64))])
                 } else {
                     HashMap::new()
                 };
@@ -2111,7 +2117,7 @@ fn e06_unknown_callee_ineligible() {
 }
 
 // 7. shadowing a `let` in an inner scope is
-// now eligible: HIR lowering α-renames the second binding, so the flat LIR
+// now eligible: HIR lowering allocates a distinct ID for each binding, so the flat LIR
 // namespace never sees two `x` slots.
 #[test]
 fn e07_shadowing_eligible() {
@@ -2249,7 +2255,7 @@ fn e20_string_call_eligible() {
 }
 
 // 21. a `let` shadowing a PARAMETER is now
-// eligible for the same reason as e07 — the `let` is renamed, so the
+// eligible for the same reason as e07 — the `let` has its own ID, so the
 // parameter's storage keeps the source name to itself.
 #[test]
 fn e21_let_shadowing_param_eligible() {
@@ -2495,7 +2501,7 @@ fn one_off_02_context_typed_empty_arrays_are_eligible() {
 }
 
 #[test]
-fn one_off_03_shadowed_bindings_are_alpha_renamed() {
+fn one_off_03_shadowed_bindings_have_distinct_ids() {
     let cases = [
         "fn f() -> i64 { let xs = [1]; let mut n = 0; for x in xs { n = n + x; } for x in xs { n = n + x; } return n; }",
         "fn f(c: bool) -> i64 { let x = 1; if c { let x = 2; print(x); } return x; }",
@@ -3806,7 +3812,7 @@ fn k10_self_returning_method_matches_receiver_interface() {
         kind: HirExprKind::MethodCall {
             builtin: None,
             object: Box::new(HirExpr {
-                kind: HirExprKind::Var("s".to_string()),
+                kind: HirExprKind::Var(LocalId(0)),
                 ty: shape.clone(),
                 span: crate::diagnostics::Span::dummy(),
             }),
@@ -3817,7 +3823,8 @@ fn k10_self_returning_method_matches_receiver_interface() {
         ty,
         span: crate::diagnostics::Span::dummy(),
     };
-    let names: HashMap<&str, Cow<'_, Type>> = HashMap::from([("s", Cow::Borrowed(&shape))]);
+    let names: HashMap<LocalId, Cow<'_, Type>> =
+        HashMap::from([(LocalId(0), Cow::Borrowed(&shape))]);
     let as_receiver_iface = call(shape.clone());
     let as_other_type = call(Type::String);
     tables.with_ctx(|ctx| {
@@ -4318,7 +4325,7 @@ fn c06_map_to_string_unrenderable_value_ineligible() {
                 Intrinsic::ContainerToString,
             )),
             object: Box::new(HirExpr {
-                kind: HirExprKind::Var("m".to_string()),
+                kind: HirExprKind::Var(LocalId(0)),
                 ty: map_ty(Type::String, value),
                 span,
             }),
@@ -4334,9 +4341,11 @@ fn c06_map_to_string_unrenderable_value_ineligible() {
     let renderable = to_string(Type::I64);
     let unrenderable = to_string(Type::Fn(vec![], Box::new(Type::I64)));
     tables.with_ctx(|ctx| {
-        let names: HashMap<&str, Cow<'_, Type>> = HashMap::from([("m", Cow::Borrowed(&int_map))]);
+        let names: HashMap<LocalId, Cow<'_, Type>> =
+            HashMap::from([(LocalId(0), Cow::Borrowed(&int_map))]);
         assert!(supported_expr(&renderable, ctx, &names));
-        let names: HashMap<&str, Cow<'_, Type>> = HashMap::from([("m", Cow::Borrowed(&array_map))]);
+        let names: HashMap<LocalId, Cow<'_, Type>> =
+            HashMap::from([(LocalId(0), Cow::Borrowed(&array_map))]);
         assert!(!supported_expr(&unrenderable, ctx, &names));
     });
 }
@@ -4519,7 +4528,7 @@ fn c21_empty_map_exemption_is_node_scoped() {
 
     // same type, different node
     let var = HirExpr {
-        kind: HirExprKind::Var("m".to_string()),
+        kind: HirExprKind::Var(LocalId(0)),
         ty: void_map.clone(),
         span,
     };
@@ -5891,43 +5900,24 @@ fn r5_parameter_type_reason_names_both() {
     assert!(reason.contains("`Map<Map<String, i64>, i64>`"), "{reason}");
 }
 
-// r6. two bindings of one name are rejected by NAME: LIR's flat scopes are
-// the reason, and the message has to say so or it reads like a bug.
-//
-// Source can no longer produce this state —
-// the lowering α-renames the second binding, and t01 checks that it does —
-// so the collision is introduced here by UNDOING the rename. The guard is a
-// backstop against a lowering that forgets to rename, and this is what such
-// a lowering would hand the walker.
+// Duplicate diagnostic names are valid; duplicate storage IDs are not.
 #[test]
-fn r6_duplicate_binding_reason_names_the_binding() {
-    let src = "fn f() { let mut i = 0; while i < 2 { let x = i; print(x); i = i + 1; } \
-                   let mut j = 0; while j < 2 { let x = j; print(x); j = j + 1; } }";
+fn r6_duplicate_debug_names_keep_distinct_binding_ids() {
+    let src = "fn f() { let mut i = 0; while i < 2 { let x = i; print(x); i = i + 1; } let mut j = 0; while j < 2 { let x = j; print(x); j = j + 1; } }";
     let (mut f, tables) = lir_fn_and_tables(src, "f", &["f"]);
-    let mut undone = false;
+    for local in &mut f.locals {
+        local.name = "x$1$".into();
+    }
     for block in &mut f.blocks {
         for inst in &mut block.instrs {
-            if let LirInst::Let { name, .. } = inst
-                && let Some(source) = name.split_once('$').map(|(base, _)| base.to_string())
-            {
-                *name = source;
-                undone = true;
+            if let LirInst::Let { name, .. } | LirInst::Assign { name, .. } = inst {
+                *name = "x$1$".into();
             }
         }
     }
-    for local in &mut f.locals {
-        if let Some((base, _)) = local.name.split_once('$') {
-            local.name = base.to_string();
-        }
-    }
-    assert!(undone, "the lowering did not rename the second `let x`");
-    let reason = tables
-        .with_ctx(|ctx| lir_rejection_reason(&f, ctx))
-        .expect("a duplicated binding is rejected");
-    assert!(
-        reason.starts_with("LIR local `x` reuses an existing lowered name"),
-        "{reason}"
-    );
+    assert!(tables.with_ctx(|ctx| lir_rejection_reason(&f, ctx).is_none()));
+    f.locals[1].id = f.locals[0].id;
+    assert!(tables.with_ctx(|ctx| lir_rejection_reason(&f, ctx).is_some()));
 }
 
 // r7. a `let` whose BINDING type is unsupported blames the binding, not the
@@ -6080,6 +6070,7 @@ fn r11h_unbalanced_defer_scopes_across_a_join_are_rejected() {
         lock: None,
     };
     let f = LirFunction {
+        abi_environment: None,
         name: "f".to_string().into(),
         params: Vec::new(),
         return_type: Type::Void,
@@ -6741,6 +6732,8 @@ fn backend_adt_method_validation_borrows_nested_payloads() {
                 .chain(&arg_types)
                 .enumerate()
                 .map(|(i, ty)| LirLocal {
+                    capture_source: None,
+                    source_binding: None,
                     source_scope: None,
                     id: LirLocalId(i as u32),
                     storage_kind: Default::default(),
@@ -7075,7 +7068,7 @@ fn d08_escaped_braces_are_literals_not_placeholders() {
 fn d09_format_spec_must_be_a_literal() {
     let span = crate::diagnostics::Span::dummy();
     let computed = HirExpr {
-        kind: HirExprKind::Var("s".to_string()),
+        kind: HirExprKind::Var(LocalId(0)),
         ty: Type::String,
         span,
     };
@@ -7093,7 +7086,7 @@ fn d10_unrenderable_format_operand_is_refused() {
         span,
     };
     let array = HirExpr {
-        kind: HirExprKind::Var("a".to_string()),
+        kind: HirExprKind::Var(LocalId(0)),
         ty: Type::Array(Box::new(Type::I64)),
         span,
     };
@@ -7165,9 +7158,13 @@ fn d15_a_local_named_panic_is_not_the_builtin() {
             ctx,
             &HashMap::new()
         ));
-        let names: HashMap<&str, Cow<'_, Type>> = HashMap::from([("panic", Cow::Borrowed(&local))]);
+        let names: HashMap<LocalId, Cow<'_, Type>> =
+            HashMap::from([(LocalId(0), Cow::Borrowed(&local))]);
         assert!(!supported_panic(
-            &call(HirCallBinding::Local { may_change: false }),
+            &call(HirCallBinding::Local {
+                local: LocalId(0),
+                may_change: false
+            }),
             ctx,
             &names
         ));
@@ -7300,7 +7297,7 @@ fn d21_a_never_typed_match_is_statement_only() {
             "fn f(n: i64) -> i64 { return match n { 0 => return 1, _ => return 2 }; }",
         );
         let i64_ty = Type::I64;
-        let names = HashMap::from([("n", Cow::Borrowed(&i64_ty))]);
+        let names = HashMap::from([(LocalId(0), Cow::Borrowed(&i64_ty))]);
         assert_eq!(inst.ty, Type::Never);
         assert!(supported_divergent_expr(&inst, ctx, &names));
         assert!(!supported_expr(&inst, ctx, &names));
@@ -7349,7 +7346,7 @@ fn d23_the_reason_does_not_blame_an_admitted_diverging_arm() {
 fn d24_an_empty_match_is_refused() {
     let span = crate::diagnostics::Span::dummy();
     let scrutinee = HirExpr {
-        kind: HirExprKind::Var("n".to_string()),
+        kind: HirExprKind::Var(LocalId(0)),
         ty: Type::I64,
         span,
     };
@@ -7364,7 +7361,8 @@ fn d24_an_empty_match_is_refused() {
     let tables = empty_tables();
     let i64_ty = Type::I64;
     tables.with_ctx(|ctx| {
-        let names: HashMap<&str, Cow<'_, Type>> = HashMap::from([("n", Cow::Borrowed(&i64_ty))]);
+        let names: HashMap<LocalId, Cow<'_, Type>> =
+            HashMap::from([(LocalId(0), Cow::Borrowed(&i64_ty))]);
         assert!(!supported_expr(&empty, ctx, &names));
     });
 }
@@ -7396,7 +7394,7 @@ fn d25_a_value_match_with_only_diverging_arms_is_refused() {
         ..arm(1)
     });
     let scrutinee = HirExpr {
-        kind: HirExprKind::Var("n".to_string()),
+        kind: HirExprKind::Var(LocalId(0)),
         ty: Type::I64,
         span,
     };
@@ -7413,7 +7411,8 @@ fn d25_a_value_match_with_only_diverging_arms_is_refused() {
     tables.ret = Type::I64;
     let i64_ty = Type::I64;
     tables.with_ctx(|ctx| {
-        let names: HashMap<&str, Cow<'_, Type>> = HashMap::from([("n", Cow::Borrowed(&i64_ty))]);
+        let names: HashMap<LocalId, Cow<'_, Type>> =
+            HashMap::from([(LocalId(0), Cow::Borrowed(&i64_ty))]);
         assert!(!supported_expr(&as_value, ctx, &names));
     });
 }
@@ -7609,7 +7608,7 @@ fn d32_an_all_leaving_match_is_admitted_only_where_nothing_follows() {
     let as_operand = HirExpr {
         kind: HirExprKind::Match {
             scrutinee: Box::new(HirExpr {
-                kind: HirExprKind::Var("n".to_string()),
+                kind: HirExprKind::Var(LocalId(0)),
                 ty: Type::I64,
                 span,
             }),
@@ -7622,7 +7621,8 @@ fn d32_an_all_leaving_match_is_admitted_only_where_nothing_follows() {
     tables.ret = Type::I64;
     let i64_ty = Type::I64;
     tables.with_ctx(|ctx| {
-        let names: HashMap<&str, Cow<'_, Type>> = HashMap::from([("n", Cow::Borrowed(&i64_ty))]);
+        let names: HashMap<LocalId, Cow<'_, Type>> =
+            HashMap::from([(LocalId(0), Cow::Borrowed(&i64_ty))]);
         assert!(!supported_expr(&as_operand, ctx, &names));
         assert!(supported_divergent_expr(&as_operand, ctx, &names));
     });
@@ -9003,7 +9003,7 @@ fn nonnegative_induction_rejects_suspension_capture_and_unrolled_definitions() {
     f.blocks[0].terminator = f.blocks.pop().unwrap().terminator;
     f.captures.push(crate::ir::lowered::LirCapture {
         name: "i".into(),
-        source: "i".into(),
+        local: LirLocalId(0),
         ty: Type::I64,
     });
     assert!(
@@ -9593,5 +9593,60 @@ fn resolved_namespace_boundaries_preserve_waiting_and_user_calls() {
             boundary,
             "{module}::{method}"
         );
+    }
+}
+
+#[test]
+fn local_identity_cleanup_address_facts_are_region_relative() {
+    for padding in [0, 8, 64] {
+        for depth in [1, 4] {
+            let declarations: String = (0..padding)
+                .map(|i| format!("let p{i} = {i}; println(p{i});"))
+                .collect();
+            let mut nested = "bump(&mut value);".to_owned();
+            for _ in 0..depth {
+                nested = format!("defer {{ {nested} }}");
+            }
+            let source = format!(
+                "fn bump(x: &mut i64) {{ x = x + 1; }}
+                 fn f(flag: bool) {{ {declarations}
+                     let mut unrelated = 90; bump(&mut unrelated);
+                     defer {{ let mut value = 10; if flag {{ {nested} }} println(value); }}
+                 }}"
+            );
+            let (program, _) = checked_lowering(&source, &["bump", "f"]);
+            let function = program
+                .functions
+                .iter()
+                .find(|f| f.name == FunctionId::free("f"))
+                .unwrap();
+            let unrelated = function
+                .locals
+                .iter()
+                .find(|l| l.name == "unrelated")
+                .unwrap()
+                .id;
+            assert_eq!(
+                super::super::lir_address_taken_locals(function),
+                HashSet::from([unrelated])
+            );
+            let region = function
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instrs)
+                .find_map(|i| {
+                    if let LirInst::Defer { body, .. } = i {
+                        Some(&body.function)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            let value = region.locals.iter().find(|l| l.name == "value").unwrap().id;
+            assert_eq!(
+                super::super::lir_address_taken_locals(region),
+                HashSet::from([value])
+            );
+        }
     }
 }

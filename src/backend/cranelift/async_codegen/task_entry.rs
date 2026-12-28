@@ -71,6 +71,7 @@ fn task_frame_slots(
 /// native stack, so no local needs a frame slot.
 pub(in super::super) fn task_entry_stub(lir: &LirFunction) -> LirFunction {
     LirFunction {
+        abi_environment: None,
         name: lir.name,
         params: lir.params.clone(),
         return_type: lir.return_type.clone(),

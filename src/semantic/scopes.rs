@@ -108,6 +108,13 @@ impl<T> Scopes<T> {
         self.frames.get_mut(depth)?.get_mut(name)
     }
 
+    pub(crate) fn current_values(&self) -> impl Iterator<Item = &T> {
+        self.frames
+            .last()
+            .into_iter()
+            .flat_map(|frame| frame.values())
+    }
+
     pub(crate) fn current(&self, name: &str) -> Option<&T> {
         self.frames.last()?.get(name)
     }

@@ -6,7 +6,6 @@ use crate::ir::typed_ast::{
 use crate::parser::ast::ParamMode;
 use crate::semantic::ids::{FunctionId, TypeId};
 use crate::semantic::scopes::Scopes;
-use std::sync::Arc;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -35,8 +34,8 @@ fn observe(f: impl FnOnce(&mut ScanCounts)) {
 
 #[derive(Default)]
 pub(super) struct Callees {
-    /// Share HIR spellings. Unrelated assignments need no entry.
-    writes: HashMap<Arc<str>, usize>,
+    /// Indexed write clocks for watched HIR bindings.
+    writes: Vec<Option<usize>>,
     sites: usize,
     /// The surrounding HIR is still built for diagnostics and recovery metadata.
     /// Its registrations cannot execute on this path.
@@ -49,14 +48,21 @@ impl Callees {
             && let HirDeferBody::Expr(HirExpr {
                 kind:
                     HirExprKind::Call {
-                        callee,
-                        binding: HirCallBinding::Local { may_change: true },
+                        binding:
+                            HirCallBinding::Local {
+                                local,
+                                may_change: true,
+                            },
                         ..
                     },
                 ..
             }) = body
         {
-            self.writes.entry(callee.name()).or_default();
+            let index = local.0 as usize;
+            if self.writes.len() <= index {
+                self.writes.resize(index + 1, None);
+            }
+            self.writes[index].get_or_insert(0);
             self.sites += 1;
         }
     }
@@ -72,21 +78,38 @@ impl Callees {
         }
         // Body scopes have been popped. Reuse the parameter frame only when
         // one of the watched slots is itself borrowed, including lambda parameters.
-        let aliases = parameters.filter(|scope| {
-            self.writes
-                .keys()
-                .any(|name| borrowed_callable(scope, name))
-        });
+        let mut aliases = Vec::new();
+        let mut has_aliases = false;
+        if let Some(parameters) = parameters {
+            for binding in parameters.current_values() {
+                if binding.storage == BindingStorage::MayChange
+                    && matches!(binding.ty, Type::Fn(..) | Type::Closure(..))
+                {
+                    let index = binding.hir_name.0 as usize;
+                    if aliases.len() <= index {
+                        aliases.resize(index + 1, false);
+                    }
+                    aliases[index] = true;
+                    has_aliases |= self.writes.get(index).is_some_and(Option::is_some);
+                }
+            }
+        }
+        // Unwatched reference parameters may alias a watched callable too.
+        // Retain their IDs whenever any watched slot is borrowed.
+        if !has_aliases {
+            aliases.clear();
+        }
         #[cfg(test)]
         SCAN_COUNTS.set(ScanCounts {
-            watched_slots: self.writes.len(),
-            borrowed_parameter_index: aliases.is_some(),
+            watched_slots: self.writes.iter().filter(|v| v.is_some()).count(),
+            borrowed_parameter_index: has_aliases,
             ..Default::default()
         });
         let mut scan = Scan {
             callees: self,
             symbols,
             aliases,
+            has_aliases,
             clock: 0,
             alias_write: 0,
             work: Vec::new(),
@@ -124,12 +147,12 @@ impl Callees {
                 Work::Siblings(children) => scan.siblings(children),
                 Work::Arguments(args, signature) => scan.argument(args, signature),
                 Work::Expr(kind) => scan.expression_kind(kind),
-                Work::Register(callee, may_change, exit) => {
+                Work::Register(local, may_change, exit) => {
                     #[cfg(test)]
                     observe(|n| n.resolved_sites += 1);
-                    let name = callee.name();
-                    *may_change = scan.callees.writes[name.as_ref()] > exit
-                        || (scan.alias_write > exit && scan.is_alias(&name));
+                    *may_change = scan.callees.writes[local.0 as usize].expect("watched local")
+                        > exit
+                        || (scan.alias_write > exit && scan.is_alias(&local));
                     // A later registered call runs before earlier ones during unwind.
                     scan.alias_effect();
                     scan.callees.sites -= 1;
@@ -152,12 +175,6 @@ pub(super) fn rhs_reachable(op: &BinOp, lhs: &HirExpr) -> bool {
         BinOp::Or => branch_reachable(lhs, false),
         _ => true,
     }
-}
-
-fn borrowed_callable(parameters: &Scopes<Binding>, name: &str) -> bool {
-    parameters.current(name).is_some_and(|p| {
-        p.storage == BindingStorage::MayChange && matches!(p.ty, Type::Fn(..) | Type::Closure(..))
-    })
 }
 
 // Resolve parameter modes at most once per call, on the first watched
@@ -202,7 +219,7 @@ enum Work<'a, 's> {
     Enter(&'a mut [HirStmt]),
     Scope(&'a mut [HirStmt], usize),
     Expr(&'a mut HirExprKind),
-    Register(FunctionId, &'a mut bool, usize),
+    Register(LocalId, &'a mut bool, usize),
 }
 
 impl<'a> Work<'a, '_> {
@@ -214,7 +231,8 @@ impl<'a> Work<'a, '_> {
 struct Scan<'a, 's> {
     callees: &'s mut Callees,
     symbols: Option<&'s symbols::SymbolTable>,
-    aliases: Option<&'s Scopes<Binding>>,
+    aliases: Vec<bool>,
+    has_aliases: bool,
     // Traverse backward. Each scope records the clock at its exit. Effects of
     // sibling scopes count for their parent, never for a registration inside
     // a different sibling. Source positions need not be unique or ordered.
@@ -225,24 +243,27 @@ struct Scan<'a, 's> {
 
 impl<'a, 's> Scan<'a, 's> {
     fn alias_effect(&mut self) {
-        if self.aliases.is_some() {
+        if self.has_aliases {
             self.clock += 1;
             self.alias_write = self.clock;
         }
     }
 
-    fn is_alias(&self, name: &str) -> bool {
-        self.aliases.is_some_and(|parameters| {
-            #[cfg(test)]
-            observe(|n| {
-                n.alias_lookups += 1;
-            });
-            borrowed_callable(parameters, name)
-        })
+    fn is_alias(&self, local: &LocalId) -> bool {
+        #[cfg(test)]
+        if self.has_aliases {
+            observe(|n| n.alias_lookups += 1);
+        }
+        self.aliases.get(local.0 as usize).copied().unwrap_or(false)
     }
 
-    fn write(&mut self, name: &str) {
-        if let Some(last) = self.callees.writes.get_mut(name) {
+    fn write(&mut self, name: &LocalId) {
+        if let Some(last) = self
+            .callees
+            .writes
+            .get_mut(name.0 as usize)
+            .and_then(Option::as_mut)
+        {
             self.clock += 1;
             *last = self.clock;
         }
@@ -258,12 +279,12 @@ impl<'a, 's> Scan<'a, 's> {
                 ..
             } => match &mut expr.kind {
                 HirExprKind::Call {
-                    callee,
-                    binding: HirCallBinding::Local { may_change },
+                    binding: HirCallBinding::Local { local, may_change },
+                    callee: _,
                     args,
                 } => {
                     if *may_change {
-                        self.work.push(Work::Register(*callee, may_change, exit));
+                        self.work.push(Work::Register(*local, may_change, exit));
                     } else {
                         self.alias_effect();
                     }
@@ -410,7 +431,11 @@ impl<'a, 's> Scan<'a, 's> {
             let child = match &mut arg.kind {
                 HirExprKind::ReferenceArg { place } => {
                     if let HirExprKind::Var(name) = &place.kind
-                        && let Some(written) = self.callees.writes.get_mut(name.as_str())
+                        && let Some(written) = self
+                            .callees
+                            .writes
+                            .get_mut(name.0 as usize)
+                            .and_then(Option::as_mut)
                         && !signature
                             .params(self.symbols)
                             .and_then(|p| p.get(rest.len()))

@@ -270,8 +270,8 @@ impl<'r> Builder<'r> {
                 value,
                 span,
             } => {
-                let local = self.declare_local(
-                    name.clone(),
+                let local = self.declare_binding(
+                    *name,
                     ty.clone(),
                     Some(*span),
                     LocalOptions {
@@ -290,7 +290,7 @@ impl<'r> Builder<'r> {
                         .unwrap_or_else(|| value.clone());
                     self.push_existing_let(
                         local,
-                        name.clone(),
+                        self.hir_locals.name(*name).to_owned(),
                         *mutable,
                         ty.clone(),
                         value,
@@ -298,38 +298,22 @@ impl<'r> Builder<'r> {
                     );
                 }
             }
-            HirStmt::Assign { name, value, span } => {
-                let local = self.local_by_name.get(name).copied().unwrap_or_else(|| {
-                    // Every assignable name is declared before it is assigned:
-                    // parameters in `Builder::new`, locals by `HirStmt::Let`,
-                    // and captured bindings through the lifted environment.
-                    // Declaring a missing binding
-                    // here keeps a release build emitting a well-formed graph,
-                    // but the write would go to a local nothing else reads, so
-                    // a debug build reports it instead of losing it silently.
-                    debug_assert!(
-                        false,
-                        "assignment to `{name}` at line {} has no LIR local; \
-                         a binding form is missing from lowering",
-                        span.line,
-                    );
-                    self.declare_local(
-                        name.clone(),
-                        value.ty.clone(),
-                        Some(*span),
-                        LocalOptions {
-                            synthetic: false,
-                            parameter: false,
-                        },
-                    )
-                });
+            HirStmt::Assign {
+                name,
+                value,
+                span: _,
+            } => {
+                let local = self
+                    .local_by_name
+                    .get(name)
+                    .expect("assignment to materialized HIR binding");
                 if self.lower_root_suspend(value, Some(local)).is_none() {
                     let value = self
                         .lower_nested_suspend(value)
                         .unwrap_or_else(|| value.clone());
                     self.push(SourceInst::Assign {
                         local,
-                        name: name.clone(),
+                        name: self.hir_locals.name(*name).to_owned(),
                         value,
                     });
                 }
@@ -527,6 +511,7 @@ impl<'r> Builder<'r> {
                     .as_ref()
                     .and_then(|sites| sites.get(hir_id));
                 let mut nested = self.nested_defer_access.clone();
+                let remap_storage = frozen.is_some();
                 let (inputs, recovery_capable) = if let Some(inputs) = frozen {
                     (
                         inputs,
@@ -538,19 +523,25 @@ impl<'r> Builder<'r> {
                         access
                     } else {
                         let mut sites = HashMap::new();
-                        root = defer_captures::analyze(body, &mut sites);
+                        root = defer_captures::analyze(body, &mut sites, self.hir_locals.receiver);
                         nested = (!sites.is_empty()).then(|| std::rc::Rc::new(sites));
                         &root
                     };
                     let mut inputs: Vec<_> = access
                         .names
                         .iter()
-                        .filter_map(|name| self.local_by_name.get(name.as_ref()).copied())
+                        .filter_map(|name| self.local_by_name.get(name))
                         .collect();
                     inputs.sort_unstable_by_key(|id| id.0);
                     (inputs, access.recovers)
                 };
-                let body = self.lower_defer_region(stmts, recovery_capable, &inputs, nested);
+                let body = self.lower_defer_region(
+                    stmts,
+                    recovery_capable,
+                    &inputs,
+                    nested,
+                    remap_storage,
+                );
                 self.push(SourceInst::Defer {
                     id,
                     body,
@@ -698,7 +689,7 @@ impl<'r> Builder<'r> {
         &mut self,
         mode: LockMode,
         target: &HirExpr,
-        binding: &str,
+        binding: &LocalId,
         span: Span,
     ) -> LirLockSlots {
         let value_ty = match &target.ty {
@@ -707,8 +698,8 @@ impl<'r> Builder<'r> {
             // keep lowering total.
             other => other.clone(),
         };
-        let binding_local = self.declare_local(
-            binding.to_string(),
+        let binding_local = self.declare_binding(
+            *binding,
             value_ty.clone(),
             Some(span),
             LocalOptions {
@@ -777,7 +768,7 @@ impl<'r> Builder<'r> {
         &mut self,
         mode: LockMode,
         target: &HirExpr,
-        binding: &str,
+        binding: &LocalId,
         additional: &[crate::ir::typed_ast::HirLockTarget],
         body: &[HirStmt],
         location: (Span, bool),
@@ -870,8 +861,8 @@ impl<'r> Builder<'r> {
         // Evaluate that storage after the iteration's defers, on every handoff,
         // and root the loaded handle across value boxing and preemption. Plain
         // locals already have the required slot and need no additional copy.
-        let next = if let HirExprKind::Var(name) = &target.kind {
-            self.local_by_name[name]
+        let next = if let Some(local) = self.existing_storage(target) {
+            local
         } else {
             let name = self.synthetic_name("lock_next");
             let next = self.push_synth_let(&name, false, target.clone());
@@ -893,14 +884,15 @@ impl<'r> Builder<'r> {
     /// variable: bound-based for ranges, index-based for arrays.
     pub(super) fn lower_for(
         &mut self,
-        name: &str,
+        name: &LocalId,
         iterable: &HirExpr,
         body: &[HirStmt],
         span: crate::diagnostics::Span,
     ) {
         let n = self.for_counter;
         self.for_counter += 1;
-        let i_name = format!("__for{n}_i$");
+        let i_name = format!("for{n}_i");
+        let i_local;
         // The whole `for` construct is a scope of its own.
         // The desugaring hoists the iterable into a synthetic `let` that lives
         // as long as the loop does; nothing in the source scope holds it, so
@@ -911,8 +903,8 @@ impl<'r> Builder<'r> {
             self.locals.len(),
             self.scope_roots.len(),
         ));
-        let i64_var = |name: &str| HirExpr {
-            kind: HirExprKind::Var(name.to_string()),
+        let i64_var = |local: LirLocalId| HirExpr {
+            kind: HirExprKind::Storage(local),
             ty: Type::I64,
             span,
         };
@@ -949,7 +941,7 @@ impl<'r> Builder<'r> {
             HirExprKind::Range { start, end } => Some((start, end)),
             ir_variants!(
                 HirExprKind;
-                Int, Float, Bool, StaticArray, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
+                Int, Float, Bool, StaticArray, Str, Var, Storage, FnRef, Binary, Unary, Call, Invoke, Print, Array,
                 Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
                 StaticCall, ReferenceArg, Spawn, TryPropagate, Lambda, Match, Select
             ) => None,
@@ -957,15 +949,15 @@ impl<'r> Builder<'r> {
         match (literal_bounds, &iterable.ty) {
             // for x in start..end  →  i = start; while i < end { x = i; .. }
             (Some((start, end)), _) => {
-                let bound_name = format!("__for{n}_end$");
-                self.push_synth_let(&i_name, true, (**start).clone());
-                self.push_synth_let(&bound_name, false, (**end).clone());
+                let bound_name = format!("__for{n}_end");
+                i_local = self.push_synth_let(&i_name, true, (**start).clone());
+                let bound_local = self.push_synth_let(&bound_name, false, (**end).clone());
                 bound_expr = HirExpr {
-                    kind: HirExprKind::Var(bound_name),
+                    kind: HirExprKind::Storage(bound_local),
                     ty: Type::I64,
                     span,
                 };
-                element_binding = i64_var(&i_name);
+                element_binding = i64_var(i_local);
             }
             // for x in arr  →  a = arr; i = 0; while i < a.len() { x = a[i]; .. }
             (None, ty)
@@ -978,15 +970,15 @@ impl<'r> Builder<'r> {
                     _ => builtin_types::unary_arg(ty, B::FrozenArray)
                         .expect("the guarded FrozenArray type has one element argument"),
                 };
-                let arr_name = format!("__for{n}_arr$");
+                let arr_name = format!("__for{n}_arr");
+                let arr_local = self.push_synth_let(&arr_name, false, iterable.clone());
                 let arr_var = HirExpr {
-                    kind: HirExprKind::Var(arr_name.clone()),
+                    kind: HirExprKind::Storage(arr_local),
                     ty: iterable.ty.clone(),
                     span,
                 };
-                let arr_local = self.push_synth_let(&arr_name, false, iterable.clone());
                 self.scope_roots.push(arr_local);
-                self.push_synth_let(
+                i_local = self.push_synth_let(
                     &i_name,
                     true,
                     HirExpr {
@@ -1022,7 +1014,7 @@ impl<'r> Builder<'r> {
                 element_binding = HirExpr {
                     kind: HirExprKind::Index {
                         array: Box::new(arr_var),
-                        index: Box::new(i64_var(&i_name)),
+                        index: Box::new(i64_var(i_local)),
                     },
                     ty: elem.clone(),
                     span,
@@ -1041,14 +1033,14 @@ impl<'r> Builder<'r> {
                     && B::from_name(g.name().as_ref()) == Some(B::Range)
                     && args.first() == Some(&Type::I64) =>
             {
-                let range_name = format!("__for{n}_range$");
-                let bound_name = format!("__for{n}_end$");
+                let range_name = format!("__for{n}_range");
+                let bound_name = format!("__for{n}_end");
                 let range_local = self.push_synth_let(&range_name, false, iterable.clone());
                 self.scope_roots.push(range_local);
                 let bound = |field: &str| HirExpr {
                     kind: HirExprKind::FieldAccess {
                         object: Box::new(HirExpr {
-                            kind: HirExprKind::Var(range_name.clone()),
+                            kind: HirExprKind::Storage(range_local),
                             ty: iterable.ty.clone(),
                             span,
                         }),
@@ -1057,14 +1049,14 @@ impl<'r> Builder<'r> {
                     ty: Type::I64,
                     span,
                 };
-                self.push_synth_let(&i_name, true, bound("start"));
-                self.push_synth_let(&bound_name, false, bound("end"));
+                i_local = self.push_synth_let(&i_name, true, bound("start"));
+                let bound_local = self.push_synth_let(&bound_name, false, bound("end"));
                 bound_expr = HirExpr {
-                    kind: HirExprKind::Var(bound_name),
+                    kind: HirExprKind::Storage(bound_local),
                     ty: Type::I64,
                     span,
                 };
-                element_binding = i64_var(&i_name);
+                element_binding = i64_var(i_local);
             }
             (None, _) => {
                 // The HIR lowering only produces array/range iterables.
@@ -1082,7 +1074,7 @@ impl<'r> Builder<'r> {
         self.terminate(SourceTerminator::Jump(header));
         self.switch_to(header);
         self.terminate(SourceTerminator::Branch {
-            cond: lt(i64_var(&i_name), bound_expr),
+            cond: lt(i64_var(i_local), bound_expr),
             then_block: body_block,
             else_block: exit,
         });
@@ -1098,7 +1090,16 @@ impl<'r> Builder<'r> {
             self.locals.len(),
             self.scope_roots.len(),
         ));
-        let element = self.push_synth_let(name, false, element_binding);
+        let element = self.declare_binding(
+            *name,
+            element_binding.ty.clone(),
+            Some(span),
+            LocalOptions {
+                synthetic: true,
+                parameter: false,
+            },
+        );
+        self.lower_value_into(element, &element_binding);
         let source = &mut self.locals[element.0 as usize];
         source.source_span = Some(span);
         source.source_scope = HirStmt::body_span(body);
@@ -1117,11 +1118,11 @@ impl<'r> Builder<'r> {
         self.terminate(SourceTerminator::Jump(inc_block));
 
         self.switch_to(inc_block);
-        let local = self.local_by_name[&i_name];
+        let local = i_local;
         self.push(SourceInst::Assign {
             local,
             name: i_name.clone(),
-            value: plus_one(i64_var(&i_name)),
+            value: plus_one(i64_var(i_local)),
         });
         self.terminate(SourceTerminator::Jump(header));
 

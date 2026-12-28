@@ -323,26 +323,20 @@ impl UnitCodegenContext<'_> {
         let logical_reserved = std::mem::take(&mut reserved);
         let split_result = logical_reserved
             .first()
-            .is_some_and(|slot| slot.name == "__result" && self.is_inline_pair(&slot.ty));
-        let has_task_id = logical_reserved
-            .get(1)
-            .is_some_and(|slot| slot.name == "__task_id");
+            .is_some_and(|slot| self.is_inline_pair(&slot.ty));
+        // Both callers supply the documented RESULT/TASK_ID ABI prefix.
+        assert!(first_parameter_slot >= 2);
         for (index, slot) in logical_reserved.into_iter().enumerate() {
-            if split_result && !has_task_id && index == 1 {
-                reserved.push(AsyncFrameSlot::scalar_padding());
-                reserved.push(AsyncFrameSlot::scalar_padding());
-            }
             reserved_indices.push(reserved.len());
             let pair = slot.storage_kind == crate::ir::lowered::LirStorageKind::ReferenceCell
                 || (slot.storage_kind != crate::ir::lowered::LirStorageKind::GcOwner
                     && self.is_inline_pair(&slot.ty));
             reserved.push(slot);
             if split_result && index == 0 {
-                // Slot one is fixed by the task ABI. Main has no task-id slot,
-                // so reserve it explicitly when its pair result needs slot two.
+                // Slot one is the task-id ABI word; the pair tail occupies slot two.
                 continue;
             }
-            if split_result && has_task_id && index == 1 {
+            if split_result && index == 1 {
                 reserved.push(AsyncFrameSlot::scalar_padding());
             }
             if pair {
@@ -673,7 +667,7 @@ impl UnitCodegenContext<'_> {
             .enumerate()
             .map(|(i, local)| {
                 (
-                    local.name.clone(),
+                    local.id,
                     VarStorage::async_local(local, parameter_offsets[i]),
                 )
             })
@@ -895,7 +889,7 @@ impl UnitCodegenContext<'_> {
             .enumerate()
             .map(|(i, local)| {
                 (
-                    local.name.clone(),
+                    local.id,
                     VarStorage::async_local(local, parameter_offsets[i]),
                 )
             })
@@ -1336,7 +1330,7 @@ impl UnitCodegenContext<'_> {
         f: &FunctionDecl,
         offsets: HashMap<crate::diagnostics::Span, i32>,
         lir_offsets: HashMap<crate::ir::lowered::LirLocalId, i32>,
-        param_bindings: &[(String, VarStorage)],
+        param_bindings: &[(LirLocalId, VarStorage)],
         body: CoopPollBody<'_>,
     ) -> Result<(Vec<AsyncDeferSite>, Vec<AsyncLockSite>)> {
         if self.call_trace && body.boundary.is_none() && body.cleanup.is_none() {
@@ -1468,9 +1462,9 @@ impl UnitCodegenContext<'_> {
                                 work.set((captures + 1, indexed, restores));
                             });
                             let local = &body.lir.locals[id.0 as usize];
-                            lir_offsets.get(id).map(|offset| {
-                                (local.name.clone(), VarStorage::async_local(local, *offset))
-                            })
+                            lir_offsets
+                                .get(id)
+                                .map(|offset| (local.id, VarStorage::async_local(local, *offset)))
                         })
                         .collect();
                     for recovery in [false, true] {
@@ -1615,7 +1609,7 @@ impl UnitCodegenContext<'_> {
             // Bind params from their frame slots (cooperative leaf, slice 4b):
             // the constructor stored the args there before spawning.
             for (name, storage) in param_bindings {
-                fg.locals.vars.insert(name.clone(), storage.clone());
+                fg.locals.vars.insert(*name, storage.clone());
             }
             fg.builder.switch_to_block(body_start);
             fg.diagnostics.fault_site_span = Some(f.span);
@@ -1819,7 +1813,7 @@ impl UnitCodegenContext<'_> {
             // Sites in one LIR region share one binding vector. Index it once
             // and restore a persistent map head for each action, so unrelated
             // frame locals do not multiply cancellation codegen work.
-            let mut binding_snapshots: HashMap<_, im::HashMap<String, VarStorage>> = HashMap::new();
+            let mut binding_snapshots: HashMap<_, LocalStorage> = HashMap::new();
             for (_, is_lock, index) in cleanup_events {
                 if is_lock {
                     let site = &lock_sites[index];

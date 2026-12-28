@@ -5,7 +5,8 @@
 //! Bindings are identified by [`LirLocalId`], including locals synthesized by
 //! LIR lowering, and spans remain optional diagnostic metadata on `LirLocal`.
 
-use std::collections::{HashMap, HashSet};
+use crate::ir::typed_ast::{LocalId, LocalMap};
+use std::collections::HashSet;
 
 use crate::ir::typed_ast::{HirExpr, HirExprKind};
 
@@ -36,7 +37,7 @@ pub(super) enum LocalAccess {
 
 pub(crate) fn instruction_use_def(
     inst: &SourceInst,
-    names: &HashMap<&str, LirLocalId>,
+    names: &LocalMap<LirLocalId>,
     uses: &mut HashSet<LirLocalId>,
     defs: &mut HashSet<LirLocalId>,
 ) {
@@ -56,7 +57,7 @@ pub(crate) fn instruction_use_def(
 /// within one instruction. Each consumer chooses which IDs it needs to retain.
 pub(super) fn visit_instruction_locals(
     inst: &SourceInst,
-    names: &HashMap<&str, LirLocalId>,
+    names: &LocalMap<LirLocalId>,
     mut visit: impl FnMut(LocalAccess, LirLocalId),
 ) {
     use LocalAccess::{Read, Write};
@@ -197,7 +198,7 @@ pub(super) fn visit_instruction_locals(
 
 pub(crate) fn terminator_uses(
     terminator: &SourceTerminator,
-    names: &HashMap<&str, LirLocalId>,
+    names: &LocalMap<LirLocalId>,
     uses: &mut HashSet<LirLocalId>,
     defs: &HashSet<LirLocalId>,
 ) {
@@ -210,7 +211,7 @@ pub(crate) fn terminator_uses(
 
 pub(super) fn visit_terminator_uses(
     terminator: &SourceTerminator,
-    names: &HashMap<&str, LirLocalId>,
+    names: &LocalMap<LirLocalId>,
     read: impl FnMut(LirLocalId),
 ) {
     match terminator {
@@ -239,32 +240,24 @@ fn visit_select_uses(operation: &LirSelectOp, mut read: impl FnMut(LirLocalId)) 
 
 fn visit_expr_uses(
     mut expr: &HirExpr,
-    names: &HashMap<&str, LirLocalId>,
+    names: &LocalMap<LirLocalId>,
     mut visit: impl FnMut(LirLocalId),
 ) {
-    let mut read = |name: &str| {
-        if let Some(&id) = names.get(name) {
-            visit(id);
-        }
-    };
+    let read = |name: &LocalId| *names.get(name).expect("materialized HIR local");
     let mut pending = Vec::new();
     loop {
         match &expr.kind {
-            HirExprKind::Var(name) => read(name),
-            HirExprKind::Call {
-                callee,
-                binding,
-                args,
-                ..
-            } => {
-                if binding.is_local() {
-                    read(&callee.name());
+            HirExprKind::Var(name) => visit(read(name)),
+            HirExprKind::Storage(id) => visit(*id),
+            HirExprKind::Call { binding, args, .. } => {
+                if let crate::ir::typed_ast::HirCallBinding::Local { local, .. } = binding {
+                    visit(read(local));
                 }
                 pending.extend(args);
             }
             HirExprKind::Lambda { captures, .. } => {
                 for capture in captures {
-                    read(&capture.source);
+                    visit(read(&capture.source));
                 }
                 // Constructing the closure reads its environment. Its body runs later.
             }
@@ -291,7 +284,7 @@ mod use_def_tests {
 
     fn collect_expr_uses(
         expr: &HirExpr,
-        names: &HashMap<&str, LirLocalId>,
+        names: &LocalMap<LirLocalId>,
         uses: &mut HashSet<LirLocalId>,
         defined: &HashSet<LirLocalId>,
     ) {
@@ -307,7 +300,9 @@ mod use_def_tests {
         use crate::diagnostics::Span;
         use crate::ir::typed_ast::HirCallBinding;
         use crate::semantic::ids::FunctionId;
-        let names = HashMap::from([("f", LirLocalId(0)), ("arg", LirLocalId(1))]);
+        let names = [(LocalId(0), LirLocalId(0)), (LocalId(1), LirLocalId(1))]
+            .into_iter()
+            .collect::<LocalMap<_>>();
         let call = |name, binding, args| HirExpr {
             kind: HirExprKind::Call {
                 callee: FunctionId::free_from_source_name(name),
@@ -318,17 +313,31 @@ mod use_def_tests {
             span: Span::dummy(),
         };
         let mut uses = HashSet::new();
-        let f = call("f", HirCallBinding::Local { may_change: false }, vec![]);
+        let f = call(
+            "f",
+            HirCallBinding::Local {
+                local: LocalId(0),
+                may_change: false,
+            },
+            vec![],
+        );
         collect_expr_uses(&f, &names, &mut uses, &HashSet::new());
         assert_eq!(uses, HashSet::from([LirLocalId(0)]));
         uses.clear();
         let arg = HirExpr {
-            kind: HirExprKind::Var("arg".into()),
+            kind: HirExprKind::Var(LocalId(1)),
             ty: Type::I64,
             span: Span::dummy(),
         };
         collect_expr_uses(
-            &call("f", HirCallBinding::Local { may_change: false }, vec![arg]),
+            &call(
+                "f",
+                HirCallBinding::Local {
+                    local: LocalId(0),
+                    may_change: false,
+                },
+                vec![arg],
+            ),
             &names,
             &mut uses,
             &HashSet::from([LirLocalId(0)]),
@@ -356,18 +365,24 @@ mod use_def_tests {
         use crate::diagnostics::Span;
         use crate::ir::typed_ast::{HirCapture, HirStmt};
         use crate::parser::ast::ExprId;
-        let names = HashMap::from([("outer", LirLocalId(0)), ("inner", LirLocalId(1))]);
+        let names = [(LocalId(0), LirLocalId(0)), (LocalId(1), LirLocalId(1))]
+            .into_iter()
+            .collect::<LocalMap<_>>();
         let lambda = HirExpr {
             kind: HirExprKind::Lambda {
+                locals: crate::ir::typed_ast::LocalArena {
+                    names: vec!["unused".into(), "inner".into()],
+                    ..Default::default()
+                },
                 id: ExprId::fresh(),
                 params: vec![],
                 captures: vec![HirCapture {
-                    source: "outer".into(),
-                    name: "inner".into(),
+                    source: LocalId(0),
+                    name: LocalId(1),
                     ty: Type::I64,
                 }],
                 body: vec![HirStmt::Expr(HirExpr {
-                    kind: HirExprKind::Var("inner".into()),
+                    kind: HirExprKind::Var(LocalId(1)),
                     ty: Type::I64,
                     span: Span::dummy(),
                 })],
@@ -390,7 +405,7 @@ mod use_def_tests {
             .spawn(|| {
                 let span = crate::diagnostics::Span::new(0, 0, 1, 1);
                 let mut expr = HirExpr {
-                    kind: HirExprKind::Var("value".into()),
+                    kind: HirExprKind::Var(LocalId(0)),
                     ty: Type::I64,
                     span,
                 };
@@ -404,7 +419,7 @@ mod use_def_tests {
                     };
                 }
                 let id = LirLocalId(0);
-                let names = HashMap::from([("value", id)]);
+                let names = [(LocalId(0), id)].into_iter().collect::<LocalMap<_>>();
                 let mut uses = HashSet::new();
                 collect_expr_uses(&expr, &names, &mut uses, &HashSet::new());
                 assert_eq!(uses, HashSet::from([id]));
@@ -435,7 +450,7 @@ mod use_def_tests {
         };
         let mut uses = HashSet::new();
         let mut defs = HashSet::new();
-        instruction_use_def(&inst, &HashMap::new(), &mut uses, &mut defs);
+        instruction_use_def(&inst, &LocalMap::default(), &mut uses, &mut defs);
         assert_eq!(uses, HashSet::from([source]));
         assert_eq!(defs, HashSet::from([first, second]));
     }
@@ -446,6 +461,8 @@ mod use_def_tests {
         use crate::diagnostics::Span;
         let id = LirLocalId(0);
         let locals = [LirLocal {
+            capture_source: None,
+            source_binding: None,
             source_scope: None,
             id,
             name: "millis".into(),
@@ -486,7 +503,7 @@ mod use_def_tests {
         blocks[0].instrs.insert(
             0,
             SourceInst::Expr(HirExpr {
-                kind: HirExprKind::Var("millis".into()),
+                kind: HirExprKind::Storage(id),
                 ty: Type::I64,
                 span: Span::dummy(),
             }),

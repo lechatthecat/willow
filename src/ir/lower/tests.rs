@@ -650,7 +650,7 @@ fn free_callee_reservation_shares_repeated_names() {
         };
         // Repeated calls reserve one spelling; they do not consume suffixes
         // or emit additional HIR instructions.
-        assert_eq!(name, "open$2");
+        assert_eq!(main.locals.name(*name), "open");
         eprintln!(
             "free callee calls={n} statements={} local={name}",
             main.body.len()
@@ -716,7 +716,7 @@ fn p24_assign_lowers_value() {
     let body = lower_body("fn f() { let mut x = 1; x = 2; }");
     match &body[1] {
         HirStmt::Assign { name, value, .. } => {
-            assert_eq!(name, "x");
+            assert_eq!(*name, crate::ir::typed_ast::LocalId(0));
             assert_eq!(value.ty, Type::I64);
         }
         other => panic!("expected assign, got {other:?}"),
@@ -953,7 +953,7 @@ fn p44_class_method_lowered() {
     assert_eq!(class.methods.len(), 1);
     let m = &class.methods[0];
     assert_eq!(m.name.name().as_ref(), "get");
-    assert_eq!(m.params[0].name, "self");
+    assert_eq!(m.locals.name(m.params[0].name), "self");
     assert_eq!(m.params[0].ty, Type::Named("Box".into()));
 }
 
@@ -974,7 +974,7 @@ fn p46_method_param_bound_in_body() {
     assert!(diags.is_empty(), "{diags:?}");
     let m = &hir.classes[0].methods[0];
     assert_eq!(m.params.len(), 2, "self + n");
-    assert_eq!(m.params[1].name, "n");
+    assert_eq!(m.locals.name(m.params[1].name), "n");
     assert_eq!(first_return(&m.body).ty, Type::I64);
 }
 
@@ -1233,7 +1233,7 @@ fn p66_constructor_and_super_init() {
         .unwrap();
     let init = &b.methods[0];
     assert_eq!(init.name.name().as_ref(), "init");
-    assert_eq!(init.params[0].name, "self");
+    assert_eq!(init.locals.name(init.params[0].name), "self");
     assert!(
         init.body
             .iter()

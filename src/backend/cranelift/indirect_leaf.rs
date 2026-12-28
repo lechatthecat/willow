@@ -275,8 +275,8 @@ impl Leaf {
             .map(|p| {
                 function
                     .locals
-                    .iter()
-                    .find(|l| l.parameter && l.name == p.name)
+                    .get(p.local.0 as usize)
+                    .filter(|l| l.parameter)
                     .map(|l| l.id)
             })
             .collect::<Option<Vec<_>>>()?;
@@ -300,11 +300,8 @@ impl Leaf {
                 .captures
                 .iter()
                 .map(|capture| {
-                    function
-                        .locals
-                        .iter()
-                        .find(|local| local.name == capture.name)
-                        .map(|local| (local.id, capture.ty.clone()))
+                    let local = function.locals.get(capture.local.0 as usize)?;
+                    (local.id == capture.local).then(|| (capture.local, capture.ty.clone()))
                 })
                 .collect::<Option<Vec<_>>>()?,
         })

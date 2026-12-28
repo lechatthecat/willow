@@ -701,8 +701,8 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 binding,
                 args,
             } => {
-                if binding.is_local() {
-                    let source = *self.builder.local_by_name.get(callee.name().as_ref())?;
+                if let HirCallBinding::Local { local, .. } = binding {
+                    let source = self.builder.local_by_name.get(local)?;
                     if spawn {
                         Some(
                             self.schedule_indirect_invocation(
@@ -801,7 +801,7 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
             }
             ir_variants!(
                 HirExprKind;
-                Int, Float, Bool, StaticArray, Str, Var, FnRef, Binary, Unary, Invoke, Print, Index,
+                Int, Float, Bool, StaticArray, Str, Var, Storage, FnRef, Binary, Unary, Invoke, Print, Index,
                 Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
                 ReferenceArg, Range, TryPropagate, Lambda, Match, Select
             ) => Some(false),
@@ -946,8 +946,9 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
         index: usize,
     ) -> Option<()> {
         let (captured, children) = match &place.kind {
+            HirExprKind::Storage(id) => (LirPlace::Local(*id), [None, None]),
             HirExprKind::Var(name) => (
-                LirPlace::Local(*self.builder.local_by_name.get(name)?),
+                LirPlace::Local(self.builder.local_by_name.get(name)?),
                 [None, None],
             ),
             HirExprKind::FieldAccess { object, field } => {

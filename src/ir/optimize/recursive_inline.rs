@@ -1,7 +1,6 @@
 //! Bounded expansion of small, pure self-recursive scalar functions.
 //! Calls still execute in source order; no memoization or reassociation occurs.
 use crate::driver::OverflowChecks;
-use std::collections::{HashMap, HashSet};
 
 use crate::ir::lowered::{
     BlockId, LirLocalId, LirOperand, LirRvalue, SourceBlock, SourceFunction, SourceInst,
@@ -23,20 +22,19 @@ pub(crate) fn inline_scalar_recursion(
         return;
     }
     let original = function.clone();
-    let names: HashMap<_, _> = original
+    let names: crate::ir::typed_ast::LocalMap<_> = original
         .locals
         .iter()
-        .map(|l| (l.name.as_str(), l.id))
+        .filter_map(|l| l.source_binding.map(|binding| (binding, l.id)))
         .collect();
     let Some(params) = original
         .params
         .iter()
-        .map(|p| names.get(p.name.as_str()).copied())
+        .map(|p| names.get(&p.name).copied())
         .collect::<Option<Vec<_>>>()
     else {
         return;
     };
-    let mut used_names: HashSet<_> = original.locals.iter().map(|l| l.name.clone()).collect();
     for _ in 0..depth {
         let mut sites = Vec::new();
         for block in &function.blocks {
@@ -55,9 +53,7 @@ pub(crate) fn inline_scalar_recursion(
                 let mut copy = local.clone();
                 copy.id = remap_id(local.id);
                 copy.name = format!("__lir_recursive_{}", copy.id.0);
-                while !used_names.insert(copy.name.clone()) {
-                    copy.name.push('_');
-                }
+                copy.source_binding = None;
                 copy.parameter = false;
                 copy.synthetic = true;
                 function.locals.push(copy);
@@ -72,11 +68,11 @@ pub(crate) fn inline_scalar_recursion(
             };
             let remap_expr = |expr: &HirExpr| {
                 let mut copy = expr.clone();
-                if let HirExprKind::Var(name) = &mut copy.kind {
-                    *name = function.locals[remap_id(names[name.as_str()]).0 as usize]
-                        .name
-                        .clone();
-                }
+                copy.kind = match &copy.kind {
+                    HirExprKind::Var(name) => HirExprKind::Storage(remap_id(names[name])),
+                    HirExprKind::Storage(id) => HirExprKind::Storage(remap_id(*id)),
+                    kind => kind.clone(),
+                };
                 copy
             };
             let continuation = BlockId(function.blocks.len());
@@ -175,9 +171,11 @@ pub(crate) fn inline_scalar_recursion(
                         else_block: remap_block(*else_block),
                     },
                     SourceTerminator::Return(Some(value)) => {
-                        let operand =
-                            LirOperand::from_flat_expr(value, |name| Some(remap_id(names[name])))
-                                .unwrap_or_else(|| unreachable!());
+                        let remapped = remap_expr(value);
+                        let operand = LirOperand::from_flat_expr(&remapped, |_| {
+                            unreachable!("source references were remapped")
+                        })
+                        .expect("flat recursive return operand");
                         instrs.push(SourceInst::Compute {
                             local: destination,
                             value: LirRvalue::Use(operand),
@@ -223,16 +221,7 @@ fn scalar_recursion_depth(
     {
         return 0;
     }
-    let leaf = |e: &HirExpr| {
-        super::inline_scalar_type(&e.ty)
-            && matches!(
-                e.kind,
-                HirExprKind::Var(_)
-                    | HirExprKind::Int(_)
-                    | HirExprKind::Float(_)
-                    | HirExprKind::Bool(_)
-            )
-    };
+    let leaf = super::scalar_value_expr;
     let mut calls = 0usize;
     let mut instructions = 0;
     let mut returns = 0;

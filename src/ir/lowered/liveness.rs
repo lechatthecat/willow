@@ -6,7 +6,7 @@
 //! so no pass rescans the control-flow graph to discover that nothing
 //! changed and the cost does not depend on block order or loop nesting.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use super::async_liveness::{clear_local_scratch, instruction_use_def, terminator_uses};
 use super::{LirLocalId, SourceBlock, SourceTerminator};
@@ -105,9 +105,9 @@ pub(crate) struct Liveness {
 impl Liveness {
     #[cfg(test)]
     pub(crate) fn compute(blocks: &[SourceBlock], locals: &[super::LirLocal]) -> Self {
-        let names: HashMap<&str, LirLocalId> = locals
+        let names: crate::ir::typed_ast::LocalMap<LirLocalId> = locals
             .iter()
-            .map(|local| (local.name.as_str(), local.id))
+            .filter_map(|local| local.source_binding.map(|binding| (binding, local.id)))
             .collect();
         Self::compute_named(blocks, locals.len(), &names)
     }
@@ -115,7 +115,7 @@ impl Liveness {
     pub(crate) fn compute_named(
         blocks: &[SourceBlock],
         local_count: usize,
-        names: &HashMap<&str, LirLocalId>,
+        names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
     ) -> Self {
         let words = local_count.div_ceil(64);
         let mut uses = BlockSets::new(blocks.len(), words);

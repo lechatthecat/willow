@@ -550,14 +550,7 @@ impl<'r> Builder<'r> {
         let bindings: Vec<_> = pattern_bindings(pattern)
             .into_iter()
             .map(|(name, ty)| {
-                // Discarded payloads still occupy binding positions but
-                // must not alias another arm's discarded payload local.
-                let name = if name == "_" {
-                    self.synthetic_name("discard")
-                } else {
-                    name
-                };
-                self.declare_local(
+                self.declare_binding(
                     name,
                     ty,
                     Some(span),
@@ -582,8 +575,7 @@ impl<'r> Builder<'r> {
     /// local is one) is tested in place; any other value is evaluated once
     /// into a rooted temp of the arm scope.
     pub(super) fn guard_scrutinee_local(&mut self, scrutinee: &HirExpr) -> LirLocalId {
-        if let HirExprKind::Var(name) = &scrutinee.kind
-            && let Some(&local) = self.local_by_name.get(name)
+        if let Some(local) = self.existing_storage(scrutinee)
             && self.locals[local.0 as usize].storage_kind != LirStorageKind::ReferenceCell
         {
             return local;
@@ -943,7 +935,7 @@ impl<'r> Builder<'r> {
 
     pub(super) fn flat_operand(&mut self, value: &HirExpr) -> LirOperand {
         if let Some(operand) =
-            LirOperand::from_flat_expr(value, |name| self.local_by_name.get(name).copied())
+            LirOperand::from_flat_expr(value, |name| self.local_by_name.get(name))
         {
             return operand;
         }
@@ -1060,7 +1052,8 @@ impl<'r> Builder<'r> {
             return None;
         };
         let captured = match &place.kind {
-            HirExprKind::Var(name) => LirPlace::Local(*self.local_by_name.get(name)?),
+            HirExprKind::Var(name) => LirPlace::Local(self.local_by_name.get(name)?),
+            HirExprKind::Storage(id) => LirPlace::Local(*id),
             HirExprKind::FieldAccess { object, field } => {
                 let name = self.synthetic_name("reference_object");
                 LirPlace::Field {
@@ -1155,12 +1148,12 @@ impl<'r> Builder<'r> {
                     span: place.span,
                 });
             }
-            (HirExprKind::Var(_), LirPlace::Local(_)) => {}
+            (HirExprKind::Var(_) | HirExprKind::Storage(_), LirPlace::Local(_)) => {}
             // A reserved place must pair the source form with the matching storage.
             (
                 ir_variants!(
                     HirExprKind;
-                    Int, Float, Bool, StaticArray, Str, Var, FnRef, Binary, Unary, Call, Invoke, Print, Array,
+                    Int, Float, Bool, StaticArray, Str, Var, Storage, FnRef, Binary, Unary, Call, Invoke, Print, Array,
                     Index, Ternary, New, FieldAccess, MethodCall, ObjectLiteral, StaticField,
                     StaticCall, ReferenceArg, Range, Spawn, TryPropagate, Lambda, Match, Select
                 ),
@@ -1171,7 +1164,11 @@ impl<'r> Builder<'r> {
     }
 
     pub(super) fn lower_super_init_values(&mut self, args: &[HirExpr], span: Span) -> bool {
-        let Some(&receiver) = self.local_by_name.get("self") else {
+        let Some(receiver) = self
+            .hir_locals
+            .receiver
+            .and_then(|id| self.local_by_name.get(&id))
+        else {
             return false;
         };
         let receiver_ty = self.locals[receiver.0 as usize].ty.clone();
@@ -1351,14 +1348,14 @@ impl<'r> Builder<'r> {
                     let elem_ty = builtin_types::unary_arg(&channel.ty, B::Channel)
                         .expect("select recv channel was type checked")
                         .clone();
-                    let binding = (binding != "_").then(|| {
+                    let binding = binding.map(|binding| {
                         let binding_ty = if *closed_aware {
                             B::Option.apply(vec![elem_ty.clone()])
                         } else {
                             elem_ty.clone()
                         };
-                        self.declare_local(
-                            binding.clone(),
+                        self.declare_binding(
+                            binding,
                             binding_ty,
                             Some(case.span),
                             LocalOptions {
@@ -1451,9 +1448,9 @@ impl<'r> Builder<'r> {
                     } else {
                         result_ty.clone()
                     };
-                    let binding = (binding != "_").then(|| {
-                        self.declare_local(
-                            binding.clone(),
+                    let binding = binding.map(|binding| {
+                        self.declare_binding(
+                            binding,
                             binding_ty,
                             Some(case.span),
                             LocalOptions {

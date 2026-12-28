@@ -161,6 +161,7 @@ impl UnitCodegenContext<'_> {
             })
             .collect();
         let stub = LirFunction {
+            abi_environment: None,
             name: self.func_ids.scope().lookup_id(POW_F64_SYMBOL),
             params: Vec::new(),
             return_type: Type::F64,
@@ -170,6 +171,8 @@ impl UnitCodegenContext<'_> {
                 .iter()
                 .enumerate()
                 .map(|(index, p)| LirLocal {
+                    capture_source: None,
+                    source_binding: None,
                     source_scope: None,
                     id: LirLocalId(index as u32),
                     name: p.name.clone(),

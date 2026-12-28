@@ -240,7 +240,8 @@ fn format_expr(e: &HirExpr) -> String {
         HirExprKind::Float(f) => format!("{f:?}"),
         HirExprKind::Bool(b) => b.to_string(),
         HirExprKind::Str(s) => format!("{s:?}"),
-        HirExprKind::Var(name) => name.clone(),
+        HirExprKind::Var(name) => name.to_string(),
+        HirExprKind::Storage(id) => format!("storage%{}", id.0),
         HirExprKind::FnRef(name) => name.to_string(),
         HirExprKind::Binary { op, lhs, rhs } => {
             format!(
@@ -457,7 +458,13 @@ fn format_pattern(p: &HirPattern) -> String {
         } => {
             let bindings = bindings
                 .iter()
-                .map(|(name, ty)| format!("{name}: {}", type_str(ty)))
+                .map(|(name, ty)| {
+                    format!(
+                        "{}: {}",
+                        name.map_or_else(|| "_".into(), |id| id.to_string()),
+                        type_str(ty)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{enum_name}::{variant}({bindings})")
@@ -466,7 +473,11 @@ fn format_pattern(p: &HirPattern) -> String {
             class_name,
             binding,
             binding_ty,
-        } => format!("{class_name}({binding}: {})", type_str(binding_ty)),
+        } => format!(
+            "{class_name}({}: {})",
+            binding.map_or_else(|| "_".into(), |id| id.to_string()),
+            type_str(binding_ty)
+        ),
     }
 }
 

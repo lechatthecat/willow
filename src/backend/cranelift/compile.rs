@@ -2036,6 +2036,7 @@ impl UnitCodegenContext<'_> {
             .to_owned();
         let ctor = self.func_ids[format!("{native_name}$init").as_str()];
         let stub = LirFunction {
+            abi_environment: None,
             name: identity,
             return_type: call_return_type.clone(),
             blocks: Vec::new(),
@@ -2046,6 +2047,8 @@ impl UnitCodegenContext<'_> {
                 .iter()
                 .enumerate()
                 .map(|(index, p)| crate::ir::lowered::LirLocal {
+                    capture_source: None,
+                    source_binding: None,
                     source_scope: None,
                     id: crate::ir::lowered::LirLocalId(index as u32),
                     name: p.name.clone(),
@@ -2112,18 +2115,17 @@ impl UnitCodegenContext<'_> {
             );
         }
         let mut lir_fn = self.take_lir_body(body, self.func_ids.scope().lookup_id(name))?;
-        if let Some(env) = f.params.last().filter(|p| p.name == CLOSURE_ENV_PARAM)
-            && !lir_fn
-                .locals
-                .iter()
-                .any(|local| local.name == CLOSURE_ENV_PARAM)
-        {
+        lir_fn.abi_environment = if f.params.len() == lir_fn.params.len() + 1 {
+            let env = f.params.last().expect("closure ABI environment parameter");
             // Lifted HIR binds captures directly. The callable ABI additionally
             // passes their owning environment; retain it like every other
             // argument in an initialized task frame.
+            let local = crate::ir::lowered::LirLocalId(lir_fn.locals.len() as u32);
             lir_fn.locals.push(crate::ir::lowered::LirLocal {
+                capture_source: None,
+                source_binding: None,
                 source_scope: None,
-                id: crate::ir::lowered::LirLocalId(lir_fn.locals.len() as u32),
+                id: local,
                 name: env.name.clone(),
                 ty: env.ty.clone().into(),
                 storage_kind: crate::ir::lowered::LirStorageKind::Value,
@@ -2131,7 +2133,10 @@ impl UnitCodegenContext<'_> {
                 synthetic: true,
                 parameter: true,
             });
-        }
+            Some(local)
+        } else {
+            None
+        };
 
         let cooperative = self
             .cooperative_leaves
@@ -2198,6 +2203,7 @@ impl UnitCodegenContext<'_> {
         is_main: bool,
         diagnostic_function: String,
     ) -> Result<()> {
+        let closure_env = lir_fn.abi_environment;
         let mut sig = self.output.module.make_signature();
         let ptr_ty = reference_type(self.output.module.target_config());
         if !is_main {
@@ -2270,7 +2276,7 @@ impl UnitCodegenContext<'_> {
                 let call = fg.builder.ins().call(arr_ref, &[]);
                 let arr = fg.builder.inst_results(call)[0];
                 fg.bind_param(
-                    &param.name,
+                    &lir_fn.params[0].local,
                     &crate::semantic::ids::SemanticType::from(&param.ty),
                     &param.mode,
                     arr,
@@ -2280,9 +2286,15 @@ impl UnitCodegenContext<'_> {
             for (i, param) in f.params.iter().enumerate() {
                 // A lambda without captures never reads the function value it
                 // was called through: leave it unbound and unrooted.
-                if lir_fn.captures.is_empty() && param.name == CLOSURE_ENV_PARAM {
+                if lir_fn.captures.is_empty() && closure_env.is_some() && i == lir_fn.params.len() {
                     continue;
                 }
+                let local = lir_fn
+                    .params
+                    .get(i)
+                    .map(|p| p.local)
+                    .or(closure_env)
+                    .expect("ABI parameter local");
                 let val = fg.builder.block_params(entry_block)[i];
                 // Frame-back a GC-managed value param (its name is in the map).
                 let framed = matches!(param.mode, ParamMode::Value)
@@ -2290,7 +2302,7 @@ impl UnitCodegenContext<'_> {
                     .flatten();
                 if let Some(offset) = framed {
                     fg.bind_param_framed(
-                        &param.name,
+                        &local,
                         &crate::semantic::ids::SemanticType::from(&param.ty),
                         val,
                         offset,
@@ -2299,10 +2311,10 @@ impl UnitCodegenContext<'_> {
                 }
                 let ty = crate::semantic::ids::SemanticType::from(&param.ty);
                 if unrooted && matches!(param.mode, ParamMode::Value) {
-                    fg.bind_unrooted_param(&param.name, &ty, val);
+                    fg.bind_unrooted_param(&local, &ty, val);
                     continue;
                 }
-                fg.bind_param(&param.name, &ty, &param.mode, val);
+                fg.bind_param(&local, &ty, &param.mode, val);
             }
         }
 
@@ -2311,7 +2323,7 @@ impl UnitCodegenContext<'_> {
         // a GC-managed one is rooted here by exactly the machinery that roots a
         // parameter, and the body cannot tell a capture from a parameter.
         if !lir_fn.captures.is_empty() {
-            let env = fg.locals.vars[CLOSURE_ENV_PARAM].clone();
+            let env = fg.locals.vars[&closure_env.expect("capturing lambda environment")].clone();
             let env = fg.load_var(&env);
             let mut capture_word = willow_abi::dispatch_layout::CALLABLE_WORDS as i32;
             for capture in &lir_fn.captures {
@@ -2327,9 +2339,9 @@ impl UnitCodegenContext<'_> {
                 );
                 capture_word += 1 + i32::from(fg.is_inline_pair(&capture.ty));
                 if unrooted {
-                    fg.bind_unrooted_param(&capture.name, &capture.ty, val);
+                    fg.bind_unrooted_param(&capture.local, &capture.ty, val);
                 } else {
-                    fg.bind_param(&capture.name, &capture.ty, &ParamMode::Value, val);
+                    fg.bind_param(&capture.local, &capture.ty, &ParamMode::Value, val);
                 }
             }
         }
@@ -2880,7 +2892,11 @@ impl UnitCodegenContext<'_> {
         // cannot cause the receiver to be collected.
         if !m.is_static() && unrooted {
             let self_val = fg.builder.block_params(entry_block)[0];
-            fg.bind_unrooted_param("self", &Type::Named(class_name.to_owned().into()), self_val);
+            fg.bind_unrooted_param(
+                &lir_fn.params[0].local,
+                &Type::Named(class_name.to_owned().into()),
+                self_val,
+            );
         } else if !m.is_static() {
             let self_val = fg.builder.block_params(entry_block)[0];
             let self_slot = fg.builder.create_sized_stack_slot(StackSlotData::new(
@@ -2895,7 +2911,9 @@ impl UnitCodegenContext<'_> {
                 slot: self_slot,
                 ty: receiver_ty,
             };
-            fg.locals.vars.insert("self".to_string(), receiver_storage);
+            fg.locals
+                .vars
+                .insert(lir_fn.params[0].local, receiver_storage);
         }
 
         // Bind remaining method params
@@ -2903,10 +2921,19 @@ impl UnitCodegenContext<'_> {
             let val = fg.builder.block_params(entry_block)[i + 1];
             let ty = crate::semantic::ids::SemanticType::from(&p.ty);
             if unrooted && matches!(p.mode, ParamMode::Value) {
-                fg.bind_unrooted_param(&p.name, &ty, val);
+                fg.bind_unrooted_param(
+                    &lir_fn.params[i + usize::from(!m.is_static())].local,
+                    &ty,
+                    val,
+                );
                 continue;
             }
-            fg.bind_param(&p.name, &ty, &p.mode, val);
+            fg.bind_param(
+                &lir_fn.params[i + usize::from(!m.is_static())].local,
+                &ty,
+                &p.mode,
+                val,
+            );
         }
 
         if *crate::diagnostic_settings::LIR_LOG {

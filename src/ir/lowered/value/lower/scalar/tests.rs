@@ -22,7 +22,7 @@ fn with_probe(
         panic!("probe must return the test expression");
     };
     let declarations = LoweringDeclarations::new(&hir.resolution);
-    let mut builder = Builder::new(&f.params, &declarations);
+    let mut builder = Builder::new(&f.params, std::rc::Rc::new(f.locals.clone()), &declarations);
     let callables = Callables {
         defer_named_calls: false,
         signatures: hir
@@ -40,10 +40,15 @@ fn with_probe(
             .collect(),
         ..Callables::new(&declarations)
     };
+    let names = builder
+        .locals
+        .iter()
+        .filter_map(|l| l.source_binding.map(|b| (b, l.id)))
+        .collect::<crate::ir::typed_ast::LocalMap<_>>();
     let mut ctx = ScalarLowering {
         emitted: &mut Vec::new(),
         locals: &mut builder.locals,
-        names: &builder.local_by_name,
+        names: &names,
         callables: &callables,
         snapshots: true,
         values: HashMap::new(),
@@ -654,7 +659,7 @@ fn scalar_visits_each_node_once_and_snapshots_each_store_operand_independently()
                     index: (**index).clone(),
                     value: (**rhs).clone(),
                 };
-                let n = ctx.names["n"];
+                let n = ctx.names[&crate::ir::typed_ast::LocalId(1)];
                 POSTORDER_VISITS.set(0);
                 assert!(lower_store(
                     &store,
@@ -1245,7 +1250,7 @@ fn construction_lookups_scalar_dispatch_empty_and_missing_variants() {
     crate::ir::lowered::tests::check_empty_and_missing_variants(|resolution, expr| {
         scalar(
             expr,
-            &HashMap::new(),
+            &crate::ir::typed_ast::LocalMap::default(),
             &[],
             &Callables::new(resolution),
             &mut ScalarPlan::default(),
@@ -1258,7 +1263,9 @@ fn inherited_method_cache_scalar_misses() {
     crate::ir::lowered::tests::check_inherited_method_misses(|resolution, expr| {
         scalar(
             expr,
-            &HashMap::from([("x".to_owned(), LirLocalId(0))]),
+            &[(crate::ir::typed_ast::LocalId(0), LirLocalId(0))]
+                .into_iter()
+                .collect(),
             &[],
             &Callables::new(resolution),
             &mut ScalarPlan::default(),

@@ -1,9 +1,8 @@
 //! Lexical inputs of cleanup regions. HIR has already disambiguated shadowed
-//! bindings. Each nested cleanup passes its free names to its immediate parent.
+//! bindings. Each nested cleanup passes its free binding IDs to its immediate parent.
 use super::*;
 use crate::ir::typed_ast::{HirNodeRef, HirSelectCaseKind};
 use crate::semantic::intrinsics::FreeBuiltin;
-use indexmap::IndexSet;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -16,71 +15,33 @@ std::thread_local! {
 
 #[derive(Default)]
 pub(super) struct DeferAccess {
-    pub names: Vec<Rc<str>>,
+    pub names: Vec<LocalId>,
     pub recovers: bool,
 }
 
 #[derive(Default)]
-struct Scope<'a> {
-    reads: HashSet<&'a str>,
-    callees: HashSet<FunctionId>,
-    bindings: HashSet<&'a str>,
-    forwarded: HashSet<usize>,
+struct Scope {
+    reads: HashSet<LocalId>,
+    bindings: HashSet<LocalId>,
+    forwarded: HashSet<LocalId>,
     recovers: bool,
 }
 
-impl<'a> Scope<'a> {
-    fn pattern(&mut self, pattern: &'a HirPattern) {
-        match pattern {
-            HirPattern::Binding { name, .. } | HirPattern::ClassDowncast { binding: name, .. } => {
-                self.bindings.insert(name);
-            }
-            HirPattern::EnumVariantTuple { bindings, .. } => {
-                self.bindings
-                    .extend(bindings.iter().map(|(name, _)| name.as_str()));
-            }
-            HirPattern::Wildcard
-            | HirPattern::LiteralBool(_)
-            | HirPattern::LiteralString(_)
-            | HirPattern::LiteralInt(_)
-            | HirPattern::EnumVariant { .. } => {}
-        }
+impl Scope {
+    fn pattern(&mut self, pattern: &HirPattern) {
+        self.bindings
+            .extend(pattern_bindings(pattern).into_iter().map(|(id, _)| id));
     }
 
-    fn finish(
-        mut self,
-        spellings: &mut IndexSet<Rc<str>>,
-        parent: Option<&mut Self>,
-    ) -> DeferAccess {
-        for binding in &self.bindings {
-            if let Some(id) = spellings.get_index_of(*binding) {
-                self.forwarded.remove(&id);
-            }
-        }
-        let mut read = |name: &str| {
-            if !self.bindings.contains(name) {
-                let id = spellings
-                    .get_index_of(name)
-                    .unwrap_or_else(|| spellings.insert_full(Rc::from(name)).0);
-                self.forwarded.insert(id);
-            }
-        };
-        for name in self.reads {
-            read(name);
-        }
-        for callee in self.callees {
-            read(&callee.name());
-        }
+    fn finish(mut self, parent: Option<&mut Self>) -> DeferAccess {
+        self.forwarded.extend(self.reads);
+        self.forwarded.retain(|id| !self.bindings.contains(id));
         if let Some(parent) = parent {
             parent.recovers |= self.recovers;
             parent.forwarded.extend(&self.forwarded);
         }
         DeferAccess {
-            names: self
-                .forwarded
-                .into_iter()
-                .map(|id| Rc::clone(&spellings[id]))
-                .collect(),
+            names: self.forwarded.into_iter().collect(),
             recovers: self.recovers,
         }
     }
@@ -89,6 +50,7 @@ impl<'a> Scope<'a> {
 pub(super) fn analyze(
     body: &HirDeferBody,
     nested: &mut HashMap<HirDeferId, DeferAccess>,
+    receiver: Option<LocalId>,
 ) -> DeferAccess {
     enum Work<'a> {
         Visit(HirNodeRef<'a>),
@@ -101,9 +63,6 @@ pub(super) fn analyze(
             .map(|s| Work::Visit(HirNodeRef::Stmt(s)))
             .collect(),
     };
-    // Intern only free names, within this cleanup tree. Forwarding across a
-    // lexical boundary hashes an index; the retained summaries share the text.
-    let mut spellings = IndexSet::new();
     let mut parents = Vec::new();
     let mut scope = Scope::default();
     while let Some(work) = pending.pop() {
@@ -112,7 +71,7 @@ pub(super) fn analyze(
             Work::Finish(id) => {
                 let child =
                     std::mem::replace(&mut scope, parents.pop().expect("nested defer scope"));
-                nested.insert(id, child.finish(&mut spellings, Some(&mut scope)));
+                nested.insert(id, child.finish(Some(&mut scope)));
                 continue;
             }
         };
@@ -125,23 +84,21 @@ pub(super) fn analyze(
                     pending.push(Work::Finish(*id));
                 }
                 HirStmt::Let { name, .. } | HirStmt::For { name, .. } => {
-                    scope.bindings.insert(name);
+                    scope.bindings.insert(*name);
                 }
                 HirStmt::Lock {
                     binding,
                     additional,
                     ..
                 } => {
-                    scope.bindings.insert(binding);
-                    scope
-                        .bindings
-                        .extend(additional.iter().map(|t| t.binding.as_str()));
+                    scope.bindings.insert(*binding);
+                    scope.bindings.extend(additional.iter().map(|t| t.binding));
                 }
                 HirStmt::Assign { name, .. } => {
-                    scope.reads.insert(name);
+                    scope.reads.insert(*name);
                 }
                 HirStmt::SuperInit { .. } => {
-                    scope.reads.insert("self");
+                    scope.reads.extend(receiver);
                 }
                 HirStmt::If {
                     cond,
@@ -190,21 +147,22 @@ pub(super) fn analyze(
                         continue;
                     }
                 }
+                HirExprKind::Storage(_) => panic!("CFG storage in source defer analysis"),
                 HirExprKind::Var(name) => {
-                    scope.reads.insert(name);
+                    scope.reads.insert(*name);
                 }
                 HirExprKind::Call {
                     callee, binding, ..
                 } => {
-                    if binding.is_local() {
-                        scope.callees.insert(*callee);
+                    if let HirCallBinding::Local { local, .. } = binding {
+                        scope.reads.insert(*local);
                     } else if callee.builtin() == Some(FreeBuiltin::Recover) {
                         scope.recovers = true;
                     }
                 }
                 HirExprKind::Lambda { captures, .. } => {
                     for capture in captures {
-                        scope.reads.insert(&capture.source);
+                        scope.reads.insert(capture.source);
                     }
                     continue; // The lifted callable owns the body.
                 }
@@ -223,7 +181,7 @@ pub(super) fn analyze(
                         if let HirSelectCaseKind::Recv { binding, .. }
                         | HirSelectCaseKind::Join { binding, .. } = &case.kind
                         {
-                            scope.bindings.insert(binding);
+                            scope.bindings.extend(binding);
                         }
                     }
                 }
@@ -233,5 +191,5 @@ pub(super) fn analyze(
         }
         pending.extend(node.children().into_iter().map(Work::Visit));
     }
-    scope.finish(&mut spellings, None)
+    scope.finish(None)
 }

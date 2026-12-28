@@ -33,7 +33,7 @@ struct Function {
     name: String,
     positions: Vec<Span>,
     position_ids: HashMap<(usize, usize), u32>,
-    labels: HashMap<String, HashMap<Option<Span>, ValueLabel>>,
+    labels: crate::ir::typed_ast::LocalMap<ValueLabel>,
     variables: Vec<Variable>,
     rows: Vec<(u32, u32)>,
     source_ranges: Vec<(u32, u32, Span)>,
@@ -102,37 +102,27 @@ impl DebugInfo {
             }),
             ..Default::default()
         });
-        // Cleanup regions all use the same `$defer` function spelling. Their
-        // local IDs are region-relative, so neither is a variable identity.
-        // Captures share the original declaration; distinct declarations with
-        // the same spelling stay separate, including replayed cleanup bodies.
         for local in lir.locals.iter().filter(|local| local.is_debug_binding()) {
-            let labels = function.labels.entry(local.name.clone()).or_default();
-            labels.entry(local.source_span).or_insert_with(|| {
-                let label = ValueLabel::from_u32(function.variables.len() as u32);
-                function.variables.push(Variable {
-                    // `$` is reserved for the HIR uniquing suffix (ir/lower.rs).
-                    name: local
-                        .name
-                        .split('$')
-                        .next()
-                        .expect("prepared native debug metadata")
-                        .into(),
-                    scope: local.source_scope,
-                    storage: None,
-                    home_slot: None,
-                    address: None,
-                    ty: type_name(&local.ty),
-                    parameter: local.parameter,
-                    line: local.source_span.map_or(0, |span| span.line),
-                    size: super::type_helpers::clif_type(
-                        cranelift_codegen::ir::types::I64,
-                        &local.ty,
-                    )
+            let Some(binding) = local.source_binding else {
+                continue;
+            };
+            if function.labels.contains_key(&binding) {
+                continue;
+            }
+            let label = ValueLabel::from_u32(function.variables.len() as u32);
+            function.variables.push(Variable {
+                name: local.name.clone(),
+                scope: local.source_scope,
+                storage: None,
+                home_slot: None,
+                address: None,
+                ty: type_name(&local.ty),
+                parameter: local.parameter,
+                line: local.source_span.map_or(0, |span| span.line),
+                size: super::type_helpers::clif_type(cranelift_codegen::ir::types::I64, &local.ty)
                     .bytes() as u64,
-                });
-                label
             });
+            function.labels.insert(binding, label);
         }
     }
 
@@ -307,8 +297,7 @@ impl DebugInfo {
             .get(id(name) as usize)?
             .as_ref()?
             .labels
-            .get(&local.name)?
-            .get(&local.source_span)
+            .get(&local.source_binding?)
             .copied()
     }
 
@@ -986,6 +975,8 @@ mod tests {
         use crate::semantic::ids::SemanticType;
         let mut first = LirFunction::empty_artifact_region();
         first.locals.push(LirLocal {
+            capture_source: None,
+            source_binding: Some(crate::ir::typed_ast::LocalId(0)),
             storage_kind: LirStorageKind::Value,
             id: LirLocalId(0),
             name: "x".into(),
@@ -996,7 +987,9 @@ mod tests {
             parameter: false,
         });
         let mut second = first.clone();
-        second.locals[0].source_span = Some(Span::new(3, 4, 2, 1));
+        second.locals[0].source_binding = Some(crate::ir::typed_ast::LocalId(1));
+        // Equal diagnostic spans and names still identify distinct source bindings.
+        second.locals[0].source_span = first.locals[0].source_span;
         second.locals[0].ty = SemanticType::F64;
         let native = UserFuncName::user(0, 1);
         let mut debug = DebugInfo::default();
@@ -1148,6 +1141,8 @@ mod tests {
             let mut lir = LirFunction::empty_artifact_region();
             for index in 0..n {
                 lir.locals.push(LirLocal {
+                    capture_source: None,
+                    source_binding: Some(crate::ir::typed_ast::LocalId(index as u32)),
                     storage_kind: crate::ir::lowered::LirStorageKind::Value,
                     id: crate::ir::lowered::LirLocalId(index as u32),
                     name: format!("v{index}"),

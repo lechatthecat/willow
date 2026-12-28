@@ -18,7 +18,7 @@ pub(super) fn supported_lir_pattern<'n>(
     pattern: &'n crate::ir::lowered::LirPattern,
     scrutinee_ty: &Type,
     ctx: &LirTypeCtx<'_>,
-    names: &mut HashMap<&'n str, Cow<'n, Type>>,
+    names: &mut HashMap<crate::ir::lowered::LirLocalId, Cow<'n, Type>>,
 ) -> bool {
     // The variant lookup every enum pattern needs: the scrutinee must BE this
     // enum (a pattern naming another enum is a checker bug, not something to
@@ -44,7 +44,7 @@ pub(super) fn supported_lir_pattern<'n>(
             if !ctx.same_repr(ty, scrutinee_ty) || !ctx.supported_type(ty) {
                 return false;
             }
-            names.insert(name.as_str(), Cow::Borrowed(ty));
+            names.insert(*name, Cow::Borrowed(ty));
             true
         }
         crate::ir::lowered::LirPattern::LiteralBool(_) => *scrutinee_ty == Type::Bool,
@@ -81,7 +81,9 @@ pub(super) fn supported_lir_pattern<'n>(
                 && bindings.iter().all(|(_, ty)| matches!(ty, Type::Void))
             {
                 for (name, ty) in bindings {
-                    names.insert(name.as_str(), Cow::Borrowed(ty));
+                    if let Some(name) = name {
+                        names.insert(*name, Cow::Borrowed(ty));
+                    }
                 }
                 return true;
             }
@@ -95,7 +97,9 @@ pub(super) fn supported_lir_pattern<'n>(
                 if !ctx.same_repr(ty, slot) || !ctx.supported_type(ty) {
                     return false;
                 }
-                names.insert(name.as_str(), Cow::Borrowed(ty));
+                if let Some(name) = name {
+                    names.insert(*name, Cow::Borrowed(ty));
+                }
             }
             true
         }
@@ -122,7 +126,9 @@ pub(super) fn supported_lir_pattern<'n>(
             {
                 return false;
             }
-            names.insert(binding.as_str(), Cow::Borrowed(binding_ty));
+            if let Some(binding) = binding {
+                names.insert(*binding, Cow::Borrowed(binding_ty));
+            }
             true
         }
     }

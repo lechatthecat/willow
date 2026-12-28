@@ -22,7 +22,7 @@ use crate::ir::lowered::{
 use crate::ir::typed_ast::{HirExpr, HirExprKind, HirPattern};
 use crate::parser::ast::BinOp;
 use crate::semantic::ids::SemanticType as Type;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 struct Reduction {
     block: BlockId,
@@ -32,7 +32,10 @@ struct Reduction {
     addend: LirOperand,
 }
 
-fn operand(expr: &HirExpr, names: &HashMap<String, LirLocalId>) -> Option<LirOperand> {
+fn operand(
+    expr: &HirExpr,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
+) -> Option<LirOperand> {
     LirOperand::from_flat_expr(expr, |name| names.get(name).copied())
         .filter(LirOperand::is_plain_value)
 }
@@ -54,7 +57,7 @@ fn pattern_is_read_only(pattern: &HirPattern) -> bool {
 fn candidate(
     f: &SourceFunction,
     checks: OverflowChecks,
-    names: &HashMap<String, LirLocalId>,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
 ) -> Option<Reduction> {
     let mut site = None;
     let mut enum_binding = false;
@@ -189,7 +192,7 @@ fn return_addend(
     block: BlockId,
     at: usize,
     result: LirLocalId,
-    names: &HashMap<String, LirLocalId>,
+    names: &crate::ir::typed_ast::LocalMap<LirLocalId>,
 ) -> Option<LirOperand> {
     let mut current = block;
     let mut start = at + 1;
@@ -257,18 +260,12 @@ fn return_addend(
     }
 }
 
-fn new_local(
-    f: &mut SourceFunction,
-    names: &mut HashSet<String>,
-    ty: Type,
-    span: Span,
-) -> LirLocalId {
+fn new_local(f: &mut SourceFunction, ty: Type, span: Span) -> LirLocalId {
     let id = LirLocalId(f.locals.len() as u32);
-    let mut name = format!("__lir_reduce_{}", id.0);
-    while !names.insert(name.clone()) {
-        name.push('_');
-    }
+    let name = format!("lir_reduce_{}", id.0);
     f.locals.push(LirLocal {
+        capture_source: None,
+        source_binding: None,
         source_scope: None,
         id,
         name,
@@ -304,7 +301,11 @@ pub(crate) fn reduce_enum_recursion(f: &mut SourceFunction, checks: OverflowChec
         return;
     }
 
-    let names: HashMap<_, _> = f.locals.iter().map(|l| (l.name.clone(), l.id)).collect();
+    let names: crate::ir::typed_ast::LocalMap<_> = f
+        .locals
+        .iter()
+        .filter_map(|l| l.source_binding.map(|binding| (binding, l.id)))
+        .collect();
     let Some(plan) = candidate(f, checks, &names) else {
         return;
     };
@@ -316,8 +317,7 @@ pub(crate) fn reduce_enum_recursion(f: &mut SourceFunction, checks: OverflowChec
     else {
         return;
     };
-    let mut used_names = names.keys().cloned().collect();
-    let acc = new_local(f, &mut used_names, Type::I64, plan.span);
+    let acc = new_local(f, Type::I64, plan.span);
     let header = BlockId(f.blocks.len());
     let mut step = vec![compute(
         acc,
@@ -335,12 +335,7 @@ pub(crate) fn reduce_enum_recursion(f: &mut SourceFunction, checks: OverflowChec
     let mut copies = Vec::new();
     for (arg, param) in plan.args.into_iter().zip(&params) {
         if needs_copies {
-            let id = new_local(
-                f,
-                &mut used_names,
-                f.locals[param.0 as usize].ty.clone(),
-                plan.span,
-            );
+            let id = new_local(f, f.locals[param.0 as usize].ty.clone(), plan.span);
             step.push(compute(id, LirRvalue::Use(arg), plan.span));
             copies.push(LirOperand::Local(id));
         } else {
@@ -372,14 +367,14 @@ pub(crate) fn reduce_enum_recursion(f: &mut SourceFunction, checks: OverflowChec
         let value = value.as_ref().map_or(LirOperand::Int(0), |value| {
             operand(value, &names).expect("validated return")
         });
-        let result = new_local(f, &mut used_names, Type::I64, plan.span);
+        let result = new_local(f, Type::I64, plan.span);
         f.blocks[index].instrs.push(compute(
             result,
             add(LirOperand::Local(acc), value),
             plan.span,
         ));
         f.blocks[index].terminator = SourceTerminator::Return(Some(HirExpr {
-            kind: HirExprKind::Var(f.locals[result.0 as usize].name.clone()),
+            kind: HirExprKind::Storage(result),
             ty: Type::I64,
             span: plan.span,
         }));

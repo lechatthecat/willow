@@ -977,8 +977,9 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                         bindings.len(),
                         "a `match` arm's bindings must line up with the locals lowering declared"
                     );
-                    for ((_, _, val), local) in bound.into_iter().zip(bindings) {
-                        self.store_lir_local(function, *local, val);
+                    for ((binding, _, val), local) in bound.into_iter().zip(bindings) {
+                        assert_eq!(binding, *local, "pattern storage identity");
+                        self.store_lir_local(function, binding, val);
                     }
                 }
                 LirInst::SelectInit { .. }

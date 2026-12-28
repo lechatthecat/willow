@@ -190,7 +190,7 @@ fn deep_expression_cfg_lowering_uses_a_one_megabyte_stack() {
             }
             let hir = Default::default();
             let resolution = LoweringDeclarations::new(&hir);
-            let mut builder = Builder::new(&[], &resolution);
+            let mut builder = Builder::new(&[], Default::default(), &resolution);
             let lowered = builder
                 .lower_nested_cfg(&expr)
                 .expect("nested control flow");
@@ -280,7 +280,7 @@ fn deep_hir_join_collection_uses_a_one_megabyte_stack() {
             let mut expr = HirExpr {
                 kind: HirExprKind::MethodCall {
                     object: Box::new(HirExpr {
-                        kind: HirExprKind::Var("task".into()),
+                        kind: HirExprKind::Var(LocalId(0)),
                         ty: B::Task.apply(vec![Type::I64]),
                         span,
                     }),
@@ -1221,13 +1221,13 @@ fn sparse_cleanup_captures_preserve_ordered_parent_ids() {
         // only references three. This checks post-lowering filtering independently
         // of which inputs the lexical analysis requests.
         let resolution = LoweringDeclarations::new(&hir.resolution);
-        let mut builder = Builder::new(&f.params, &resolution);
+        let mut builder = Builder::new(&f.params, std::rc::Rc::new(f.locals.clone()), &resolution);
         builder.lower_stmts(declarations);
         let inputs: Vec<_> = (0..width)
-            .map(|i| builder.local_by_name[&format!("v{i}")])
+            .map(|i| builder.local_by_name.resolve(&LocalId((2 * i + 1) as u32)))
             .collect();
         CAPTURE_DISCOVERY_VISITS.set(0);
-        let site = builder.lower_defer_region(stmts, false, &inputs, None);
+        let site = builder.lower_defer_region(stmts, false, &inputs, None, false);
         assert!(CAPTURE_DISCOVERY_VISITS.get() > 0);
         let imports: Vec<_> = site
             .function
@@ -1325,17 +1325,13 @@ fn nested_cleanup_summaries_share_identifier_bytes() {
                     panic!("expected outer defer")
                 };
                 let mut sites = HashMap::new();
-                let root = defer_captures::analyze(body, &mut sites);
+                let root = defer_captures::analyze(body, &mut sites, probe.locals.receiver);
                 assert_eq!(sites.len() + 1, depth);
-                let mut allocations = HashMap::new();
                 for access in sites.values().chain(std::iter::once(&root)) {
-                    assert_eq!(access.names.len(), 1);
-                    for spelling in &access.names {
-                        assert_eq!(&**spelling, name);
-                        allocations.insert(spelling.as_ptr(), spelling.len());
-                    }
+                    assert_eq!(access.names, [LocalId(1)]);
+                    assert_eq!(probe.locals.name(access.names[0]), name);
+                    assert_eq!(std::mem::size_of_val(&access.names[0]), 4);
                 }
-                assert_eq!(allocations.values().sum::<usize>(), bytes);
                 let program = lower_source_program(&hir);
                 let mut parent = func(&program, "probe");
                 for level in 0..depth {
@@ -1688,8 +1684,8 @@ fn l10_range_for_desugar() {
             _ => None,
         })
         .collect();
-    assert!(names.contains(&"__for0_i$"), "{names:?}");
-    assert!(names.contains(&"__for0_end$"), "{names:?}");
+    assert!(names.contains(&"for0_i"), "{names:?}");
+    assert!(names.contains(&"__for0_end"), "{names:?}");
 }
 
 // 11. the range-for body rebinds the loop variable and increments
@@ -1707,10 +1703,9 @@ fn l11_range_for_body_binding_and_increment() {
         panic!("header must branch");
     };
     let body = &f.blocks[body.0];
-    assert!(matches!(
-        &body.instrs[0],
-        SourceInst::Let { name, .. } if name == "i"
-    ));
+    assert!(body.instrs.iter().any(|inst| matches!(
+        inst, SourceInst::Assign { local, name, .. } if name == "i" && f.locals[local.0 as usize].source_binding.is_some()
+    )));
     // The increment lives in a dedicated block (the `continue` target,
     // string-content comparison): body jumps to it, and it assigns the induction var.
     let SourceTerminator::Jump(inc) = body.terminator else {
@@ -1719,7 +1714,7 @@ fn l11_range_for_body_binding_and_increment() {
     let inc = &f.blocks[inc.0];
     assert!(matches!(
         inc.instrs.last(),
-        Some(SourceInst::Assign { name, .. }) if name == "__for0_i$"
+        Some(SourceInst::Assign { name, .. }) if name == "for0_i"
     ));
     assert!(matches!(inc.terminator, SourceTerminator::Jump(h) if h == header));
 }
@@ -1739,10 +1734,10 @@ fn l12_array_for_desugar() {
             _ => None,
         })
         .collect();
-    assert!(names.contains(&"__for0_arr$"), "{names:?}");
-    assert!(names.contains(&"__for0_i$"), "{names:?}");
+    assert!(names.contains(&"__for0_arr"), "{names:?}");
+    assert!(names.contains(&"for0_i"), "{names:?}");
     // The length is NOT hoisted into a `let`.
-    assert!(!names.contains(&"__for0_len$"), "{names:?}");
+    assert!(!names.contains(&"__for0_len"), "{names:?}");
     let SourceTerminator::Jump(header) = f.blocks[0].terminator else {
         unreachable!()
     };
@@ -1755,7 +1750,7 @@ fn l12_array_for_desugar() {
         panic!("header must branch");
     };
     // The bound is a fresh `__for0_arr.len()` call in the header itself.
-    let HirExprKind::Var(condition) = &cond.kind else {
+    let HirExprKind::Storage(condition) = &cond.kind else {
         panic!("header condition must be a flat value");
     };
     let header_instructions = &f.blocks[header.0].instrs;
@@ -1763,22 +1758,22 @@ fn l12_array_for_desugar() {
             SourceInst::Compute { value: LirRvalue::IntrinsicCall { method, .. }, .. } if method.as_str() == "__abi_len")));
     assert!(header_instructions.iter().any(|inst| matches!(inst,
             SourceInst::Compute { local, value: LirRvalue::Binary { op: crate::parser::ast::BinOp::Lt, .. }, .. }
-                if f.locals[local.0 as usize].name == *condition)));
+                if local == condition)));
     // v = __for0_arr[__for0_i], typed with the element type.
     let (name, value) = f.blocks[body.0]
         .instrs
         .iter()
         .find_map(|inst| match inst {
-            SourceInst::Let { name, value, .. } if name == "v" => Some((name, value)),
+            SourceInst::Assign { name, value, .. } if name == "v" => Some((name, value)),
             _ => None,
         })
         .expect("body binds the loop variable");
     assert_eq!(name, "v");
-    let HirExprKind::Var(index_result) = &value.kind else {
+    let HirExprKind::Storage(index_result) = &value.kind else {
         panic!("index must be a flat value");
     };
     assert!(f.blocks[body.0].instrs.iter().any(|inst| matches!(inst,
-            SourceInst::Compute { local, value: LirRvalue::Index { .. }, .. } if f.locals[local.0 as usize].name == *index_result)));
+            SourceInst::Compute { local, value: LirRvalue::Index { .. }, .. } if local == index_result)));
     assert_eq!(value.ty, Type::I64);
 }
 
@@ -1796,8 +1791,8 @@ fn l13_nested_for_unique_induction_vars() {
             _ => None,
         })
         .collect();
-    assert!(all_lets.iter().any(|n| n == "__for0_i$"), "{all_lets:?}");
-    assert!(all_lets.iter().any(|n| n == "__for1_i$"), "{all_lets:?}");
+    assert!(all_lets.iter().any(|n| n == "for0_i"), "{all_lets:?}");
+    assert!(all_lets.iter().any(|n| n == "for1_i"), "{all_lets:?}");
 }
 
 // 14. a return inside an if leaves both paths terminated
@@ -2142,8 +2137,8 @@ fn f() -> i64 {
         .find_map(|inst| match inst {
             SourceInst::Let {
                 local, name, value, ..
-            } if name.starts_with("__async_return_")
-                && matches!(value.kind, HirExprKind::Var(_)) =>
+            } if name.starts_with("async_return_")
+                && matches!(value.kind, HirExprKind::Storage(_)) =>
             {
                 Some((*local, name.as_str()))
             }
@@ -2153,9 +2148,9 @@ fn f() -> i64 {
     assert!(matches!(
         &block.terminator,
         SourceTerminator::Return(Some(HirExpr {
-            kind: HirExprKind::Var(name),
+            kind: HirExprKind::Storage(id),
             ..
-        })) if name == return_name
+        })) if *id == return_local
     ));
     assert_eq!(f.locals[return_local.0 as usize].name, return_name);
 }
@@ -2256,7 +2251,7 @@ fn f(which: i64) -> i64 {
     assert_eq!(tests[0], tests[1]);
     let scrutinee = f.locals[tests[0].0 as usize].clone();
     assert!(scrutinee.synthetic);
-    assert!(scrutinee.name.starts_with("__async_match_scrutinee_"));
+    assert!(scrutinee.name.starts_with("async_match_scrutinee_"));
 }
 
 /// A catch-all arm cannot fail, so it is entered by a jump with no test at

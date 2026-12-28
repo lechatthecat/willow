@@ -231,6 +231,8 @@ fn continuation_slot(function: &mut LirFunction, result: Type) -> LirLocalId {
 fn scratch(function: &mut LirFunction, ty: Type) -> LirLocalId {
     let id = LirLocalId(function.locals.len().try_into().expect("local count"));
     function.locals.push(LirLocal {
+        capture_source: None,
+        source_binding: None,
         source_scope: None,
         id,
         name: format!("$continuation.{}", id.0),

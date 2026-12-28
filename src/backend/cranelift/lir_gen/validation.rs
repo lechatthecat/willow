@@ -23,7 +23,8 @@ pub(super) fn may_allocate(e: &HirExpr) -> bool {
             HirExprKind::Int(_)
             | HirExprKind::Float(_)
             | HirExprKind::Bool(_)
-            | HirExprKind::Var(_) => {}
+            | HirExprKind::Var(_)
+            | HirExprKind::Storage(_) => {}
             HirExprKind::ReferenceArg { place } => pending.push(place),
             // Every function value is a managed object: a captured
             // environment allocates, and a captureless value may materialize
@@ -61,9 +62,8 @@ pub(super) fn may_allocate(e: &HirExpr) -> bool {
 
 /// Conservative eligibility: every type, instruction, and expression must be in
 /// the supported subset, every callee must be a known symbol, every variable
-/// must be a parameter or a `let` of this function, and binding names must be
-/// unique across it (LIR flattens block scopes, so shadowing across sibling
-/// scopes — or over a parameter — would alias one variable).
+/// must address a declared storage slot, and local IDs must form a dense arena.
+/// Duplicate diagnostic names are valid and never alias storage.
 ///
 /// This is [`lir_rejection_reason`] with the reason discarded, so the decision
 /// and the message it reports can never disagree. Codegen calls the reason form
@@ -159,14 +159,18 @@ pub(in crate::backend::cranelift) fn lir_rejection_reason(
             ));
         }
     }
-    // Lowered locals must have unique physical names and valid owner storage.
-    let mut physical_names = HashSet::new();
-    for local in &f.locals {
-        if !physical_names.insert(local.name.as_str()) {
-            return Some(format!(
-                "LIR local `{}` reuses an existing lowered name",
-                local.name
-            ));
+    for parameter in &f.params {
+        if !f
+            .locals
+            .get(parameter.local.0 as usize)
+            .is_some_and(|local| local.parameter && local.ty == parameter.ty)
+        {
+            return Some("parameter has incompatible LIR storage identity".into());
+        }
+    }
+    for (index, local) in f.locals.iter().enumerate() {
+        if local.id.0 as usize != index {
+            return Some("LIR locals must have dense storage identities".into());
         }
         if local.is_gc_owner() && (!local.synthetic || local.parameter || local.ty != Type::Void) {
             return Some(
@@ -517,7 +521,7 @@ fn instruction_rejection_reason(
             if !f
                 .locals
                 .get(local.0 as usize)
-                .is_some_and(|slot| slot.name == *name && slot.ty == *ty && !slot.is_gc_owner())
+                .is_some_and(|slot| slot.ty == *ty && !slot.is_gc_owner())
                 || !value
                     .ty(&f.locals)
                     .is_some_and(|source| ctx.storable(ty, &source))
@@ -532,8 +536,7 @@ fn instruction_rejection_reason(
             local, name, value, ..
         } => {
             if !f.locals.get(local.0 as usize).is_some_and(|slot| {
-                slot.name == *name
-                    && !slot.is_gc_owner()
+                !slot.is_gc_owner()
                     && value
                         .ty(&f.locals)
                         .is_some_and(|source| ctx.storable(&slot.ty, &source))

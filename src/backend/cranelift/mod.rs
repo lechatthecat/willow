@@ -1,5 +1,6 @@
+mod local_storage;
 use crate::id_collections::{IdMap, IdSet};
-use crate::ir::ir_variants;
+use crate::ir::lowered::LirLocalId;
 use crate::parser::ast::ExprKind;
 use crate::qualified_name::QualifiedName;
 use crate::semantic::ids::is_self_type_name;
@@ -12,6 +13,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::ObjectBuilder;
+use local_storage::LocalStorage;
 #[cfg(test)]
 use willow_abi::runtime_symbols::names as rt;
 mod cleanup_stack;
@@ -1291,8 +1293,8 @@ pub(super) struct DeferEntry {
     action: std::rc::Rc<DeferredAction>,
     flag_offset: Option<i32>,
     sync_flag_slot: Option<cranelift_codegen::ir::StackSlot>,
-    bindings: std::rc::Rc<Vec<(String, VarStorage)>>,
-    vars_at_registration: std::rc::Rc<im::HashMap<String, VarStorage>>,
+    bindings: std::rc::Rc<Vec<(LirLocalId, VarStorage)>>,
+    vars_at_registration: std::rc::Rc<LocalStorage>,
     /// The deferred body contains a direct call to the compiler-known
     /// `recover()` builtin. Calls hidden behind another function/lambda do not
     /// grant recovery capability.
@@ -1373,7 +1375,7 @@ pub(super) struct PanicScope {
     resume: cranelift_codegen::ir::Block,
     root_depth_at_entry: RootDepth,
     defer_depth: usize,
-    vars_before: std::rc::Rc<im::HashMap<String, VarStorage>>,
+    vars_before: std::rc::Rc<LocalStorage>,
     /// Native-stack root depth at cooperative scope entry. `None` for an
     /// ordinary synchronous function.
     coop_root_depth_at_entry: Option<usize>,
@@ -1453,7 +1455,7 @@ pub(super) struct AsyncLockSite {
 pub(super) struct AsyncDeferSite {
     action: std::rc::Rc<DeferredAction>,
     flag_offset: i32,
-    bindings: std::rc::Rc<Vec<(String, VarStorage)>>,
+    bindings: std::rc::Rc<Vec<(LirLocalId, VarStorage)>>,
     recovery_capable: bool,
     /// Position in the function's cleanup sequence, shared with
     /// [`AsyncLockSite::order`] so the cancel entry can interleave the two
@@ -1719,8 +1721,8 @@ struct FunctionLocals<'a> {
     /// When compiling `fn main() -> Result<void, E>`: the error payload type `E`.
     /// Each return inspects the Result and exits accordingly.
     main_result_err_ty: Option<Type>,
-    // Cleanup snapshots share unchanged bindings; replay only copies HAMT paths.
-    vars: im::HashMap<String, VarStorage>,
+    // Cleanup snapshots share unchanged slots; writes copy radix-vector paths.
+    vars: LocalStorage,
     current_class: Option<&'a str>,
     is_async: bool,
     terminated: bool,
@@ -1728,7 +1730,7 @@ struct FunctionLocals<'a> {
     /// argument. They are bound to a stack slot at their declaration instead of
     /// to an SSA variable, so the slot exists on every path and is written
     /// exactly where the binding says.
-    address_taken: HashSet<String>,
+    address_taken: HashSet<LirLocalId>,
 }
 
 #[derive(Default)]
@@ -2022,17 +2024,20 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     /// Bind a by-value parameter as a plain SSA variable. GC-managed values
     /// bound this way are NOT rooted; only a body that can never reach a
     /// safepoint may bind them so.
-    fn bind_unrooted_param(&mut self, name: &str, ty: &Type, val: cranelift_codegen::ir::Value) {
+    fn bind_unrooted_param(
+        &mut self,
+        name: &LirLocalId,
+        ty: &Type,
+        val: cranelift_codegen::ir::Value,
+    ) {
         let var = self.builder.declare_var(self.clif_type(ty));
         self.builder.def_var(var, val);
-        self.locals
-            .vars
-            .insert(name.to_string(), VarStorage::Value { var });
+        self.locals.vars.insert(*name, VarStorage::Value { var });
     }
 
     fn bind_param(
         &mut self,
-        name: &str,
+        name: &LirLocalId,
         ty: &Type,
         mode: &ParamMode,
         val: cranelift_codegen::ir::Value,
@@ -2049,7 +2054,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 self.stack_store(val, slot);
                 self.emit_push_root_slot(slot);
                 self.locals.vars.insert(
-                    name.to_string(),
+                    *name,
                     VarStorage::Stack {
                         slot,
                         ty: ty.clone(),
@@ -2061,7 +2066,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 // address that exists from entry rather than one conjured at
                 // whichever `&` the control flow happens to reach first.
                 let storage = self.create_local_stack_slot(ty, val);
-                self.locals.vars.insert(name.to_string(), storage);
+                self.locals.vars.insert(*name, storage);
             }
             ParamMode::Value => self.bind_unrooted_param(name, ty, val),
             ParamMode::Reference { .. } => {
@@ -2069,7 +2074,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 let var = self.builder.declare_var(ptr_ty);
                 self.builder.def_var(var, val);
                 self.locals.vars.insert(
-                    name.to_string(),
+                    *name,
                     VarStorage::ReferencePtr {
                         var,
                         ty: ty.clone(),
@@ -2084,7 +2089,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     /// reads/writes go through the heap frame, which survives `await`.
     fn bind_param_framed(
         &mut self,
-        name: &str,
+        name: &LirLocalId,
         ty: &Type,
         val: cranelift_codegen::ir::Value,
         offset: i32,
@@ -2095,7 +2100,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             .expect("bind_param_framed requires an allocated async frame");
         self.emit_gc_heap_store(base, offset, val, ty, GcStoreDestination::AsyncFrameSlot);
         self.locals.vars.insert(
-            name.to_string(),
+            *name,
             VarStorage::Frame {
                 offset,
                 ty: ty.clone(),
@@ -2697,33 +2702,47 @@ mod tests;
 /// cleanup regions because their captures may take an outer binding's address.
 pub(super) fn lir_address_taken_locals(
     function: &crate::ir::lowered::LirFunction,
-) -> HashSet<String> {
+) -> HashSet<LirLocalId> {
     use crate::ir::lowered::LirInst;
-    let mut names = HashSet::new();
-    let mut pending = vec![function];
-    while let Some(function) = pending.pop() {
-        for block in &function.blocks {
-            for instruction in &block.instrs {
-                match instruction {
-                    LirInst::Compute { value, .. } => {
-                        for operand in value.operands() {
-                            if let Some(local) = operand.borrowed_local() {
-                                names.insert(function.locals[local.0 as usize].name.clone());
-                            }
+    let mut taken = HashSet::new();
+    let mut pending = vec![(
+        function,
+        function
+            .locals
+            .iter()
+            .map(|local| Some(local.id))
+            .collect::<Vec<_>>(),
+    )];
+    while let Some((function, to_root)) = pending.pop() {
+        for instruction in function.blocks.iter().flat_map(|block| &block.instrs) {
+            match instruction {
+                LirInst::Compute { value, .. } => {
+                    for operand in value.operands() {
+                        if let Some(local) = operand.borrowed_local()
+                            && let Some(root) = to_root[local.0 as usize]
+                        {
+                            taken.insert(root);
                         }
                     }
-                    LirInst::Defer { body, .. } => pending.push(&body.function),
-                    ir_variants!(
-                        LirInst;
-                        Let, Assign, EnterDeferScope, LeaveDeferScope, FlushDefers, RestoreCallPreparation,
-                        ClearScopeRoots, SelectInit, SelectProbe, SelectPick, SelectUnregister,
-                        SelectCommit, ReleaseLock, MatchTest, MatchBind, Unsupported
-                    ) => {}
                 }
+                LirInst::Defer { body, .. } => {
+                    let child = body
+                        .function
+                        .locals
+                        .iter()
+                        .map(|local| {
+                            local
+                                .capture_source
+                                .and_then(|parent| to_root[parent.0 as usize])
+                        })
+                        .collect();
+                    pending.push((&body.function, child));
+                }
+                _ => {}
             }
         }
     }
-    names
+    taken
 }
 
 #[cfg(test)]
