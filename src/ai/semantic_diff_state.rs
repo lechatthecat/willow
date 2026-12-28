@@ -431,8 +431,18 @@ impl Capture {
         let extra = next.reference_edges(patch, &mut owners);
         graph_edges += next.update_function_facts(patch, extra, removed_functions.len())?;
         next.graph_edges = graph_edges;
+        for id in removed_functions
+            .iter()
+            .chain(patch.functions.iter().map(|f| &f.id))
+        {
+            next.io_direct.remove(id);
+        }
+        for (id, operations) in &patch.semantic.io_operations {
+            next.io_direct.insert(id.clone(), operations.clone());
+        }
         next.retained.replace_leaves(patch, &mut next.causes);
         next.graph_edges += next.merge_shared_keys(&shared)?;
+        next.repair_io(&affected)?;
         (next.witness_updates, next.witness_edges, next.witness_queue) =
             next.retained.repair_causes(&affected, &mut next.causes);
         for id in removed_symbols.iter().chain(removed_functions) {
@@ -527,6 +537,8 @@ impl Capture {
                 }
                 self.baseline.callers.remove(key);
                 self.baseline.refresh_effect_fact_index(key)?;
+                self.io_facts.remove(key);
+                Node::remove(&mut self.io_index, &hash(key), key);
                 self.contracts.remove(key);
                 self.violations.remove(key);
                 Node::remove(&mut self.contract_index, &hash(key), key);
@@ -996,4 +1008,128 @@ fn function_owner_ranges(patch: &Snapshot) -> OwnerRanges<'_> {
         }
     }
     owners
+}
+
+impl Capture {
+    fn has_io(&self, id: &str) -> bool {
+        self.retained
+            .ids
+            .get(id)
+            .and_then(|key| self.baseline.facts.get(key))
+            .and_then(|fact| fact.effects.as_ref())
+            .is_some_and(|effects| {
+                (effects.may | effects.unknown) & RuntimeEffects::MAY_IO.bits() != 0
+            })
+    }
+    /// Clear the reverse closure before propagation, including cycles whose last
+    /// seed was removed. Only fixed-size category bits flow across call edges.
+    pub(super) fn repair_io(&mut self, affected: &BTreeSet<String>) -> Result<()> {
+        use super::super::super::io_effects;
+        self.io_edge_visits = 0;
+        let mut keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for id in affected {
+            if let Some(key) = self.retained.ids.get(id) {
+                keys.entry(key.clone()).or_default().push(id.clone());
+            }
+            let mut direct = self
+                .io_direct
+                .get(id)
+                .into_iter()
+                .flatten()
+                .fold(0, |bits, operation| {
+                    bits | io_effects::category_bit(&operation.category)
+                });
+            if let Some(function) = self.retained.functions.get(id) {
+                if function.unknown
+                    || (function.callees.is_empty()
+                        && direct == 0
+                        && function.runtime_effects & RuntimeEffects::MAY_IO.bits() != 0)
+                {
+                    direct |= io_effects::category_bit("other");
+                }
+                self.io_categories
+                    .insert(id.clone(), if self.has_io(id) { direct } else { 0 });
+            } else {
+                self.io_categories.remove(id);
+            }
+        }
+        let mut pending: VecDeque<_> = affected.iter().cloned().collect();
+        let mut queued = affected.clone();
+        while let Some(id) = pending.pop_front() {
+            queued.remove(&id);
+            let Some(function) = self.retained.functions.get(&id) else {
+                continue;
+            };
+            if !self.has_io(&id) {
+                continue;
+            }
+            let previous = self.io_categories.get(&id).copied().unwrap_or(0);
+            let mut bits = previous;
+            for callee in &function.callees {
+                self.io_edge_visits += 1;
+                bits |= self.io_categories.get(callee).copied().unwrap_or(0);
+            }
+            if bits != previous {
+                self.io_categories.insert(id.clone(), bits);
+                for caller in self.retained.reverse.get(&id).into_iter().flatten() {
+                    if affected.contains(caller) && queued.insert(caller.clone()) {
+                        pending.push_back(caller.clone());
+                    }
+                }
+            }
+        }
+        for (key, changed_members) in keys {
+            let members: Vec<_> = if let Some(members) = self.retained.shared.get(&key) {
+                members.iter().cloned().collect()
+            } else {
+                changed_members
+            };
+            let mut facts = BTreeSet::new();
+            for id in members {
+                if !self.has_io(&id) {
+                    continue;
+                }
+                let Some(function) = self.retained.functions.get(&id) else {
+                    continue;
+                };
+                facts.extend(io_effects::names(
+                    self.io_categories.get(&id).copied().unwrap_or(0),
+                ));
+                facts.extend(
+                    self.io_direct
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .map(io_effects::operation_name),
+                );
+                for callee in &function.callees {
+                    if let Some(callee_key) = self.retained.ids.get(callee)
+                        && self
+                            .baseline
+                            .facts
+                            .get(callee_key)
+                            .and_then(|f| f.effects.as_ref())
+                            .is_some_and(|e| {
+                                (e.may | e.unknown) & RuntimeEffects::MAY_IO.bits() != 0
+                            })
+                    {
+                        facts.insert(format!("io-callee:{callee_key}"));
+                    }
+                }
+            }
+            if facts.is_empty() {
+                self.io_facts.remove(&key);
+                Node::remove(&mut self.io_index, &hash(&key), &key);
+            } else {
+                Node::insert(
+                    &mut self.io_index,
+                    &hash(&key),
+                    &key,
+                    hash_serialized(&facts)?,
+                );
+                self.io_facts.insert(key, facts);
+            }
+        }
+        Ok(())
+    }
 }

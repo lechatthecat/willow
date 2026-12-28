@@ -263,6 +263,13 @@ pub(super) fn display_name(key: &str, function: &Function) -> Option<String> {
 }
 
 pub(super) fn human_name(name: &str, display_names: &DisplayNames) -> String {
+    // Resource strings are user data, not compiler-generated symbol spellings.
+    if name.starts_with("io-operation:") {
+        return name.to_owned();
+    }
+    if let Some(callee) = name.strip_prefix("io-callee:") {
+        return format!("io-callee:{}", human_name(callee, display_names));
+    }
     let lookup = |key| {
         display_names
             .0

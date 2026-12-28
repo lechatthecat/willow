@@ -236,6 +236,16 @@ impl CaptureExpressionContext<'_> {
                             )
                         })
                         .expect("resolved builtin effects");
+                    if let Some(operation) =
+                        io_effects::builtin(*target, builtin_aliases, e, runtime)
+                    {
+                        result
+                            .semantic
+                            .io_operations
+                            .entry(id)
+                            .or_default()
+                            .insert(operation);
+                    }
                     let normal = crate::semantic::intrinsics::builtin_contract_effects(
                         target,
                         builtin_aliases,

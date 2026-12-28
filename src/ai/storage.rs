@@ -203,6 +203,9 @@ impl Snapshot {
                 "invalid expression flow"
             );
         }
+        for owner in self.semantic.io_operations.keys() {
+            ensure!(ids.contains(owner), "invalid I/O operation owner");
+        }
         for (owner, calls) in &self.semantic.unresolved_calls {
             ensure!(ids.contains(owner), "invalid unresolved-call owner");
             for call in calls {

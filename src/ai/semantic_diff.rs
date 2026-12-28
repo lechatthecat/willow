@@ -501,6 +501,11 @@ impl From<SymbolKind> for NameKind {
 #[derive(Clone)]
 pub(crate) struct Capture {
     baseline: Baseline,
+    io_direct: im::OrdMap<String, BTreeSet<super::super::io_effects::IoOperation>>,
+    io_categories: im::OrdMap<String, u8>,
+    io_facts: im::OrdMap<String, BTreeSet<String>>,
+    io_index: Option<Node>,
+    io_edge_visits: usize,
     shapes: im::OrdMap<String, String>,
     kinds: im::OrdMap<String, NameKind>,
     display_names: im::OrdMap<String, String>,
@@ -803,7 +808,17 @@ impl Capture {
         let mut shapes = im::OrdMap::new();
         let mut lambda_owners = im::OrdMap::new();
         matching::update_shapes(&mut shapes, &mut lambda_owners, snapshot, &retained.ids)?;
-        Ok(Self {
+        let mut capture = Self {
+            io_direct: snapshot
+                .semantic
+                .io_operations
+                .iter()
+                .map(|(id, ops)| (id.clone(), ops.clone()))
+                .collect(),
+            io_categories: Default::default(),
+            io_facts: Default::default(),
+            io_index: None,
+            io_edge_visits: 0,
             shapes,
             kinds,
             display_names,
@@ -823,7 +838,9 @@ impl Capture {
             contracts,
             causes,
             ambiguous,
-        })
+        };
+        capture.repair_io(&affected)?;
+        Ok(capture)
     }
 }
 fn resolve_entry(options: &Options, inputs: &tree::Tree) -> Result<std::path::PathBuf> {
@@ -952,6 +969,7 @@ fn analyze(
             return Err(error);
         }
     };
+    revision.incremental_stats["report_io_edges_visited"] = json!(capture.io_edge_visits);
     revision.incremental_stats["report_facts_rebuilt"] = json!(capture.fact_updates);
     revision.incremental_stats["report_witness_owners_visited"] = json!(capture.witness_updates);
     revision.incremental_stats["report_witness_edges_visited"] = json!(capture.witness_edges);
@@ -973,6 +991,12 @@ fn comparison_keys(before: &Capture, after: &Capture, work: &mut Work) -> BTreeS
     Node::difference(
         before.contract_index.as_ref(),
         after.contract_index.as_ref(),
+        &mut keys,
+        work,
+    );
+    Node::difference(
+        before.io_index.as_ref(),
+        after.io_index.as_ref(),
         &mut keys,
         work,
     );
@@ -1155,6 +1179,62 @@ impl ReportSummary {
     }
 }
 
+impl EffectDifference {
+    fn with_runtime(self, base: u8, target: u8) -> Self {
+        Self {
+            added: effect_names(target & !base)
+                .into_iter()
+                .chain(self.added)
+                .collect(),
+            removed: effect_names(base & !target)
+                .into_iter()
+                .chain(self.removed)
+                .collect(),
+            base: effect_names(base).into_iter().chain(self.base).collect(),
+            target: effect_names(target)
+                .into_iter()
+                .chain(self.target)
+                .collect(),
+        }
+    }
+}
+
+fn io_difference(
+    before: &Capture,
+    after: &Capture,
+    base_key: Option<&String>,
+    new_key: Option<&String>,
+    renames: &BTreeMap<String, String>,
+) -> EffectDifference {
+    let empty = BTreeSet::new();
+    let io_a: BTreeSet<_> = base_key
+        .and_then(|key| before.io_facts.get(key))
+        .into_iter()
+        .flatten()
+        .map(|value| {
+            if let Some(callee) = value.strip_prefix("io-callee:") {
+                format!(
+                    "io-callee:{}",
+                    renames.get(callee).map_or(callee, String::as_str)
+                )
+            } else {
+                value.clone()
+            }
+        })
+        .collect();
+    let io_b = new_key
+        .and_then(|key| after.io_facts.get(key))
+        .unwrap_or(&empty);
+    let io_added: Vec<_> = io_b.difference(&io_a).cloned().collect();
+    let io_removed: Vec<_> = io_a.difference(io_b).cloned().collect();
+    EffectDifference {
+        added: io_added,
+        removed: io_removed,
+        base: io_a.into_iter().collect(),
+        target: io_b.iter().cloned().collect(),
+    }
+}
+
 fn compare_keys(
     before: &Capture,
     after: &Capture,
@@ -1224,8 +1304,14 @@ fn compare_keys(
         let signature_b = b.and_then(|f| f.signature.as_ref());
         let effects_changed =
             a.and_then(|f| f.effects.as_ref()) != b.and_then(|f| f.effects.as_ref());
-        let summary_changed =
-            signature_a != signature_b || effects_changed || ca != cb || av != 0 || bv != 0;
+        let io = io_difference(before, after, base_key, new_key, &renames);
+        let summary_changed = !io.added.is_empty()
+            || !io.removed.is_empty()
+            || signature_a != signature_b
+            || effects_changed
+            || ca != cb
+            || av != 0
+            || bv != 0;
         let raw_targets_changed = a.map(|f| &f.callees) != b.map(|f| &f.callees);
         // Body-only edits still carry proof evidence. Visiting an identical
         // owner during matching or a full comparison must not add evidence.
@@ -1243,7 +1329,7 @@ fn compare_keys(
         if before.ambiguous.contains(stem) || after.ambiguous.contains(stem) {
             continue;
         }
-        growth += usize::from(added != 0);
+        growth += usize::from(added != 0 || !io.added.is_empty());
         let targets_b = b.map(|f| &f.callees);
         let targets_changed = if renames.is_empty() {
             raw_targets_changed
@@ -1290,12 +1376,7 @@ fn compare_keys(
                 base: signature_a.cloned(),
                 target: signature_b.cloned(),
             }),
-            effects: Some(EffectDifference {
-                added: effect_names(added),
-                removed: effect_names(removed),
-                base: effect_names(ae),
-                target: effect_names(be),
-            }),
+            effects: Some(io.with_runtime(ae, be)),
             cause: causes,
             impacted_callers: vec![],
             recursive: false,

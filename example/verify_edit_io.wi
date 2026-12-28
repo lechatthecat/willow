@@ -1,0 +1,9 @@
+// Compare this program against a Git base with verify-edit --fail-on effect-growth.
+// Changing a literal path or adding an I/O operation reports growth in save.
+fn save() {
+    fs::write_string("example-output.txt", "example");
+    println("saved");
+}
+fn main() {
+    println("verify-edit checks save without executing its file write");
+}

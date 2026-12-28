@@ -3682,3 +3682,378 @@ fn effect_contract_loss_count_scales_with_changed_symbols() {
         assert_eq!(lost_effect_contracts(&scaled), count);
     }
 }
+
+#[test]
+fn semantic_diff_io_refinements_matrix() {
+    let cases = [
+        (
+            "destination",
+            "fs::write_string(\"a\", \"x\");",
+            "fs::write_string(\"b\", \"x\");",
+            true,
+        ),
+        (
+            "extra destination",
+            "fs::write_string(\"a\", \"x\");",
+            "fs::write_string(\"a\", \"x\"); fs::write_string(\"b\", \"x\");",
+            true,
+        ),
+        (
+            "payload",
+            "fs::write_string(\"a\", \"x\");",
+            "fs::write_string(\"a\", \"y\");",
+            false,
+        ),
+        (
+            "duplicate",
+            "fs::write_string(\"a\", \"x\");",
+            "fs::write_string(\"a\", \"x\"); fs::write_string(\"a\", \"x\");",
+            false,
+        ),
+        (
+            "read category",
+            "println(1);",
+            "println(1); fs::read_to_string(\"a\");",
+            true,
+        ),
+        (
+            "write category",
+            "println(1);",
+            "println(1); fs::write_string(\"a\", \"x\");",
+            true,
+        ),
+        (
+            "read destination",
+            "fs::read_to_string(\"a\");",
+            "fs::read_to_string(\"b\");",
+            true,
+        ),
+        (
+            "remove operation",
+            "fs::write_string(\"a\", \"x\");",
+            "fs::write_string(\"a\", \"x\"); fs::remove_file(\"a\");",
+            true,
+        ),
+        (
+            "removal",
+            "println(1); fs::write_string(\"a\", \"x\");",
+            "println(1);",
+            false,
+        ),
+        ("console payload", "println(1);", "println(2);", false),
+        (
+            "console operation",
+            "println(1);",
+            "println(1); eprintln(1);",
+            true,
+        ),
+        ("whitespace", "println(1);", "println ( 1 );", false),
+        (
+            "reorder",
+            "println(1); fs::read_to_string(\"a\");",
+            "fs::read_to_string(\"a\"); println(1);",
+            false,
+        ),
+        (
+            "dynamic",
+            "fs::write_string(\"a\", \"x\");",
+            "let p = \"b\"; fs::write_string(p, \"x\");",
+            true,
+        ),
+        (
+            "async destination",
+            "fs::write_string_async(\"a\", \"x\");",
+            "fs::write_string_async(\"b\", \"x\");",
+            true,
+        ),
+        (
+            "async read",
+            "fs::read_to_string_async(\"a\");",
+            "fs::read_to_string_async(\"b\");",
+            true,
+        ),
+        ("exists", "fs::exists(\"a\");", "fs::exists(\"b\");", true),
+        (
+            "pure path",
+            "println(\"a\");",
+            "println(\"a\"); path::join(\"a\", \"b\");",
+            false,
+        ),
+        (
+            "unrelated arithmetic",
+            "println(1);",
+            "let x = 1; println(1);",
+            false,
+        ),
+        (
+            "process category",
+            "println(\"x\");",
+            "println(\"x\"); env::var(\"PATH\");",
+            true,
+        ),
+        (
+            "net category",
+            "println(1);",
+            "println(1); net::bind(\"127.0.0.1:0\");",
+            true,
+        ),
+    ];
+    for (label, a, b, growth) in cases {
+        let source = |body| format!("fn save() {{ {body} }} fn main() {{ save(); }}");
+        let a = source(a);
+        let b = source(b);
+        let (base, target) = captures(&a, &b);
+        let result = compare(&base, &target, true).unwrap();
+        assert_eq!(
+            result.exit_code(),
+            if growth { 1 } else { 0 },
+            "{label}: {result:?}"
+        );
+        if let Some(category) = match label {
+            "read category" => Some("may-io:fs-read"),
+            "write category" => Some("may-io:fs-write"),
+            "net category" => Some("may-io:net"),
+            "process category" => Some("may-io:process"),
+            _ => None,
+        } {
+            assert!(
+                result
+                    .changes
+                    .iter()
+                    .filter_map(|change| change.effects.as_ref())
+                    .any(|effects| effects.added.iter().any(|name| name == category)),
+                "{label}: {result:?}"
+            );
+        }
+        let (cold_base, cold_target) = captures_mode(&a, &b, false);
+        assert_eq!(
+            wire(&result),
+            wire(&compare(&cold_base, &cold_target, true).unwrap()),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn semantic_diff_io_helpers_and_recursive_deletion() {
+    for (a, b, growth) in [
+        (
+            "fn a() { println(1); } fn b() { println(2); } fn main() { a(); }",
+            "fn a() { println(1); } fn b() { println(2); } fn main() { a(); b(); }",
+            true,
+        ),
+        (
+            "fn a() { println(1); b(); } fn b() { a(); } fn main() { a(); }",
+            "fn a() { b(); } fn b() { a(); } fn main() { a(); }",
+            false,
+        ),
+        (
+            "fn a() { println(1); b(); } fn b() { a(); } fn main() { b(); }",
+            "fn a() { println(1); b(); } fn b() {} fn main() { b(); }",
+            false,
+        ),
+    ] {
+        let (base, target) = captures(a, b);
+        let result = compare(&base, &target, true).unwrap();
+        assert_eq!(result.exit_code(), if growth { 1 } else { 0 }, "{result:?}");
+        let (cold_base, cold_target) = captures_mode(a, b, false);
+        assert_eq!(
+            wire(&result),
+            wire(&compare(&cold_base, &cold_target, true).unwrap())
+        );
+    }
+}
+
+#[test]
+fn semantic_diff_io_aliases_and_call_forms() {
+    for (prefix, operation) in [
+        ("", "fs::write_string"),
+        ("import std::fs as files;", "files::write_string"),
+        ("import std::fs::{write_string};", "write_string"),
+        ("", "std::fs::write_string"),
+    ] {
+        let source =
+            |path: &str| format!("{prefix} fn main() {{ {operation}(\"{path}\", \"x\"); }}");
+        let (base, target) = captures(&source("a"), &source("b"));
+        let result = compare(&base, &target, true).unwrap();
+        assert_eq!(result.exit_code(), 1, "{operation}: {result:?}");
+        assert!(
+            result
+                .changes
+                .iter()
+                .filter_map(|c| c.effects.as_ref())
+                .any(|e| e.added.iter().any(|name| name.contains("resource=\"b\""))),
+            "{result:?}"
+        );
+    }
+    for (a, b) in [
+        (
+            "fn emit() { println(1); } fn main() { emit(); }",
+            "fn renamed() { println(1); } fn main() { renamed(); }",
+        ),
+        (
+            "@effects(no_io) fn pure() {} fn main() { pure(); }",
+            "@effects(no_io) fn pure() { let n = 1; } fn main() { pure(); }",
+        ),
+    ] {
+        let (base, target) = captures(a, b);
+        assert_eq!(compare(&base, &target, true).unwrap().exit_code(), 0);
+    }
+    let (base, target) = captures(
+        "@effects(no_io) fn pure() {} fn main() {}",
+        "@effects(no_io) fn pure() { println(1); } fn main() {}",
+    );
+    assert_eq!(compare(&base, &target, true).unwrap().exit_code(), 1);
+}
+
+#[test]
+fn semantic_diff_io_retains_unchanged_owner_between_edits() {
+    let scratch = tree::Scratch::new().unwrap();
+    let options = Options {
+        root: scratch.0.clone(),
+        entry: Some("main.wi".into()),
+        project: false,
+        base: String::new(),
+        fail_on_growth: true,
+        fail_on_contract_removal: false,
+    };
+    let mut revision = crate::compiler_db::revision::AnalysisRevision::default();
+    let mut previous = None;
+    for (path, n) in [("a", 1), ("a", 2), ("b", 2)] {
+        fs::write(scratch.0.join("main.wi"), format!("fn save() {{ fs::write_string(\"{path}\", \"x\"); }} fn main() {{ save(); println({n}); }}")).unwrap();
+        let warm = analyze(&options, &scratch, &mut revision, Path::new("main.wi")).unwrap();
+        let mut fresh = crate::compiler_db::revision::AnalysisRevision::default();
+        let cold = analyze(&options, &scratch, &mut fresh, Path::new("main.wi")).unwrap();
+        if let Some(base) = &previous {
+            assert_eq!(
+                wire(&compare(base, &warm, true).unwrap()),
+                wire(&compare(base, &cold, true).unwrap())
+            );
+        }
+        previous = Some(warm);
+    }
+}
+
+#[test]
+fn semantic_diff_io_scaling() {
+    for shape in ["depth", "fanout"] {
+        for n in [8, 32, 128] {
+            let mut source = String::from("fn leaf() { println(1); }");
+            for i in 0..n {
+                let callee = if shape == "depth" && i > 0 {
+                    format!("node{}", i - 1)
+                } else {
+                    "leaf".into()
+                };
+                source.push_str(&format!("fn node{i}() {{ {callee}(); }}"));
+            }
+            source.push_str("fn main() {");
+            if shape == "depth" {
+                source.push_str(&format!("node{}();", n - 1));
+            } else {
+                for i in 0..n {
+                    source.push_str(&format!("node{i}();"));
+                }
+            }
+            source.push('}');
+            let (base, _) = captures(&source, &source);
+            let visits = base.io_edge_visits;
+            let records: usize = base.io_direct.values().map(BTreeSet::len).sum();
+            let bytes: usize = base.io_facts.values().flatten().map(String::len).sum();
+            eprintln!(
+                "io-scaling shape={shape} n={n} visits={visits} direct-records={records} fact-string-bytes={bytes}"
+            );
+            assert_eq!(records, 1);
+            assert!(visits <= 16 * (n + 2), "{visits}");
+            assert!(bytes <= 512 * (n + 2), "{bytes}");
+        }
+    }
+}
+
+#[test]
+fn semantic_diff_io_higher_order_and_method_forms() {
+    for body in [
+        "fn main() { let f = save; f(1); }",
+        "fn apply(f:fn(i64)->i64)->i64 { return f(1); } fn main() { apply(save); }",
+        "class Holder { pub f:fn(i64)->i64; } fn main() { let h=new Holder(save); (h.f)(1); }",
+        "class Writer { pub fn run(self) { save(1); } } fn main() { let w=new Writer(); w.run(); }",
+        "fn main() { let f = |n:i64| save(n); f(1); }",
+    ] {
+        let source = |path| {
+            format!(
+                "fn save(n:i64)->i64 {{ fs::write_string(\"{path}\", \"x\"); return n; }} {body}"
+            )
+        };
+        let a = source("a");
+        let b = source("b");
+        let (base, target) = captures(&a, &b);
+        let result = compare(&base, &target, true).unwrap();
+        assert_eq!(result.exit_code(), 1, "{body}: {result:?}");
+        let (cold_base, cold_target) = captures_mode(&a, &b, false);
+        assert_eq!(
+            wire(&result),
+            wire(&compare(&cold_base, &cold_target, true).unwrap())
+        );
+    }
+}
+
+#[test]
+fn semantic_diff_io_shadowed_names_and_unknown_resource() {
+    for source in [
+        "fn println(n:i64) {} fn main() { println(1); }",
+        "class Writer { pub static fn println(n:i64) {} } fn main() { Writer::println(1); }",
+    ] {
+        let (base, target) = captures(source, source);
+        assert!(base.io_direct.is_empty());
+        assert_eq!(compare(&base, &target, true).unwrap().exit_code(), 0);
+    }
+    let source =
+        "fn save(path:String) { fs::write_string(path, \"x\"); } fn main() { save(\"a\"); }";
+    let (base, _) = captures(source, source);
+    let names: Vec<_> = base.io_facts.values().flatten().collect();
+    assert!(names.iter().any(|name| name.contains("resource=<dynamic>")));
+    assert!(!names.iter().any(|name| name.contains("resource=\"a\"")));
+}
+
+#[test]
+fn semantic_diff_io_does_not_invent_callback_effects() {
+    let a = "fn silent(n:i64)->i64 { return n; } fn noisy(n:i64)->i64 { println(n); return n; } fn ignore(f:fn(i64)->i64) {} fn main() { ignore(silent); }";
+    let b = a.replace("ignore(silent)", "ignore(noisy)");
+    let (base, target) = captures(a, &b);
+    let result = compare(&base, &target, true).unwrap();
+    assert_eq!(result.exit_code(), 0, "{result:?}");
+}
+
+#[test]
+fn semantic_diff_io_git_destination_regression() {
+    let dir = repository();
+    let before = "fn save() { fs::write_string(\"/tmp/x\", \"y\"); println(\"saved\"); } fn main() { save(); }";
+    fs::write(dir.0.join("main.wi"), before).unwrap();
+    git(&dir.0, &["add", "main.wi"]);
+    git(&dir.0, &["commit", "-qm", "I/O baseline fixture"]);
+    let mut opts = options(&dir.0);
+    opts.fail_on_growth = true;
+    let after = before.replace("/tmp/x", "/etc/passwd").replace(
+        "println",
+        "fs::write_string(\"/tmp/second\", \"y\"); println",
+    );
+    fs::write(dir.0.join("main.wi"), after).unwrap();
+    let status = git(&dir.0, &["status", "--porcelain"]);
+    let result = verify(&opts).unwrap();
+    assert_eq!(result.exit_code(), 1, "{result:?}");
+    for text in [
+        serde_json::to_string(&result).unwrap(),
+        result.human(false),
+        result.human(true),
+    ] {
+        assert!(text.contains("/etc/passwd"), "{text}");
+        assert!(text.contains("/tmp/second"), "{text}");
+    }
+    assert_eq!(git(&dir.0, &["status", "--porcelain"]), status);
+}
+
+#[test]
+fn semantic_diff_io_resource_display_preserves_literal_text() {
+    let input = "io-operation:fs-write:fs::write_string resource=\"<function-value candidates:literal>#123\"";
+    assert_eq!(matching::human_name(input, &Default::default()), input);
+}

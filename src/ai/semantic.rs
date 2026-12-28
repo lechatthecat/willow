@@ -45,6 +45,8 @@ pub struct SemanticFacts {
     pub judged: BTreeMap<String, crate::semantic::param_effects::Judged>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effect_calls: BTreeMap<String, Vec<EffectCall>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub io_operations: BTreeMap<String, BTreeSet<super::io_effects::IoOperation>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub async_functions: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -169,6 +171,7 @@ pub(super) struct Captured {
     // Builtin calls stay out of `call_sites`, but their compiler boundary
     // witnesses still need the owning call span.
     pub builtin_calls: Vec<(FunctionId, Span, FunctionId)>,
+    pub io_operations: HashMap<FunctionId, BTreeSet<super::io_effects::IoOperation>>,
     pub witnesses: HashMap<FunctionId, Vec<EffectFact>>,
     pub compiler_effects: HashMap<FunctionId, u8>,
     pub panic_evidence: HashMap<FunctionId, crate::semantic::type_checker::PanicEvidence>,
@@ -452,6 +455,15 @@ pub(super) fn finish(
     let mut units: Vec<_> = captures.keys().copied().collect();
     units.sort();
     for &unit in &units {
+        for (owner, operations) in &captures[&unit].semantic.io_operations {
+            if let Some(function) = functions.get(&resolve(unit, *owner)) {
+                result
+                    .io_operations
+                    .entry(function.id.clone())
+                    .or_default()
+                    .extend(operations.iter().cloned());
+            }
+        }
         let spawn_sites = &captures[&unit].semantic.spawn_sites;
         for CapturedCallSite {
             caller,

@@ -15,6 +15,7 @@ mod graph;
 mod indirect;
 mod interfaces;
 pub mod interop;
+mod io_effects;
 pub mod operation;
 pub mod overview;
 mod packages;

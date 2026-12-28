@@ -556,6 +556,11 @@ impl VerificationSnapshotState {
                 + semantic.witnesses.values().map(Vec::len).sum::<usize>()
                 + semantic.effect_calls.values().map(Vec::len).sum::<usize>()
                 + semantic
+                    .io_operations
+                    .values()
+                    .map(BTreeSet::len)
+                    .sum::<usize>()
+                + semantic
                     .unresolved_calls
                     .values()
                     .map(Vec::len)
@@ -1444,6 +1449,7 @@ fn merge_semantic(target: &mut SemanticFacts, mut source: SemanticFacts) {
     target.compiler_effects.extend(source.compiler_effects);
     target.panic_evidence.extend(source.panic_evidence);
     target.effect_calls.extend(source.effect_calls);
+    target.io_operations.extend(source.io_operations);
     target.judged.extend(source.judged);
     target.async_functions.extend(source.async_functions);
     target.unresolved_calls.extend(source.unresolved_calls);
@@ -1621,6 +1627,9 @@ fn split(snapshot: &Snapshot) -> (Snapshot, HashMap<String, Projection>) {
         }
         if let Some(value) = metadata.semantic.compiler_effects.remove(id) {
             record.semantic.compiler_effects.insert(id.clone(), value);
+        }
+        if let Some(value) = metadata.semantic.io_operations.remove(id) {
+            record.semantic.io_operations.insert(id.clone(), value);
         }
         if let Some(value) = metadata.semantic.effect_calls.remove(id) {
             record.semantic.effect_calls.insert(id.clone(), value);
