@@ -78,6 +78,7 @@ struct Info {
     variables: Vec<(String, bool)>,
     lines: Vec<u64>,
     frames: bool,
+    frame_locations: Vec<(String, Vec<(u64, u64)>)>,
     locations: Vec<(String, Vec<u8>)>,
     scopes: Vec<Vec<(u64, u64)>>,
 }
@@ -130,6 +131,15 @@ fn inspect(bytes: &[u8]) -> Info {
                 .to_string_lossy()
                 .into_owned();
             if entry.tag() == gimli::DW_TAG_subprogram {
+                if let Some(value) = entry.attr_value(gimli::DW_AT_frame_base)
+                    && let Some(mut locations) = dwarf.attr_locations(&unit, value).unwrap()
+                {
+                    let mut ranges = Vec::new();
+                    while let Some(location) = locations.next().unwrap() {
+                        ranges.push((location.range.begin, location.range.end));
+                    }
+                    info.frame_locations.push((name.clone(), ranges));
+                }
                 info.functions.push(name);
             } else if matches!(
                 entry.tag(),
@@ -989,5 +999,72 @@ fn native_gdb_visibility_retains_last_used_root_after_gc_and_resume() {
                 "value = gdb.parse_and_eval('text'); assert int(value) != 0; assert int(value.dereference()['len']) == 11; assert gdb.selected_inferior().read_memory(int(value) + 8, 11).tobytes() == b'hello world'",
             )],
         );
+    }
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
+fn debugger_frame_locations_exclude_native_return_teardown() {
+    let source = "fn choose(n:i64)->i64 { if n < 0 { return 1; } if n == 0 { return 2; } return n + 3; } fn main() { println(choose(-1)); println(choose(0)); println(choose(4)); }";
+    for mode in [vec!["--debug"], vec!["--release", "--debug-info"]] {
+        let build = Build::new(source, &mode);
+        assert_eq!(build.output(), "1\n2\n7\n");
+        let info = inspect(&build.bytes());
+        let (_, ranges) = info
+            .frame_locations
+            .iter()
+            .find(|(name, _)| name == "choose")
+            .unwrap();
+        assert!(!ranges.is_empty());
+        let native = fs::read(&build.binary).unwrap();
+        let object = object::File::parse(native.as_slice()).unwrap();
+        let symbol = object
+            .symbols()
+            .find(|s| {
+                s.name()
+                    .is_ok_and(|n| n.trim_start_matches('_') == "choose")
+            })
+            .unwrap();
+        let section = object
+            .section_by_index(symbol.section_index().unwrap())
+            .unwrap();
+        let start = (symbol.address() - section.address()) as usize;
+        let data = section.data().unwrap();
+        // Mach-O symbols need not carry sizes; the next text symbol bounds it.
+        let end = if symbol.size() != 0 {
+            start + symbol.size() as usize
+        } else {
+            object
+                .symbols()
+                .filter(|s| {
+                    s.section_index() == symbol.section_index() && s.address() > symbol.address()
+                })
+                .map(|s| (s.address() - section.address()) as usize)
+                .min()
+                .unwrap_or(data.len())
+        };
+        let bytes = &data[start..end];
+        let teardown: &[u8] = if cfg!(target_arch = "x86_64") {
+            &[0x5d, 0xc3] // pop rbp; ret
+        } else {
+            &[0xc0, 0x03, 0x5f, 0xd6] // AArch64 ret
+        };
+        let mut found = 0;
+        for (offset, window) in bytes.windows(teardown.len()).enumerate() {
+            if window == teardown {
+                found += 1;
+                let address = symbol.address() + offset as u64;
+                assert!(
+                    ranges
+                        .iter()
+                        .all(|&(begin, end)| !(begin <= address && address < end)),
+                    "{mode:?}: teardown {address:x} inside {ranges:?}"
+                );
+            }
+        }
+        assert!(found >= 1, "{mode:?}: no native teardown found");
     }
 }

@@ -345,17 +345,10 @@ impl Raw {
                 AstEvent::Stmt(Stmt::SuperInit(_)) => raw.effect.unknown = true,
                 AstEvent::Expr(expr) => match &expr.kind {
                     ExprKind::MethodCall { data } => {
-                        if data.spawn.is_some()
-                            || data.args.iter().any(|a| {
-                                matches!(
-                                    a.mode,
-                                    CallArgMode::Reference {
-                                        mut_span: Some(_),
-                                        ..
-                                    }
-                                )
-                            })
-                        {
+                        // Resolved calls propagate their actual write/store
+                        // effects below. A mutable argument alone does not make
+                        // unrelated inputs opaque; spawning remains a boundary.
+                        if data.spawn.is_some() {
                             raw.effect.unknown = true;
                         }
                         let alias = if let ExprKind::Var { name } = &data.object.kind {
@@ -437,16 +430,7 @@ impl Raw {
                         }
                     }
                     ExprKind::StaticCall { data } => {
-                        raw.effect.unknown |= data.spawn.is_some()
-                            || data.args.iter().any(|a| {
-                                matches!(
-                                    a.mode,
-                                    CallArgMode::Reference {
-                                        mut_span: Some(_),
-                                        ..
-                                    }
-                                )
-                            });
+                        raw.effect.unknown |= data.spawn.is_some();
                         raw.direct_call(
                             expr.span(),
                             format!("{}::{}", data.class, data.method),
@@ -4784,5 +4768,22 @@ fn call_storage_forwarding_shares_selector_suffixes() {
         );
         assert_eq!(retained.len(), depth * 3);
         assert_eq!(SELECTOR_NODES.get(), depth * 3);
+    }
+}
+
+#[test]
+fn interface_mutable_scalar_effects_localize_inputs() {
+    let source = "interface R { fn f(self, x: &mut i64); } class C implements R { pub n:i64; pub fn f(self, x:&mut i64) { x=x+self.n; } }";
+    let (program, diagnostics) =
+        crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap()).parse();
+    assert!(diagnostics.is_empty());
+    let facts = solve(&[("", &program)], &HashMap::new());
+    for item in &program.items {
+        if let Item::Interface(interface) = item {
+            let effect = &facts[&interface.methods[0].span];
+            assert!(!effect.unknown, "{effect:?}");
+            assert!(effect.write.is_none(), "{effect:?}");
+            assert!(effect.replacements.is_empty(), "{effect:?}");
+        }
     }
 }

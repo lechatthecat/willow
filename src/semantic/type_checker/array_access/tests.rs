@@ -801,7 +801,7 @@ fn array_interface_dispatch_reads() {
 }
 
 #[test]
-fn array_interface_dispatch_names_unsafe_implementation() {
+fn array_interface_dispatch_reports_concrete_write() {
     for body in [
         "self.n=1;1",
         "let f=|| {self.n=2;self.n}; f()",
@@ -813,13 +813,11 @@ fn array_interface_dispatch_names_unsafe_implementation() {
         let diagnostics = interface_errors(&source);
         let diagnostic = diagnostics
             .iter()
-            .find(|e| e.message.contains("interface dispatch"))
+            .find(|e| e.code == ErrorCode::E0301)
             .unwrap_or_else(|| panic!("{source}: {diagnostics:?}"));
         let rendered = format!("{diagnostic:?}");
         assert!(
-            rendered.contains("Bad")
-                && rendered.contains("FrozenArray")
-                && !rendered.contains("copy-only"),
+            rendered.contains("n") && rendered.contains("FrozenArray"),
             "{rendered}"
         );
     }
@@ -839,6 +837,7 @@ fn interface_errors(source: &str) -> Vec<Diagnostic> {
     let mut checker = TypeChecker::new();
     crate::register_prelude(&mut checker).unwrap();
     checker.check_program(&program);
+
     checker
         .errors
         .into_iter()
@@ -847,7 +846,7 @@ fn interface_errors(source: &str) -> Vec<Diagnostic> {
 }
 
 #[test]
-fn array_interface_dispatch_exposure_is_rejected() {
+fn array_interface_dispatch_distinguishes_scalar_copies_from_mutable_exposure() {
     let copied = interface_errors(
         "class Sink {pub n:i64;} interface R {fn read(self)->i64;} class Good implements R {pub n:i64;pub fn read(self)->i64 {let x=new Sink(self.n);x.n}} fn total(a:Array<R>)->i64 {a[0].read()}",
     );
@@ -877,12 +876,21 @@ fn array_interface_dispatch_exposure_is_rejected() {
             "{declarations} interface R {{fn read({receiver})->i64;}} class Bad implements R {{pub n:i64;pub fn read({receiver})->i64 {{{body}}}}} fn total(a:Array<R>)->i64 {{a[0].read()}}"
         );
         let diagnostics = interface_errors(&source);
-        assert!(
-            diagnostics
-                .iter()
-                .any(|e| e.message.contains("interface dispatch")),
-            "{source}: {diagnostics:?}"
-        );
+        if body.contains("self.n=2") {
+            assert!(
+                diagnostics.iter().any(|e| e.code == ErrorCode::E0301),
+                "{source}: {diagnostics:?}"
+            );
+        } else if body.contains("spawn") {
+            // Spawning retains the conservative dispatch boundary.
+            assert!(
+                diagnostics.iter().any(|e| e.code == ErrorCode::E2408),
+                "{source}: {diagnostics:?}"
+            );
+        } else {
+            // Scalar copies do not expose the read-only receiver's storage.
+            assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        }
     }
 }
 
@@ -17682,5 +17690,108 @@ fn conditional_storage_external_sibling_and_nested_aliases() {
         if !expected {
             assert!(ds.is_empty(), "{ds:?}");
         }
+    }
+}
+
+#[test]
+fn interface_argument_writes_do_not_taint_readonly_receiver() {
+    for count in [1, 4, 16] {
+        for reverse in [false, true] {
+            for inherited in [false, true] {
+                let declaration = if inherited {
+                    "interface Base { fn apply(self, x: &mut i64, y: &mut i64); } interface Reader extends Base { fn twice(self, x: &mut i64, y: &mut i64) { self.apply(&mut x, &mut y); self.apply(&mut x, &mut y); } }"
+                } else {
+                    "interface Reader { fn apply(self, x: &mut i64, y: &mut i64); fn twice(self, x: &mut i64, y: &mut i64) { self.apply(&mut x, &mut y); self.apply(&mut x, &mut y); } }"
+                };
+                let mut classes: Vec<_> = (0..count).map(|i| {
+                    let body = if i % 3 == 0 { "x = x + self.n;" } else if i % 3 == 1 { "y = y + self.n;" } else { "println(self.n);" };
+                    format!("class R{i} implements Reader {{ pub n: i64; pub fn apply(self, x: &mut i64, y: &mut i64) {{ {body} }} }}")
+                }).collect();
+                if reverse {
+                    classes.reverse();
+                }
+                let source = format!(
+                    "{declaration} {} fn use_reader(r: Reader) {{ let mut x = 1; let mut y = 2; println(x); r.twice(&mut x, &mut y); println(y); }}",
+                    classes.join("\n")
+                );
+                let diagnostics = interface_errors(&source);
+                assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn storage_free_replacements_keep_mutable_argument_permissions() {
+    for body in ["x = 3;", "x = x + 1;"] {
+        let source = format!(
+            "interface R {{ fn change(self, x: &mut i64); }} class C implements R {{ pub fn change(self, x: &mut i64) {{ {body} }} }} fn bad(r:R, values:Array<i64>) {{ r.change(&mut values[0]); }}"
+        );
+        let diagnostics = interface_errors(&source);
+        assert!(!diagnostics.is_empty(), "{source}");
+        assert!(
+            diagnostics.iter().any(|d| d.code == ErrorCode::E0301),
+            "{diagnostics:?}"
+        );
+    }
+    let source = "fn clear(x:&mut Option<Array<i64>>) { x=None; } fn good() { let mut x:Option<Array<i64>>=Some([1]); clear(&mut x); }";
+    assert!(
+        interface_errors(source).is_empty(),
+        "{:?}",
+        interface_errors(source)
+    );
+    let source = "fn replace(x:&mut Array<i64>, y:Array<i64>) { x=y; } fn bad(y:Array<i64>) { let mut x=[0]; replace(&mut x,y); x[0]=2; }";
+    assert!(!interface_errors(source).is_empty());
+}
+
+#[test]
+fn mutable_argument_forwarders_preserve_storage_provenance() {
+    for (declarations, call) in [
+        ("fn set(x:&mut i64) { x=2; }", "set"),
+        (
+            "class Ops { pub static fn set(x:&mut i64) { x=2; } }",
+            "Ops::set",
+        ),
+        (
+            "class Ops { pub fn set(self,x:&mut i64) { x=2; } }",
+            "new Ops().set",
+        ),
+    ] {
+        let good =
+            format!("{declarations} fn good() {{ let mut x=1; {call}(&mut x); println(x); }}");
+        assert!(
+            interface_errors(&good).is_empty(),
+            "{good}: {:?}",
+            interface_errors(&good)
+        );
+        let bad = format!("{declarations} fn bad(values:Array<i64>) {{ {call}(&mut values[0]); }}");
+        assert!(
+            interface_errors(&bad)
+                .iter()
+                .any(|d| d.code == ErrorCode::E0301),
+            "{bad}"
+        );
+    }
+    for (declarations, call) in [
+        ("fn set(x:&mut Array<i64>, y:Array<i64>) { x=y; }", "set"),
+        (
+            "class Ops { pub static fn set(x:&mut Array<i64>, y:Array<i64>) { x=y; } }",
+            "Ops::set",
+        ),
+        (
+            "class Ops { pub fn set(self,x:&mut Array<i64>, y:Array<i64>) { x=y; } }",
+            "new Ops().set",
+        ),
+    ] {
+        let bad = format!(
+            "{declarations} fn bad(input:Array<i64>) {{ let mut x=[0]; {call}(&mut x,input); x[0]=2; }}"
+        );
+        assert!(!interface_errors(&bad).is_empty(), "{bad}");
+    }
+    for source in [
+        "class Ops { pub n:i64; pub fn set(&mut self,x:&mut i64) { self.n=2;x=3; } } fn bad(ops:Ops) { let mut x=0;ops.set(&mut x); }",
+        "class Ops {} fn bad() { let mut x=0;Ops::missing(&mut x); }",
+    ] {
+        assert!(!interface_errors(source).is_empty(), "{source}");
     }
 }

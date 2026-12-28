@@ -3,7 +3,6 @@
 //! debugger polling loop is involved.
 use std::collections::HashMap;
 
-use cranelift_codegen::LabelValueLoc;
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::{
     InstBuilder, MemFlagsData as MemFlags, SourceLoc, StackSlot, StackSlotData, StackSlotKind,
@@ -242,26 +241,6 @@ impl DebugInfo {
             );
         }
 
-        cursor.func.dfg.collect_debug_info();
-        let from = cranelift_codegen::ir::RelSourceLoc::from_base_offset(
-            cursor.func.params.base_srcloc(),
-            SourceLoc::default(),
-        );
-        cursor
-            .func
-            .dfg
-            .values_labels
-            .as_mut()
-            .expect("prepared native debug metadata")
-            .insert(
-                anchor,
-                cranelift_codegen::ir::ValueLabelAssignments::Starts(vec![
-                    cranelift_codegen::ir::ValueLabelStart {
-                        from,
-                        label: frame_label(),
-                    },
-                ]),
-            );
         let exits: Vec<_> = cursor
             .func
             .layout
@@ -272,6 +251,12 @@ impl DebugInfo {
             cursor.goto_inst(exit);
             cursor.use_srcloc(exit);
             cursor.ins().store(MemFlags::trusted(), anchor, anchor, 0);
+            if cursor.func.dfg.insts[exit].opcode() == cranelift_codegen::ir::Opcode::Return {
+                // Cranelift emits the entire epilogue under this location.
+                // Keep the source return on the preceding store, where the
+                // frame is still live, and exclude native frame teardown.
+                cursor.func.set_srcloc(exit, SourceLoc::default());
+            }
         }
     }
 
@@ -306,7 +291,7 @@ impl DebugInfo {
         id: FuncId,
         context: &cranelift_codegen::Context,
         isa: &dyn TargetIsa,
-    ) {
+    ) -> anyhow::Result<()> {
         let compiled = context.compiled_code().expect("defined function has code");
         if let Some(cie) = isa.create_systemv_cie()
             && let Ok(Some(UnwindInfo::SystemV(info))) =
@@ -321,7 +306,7 @@ impl DebugInfo {
             .get_mut(id.as_u32() as usize)
             .and_then(Option::as_mut)
         else {
-            return;
+            return Ok(());
         };
         function.size = compiled.code_buffer().len() as u64;
         for row in compiled.buffer.get_srclocs_sorted() {
@@ -334,27 +319,36 @@ impl DebugInfo {
                 ));
             }
         }
-        if let Some(ranges) = compiled.value_labels_ranges.get(&frame_label()) {
-            for range in ranges {
-                let mut expr = Expression::new();
-                match range.loc {
-                    LabelValueLoc::Reg(reg) => {
-                        let Ok(reg) = isa.map_regalloc_reg_to_dwarf(reg) else {
-                            continue;
-                        };
-                        expr.op_breg(gimli::Register(reg), 0);
-                    }
-                    LabelValueLoc::CFAOffset(offset) => {
-                        expr.op(gimli::DW_OP_call_frame_cfa);
-                        expr.op_consts(offset);
-                        expr.op(gimli::DW_OP_plus);
-                        expr.op_deref();
-                    }
+        if let Some(slot) = function.storage_slot {
+            let frame = compiled
+                .buffer
+                .frame_layout()
+                .ok_or_else(|| anyhow::anyhow!("debug storage requires compiled frame metadata"))?;
+            let register = match isa.triple().architecture {
+                target_lexicon::Architecture::X86_64 => gimli::Register(6),
+                target_lexicon::Architecture::Aarch64(_) => gimli::Register(29),
+                target => anyhow::bail!("unsupported debug storage frame target: {target}"),
+            };
+            let storage = frame.stackslots.get(slot).ok_or_else(|| {
+                anyhow::anyhow!("debug storage stack slot is missing from frame metadata")
+            })?;
+            let offset = i64::from(storage.offset) - i64::from(frame.frame_to_fp_offset);
+            let mut expression = Expression::new();
+            expression.op_breg(register, offset);
+            // Explicit stack storage forces a linkage frame on both supported
+            // architectures. Native prologues and instrumented returns have
+            // default source locations, so these ranges only name live frames.
+            for &(start, end, _) in &function.source_ranges {
+                if let Some(last) = function.frame_ranges.last_mut()
+                    && last.1 == start
+                {
+                    last.1 = end;
+                } else {
+                    function.frame_ranges.push((start, end, expression.clone()));
                 }
-                function.frame_ranges.push((range.start, range.end, expr));
             }
-            function.frame_ranges.sort_by_key(|r| (r.0, r.1));
         }
+        Ok(())
     }
 
     pub(super) fn write(self, product: &mut ObjectProduct) -> anyhow::Result<()> {
@@ -557,10 +551,6 @@ impl DebugInfo {
         self.frames.write_debug_frame(&mut sections.debug_frame)?;
         append_sections(product, &sections)
     }
-}
-
-fn frame_label() -> ValueLabel {
-    ValueLabel::from_u32(u32::MAX - 1)
 }
 
 struct LexicalScope {
@@ -1173,6 +1163,75 @@ mod tests {
             eprintln!(
                 "debug instrumentation locals={n}, blocks={n}: addresses={anchors}, stores={stores}"
             );
+        }
+    }
+    #[test]
+    fn debug_frame_ranges_exclude_return_teardown_for_both_allocators() {
+        use cranelift_codegen::ir::{AbiParam, Function as NativeFunction, Opcode};
+        use cranelift_codegen::settings::{self, Configurable};
+        use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+        for optimization in ["none", "speed"] {
+            for allocator in ["single_pass", "backtracking"] {
+                let mut flags = settings::builder();
+                flags.set("opt_level", optimization).unwrap();
+                flags.set("regalloc_algorithm", allocator).unwrap();
+                let isa = cranelift_native::builder()
+                    .unwrap()
+                    .finish(settings::Flags::new(flags))
+                    .unwrap();
+                let mut signature = cranelift_codegen::ir::Signature::new(isa.default_call_conv());
+                signature.params.push(AbiParam::new(types::I64));
+                let mut func =
+                    NativeFunction::with_name_signature(UserFuncName::user(0, 0), signature);
+                let mut builder_context = FunctionBuilderContext::new();
+                let mut builder = FunctionBuilder::new(&mut func, &mut builder_context);
+                let entry = builder.create_block();
+                let yes = builder.create_block();
+                let no = builder.create_block();
+                builder.append_block_params_for_function_params(entry);
+                builder.switch_to_block(entry);
+                builder.set_srcloc(SourceLoc::new(0));
+                let condition = builder.block_params(entry)[0];
+                builder.ins().brif(condition, yes, &[], no, &[]);
+                builder.switch_to_block(yes);
+                builder.ins().return_(&[]);
+                builder.switch_to_block(no);
+                builder.ins().return_(&[]);
+                builder.seal_all_blocks();
+                builder.finalize(isa.frontend_config());
+                let mut debug = DebugInfo::default();
+                debug.prepare(
+                    &func.name,
+                    "returns.wi",
+                    &LirFunction::empty_artifact_region(),
+                    false,
+                );
+                debug.position(&func.name, Span::new(0, 1, 1, 1));
+                debug.storage_slot(&mut func);
+                debug.instrument(&mut func);
+                let mut returns = 0;
+                for block in func.layout.blocks() {
+                    let exit = func.layout.last_inst(block).unwrap();
+                    if func.dfg.insts[exit].opcode() == Opcode::Return {
+                        returns += 1;
+                        assert!(func.srcloc(exit).is_default());
+                        let preceding = func.layout.prev_inst(exit).unwrap();
+                        assert_eq!(func.dfg.insts[preceding].opcode(), Opcode::Store);
+                        assert_eq!(func.srcloc(preceding), SourceLoc::new(0));
+                    }
+                }
+                assert_eq!(returns, 2);
+                let mut context = cranelift_codegen::Context::for_function(func);
+                context.compile(&*isa, &mut Default::default()).unwrap();
+                debug.collect(FuncId::from_u32(0), &context, &*isa).unwrap();
+                let function = debug.functions[0].as_ref().unwrap();
+                assert!(!function.frame_ranges.is_empty());
+                for &(start, end, _) in &function.frame_ranges {
+                    assert!(start < end);
+                    assert!(function.source_ranges.iter().any(|&(a, _, _)| a == start));
+                    assert!(function.source_ranges.iter().any(|&(_, b, _)| b == end));
+                }
+            }
         }
     }
 }

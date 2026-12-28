@@ -900,3 +900,23 @@ fn unit_async_codegen_10_future_await_runtime_selects_by_output_type() {
         rt::willow_future_await_ptr
     );
 }
+
+#[test]
+fn debug_allocator_favors_compile_latency_without_changing_release() {
+    for (options, expected) in [
+        (
+            CompilerOptions::debug(),
+            cranelift_codegen::settings::RegallocAlgorithm::SinglePass,
+        ),
+        (
+            CompilerOptions::release(),
+            cranelift_codegen::settings::RegallocAlgorithm::Backtracking,
+        ),
+    ] {
+        let codegen = Codegen::for_tests(&options).unwrap();
+        assert_eq!(
+            codegen.output.module.isa().flags().regalloc_algorithm(),
+            expected
+        );
+    }
+}

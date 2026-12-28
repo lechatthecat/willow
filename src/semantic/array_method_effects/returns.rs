@@ -4518,6 +4518,13 @@ impl Arena {
         }
         for &(i, value) in &g.replacements {
             let root = mapped[value];
+            // Replacing a scalar or an empty payload carries no reachable
+            // storage into the caller. Publishing an empty replacement would
+            // make dispatch propagation treat unrelated inputs as opaque.
+            // Fresh allocations and unresolved roots still need their summary.
+            if root == PLAIN {
+                continue;
+            }
             if self.summaries[root].complete {
                 effect.replacements.entry(i).or_default().push(Summary {
                     root,

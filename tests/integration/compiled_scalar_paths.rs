@@ -477,3 +477,12 @@ fn main() { let a = spawn run(); println(a.join()); }
         assert_eq!(String::from_utf8_lossy(&out.stdout), "6147\n");
     }
 }
+
+#[test]
+fn debug_register_pressure_preserves_values_across_calls() {
+    let source = include_str!("../../example/debug_register_pressure.wi");
+    for (output, success) in [compile_and_run(source), compile_and_run_release(source)] {
+        assert!(success, "{output}");
+        assert_eq!(output, "56\n");
+    }
+}

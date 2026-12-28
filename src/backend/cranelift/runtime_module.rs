@@ -364,7 +364,9 @@ impl RuntimeObjectModule {
             super::call_audit::log_calls(&self.inner, id, &context.func);
         }
         if let Some(debug) = &mut self.debug {
-            debug.collect(id, context, self.inner.isa());
+            debug
+                .collect(id, context, self.inner.isa())
+                .map_err(cranelift_module::ModuleError::Backend)?;
         }
         Ok(())
     }

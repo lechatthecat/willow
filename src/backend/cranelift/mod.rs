@@ -403,7 +403,12 @@ impl Codegen {
             flag_builder.set("is_pic", "true")?;
         }
         match opts.target.build_mode {
-            BuildMode::Debug => flag_builder.set("opt_level", "none")?,
+            BuildMode::Debug => {
+                flag_builder.set("opt_level", "none")?;
+                // Debug builds favor compilation latency over spill minimization.
+                // Apply this to every emitted body through the shared ISA.
+                flag_builder.set("regalloc_algorithm", "single_pass")?;
+            }
             BuildMode::Release => flag_builder.set("opt_level", "speed")?,
         }
         let tls_model = if cfg!(target_os = "windows") {
