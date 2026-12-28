@@ -6,6 +6,8 @@ pub mod contracts;
 #[path = "semantic_diff_tree.rs"]
 mod tree;
 pub use tree::resolve_base;
+#[path = "semantic_diff_behavior.rs"]
+mod behavior;
 #[path = "semantic_diff_impact.rs"]
 mod impact;
 #[path = "semantic_diff_locations.rs"]
@@ -24,6 +26,7 @@ pub struct Options {
     pub base: String,
     pub fail_on_growth: bool,
     pub fail_on_contract_removal: bool,
+    pub fail_on_result_change: bool,
 }
 macro_rules! wire_enum {
     ($name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
@@ -148,6 +151,8 @@ pub struct SymbolChange {
     pub body_changed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_change: Option<&'static str>,
+    pub behavior: Option<crate::semantic::verification::comparison::BehaviorResult>,
+    pub behavior_equivalent: Option<crate::semantic::verification::comparison::BehaviorEquivalence>,
     pub cause: Vec<Cause>,
     pub contract: Option<ContractDifference>,
     pub effects: Option<EffectDifference>,
@@ -172,6 +177,8 @@ impl SymbolChange {
         Self {
             body_changed: false,
             result_change: None,
+            behavior: None,
+            behavior_equivalent: None,
             symbol: stem,
             matching: MatchKind::Ambiguous,
             effects: None,
@@ -188,7 +195,21 @@ impl SymbolChange {
     }
     fn human_body(&self, text: &mut String, display_names: &DisplayNames, explain: bool) {
         if self.body_changed {
-            text.push_str("  body changed\n  Result change: not checked\n");
+            text.push_str(&format!(
+                "  body changed\n  Result change: {}\n",
+                self.result_change.unwrap_or("not checked")
+            ));
+            if let Some(result) = &self.behavior {
+                if let Some(reason) = &result.reason {
+                    text.push_str(&format!("    Reason: {reason}\n"));
+                }
+                if let Some(model) = &result.counterexample {
+                    text.push_str(&format!(
+                        "    Inputs: {:?}\n    counterexample: {model}\n",
+                        result.input_symbols
+                    ));
+                }
+            }
             if self
                 .effects
                 .as_ref()
@@ -1450,6 +1471,8 @@ fn compare_keys(
         changes.push(SymbolChange {
             body_changed,
             result_change: body_changed.then_some("not checked"),
+            behavior: None,
+            behavior_equivalent: None,
             symbol: key.clone(),
             matching,
             renamed_to: Some(
@@ -1567,6 +1590,7 @@ fn verify_effects(
     let before = tree::base(&root, &object)?;
     let target = tree::target(&root)?;
     let mut report = verify_effects_in(options, &before, &target)?;
+    behavior::check(options, &before, &target, &mut report)?;
     let mut output = format.map(|f| f.render(&report)).transpose()?;
     if !request.scope.receipt().current()
         || std::fs::canonicalize(&options.root)? != root

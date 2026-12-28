@@ -31,6 +31,7 @@ fn fixture() -> (tree::Scratch, Options, Policy) {
         project: false,
         fail_on_growth: false,
         fail_on_contract_removal: false,
+        fail_on_result_change: false,
     };
     let policy = Policy {
         protected_base: Some(commit),
@@ -1071,4 +1072,140 @@ fn relative_io_contract_change_ordering() {
         let b = [b.to_owned()].into_iter().collect();
         assert_eq!(contract_difference(&a, &b, 0, 0).change, expected);
     }
+}
+
+#[test]
+fn verified_result_reports_and_policy() {
+    let (dir, mut options, _) = fixture();
+    let source = "@pure @verified fn f(x:i64)->i64 requires x>=0 && x<100 ensures result>=0 {return x*x+1;} fn main(){f(3);}";
+    fs::write(dir.0.join("main.wi"), source).unwrap();
+    git(&dir.0, &["add", "main.wi"]);
+    git(&dir.0, &["commit", "-qm", "Verified baseline"]);
+    options.base = resolve_base(&dir.0, "HEAD").unwrap();
+    for (target, expected) in [
+        (source.replace("x*x+1", "x*x+2"), "yes"),
+        (source.replace("x*x+1", "1+x*x"), "none (proven equivalent)"),
+    ] {
+        fs::write(dir.0.join("main.wi"), target).unwrap();
+        for fail in [false, true] {
+            options.fail_on_result_change = fail;
+            let report = super::super::verify(&options).unwrap();
+            assert_eq!(
+                report.exit_code(),
+                i32::from(fail && expected == "yes"),
+                "{report:?}"
+            );
+            let change = report
+                .changes
+                .iter()
+                .find(|c| c.symbol.contains("::f#"))
+                .unwrap();
+            assert_eq!(change.result_change, Some(expected));
+            assert_eq!(change.impacted_callers.is_empty(), expected != "yes");
+            for explain in [false, true] {
+                assert!(
+                    report
+                        .human(explain)
+                        .contains(&format!("Result change: {expected}"))
+                );
+                if expected == "yes" {
+                    assert!(report.human(explain).contains("new_result"));
+                }
+            }
+            assert!(wire(change)["behavior"]["status"].is_string());
+            let v4 = verify(
+                &options,
+                &Policy {
+                    protected_base: Some(git(&dir.0, &["rev-parse", "HEAD"])),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(v4.exit_code(), report.exit_code(), "{v4:?}");
+            assert!(
+                v4.human_summary()
+                    .contains(&format!("Result change: {expected}"))
+            );
+            assert_eq!(
+                v4.changes
+                    .iter()
+                    .find(|c| c.symbol == "f")
+                    .unwrap()
+                    .behavior_equivalent,
+                if expected == "yes" {
+                    comparison::BehaviorEquivalence::Different
+                } else {
+                    comparison::BehaviorEquivalence::Proven
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn verified_result_impact_keeps_independent_contract_and_rename_changes() {
+    let (dir, mut options, _) = fixture();
+    let source =
+        "@pure @verified fn f(x:i64)->i64 requires x>=0 && x<100 {return x*2;} fn main(){f(3);}";
+    fs::write(dir.0.join("main.wi"), source).unwrap();
+    git(&dir.0, &["add", "main.wi"]);
+    git(&dir.0, &["commit", "-qm", "Verified baseline"]);
+    options.base = resolve_base(&dir.0, "HEAD").unwrap();
+    for target in [
+        source.replace("x*2", "x+x").replace("x>=0", "x>0"),
+        source
+            .replace("x*2", "x+x")
+            .replace("{return", "ensures result>=0 {return"),
+        source
+            .replace("x*2", "x+x")
+            .replace("@pure", "@effects(no_io) @pure"),
+        source
+            .replace("fn f", "fn renamed")
+            .replace("f(3)", "renamed(3)")
+            .replace("x*2", "x+x"),
+    ] {
+        fs::write(dir.0.join("main.wi"), target).unwrap();
+        let report = super::super::verify(&options).unwrap();
+        assert!(
+            report
+                .changes
+                .iter()
+                .any(|c| !c.impacted_callers.is_empty()),
+            "{report:?}"
+        );
+    }
+}
+
+#[test]
+fn verified_result_module_identity_is_not_a_short_name_match() {
+    let (dir, mut options, _) = fixture();
+    let helper = "@pure @verified pub fn f(x:i64)->i64 requires x>=0 && x<100 {return x*2;}";
+    fs::write(dir.0.join("math.wi"), helper).unwrap();
+    fs::write(
+        dir.0.join("main.wi"),
+        "import math; @pure @verified fn f()->i64 {return 9;} fn main(){math::f(3); f();}",
+    )
+    .unwrap();
+    git(&dir.0, &["add", "main.wi", "math.wi"]);
+    git(&dir.0, &["commit", "-qm", "Module baseline"]);
+    options.base = resolve_base(&dir.0, "HEAD").unwrap();
+    fs::write(dir.0.join("math.wi"), helper.replace("x*2", "x+x")).unwrap();
+    let report = super::super::verify(&options).unwrap();
+    let change = report
+        .changes
+        .iter()
+        .find(|c| c.symbol.starts_with("math.wi::function::f#"))
+        .unwrap();
+    assert_eq!(
+        change.result_change,
+        Some("none (proven equivalent)"),
+        "{report:?}"
+    );
+    assert!(change.impacted_callers.is_empty());
+    assert!(
+        !report
+            .changes
+            .iter()
+            .any(|c| c.symbol.starts_with("main.wi::function::f#"))
+    );
 }

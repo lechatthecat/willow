@@ -488,6 +488,8 @@ mod tests {
             changes: vec![SymbolChange {
                 body_changed: false,
                 result_change: None,
+                behavior: None,
+                behavior_equivalent: None,
                 symbol: "main.wi::function::$dispatch$C::f".into(),
                 cause: vec![Cause {
                     chain: vec![

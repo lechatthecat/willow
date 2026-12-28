@@ -65,7 +65,20 @@ pub(super) fn capture(
         module: None,
     };
     let mut targets = IdMap::default();
+    let mut source_symbols = BTreeMap::new();
     let mut panic_evidence = HashMap::new();
+    let source_paths: HashMap<_, _> = frontend
+        .module_graph
+        .files
+        .iter()
+        .filter_map(|m| {
+            m.path
+                .strip_prefix(&scratch.0)
+                .ok()
+                .map(|path| (m.id, path.to_owned()))
+        })
+        .chain(std::iter::once((UnitId::ENTRY, entry.to_owned())))
+        .collect();
     for (unit, declarations) in frontend
         .module_graph
         .files
@@ -127,7 +140,15 @@ pub(super) fn capture(
         }
         for item in &mut body.items {
             if let Item::Function(f) = item {
+                let source_name = f.name.clone();
                 f.name = world.name(unit, &f.name);
+                if let Some(path) = source_paths.get(&unit) {
+                    let key = format!(
+                        "{}::function::{source_name}",
+                        path.to_string_lossy().replace('\\', "/")
+                    );
+                    source_symbols.insert(key, f.name.clone());
+                }
             }
         }
         program.items.append(&mut body.items);
@@ -152,7 +173,7 @@ pub(super) fn capture(
         })
         .map(|d| d.message.clone())
         .collect();
-    Ok(comparison::from_checked(
+    let mut snapshot = comparison::from_checked(
         program,
         targets,
         verification,
@@ -160,5 +181,7 @@ pub(super) fn capture(
         BTreeSet::new(),
         &panic_evidence,
         Some(&world),
-    ))
+    );
+    snapshot.source_symbols = source_symbols;
+    Ok(snapshot)
 }

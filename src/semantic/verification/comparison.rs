@@ -2,10 +2,13 @@
 use super::*;
 use crate::id_collections::IdMap;
 use crate::parser::ast::ExprKind;
+#[path = "comparison_behavior.rs"]
+mod behavior;
 #[path = "comparison_calls.rs"]
 mod calls;
 use crate::parser::iter::{AstEvent, AstWalk};
 use crate::semantic::field_writes::FieldWrites;
+pub use behavior::{BehaviorResult, BehaviorWork, compare_behavior};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 
@@ -164,6 +167,7 @@ fn relevant(f: &FunctionDecl) -> bool {
     has(f, EffectContractKind::NoPanic) || proof_relevant(f)
 }
 pub struct Snapshot {
+    pub source_symbols: BTreeMap<String, String>,
     service: service::Receipt,
     models: DataTypes<'static>,
     pub(crate) targets: IdMap<ExprId, String>,
@@ -449,6 +453,7 @@ pub(crate) fn from_checked(
         DataTypes::new(&program, &FieldWrites::from_program(&program))
     };
     Snapshot {
+        source_symbols: BTreeMap::new(),
         models,
         service: service::Scope::current()
             .map_or_else(service::Receipt::unavailable, |s| s.receipt()),
@@ -492,6 +497,9 @@ impl Preservation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BehaviorEquivalence {
+    Proven,
+    Different,
+    Unknown,
     Unsupported,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -552,6 +560,7 @@ pub struct ComparisonDependencies {
 pub struct ComparisonChange {
     pub base: Option<Digests>,
     pub behavior_equivalent: BehaviorEquivalence,
+    pub behavior: BehaviorResult,
     pub contract_preserved: Preservation,
     pub implementation_verified: bool,
     pub input_symbols: BTreeMap<String, String>,
@@ -570,6 +579,7 @@ pub struct ComparisonWork {
     pub base_bytes: usize,
     pub base_edges: usize,
     pub comparison_queries: usize,
+    pub behavior: BehaviorWork,
     pub predicate_bytes: usize,
     pub target_bytes: usize,
     pub target_edges: usize,
@@ -591,6 +601,8 @@ pub fn compare(a: &Snapshot, b: &Snapshot, options: &Options) -> Json {
     reason = "one comparison session shares solver declarations and revision-specific name environments; keeping obligation queries beside status aggregation makes uncertainty and violation handling auditable"
 )]
 pub fn compare_typed(a: &Snapshot, b: &Snapshot, options: &Options) -> Comparison {
+    let (mut behaviors, behavior_work) =
+        compare_behavior(a, b, options, &mut ProofCache::default());
     let standalone = service::Scope::current()
         .is_none()
         .then(service::Scope::begin);
@@ -878,7 +890,10 @@ pub fn compare_typed(a: &Snapshot, b: &Snapshot, options: &Options) -> Compariso
             symbol: key.to_owned(),
             contract_preserved: status,
             implementation_verified: proof_b == Some(&Status::Proven),
-            behavior_equivalent: BehaviorEquivalence::Unsupported,
+            behavior_equivalent: behaviors
+                .get(key)
+                .map_or(BehaviorEquivalence::Unsupported, |r| r.status),
+            behavior: behaviors.remove(key).unwrap_or_default(),
             purity: ComparisonPurity {
                 base_declared: pure_a,
                 target_declared: pure_b,
@@ -925,6 +940,7 @@ pub fn compare_typed(a: &Snapshot, b: &Snapshot, options: &Options) -> Compariso
         uncertainty: unknown,
         work: ComparisonWork {
             comparison_queries,
+            behavior: behavior_work,
             predicate_bytes,
             base_edges: a.dependency_edges,
             target_edges: b.dependency_edges,

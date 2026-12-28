@@ -18,6 +18,7 @@ fn captures_mode(a: &str, b: &str, retained: bool) -> (Capture, Capture) {
         base: String::new(),
         fail_on_growth: false,
         fail_on_contract_removal: false,
+        fail_on_result_change: false,
     };
     let mut revision = crate::compiler_db::revision::AnalysisRevision::default();
     fs::write(scratch.0.join("main.wi"), a).unwrap();
@@ -219,6 +220,7 @@ fn options(root: &Path) -> Options {
         base: resolve_base(root, "HEAD").unwrap(),
         fail_on_growth: false,
         fail_on_contract_removal: false,
+        fail_on_result_change: false,
     }
 }
 #[test]
@@ -312,6 +314,7 @@ fn semantic_diff_affected_semantic_work_scales_with_edit() {
             base: String::new(),
             fail_on_growth: false,
             fail_on_contract_removal: false,
+            fail_on_result_change: false,
         };
         let source = format!(
             "fn edited() -> i64 {{ return 1; }} fn main() {{ edited(); }} {}",
@@ -415,6 +418,7 @@ fn semantic_diff_unmatched_flowed_calls_retry_full_capture_and_match_cold() {
         base: String::new(),
         fail_on_growth: false,
         fail_on_contract_removal: false,
+        fail_on_result_change: false,
     };
     let path = scratch.0.join("main.wi");
     let compiler_options = crate::CompilerOptions::debug();
@@ -671,6 +675,8 @@ fn semantic_diff_shared_caller_work_on_dense_graphs() {
             .map(|i| SymbolChange {
                 body_changed: false,
                 result_change: None,
+                behavior: None,
+                behavior_equivalent: None,
                 cause: vec![],
                 contract: None,
                 effects: None,
@@ -1049,6 +1055,7 @@ fn incremental_oracle(sources: &[&str]) {
         base: String::new(),
         fail_on_growth: false,
         fail_on_contract_removal: false,
+        fail_on_result_change: false,
     };
     let mut revision = crate::compiler_db::revision::AnalysisRevision::default();
     let mut previous: Option<Capture> = None;
@@ -1159,6 +1166,7 @@ fn semantic_diff_incremental_query_scaling() {
                 base: String::new(),
                 fail_on_growth: false,
                 fail_on_contract_removal: false,
+                fail_on_result_change: false,
             };
             let mut source = "fn leaf(c: BlockingCell<i64>) {}\n".to_owned();
             for i in 0..size {
@@ -1350,6 +1358,7 @@ fn semantic_diff_incremental_dependency_edits_match_cold() {
         base: String::new(),
         fail_on_growth: false,
         fail_on_contract_removal: false,
+        fail_on_result_change: false,
     };
     fs::write(scratch.0.join("main.wi"), "import dep; @effects(no_wait) fn call(c: BlockingCell<i64>) { dep::leaf(c); } fn main() {}").unwrap();
     let mut revision = crate::compiler_db::revision::AnalysisRevision::default();
@@ -1405,6 +1414,7 @@ fn semantic_diff_report_failure_invalidates_retained_snapshot() {
         base: String::new(),
         fail_on_growth: false,
         fail_on_contract_removal: false,
+        fail_on_result_change: false,
     };
     let entry = Path::new("main.wi");
     let mut revision = crate::compiler_db::revision::AnalysisRevision::default();
@@ -1443,6 +1453,7 @@ fn semantic_diff_retained_free_declaration_deltas_scale() {
             base: String::new(),
             fail_on_growth: false,
             fail_on_contract_removal: false,
+            fail_on_result_change: false,
         };
         let mut source = String::new();
         for i in 0..size {
@@ -1609,6 +1620,7 @@ fn semantic_diff_first_rust_bridge_retries_and_matches_cold() {
         base: String::new(),
         fail_on_growth: false,
         fail_on_contract_removal: false,
+        fail_on_result_change: false,
     };
     let mut compiler = crate::CompilerOptions::debug();
     compiler.offline = true;
@@ -1675,6 +1687,7 @@ fn semantic_diff_retained_witness_coordinates_do_not_accumulate() {
         base: String::new(),
         fail_on_growth: false,
         fail_on_contract_removal: false,
+        fail_on_result_change: false,
     };
     let entry = Path::new("main.wi");
     let source =
@@ -1729,6 +1742,7 @@ fn semantic_diff_retained_unrelated_generic_does_not_rebuild() {
             base: String::new(),
             fail_on_growth: false,
             fail_on_contract_removal: false,
+            fail_on_result_change: false,
         };
         let entry = Path::new("main.wi");
         let mut source = String::from(
@@ -1790,6 +1804,7 @@ fn semantic_diff_retained_unrelated_modules_scale() {
             base: String::new(),
             fail_on_growth: false,
             fail_on_contract_removal: false,
+            fail_on_result_change: false,
         };
         let entry = Path::new("main.wi");
         let mut source = String::from("import dep;\n");
@@ -1860,6 +1875,7 @@ fn semantic_diff_retained_method_and_effectful_neighbors_scale() {
                 base: String::new(),
                 fail_on_growth: false,
                 fail_on_contract_removal: false,
+                fail_on_result_change: false,
             };
             let entry = Path::new("main.wi");
             let signature = if method {
@@ -2009,6 +2025,7 @@ fn retained_specialized_edit_scaling(selected: &str) {
                 base: String::new(),
                 fail_on_growth: false,
                 fail_on_contract_removal: false,
+                fail_on_result_change: false,
             };
             let entry = Path::new("main.wi");
             let mut suffix = format!("\n{main}\n");
@@ -2093,6 +2110,7 @@ fn retained_imported_edit_scaling(shape: &str) {
             base: String::new(),
             fail_on_growth: false,
             fail_on_contract_removal: false,
+            fail_on_result_change: false,
         };
         let entry = Path::new("main.wi");
         let mut source = String::from(if shape == "imported_default" {
@@ -2184,6 +2202,7 @@ fn semantic_diff_retained_generic_instantiation_lifecycle() {
         base: String::new(),
         fail_on_growth: false,
         fail_on_contract_removal: false,
+        fail_on_result_change: false,
     };
     let entry = Path::new("main.wi");
     fs::write(
@@ -2259,6 +2278,7 @@ fn semantic_diff_retained_generic_unused_imports_scale() {
             base: String::new(),
             fail_on_growth: false,
             fail_on_contract_removal: false,
+            fail_on_result_change: false,
         };
         let entry = Path::new("main.wi");
         fs::write(
@@ -2322,6 +2342,7 @@ fn semantic_diff_retained_large_unchanged_boundary_scale() {
             base: String::new(),
             fail_on_growth: false,
             fail_on_contract_removal: false,
+            fail_on_result_change: false,
         };
         let entry = Path::new("main.wi");
         let mut source = String::from("fn leaf(c:BlockingCell<i64>) {          }\nfn large() {\n");
@@ -2376,6 +2397,7 @@ fn semantic_diff_competing_witness_chain_scales() {
             base: String::new(),
             fail_on_growth: false,
             fail_on_contract_removal: false,
+            fail_on_result_change: false,
         };
         let entry = Path::new("main.wi");
         let mut source = String::from("fn noop() {} fn main() {}\n");
@@ -2444,6 +2466,7 @@ fn semantic_diff_candidate_reclamation_is_amortized() {
             base: String::new(),
             fail_on_growth: false,
             fail_on_contract_removal: false,
+            fail_on_result_change: false,
         };
         let entry = Path::new("main.wi");
         let mut source = String::from("fn leaf(c:BlockingCell<i64>) {}\nfn main() {}\n");
@@ -2784,6 +2807,7 @@ fn semantic_diff_rename_cold_and_retained_agree() {
         base: String::new(),
         fail_on_growth: false,
         fail_on_contract_removal: false,
+        fail_on_result_change: false,
     };
     let mut revision = crate::compiler_db::revision::AnalysisRevision::default();
     fs::write(scratch.0.join("main.wi"), source).unwrap();
@@ -3935,6 +3959,7 @@ fn semantic_diff_io_retains_unchanged_owner_between_edits() {
         base: String::new(),
         fail_on_growth: true,
         fail_on_contract_removal: false,
+        fail_on_result_change: false,
     };
     let mut revision = crate::compiler_db::revision::AnalysisRevision::default();
     let mut previous = None;
@@ -4170,6 +4195,7 @@ fn semantic_diff_io_category_contract_imports() {
             base: String::new(),
             fail_on_growth: false,
             fail_on_contract_removal: false,
+            fail_on_result_change: false,
         };
         fs::write(scratch.0.join("main.wi"),format!("{import} @effects(no_fs_write) fn guard(){{println(1);{call};println(2);}} fn main(){{guard();}}")).unwrap();
         let mut revision = crate::compiler_db::revision::AnalysisRevision::default();

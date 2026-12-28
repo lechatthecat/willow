@@ -169,13 +169,13 @@ v4 JSON report, including bindings, digests, proof/comparison evidence and neste
 effect reports. `--format json` emits the full compact v4 JSON report. These
 presentation choices do not change verification policy or exit codes.
 
-Body edits are reported as `body changed` and `Result change: not checked`,
-including functions annotated `@verified`. Verification checks the new program's
-contracts; it does not determine whether old and new computation results agree
-or whether a computed result is correct. Comparison of results for `@verified`
-functions is planned separately. Whitespace and comments do not count as edits.
-In v3 changes (and v4 effect changes), additive `body_changed` and, when true,
-`result_change: "not checked"` fields expose this evidence. Consumers must not
+Body edits are reported as `body changed`. Matching, proven `@pure @verified`
+functions also receive a result comparison; other edits remain `Result change:
+not checked` with a reason. This does not establish that a specification is
+correct. Whitespace and comments do not count as edits.
+In v3 changes (and v4 effect changes), `body_changed`, `result_change`,
+`behavior_equivalent` and `behavior` expose this evidence; see
+[Comparing verified results](#comparing-verified-results). Consumers must not
 interpret a nonempty `changes` list as a violation: use status and violation
 counts. Body-only changes do not trigger `--fail-on effect-growth`.
 Short text lists at most eight impacted callers per body edit; `--explain` and
@@ -333,3 +333,32 @@ option remains supported, but cannot be combined with either selector.
 Generated bindings use readable names such as `first_task`; numeric suffixes avoid
 existing names, while the join retains the original binding, such as
 `let first = first_task.join();`.
+
+### Comparing verified results
+
+`willow verify-edit --base BASE` compares edited function results when both
+revisions are `@pure @verified` and their implementation proofs succeeded.
+Text, `--explain` and JSON report proven equivalence, a concrete difference with
+inputs and both results, or an explicit reason why the result was not checked.
+The comparison uses the intersection of the old and new `requires` domains;
+an empty intersection is vacuously equivalent. Checked arithmetic, including
+possible overflow, must verify before a result claim is made.
+
+The JSON behavior evidence uses `PROVEN`, `DIFFERENT`, `UNKNOWN` or `UNSUPPORTED`.
+Counterexamples contain one SMT model's input values and `old_result` and
+`new_result`; `input_symbols` maps solver input names to parameter names.
+Pure concrete arithmetic, branches and immutable values use the existing
+verifier encoding. Abstract calls and loops currently return `UNKNOWN`;
+heap verification, changed signatures/data definitions and unverified functions
+are not compared. Renames retain conservative impact reporting.
+
+Proven equivalent body-only edits omit their impacted callers. Other effect,
+contract, call-target and API changes retain their own impact evidence.
+A result difference does not change the default exit policy. Add
+`--fail-on result-change` to count a concrete result difference as a policy
+violation (exit 1 for a complete report); existing incomplete/error codes remain.
+Both the default schema and `--schema v4` carry this result evidence.
+
+This compares only verified function results. It does not establish equivalence
+of I/O, mutable state, retries or duplicate execution. See
+[`verified_result_comparison.wi`](../example/verified_result_comparison.wi).

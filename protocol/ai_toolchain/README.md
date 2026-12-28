@@ -409,3 +409,32 @@ the query does not infer that permission from missing context facts.
 The `suggest_parallel` capability exposes `willow suggest parallel [SELECTOR]` and explicit revision-bound preparation. Use `--format json --all --explain` to inspect eligibility, benefit, coverage and witnesses. Only ELIGIBLE may be prepared; UNKNOWN/BLOCKED is never edit authorization. Preparation requires `--prepare ID --revision REV` with matching source/project scope and no selector. Preview, cold validate, explicit apply and requery remain separate steps. See [the suggestion protocol](PARALLEL_SUGGESTIONS.md) and [schema](suggest-parallel-v1.schema.json). Compilation is necessary but does not establish behavioral equivalence.
 
 The explicit [extended policy](PARALLEL_EXTENDED.md) adds `parallel --extended`, lexical scope reports, checked opportunities, synchronization evidence, `--profile FILE`, and the revision-bound compiler batch API. Strict-v1 remains the default.
+
+### Comparing verified results
+
+`willow verify-edit --base BASE` compares edited function results when both
+revisions are `@pure @verified` and their implementation proofs succeeded.
+Text, `--explain` and JSON report proven equivalence, a concrete difference with
+inputs and both results, or an explicit reason why the result was not checked.
+The comparison uses the intersection of the old and new `requires` domains;
+an empty intersection is vacuously equivalent. Checked arithmetic, including
+possible overflow, must verify before a result claim is made.
+
+The JSON behavior evidence uses `PROVEN`, `DIFFERENT`, `UNKNOWN` or `UNSUPPORTED`.
+Counterexamples contain one SMT model's input values and `old_result` and
+`new_result`; `input_symbols` maps solver input names to parameter names.
+Pure concrete arithmetic, branches and immutable values use the existing
+verifier encoding. Abstract calls and loops currently return `UNKNOWN`;
+heap verification, changed signatures/data definitions and unverified functions
+are not compared. Renames retain conservative impact reporting.
+
+Proven equivalent body-only edits omit their impacted callers. Other effect,
+contract, call-target and API changes retain their own impact evidence.
+A result difference does not change the default exit policy. Add
+`--fail-on result-change` to count a concrete result difference as a policy
+violation (exit 1 for a complete report); existing incomplete/error codes remain.
+Both the default schema and `--schema v4` carry this result evidence.
+
+This compares only verified function results. It does not establish equivalence
+of I/O, mutable state, retries or duplicate execution. See
+[`verified_result_comparison.wi`](../../example/verified_result_comparison.wi).

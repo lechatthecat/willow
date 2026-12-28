@@ -202,7 +202,14 @@ pub fn incomplete(reason: String) -> Report {
     }
 }
 
-fn capture(
+fn verification_options() -> verification::Options {
+    verification::Options {
+        artifacts: None,
+        ..Default::default()
+    }
+}
+
+pub(super) fn capture(
     inputs: &tree::Tree,
     entry: &Path,
     cache: &mut ProofCache,
@@ -220,14 +227,20 @@ fn capture(
     if !program.imports.is_empty() || inputs.contains_key("project.toml") {
         return modular_capture::capture(inputs, entry, cache);
     }
-    Ok(comparison::capture(
-        program,
-        &verification::Options {
-            artifacts: None,
-            ..Default::default()
-        },
-        cache,
-    ))
+    let mut snapshot = comparison::capture(program, &verification_options(), cache);
+    for item in &snapshot.program.items {
+        if let crate::parser::ast::Item::Function(f) = item {
+            snapshot.source_symbols.insert(
+                format!(
+                    "{}::function::{}",
+                    entry.to_string_lossy().replace('\\', "/"),
+                    f.name
+                ),
+                f.name.clone(),
+            );
+        }
+    }
+    Ok(snapshot)
 }
 fn consistent(inputs: &tree::Tree, actual: &comparison::Lock) -> Result<bool> {
     inputs
@@ -412,16 +425,11 @@ fn transaction(
     let mut cache = ProofCache::default();
     let a = capture(&before, &entry, &mut cache)?;
     let b = capture(&target, &entry, &mut cache)?;
-    let compared = comparison::compare_typed(
-        &a,
-        &b,
-        &verification::Options {
-            artifacts: None,
-            ..Default::default()
-        },
-    );
+    let compared = comparison::compare_typed(&a, &b, &verification_options());
     // Preserve effect policy coverage in v2 as well as the unchanged v1 entry point.
-    let report = super::verify_effects_in(options, &without_lock(&before), &without_lock(&target))?;
+    let mut report =
+        super::verify_effects_in(options, &without_lock(&before), &without_lock(&target))?;
+    super::behavior::apply_comparison(options, &a, &compared, &mut report);
     ensure!(
         report
             .base

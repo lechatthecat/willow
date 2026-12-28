@@ -285,8 +285,22 @@ fn g04_crossed_parameter_names() {
 #[test]
 fn g05_result_parameter_bound_to_the_caller_parameter_by_the_lambda_body() {
     clean_items(
-        "fn twice_all<T>(xs: Array<T>, f: fn(T) -> T) -> Array<T> { return map_cl(xs, |x| f(f(x))); }",
-        "let ys: Array<i64> = twice_all([1, 2], |v| v + 1);",
+        // Known read-only callees isolate result inference from opaque callback effects.
+        "fn twice_all<T>(xs: Array<T>) -> Array<T> { return map_cl(xs, |x| identity(identity(x))); }",
+        "let ys: Array<i64> = twice_all([1, 2]);",
+    );
+}
+
+#[test]
+fn generic_nested_callback_preserves_read_only_uncertainty() {
+    let errors = check_source(&format!(
+        "{DECLS} fn twice_all<T>(xs:Array<T>, f:fn(T)->T)->Array<T> {{return map_cl(xs, |x| f(f(x)));}} fn main() {{let ys:Array<i64> =twice_all([1,2], |v| v+1);}}"
+    ));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.code == crate::diagnostics::ErrorCode::E2408 && e.undetermined),
+        "{errors:?}"
     );
 }
 

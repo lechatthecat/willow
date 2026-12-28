@@ -394,13 +394,25 @@ fn p30c_result_only_parameter_bound_from_the_expected_type() {
 }
 
 #[test]
+fn generic_interface_result_does_not_promise_fresh_storage() {
+    let (errors, _) = check(
+        "interface Maker {fn empty<U>(self)->Array<U>;} class Mk implements Maker {pub init(self) {} pub fn empty<U>(self)->Array<U> {return [];}} fn fill<M:Maker>(m:M) {let a:Array<i64> =m.empty(); a.push(1);} fn main() {fill(new Mk());}",
+    );
+    assert!(
+        errors.iter().any(|e| e.code == ErrorCode::E0301),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn p30e_result_only_parameter_through_an_interface_bound() {
     // Inside the generic function only the bound's signature is known: the
     // annotation alone decides `U` there, and each concrete instance then
     // calls the class copy with the same binding.
     let copies = assert_clean(
-        "interface Maker { fn empty<U>(self) -> Array<U>; } class Mk implements Maker { pub init(self) {} pub fn empty<U>(self) -> Array<U> { return []; } } fn fill<M: Maker>(m: M) -> i64 { let a: Array<i64> = m.empty(); let b: Array<String> = m.empty(); a.push(1); b.push(\"x\"); return a.len() + b.len(); } fn main() { println(fill(new Mk())); }",
+        "interface Maker { fn empty<U>(self) -> Array<U>; } class Mk implements Maker { pub init(self) {} pub fn empty<U>(self) -> Array<U> { return []; } } fn fill<M: Maker>(m: M) -> i64 { let a: Array<i64> = m.empty(); let b: Array<String> = m.empty(); return a.len() + b.len(); } fn main() { println(fill(new Mk())); }",
     );
+    // Read the arrays: an interface signature does not promise fresh storage.
     // Method copies `Mk.empty<i64>` and `Mk.empty<String>`.
     assert_eq!(copies, 2);
     assert_one(

@@ -1,0 +1,13 @@
+// Change +1 to +2, then use verify-edit against the original Git revision.
+@pure @verified
+fn score(x:i64)->i64
+    requires x>=0 && x<100
+    ensures result>=0
+{
+    return x*x+1;
+}
+
+fn main() {
+    if score(3)!=10 { panic("unexpected verified result"); }
+    println(score(3));
+}
