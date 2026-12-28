@@ -28,6 +28,13 @@ Interactive or intentionally non-terminating examples should contain:
 ```
 
 Manual examples remain runnable, but the automated example catalog does not execute them.
+The CI example audit also runs `willow check` on every official source (or its
+containing project), including manual and future examples. Success is required
+by default. `check-expectations.json` records the exact error-code sets for
+intentional diagnostic examples and standalone library modules without `main`.
+It also names the application entry point that checks each package-library example.
+An unexpected error, missing expected error, or stale expectation fails the gate.
+The full audit runs in CI; focused checks can select individual integration tests.
 
 ## Deferred cleanup
 
@@ -114,6 +121,29 @@ needed or supported. See [same_task_await.wi](same_task_await.wi).
 let n = depth(10);
 let (sum, name) = join(spawn total([10, 20]), spawn label(7));
 ```
+
+## Shared operations and callable parameters
+
+A by-value parameter gives read-only access to ordinary mutable storage.
+Invoking a function value and operating on a synchronized handle do not replace
+that handle. Pass them directly to named helpers:
+
+```willow
+pub fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }
+fn worker(jobs: Channel<i64>, stats: Mutex<i64>) {
+    let job = jobs.recv();
+    lock stats as mut total { total = total + job; }
+}
+```
+
+`spawn worker(jobs, stats)` uses the same rule. `RwLock` guard operations and
+atomic operations also accept shared handles. Guarded writes still require the
+appropriate lock mode, and sending or storing a borrowed mutable object is
+checked independently. Ordinary class fields, arrays, maps and sets still need
+`&mut` for writes through parameters. A callback that writes captured storage
+also needs a mutable callable parameter and an explicit `&mut` argument;
+read-only callback parameters accept readers and immutable captures.
+See [locks.wi](locks.wi) and [function_values.wi](function_values.wi).
 
 ## Sharing mutable objects
 

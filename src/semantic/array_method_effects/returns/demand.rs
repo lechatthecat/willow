@@ -127,7 +127,7 @@ fn private_destinations(g: &Payloads) -> HashSet<Id> {
     for step in g.steps.iter().chain(g.callbacks.values().flatten()) {
         match step {
             Step::Write(_, _, source, _) | Step::Writable(source) => pending.push(*source),
-            Step::Invoke(target, args, _) => {
+            Step::Invoke(target, args, _, _) => {
                 pending.push(*target);
                 pending.extend(args);
             }

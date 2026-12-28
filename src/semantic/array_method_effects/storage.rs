@@ -1104,6 +1104,7 @@ impl Storage {
         );
     }
     pub fn load(&mut self, base: usize, role: Role, result: usize) {
+        let role = role.storage();
         if role == Role::Any && !std::mem::replace(&mut self.wildcard_reads, true) {
             // A first wildcard subscriber may arrive after concrete slots.
             let slots: Vec<_> = self
@@ -1153,6 +1154,7 @@ impl Storage {
         }
     }
     fn slot(&mut self, site: usize, role: Role) -> usize {
+        let role = role.storage();
         *self.slots.entry((site, role.clone())).or_insert_with(|| {
             let slot = self.entries.len();
             self.entries.push(Entry::default());
@@ -3121,6 +3123,22 @@ impl Storage {
             }
         }
     }
+    // Capability-qualified projections share physical slots. Canonicalize only
+    // the memory solver's view; summary paths retain the access qualifier.
+    fn canonical_loads(
+        loads: &[(usize, Role, usize)],
+    ) -> std::borrow::Cow<'_, [(usize, Role, usize)]> {
+        if loads.iter().any(|(_, role, _)| *role == Role::GuardedCell) {
+            std::borrow::Cow::Owned(
+                loads
+                    .iter()
+                    .map(|(from, role, to)| (*from, role.clone().storage(), *to))
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(loads)
+        }
+    }
     pub fn ordered(
         &mut self,
         upper: &Storage,
@@ -3130,6 +3148,8 @@ impl Storage {
         bindings: &Bindings,
         repeated: impl Fn(usize, usize) -> bool,
     ) {
+        let canonical = Self::canonical_loads(loads);
+        let loads = canonical.as_ref();
         self.wildcard_reads |= loads.iter().any(|(_, r, _)| *r == Role::Any);
         self.control(events);
         let live = self.flow.reachable();

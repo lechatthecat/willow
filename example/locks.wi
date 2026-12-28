@@ -1,7 +1,9 @@
-// locks.wi — the shared-state cells: Mutex<T>, RwLock<T>, BlockingCell<T>.
+// locks.wi — shared handles for guarded and atomic operations.
 //
+// Synchronized operations accept by-value and shared parameters without &mut.
+// Replacing a handle or writing ordinary borrowed storage still requires &mut.
 //
-// All three are compiler-known, always-in-scope cells. They are Send + Sync
+// These handles are compiler-known, always-in-scope cells. They are Send + Sync
 // (when their contents are), so the same cell can be handed to several tasks.
 // The element type is inferred from the constructor argument, or written
 // explicitly: `Mutex<i64>::new(0)`.
@@ -47,7 +49,7 @@ fn main() {
         println(value);   // 5, with the two tasks running concurrently
     }
 
-    // RwLock holding a String, written then read back. Each call is a single
+    // BlockingRwCell holding a String, written then read back. Each call is a single
     // atomic operation, which is enough for a value nobody read-modify-writes.
     let config = BlockingRwCell::new("dev");
     println(config.read());   // dev

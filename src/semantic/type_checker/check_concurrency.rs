@@ -16,15 +16,9 @@ impl TypeChecker {
             } else {
                 Type::Void
             };
-            if let SelectCaseKind::Send { channel, .. } | SelectCaseKind::Recv { channel, .. } =
-                &case.kind
-            {
-                self.local.array_access.require_access(
-                    channel.id(),
-                    channel.span(),
-                    super::array_access::AccessReason::MutableReference,
-                );
-            }
+            // Select uses the same synchronized channel operations as method
+            // calls. Readiness does not borrow the handle mutably; the selected
+            // send still transfers its value below.
             // Lowering evaluates the channel and its proposed value once,
             // in order, even if the channel is full and default wins.
             if let SelectCaseKind::Send { channel, value } = &case.kind {

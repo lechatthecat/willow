@@ -12,7 +12,8 @@ import std::collections::Array;
 fn double(x: i64) -> i64 { return x * 2; }
 fn inc(x: i64) -> i64 { return x + 1; }
 
-// Generic code receives either kind.
+// Generic code receives either kind by value; invocation needs no &mut.
+// A callback that writes captures instead needs an explicit mutable contract.
 fn apply_twice<T>(f: fn(T) -> T, value: T) -> T { return f(f(value)); }
 
 // Return values: a named function or a capturing lambda, same type.

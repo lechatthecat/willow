@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "examples/check.rs"]
+mod check;
+
 // ── Example files ───────────────────────────────────────────────────────────
 
 #[allow(
@@ -2620,6 +2623,7 @@ fn test_constructor_flow_example() {
 
 #[test]
 fn test_runnable_example_files_compile_and_run() {
+    check::run_official_example_checks();
     run_rust_project_examples();
     run_native_library_example();
     for &(path, expected) in runnable_example_cases() {

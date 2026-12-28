@@ -16268,7 +16268,7 @@ fn parameter_capabilities_synchronized_handles_follow_write_modes() {
         for mode in ["", "&mut "] {
             let source = format!("fn test(x:{mode}{ty}){{{operation}}}");
             let ds = errors(&source);
-            assert_eq!(ds.is_empty(), !mode.is_empty(), "{source}: {ds:?}");
+            assert!(ds.is_empty(), "{source}: {ds:?}");
             assert!(
                 ds.iter().all(|d| d.code == ErrorCode::E0301),
                 "{source}: {ds:?}"
@@ -16276,10 +16276,7 @@ fn parameter_capabilities_synchronized_handles_follow_write_modes() {
         }
         for binding in ["let x=h.value;", "let first=h.value;let x=first;"] {
             let source = format!("class H{{pub value:{ty};}}fn test(h:H){{{binding}{operation}}}");
-            assert!(
-                errors(&source).iter().any(|d| d.code == ErrorCode::E0301),
-                "{source}"
-            );
+            assert!(errors(&source).is_empty(), "{source}");
         }
     }
     for source in [
@@ -16297,10 +16294,7 @@ fn parameter_capabilities_synchronized_handles_follow_write_modes() {
         "class W{pub n:i64;pub fn add(&mut self){self.n+=1;}}fn test(x:Mutex<W>){lock x as mut v{v.add();}}",
         "fn test(x:AtomicI64){let f=||{x.add(1);};f();}",
     ] {
-        assert!(
-            errors(source).iter().any(|d| d.code == ErrorCode::E0301),
-            "{source}"
-        );
+        assert!(errors(source).is_empty(), "{source}");
     }
 }
 
@@ -16628,7 +16622,7 @@ fn parameter_capabilities_named_callable_capture_preserves_returned_origins() {
 }
 
 #[test]
-fn parameter_capabilities_channel_state_requires_writable_provenance() {
+fn parameter_capabilities_channel_state_supports_shared_operations() {
     for op in [
         "c.close();",
         "c.send(1);",
@@ -16650,10 +16644,7 @@ fn parameter_capabilities_channel_state_requires_writable_provenance() {
                 };
                 let src = format!("fn f({param}){{{setup}{body}}}");
                 let ds = errors(&src);
-                assert!(
-                    ds.iter().any(|d| d.code == ErrorCode::E0301),
-                    "{src}: {ds:?}"
-                );
+                assert!(ds.is_empty(), "{src}: {ds:?}");
                 let writable = src.replacen(':', ":&mut ", 1);
                 let ds = errors(&writable);
                 assert!(ds.is_empty(), "{writable}: {ds:?}");
@@ -16895,4 +16886,358 @@ fn parameter_capabilities_task_control_projections_and_readers() {
     let source = "fn observe(input:Task<i64>)->i64{input.join()} fn observe_result(input:Task<i64>)->Result<i64,Cancelled>{input.join_result()}";
     let ds = errors(source);
     assert!(ds.is_empty(), "{source}: {ds:?}");
+}
+
+#[test]
+fn synchronized_operation_capabilities() {
+    for source in [
+        "class Item {pub n:i64;} fn worker(m:Mutex<Item>){lock m as mut item {item.n=1;}} fn relay(m:Mutex<Item>){worker(m);}",
+        "fn worker(m:Mutex<Array<i64>>){lock m as mut items {items[0]=1;}} fn relay(m:Mutex<Array<i64>>){worker(m);}",
+        "fn worker(m:RwLock<Array<i64>>){lock write m as mut items {items[0]=1;}} fn relay(m:RwLock<Array<i64>>){worker(m);}",
+        "fn worker(c: Channel<i64>, m: Mutex<i64>) { c.send(1); lock m as mut n { n = 1; } } fn forward(c: Channel<i64>, m: Mutex<i64>) { worker(c, m); }",
+        "fn worker(c: Channel<i64>, m: Mutex<i64>) { c.send(1); lock m as mut n { n = 1; } } fn main() { let c: Channel<i64> = Channel::new(); let m = Mutex::new(0); let task = spawn worker(c, m); task.join(); }",
+        "class Item { pub n: i64; } fn worker(m: Mutex<Item>) { lock m as mut item { item.n = 1; } }",
+        "fn worker(m: Mutex<Array<i64>>) { lock m as mut items { items[0] = 1; } }",
+        "fn worker(m: Mutex<i64>) { lock m as mut n { n = n + 1; } }",
+        "fn worker(m: RwLock<i64>) { lock write m as mut n { n = n + 1; } }",
+        "fn worker(a: AtomicI64) { a.store(1); a.add(1); a.sub(1); a.swap(2); }",
+        "fn worker(a: AtomicBool) { a.store(true); a.swap(false); }",
+        "fn worker(c: BlockingCell<i64>) { c.set(1); println(c.get()); }",
+        "fn worker(c: BlockingRwCell<i64>) { c.write(1); println(c.read()); }",
+        "fn worker(c: Channel<i64>) { c.send(1); c.close(); }",
+        "fn worker(c: Channel<i64>) -> i64 { return c.recv(); }",
+        "class Holder { pub m: Mutex<i64>; } fn worker(h: Holder) { lock h.m as mut n { n = 2; } }",
+    ] {
+        let errors = errors(source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+}
+
+#[test]
+fn synchronized_operation_preserves_ordinary_write_obligations() {
+    for source in [
+        "class Holder { pub m: Mutex<i64>; } fn worker(h: Holder) { h.m = Mutex::new(1); }",
+        "fn worker(a: Array<i64>, c: Channel<Array<i64>>) { c.send(a); }",
+        "fn worker(a: Array<i64>, c: BlockingCell<Array<i64>>) { c.set(a); }",
+        "class Item { pub n: i64; } fn worker(x: Item) { x.n = 1; }",
+    ] {
+        assert!(!errors(source).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn symbolic_callable_operation_capabilities() {
+    for source in [
+        "fn twice<T>(f: fn(T)->T, x:T)->T { f(f(x)) } fn main(){println(twice(|x:String|x+\"!\",\"hi\"));}",
+        "fn twice<T>(f: fn(T)->T, x:T)->T { f(f(x)) } fn main(){let n=3;println(twice(|x:i64|x+n,1));}",
+        "pub fn twice<T>(f: fn(T)->T, x:T)->T { f(f(x)) }",
+        "fn twice<T>(f: fn(T)->T, x:T)->T { f(f(x)) } fn main(){println(twice(|x:i64|x+1,1));}",
+        "pub fn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }",
+        "pub fn apply(f: fn(i64) -> i64, x: i64) -> i64 { let alias = f; return alias(x); }",
+        "class Holder { pub f: fn(i64) -> i64; } pub fn apply(h: Holder, x: i64) -> i64 { return (h.f)(x); }",
+        "pub fn apply(fs: Array<fn(i64) -> i64>, x: i64) -> i64 { return fs[0](x); }",
+    ] {
+        let errors = errors(source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+}
+
+#[test]
+fn symbolic_callable_depth_and_fanout_work() {
+    for depth in [8, 16, 32] {
+        for fanout in [1, 8, 16] {
+            let mut source =
+                String::from("pub fn apply(f: fn(i64) -> i64, x: i64) -> i64 { let a0 = f;");
+            for i in 1..depth {
+                source.push_str(&format!("let a{i} = a{};", i - 1));
+            }
+            for _ in 0..fanout {
+                source.push_str(&format!("a{}(x);", depth - 1));
+            }
+            source.push_str("return x; }");
+            SYMBOLIC_STATES.set(0);
+            SYMBOLIC_EDGES.set(0);
+            SYMBOLIC_VISITS.set(0);
+            assert!(errors(&source).is_empty(), "{source}");
+            let states = SYMBOLIC_STATES.get();
+            let edges = SYMBOLIC_EDGES.get();
+            let visits = SYMBOLIC_VISITS.get();
+            assert!(states > 0);
+            assert!(visits <= 2 * edges, "{states} {edges} {visits}");
+            println!("depth={depth} fanout={fanout} states={states} edges={edges} visits={visits}");
+        }
+    }
+}
+
+#[test]
+fn callable_formal_contract_rejects_public_and_joined_mutable_captures() {
+    for visibility in ["", "pub "] {
+        for value in ["f", "flag ? f : alias"] {
+            let source = format!(
+                "{visibility}fn apply(f:fn()->i64)->i64{{f()}} fn test(flag:bool){{let mut k=0;let f=||->i64{{k=k+1;k}};let alias=f;println(apply({value}));}}"
+            );
+            let ds = errors(&source);
+            assert!(
+                ds.iter()
+                    .any(|d| matches!(d.code, ErrorCode::E0301 | ErrorCode::E2408)),
+                "{source}: {ds:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn callable_borrow_views_preserve_owned_callers_and_mutable_controls() {
+    for source in [
+        "pub fn apply(f:fn()->i64)->i64{f()} fn test(){let k=1;let f=||k;println(apply(f));}",
+        "pub fn apply(f:&mut fn()->i64)->i64{f()} fn test(){let mut k=0;let mut f:fn()->i64=||->i64{k=k+1;k};println(apply(&mut f));}",
+        "pub fn ignore(f:fn()->i64){} fn test(){let mut k=0;let f=||->i64{k=k+1;k};ignore(f);println(f());}",
+        "pub fn identity(f:fn()->i64)->fn()->i64{f} fn test(){let mut k=0;let f=||->i64{k=k+1;k};let g=identity(f);println(g());}",
+    ] {
+        let ds = errors(source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+}
+
+#[test]
+fn callable_official_function_values() {
+    let ds = check_imports(include_str!("../../../../example/function_values.wi"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn callable_generic_specializations_share_capability_rules() {
+    let source = "fn double(x:i64)->i64{x*2} fn twice<T>(f:fn(T)->T,x:T)->T{f(f(x))} fn main(){println(twice(double,1));println(twice(|s:String|s+\"!\",\"hi\"));}";
+    let (mut program, ds) =
+        crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap()).parse();
+    assert!(ds.is_empty());
+    let mut first = TypeChecker::new();
+    first.check_program(&program);
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    while let Some(instance) = first.generics.pending.pop_front() {
+        first.check_generic_instance(instance);
+    }
+    assert!(first.errors.is_empty(), "instances: {:?}", first.errors);
+    first.expand_generics(
+        &mut program,
+        &mut crate::semantic::type_checker::generics::FreshIds::default(),
+    );
+    let mut second = TypeChecker::new();
+    second.check_program(&program);
+    assert!(second.errors.is_empty(), "{:?}", second.errors);
+}
+
+#[test]
+fn callable_method_interface_and_projection_contracts() {
+    let declarations = "interface Runner { fn apply(self,f:fn()->i64)->i64; } class Run implements Runner { pub fn apply(self,f:fn()->i64)->i64 {f()} } class Holder { pub f:fn()->i64; } fn through(r:Runner,f:fn()->i64)->i64{r.apply(f)}";
+    for call in [
+        "new Run().apply(f)",
+        "through(new Run(),f)",
+        "new Run().apply(new Holder(f).f)",
+        "through(new Run(),[f][0])",
+    ] {
+        for writes in [false, true] {
+            let body = if writes { "n=n+1;n" } else { "n" };
+            let source = format!(
+                "{declarations} fn main(){{let mut n=1;let f=||->i64{{{body}}};println({call});}}"
+            );
+            let ds = interface_errors(&source);
+            if writes {
+                assert!(
+                    ds.iter()
+                        .any(|d| matches!(d.code, ErrorCode::E0301 | ErrorCode::E2408)),
+                    "{source}: {ds:?}"
+                );
+            } else {
+                assert!(ds.is_empty(), "{source}: {ds:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn synchronized_guarded_payload_origins_and_unrelated_operations() {
+    for kind in ["Mutex", "RwLock"] {
+        let mode = if kind == "RwLock" { "write " } else { "" };
+        let source = format!(
+            "fn worker(m:{kind}<Array<i64>>){{lock {mode}m as mut a {{a[0]=2;}}}} fn test(a:Array<i64>){{worker({kind}::new(a));}}"
+        );
+        let ds = errors(&source);
+        assert!(
+            ds.iter()
+                .any(|d| matches!(d.code, ErrorCode::E0301 | ErrorCode::E2408)),
+            "{source}: {ds:?}"
+        );
+    }
+    for body in [
+        "let m=Mutex::new(a);lock m as mut item {item[0]=2;}",
+        "let m=RwLock::new(a);lock write m as mut item {item[0]=2;}",
+        "let m=Mutex::new([a]);lock m as mut item {item[0][0]=2;}",
+    ] {
+        let source = format!(
+            "fn test(a:Array<i64>){{let unrelated=[0];unrelated[0]=1;{body}unrelated[0]=2;}}"
+        );
+        let ds = errors(&source);
+        assert!(
+            ds.iter()
+                .any(|d| matches!(d.code, ErrorCode::E0301 | ErrorCode::E2408)),
+            "{source}: {ds:?}"
+        );
+    }
+    let source = "fn worker(m:Mutex<Array<i64>>){let before=[0];before[0]=1;lock m as mut a {a[0]=2;}before[0]=3;} fn main(){let m=Mutex::new([0]);worker(m);}";
+    let ds = errors(source);
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn synchronized_projection_shares_storage_without_sharing_permission() {
+    for ordinary in [false, true] {
+        for borrowed_payload in [false, true] {
+            let mut access = Access {
+                active: true,
+                ..Default::default()
+            };
+            let handle = ExprId::fresh();
+            let payload = ExprId::fresh();
+            let guarded = ExprId::fresh();
+            let merged = ExprId::fresh();
+            let root = access.node(Key::Value(handle));
+            access.nodes[root].site = true;
+            access.nodes[root].origin = Some(Span::dummy());
+            if borrowed_payload {
+                let data = access.node(Key::Value(payload));
+                access.nodes[data].origin = Some(Span::dummy());
+            }
+            access.store_role(payload, handle, Role::cell());
+            access.select(handle, guarded, Role::GuardedCell);
+            access.alias(guarded, merged);
+            if ordinary {
+                let raw = ExprId::fresh();
+                access.select(handle, raw, Role::cell());
+                access.alias(raw, merged);
+            }
+            access.require_access(merged, Span::dummy(), AccessReason::ElementWrite);
+            assert_eq!(
+                !access.solve().is_empty(),
+                ordinary || borrowed_payload,
+                "ordinary={ordinary} borrowed_payload={borrowed_payload}"
+            );
+        }
+    }
+}
+
+#[test]
+fn callable_capability_environment_work_is_bounded() {
+    for writes in [false, true] {
+        for distinct in [false, true] {
+            let mut previous = None;
+            for width in [8, 16, 32] {
+                let captured = if writes { "seed=seed+1;seed" } else { "seed" };
+                let mut source = format!(
+                    "pub fn apply(f:fn()->i64)->i64{{f()}} fn main(){{let mut seed=1;let shared=||->i64{{{captured}}};"
+                );
+                for i in 0..width {
+                    if distinct {
+                        let captured = if writes {
+                            format!("n{i}=n{i}+1;n{i}")
+                        } else {
+                            format!("n{i}")
+                        };
+                        source.push_str(&format!(
+                            "let mut n{i}={i};let f{i}=||->i64{{{captured}}};println(apply(f{i}));"
+                        ));
+                    } else {
+                        source.push_str("println(apply(shared));");
+                    }
+                }
+                source.push('}');
+                SYMBOLIC_STATES.set(0);
+                SYMBOLIC_EDGES.set(0);
+                SYMBOLIC_VISITS.set(0);
+                ACCESS_PEAK.set(0);
+                let ds = errors(&source);
+                if writes {
+                    assert!(
+                        ds.iter()
+                            .any(|d| matches!(d.code, ErrorCode::E0301 | ErrorCode::E2408)),
+                        "{source}: {ds:?}"
+                    );
+                } else {
+                    assert!(ds.is_empty(), "{ds:?}");
+                }
+                // Formal, opaque and loan-witness roles are three finite product
+                // states per materialized node. Count all solver environments.
+                let states = 3 * SYMBOLIC_STATES.get();
+                let edges = 3 * SYMBOLIC_EDGES.get();
+                let visits = SYMBOLIC_VISITS.get();
+                let retained = ACCESS_PEAK.get();
+                assert!(visits <= 2 * (states + edges), "{states} {edges} {visits}");
+                if let Some((old_states, old_retained)) = previous {
+                    assert!(
+                        states <= 3 * old_states && retained <= 3 * old_retained,
+                        "{states} {retained}"
+                    );
+                }
+                previous = Some((states, retained));
+                println!(
+                    "writes={writes} distinct={distinct} width={width} product_states={states} product_edges={edges} visits={visits} retained={retained}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn callable_lambda_consumers_preserve_formal_contracts() {
+    for value in ["|g:fn()->i64|g()", "make()", "[make()][0]", "inferred()"] {
+        for write in [false, true] {
+            let body = if write { "n=n+1;n" } else { "n" };
+            let source = format!(
+                "fn make()->fn(fn()->i64)->i64{{|g:fn()->i64|g()}} fn inferred()->fn(fn()->i64)->i64{{|g|g()}} fn main(){{let mut n=0;let f=||->i64{{{body}}};let invoke={value};println(invoke(f));}}"
+            );
+            let ds = errors(&source);
+            if write {
+                assert!(
+                    ds.iter()
+                        .any(|d| matches!(d.code, ErrorCode::E0301 | ErrorCode::E2408)),
+                    "{source}: {ds:?}"
+                );
+            } else {
+                assert!(ds.is_empty(), "{source}: {ds:?}");
+            }
+        }
+    }
+    for source in [
+        "fn main(){let mut n=0;let mut f:fn()->i64=||->i64{n=n+1;n};let invoke=|g:&mut fn()->i64|g();println(invoke(&mut f));}",
+        "fn main(){let mut n=0;let mut f:fn()->i64=||->i64{n=n+1;n};let invoke:fn(&mut fn()->i64)->i64=|g|g();println(invoke(&mut f));}",
+        "fn main(){let mut n=0;let f=||->i64{n=n+1;n};let identity=|g:fn()->i64|g;let h=identity(f);println(h());}",
+        "fn make()->fn(&mut fn()->i64)->i64{|g|g()} fn main(){let mut n=0;let mut f:fn()->i64=||->i64{n=n+1;n};let invoke=make();println(invoke(&mut f));}",
+        "fn make()->fn(&mut fn()->i64)->i64{|g|g()} fn relay(f:&mut fn()->i64)->i64{let invoke=[make()][0];invoke(&mut f)} fn main(){let mut n=0;let mut f:fn()->i64=||->i64{n=n+1;n};println(relay(&mut f));}",
+    ] {
+        let ds = errors(source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+}
+
+#[test]
+fn synchronized_callable_capture_operations_share_capabilities() {
+    for (setup, operation) in [
+        ("let state=Mutex::new(0);", "lock state as mut n {n=n+1;} 1"),
+        (
+            "let state=RwLock::new(0);",
+            "lock write state as mut n {n=n+1;} 1",
+        ),
+        ("let state=AtomicI64::new(0);", "state.add(1)"),
+        (
+            "let state=BlockingCell::new(0);",
+            "state.set(1);state.get()",
+        ),
+        ("let state:Channel<i64>=Channel::new();", "state.close();1"),
+    ] {
+        let source = format!(
+            "fn apply(f:fn()->i64)->i64{{f()}} fn main(){{{setup} let f=||->i64{{{operation}}};println(apply(f));}}"
+        );
+        let ds = errors(&source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
 }

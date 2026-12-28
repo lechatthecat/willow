@@ -644,6 +644,30 @@ impl Intrinsic {
         )
     }
 
+    /// Source-level receiver capability, separate from physical writes and
+    /// scheduling effects. Synchronization permits operating on a shared handle;
+    /// argument publication and payload ownership are checked independently.
+    pub(crate) fn synchronized_access(self) -> bool {
+        use Intrinsic::*;
+        matches!(
+            self,
+            ChannelSend
+                | ChannelRecv
+                | ChannelRecvOpt
+                | ChannelClose
+                | AtomicLoad
+                | AtomicStore
+                | AtomicSwap
+                | AtomicCompareExchange
+                | AtomicAdd
+                | AtomicSub
+                | CellGet
+                | CellSet
+                | RwCellRead
+                | RwCellWrite
+        )
+    }
+
     /// Writes to existing storage and whether the returned aggregate has private
     /// outer storage. Snapshot elements can still alias their source elements.
     pub(crate) fn storage_effect(self) -> (IntrinsicWrite, bool) {

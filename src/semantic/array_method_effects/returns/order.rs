@@ -6,10 +6,26 @@ pub(crate) mod getters;
 mod inputs;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum WriteWitness {
+    Ordinary(Option<String>),
+    Synchronized,
+}
+
+impl WriteWitness {
+    pub(crate) fn as_ref(&self) -> Option<&String> {
+        match self {
+            Self::Ordinary(label) => label.as_ref(),
+            Self::Synchronized => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Step {
     Eval(Id),
     CallEdge(Id),
-    Invoke(Id, Vec<Id>, Id),
+    // Callee, argument terms, result, and explicit mutable argument positions.
+    Invoke(Id, Vec<Id>, Id, Vec<usize>),
     Writable(Id),
     // No caller witness is needed for a direct write through an
     // immutable Array formal, already rejected at the declaration.
@@ -39,6 +55,12 @@ pub(crate) struct Program {
     pub closures: Vec<Closure>,
     #[serde(default)]
     pub binding_stable: bool,
+    #[serde(default)]
+    pub borrowed_parameters: std::collections::BTreeMap<usize, Span>,
+    #[serde(default)]
+    // Defaults collected before contextual lambda typing, overridable only
+    // by a checked mutable argument at one invocation.
+    pub inferred_parameters: std::collections::BTreeSet<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -172,7 +194,7 @@ pub(crate) struct Plan {
     pub root: Id,
     pub entry_panic: bool,
     pub bodies: Arc<BodyArena>,
-    pub write_labels: Arc<HashMap<Span, Option<String>>>,
+    pub write_labels: Arc<HashMap<Span, WriteWitness>>,
 }
 
 // Shared source spans can represent several complete generic/dispatch contexts.
@@ -280,7 +302,7 @@ pub(crate) fn join_orders(facts: &mut [Effect], entries: &[(Span, usize)]) {
                         .entry(*at)
                         .and_modify(|old| {
                             if old != label {
-                                *old = None;
+                                *old = WriteWitness::Ordinary(None);
                             }
                         })
                         .or_insert_with(|| label.clone());
@@ -322,8 +344,8 @@ fn environment_arena(
 struct Programs {
     ids: HashMap<(*const BodyArena, Id), Id>,
     bodies: Vec<Program>,
-    write_labels: std::collections::BTreeMap<Span, Option<String>>,
-    label_arenas: HashSet<*const HashMap<Span, Option<String>>>,
+    write_labels: std::collections::BTreeMap<Span, WriteWitness>,
+    label_arenas: HashSet<*const HashMap<Span, WriteWitness>>,
     used_writes: HashSet<Span>,
 }
 #[cfg(test)]
@@ -338,7 +360,7 @@ impl Programs {
                     .entry(*at)
                     .and_modify(|old| {
                         if old != label {
-                            *old = None;
+                            *old = WriteWitness::Ordinary(None);
                         }
                     })
                     .or_insert_with(|| label.clone());
@@ -455,7 +477,7 @@ pub(crate) fn method_fingerprint(
     .expect("call dependencies")
 }
 impl Plan {
-    fn local(&self) -> (Vec<Program>, Vec<(Span, Option<String>)>) {
+    fn local(&self) -> (Vec<Program>, Vec<(Span, WriteWitness)>) {
         let mut table = Programs::default();
         table.insert(self);
         (
@@ -486,7 +508,7 @@ impl serde::Serialize for Plan {
 impl<'de> serde::Deserialize<'de> for Plan {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let (entry_panic, (bodies, labels)) =
-            <(bool, (Vec<Program>, Vec<(Span, Option<String>)>))>::deserialize(d)?;
+            <(bool, (Vec<Program>, Vec<(Span, WriteWitness)>))>::deserialize(d)?;
         Ok(Self {
             root: 0,
             entry_panic,
@@ -3025,7 +3047,7 @@ impl<'a> ReadNumbers<'a> {
                 }
             }
             Step::Writable(id) => Transition::Writable(numbers[id]),
-            Step::Invoke(target, ref args, out) => {
+            Step::Invoke(target, ref args, out, _) => {
                 if !self.weak
                     && args.is_empty()
                     && let Some(keys) = indices
@@ -4775,7 +4797,7 @@ impl Program {
             self.steps
                 .iter()
                 .filter_map(|step| match step {
-                    Step::Invoke(target, args, _) => Some((target, args)),
+                    Step::Invoke(target, args, _, _) => Some((target, args)),
                     _ => None,
                 })
                 .flat_map(|(target, args)| std::iter::once(*target).chain(args.iter().copied()))
@@ -4792,7 +4814,7 @@ impl Program {
         let (mut aliases, mut mutable) = self.writer_bindings(frames, arena);
         let mut pending = Vec::new();
         for step in &self.steps {
-            if let Step::Invoke(_, args, _) = step {
+            if let Step::Invoke(_, args, _, _) = step {
                 pending.extend(args.iter().copied());
             }
         }
@@ -4822,7 +4844,7 @@ impl Program {
             .steps
             .iter()
             .filter_map(|s| match s {
-                Step::Invoke(f, args, out) => Some((*out, (*f, args))),
+                Step::Invoke(f, args, out, _) => Some((*out, (*f, args))),
                 _ => None,
             })
             .collect();
@@ -4905,7 +4927,7 @@ impl Program {
         let mut calls: HashMap<Id, Vec<Call>> = HashMap::new();
         let mut outputs = HashSet::new();
         for step in &self.steps {
-            if let Step::Invoke(f, args, out) = step {
+            if let Step::Invoke(f, args, out, _) = step {
                 calls.entry(*f).or_default().push((
                     args.iter().map(|&v| (v, v)).collect(),
                     (*out, *out),
@@ -5934,7 +5956,7 @@ impl Program {
                 continue;
             }
             step.inputs(&mut pending);
-            if let Step::Invoke(_, _, result) = step {
+            if let Step::Invoke(_, _, result, _) = step {
                 pending.push(*result);
             }
         }
@@ -6040,7 +6062,7 @@ impl Program {
                     }
                     sites[*value] = false;
                 }
-                Step::Invoke(target, args, result) => {
+                Step::Invoke(target, args, result, _) => {
                     sites[*target] = false;
                     sites[*result] = false;
                     for &arg in args {
@@ -6301,10 +6323,14 @@ struct Invoker {
 
 impl Program {
     fn invoker(&self) -> Option<Invoker> {
-        let [prefix @ .., Step::Invoke(f, args, out)] = self.steps.as_slice() else {
+        if !self.borrowed_parameters.is_empty() {
+            return None;
+        }
+        let [prefix @ .., Step::Invoke(f, args, out, modes)] = self.steps.as_slice() else {
             return None;
         };
-        if !self.alternatives.is_empty()
+        if !modes.is_empty()
+            || !self.alternatives.is_empty()
             || !self.closures.is_empty()
             || !prefix.iter().all(|s| {
                 matches!(s, Step::Control(Boundary::Panic))
@@ -6338,7 +6364,13 @@ impl Program {
     fn close_callbacks(programs: &mut Vec<Self>, invokers: &[Option<Invoker>]) {
         let mut targets = HashMap::new();
         for (i, body) in programs.iter().enumerate() {
-            if !body.closures.is_empty() || !body.alternatives.is_empty() {
+            if !body.closures.is_empty()
+                || !body.alternatives.is_empty()
+                || body
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s, Step::Invoke(_,_,_,modes) if !modes.is_empty()))
+            {
                 continue;
             }
             let mut params = Vec::new();
@@ -6431,7 +6463,9 @@ impl Program {
         let bindings: HashMap<_, _> = self.closures.iter().map(|c| (c.value, c)).collect();
         for step in std::mem::take(&mut self.steps) {
             let (out, mut target, mut inputs, mut panic) = match &step {
-                Step::Invoke(f, args, out) if bindings.contains_key(f) => {
+                Step::Invoke(f, args, out, modes)
+                    if modes.is_empty() && bindings.contains_key(f) =>
+                {
                     let c = bindings[f];
                     (
                         *out,
@@ -6499,7 +6533,7 @@ impl Step {
     fn inputs(&self, pending: &mut Vec<Id>) {
         match self {
             Step::Eval(id) | Step::Writable(id) => pending.push(*id),
-            Step::Invoke(f, args, _) => {
+            Step::Invoke(f, args, _, _) => {
                 pending.push(*f);
                 pending.extend(args);
             }
@@ -6514,7 +6548,7 @@ impl Step {
                 *base = value(*base);
                 *v = value(*v);
             }
-            Step::Invoke(f, args, out) => {
+            Step::Invoke(f, args, out, _) => {
                 *f = value(*f);
                 for id in args {
                     *id = value(*id);
@@ -6735,7 +6769,7 @@ impl CallableFlow {
             }
             let mut results = HashSet::new();
             for step in &body.steps {
-                if let Step::Invoke(target, _, result) = step {
+                if let Step::Invoke(target, _, result, _) = step {
                     flow.invokes[offset + target].push(offset + result);
                     results.insert(*result);
                 }
@@ -6946,7 +6980,7 @@ fn callable_return_flow_preserves_unknowns_and_scales_by_dimension() {
                     Program {
                         nodes: vec![Node::Plain, Node::Plain],
                         exits: vec![1],
-                        steps: vec![Step::Invoke(0, vec![], 1)],
+                        steps: vec![Step::Invoke(0, vec![], 1, Vec::new())],
                         closures: vec![Closure {
                             value: 0,
                             body: i + 1,
@@ -7016,6 +7050,7 @@ fn callable_return_flow_preserves_unknowns_and_scales_by_dimension() {
 
 fn bind_closures(
     g: &mut Payloads,
+    effects: &[Effect],
     start: usize,
     extra: &mut Vec<Program>,
     owner: usize,
@@ -7086,7 +7121,7 @@ fn bind_closures(
         let mut pending = Vec::new();
         for step in &steps {
             step.inputs(&mut pending);
-            if let Step::Invoke(_, _, out) = step {
+            if let Step::Invoke(_, _, out, _) = step {
                 pending.push(*out);
             }
         }
@@ -7121,6 +7156,11 @@ fn bind_closures(
             node.remap(&mut map);
         }
         body.steps = steps;
+        if body.steps.iter().any(|s| matches!(s,Step::Invoke(..)))
+            || body.nodes.iter().any(|n| matches!(n,Node::Call(callee,_) if effects.get(*callee).is_some_and(|e|e.invokes))) {
+            body.borrowed_parameters = g.lambda_borrows.remove(&value).unwrap_or_default();
+            body.inferred_parameters = g.lambda_inferred.remove(&value).unwrap_or_default();
+        }
         for step in &mut body.steps {
             step.remap(&mut map);
         }
@@ -7198,7 +7238,9 @@ impl Program {
     /// capture with all lambda parameters in order, whose result is the
     /// closure's result, and no other effect. Such a body has at most the
     /// callee load or panic point, its call edge and the invocation, so larger bodies are
-    /// rejected before any node is scanned.
+    /// rejected before any node is scanned. The unchanged argument vector and
+    /// value modes delegate the same formal contract to the captured target;
+    /// a mutable argument mode retains the wrapper instead.
     pub(crate) fn forwarded_capture(&self, captures: usize) -> Option<usize> {
         if captures == 0 || self.steps.len() > 3 {
             return None;
@@ -7215,7 +7257,7 @@ impl Program {
         let mut invoke = None;
         for step in &self.steps {
             match step {
-                Step::Invoke(target, args, out) if invoke.is_none() => {
+                Step::Invoke(target, args, out, modes) if modes.is_empty() && invoke.is_none() => {
                     invoke = Some((*target, args, *out));
                 }
                 // The invocation's own panic point, as at the forwarding call.
@@ -7280,7 +7322,7 @@ impl CallbackSlot {
 type ClosedInput = (Id, usize, Vec<(Id, Result<Span, (Id, Option<(Id, Id)>)>)>);
 
 struct PreparedOrder {
-    write_labels: Arc<HashMap<Span, Option<String>>>,
+    write_labels: Arc<HashMap<Span, WriteWitness>>,
     programs: Vec<Program>,
     extra: Vec<Program>,
     closure_proofs: Vec<ClosureProof>,
@@ -7303,7 +7345,7 @@ impl Proofs {
                 let mut programs = vec![Program::default(); start];
                 programs[0] = Program {
                     nodes: vec![Node::Plain, Node::Plain],
-                    steps: vec![Step::Invoke(0, vec![], 1)],
+                    steps: vec![Step::Invoke(0, vec![], 1, Vec::new())],
                     closures: vec![Closure {
                         value: 0,
                         body: start + target,
@@ -7466,7 +7508,7 @@ impl Proofs {
                     .steps
                     .iter()
                     .filter_map(|step| {
-                        if let Step::Invoke(target, _, out) = step {
+                        if let Step::Invoke(target, _, out, _) = step {
                             Some((*out, *target))
                         } else {
                             None
@@ -7667,12 +7709,16 @@ impl Proofs {
         let mut write_labels = HashMap::new();
         for body in &self.bodies {
             for (at, write) in &body.writes {
-                let label = Some(write.label.clone());
+                let label = if body.synchronized_writes.contains(at) {
+                    WriteWitness::Synchronized
+                } else {
+                    WriteWitness::Ordinary(Some(write.label.clone()))
+                };
                 write_labels
                     .entry(*at)
                     .and_modify(|old| {
                         if *old != label {
-                            *old = None;
+                            *old = WriteWitness::Ordinary(None);
                         }
                     })
                     .or_insert(label);
@@ -7746,8 +7792,14 @@ impl Proofs {
                 }
             }
             lexical_readers[i] = !effects[i].unknown && g.lexical_reader();
-            let closures = bind_closures(g, n, &mut extra, i, &mut closure_proofs);
+            let closures = bind_closures(g, effects, n, &mut extra, i, &mut closure_proofs);
             programs.push(Program {
+                borrowed_parameters: if effects[i].invokes {
+                    g.borrowed_parameters.clone()
+                } else {
+                    Default::default()
+                },
+                inferred_parameters: Default::default(),
                 binding_stable: false,
                 closures,
                 nodes: std::mem::take(&mut g.nodes),
@@ -7903,7 +7955,9 @@ impl Proofs {
                 // allocation boundary of its own.
                 canonical[i] = canonical[*only];
                 entry[i] = entry[*only];
-            } else if let Some(callee) = programs[i].forward(&demand) {
+            } else if programs[i].borrowed_parameters.is_empty()
+                && let Some(callee) = programs[i].forward(&demand)
+            {
                 entry[i] = programs[i].steps.contains(&Step::Control(Boundary::Panic));
                 canonical[i] = canonical[callee];
             }
@@ -8027,7 +8081,7 @@ impl Proofs {
         validity: (&[bool], &[usize], &[bool]),
         bodies: &Arc<BodyArena>,
         input_bodies: &Arc<BodyArena>,
-        write_labels: &Arc<HashMap<Span, Option<String>>>,
+        write_labels: &Arc<HashMap<Span, WriteWitness>>,
     ) {
         let (complete, missing, independent) = validity;
         for (callee, slot, actuals) in inputs {
@@ -8755,7 +8809,10 @@ fn ordered_mutation_witnesses_survive_serialization_and_joins() {
         root: 0,
         entry_panic: false,
         bodies: bodies.clone(),
-        write_labels: Arc::new(HashMap::from([(at, Some(name.into()))])),
+        write_labels: Arc::new(HashMap::from([(
+            at,
+            WriteWitness::Ordinary(Some(name.into())),
+        )])),
     };
     let original = plan("Array::sort");
     let serialized = serde_json::to_string(&original).unwrap();
@@ -8800,7 +8857,7 @@ fn ordered_mutation_witnesses_survive_serialization_and_joins() {
                 .expect("complete order group")
                 .write_labels
                 .get(&at),
-            Some(&None)
+            Some(&WriteWitness::Ordinary(None))
         );
     }
     assert!(Arc::ptr_eq(
@@ -8973,7 +9030,7 @@ fn closure_binding_certificates_reject_nested_hazards() {
         Step::Write(0, Role::All, 0, None),
         Step::Writable(0),
         Step::CallEdge(0),
-        Step::Invoke(0, vec![], 0),
+        Step::Invoke(0, vec![], 0, Vec::new()),
     ] {
         let mut bad = leaf.clone();
         bad.steps.push(step);
@@ -9024,7 +9081,7 @@ fn callable_slot_certificates_preserve_rebinding_and_escape_boundaries() {
             let mut body = base.clone();
             match escape {
                 0 => body.nodes.push(Node::Join(vec![1])),
-                1 => body.steps.push(Step::Invoke(0, vec![1], 0)),
+                1 => body.steps.push(Step::Invoke(0, vec![1], 0, Vec::new())),
                 2 => body.exits.push(1),
                 3 => body.closures.push(Closure {
                     value: 0,
@@ -9222,7 +9279,7 @@ impl Program {
         for step in &self.steps {
             #[cfg(test)]
             LAMBDA_DEMAND_WORK.set(LAMBDA_DEMAND_WORK.get() + 1);
-            if let Step::Invoke(target, _, output) = step {
+            if let Step::Invoke(target, _, output, _) = step {
                 if !targets.contains(target) {
                     return false;
                 }
@@ -9285,7 +9342,7 @@ fn closure_capability_demand_rejects_hidden_effects() {
     for step in [
         Step::Write(0, Role::Element, 1, None),
         Step::Writable(0),
-        Step::Invoke(0, vec![1], 2),
+        Step::Invoke(0, vec![1], 2, Vec::new()),
         Step::CallEdge(1),
         Step::Control(Boundary::RegisterRecovery),
     ] {
@@ -9319,7 +9376,7 @@ fn closure_capability_demand_depth_and_fanout_share_child_proofs() {
                         .flat_map(|value| {
                             [
                                 Step::CallEdge(width + value),
-                                Step::Invoke(value, vec![], width + value),
+                                Step::Invoke(value, vec![], width + value, Vec::new()),
                             ]
                         })
                         .collect(),
@@ -9358,7 +9415,7 @@ impl Program {
         for step in &self.steps {
             step.inputs(&mut pending);
             match step {
-                Step::CallEdge(id) | Step::Invoke(_, _, id) => pending.push(*id),
+                Step::CallEdge(id) | Step::Invoke(_, _, id, _) => pending.push(*id),
                 _ => {}
             }
         }
@@ -9388,7 +9445,7 @@ impl Program {
             .steps
             .iter()
             .filter_map(|step| {
-                if let Step::Invoke(_, _, output) = step {
+                if let Step::Invoke(_, _, output, _) = step {
                     Some(*output)
                 } else {
                     None
@@ -9551,7 +9608,7 @@ fn obligation_inputs_ignore_unreachable_slots_but_preserve_unknowns() {
         body.exits.push(id);
         assert!(!body.known_obligation_inputs());
         body.exits.pop();
-        body.steps.push(Step::Invoke(2, vec![], id));
+        body.steps.push(Step::Invoke(2, vec![], id, Vec::new()));
         assert!(!body.known_obligation_inputs());
         body.steps.clear();
         body.closures.push(Closure {
@@ -9703,4 +9760,59 @@ fn independent_callable_exports_require_complete_body_dependencies() {
     assert!(result.independent[1]);
     result.propagate(VecDeque::from([0]));
     assert!(!result.independent[1]);
+}
+
+#[cfg(test)]
+#[test]
+fn synchronized_write_witness_survives_serialization_and_mixed_join() {
+    let at = Span::new(10, 14, 1, 11);
+    let bodies: Arc<BodyArena> = Arc::new(
+        vec![Program {
+            nodes: vec![
+                Node::Parameter(0),
+                Node::Plain,
+                Node::Select(0, Role::GuardedCell),
+            ],
+            borrowed_parameters: std::collections::BTreeMap::from([(0, at)]),
+            inferred_parameters: std::collections::BTreeSet::from([0]),
+            steps: vec![
+                Step::Eval(2),
+                Step::Write(0, Role::cell(), 1, Some(at)),
+                Step::Invoke(0, vec![2], 1, vec![0]),
+            ],
+            ..Default::default()
+        }]
+        .into(),
+    );
+    let make = |witness| Plan {
+        root: 0,
+        entry_panic: false,
+        bodies: bodies.clone(),
+        write_labels: Arc::new(HashMap::from([(at, witness)])),
+    };
+    let synchronized = make(WriteWitness::Synchronized);
+    let restored: Plan =
+        serde_json::from_str(&serde_json::to_string(&synchronized).unwrap()).unwrap();
+    assert_eq!(synchronized, restored);
+    assert_eq!(
+        restored.write_labels.get(&at),
+        Some(&WriteWitness::Synchronized)
+    );
+    let mut effects = vec![
+        Effect {
+            order: Some(synchronized),
+            ..Default::default()
+        },
+        Effect {
+            order: Some(make(WriteWitness::Ordinary(Some("value".into())))),
+            ..Default::default()
+        },
+    ];
+    join_orders(&mut effects, &[(at, 0), (at, 1)]);
+    for effect in effects {
+        assert_eq!(
+            effect.order.unwrap().write_labels.get(&at),
+            Some(&WriteWitness::Ordinary(None))
+        );
+    }
 }

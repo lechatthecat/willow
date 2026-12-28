@@ -2,6 +2,8 @@
 //! Parameters and captured values come from the caller. Only a local
 //! allocation receives a new site, shared by all of this frame's outputs.
 use super::*;
+use crate::semantic::array_method_effects::returns::order::WriteWitness;
+
 use crate::semantic::array_method_effects::returns::order::getters::{
     Analysis, Factory, Getter, Normalized, Output, local_storage, selector,
 };
@@ -365,7 +367,7 @@ fn exported_sites(
             environments.insert((id, c.value), &c.captures);
         }
         for step in &body.steps {
-            if let Step::Invoke(f, args, out) = step {
+            if let Step::Invoke(f, args, out, _) = step {
                 invocations.insert((id, *out), (*f, args));
             }
         }
@@ -440,7 +442,7 @@ fn exported_sites(
                         {
                             Some(*f)
                         }
-                        Step::Invoke(v, args, _) if args.iter().any(carries) || carries(v) => {
+                        Step::Invoke(v, args, _, _) if args.iter().any(carries) || carries(v) => {
                             captures.get(v).copied()
                         }
                         _ => continue,
@@ -1058,19 +1060,36 @@ impl Access {
     fn bind_nodes(
         &mut self,
         plan: &Plan,
-        i: usize,
+        body: (usize, &[usize]),
         args: &[ExprId],
         out: ExprId,
         row: Option<usize>,
         observed: bool,
     ) -> Vec<ExprId> {
+        let (i, mutable) = body;
         let program = &plan.bodies[i];
+        // Bind one view per formal, even when several terms name that formal.
+        // Grants apply only to inferred defaults in this invocation; neither
+        // the actual producer nor the reusable program acquires permission.
+        let mut granted: HashSet<_> = mutable.iter().copied().collect();
+        if !granted.is_empty() {
+            let inferred: HashSet<_> = program.inferred_parameters.iter().copied().collect();
+            granted.retain(|p| inferred.contains(p));
+        }
+        let mut parameters = std::borrow::Cow::Borrowed(args);
+        for (&slot, &origin) in &program.borrowed_parameters {
+            if !granted.contains(&slot)
+                && let Some(&value) = args.get(slot)
+            {
+                parameters.to_mut()[slot] = self.borrow_callable_value(value, origin, false);
+            }
+        }
         let values: Vec<_> = program
             .nodes
             .iter()
             .map(|n| {
                 if let Term::Parameter(p) = n
-                    && let Some(&id) = args.get(*p)
+                    && let Some(&id) = parameters.get(*p)
                 {
                     id
                 } else {
@@ -1150,8 +1169,13 @@ impl Access {
         value: ExprId,
         at: &Option<Span>,
         span: Span,
-        labels: &HashMap<Span, Option<String>>,
+        labels: &HashMap<Span, WriteWitness>,
     ) {
+        if at.is_some_and(|at| labels.get(&at) == Some(&WriteWitness::Synchronized)) {
+            self.synchronized_stores.insert(self.stores.len());
+            self.checked_store(value, base, span, role.clone());
+            return;
+        }
         if let Some(at) = at
             && let Some(label) = labels.get(at)
         {
@@ -1249,6 +1273,17 @@ impl Access {
     }
 
     pub(super) fn replay(&mut self, plan: &Plan, inputs: &[ExprId], result: ExprId, span: Span) {
+        self.replay_with_modes(plan, inputs, result, span, &[]);
+    }
+
+    fn replay_with_modes(
+        &mut self,
+        plan: &Plan,
+        inputs: &[ExprId],
+        result: ExprId,
+        span: Span,
+        mutable: &[usize],
+    ) {
         let (shared, instances, factories) = shared_bodies(plan);
         let forwarders = exclusive_edges(plan, &instances);
         // A serial observation owns a subscriber, but its result does
@@ -1367,7 +1402,7 @@ impl Access {
                     }
                     let values = self.bind_nodes(
                         plan,
-                        i,
+                        (i, if site == root { mutable } else { &[] }),
                         &args,
                         out,
                         rows.last().map(|r| r.0),
@@ -1438,11 +1473,13 @@ impl Access {
                     Step::Writable(value) => {
                         self.require_access(values[*value], span, AccessReason::UnprovenCall)
                     }
-                    Step::Invoke(target, args, id) => {
+                    Step::Invoke(target, args, id, mutable) => {
                         // Lexical targets are already call edges in the plan.
                         let inputs = args.iter().map(|&i| values[i]);
                         self.schedule(values[*target], inputs, values[*id], span);
-                        self.calls.last_mut().expect("lexical invocation").site = (i, k);
+                        let call = self.calls.last_mut().expect("lexical invocation");
+                        call.site = (i, k);
+                        call.mutable_arguments.clone_from(mutable);
                     }
                     Step::Exit(index) => {
                         self.record_return(&program.exits, &values, out, *index);
@@ -1466,6 +1503,8 @@ pub(super) struct Indirect {
     callee: usize,
     repeated: bool,
     abstract_args: Vec<usize>,
+    result_aliases: bool,
+    mutable_arguments: Vec<usize>,
     args: Vec<usize>,
     result: usize,
     span: Span,
@@ -1484,6 +1523,24 @@ impl Indirect {
     }
 }
 impl Access {
+    pub(super) fn borrow_callable_value(
+        &mut self,
+        value: ExprId,
+        origin: Span,
+        captured: bool,
+    ) -> ExprId {
+        let view = ExprId::fresh();
+        self.alias(value, view);
+        let node = self.node(Key::Value(view));
+        self.nodes[node].callable_loan = Some(origin);
+        self.callable_loans_dirty = true;
+        if captured {
+            self.nodes[node].origin = Some(origin);
+            self.non_array_origins.insert(origin);
+        }
+        view
+    }
+
     pub(super) fn target(&mut self, id: ExprId, cb: Callback) {
         let i = self.node(Key::Value(id));
         self.nodes[i].target = Some(cb);
@@ -1513,6 +1570,8 @@ impl Access {
             callee,
             repeated: self.repeats > 0,
             abstract_args: vec![],
+            result_aliases: true,
+            mutable_arguments: Vec::new(),
             args,
             result,
             span,
@@ -1520,7 +1579,13 @@ impl Access {
     }
 }
 impl TypeChecker {
-    pub(super) fn dispatch_indirect(&self, access: &mut Access, e: &Expr, data: &CallExpr) -> bool {
+    pub(super) fn dispatch_indirect(
+        &self,
+        access: &mut Access,
+        e: &Expr,
+        data: &CallExpr,
+        result_aliases: bool,
+    ) -> bool {
         let Some(var) = self.symbols.lookup_var(&data.callee) else {
             return false;
         };
@@ -1535,16 +1600,31 @@ impl TypeChecker {
             e.id(),
             e.span(),
         );
-        // A bare type variable at declaration time has no concrete
-        // capability yet. The ordered plan checks the actual input when
-        // instantiated, including calls through callback parameters.
-        if !self.local.declared_type_params.is_empty() {
-            let call = access.calls.last_mut().expect("scheduled indirect call");
-            for (i, arg) in data.args.iter().enumerate() {
-                if matches!(self.expr_types.get(&arg.expr.id()),Some(Type::Named(name)) if self.local.declared_type_params.contains(name))
-                {
-                    call.abstract_args.push(i);
-                }
+        // Independent values carry no writable storage. Abstract generic inputs
+        // defer the same obligation until their concrete instantiation.
+        let call = access.calls.last_mut().expect("scheduled indirect call");
+        call.result_aliases = result_aliases;
+        call.mutable_arguments = data
+            .args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, arg)| {
+                matches!(
+                    arg.mode,
+                    CallArgMode::Reference {
+                        mut_span: Some(_),
+                        ..
+                    }
+                )
+                .then_some(i)
+            })
+            .collect();
+        for (i, arg) in data.args.iter().enumerate() {
+            if self.expr_types.get(&arg.expr.id()).is_some_and(|ty| {
+                self.storage_independent(ty, &mut access.independent)
+                    || matches!(ty, Type::Named(name) if self.local.declared_type_params.contains(name))
+            }) {
+                call.abstract_args.push(i);
             }
         }
         self.record_array_arguments(access, &data.args, true, None, e.span());
@@ -1569,6 +1649,10 @@ impl TypeChecker {
             // through closed captures underneath an open invocation.
             while let Some(i) = targets.ready.pop_first() {
                 if !targets.active.contains(&i) {
+                    continue;
+                }
+                if access.callable_loans_dirty {
+                    targets.pending.insert(i);
                     continue;
                 }
                 let Some(direct) = targets.direct(access, &tree, i).or_else(|| {
@@ -1607,6 +1691,7 @@ impl TypeChecker {
             TARGET_SOLVES.set(TARGET_SOLVES.get() + 1);
             let mut graph = access.storage(true, &events, &access.stores);
             graph.index_contents();
+            access.index_symbolic_invocations(&graph);
             targets.close_definitions(access, &graph, &points);
             let dependencies = Dependencies::new(access, &graph);
             targets.changed.clear();
@@ -1672,10 +1757,11 @@ impl TypeChecker {
         &self,
         access: &mut Access,
         target: Callback,
-        actuals: &[ExprId],
+        operands: (&[ExprId], &[usize]),
         result: ExprId,
         span: Span,
     ) {
+        let (actuals, mutable) = operands;
         match target {
             Callback::Lambda(id, env) => {
                 if self.lambda_non_rebinding(access, id) {
@@ -1685,9 +1771,17 @@ impl TypeChecker {
                 access.invoke(body, env, actuals.iter().copied(), result, span);
             }
             Callback::Bound(id) => {
-                let (plan, captures) = &access.bound[id];
-                let inputs: Vec<_> = actuals.iter().chain(captures).copied().collect();
-                access.replay(&plan.clone(), &inputs, result, span);
+                let (plan, captures) = access.bound[id].clone();
+                let captures: Vec<_> = captures
+                    .into_iter()
+                    .map(|value| {
+                        access.active_callable_loan.map_or(value, |origin| {
+                            access.borrow_callable_value(value, origin, true)
+                        })
+                    })
+                    .collect();
+                let inputs: Vec<_> = actuals.iter().chain(&captures).copied().collect();
+                access.replay_with_modes(&plan, &inputs, result, span, mutable);
             }
             Callback::Named(decl) => {
                 let Some(effect) = self.array_call_effect(decl) else {
@@ -2247,6 +2341,7 @@ impl Targets {
                 if let Some(owner) = tree.parents[i]
                     && let Some(target) = target
                     && let Some(row) = tree.rows.get(&Invocation {
+                        loan: access.callable_loans.get(&call.callee).copied(),
                         root: tree.roots[i],
                         owner,
                         site: call.site,
@@ -2290,6 +2385,7 @@ impl Identity {
 
 #[derive(Hash, PartialEq, Eq)]
 struct Invocation {
+    loan: Option<Span>,
     root: usize,
     owner: Callback,
     site: (usize, usize),
@@ -2353,6 +2449,7 @@ impl Dispatch {
         let cb = resolution.ok();
         let call = access.calls[i].clone();
         let key = self.parents[i].zip(cb).map(|(owner, target)| Invocation {
+            loan: access.callable_loans.get(&call.callee).copied(),
             root: self.roots[i],
             owner,
             site: call.site,
@@ -2392,10 +2489,19 @@ impl Dispatch {
         let children = access.calls.len();
         let depth = std::mem::replace(&mut access.repeats, usize::from(call.repeated));
         access.boundary(Boundary::Enter);
+        let prior_loan = access.active_callable_loan;
+        access.active_callable_loan = access.callable_loans.get(&call.callee).copied();
         match resolution {
-            Ok(cb) => checker.invoke_target(access, cb, &args, result, call.span),
+            Ok(cb) => checker.invoke_target(
+                access,
+                cb,
+                (&args, &call.mutable_arguments),
+                result,
+                call.span,
+            ),
             Err(graph) => access.unknown_call(graph, &call, &args, result),
         }
+        access.active_callable_loan = prior_loan;
         access.boundary(Boundary::Leave);
         access.repeats = depth;
         let end = access.events.len();
@@ -2526,9 +2632,69 @@ impl Dispatch {
     }
 }
 impl Access {
+    // Two provenance bits distinguish a deferred formal requirement from a
+    // genuinely opaque producer. Projection edges retain the formal dependency;
+    // the exported execution plan retains the actual role/path for substitution.
+    fn index_symbolic_invocations(&mut self, graph: &Storage) {
+        #[cfg(test)]
+        {
+            SYMBOLIC_STATES.set(SYMBOLIC_STATES.get() + graph.len());
+            SYMBOLIC_EDGES.set(SYMBOLIC_EDGES.get() + graph.copies.len() + graph.loads.len());
+        }
+        let mut bits = vec![0u8; graph.len()];
+        let mut users = vec![Vec::new(); graph.len()];
+        for &(from, to) in graph.copies.iter().chain(&graph.loads) {
+            users[from].push(to);
+        }
+        let mut loans = vec![None; bits.len()];
+        let mut pending = Vec::new();
+        for (i, node) in self.nodes.iter().take(bits.len()).enumerate() {
+            loans[i] = node.callable_loan;
+            bits[i] = if node.symbolic {
+                1
+            } else if node.external || node.origin.is_some() {
+                2
+            } else {
+                0
+            };
+            if bits[i] != 0 || loans[i].is_some() {
+                pending.push(i);
+            }
+        }
+        while let Some(from) = pending.pop() {
+            #[cfg(test)]
+            SYMBOLIC_VISITS.set(SYMBOLIC_VISITS.get() + users[from].len());
+            for &to in &users[from] {
+                let next = bits[to] | bits[from];
+                let loan_changed = loans[to].is_none() && loans[from].is_some();
+                if loan_changed {
+                    loans[to] = loans[from];
+                }
+                if next != bits[to] || loan_changed {
+                    bits[to] = next;
+                    pending.push(to);
+                }
+            }
+        }
+        self.callable_loans_dirty = false;
+        self.callable_loans = loans
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, loan)| loan.map(|loan| (i, loan)))
+            .collect();
+        self.symbolic_invocations = bits
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, bits)| (bits == 1).then_some(i))
+            .collect();
+    }
+
     fn unknown_call(&mut self, graph: &Storage, call: &Indirect, args: &[ExprId], result: ExprId) {
         let handle = self.handle(call.callee);
-        self.require_deep_access(handle, call.span, AccessReason::UnprovenCall);
+        let symbolic = self.symbolic_invocations.contains(&call.callee);
+        if !symbolic {
+            self.require_deep_access(handle, call.span, AccessReason::UnprovenCall);
+        }
         // An open producer can return static storage even with no arguments.
         // Include the callable itself so retained captures participate in
         // the same publication and weak update as explicit arguments.
@@ -2536,15 +2702,21 @@ impl Access {
         self.nodes[call.result].external = true;
         let common = ExprId::fresh();
         let publication = self.stores.len();
-        self.publish(handle, call.span);
+        if !symbolic {
+            self.publish(handle, call.span);
+        }
         if self.stores.len() > publication {
             self.retained.insert(publication);
         }
-        self.alias(handle, result);
+        if call.result_aliases {
+            self.alias(handle, result);
+        }
         let mut sites = Vec::new();
         for (i, (&arg, &id)) in args.iter().zip(&call.args).enumerate() {
             if call.abstract_args.binary_search(&i).is_ok() {
-                self.alias(arg, result);
+                if call.result_aliases {
+                    self.alias(arg, result);
+                }
                 continue;
             }
             self.require_deep_access(arg, call.span, AccessReason::UnprovenCall);
@@ -2563,9 +2735,13 @@ impl Access {
             self.fork();
             self.checked_store(contents, common, call.span, role);
             self.join();
-            self.alias(contents, result);
+            if call.result_aliases {
+                self.alias(contents, result);
+            }
         }
-        self.alias(common, result);
+        if call.result_aliases {
+            self.alias(common, result);
+        }
         self.boundary(Boundary::Panic);
     }
 }
@@ -2712,4 +2888,54 @@ fn captured_and_protected_cell_replay_requires_definite_write_capability() {
     assert!(diagnostic.labels.iter().any(|label| label.span == origin));
     assert!(diagnostic.helps.iter().any(|help| help.contains("&mut")));
     assert!(!diagnostic.undetermined);
+}
+
+#[cfg(test)]
+#[test]
+fn inferred_callable_modes_are_invocation_local() {
+    use crate::semantic::array_method_effects::returns::order::Program;
+    let at = Span::new(10, 12, 1, 1);
+    for inferred in [false, true] {
+        let plan = Plan {
+            root: 0,
+            entry_panic: false,
+            bodies: Arc::new(
+                vec![Program {
+                    nodes: vec![Term::Parameter(0)],
+                    borrowed_parameters: std::collections::BTreeMap::from([(0, at)]),
+                    inferred_parameters: if inferred {
+                        std::collections::BTreeSet::from([0])
+                    } else {
+                        Default::default()
+                    },
+                    ..Default::default()
+                }]
+                .into(),
+            ),
+            write_labels: Default::default(),
+        };
+        for order in [[true, false, true], [false, true, false]] {
+            let mut access = Access::default();
+            let input = ExprId::fresh();
+            let source = access.node(Key::Value(input));
+            access.nodes[source].origin = Some(at);
+            for mutable in order {
+                let values = access.bind_nodes(
+                    &plan,
+                    (0, if mutable { &[0] } else { &[] }),
+                    &[input],
+                    ExprId::fresh(),
+                    None,
+                    false,
+                );
+                let node = access.node(Key::Value(values[0]));
+                assert_eq!(
+                    access.nodes[node].callable_loan.is_some(),
+                    !inferred || !mutable
+                );
+                assert_eq!(access.nodes[source].origin, Some(at));
+                assert!(access.nodes[source].callable_loan.is_none());
+            }
+        }
+    }
 }

@@ -413,7 +413,7 @@ pub(super) fn lexical_actuals(
             operands.clear();
             match step {
                 Step::Eval(id) if occurrences.contains_key(id) => (),
-                Step::Invoke(target, args, output) => {
+                Step::Invoke(target, args, output, _) => {
                     if let Some(occurrence) = occurrences.get_mut(target) {
                         occurrence.valid &= args.len() == occurrence.arity;
                         occurrence
@@ -490,7 +490,10 @@ fn lexical_input_inventory_poisoning_covers_every_occurrence() {
                     captures: vec![],
                 },
             ],
-            steps: vec![Step::Invoke(0, vec![2], 4), Step::Invoke(1, vec![3], 5)],
+            steps: vec![
+                Step::Invoke(0, vec![2], 4, Vec::new()),
+                Step::Invoke(1, vec![3], 5, Vec::new()),
+            ],
             ..Default::default()
         };
         match mode {
@@ -499,7 +502,7 @@ fn lexical_input_inventory_poisoning_covers_every_occurrence() {
             2 => parent
                 .nodes
                 .push(Node::Site(false, vec![(Role::Element, 1)])),
-            3 => parent.steps[1] = Step::Invoke(1, vec![], 5),
+            3 => parent.steps[1] = Step::Invoke(1, vec![], 5, Vec::new()),
             4 => {
                 parent.steps.pop();
             }
@@ -550,7 +553,7 @@ fn closed_operand_targets_preserve_private_roles_and_unknown_alternatives() {
                 1 => body.nodes[1] = Node::Unknown,
                 2 => body.nodes[3] = Node::Select(2, Role::Field("missing".into())),
                 3 => body.steps.push(Step::Write(2, role.clone(), 0, None)),
-                4 => body.steps.push(Step::Invoke(0, vec![2], 1)),
+                4 => body.steps.push(Step::Invoke(0, vec![2], 1, Vec::new())),
                 5 => body.exits.push(2),
                 6 => body.closures.push(Closure {
                     value: 1,
@@ -659,7 +662,7 @@ fn closed_operand_initializer_certificate_never_restores_exposed_sites() {
                     .push(Step::Write(1, Role::Payload("Some".into(), 0), 0, None)),
                 2 => body.exits.push(1),
                 3 => body.nodes[0] = Node::Unknown,
-                4 => body.steps.push(Step::Invoke(0, vec![1], 2)),
+                4 => body.steps.push(Step::Invoke(0, vec![1], 2, Vec::new())),
                 _ => unreachable!(),
             }
             let programs = [body];

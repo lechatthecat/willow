@@ -1,0 +1,118 @@
+{
+  "default": "success",
+  "diagnostics": {
+    "example/constants/settings.wi": [
+      "E1303"
+    ],
+    "example/direct_import_demo/shapes.wi": [
+      "E1303"
+    ],
+    "example/direct_import_iface_enum_demo/shapes.wi": [
+      "E1303"
+    ],
+    "example/future/diagnostic_constructor_init_rules.wi": [
+      "E0102"
+    ],
+    "example/future/diagnostic_private_member.wi": [
+      "E0402"
+    ],
+    "example/future/diagnostic_unresolved_import.wi": [
+      "E0350",
+      "E0401"
+    ],
+    "example/future/modules/animal.wi": [
+      "E1303"
+    ],
+    "example/future/modules/dog.wi": [
+      "E0402",
+      "E0702"
+    ],
+    "example/future/modules/main.wi": [
+      "E0402",
+      "E0702",
+      "E0835"
+    ],
+    "example/future/slices_and_arrays.wi": [
+      "E0102"
+    ],
+    "example/higher_order_contracts/steps.wi": [
+      "E1303"
+    ],
+    "example/import_demo/math.wi": [
+      "E1303"
+    ],
+    "example/imported_enum_match/palette.wi": [
+      "E1303"
+    ],
+    "example/imported_enum_match/palette/shades.wi": [
+      "E1303"
+    ],
+    "example/imported_enum_match/theme.wi": [
+      "E1303"
+    ],
+    "example/imported_function_values/worker.wi": [
+      "E1303"
+    ],
+    "example/interface_advanced_demo/shapes.wi": [
+      "E1303"
+    ],
+    "example/item_import_demo/calc.wi": [
+      "E1303"
+    ],
+    "example/modular_verification/arithmetic.wi": [
+      "E1303"
+    ],
+    "example/modular_verification/bounds.wi": [
+      "E1303"
+    ],
+    "example/module_alias_demo/mathlib.wi": [
+      "E1303"
+    ],
+    "example/module_call_demo/tally.wi": [
+      "E1303"
+    ],
+    "example/module_class_demo/geom.wi": [
+      "E1303"
+    ],
+    "example/module_class_inheritance_demo/zoo.wi": [
+      "E1303"
+    ],
+    "example/module_demo/geometry.wi": [
+      "E1303"
+    ],
+    "example/module_enum_demo/palette.wi": [
+      "E1303"
+    ],
+    "example/module_frame_demo/relay.wi": [
+      "E1303"
+    ],
+    "example/module_frame_demo/trace.wi": [
+      "E1303"
+    ],
+    "example/module_import_scope/pricing.wi": [
+      "E1303"
+    ],
+    "example/module_import_scope/pricing/rules.wi": [
+      "E1303"
+    ],
+    "example/module_import_scope/sales.wi": [
+      "E1303"
+    ],
+    "example/module_import_scope/totals.wi": [
+      "E1303"
+    ],
+    "example/std_named_module/diff.wi": [
+      "E1303"
+    ],
+    "example/std_named_module/text.wi": [
+      "E1303"
+    ],
+    "example/task_aware_imported_helper_support/work.wi": [
+      "E1303"
+    ]
+  },
+  "entrypoints": {
+    "example/package_paths/left": "example/package_paths/app",
+    "example/package_paths/right": "example/package_paths/app"
+  }
+}

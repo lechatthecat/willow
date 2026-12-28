@@ -1223,16 +1223,17 @@ mod tests {
                 "Runner::apply",
             ),
         ] {
-            for (prefix, argument, shareable) in [
-                ("", "add", true),
-                ("let f = add;", "f", true),
-                ("let offset = 2;", "|x: i64| x + offset", true),
-                ("let f = add;", "|x: i64| f(x)", true),
-                ("let values = [2];", "|x: i64| x + values[0]", false),
+            for (prefix, argument, shareable, writes) in [
+                ("", "add", true, false),
+                ("let f = add;", "f", true, false),
+                ("let offset = 2;", "|x: i64| x + offset", true, false),
+                ("let f = add;", "|x: i64| f(x)", true, false),
+                ("let values = [2];", "|x: i64| x + values[0]", false, false),
                 (
                     "let mut total = 0;",
                     "|x: i64| { total = total + x; return total; }",
                     false,
+                    true,
                 ),
             ] {
                 for spawned in [false, true] {
@@ -1252,15 +1253,37 @@ mod tests {
                         .iter()
                         .filter(|d| d.severity == Severity::Error)
                         .collect();
+                    let transfer: Vec<_> = errors
+                        .iter()
+                        .filter(|d| d.code == ErrorCode::E2402)
+                        .collect();
                     assert_eq!(
-                        errors.len(),
+                        transfer.len(),
                         usize::from(spawned && !shareable),
                         "{source}: {errors:?}"
                     );
-                    if spawned && !shareable {
-                        assert_eq!(errors[0].code, ErrorCode::E2402, "{source}: {errors:?}");
-                        let span = errors[0].primary_span().unwrap();
+                    if let Some(error) = transfer.first() {
+                        let span = error.primary_span().unwrap();
                         assert_eq!(&source[span.start..span.end], argument, "{errors:?}");
+                    }
+                    // Transferability and captured-write capability are independent.
+                    // A local call avoids Send/Sync, but still borrows its callback.
+                    let capability: Vec<_> = errors
+                        .iter()
+                        .filter(|d| d.code != ErrorCode::E2402)
+                        .collect();
+                    if writes {
+                        assert!(
+                            capability
+                                .iter()
+                                .all(|d| matches!(d.code, ErrorCode::E0301 | ErrorCode::E2408)),
+                            "{source}: {errors:?}"
+                        );
+                        if !spawned {
+                            assert!(!capability.is_empty(), "{source}");
+                        }
+                    } else {
+                        assert!(capability.is_empty(), "{source}: {errors:?}");
                     }
                 }
             }

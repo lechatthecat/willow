@@ -24,6 +24,8 @@ pub(crate) enum Role {
     Value,
     Payload(String, usize),
     Field(String),
+    /// A projection through an acquired lock guard; physically the cell slot.
+    GuardedCell,
 }
 // A solve owns one flat arena. Journal only the reachable subgraph,
 // preserving both sharing and the distinction between equal allocations.
@@ -113,7 +115,29 @@ pub(crate) enum Node {
     Call(usize, Vec<Id>),
 }
 
+pub(crate) fn borrowed_lambda_parameters(
+    params: &[LambdaParam],
+    resolved: Option<&[Type]>,
+) -> std::collections::BTreeMap<usize, Span> {
+    params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let ty = resolved.and_then(|types| types.get(i)).or(p.ty.as_ref());
+            (!matches!(ty, Some(Type::Reference(_, true))) && ty.is_none_or(|ty| !scalar(ty)))
+                .then_some((i, p.span))
+        })
+        .collect()
+}
+
 impl Role {
+    pub(crate) fn storage(self) -> Self {
+        if self == Self::GuardedCell {
+            Self::cell()
+        } else {
+            self
+        }
+    }
     const BINDING: &'static str = "$binding";
 
     /// A mutable lexical cell and a lock both have one replaceable slot.
@@ -198,9 +222,14 @@ pub(super) struct Payloads {
     literal_arguments: HashSet<(Span, usize)>,
     subscripts: Subscripts,
     steps: Vec<Step>,
+    synchronized_writes: HashSet<Span>,
+    borrowed_parameters: std::collections::BTreeMap<usize, Span>,
     lambda_steps: std::collections::BTreeMap<Id, (Id, Vec<Step>)>,
     lambda_spans: HashMap<Id, Vec<Span>>,
     arities: HashMap<Id, usize>,
+    lambda_borrows: HashMap<Id, std::collections::BTreeMap<usize, Span>>,
+    lambda_inferred: HashMap<Id, std::collections::BTreeSet<usize>>,
+    mutable_arguments: HashMap<Id, Vec<usize>>,
     // Scalar formals, current binding values and callable results can be
     // elided by the containment proof. Replay needs their lexical identity.
     ordered: HashMap<Id, Node>,
@@ -337,8 +366,22 @@ impl Payloads {
         }
     }
 
+    pub(super) fn mark_borrowed_receiver(&mut self, slot: usize, span: Span) {
+        self.borrowed_parameters.insert(slot, span);
+    }
+
     pub(super) fn mark_checked_writes(&mut self, params: &[Param]) {
         use super::super::builtin_types::{self, BuiltinTypeId as B};
+        self.borrowed_parameters = params
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                (!scalar(&p.ty)
+                    && !p.sending
+                    && !matches!(p.mode, ParamMode::Reference { mutable: true, .. }))
+                .then_some((i, p.span))
+            })
+            .collect();
         for step in &mut self.steps {
             if let Step::Write(base, _, _, at) = step
                 && let Node::Select(root, Role::Element) = self.nodes[*base]
@@ -412,7 +455,7 @@ impl Payloads {
             .collect();
         let result = self.add(Node::Unknown);
         self.ordered.insert(result, Node::Plain);
-        steps.push(Step::Invoke(callback, args, result));
+        steps.push(Step::Invoke(callback, args, result, Vec::new()));
         steps.push(Step::Control(B::Arm));
         let mut slots = Vec::new();
         if let Some(name) = contract.retained {
@@ -443,7 +486,7 @@ impl Payloads {
         let (base, callback) = (*base, *args.first()?);
         let item = self.add(Node::Select(base, Role::Element));
         let result = self.add(Node::Plain);
-        let invoke = Step::Invoke(callback, vec![item, item], result);
+        let invoke = Step::Invoke(callback, vec![item, item], result, Vec::new());
         self.callbacks.insert(
             span,
             vec![
@@ -512,6 +555,7 @@ impl Payloads {
         };
         for (slot, arg) in args.iter().enumerate() {
             if mutable_argument(arg) {
+                self.mutable_arguments.entry(id).or_default().push(slot);
                 self.reference_calls.insert(id);
                 self.capability_arguments.push(flow.value(&arg.expr));
                 match &arg.expr.kind {
@@ -979,7 +1023,7 @@ impl Payloads {
         for (&body, (_, steps)) in &self.lambda_steps {
             if steps.iter().all(|step| match step {
                 Step::Write(..) | Step::Writable(_) => false,
-                Step::Invoke(target, _, _) => known.contains(target),
+                Step::Invoke(target, _, _, _) => known.contains(target),
                 Step::Eval(id) | Step::CallEdge(id) => {
                     if let Some(target) = calls.get(id) {
                         known.contains(target)
@@ -1099,7 +1143,7 @@ impl Payloads {
                 match step {
                     Step::Write(base, _, v, _) => work.extend([*base, *v]),
                     Step::Eval(id) => work.push(*id),
-                    Step::Invoke(f, args, id) => {
+                    Step::Invoke(f, args, id, _) => {
                         work.extend([*f, *id]);
                         work.extend(args);
                     }
@@ -1267,7 +1311,12 @@ impl Payloads {
                 if let Step::Eval(id) = *step
                     && let Some((target, actuals)) = self.indirect.get(&id)
                 {
-                    *step = Step::Invoke(*target, actuals.clone(), id);
+                    *step = Step::Invoke(
+                        *target,
+                        actuals.clone(),
+                        id,
+                        self.mutable_arguments.get(&id).cloned().unwrap_or_default(),
+                    );
                     self.ordered.insert(id, Node::Plain);
                     // Lexical closures already contributed their witnesses
                     // to this declaration. Dynamic targets need replay.
@@ -1277,7 +1326,7 @@ impl Payloads {
             if !array_results.is_empty() {
                 for step in std::mem::take(stream) {
                     let check = match &step {
-                        Step::Invoke(_, _, out) if array_results.contains(out) => Some(*out),
+                        Step::Invoke(_, _, out, _) if array_results.contains(out) => Some(*out),
                         _ => None,
                     };
                     stream.push(step);
@@ -1720,6 +1769,7 @@ impl Origins {
         self.store_inputs(scopes, &mut graph.subscripts, a.span, None, &a.value);
         let value = self.value(&a.value);
         if let Some(&Cell::Protected(target)) = id.and_then(|id| self.cells.get(id)) {
+            graph.synchronized_writes.insert(a.span);
             graph.assignment(a.span, target, value, Role::cell(), &a.name);
             graph
                 .steps
@@ -1743,7 +1793,7 @@ impl Origins {
     fn read(&self, raw: &mut Raw, id: Id, path: Option<&Arc<Receiver>>) -> Id {
         let read = match self.cells.get(&id) {
             Some(&Cell::Protected(cell)) => {
-                let read = raw.payloads.add(Node::Select(cell, Role::cell()));
+                let read = raw.payloads.add(Node::Select(cell, Role::GuardedCell));
                 if let Some(path) = path {
                     raw.receivers
                         .push((path.clone(), Invocation::ScalarResult(read)));
@@ -2984,6 +3034,17 @@ fn closure_value(flow: &mut Origins, raw: &mut Raw, scopes: &Bindings, data: &La
     }
     raw.payloads.lambda_steps.insert(id, (start, steps));
     raw.payloads.arities.insert(id, data.params.len());
+    raw.payloads
+        .lambda_borrows
+        .insert(id, borrowed_lambda_parameters(&data.params, None));
+    raw.payloads.lambda_inferred.insert(
+        id,
+        data.params
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.ty.is_none().then_some(i))
+            .collect(),
+    );
     flow.closures.insert(id, start);
     id
 }
@@ -3244,6 +3305,22 @@ pub(super) struct Proofs {
     scalar_inputs: HashMap<Id, order::Summary>,
 }
 impl Proofs {
+    pub(super) fn synchronized_write_witnesses(&self) -> HashSet<Span> {
+        let mut candidates = HashSet::new();
+        let mut ordinary = HashSet::new();
+        for body in &self.bodies {
+            for at in body.writes.keys() {
+                if body.synchronized_writes.contains(at) {
+                    candidates.insert(*at);
+                } else {
+                    ordinary.insert(*at);
+                }
+            }
+        }
+        candidates.retain(|at| !ordinary.contains(at));
+        candidates
+    }
+
     // Only a private, non-escaping function can have a closed entry.
     // Count syntactic uses independently of the summary collector: if
     // any use has no matching resolved call, retain the open input.

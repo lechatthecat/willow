@@ -51,6 +51,8 @@ pub(crate) struct Effect {
     pub summary: Option<returns::Summary>,
     pub implementation: Option<String>,
     pub write: Option<(String, Span)>,
+    #[serde(default)]
+    pub synchronized_writes: std::collections::BTreeSet<Span>,
     /// Explicit arguments precede the receiver. None denotes an
     /// unlocalized write and therefore constrains every possible input.
     #[serde(default)]
@@ -1388,6 +1390,21 @@ impl<'a> ReceiverResolver<'a, '_> {
         let owner = super::builtin_types::resolve(ty)?.id;
         let transform = op.transform(owner)?;
         (!self.user_declared(ty)).then_some(transform)
+    }
+
+    fn shared_operation(&self, ty: Option<&View<'_>>, method: &str) -> bool {
+        ty.is_some_and(|ty| {
+            self.builtin_reader(ty, method)
+                || self.synchronized_access(ty, method)
+                || self.transform(ty, method).is_some()
+        })
+    }
+
+    fn synchronized_access(&self, ty: &View<'_>, method: &str) -> bool {
+        use super::intrinsics::{self, MethodLookup};
+        !self.user_declared(ty)
+            && matches!(intrinsics::lookup(&**ty, method), MethodLookup::Intrinsic(sig)
+                if sig.intrinsic.synchronized_access())
     }
 
     fn builtin_reader(&self, ty: &View<'_>, method: &str) -> bool {
@@ -2851,9 +2868,7 @@ impl CallGraph<'_> {
                 }
                 continue;
             }
-            if ty.as_ref().is_some_and(|ty| {
-                resolver.builtin_reader(ty, method) || resolver.transform(ty, method).is_some()
-            }) {
+            if resolver.shared_operation(ty.as_ref(), method) {
                 continue;
             }
             if let Some(owner) = ty
@@ -2973,6 +2988,21 @@ fn solve_counted<'a>(
                 .map(|i| declared_self_type(&i.name, &i.type_params)),
         )
         .collect();
+    let borrowed_receivers: std::collections::HashSet<_> = decls
+        .classes
+        .iter()
+        .flat_map(|c| c.methods.iter())
+        .filter(|m| !m.receiver_mutable)
+        .map(|m| m.span)
+        .chain(
+            decls
+                .interfaces
+                .iter()
+                .flat_map(|i| i.methods.iter())
+                .filter(|m| !m.receiver_mutable)
+                .map(|m| m.span),
+        )
+        .collect();
     let mut types = TypeIndex::default();
     let mut bindings = CallBindings::default();
     for (caller, ((span, class, _, params, result_type), raw)) in
@@ -3033,6 +3063,11 @@ fn solve_counted<'a>(
         );
         if carries_storage {
             resolver.payloads.mark_checked_writes(params);
+            if class.is_some() && borrowed_receivers.contains(span) {
+                resolver
+                    .payloads
+                    .mark_borrowed_receiver(params.len(), *span);
+            }
             returns.add(caller, *class, &mut resolver, &mut effect);
         } else {
             returns.retain_hazards(caller, &resolver.payloads);
@@ -3809,7 +3844,28 @@ fn solve_graph(
             }
         }
     }
+    mark_synchronized_writes(&mut result, &returns);
     (result, measurements)
+}
+
+fn mark_synchronized_writes(result: &mut HashMap<Span, Effect>, returns: &returns::Proofs) {
+    let synchronized = returns.synchronized_write_witnesses();
+    for effect in result.values_mut() {
+        effect.synchronized_writes = effect
+            .write
+            .iter()
+            .chain(effect.written_inputs.iter().flat_map(|w| w.values()))
+            .map(|(_, at)| *at)
+            .chain(
+                effect
+                    .path_witnesses
+                    .values()
+                    .flatten()
+                    .map(|(_, _, at)| *at),
+            )
+            .filter(|at| synchronized.contains(at))
+            .collect();
+    }
 }
 
 #[derive(Debug)]

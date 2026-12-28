@@ -454,7 +454,13 @@ impl TypeChecker {
             capture_errors_start,
         );
         self.local.current_capture_declarations = capture_declarations;
-        self.local.array_access.finish_lambda(l, start);
+        let parameter_types = match &result.0 {
+            Type::Fn(params, _) | Type::Closure(params, _) => params.as_slice(),
+            _ => &[],
+        };
+        self.local
+            .array_access
+            .finish_lambda(l, parameter_types, start);
         self.local.lexical_block_depth = saved_lexical;
         self.local.local_executor_depth = saved_local_executor;
         self.local.loop_depth = saved_loop;

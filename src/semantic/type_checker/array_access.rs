@@ -151,6 +151,8 @@ impl AccessReason {
 struct Node {
     // Once a value has an incoming producer it is not an isolated allocation.
     produced: bool,
+    symbolic: bool,
+    callable_loan: Option<Span>,
     target: Option<Callback>,
     closed_targets: bool,
     users: Vec<usize>,
@@ -177,6 +179,7 @@ struct Environment {
     parent: Option<std::sync::Arc<Environment>>,
     locals: std::ops::Range<usize>,
     offset: usize,
+    borrowed: HashMap<usize, usize>,
 }
 
 type CallInstance = (ExprId, usize, HashMap<(usize, usize), ExprId>);
@@ -214,6 +217,13 @@ pub(super) struct Access {
     environments: Vec<std::sync::Arc<Environment>>,
     retained: HashSet<usize>,
     loads: Vec<(usize, Role, usize)>,
+    synchronized_loads: HashSet<(usize, usize)>,
+    protected_cells: HashSet<Span>,
+    symbolic_invocations: HashSet<usize>,
+    callable_loans: HashMap<usize, Span>,
+    active_callable_loan: Option<Span>,
+    callable_loans_dirty: bool,
+    synchronized_stores: HashSet<usize>,
     slots: Vec<(usize, Role, usize)>,
     deep: Vec<(usize, usize)>,
     callbacks: HashMap<Span, Callback>,
@@ -273,6 +283,8 @@ struct Template {
     depth: usize,
     root: usize,
     params: Vec<Option<usize>>,
+    borrowed_params: std::collections::BTreeMap<usize, Span>,
+    capture_nodes: Vec<usize>,
     nodes: std::ops::Range<usize>,
     slots: std::ops::Range<usize>,
     events: std::ops::Range<usize>,
@@ -410,6 +422,7 @@ impl Access {
     pub(super) fn finish_lambda(
         &mut self,
         lambda: Expr<&LambdaExpr>,
+        parameter_types: &[Type],
         [n, s, l, c, w, d, r, e]: [usize; 8],
     ) {
         let end = self.events.len();
@@ -464,12 +477,26 @@ impl Access {
             .collect();
         #[cfg(test)]
         TEMPLATE_COUNT.set(TEMPLATE_COUNT.get() + 1);
+        let mut capture_nodes: Vec<_> = captured.into_iter().collect();
+        capture_nodes.sort_unstable();
         let mut template = Template {
             forwarded: None,
             may_panic: false,
             depth: self.lambda_starts.len() + 1,
             root,
             params,
+            borrowed_params: if self.events[e..end]
+                .iter()
+                .any(|a| matches!(a, Action::Invoke(_)))
+            {
+                crate::semantic::array_method_effects::returns::borrowed_lambda_parameters(
+                    &lambda.kind.params,
+                    Some(parameter_types),
+                )
+            } else {
+                Default::default()
+            },
+            capture_nodes,
             nodes: n..self.nodes.len(),
             events: e..end,
             slots: s..self.slots.len(),
@@ -720,24 +747,51 @@ impl Access {
             return;
         };
         let args: Vec<_> = args.into_iter().collect();
-        if self.invoke_forwarded(&template, parent, &args, result) {
+        if self.active_callable_loan.is_none()
+            && self.invoke_forwarded(&template, parent, &args, result)
+        {
             return;
         }
         #[cfg(test)]
         CLOSURE_COPIES.set(CLOSURE_COPIES.get() + template.nodes.len());
         let root = template.root;
         let output = self.node(Key::Value(result));
+        let mut borrowed = HashMap::new();
+        if let Some(origin) = self.active_callable_loan {
+            for &capture in &template.capture_nodes {
+                let mut actual = capture;
+                let mut next = parent.map(|p| self.environments[p].as_ref());
+                while let Some(env) = next {
+                    if let Some(&id) = env.borrowed.get(&capture) {
+                        actual = id;
+                        break;
+                    }
+                    if env.locals.contains(&capture) {
+                        actual = capture + env.offset;
+                        break;
+                    }
+                    next = env.parent.as_deref();
+                }
+                let value = self.handle(actual);
+                let view = self.borrow_callable_value(value, origin, true);
+                borrowed.insert(capture, self.keys[&Key::Value(view)]);
+            }
+        }
         let offset = self.nodes.len() - template.nodes.start;
         let environment = self.environments.len();
         let frame = std::sync::Arc::new(Environment {
             parent: parent.map(|p| self.environments[p].clone()),
             locals: template.nodes.clone(),
             offset,
+            borrowed,
         });
         self.environments.push(frame.clone());
         let map = |i| {
             let mut next = Some(frame.as_ref());
             while let Some(env) = next {
+                if let Some(&value) = env.borrowed.get(&i) {
+                    return value;
+                }
                 if env.locals.contains(&i) {
                     return i + env.offset;
                 }
@@ -766,6 +820,8 @@ impl Access {
             self.nodes.push(Node {
                 target,
                 produced: node.produced,
+                symbolic: node.symbolic,
+                callable_loan: node.callable_loan,
                 site: node.site,
                 closed_targets: node.closed_targets,
                 repeated: node.repeated || self.repeats > 0,
@@ -790,6 +846,10 @@ impl Access {
                 continue;
             }
             if !template.nodes.contains(&to) {
+                // Rebinding a captured scalar is a write just like a captured
+                // field or collection update. Check the invocation's view.
+                let target = self.handle(map(to));
+                self.require_access(target, call_span, AccessReason::CellWrite);
                 self.binding_edge(map(from), map(to));
             } else if !template.nodes.contains(&from) {
                 self.capture_read(map(from), map(to));
@@ -831,6 +891,9 @@ impl Access {
             let (base, role, child) = self.loads[i].clone();
             self.note_producer(map(child));
             self.loads.push((map(base), role, map(child)));
+            if self.synchronized_loads.contains(&(base, child)) {
+                self.synchronized_loads.insert((map(base), map(child)));
+            }
         }
         for i in template.deep {
             let (from, to) = self.deep[i];
@@ -838,6 +901,9 @@ impl Access {
             self.deep.push((map(from), map(to)));
         }
         for i in template.stores {
+            if self.synchronized_stores.contains(&i) {
+                self.synchronized_stores.insert(self.stores.len());
+            }
             let (v, t, span, role) = self.stores[i].clone();
 
             self.stores.push((map(v), map(t), span, role));
@@ -851,13 +917,17 @@ impl Access {
                 point.map(|p| start + p.saturating_sub(template.events.start)),
             ));
         }
-        for (param, arg) in template.params.iter().zip(args) {
+        for (slot, (param, arg)) in template.params.iter().zip(args).enumerate() {
             if let Some(id) = param {
                 let target = map(*id);
                 // The original body enforces parameter restrictions. The
                 // invocation's output inherits the actual's capability.
                 self.nodes[target].external = false;
                 self.nodes[target].origin = None;
+                if let Some(&origin) = template.borrowed_params.get(&slot) {
+                    self.nodes[target].callable_loan = Some(origin);
+                    self.callable_loans_dirty = true;
+                }
                 let src = self.node(Key::Value(arg));
                 self.link(src, target);
             }
@@ -1152,11 +1222,19 @@ impl Access {
         effect: Option<&crate::semantic::array_method_effects::Effect>,
         index: usize,
     ) {
+        if let AccessReason::MethodWrite(_, at) = &reason
+            && effect.is_some_and(|e| {
+                !e.unknown
+                    && e.written_inputs.is_some()
+                    && e.synchronized_writes.contains(at)
+                    && !e.path_witnesses.contains_key(&index)
+            })
+        {
+            return;
+        }
         // A complete ordered plan checks each field at its own operation.
         // Static paths evaluated here would see only entry or exit storage.
-        if effect.is_some_and(|e| e.order.is_some())
-            && matches!(&reason, AccessReason::MethodWrite(..))
-        {
+        if effect.is_some_and(|e| e.order.is_some()) {
             return;
         }
         if let Some(e) = effect
@@ -1173,7 +1251,9 @@ impl Access {
                 && matches!(reason, AccessReason::MethodWrite(..))
             {
                 for (path, field, at) in ws {
-                    apply(path, AccessReason::MethodWrite(field.clone(), *at));
+                    if !e.synchronized_writes.contains(at) {
+                        apply(path, AccessReason::MethodWrite(field.clone(), *at));
+                    }
                 }
             } else {
                 for path in paths {
@@ -1289,13 +1369,7 @@ impl Access {
     // select its current version, including through another lock alias.
     pub(super) fn protected_binding(&mut self, binding: LockBinding<'_>) {
         if self.active {
-            if binding.mutable {
-                self.require_access(
-                    binding.target.id(),
-                    binding.span,
-                    AccessReason::MutableReference,
-                );
-            }
+            self.protected_cells.insert(binding.span);
             self.cells.insert(binding.span, binding.target.id());
         }
     }
@@ -1308,6 +1382,9 @@ impl Access {
         }
         let from = self.node(Key::Value(value));
         if let Some(&cell) = self.cells.get(&binding) {
+            if self.protected_cells.contains(&binding) {
+                self.synchronized_stores.insert(self.stores.len());
+            }
             self.checked_store(value, cell, at, Role::cell());
             return;
         }
@@ -1373,6 +1450,11 @@ impl Access {
         }
         if let Some(&cell) = self.cells.get(&binding) {
             self.select(cell, value, Role::cell());
+            if self.protected_cells.contains(&binding) {
+                let parent = self.node(Key::Value(cell));
+                let child = self.node(Key::Value(value));
+                self.synchronized_loads.insert((parent, child));
+            }
             return;
         }
         let from = self.node(Key::Binding(binding));
@@ -1436,7 +1518,10 @@ impl Access {
         let child = self.node(Key::Value(to));
         self.note_producer(child);
         self.events.push(Action::Load(self.loads.len()));
-        self.loads.push((parent, role, child));
+        if role == Role::GuardedCell {
+            self.synchronized_loads.insert((parent, child));
+        }
+        self.loads.push((parent, role.storage(), child));
     }
     fn project(&mut self, from: ExprId, to: ExprId) {
         self.select(from, to, Role::Any);
@@ -1467,7 +1552,8 @@ impl Access {
             let block = flow.at[at];
             let (_, target, _, _) = stores[i];
             let dest = &self.nodes[target];
-            if !reachable[block] || dest.origin.is_some() {
+            if !reachable[block] || dest.origin.is_some() && !self.synchronized_stores.contains(&i)
+            {
                 continue;
             }
             if dest.external {
@@ -1612,12 +1698,10 @@ impl Access {
                 Action::Control(_) | Action::Invoke(_) | Action::Returned(..) => None,
             }));
             if self.inputs.has_results() {
-                graph.resolve(
-                    self.nodes
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, n)| (n.external || n.origin.is_some()).then_some(i)),
-                );
+                graph.resolve(self.nodes.iter().enumerate().filter_map(|(i, n)| {
+                    (n.external || n.origin.is_some() && !(targets && n.callable_loan.is_some()))
+                        .then_some(i)
+                }));
             } else {
                 graph.solve();
             }
@@ -1633,7 +1717,8 @@ impl Access {
             graph = precise;
         }
         graph.resolve(self.nodes.iter().enumerate().filter_map(|(i, node)| {
-            ((node.external || node.origin.is_some()) && !(targets && node.closed_targets))
+            ((node.external || node.origin.is_some() && !(targets && node.callable_loan.is_some()))
+                && !(targets && node.closed_targets))
                 .then_some(i)
         }));
         graph
@@ -1679,6 +1764,14 @@ impl Access {
                 if !std::mem::replace(&mut self.nodes[next].external, true) {
                     pending.push(next);
                 }
+            }
+        }
+        // External identity still crosses acquisition. Only the inherited
+        // handle's read-only capability stops here; slot producer copies remain.
+        if !self.synchronized_loads.is_empty() {
+            for (from, node) in self.nodes.iter_mut().enumerate() {
+                node.users
+                    .retain(|to| !self.synchronized_loads.contains(&(from, *to)));
             }
         }
         for &(id, to) in &self.deep {
@@ -1756,10 +1849,14 @@ impl TypeChecker {
         params: &[Param],
         receiver: Option<Span>,
     ) {
-        let demand = self
+        let (demand, invokes) = self
             .array_call_effect(span)
-            .and_then(|e| e.local_capability_demand.clone());
+            .map(|e| (e.local_capability_demand.clone(), e.invokes))
+            .unwrap_or((None, false));
         let access = &mut self.local.array_access;
+        // Calling a by-value callable can constrain locally created captures,
+        // even when this body's own formals are all scalars.
+        access.active |= invokes;
         access.irrelevant_parameters.clear();
         if let Some(demand) = demand {
             let demand: HashSet<_> = demand.into_iter().collect();
@@ -1854,6 +1951,7 @@ impl TypeChecker {
                 .node(Key::Binding(info.declaration_span));
             self.local.array_access.note_producer(id);
             self.local.array_access.nodes[id].external = true;
+            self.local.array_access.nodes[id].symbolic = true;
         }
         let read_only = info.is_param && !info.mutable;
         let fresh_receiver = name == "self" && self.local.in_constructor;
@@ -1943,7 +2041,7 @@ impl TypeChecker {
             access.target(expr.id(), cb);
         }
         if let ExprKind::Call { data } = &expr.kind
-            && self.dispatch_indirect(&mut access, expr, data)
+            && self.dispatch_indirect(&mut access, expr, data, aliases)
         {
             self.local.array_access = access;
             return;
@@ -2563,7 +2661,7 @@ impl TypeChecker {
                         self.invoke_target(
                             access,
                             Callback::Lambda(body, None),
-                            &args,
+                            (&args, &[]),
                             expr.id(),
                             expr.span(),
                         );
@@ -2934,6 +3032,7 @@ impl TypeChecker {
             }
             Some(Intrinsic::CellSet | Intrinsic::RwCellWrite) => {
                 if let [arg] = data.args.as_slice() {
+                    access.synchronized_stores.insert(access.stores.len());
                     access.checked_store(
                         arg.expr.id(),
                         data.object.id(),
@@ -3065,7 +3164,9 @@ impl TypeChecker {
             .builtin_calls
             .candidate(&expr.id())
             .is_some_and(|intrinsic| {
-                intrinsic.storage_effect().0 != crate::semantic::intrinsics::IntrinsicWrite::None
+                !intrinsic.synchronized_access()
+                    && intrinsic.storage_effect().0
+                        != crate::semantic::intrinsics::IntrinsicWrite::None
             })
         {
             access.require_access(
@@ -3101,6 +3202,27 @@ impl TypeChecker {
             return;
         }
         if self.record_cell_access(access, expr, data, aliases) {
+            return;
+        }
+        if self
+            .builtin_calls
+            .candidate(&expr.id())
+            .is_some_and(|i| i.synchronized_access())
+        {
+            if self.builtin_calls.candidate(&expr.id())
+                == Some(&crate::semantic::intrinsics::Intrinsic::ChannelSend)
+                && let Some(arg) = data.args.first()
+            {
+                access.synchronized_stores.insert(access.stores.len());
+                access.checked_store(arg.expr.id(), data.object.id(), expr.span(), Role::Element);
+            }
+            // Shared receiver operations keep their argument ownership checks.
+            // Received values have external producers, not aliases of the handle.
+            if aliases {
+                let result = access.node(Key::Value(expr.id()));
+                access.note_producer(result);
+                access.nodes[result].external = true;
+            }
             return;
         }
         if array.is_some()
@@ -3208,7 +3330,10 @@ impl TypeChecker {
                 inputs.extend(data.args.iter().map(|a| a.expr.id()));
             }
         }
-        if !read && !method_effect.is_some_and(|e| !e.unknown && e.written_inputs.is_some()) {
+        if !read
+            && !method_effect
+                .is_some_and(|e| e.order.is_some() || !e.unknown && e.written_inputs.is_some())
+        {
             for arg in &data.args {
                 // Array parameters enforce their own read-only contract. A
                 // rejected body must not taint its receiver at every caller.
@@ -3267,6 +3392,9 @@ thread_local! {
     static ACCESS_PEAK:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     static CLOSURE_COPIES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     static INSTANTIATED_NODES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    static SYMBOLIC_STATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SYMBOLIC_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SYMBOLIC_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EDGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EXTERNAL_EDGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
