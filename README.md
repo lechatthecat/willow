@@ -681,18 +681,18 @@ crates. See [Rust interop](guide/runtime.md#rust-interop).
 
 ## Performance
 
-Willow is faster than Go at parking and switching many tasks, and slower on
-channel-heavy work. A few cases from the
+Willow is faster than Go at switching between many tasks, about even at parking
+them, and slower on channel-heavy work. A few cases from the
 [full table](guide/benchmarks.md) (8 workers, median of 5 runs):
 
 | Case | Willow (ms) | Go (ms) | Java (ms) |
 |---|---:|---:|---:|
-| idle_spawn: 100,000 parked tasks | **51.0** | 115.8 | 85.7 |
-| yield_switch: 100,000 tasks × 100 yields | **323.0** | 1,441.1 | 573.1 |
-| ping_pong: 1,000,000 channel round trips | 455.1 | **173.4** | 794.4 |
-| server_sim_c1000: 1,000 conns × 1,000 requests | 202.9 | **79.1** | 337.5 |
+| idle_spawn: 100,000 parked tasks | 112.4 | 124.9 | **97.4** |
+| yield_switch: 100,000 tasks × 100 yields | **412.4** | 1,523.2 | 555.2 |
+| ping_pong: 1,000,000 channel round trips | 411.7 | **169.0** | 808.9 |
+| server_sim_c1000: 1,000 conns × 1,000 requests | 138.5 | **80.4** | 327.3 |
 
-A parked task uses 708 bytes (Go 2,738, Java 1,348). Programs can read their
+A parked task uses 1,391 bytes (Go 2,743, Java 1,322). Programs can read their
 own GC pauses with `gc_pause_count()`, `gc_pause_total_ns()` and
 `gc_pause_max_ns()` ([example](example/gc_pause_stats.wi)).
 
