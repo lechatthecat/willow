@@ -25,6 +25,8 @@ impl TraceSite {
     /// # Safety
     /// Non-null pointers must reference `len` bytes that live for the rest of
     /// the process (generated static data).
+    // Keep this small constructor in its two hot callers even in debug builds.
+    #[inline(always)]
     unsafe fn from_static(
         function: *const u8,
         function_len: i64,
@@ -89,6 +91,8 @@ impl ExecutionSite {
 
 /// # Safety
 /// See [`TraceSite::from_static`].
+// Preserve slice validation while avoiding a helper call for each static string.
+#[inline(always)]
 unsafe fn static_bytes(ptr: *const u8, len: i64) -> &'static [u8] {
     if ptr.is_null() || len <= 0 {
         return &[];
@@ -474,6 +478,67 @@ pub(crate) fn restore_async_trace(trace: Option<AsyncTaskTrace>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_trace_sites_preserve_absent_bytes_and_coordinate_normalization() {
+        for (pointer, length) in [
+            (std::ptr::null(), 7),
+            (b"x".as_ptr(), 0),
+            (b"x".as_ptr(), -1),
+        ] {
+            // SAFETY: Absent ranges are never dereferenced; the only nonnull
+            // pointer names a static literal.
+            let site = unsafe { TraceSite::from_static(pointer, length, pointer, length, -4, -2) };
+            assert_eq!(site.function_name(), "");
+            assert_eq!(site.file(), b"");
+            assert_eq!((site.line(), site.col()), (0, 0));
+        }
+        // SAFETY: Both ranges name complete process-lifetime byte literals.
+        let site =
+            unsafe { TraceSite::from_static(b"\xff".as_ptr(), 1, b"a.wi".as_ptr(), 4, 7, 9) };
+        assert_eq!(site.function_name(), "\u{fffd}");
+        assert_eq!(site.file_name(), "a.wi");
+        assert_eq!((site.line(), site.col()), (7, 9));
+    }
+
+    #[test]
+    fn trace_depth_and_repeated_calls_reuse_retained_frames() {
+        let previous = replace_current(Default::default());
+        for depth in [1, 16, 256] {
+            replace_current(Default::default());
+            let mut capacity = None;
+            for fanout in [1, 16, 256] {
+                for _ in 0..fanout {
+                    for _ in 0..depth {
+                        // SAFETY: These literals have process lifetime.
+                        unsafe {
+                            willow_callstack_push(b"f".as_ptr(), 1, b"f.wi".as_ptr(), 4, 1, 2)
+                        };
+                    }
+                    CALL_STACK.with(|slot| {
+                        let trace = slot.borrow();
+                        assert_eq!(trace.frames.len(), depth);
+                        assert_eq!(
+                            *capacity.get_or_insert(trace.frames.capacity()),
+                            trace.frames.capacity()
+                        );
+                    });
+                    for _ in 0..depth {
+                        willow_callstack_pop();
+                    }
+                    CALL_STACK.with(|slot| assert!(slot.borrow().frames.is_empty()));
+                }
+                println!(
+                    "depth={depth} fanout={fanout} push_pop={} retained_bytes={} site_bytes={} frame_bytes={}",
+                    2 * depth * fanout,
+                    capacity.unwrap() * std::mem::size_of::<CallFrame>(),
+                    std::mem::size_of::<TraceSite>(),
+                    std::mem::size_of::<CallFrame>()
+                );
+            }
+        }
+        replace_current(previous);
+    }
 
     #[test]
     fn panic_frames_skip_unentered_calls_and_survive_stack_exchange() {
