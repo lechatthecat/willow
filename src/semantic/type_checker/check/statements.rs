@@ -238,10 +238,22 @@ impl TypeChecker {
             }
         });
         let reference_start = self.analysis_symbols.references.len();
+        // Only a direct unannotated binding can enter the existing deferred Map
+        // inference path. Nested/escaping constructors need concrete context.
+        let deferred_constructor = annotation.is_none()
+            && matches!(&s.init.kind, ExprKind::StaticCall { data }
+                if data.type_args.is_empty() && data.method == "new"
+                    && self.resolve_static_call_class_quiet(&data.class).as_deref() == Some("Map"));
+        if deferred_constructor {
+            self.local.pending_map_uses.insert(s.init.id());
+        }
         let inferred = match &annotation {
             Some(ann) => self.check_expr_expecting(&s.init, ann),
             None => self.check_expr(&s.init),
         };
+        if deferred_constructor {
+            self.local.pending_map_uses.remove(&s.init.id());
+        }
         self.copy_capture_cause(s.init.span(), s.span);
         if s.synthetic_kind == crate::qualified_name::SyntheticKind::CompoundArray {
             self.record_element_write(&s.init, reference_start, true);

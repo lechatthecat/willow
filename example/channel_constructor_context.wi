@@ -1,0 +1,20 @@
+// Constructor element types come from explicit arguments or result context.
+fn buffered() -> Channel<i64> {
+    return Channel::with_capacity(2);
+}
+fn exchange(ch: Channel<i64>) {
+    ch.send(42);
+    if ch.recv() != 42 { panic("wrong integer payload"); }
+    ch.close();
+}
+fn main() {
+    let ch: Channel<String> = Channel::with_capacity(1);
+    ch.send("typed");
+    if ch.recv() != "typed" { panic("wrong string payload"); }
+    ch.close();
+    exchange(buffered());
+    exchange(Channel::with_capacity(1));
+    let idle = Channel<i64>::new();
+    idle.close();
+    println("constructor context ok");
+}

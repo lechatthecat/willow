@@ -3114,3 +3114,6 @@ pub(super) fn qualify_except(
 
 #[cfg(test)]
 mod member_suggestion_tests;
+
+#[cfg(test)]
+mod generic_constructor_diagnostic_tests;

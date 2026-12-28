@@ -279,3 +279,19 @@ See the [deadlock tests](../tests/integration/concurrency/async_deadlock.rs) for
 - The checks don't prove termination, fair scheduling, freedom from every data
   race or freedom from deadlock outside locks.
 - Conservative analysis can reject correct programs.
+
+### Channel constructor type arguments
+
+Use `Channel<i64>::new()` for an unbuffered channel or
+`Channel<i64>::with_capacity(2)` for a buffered channel. The element type can
+also come from context: `let ch: Channel<i64> = Channel::new();`, a function
+parameter, or a return type. Without such context, omitted type arguments
+produce an error at the constructor; a later `send` does not infer the type.
+Write the type explicitly instead. `Channel::bounded` is not an associated
+function; use `with_capacity`.
+
+Generic constructors need concrete type information. Array constructors accept
+an explicit element type or contextual annotation; empty array literals can
+infer from later writes. Map bindings can infer from an insertion. Lock and
+cell constructors infer from their initial value. Unresolved types are errors,
+not an implicit request for `void` elements.

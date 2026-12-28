@@ -1242,7 +1242,7 @@ impl TypeChecker {
             span,
         );
         match type_args {
-            [] => constructor.placeholder_result(),
+            [] => self.resolve_contextual_constructor(call, constructor),
             [key, value] => constructor.result_type(vec![key.clone(), value.clone()]),
             _ => {
                 self.push_error(
@@ -1565,6 +1565,45 @@ impl TypeChecker {
         constructor.result_type(vec![])
     }
 
+    /// Empty builtin constructors need result context, except Map bindings
+    /// tracked by the existing later-insertion inference path.
+    fn resolve_contextual_constructor(
+        &mut self,
+        call: &StaticCall<'_>,
+        constructor: BuiltinConstructor,
+    ) -> Type {
+        if let Some(expected) = call.context.expected
+            && builtin_types::resolve(expected).is_some_and(|ty| {
+                ty.id == constructor.class() && ty.args.len() == constructor.type_arity()
+            })
+        {
+            return expected.clone();
+        }
+        if constructor == BuiltinConstructor::Map && self.local.pending_map_uses.contains(&call.id)
+        {
+            return constructor.placeholder_result();
+        }
+        let name = constructor.class().source_name();
+        let parameters = if constructor.type_arity() == 2 {
+            "K, V"
+        } else {
+            "T"
+        };
+        self.push(
+            Self::error_at(
+                ErrorCode::E1001,
+                format!("cannot infer type argument for `{name}<{parameters}>`"),
+                call.span,
+                "constructor type arguments are unknown",
+            )
+            .with_help(format!(
+                "write `{name}<{parameters}>::{}(...)` with concrete types, or supply a {name}<{parameters}> type annotation",
+                constructor.method()
+            )),
+        );
+        Self::error_type()
+    }
+
     /// Bounded channel: one i64 capacity argument.
     fn resolve_channel_with_capacity(
         &mut self,
@@ -1596,7 +1635,7 @@ impl TypeChecker {
             );
         }
         match type_args {
-            [] => constructor.placeholder_result(),
+            [] => self.resolve_contextual_constructor(call, constructor),
             [element_ty] => constructor.result_type(vec![element_ty.clone()]),
             _ => {
                 self.push_error(
@@ -1632,7 +1671,7 @@ impl TypeChecker {
             span,
         );
         match type_args {
-            [] => constructor.placeholder_result(),
+            [] => self.resolve_contextual_constructor(call, constructor),
             [element_ty] => constructor.result_type(vec![element_ty.clone()]),
             _ => {
                 self.push_error(
@@ -1835,20 +1874,42 @@ impl TypeChecker {
                 self.push_unknown_primitive_static(call);
                 return Self::error_type();
             }
+            let builtin = Builtin::from_name(class_name);
             let diagnostic = Self::error_at(
                 ErrorCode::E0350,
-                format!("unknown name `{}` (not a module or class)", class_name),
-                span,
-                "unknown module or class",
-            );
-            let diagnostic = if let Some(kind) = Builtin::from_name(class_name) {
-                diagnostic.with_help(member_help(
-                    method_name,
-                    BuiltinConstructor::ALL
+                if let Some(kind) = builtin {
+                    let arity = BuiltinConstructor::ALL
                         .iter()
-                        .filter(|c| c.class() == kind)
-                        .map(|c| c.method()),
-                ))
+                        .find(|constructor| constructor.class() == kind)
+                        .map_or(0, |constructor| constructor.type_arity());
+                    let parameters = match arity {
+                        1 => "<T>",
+                        2 => "<K, V>",
+                        _ => "",
+                    };
+                    format!("no associated function `{method_name}` on `{class_name}{parameters}`")
+                } else {
+                    format!("unknown name `{class_name}` (not a module or class)")
+                },
+                span,
+                if builtin.is_some() {
+                    "unknown associated function"
+                } else {
+                    "unknown module or class"
+                },
+            );
+            let diagnostic = if let Some(kind) = builtin {
+                diagnostic.with_help(if kind == Builtin::Channel && method_name == "bounded" {
+                    "did you mean `with_capacity`?".to_string()
+                } else {
+                    member_help(
+                        method_name,
+                        BuiltinConstructor::ALL
+                            .iter()
+                            .filter(|c| c.class() == kind)
+                            .map(|c| c.method()),
+                    )
+                })
             } else {
                 diagnostic
             };

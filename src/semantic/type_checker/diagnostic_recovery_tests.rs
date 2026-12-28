@@ -201,14 +201,20 @@ fn channel_capacity_hint() {
 fn typo_work_counts() {
     let checker = TypeChecker::new();
     // Built-in candidate lengths total 48; no scan over program declarations.
-    for length in [8, 64, 512] {
+    for length in [8, 64, 128, 129, 512] {
         for repetitions in [1, 8, 64] {
             diagnostics::EDIT_CELLS.with(|cells| cells.set(0));
             for _ in 0..repetitions {
                 checker.unknown_type_help(&"x".repeat(length));
             }
             let cells = diagnostics::EDIT_CELLS.with(|cells| cells.get());
-            assert_eq!(cells, length * repetitions * 48);
+            // Oversized names deliberately bypass suggestions to bound error-path work.
+            let expected = if length <= 128 {
+                length * repetitions * 48
+            } else {
+                0
+            };
+            assert_eq!(cells, expected);
             println!("length={length} repetitions={repetitions} cells={cells}");
         }
     }

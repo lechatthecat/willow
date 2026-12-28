@@ -20,7 +20,6 @@ class Pair<L, R> {
 }
 fn wrap<T>(x: T) -> Holder<T> { return new Holder<T>(x); }
 fn pair<L, R>(l: L, r: R) -> Pair<L, R> { return new Pair<L, R>(l, r); }
-fn make_lock<T>(x: T) -> Mutex<T> { return Mutex::new(x); }
 fn ident<T>(x: T) -> T { return x; }
 fn tagged<T>(tag: i64, x: T) -> Holder<T> { return new Holder<T>(x); }
 "#;
@@ -134,7 +133,7 @@ fn contextual_ctor_args_positive_perspectives() {
         ),
         (
             "generic lock result",
-            "fn f() { let m: Mutex<Map<String, i64>> = make_lock(Map::new()); }",
+            "fn f() { let m: Mutex<Map<String, i64>> = ident(Mutex::new(Map::new())); }",
         ),
         (
             "generic identity",
@@ -254,7 +253,17 @@ fn contextual_ctor_args_reject_wrong_contents() {
 #[test]
 fn contextual_ctor_args_without_context_reject_ambiguous_storage() {
     let (_, errors) = checked("fn f() { let m = Mutex::new([]); let h = wrap(Map::new()); }");
-    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.code == crate::diagnostics::ErrorCode::E1001)
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("Map<K, V>"))
+    );
     assert_eq!(errors[0].code, crate::diagnostics::ErrorCode::E1001);
     assert!(
         errors[0].message.contains("cannot store an array"),
@@ -503,4 +512,13 @@ fn contextual_new_rejects_invalid_construction() {
             );
         }
     }
+}
+
+#[test]
+fn contextual_ctor_args_reject_borrowed_generic_lock_transfer() {
+    let errors = errors_of("fn make_lock<T>(x: T) -> Mutex<T> { return Mutex::new(x); }");
+    assert!(
+        errors.iter().any(|d| d.code == ErrorCode::E2408),
+        "{errors:?}"
+    );
 }
