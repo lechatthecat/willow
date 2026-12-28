@@ -1039,6 +1039,16 @@ pub(crate) fn builtin_contract_effects(
     } else {
         // Unwrapping only allocates the panic payload on the failing branch.
         target.adt_method().is_some_and(AdtMethod::can_panic)
+            || target
+                .owner()
+                .filter(|_| target.namespace().is_none())
+                .is_some_and(|owner| {
+                    let namespace = module_aliases
+                        .get(owner.as_ref())
+                        .map_or(owner.as_ref(), String::as_str);
+                    namespace_builtin(namespace, target.name().as_ref())
+                        .is_some_and(|entry| FAULT_ONLY_ALLOCATION.contains(&entry.runtime))
+                })
     };
     Some(if fault_only {
         effects.difference(RuntimeEffects::MAY_ALLOCATE)

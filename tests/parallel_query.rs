@@ -3107,3 +3107,11 @@ fn parallel_human_graph_groups_are_analysis_only_and_all_eligible_ids_prepare() 
         assert_eq!(machine, f.query("subject", &[]));
     }
 }
+
+#[test]
+fn fault_only_math_keeps_parallel_rewrite_contract_restrictions() {
+    let source = format!(
+        "fn id(x:i64)->i64{{return x;}} @effects(no_alloc) fn test(){{i64::abs(-3); {CONTRACT_BODY}}} fn main(){{}}"
+    );
+    contract_rewrite_case(&source, "test", Some("E2610"));
+}

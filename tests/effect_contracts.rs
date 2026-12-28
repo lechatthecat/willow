@@ -2647,3 +2647,133 @@ fn relative_io_contract_driver_modules() {
         }
     }
 }
+
+#[test]
+fn fault_only_no_alloc_surface_matrix() {
+    for (params, result, expression) in [
+        ("x:i64", "i64", "i64::abs(x)"),
+        ("x:i64", "i64", "i64::clamp(x,0,9)"),
+        ("x:f64", "f64", "f64::clamp(x,0.0,9.0)"),
+        ("x:i64", "i64", "i64::min(x,9)"),
+        ("x:i64", "i64", "i64::max(x,0)"),
+        ("x:Array<i64>", "i64", "x.len()"),
+        ("x:FrozenArray<i64>", "i64", "x.len()"),
+        ("x:Array<i64>", "i64", "x[0]"),
+        ("x:&mut Array<i64>", "i64", "x[0] = 4; return x[0];"),
+        ("x:&mut Array<i64>", "i64", "write(&mut x[0]); return x[0];"),
+        ("x:String", "i64", "x.byte_at(0)"),
+        (
+            "x:String",
+            "i64",
+            "let f = |y:String| -> i64 { return y.byte_at(0); }; return f(x);",
+        ),
+        (
+            "x:Array<i64>",
+            "i64",
+            "let f = |y:Array<i64>| -> i64 { return y.len(); }; return f(x);",
+        ),
+        (
+            "x:Array<i64>",
+            "i64",
+            "let f = |y:Array<i64>| -> i64 { return y[0]; }; return f(x);",
+        ),
+        ("x:i64", "i64", "i64::abs(i64::clamp(x,0,9))"),
+        (
+            "x:i64",
+            "i64",
+            "let f = |y:i64| -> i64 { return i64::abs(y); }; return f(x);",
+        ),
+        (
+            "x:i64",
+            "i64",
+            "let f = |y:i64| -> i64 { return i64::clamp(y,0,9); }; return f(x);",
+        ),
+        (
+            "x:f64",
+            "f64",
+            "let f = |y:f64| -> f64 { return f64::clamp(y,0.0,9.0); }; return f(x);",
+        ),
+    ] {
+        let expression = if expression.contains("return") {
+            expression.to_owned()
+        } else {
+            format!("return {expression};")
+        };
+        let arg = if params.contains("&mut") {
+            "&mut x"
+        } else {
+            "x"
+        };
+        for wrapper in [false, true] {
+            let body = if wrapper {
+                format!(
+                    "fn helper({params})->{result} {{ {expression} }} @effects(no_alloc) fn f({params})->{result} {{ return helper({arg}); }}"
+                )
+            } else {
+                format!("@effects(no_alloc) fn f({params})->{result} {{ {expression} }}")
+            };
+            let fixture = Fixture::new(&format!(
+                "import std::collections::Array; fn write(r:&mut i64) {{ r = 4; }} {body} fn main() {{}}"
+            ));
+            let out = fixture.command("check");
+            assert!(
+                out.status.success(),
+                "{body}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn fault_only_no_alloc_example_runs() {
+    let fixture = Fixture::new(include_str!("../example/fault_only_no_alloc.wi"));
+    let out = fixture.command("run");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.lines().take(3).collect::<Vec<_>>(), ["3", "9", "0.0"]);
+}
+
+#[test]
+fn fault_only_contract_negative_controls() {
+    for source in [
+        "@effects(no_alloc) fn f(x:i64)->String { return x.to_string(); }",
+        "@effects(no_alloc) fn f(x:String)->String { return x+x; }",
+        "@effects(no_panic) fn f(x:i64)->i64 { return i64::abs(x); }",
+        "@effects(no_panic) fn f(x:i64)->i64 { return i64::clamp(x,0,9); }",
+        "@effects(no_panic) fn f(x:f64)->f64 { return f64::clamp(x,0.0,9.0); }",
+        "@effects(no_alloc) fn f(x:i64)->i64 { println(x); return i64::abs(x.to_string().len()); }",
+    ] {
+        let fixture = Fixture::new(&format!("{source} fn main() {{}}"));
+        let out = fixture.command("check");
+        assert!(!out.status.success(), "{source}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("E2610"),
+            "{out:?}"
+        );
+    }
+    for (expression, message) in [
+        (
+            "i64::abs(-9223372036854775807 - 1)",
+            "integer overflow: i64::abs",
+        ),
+        ("i64::clamp(1,9,0)", "invalid bounds: i64::clamp"),
+        ("f64::clamp(1.0,9.0,0.0)", "invalid bounds: f64::clamp"),
+    ] {
+        let fixture = Fixture::new(&format!(
+            "@effects(no_alloc) fn f() {{ {expression}; }} fn main() {{ f(); }}"
+        ));
+        assert!(fixture.command("check").status.success());
+        let out = fixture.command("run");
+        assert!(!out.status.success(), "fault was lost: {expression}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("E2610"));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(message),
+            "{out:?}"
+        );
+    }
+}

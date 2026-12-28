@@ -1,0 +1,12 @@
+// Fault reporting does not count as normal-path allocation.
+@effects(no_alloc)
+fn magnitude(x: i64) -> i64 { return i64::abs(x); }
+@effects(no_alloc)
+fn bounded(x: i64) -> i64 { return i64::clamp(x, 0, 9); }
+@effects(no_alloc)
+fn bounded_float(x: f64) -> f64 { return f64::clamp(x, 0.0, 9.0); }
+fn main() {
+    println(magnitude(-3));
+    println(bounded(12));
+    println(bounded_float(-1.0));
+}

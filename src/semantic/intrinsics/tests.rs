@@ -846,3 +846,44 @@ fn standard_function_identities_and_qualified_signatures_agree() {
         }
     }
 }
+
+#[test]
+fn fault_only_contracts_preserve_abi_and_cover_all_symbols() {
+    let aliases = std::collections::HashMap::new();
+    let mut covered = std::collections::HashSet::new();
+    for intrinsic in Intrinsic::ALL {
+        let symbols = intrinsic.runtime_symbols();
+        if !symbols.is_empty() && symbols.iter().all(|s| FAULT_ONLY_ALLOCATION.contains(s)) {
+            covered.extend(symbols.iter().copied());
+            let id = intrinsic.function_id();
+            assert_eq!(
+                builtin_contract_effects(&id, &aliases),
+                builtin_target_effects(&id).map(|e| e.difference(RuntimeEffects::MAY_ALLOCATE))
+            );
+        }
+    }
+    for (owner, name) in [("i64", "abs"), ("i64", "clamp"), ("f64", "clamp")] {
+        let id = FunctionId::method(TypeId::local(owner), name);
+        let runtime = namespace_builtin(owner, name).unwrap().runtime;
+        covered.insert(runtime);
+        let abi = symbol_effects(runtime);
+        assert!(abi.contains(RuntimeEffects::MAY_ALLOCATE));
+        assert_eq!(builtin_static_effects(&id, &aliases), Some(abi));
+        assert_eq!(
+            builtin_contract_effects(&id, &aliases),
+            Some(abi.difference(RuntimeEffects::MAY_ALLOCATE))
+        );
+    }
+    // Index reads, writes and references are typed AST operations rather than
+    // callable intrinsics. The driver matrix covers their contract classification.
+    covered.extend([
+        rt::willow_array_get,
+        rt::willow_array_set,
+        rt::willow_array_element_addr,
+        rt::willow_array_reference_owner,
+    ]);
+    for symbol in FAULT_ONLY_ALLOCATION {
+        assert!(covered.contains(symbol), "uncovered symbol: {symbol}");
+        assert!(symbol_effects(symbol).contains(RuntimeEffects::MAY_ALLOCATE));
+    }
+}

@@ -10127,6 +10127,21 @@ fn builtin_allocation_paths_cover_aliases_and_panic_only_operations() {
         ("repeat", "s.repeat(2)", "String.repeat", "may", "may"),
         ("float_parse", "f64::parse(s)", "f64::parse", "may", "none"),
         ("byte", "s.byte_at(0)", "String.byte_at", "none", "may"),
+        ("absolute", "i64::abs(-3)", "i64::abs", "none", "may"),
+        (
+            "int_clamp",
+            "i64::clamp(3,0,9)",
+            "i64::clamp",
+            "none",
+            "may",
+        ),
+        (
+            "float_clamp",
+            "f64::clamp(3.0,0.0,9.0)",
+            "f64::clamp",
+            "none",
+            "may",
+        ),
         (
             "identity",
             "s.to_string()",

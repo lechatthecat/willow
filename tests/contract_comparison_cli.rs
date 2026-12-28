@@ -736,11 +736,16 @@ fn verify_edit_panic_allocation_contract_changes() {
     ] {
         let source = |c: &str| {
             format!(
-                "{} fn f() {{}} fn main() {{}}",
+                "{} fn f() {{ {} }} fn main() {{}}",
                 if c.is_empty() {
                     String::new()
                 } else {
                     format!("@effects({c})")
+                },
+                if !before.contains("no_panic") && !after.contains("no_panic") {
+                    "i64::abs(-3); i64::clamp(3,0,9); f64::clamp(3.0,0.0,9.0);"
+                } else {
+                    ""
                 }
             )
         };
