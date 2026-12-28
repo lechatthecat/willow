@@ -585,7 +585,13 @@ impl TypeChecker {
         // Operand evaluation stays in the parent; the invoked body executes
         // in the new task, matching the checked call graph's spawn mask.
         if expression.spawn_keyword().is_some() {
-            return Control::Safe;
+            // Shared readers are drained by the parent at block exit. Their
+            // cleanup can wait even when the spawned body itself never waits.
+            return if self.shared_array_spawns.contains(&expression.id()) {
+                Control::Wait
+            } else {
+                Control::Safe
+            };
         }
         if self.enum_variant_resolutions.contains_key(&expression.id())
             || matches!(&expression.kind, ExprKind::StaticCall { data }

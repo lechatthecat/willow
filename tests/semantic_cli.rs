@@ -10567,3 +10567,42 @@ fn effects_short_unknown_output_keeps_uncertainty_and_status() {
             .contains("Unresolved call `f` at src/main.wi:1:45")
     );
 }
+
+#[test]
+fn task_loan_cascade_is_shared_by_human_and_json_consumers() {
+    let f = Fixture::new();
+    fs::write(f.0.join("src/main.wi"), "class Stats { pub count: i64; pub fn record(&mut self) { self.count = self.count + 1; } } fn worker(s: Stats) { println(s.count); } fn main() { let s = new Stats(0); let ws = [spawn worker(s), spawn worker(s), spawn worker(s)]; for w in ws { w.join(); } println(s.count, s.count, s.count); }").unwrap();
+    for format in ["human", "ndjson"] {
+        let output = if format == "human" {
+            f.run(&["check"])
+        } else {
+            f.run(&["check", "--format", format])
+        };
+        assert!(!output.status.success());
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(text.contains("Mutex<Stats>"), "{text}");
+        if format == "human" {
+            assert_eq!(text.matches("error[E2408]").count(), 1, "{text}");
+        } else {
+            let events: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+            let diagnostics: Vec<_> = events
+                .iter()
+                .filter(|event| event["code"] == "E2408")
+                .collect();
+            assert_eq!(diagnostics.len(), 1, "{text}");
+            let data = &diagnostics[0]["data"];
+            assert!(
+                data["helps"][0].as_str().unwrap().contains("Mutex<Stats>"),
+                "{text}"
+            );
+            assert!(data["labels"].as_array().unwrap().len() >= 4, "{text}");
+        }
+    }
+}

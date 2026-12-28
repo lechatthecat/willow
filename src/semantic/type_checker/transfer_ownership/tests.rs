@@ -402,7 +402,9 @@ fn ordinary_call_escape_components_scale_linearly() {
 
 #[test]
 fn task_loans_owned_classes_and_field_aliases() {
-    let extra = "class Buffer { pub a: Array<i64>; pub fn change(self) { self.a[0] = 2; sleep(0); } } class Outer { pub b: Buffer; } fn change(b: Buffer) { b.a[0] = 2; sleep(0); } fn array(a: Array<i64>) { let observed = a[0]; } fn opaque(b: Buffer) { let retained = || b.a[0]; }";
+    // Value parameters are read-only. Concurrent readers may share aliases;
+    // methods and live parent accesses still exercise exclusive-loan checks.
+    let extra = "class Buffer { pub a: Array<i64>; pub fn change(self) { let observed = self.a[0]; sleep(0); } } class Outer { pub b: Buffer; } fn change(b: Buffer) { let observed = b.a[0]; sleep(0); } fn array(a: Array<i64>) { let observed = a[0]; } fn opaque(b: Buffer) { let retained = || b.a[0]; }";
     for (body, bad) in [
         (
             "let b = new Buffer([1]); (spawn change(b)).join(); println(b.a[0]);",
@@ -443,11 +445,11 @@ fn task_loans_owned_classes_and_field_aliases() {
         ),
         (
             "let b = new Buffer([1]); let c = b; let t = spawn change(b); let u = spawn change(c); t.join(); u.join();",
-            true,
+            false,
         ),
         (
             "let a = [1]; let b = new Buffer(a); let c = new Buffer(a); let t = spawn change(b); let u = spawn change(c); t.join(); u.join();",
-            true,
+            false,
         ),
         (
             "let b = new Buffer([1]); opaque(b); (spawn change(b)).join();",
@@ -495,8 +497,8 @@ fn task_loans_owned_classes_and_field_aliases() {
 #[test]
 fn task_loans_generic_class_and_nested_collections() {
     let errors = check(
-        "let b = new Generic<i64>(1); change_generic(b); println(b.v); let arrays = [[1]]; nested(arrays); println(arrays[0][0]);",
-        "class Generic<T> { pub v: T; pub fn set(self, v: T) { self.v = v; } } fn change_generic(b: Generic<i64>) { b.v = 3; } fn nested(a: Array<Array<i64>>) { let observed = a[0][0]; }",
+        "let mut b = new Generic<i64>(1); change_generic(&mut b); println(b.v); let arrays = [[1]]; nested(arrays); println(arrays[0][0]);",
+        "class Generic<T> { pub v: T; pub fn set(&mut self, v: T) { self.v = v; } } fn change_generic(b: &mut Generic<i64>) { b.v = 3; } fn nested(a: Array<Array<i64>>) { let observed = a[0][0]; }",
     );
     assert!(errors.is_empty(), "{errors:?}");
 }
@@ -677,7 +679,7 @@ fn task_loans_linear_operation_counts() {
             let mut body = String::new();
             let mut extra = String::from("fn take(a: Array<i64>) { println(a[0]); }");
             if matches!(shape, "class_tasks" | "field_aliases") {
-                extra.push_str("class LoanBuffer { pub a: Array<i64>; pub fn change(self) { self.a[0] = 2; } }");
+                extra.push_str("class LoanBuffer { pub a: Array<i64>; pub fn change(self) { let observed = self.a[0]; } }");
             }
             match shape {
                 "class_tasks" => {
@@ -1380,5 +1382,35 @@ fn readonly_collection_task_loans_share_and_exclude_writes() {
     ] {
         let diagnostics = check(body, extra);
         assert_eq!(diagnostics.is_empty(), valid, "{body}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn shared_task_loan_cleanup_waits_through_helpers() {
+    for depth in [0, 1, 4] {
+        for (task, waits) in [
+            ("let task = spawn read(xs);", true),
+            ("let task = spawn read(xs); task.join();", true),
+            ("spawn read(xs);", false),
+            ("if false { let task = spawn read(xs); }", false),
+        ] {
+            let mut extra = format!(
+                "fn read(xs: Array<i64>) -> i64 {{ return xs.len(); }} fn leaf() {{ let xs = [1]; {task} }}"
+            );
+            let mut callee = "leaf".to_owned();
+            for i in 0..depth {
+                extra.push_str(&format!("fn relay{i}() {{ {callee}(); }}"));
+                callee = format!("relay{i}");
+            }
+            let found = check(
+                &format!("let m = Mutex::new(0); lock m as n {{ {callee}(); }}"),
+                &extra,
+            );
+            assert_eq!(
+                found.iter().any(|d| d.code == ErrorCode::E2604),
+                waits,
+                "depth={depth} {task}: {found:?}"
+            );
+        }
     }
 }

@@ -46,7 +46,9 @@ fn task_loan_diagnostics_borrowed_sources_payloads_loops_and_joins() {
                     } else {
                         spawn
                     };
-                    let readonly_parameter = ty == "Array<i64>" && source == "input";
+                    let readonly_parameter = source == "input";
+                    let readonly_transfers =
+                        1 + usize::from(matches!(source, "input" | "holder.value"));
                     let source = format!(
                         r#"
 import std::collections::{{Array, Map}};
@@ -80,27 +82,19 @@ fn main() {{}}
                             .iter()
                             .filter(|d| d.code == ErrorCode::E2408
                                 && d.task_loan_origin.is_none()
-                                && !d.message.contains("read-only array"))
+                                && !d.message.contains("read-only"))
                             .count(),
                         1,
                         "{found:?}"
                     );
-                    // Read-only array capabilities also reject the transfer
+                    // Read-only parameter capabilities also reject the transfer
                     // inside retain; that independent error must survive.
-                    assert_eq!(
-                        found
-                            .iter()
-                            .filter(|d| d.code == ErrorCode::E2408
-                                && d.message.contains("read-only array"))
-                            .count(),
-                        usize::from(ty == "Array<i64>"),
-                        "{source}: {found:?}"
-                    );
-                    assert_eq!(
-                        found.len(),
-                        if ty == "Array<i64>" { 3 } else { 2 },
-                        "{source}: {found:?}"
-                    );
+                    let readonly = found
+                        .iter()
+                        .filter(|d| d.message.contains("read-only"))
+                        .count();
+                    assert_eq!(readonly, readonly_transfers, "{source}: {found:?}");
+                    assert_eq!(found.len(), 2 + readonly, "{found:?}");
                     assert_eq!(
                         lent[0]
                             .notes
@@ -413,4 +407,222 @@ fn main() {{ let song = new Song([1]); let ch: Channel<Out> = Channel::new(); (s
             }
         }
     }
+}
+
+#[test]
+fn task_loan_diagnostics_same_origin_cascade() {
+    for uses in [1, 3, 8, 32] {
+        for alias in [false, true] {
+            for method in [false, true] {
+                let binding = if alias { "let alias = s;" } else { "" };
+                let name = if alias { "alias" } else { "s" };
+                let call = if method {
+                    format!("{name}.record()")
+                } else {
+                    format!("worker({name})")
+                };
+                let source = format!(
+                    "class Stats {{ pub count: i64; pub fn record(self) {{ self.count = self.count + 1; }} }}
+                     fn worker(s: Stats) {{ s.record(); }}
+                     fn main() {{ println(0); let s = new Stats(0); {binding}
+                     let ws = [spawn {call}, spawn {call}]; for w in ws {{ w.join(); }}
+                     {} println(1); }}",
+                    format!("println({name}.count);").repeat(uses)
+                );
+                let found = errors(&source);
+                assert!(
+                    found
+                        .iter()
+                        .all(|d| matches!(d.code, ErrorCode::E2408 | ErrorCode::E0301)),
+                    "{found:?}"
+                );
+                let lent = loans(&found);
+                assert_eq!(lent.len(), 1, "{source}: {found:?}");
+                let d = lent[0];
+                assert!(d.helps[0].contains("Mutex<Stats>"), "{d:?}");
+                assert!(
+                    d.labels
+                        .iter()
+                        .filter(|l| l.kind == crate::diagnostics::label::LabelKind::Secondary)
+                        .count()
+                        >= uses,
+                    "{d:?}"
+                );
+                assert_eq!(
+                    d.notes
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len(),
+                    d.notes.len()
+                );
+                assert_eq!(
+                    d.helps
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len(),
+                    d.helps.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn task_loan_diagnostics_distinct_origins_and_join_controls() {
+    for (body, count) in [
+        (
+            "let a = new Stats(0); let b = new Stats(0); spawn worker(a); spawn worker(b); println(a.count, b.count); println(a.count, b.count);",
+            2,
+        ),
+        (
+            "let a = new Stats(0); let t = spawn worker(a); t.join(); println(a.count); let u = spawn worker(a); u.join(); println(a.count);",
+            0,
+        ),
+        (
+            "let a = Mutex::new(new Stats(0)); let t = spawn safe(a); let u = spawn safe(a); t.join(); u.join(); lock a as s { println(s.count); }",
+            0,
+        ),
+        (
+            "let a = new Stats(0); let t = spawn worker(a); println(a.count); t.join(); let u = spawn worker(a); println(a.count); u.join();",
+            2,
+        ),
+    ] {
+        let found = errors(&format!(
+            "class Stats {{ pub count: i64; pub fn record(&mut self) {{ self.count = self.count + 1; }} }} fn worker(s: Stats) {{ let n = s.count; }} fn safe(m: Mutex<Stats>) {{ lock m as s {{ worker(s); }} }} fn main() {{ {body} }}"
+        ));
+        assert_eq!(found.len(), count, "{body}: {found:?}");
+    }
+}
+
+#[test]
+fn task_loan_diagnostics_cascade_work_and_witnesses_scale_linearly() {
+    use crate::diagnostics::{Label, Span};
+    for origins in [1, 8, 32] {
+        for uses in [1, 8, 32] {
+            let mut found = Vec::new();
+            for origin in 0..origins {
+                for usage in 0..uses {
+                    let span = Span::new(
+                        1000 + origin * uses + usage,
+                        2000 + origin * uses + usage,
+                        1,
+                        1,
+                    );
+                    let mut d = Diagnostic::new(Severity::Error, ErrorCode::E2408, "unavailable")
+                        .with_label(Label::primary(span, "use"))
+                        .with_note("one cause")
+                        .with_help("Mutex");
+                    d.task_loan_origin = Some(Span::new(origin, origin + 1, 1, 1));
+                    found.push(d);
+                }
+            }
+            super::task_loan_diagnostics::coalesce(&mut found);
+            let work = super::task_loan_diagnostics::ITEMS.with(|n| n.get());
+            assert_eq!(found.len(), origins);
+            assert!(work <= 6 * origins * uses);
+            for diagnostic in &found {
+                assert_eq!(diagnostic.labels.len(), uses);
+                assert_eq!(diagnostic.notes.len(), 1);
+                assert_eq!(diagnostic.helps.len(), 1);
+            }
+            eprintln!(
+                "cascade origins={origins} uses={uses} visited={work} retained_labels={}",
+                origins * uses
+            );
+        }
+    }
+}
+
+#[test]
+fn task_loan_diagnostics_overlapping_spawn_chains_and_join_boundaries() {
+    // A plain bound value argument permits shared readers. A conditional
+    // operand exercises exclusive loans, as do receiver calls and array-held
+    // spawns in the CLI regression, while retaining explicit join handles.
+    for count in [2, 3, 8, 32] {
+        for alias in [false, true] {
+            for method in [false, true] {
+                for groups in [1, 2] {
+                    for values in [1, 2] {
+                        let mut body = String::from("println(0);");
+                        for value in 0..values {
+                            body.push_str(&format!(
+                                "let s{value} = new Stats(0); let alias{value} = s{value};"
+                            ));
+                        }
+                        for group in 0..groups {
+                            for value in 0..values {
+                                for task in 0..count {
+                                    let name = if alias && task % 2 != 0 {
+                                        format!("alias{value}")
+                                    } else {
+                                        format!("s{value}")
+                                    };
+                                    let call = if method {
+                                        format!("{name}.record()")
+                                    } else {
+                                        format!("worker(true ? {name} : {name})")
+                                    };
+                                    body.push_str(&format!(
+                                        "let t{group}_{value}_{task} = spawn {call};"
+                                    ));
+                                }
+                            }
+                            for value in 0..values {
+                                body.push_str(&format!("println(s{value}.count);"));
+                                for task in 0..count {
+                                    body.push_str(&format!("t{group}_{value}_{task}.join();"));
+                                }
+                            }
+                            body.push_str("println(1);");
+                        }
+                        let source = format!(
+                            "class Stats {{ pub count: i64; pub fn record(self) {{ self.count = self.count + 1; }} }} fn worker(s: Stats) {{ s.record(); }} fn main() {{ {body} }}"
+                        );
+                        let found = errors(&source);
+                        let lent = loans(&found);
+                        assert_eq!(
+                            lent.len(),
+                            groups * values,
+                            "count={count} alias={alias} method={method} groups={groups} values={values}: {found:?}"
+                        );
+                        for diagnostic in lent {
+                            assert!(diagnostic.helps[0].contains("Mutex<Stats>"));
+                            assert!(diagnostic.labels.len() >= count, "{diagnostic:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn task_loan_diagnostics_canonical_origin_work_and_cycles() {
+    use crate::diagnostics::Span;
+    let span = |n| Span::new(n, n + 1, 1, n + 1);
+    for count in [8, 32, 128, 1024] {
+        for reverse in [false, true] {
+            let mut edges: Vec<_> = (1..=count).map(|n| (span(n), span(n - 1))).collect();
+            if reverse {
+                edges.reverse();
+            }
+            super::task_loan_diagnostics::ITEMS.with(|n| n.set(0));
+            let roots = super::task_loan_diagnostics::canonical_origins(&edges);
+            let work = super::task_loan_diagnostics::ITEMS.with(|n| n.get());
+            assert_eq!(roots.len(), count + 1);
+            assert!(roots.values().all(|root| *root == span(0)));
+            assert_eq!(work, count + 1);
+            eprintln!(
+                "origin chain count={count} reverse={reverse} visits={work} retained={}",
+                roots.len()
+            );
+        }
+    }
+    let roots = super::task_loan_diagnostics::canonical_origins(&[
+        (span(1), span(2)),
+        (span(2), span(1)),
+        (span(3), span(3)),
+    ]);
+    assert_eq!(roots[&span(1)], roots[&span(2)]);
+    assert_eq!(roots[&span(3)], span(3));
 }

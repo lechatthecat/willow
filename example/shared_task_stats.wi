@@ -1,0 +1,19 @@
+class Stats {
+    pub count: i64;
+    pub fn record(&mut self) { self.count = self.count + 1; }
+}
+
+fn worker(stats: Mutex<Stats>) {
+    lock stats as value { value.record(); }
+}
+
+fn main() {
+    let stats = Mutex::new(new Stats(0));
+    let first = spawn worker(stats);
+    let second = spawn worker(stats);
+    first.join();
+    second.join();
+    let mut count = 0;
+    lock stats as value { count = value.count; }
+    println(count);
+}

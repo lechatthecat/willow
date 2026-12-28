@@ -47,7 +47,7 @@ pub(super) fn coalesce(errors: &mut Vec<Diagnostic>) {
         if origin != span && failed.contains(&origin) {
             continue;
         }
-        let index = *groups.entry(span).or_insert(output.len());
+        let index = *groups.entry(origin).or_insert(output.len());
         if index == output.len() {
             for note in &diagnostic.notes {
                 #[cfg(test)]
@@ -91,10 +91,16 @@ pub(super) fn coalesce(errors: &mut Vec<Diagnostic>) {
             }
         }
         // The first primary remains the headline. Additional primary reasons
-        // already occur in notes; preserve all distinct secondary witnesses.
+        // occur in notes; retain subsequent use locations as secondary witnesses.
+        let primary_span = primary.primary_span();
         for label in diagnostic.labels {
             #[cfg(test)]
             ITEMS.with(|n| n.set(n.get() + 1));
+            let mut label = label;
+            if label.kind == LabelKind::Primary && Some(label.span) != primary_span {
+                label.kind = LabelKind::Secondary;
+                label.message = "another use affected by the same task loan".into();
+            }
             if label.kind == LabelKind::Secondary && labels.insert((index, label.clone())) {
                 primary.labels.push(label);
             }
@@ -108,4 +114,34 @@ pub(super) fn coalesce(errors: &mut Vec<Diagnostic>) {
         }
     }
     *errors = output;
+}
+
+/// Canonicalize only explicit overlapping-loan edges, not arbitrary ownership
+/// witnesses (which can cross successful joins or permanent transfers).
+/// Iterative memoization visits each edge once, including cyclic recovery data.
+pub(super) fn canonical_origins(edges: &[(Span, Span)]) -> HashMap<Span, Span> {
+    let parents: HashMap<_, _> = edges.iter().copied().collect();
+    let mut roots = HashMap::new();
+    let mut path = Vec::new();
+    for &(start, _) in edges {
+        let mut current = start;
+        let root = loop {
+            if let Some(&root) = roots.get(&current) {
+                break root;
+            }
+            // A temporary self-root also terminates cycles in recovery data.
+            roots.insert(current, current);
+            #[cfg(test)]
+            ITEMS.with(|n| n.set(n.get() + 1));
+            path.push(current);
+            match parents.get(&current) {
+                Some(&parent) => current = parent,
+                None => break current,
+            }
+        };
+        for node in path.drain(..) {
+            roots.insert(node, root);
+        }
+    }
+    roots
 }

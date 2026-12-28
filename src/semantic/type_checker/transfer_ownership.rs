@@ -188,6 +188,7 @@ struct OwnershipState {
     lock_depth: u32,
     match_scrutinees: IdSet<ExprId>,
     shared_reads: HashSet<Span>,
+    field_projections: Vec<(usize, usize)>,
     region_ends: HashMap<usize, usize>,
     recovery: super::recovery_loans::RecoveryLoans<usize>,
     /// Straight-line nested scopes share completion proofs, but retain their
@@ -265,7 +266,8 @@ impl OwnershipState {
                     + self.graph.values.len()
                     + self.graph.uses.len()
                     + self.graph.escapes.len()
-                    + self.array_loan_values.len(),
+                    + self.array_loan_values.len()
+                    + self.field_projections.len(),
             )
         });
         // A future borrowed shared loan consolidates all expression-backed
@@ -273,6 +275,13 @@ impl OwnershipState {
         // Project this without changing ordinary-call ownership or diagnostics.
         let roots: Vec<_> = (0..self.graph.parents.len())
             .map(|id| self.graph.root(id))
+            .collect();
+        // Suggestions must still reject field-derived inputs even though actual
+        // loan diagnostics use the projection's time relative to the loan.
+        let projected: HashSet<_> = self
+            .field_projections
+            .iter()
+            .map(|(value, _)| roots[*value])
             .collect();
         let key = |value: usize| {
             let root = roots[value];
@@ -297,13 +306,16 @@ impl OwnershipState {
             };
             let root = roots[value];
             result[index].blocked |= self.graph.unshareable_borrow[root]
+                || projected.contains(&root)
                 || self.graph.unconditional_escaped[root]
                 || self.graph.loan_unsupported[root]
                 || self.graph.locks[root].is_some();
         }
         for &(value, _, span) in &self.graph.uses {
             let root = roots[value];
-            if (self.graph.unshareable_borrow[root] || self.graph.locks[root].is_some())
+            if (self.graph.unshareable_borrow[root]
+                || projected.contains(&root)
+                || self.graph.locks[root].is_some())
                 && let Some(&index) = indices.get(&key(value))
             {
                 result[index].witness.get_or_insert(span);
@@ -1198,24 +1210,64 @@ impl TypeChecker {
     fn report_loan_errors(&mut self, state: &mut OwnershipState) {
         // Retention and conditional escapes are resolved later. Keep every
         // reason until then so a definite error cannot hide another true reason.
+        let overlap_edges: Vec<_> = state
+            .loan_errors
+            .iter()
+            .filter_map(|&(span, reason)| {
+                (reason == OwnershipReason::LoanOutstanding)
+                    .then(|| state.witnesses.get(&span).map(|&origin| (span, origin)))
+                    .flatten()
+            })
+            .collect();
+        let origins = super::task_loan_diagnostics::canonical_origins(&overlap_edges);
         for (span, reason) in std::mem::take(&mut state.loan_errors) {
             let loan_origin = if matches!(
                 reason,
-                OwnershipReason::LoanConditionalJoin | OwnershipReason::LoanUnjoined
-            ) && !state.loan_exprs.contains_key(&span)
-            {
-                state.witnesses.get(&span).copied().unwrap_or(span)
+                OwnershipReason::LoanConditionalJoin
+                    | OwnershipReason::LoanUnjoined
+                    | OwnershipReason::LoanOutstanding
+            ) {
+                let witness = state.witnesses.get(&span).copied().unwrap_or(span);
+                origins.get(&witness).copied().unwrap_or(witness)
             } else {
                 span
             };
-            if let Some(ty @ Type::Named(_)) = state
+            if let Some(ty) = state
                 .loan_exprs
-                .get(&span)
+                .get(&loan_origin)
                 .and_then(|id| self.expr_types.get(id))
+                .filter(|ty| {
+                    matches!(ty, Type::Named(_))
+                        || matches!(
+                            reason,
+                            OwnershipReason::LoanUnjoined
+                                | OwnershipReason::LoanConditionalJoin
+                                | OwnershipReason::LoanOutstanding
+                        )
+                })
             {
-                let mut diagnostic = self
-                    .task_loan_failure(ty, span, reason.message())
-                    .with_help(loan_help(reason));
+                let mut diagnostic = if matches!(
+                    reason,
+                    OwnershipReason::LoanUnjoined
+                        | OwnershipReason::LoanConditionalJoin
+                        | OwnershipReason::LoanOutstanding
+                ) {
+                    Diagnostic::new(Severity::Error, ErrorCode::E2408, reason.message())
+                        .with_label(Label::primary(span, "this use conflicts with an outstanding task loan"))
+                        .with_note("tasks may access this value concurrently, including mutation; exclusive access is required")
+                        .with_help(format!(
+                            "wrap the value in `Mutex<{}>` and access it inside `lock` so tasks cannot mutate it concurrently",
+                            self.diagnostic_type_name(ty)
+                        ))
+                        .with_help(if reason == OwnershipReason::LoanConditionalJoin {
+                            "alternatively, join before the lending block exits, directly or in a nested straight-line block"
+                        } else {
+                            "alternatively, join the task before using the value or its aliases again"
+                        })
+                } else {
+                    self.task_loan_failure(ty, span, reason.message())
+                        .with_help(loan_help(reason))
+                };
                 diagnostic.task_loan_origin = Some(loan_origin);
                 self.push_ownership_diagnostic(
                     state,
@@ -2073,7 +2125,9 @@ impl TypeChecker {
                 state.graph.alias(result, object);
                 if let Some(result) = result {
                     let root = state.graph.root(result);
-                    state.graph.unshareable_borrow[root] = true;
+                    // Preserve field-source restrictions without letting a later
+                    // projection retroactively invalidate an earlier loan.
+                    state.field_projections.push((root, state.graph.ticks));
                 }
             }
             Expr {
@@ -2253,6 +2307,14 @@ fn loan_intervals(
         }
     }
     complete_scope_loans(state, &mut completed);
+    let mut field_projections = HashMap::<usize, usize>::new();
+    for (value, tick) in std::mem::take(&mut state.field_projections) {
+        let root = state.graph.root(value);
+        field_projections
+            .entry(root)
+            .and_modify(|first| *first = (*first).min(tick))
+            .or_insert(tick);
+    }
     let mut intervals: HashMap<usize, Vec<(usize, usize, bool, bool)>> = HashMap::new();
     for loan in std::mem::take(&mut state.loans) {
         let (start, span) = (loan.start, loan.span);
@@ -2293,7 +2355,11 @@ fn loan_intervals(
         let reason = if state.graph.locks[value].is_some() {
             Some(OwnershipReason::LoanProtected)
         } else if (state.graph.borrowed[value] && !loan.shared)
-            || (loan.shared && state.graph.unshareable_borrow[value])
+            || (loan.shared
+                && (state.graph.unshareable_borrow[value]
+                    || field_projections
+                        .get(&value)
+                        .is_some_and(|tick| *tick <= start)))
         {
             Some(OwnershipReason::LoanBorrowed)
         } else if state.graph.unconditional_escaped[value] {
