@@ -549,6 +549,33 @@ impl Payloads {
         );
         true
     }
+    pub(super) fn synchronized_storage(&mut self, id: Id, args: &[Id], operand: usize, role: Role) {
+        let Some((&target, values)) = args.split_last() else {
+            self.opaque = true;
+            return;
+        };
+        let (Some(&value), Some(&span)) = (values.get(operand), self.call_sites.get(&id)) else {
+            self.opaque = true;
+            return;
+        };
+        self.synchronized_writes.insert(span);
+        self.callbacks.entry(span).or_default().push(Step::Write(
+            target,
+            role.clone(),
+            value,
+            Some(span),
+        ));
+        self.writes.insert(
+            span,
+            Write {
+                label: "synchronized publication".into(),
+                target,
+                slots: vec![(role, value)],
+            },
+        );
+        self.nodes[id] = Node::Plain;
+    }
+
     fn record_call(&mut self, expr: &Expr, id: Id, flow: &Origins, scopes: &Bindings) -> bool {
         let Some(args) = call_arguments(expr) else {
             return false;
@@ -635,6 +662,10 @@ impl Payloads {
             }
         }
     }
+    pub(super) fn has_payload_transfers(&self) -> bool {
+        !self.synchronized_writes.is_empty()
+    }
+
     pub(super) fn has_actions(&self) -> bool {
         if !self.mutations.is_empty() || !self.actuals.is_empty() {
             return true;
@@ -4597,8 +4628,6 @@ impl Arena {
             external = true;
         }
         if external {
-            e.unbounded_store |=
-                !matches!(role, Role::Field(_)) && !self.summaries[value].parameters.is_empty();
             let desc = &self.summaries[value];
             if let Some((i, path)) = self.parameter_path(value) {
                 if !e.stored_inputs.contains(&i) || e.stored_paths.contains_key(&i) {

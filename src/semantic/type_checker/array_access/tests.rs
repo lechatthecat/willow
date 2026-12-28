@@ -122,7 +122,7 @@ fn array_argument_access_graph_scales_with_alias_edges() {
 fn array_argument_access_escape_boundaries() {
     for source in [
         "class Holder { pub a: Array<i64>; } class Mutator { pub n: i64; pub init(self, h: Holder) { h.a[0] = 2; self.n = 0; } } fn bad(a: Array<i64>) { let h = new Holder(a); let m = new Mutator(h); }",
-        "class Globals { pub static mut a: Array<i64> = []; } fn bad(a: Array<i64>) { Globals::a = a; }",
+        "class Globals { pub static mut a: Array<i64> = []; } fn bad(a: &Array<i64>) { Globals::a = a; }",
         "fn bad(a: Array<i64>) { let m = Mutex::new(a); lock m as b { b[0] = 2; } }",
         "fn bad(a: Array<i64>, ch: Channel<Array<i64>>) { select { ch.send(a) => {} } }",
         "fn consume(@sending a: Array<i64>) { a[0] = 2; } fn bad(a: Array<i64>) { consume(a); }",
@@ -351,6 +351,18 @@ fn array_argument_access_reason_diagnostics_and_output() {
             );
             let source = format!("import std::collections::Array; {program}");
             let errors = errors(&program);
+            let reason = if mode.is_empty() && *reason == AccessReason::Store {
+                if *body == "opaque(|| a);" {
+                    &AccessReason::UnprovenCall
+                } else {
+                    // Known storage exports a caller-side precondition; the
+                    // explicit shared-reference row below must still reject.
+                    assert!(errors.is_empty(), "{program}: {errors:?}");
+                    continue;
+                }
+            } else {
+                reason
+            };
             assert_eq!(errors.len(), 1, "{program}: {errors:?}");
             let diagnostic = &errors[0];
             let expected_code = match reason {
@@ -1066,7 +1078,10 @@ fn array_aggregate_external_storage_aliases() {
             "class Engine {{pub rows:Array<Array<i64>>;pub ids:Array<i64>;pub fn tick(self) {{}} pub fn add(&mut self,xs:Array<i64>) {{self.tick();{store};self.ids.push(1);self.tick();}}}}"
         );
         let found = errors(&source);
-        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert!(found.is_empty(), "{source}: {found:?}");
+        let borrowed = source.replace("xs:Array<i64>", "xs:&Array<i64>");
+        let found = errors(&borrowed);
+        assert_eq!(found.len(), 1, "{borrowed}: {found:?}");
         assert!(found[0].message.contains("writable storage"), "{found:?}");
     }
 }
@@ -2113,8 +2128,15 @@ fn array_argument_access_inference_collection_modules() {
         let diagnostics = check_imports(&source);
         assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
     }
-    let diagnostics =
-        check_imports("import std::collections as c;fn bad(a:Array<i64>){println(a.len());}");
+    // Array is also provided by the prelude; aliasing an import does not
+    // hide that existing name. A genuinely absent type must still fail.
+    assert!(
+        check_imports("import std::collections as c;fn read(a:Array<i64>){println(a.len());}")
+            .is_empty()
+    );
+    let diagnostics = check_imports(
+        "import std::collections as c;fn bad(a:MissingArray<i64>){println(a.len());}",
+    );
     assert!(
         diagnostics
             .iter()
@@ -15768,23 +15790,23 @@ fn failed_installation_keeps_call_namespace() {
 }
 
 // Blocking cells keep a replaceable slot whose value is handed out by
-// reference, like a lock. Channel state needs writable provenance too,
-// but a received payload transfers ownership independently of its handle.
+// reference. Shared synchronized handle operations are permitted, including
+// through arrays and interfaces; borrowed payloads retain their restrictions.
 #[test]
 fn storage_cells_and_sync_interfaces_keep_aliases() {
     let decl = "interface S extends Sync{fn rows(self)->Mutex<Array<i64>>;fn n(self)->i64;}class C implements S{pub l:Mutex<Array<i64>>;pub fn rows(self)->Mutex<Array<i64>>{self.l}pub fn n(self)->i64{1}}";
     for (src, codes) in [
         ("fn f(cs:Array<BlockingCell<Array<i64>>>){let c=cs[0];let v=c.get();v[0]=1;}".to_owned(), vec![ErrorCode::E0301]),
         ("fn f(cs:Array<BlockingCell<Array<i64>>>){let v=cs[0].get();println(v);}".to_owned(), vec![]),
-        ("fn f(cs:Array<BlockingCell<Array<i64>>>){let c=cs[0];c.set([9]);}".to_owned(), vec![ErrorCode::E0301]),
-        ("fn f(cs:Array<BlockingCell<Array<i64>>>){let c=cs[0];c.set([9]);let v=c.get();v[0]=1;}".to_owned(), vec![ErrorCode::E0301, ErrorCode::E0301]),
+        ("fn f(cs:Array<BlockingCell<Array<i64>>>){let c=cs[0];c.set([9]);}".to_owned(), vec![]),
+        ("fn f(cs:Array<BlockingCell<Array<i64>>>){let c=cs[0];c.set([9]);let v=c.get();v[0]=1;}".to_owned(), vec![ErrorCode::E0301]),
         ("fn f(cs:Array<BlockingRwCell<Array<i64>>>){let c=cs[0];let v=c.read();v[0]=1;}".to_owned(), vec![ErrorCode::E0301]),
-        ("fn f(cs:Array<BlockingRwCell<Array<i64>>>){let c=cs[0];c.write([9]);}".to_owned(), vec![ErrorCode::E0301]),
-        ("fn f(cs:Array<BlockingCell<i64>>){let c=cs[0];c.set(c.get()+1);}".to_owned(), vec![ErrorCode::E0301]),
+        ("fn f(cs:Array<BlockingRwCell<Array<i64>>>){let c=cs[0];c.write([9]);}".to_owned(), vec![]),
+        ("fn f(cs:Array<BlockingCell<i64>>){let c=cs[0];c.set(c.get()+1);}".to_owned(), vec![]),
         ("fn f(cs:&mut Array<Channel<Array<i64>>>){let c=cs[0];let v=c.recv();v[0]=1;}".to_owned(), vec![]),
-        ("fn f(cs:Array<Channel<Array<i64>>>){let c=cs[0];c.send([1]);}".to_owned(), vec![ErrorCode::E0301]),
-        (format!("{decl}fn f(xs:Array<S>){{let s=xs[0];let l=s.rows();lock l as mut x{{x[0]=1;}}}}"), vec![ErrorCode::E0301, ErrorCode::E0301]),
-        (format!("{decl}fn f(xs:Array<C>){{let s=xs[0];let l=s.rows();lock l as mut x{{x[0]=1;}}}}"), vec![ErrorCode::E0301, ErrorCode::E0301]),
+        ("fn f(cs:Array<Channel<Array<i64>>>){let c=cs[0];c.send([1]);}".to_owned(), vec![]),
+        (format!("{decl}fn f(xs:Array<S>){{let s=xs[0];let l=s.rows();lock l as mut x{{x[0]=1;}}}}"), vec![]),
+        (format!("{decl}fn f(xs:Array<C>){{let s=xs[0];let l=s.rows();lock l as mut x{{x[0]=1;}}}}"), vec![]),
         (format!("{decl}fn f(xs:Array<S>){{let s=xs[0];println(s.n());}}"), vec![]),
         ("fn f(cs:&mut Array<BlockingCell<Array<i64>>>){let c=cs[0];c.set([9]);let v=c.get();v[0]=1;}".to_owned(), vec![]),
         ("fn f(cs:&mut Array<BlockingRwCell<Array<i64>>>){let c=cs[0];c.write([9]);}".to_owned(), vec![]),
@@ -16919,6 +16941,8 @@ fn synchronized_operation_preserves_ordinary_write_obligations() {
         "class Holder { pub m: Mutex<i64>; } fn worker(h: Holder) { h.m = Mutex::new(1); }",
         "fn worker(a: Array<i64>, c: Channel<Array<i64>>) { c.send(a); }",
         "fn worker(a: Array<i64>, c: BlockingCell<Array<i64>>) { c.set(a); }",
+        "class Delivery{pub values:Array<i64>;pub channel:Channel<Array<i64>>;} fn deliver(d:&mut Delivery){d.channel.send(d.values);} fn worker(a:Array<i64>,c:Channel<Array<i64>>){let mut d=new Delivery(a,c);deliver(&mut d);}",
+        "class Delivery{pub values:Array<i64>;pub cell:BlockingCell<Array<i64>>;} fn deliver(d:&mut Delivery){d.cell.set(d.values);} fn worker(a:Array<i64>,c:BlockingCell<Array<i64>>){let mut d=new Delivery(a,c);deliver(&mut d);}",
         "class Item { pub n: i64; } fn worker(x: Item) { x.n = 1; }",
     ] {
         assert!(!errors(source).is_empty(), "{source}");
@@ -17239,5 +17263,424 @@ fn synchronized_callable_capture_operations_share_capabilities() {
         );
         let ds = errors(&source);
         assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+}
+
+#[test]
+fn conditional_storage_capability_cart_and_generic() {
+    for helper in [
+        "class Cart {pub items:Array<Item>;pub fn add(&mut self,item:Item){self.items.push(item);}} fn main(){let mut cart=new Cart([]);cart.add(new Item(5));cart.items[0].up();}",
+        "fn add<T>(xs:&mut Array<T>,x:T){xs.push(x);} fn main(){let mut xs:Array<Item>=[];add(&mut xs,new Item(5));xs[0].up();}",
+    ] {
+        let source = format!(
+            "class Item{{pub price:i64;pub fn up(&mut self){{self.price=self.price+1;}}}} {helper}"
+        );
+        let ds = errors(&source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+}
+
+#[test]
+fn conditional_storage_capability_sources_and_later_writes() {
+    let helpers = "class Item{pub price:i64;pub fn up(&mut self){self.price=self.price+1;}} fn add(xs:&mut Array<Item>,x:Item){xs.push(x);} fn identity(x:Item)->Item{x}";
+    for (name, body) in [
+        ("direct", "add(&mut xs,x);"),
+        ("alias", "let alias=x;add(&mut xs,alias);"),
+        ("return", "add(&mut xs,identity(x));"),
+        ("nested", "let wrapper=[x];add(&mut xs,wrapper[0]);"),
+        (
+            "branch_left",
+            "let selected=true?x:new Item(0);add(&mut xs,selected);",
+        ),
+        (
+            "branch_right",
+            "let selected=true?new Item(0):x;add(&mut xs,selected);",
+        ),
+        ("closure", "let choose=||x;add(&mut xs,choose());"),
+        (
+            "before_after",
+            "println(xs.len());add(&mut xs,x);println(xs.len());",
+        ),
+    ] {
+        for (mode, after, expected) in [
+            ("", "", None),
+            ("&", "", Some(ErrorCode::E2408)),
+            ("&mut ", "", None),
+            ("", "xs[0].up();", Some(ErrorCode::E0301)),
+        ] {
+            let source =
+                format!("{helpers} fn test(xs:&mut Array<Item>,x:{mode}Item){{{body}{after}}}");
+            let ds = errors(&source);
+            if let Some(code) = expected {
+                assert!(
+                    ds.iter().any(|d| d.code == code),
+                    "{name}: {source}: {ds:?}"
+                );
+            } else {
+                assert!(ds.is_empty(), "{name}: {source}: {ds:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_storage_capability_equivalent_destinations() {
+    let item = "class Item{pub price:i64;pub fn up(&mut self){self.price=self.price+1;}} class Boxed{pub value:Item;}";
+    for (name, destination, store, load) in [
+        ("push", "Array<Item>", "out.push(x);", "out[0]"),
+        ("insert", "Array<Item>", "out.insert(0,x);", "out[0]"),
+        ("index", "Array<Item>", "out[0]=x;", "out[0]"),
+        ("field", "Boxed", "out.value=x;", "out.value"),
+        (
+            "constructor",
+            "Array<Boxed>",
+            "out.push(new Boxed(x));",
+            "out[0].value",
+        ),
+        (
+            "map",
+            "Map<i64,Item>",
+            "out.insert(0,x);",
+            "out.get(0).unwrap()",
+        ),
+    ] {
+        for (mode, mutate, expected) in [
+            ("", false, None),
+            ("&", false, Some(ErrorCode::E2408)),
+            ("&mut ", false, None),
+            ("", true, Some(ErrorCode::E0301)),
+        ] {
+            let after = if mutate {
+                format!("{load}.up();")
+            } else {
+                String::new()
+            };
+            let source = format!(
+                "import std::collections::Map; {item} fn test(out:&mut {destination},x:{mode}Item){{{store}{after}}}"
+            );
+            let ds = errors(&source);
+            if let Some(code) = expected {
+                assert!(
+                    ds.iter().any(|d| d.code == code),
+                    "{name}: {source}: {ds:?}"
+                );
+            } else {
+                assert!(ds.is_empty(), "{name}: {source}: {ds:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_storage_capability_callbacks_interfaces_and_copies() {
+    let item = "class Item{pub price:i64;pub fn up(&mut self){self.price=self.price+1;}}";
+    for (name, declarations, body) in [
+        (
+            "callback",
+            "fn add(xs:&mut Array<Item>,x:Item){xs.push(x);} fn apply(f:fn(&mut Array<Item>,Item),xs:&mut Array<Item>,x:Item){f(&mut xs,x);}",
+            "apply(add,&mut out,x);",
+        ),
+        (
+            "interface",
+            "interface Sink{fn put(&mut self,x:Item);} class Bucket implements Sink{pub values:Array<Item>;pub fn put(&mut self,x:Item){self.values.push(x);}}",
+            "let mut sink:Sink=new Bucket(out);sink.put(x);",
+        ),
+        (
+            "shallow",
+            "",
+            "let source=[x];let copied=source.slice(0,1);out.push(copied[0]);",
+        ),
+        ("deep", "", "out.push(new Item(x.price));"),
+    ] {
+        for mode in ["", "&"] {
+            let source = format!(
+                "{item} {declarations} fn test(out:&mut Array<Item>,x:{mode}Item){{{body}}}"
+            );
+            let ds = errors(&source);
+            if mode == "&" && name != "deep" {
+                assert!(
+                    ds.iter().any(|d| d.code == ErrorCode::E2408),
+                    "{name}: {source}: {ds:?}"
+                );
+            } else {
+                assert!(ds.is_empty(), "{name}: {source}: {ds:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_storage_capability_multiple_formal_obligations() {
+    for selected in ["flag?a:b", "flag?b:a"] {
+        for modes in [("", ""), ("&", ""), ("", "&")] {
+            let source = format!(
+                "fn store(out:&mut Array<Array<i64>>,a:{}Array<i64>,b:{}Array<i64>,flag:bool){{let chosen={selected};out.push(chosen);}}",
+                modes.0, modes.1
+            );
+            let ds = errors(&source);
+            if modes == ("", "") {
+                assert!(ds.is_empty(), "{source}: {ds:?}");
+            } else {
+                assert!(
+                    ds.iter().any(|d| d.code == ErrorCode::E2408),
+                    "{source}: {ds:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_storage_capability_depth_and_fanout() {
+    use crate::semantic::array_method_effects::storage::{WORK, Work};
+    for shape in ["depth", "fanout", "distinct"] {
+        for n in [8, 16, 32] {
+            let mut source =
+                String::from("fn leaf(out:&mut Array<Array<i64>>,x:Array<i64>){out.push(x);}");
+            if shape == "depth" {
+                for i in 0..n {
+                    let callee = if i == 0 {
+                        "leaf".to_owned()
+                    } else {
+                        format!("relay{}", i - 1)
+                    };
+                    source.push_str(&format!("fn relay{i}(out:&mut Array<Array<i64>>,x:Array<i64>){{{callee}(&mut out,x);}}"));
+                }
+                source.push_str(&format!("fn test(out:&mut Array<Array<i64>>,x:Array<i64>){{relay{}(&mut out,x);out[0][0]=9;}}",n-1));
+            } else if shape == "distinct" {
+                source.push_str("fn test(");
+                for i in 0..n {
+                    source.push_str(&format!("out{i}:&mut Array<Array<i64>>,x{i}:Array<i64>,"));
+                }
+                source.push_str("){ ");
+                for i in 0..n {
+                    source.push_str(&format!("leaf(&mut out{i},x{i});"));
+                }
+                source.push_str("out0[0][0]=9;}");
+            } else {
+                source.push_str("fn test(out:&mut Array<Array<i64>>,x:Array<i64>){");
+                for _ in 0..n {
+                    source.push_str("leaf(&mut out,x);");
+                }
+                source.push_str("out[0][0]=9;}");
+            }
+            WORK.set(Work::default());
+            let ds = errors(&source);
+            assert!(
+                ds.iter().any(|d| d.code == ErrorCode::E0301),
+                "{shape} {n}: {ds:?}"
+            );
+            let work = WORK.get();
+            PUBLICATION_EDGES.set(0);
+            PUBLICATION_EDGE_VISITS.set(0);
+            INSTANTIATED_NODES.set(0);
+            let (prefix, body) = source.rsplit_once("fn test(").unwrap();
+            let shared = format!(
+                "{prefix}fn test({}",
+                body.replace("x:Array<i64>", "x:&Array<i64>")
+                    .replace("x0:Array<i64>", "x0:&Array<i64>")
+            );
+            let ds = errors(&shared);
+            assert!(
+                ds.iter().any(|d| d.code == ErrorCode::E2408),
+                "{shared}: {ds:?}"
+            );
+            let visits = PUBLICATION_EDGE_VISITS.get();
+            let edges = PUBLICATION_EDGES.get();
+            assert!(
+                visits > 0 && visits <= edges,
+                "visits={visits}, edges={edges}"
+            );
+            println!(
+                "conditional publication {shape} n={n}: edges={edges} visits={visits} instantiated={}",
+                INSTANTIATED_NODES.get()
+            );
+            println!("conditional storage {shape} n={n}: {work:?}");
+            assert!(work.abstract_addresses > 0);
+            assert!(work.abstract_addresses < 64 * (n + 1), "{work:?}");
+            assert!(
+                work.abstract_transitions <= work.abstract_addresses * (n + 4),
+                "{work:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn conditional_storage_capability_temporal_and_sibling_controls() {
+    let declarations = "class Item{pub price:i64;pub fn up(&mut self){self.price=self.price+1;}} class Container{pub items:Array<Item>;pub ids:Array<i64>;} fn add(xs:&mut Array<Item>,x:Item){xs.push(x);}";
+    for (body, expected) in [
+        ("out[0].up();add(&mut out,x);", None),
+        ("add(&mut out,x);out[0].up();", Some(ErrorCode::E0301)),
+        ("let before=out[0];add(&mut out,x);before.up();", None),
+        (
+            "add(&mut out,x);let after=out[0];after.up();",
+            Some(ErrorCode::E0301),
+        ),
+    ] {
+        let source = format!("{declarations} fn test(out:&mut Array<Item>,x:Item){{{body}}}");
+        let ds = errors(&source);
+        if let Some(code) = expected {
+            assert!(ds.iter().any(|d| d.code == code), "{source}: {ds:?}");
+        } else {
+            assert!(ds.is_empty(), "{source}: {ds:?}");
+        }
+    }
+    for body in [
+        "out.ids.push(1);out.items.push(x);out.ids.push(2);",
+        "let items=out.items;let ids=out.ids;ids.push(1);items.push(x);ids.push(2);",
+    ] {
+        let source = format!("{declarations} fn test(out:&mut Container,x:Item){{{body}}}");
+        let ds = errors(&source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+    let source = format!(
+        "{declarations} fn recursive(out:&mut Array<Item>,x:Item,n:i64){{if n==0{{out.push(x);}}else{{recursive(&mut out,x,n-1);}}}} fn test(out:&mut Array<Item>,x:&Item){{recursive(&mut out,x,3);}}"
+    );
+    assert!(errors(&source).iter().any(|d| d.code == ErrorCode::E2408));
+}
+
+#[test]
+fn conditional_storage_synchronized_fallback_preserves_transfer() {
+    use crate::semantic::array_method_effects::{Effect, Installation};
+    let at = Span::new(1, 4, 1, 2);
+    let source = ExprId::fresh();
+    let target = ExprId::fresh();
+    for synchronized in [false, true] {
+        let mut access = Access {
+            active: true,
+            publication_contract: true,
+            ..Default::default()
+        };
+        let id = access.node(Key::Value(source));
+        access.note_producer(id);
+        access.nodes[id].origin = Some(at);
+        let effect = Effect {
+            installations: vec![Installation {
+                group: 0,
+                target: 0,
+                path: Default::default(),
+                role: Role::Element,
+                value: Summary {
+                    root: 0,
+                    nodes: std::sync::Arc::new(vec![Term::Parameter(1)]),
+                },
+                inputs: vec![(1, 1, Default::default())],
+            }],
+            payload_transfers: synchronized,
+            // May-transfer survives even when receiver-safe witnesses were
+            // lost in a mixed join.
+            ..Default::default()
+        };
+        let restored: Effect =
+            serde_json::from_str(&serde_json::to_string(&effect).unwrap()).unwrap();
+        assert_eq!(effect, restored);
+        let mut legacy = serde_json::to_value(&effect).unwrap();
+        legacy.as_object_mut().unwrap().remove("payload_transfers");
+        assert!(serde_json::from_value::<Effect>(legacy).is_err());
+        access.apply_stores(&restored, &[target, source], ExprId::fresh(), at);
+        let diagnostics = access.solve();
+        assert_eq!(
+            diagnostics
+                .iter()
+                .any(|(_, _, reason)| *reason == AccessReason::Transfer),
+            synchronized,
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn conditional_storage_synchronized_forwarding_and_interfaces() {
+    for (ty, method, create) in [
+        ("Channel", "send", "Channel::new()"),
+        ("BlockingCell", "set", "BlockingCell::new([0])"),
+        ("BlockingRwCell", "write", "BlockingRwCell::new([0])"),
+    ] {
+        let declarations = format!(
+            "interface Delivery{{fn deliver(&mut self);}} class Message implements Delivery{{pub values:Array<i64>;pub slot:{ty}<Array<i64>>;pub fn deliver(&mut self){{self.slot.{method}(self.values);}}}} class Reset implements Delivery{{pub values:Array<i64>;pub fn deliver(&mut self){{self.values=[0];}}}} fn helper(d:&mut Message){{d.slot.{method}(d.values);}}"
+        );
+        for call in [
+            "helper(&mut d);",
+            "d.deliver();",
+            "let mut dispatch:Delivery=d;dispatch.deliver();",
+        ] {
+            for (parameter, value, valid) in [
+                ("a:Array<i64>", "a", false),
+                ("a:&Array<i64>", "a", false),
+                ("", "[1]", true),
+            ] {
+                let source = format!(
+                    "{declarations} fn worker({parameter}){{let slot:{ty}<Array<i64>>={create};let mut d=new Message({value},slot);{call}}}"
+                );
+                let ds = errors(&source);
+                if valid {
+                    assert!(ds.is_empty(), "{source}: {ds:?}");
+                } else {
+                    assert!(
+                        ds.iter().any(|d| d.code == ErrorCode::E2408),
+                        "{source}: {ds:?}"
+                    );
+                }
+            }
+        }
+        // Ordinary conditional publication and strict synchronized transfer
+        // coexist in the same ordered body without conflating their operands.
+        let source = format!(
+            "fn mixed(out:&mut Array<Array<i64>>,a:Array<i64>,slot:{ty}<Array<i64>>){{out.push(a);slot.{method}([1]);}} fn main(){{let mut out:Array<Array<i64>>=[];let slot:{ty}<Array<i64>>={create};mixed(&mut out,[2],slot);}}"
+        );
+        let ds = errors(&source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+}
+
+#[test]
+fn conditional_storage_external_sibling_and_nested_aliases() {
+    let decl = "class Item{pub price:i64;pub fn up(&mut self){self.price=self.price+1;}} class Pair{pub a:Array<Item>;pub b:Array<Item>;} class Nested{pub left:Pair;pub right:Pair;} fn put(xs:&mut Array<Item>,x:Item){xs.push(x);} fn identity(xs:Array<Item>)->Array<Item>{xs}";
+    for (ty, a, b) in [
+        ("Pair", "out.a", "out.b"),
+        ("Pair", "out.b", "out.a"),
+        ("Nested", "out.left.a", "out.right.b"),
+        ("Nested", "out.left.a", "out.left.b"),
+    ] {
+        for body in [
+            format!("{a}.push(x);{b}[0].up();"),
+            format!("let alias={b};put(&mut {a},x);alias[0].up();"),
+            format!("put(&mut {a},x);identity({b})[0].up();"),
+            format!("let f=||{{{b}[0].up();}};{a}.push(x);f();"),
+        ] {
+            let source = format!("{decl} fn test(out:&mut {ty},x:Item){{{body}}}");
+            let ds = errors(&source);
+            assert!(
+                ds.iter().any(|d| d.code == ErrorCode::E0301),
+                "{source}: {ds:?}"
+            );
+        }
+    }
+    for body in [
+        "out.b[0].up();out.a.push(x);",
+        "let before=out.b[0];out.a.push(x);before.up();",
+    ] {
+        let source = format!("{decl} fn test(out:&mut Pair,x:Item){{{body}}}");
+        let ds = errors(&source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+    for (setup, expected) in [
+        (
+            "let rows:Array<Item>=[new Item(0)];let mut out=new Pair(rows,rows);",
+            true,
+        ),
+        ("let mut out=new Pair([new Item(0)],[new Item(1)]);", false),
+    ] {
+        let source = format!("{decl} fn test(x:Item){{{setup}out.a.push(x);out.b[0].up();}}");
+        let ds = errors(&source);
+        assert_eq!(
+            ds.iter().any(|d| d.code == ErrorCode::E0301),
+            expected,
+            "{source}: {ds:?}"
+        );
+        if !expected {
+            assert!(ds.is_empty(), "{ds:?}");
+        }
     }
 }

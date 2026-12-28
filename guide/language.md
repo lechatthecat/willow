@@ -217,6 +217,16 @@ including scalar fields of an object. Writes to caller-visible storage require
 the restriction; an independent copy can be modified. Values returned by getters
 retain the provenance of their shared children.
 
+Storing a value is distinct from writing through it. A method such as
+`add(&mut self, item: Item)` can store `item`, and a generic helper can use
+`fn add<T>(xs: &mut Array<T>, x: T) { xs.push(x); }`. The compiler carries
+source-to-destination storage conditions to callers. Fresh values and values
+with writable ownership satisfy those conditions; an explicit shared borrow
+cannot escape into writable storage. Within the method, the by-value input
+remains read-only even after storage, so accessing it through the destination
+does not permit a write. Shallow copies preserve restrictions on shared children.
+See the [object-storage example](../example/storing_objects.wi).
+
 Synchronized handles obey the same rule: cancelling a task or token, creating
 child tokens or scopes, registering tasks, and finishing or consuming a scope’s
 completion queue require writable provenance. Cancellation-status queries and

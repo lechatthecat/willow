@@ -668,6 +668,20 @@ impl Intrinsic {
         )
     }
 
+    /// Payload publication is an ownership boundary even when the synchronized
+    /// receiver itself permits shared access. Reuse canonical storage roles in
+    /// direct checking and function summaries.
+    pub(crate) fn synchronized_storage(
+        self,
+    ) -> Option<(usize, crate::semantic::array_method_effects::returns::Role)> {
+        use crate::semantic::array_method_effects::returns::Role;
+        match self {
+            Self::ChannelSend => Some((0, Role::Element)),
+            Self::CellSet | Self::RwCellWrite => Some((0, Role::cell())),
+            _ => None,
+        }
+    }
+
     /// Writes to existing storage and whether the returned aggregate has private
     /// outer storage. Snapshot elements can still alias their source elements.
     pub(crate) fn storage_effect(self) -> (IntrinsicWrite, bool) {

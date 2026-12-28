@@ -9,13 +9,28 @@ mod inputs;
 pub(crate) enum WriteWitness {
     Ordinary(Option<String>),
     Synchronized,
+    /// A joined operation may need both receiver permission and payload transfer.
+    Mixed,
 }
 
 impl WriteWitness {
+    fn merge(&mut self, other: &Self) {
+        if self != other {
+            *self = if matches!((&*self, other), (Self::Ordinary(_), Self::Ordinary(_))) {
+                Self::Ordinary(None)
+            } else {
+                Self::Mixed
+            };
+        }
+    }
+    pub(crate) fn transfers_payload(&self) -> bool {
+        matches!(self, Self::Synchronized | Self::Mixed)
+    }
+
     pub(crate) fn as_ref(&self) -> Option<&String> {
         match self {
             Self::Ordinary(label) => label.as_ref(),
-            Self::Synchronized => None,
+            Self::Synchronized | Self::Mixed => None,
         }
     }
 }
@@ -300,11 +315,7 @@ pub(crate) fn join_orders(facts: &mut [Effect], entries: &[(Span, usize)]) {
                 for (at, label) in other.iter() {
                     Arc::make_mut(&mut labels)
                         .entry(*at)
-                        .and_modify(|old| {
-                            if old != label {
-                                *old = WriteWitness::Ordinary(None);
-                            }
-                        })
+                        .and_modify(|old| old.merge(label))
                         .or_insert_with(|| label.clone());
                 }
             }
@@ -358,11 +369,7 @@ impl Programs {
             for (at, label) in plan.write_labels.iter() {
                 self.write_labels
                     .entry(*at)
-                    .and_modify(|old| {
-                        if old != label {
-                            *old = WriteWitness::Ordinary(None);
-                        }
-                    })
+                    .and_modify(|old| old.merge(label))
                     .or_insert_with(|| label.clone());
             }
         }
@@ -7716,11 +7723,7 @@ impl Proofs {
                 };
                 write_labels
                     .entry(*at)
-                    .and_modify(|old| {
-                        if *old != label {
-                            *old = WriteWitness::Ordinary(None);
-                        }
-                    })
+                    .and_modify(|old: &mut WriteWitness| old.merge(&label))
                     .or_insert(label);
             }
         }
@@ -9765,6 +9768,38 @@ fn independent_callable_exports_require_complete_body_dependencies() {
 #[cfg(test)]
 #[test]
 fn synchronized_write_witness_survives_serialization_and_mixed_join() {
+    let witnesses = [
+        WriteWitness::Ordinary(None),
+        WriteWitness::Ordinary(Some("a".into())),
+        WriteWitness::Ordinary(Some("b".into())),
+        WriteWitness::Synchronized,
+        WriteWitness::Mixed,
+    ];
+    for a in &witnesses {
+        for b in &witnesses {
+            let mut ab = a.clone();
+            ab.merge(b);
+            let mut ba = b.clone();
+            ba.merge(a);
+            assert_eq!(ab, ba);
+            let mut again = ab.clone();
+            again.merge(&ab);
+            assert_eq!(ab, again);
+            assert_eq!(
+                ab.transfers_payload(),
+                a.transfers_payload() || b.transfers_payload()
+            );
+            for c in &witnesses {
+                let mut left = ab.clone();
+                left.merge(c);
+                let mut bc = b.clone();
+                bc.merge(c);
+                let mut right = a.clone();
+                right.merge(&bc);
+                assert_eq!(left, right);
+            }
+        }
+    }
     let at = Span::new(10, 14, 1, 11);
     let bodies: Arc<BodyArena> = Arc::new(
         vec![Program {
@@ -9810,9 +9845,9 @@ fn synchronized_write_witness_survives_serialization_and_mixed_join() {
     ];
     join_orders(&mut effects, &[(at, 0), (at, 1)]);
     for effect in effects {
-        assert_eq!(
-            effect.order.unwrap().write_labels.get(&at),
-            Some(&WriteWitness::Ordinary(None))
-        );
+        let plan = effect.order.unwrap();
+        assert_eq!(plan.write_labels.get(&at), Some(&WriteWitness::Mixed));
+        let restored: Plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        assert_eq!(restored.write_labels.get(&at), Some(&WriteWitness::Mixed));
     }
 }

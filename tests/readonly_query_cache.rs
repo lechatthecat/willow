@@ -551,3 +551,72 @@ fn editor_effect_inventory_cache_check_run_and_queries_match_disabled() {
         fixture.parity(&args, Some((true, 0)));
     }
 }
+
+#[test]
+fn conditional_storage_contract_import_cache_and_edit_parity() {
+    let valid = "import helper::{Item,add}; fn main(){let mut xs:Array<Item>=[];add(&mut xs,new Item(5));println(xs.len());}";
+    let fixture = Fixture::new(valid);
+    fs::write(fixture.0.join("helper.wi"),"module helper; pub class Item{pub price:i64;pub fn up(&mut self){self.price=self.price+1;}} pub fn add<T>(xs:&mut Array<T>,x:T){xs.push(x);}").unwrap();
+    fixture.warm();
+    for source in [
+        valid,
+        "import helper::{Item,add}; fn denied(xs:&mut Array<Item>,x:&Item){add(&mut xs,x);} fn main(){}",
+        "import helper::{Item,add}; fn denied(x:Item){let mut xs:Array<Item>=[];add(&mut xs,x);xs[0].up();} fn main(){}",
+        "import helper::Item; class Pair{pub a:Array<Item>;pub b:Array<Item>;} fn denied(out:&mut Pair,x:Item){out.a.push(x);out.b[0].up();} fn main(){}",
+        valid,
+    ] {
+        fixture.write(source);
+        let cold = fixture.run(&["check", "main.wi"], true);
+        let warm = fixture.run(&["check", "main.wi"], false);
+        assert_eq!(cold.status.code(), warm.status.code(), "{source}");
+        assert_eq!(diagnostics(&cold), diagnostics(&warm), "{source}");
+        assert_eq!(
+            warm.status.success(),
+            source == valid,
+            "{source}: {}",
+            stderr(&warm)
+        );
+        if source != valid {
+            let code = if source.contains("x:&Item") {
+                "E2408"
+            } else {
+                "E0301"
+            };
+            assert!(stderr(&warm).contains(code), "{}", stderr(&warm));
+        }
+    }
+    let restored = fixture.run(&["check", "main.wi"], false);
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    assert_eq!(stats(&restored)["loaded"], true);
+}
+
+#[test]
+fn conditional_storage_synchronized_import_cache_parity() {
+    let valid = "import helper::deliver; fn main(){let slot:BlockingCell<Array<i64>>=BlockingCell::new([0]);deliver([1],slot);}";
+    let fixture = Fixture::new(valid);
+    fs::write(fixture.0.join("helper.wi"), "module helper; pub fn deliver(@sending values:Array<i64>,slot:BlockingCell<Array<i64>>){slot.set(values);}").unwrap();
+    fixture.warm();
+    for source in [
+        valid,
+        "import helper::deliver; fn denied(a:Array<i64>){let slot=BlockingCell::new([0]);deliver(a,slot);} fn main(){}",
+        valid,
+    ] {
+        fixture.write(source);
+        let cold = fixture.run(&["check", "main.wi"], true);
+        let warm = fixture.run(&["check", "main.wi"], false);
+        assert_eq!(cold.status.code(), warm.status.code(), "{source}");
+        assert_eq!(diagnostics(&cold), diagnostics(&warm), "{source}");
+        assert_eq!(
+            warm.status.success(),
+            source == valid,
+            "{source}: {}",
+            stderr(&warm)
+        );
+        if source != valid {
+            assert!(stderr(&warm).contains("E2408"), "{}", stderr(&warm));
+        }
+    }
+    let restored = fixture.run(&["check", "main.wi"], false);
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    assert_eq!(stats(&restored)["loaded"], true);
+}

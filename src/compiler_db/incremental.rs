@@ -1506,8 +1506,8 @@ fn decode_tokens(bytes: &Bytes) -> Result<Rc<TokenInventory>> {
 // Canonical spans preserve optional-marker presence (including spawn).
 // Ordered field operations and invocation identity are part of derived effects.
 // Exit ordinals associate returned receivers with reaching field definitions.
-// Callable parameter loans and synchronized write witnesses are serialized contracts.
-const DERIVED_WIRE_VERSION: u8 = 22;
+// Callable loans, mixed write witnesses and payload-transfer flags are contracts.
+const DERIVED_WIRE_VERSION: u8 = 24;
 
 #[cfg(test)]
 thread_local! {

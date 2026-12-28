@@ -160,9 +160,8 @@ struct Node {
     repeated: bool,
     origin: Option<Span>,
     external: bool,
-    // Source exposure is already checked at the call. Keep storage and
-    // external identity without cascading its diagnostic onto later reads.
-    checked_store: bool,
+    // Concrete shared loans cannot discharge a conditional publication contract.
+    publication_origin: Option<Span>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -199,6 +198,8 @@ type ParameterInput = (Span, bool, bool);
 pub(super) struct Access {
     active: bool,
     irrelevant_parameters: HashSet<Span>,
+    shared_parameters: HashSet<Span>,
+    publication_contract: bool,
     observations: Vec<Option<(usize, usize)>>,
     observed_body: Option<usize>,
     observed_values: Vec<ExprId>,
@@ -827,7 +828,7 @@ impl Access {
                 repeated: node.repeated || self.repeats > 0,
                 external: node.external,
                 origin: node.origin,
-                checked_store: node.checked_store,
+                publication_origin: node.publication_origin,
                 users: node
                     .users
                     .iter()
@@ -924,6 +925,7 @@ impl Access {
                 // invocation's output inherits the actual's capability.
                 self.nodes[target].external = false;
                 self.nodes[target].origin = None;
+                self.nodes[target].publication_origin = None;
                 if let Some(&origin) = template.borrowed_params.get(&slot) {
                     self.nodes[target].callable_loan = Some(origin);
                     self.callable_loans_dirty = true;
@@ -978,7 +980,7 @@ impl Access {
         } else {
             self.repeat();
             for store in &e.installations {
-                self.install(store, inputs, call, span);
+                self.install(store, inputs, call, span, e.payload_transfers);
             }
             self.done();
         }
@@ -990,6 +992,7 @@ impl Access {
         inputs: &[ExprId],
         call: ExprId,
         span: Span,
+        transfer: bool,
     ) {
         let Some(&base) = inputs.get(store.target) else {
             return;
@@ -1027,9 +1030,9 @@ impl Access {
             self.note_producer(id);
             self.nodes[id].external = true;
         }
-        if matches!(store.role, Role::Value | Role::Key) && !store.inputs.is_empty() {
-            let id = self.node(Key::Value(source));
-            self.nodes[id].checked_store = true;
+        if transfer {
+            self.require_deep_access(source, span, AccessReason::Transfer);
+            self.synchronized_stores.insert(self.stores.len());
         }
         self.checked_store(source, target, span, store.role.clone());
     }
@@ -1037,6 +1040,7 @@ impl Access {
     pub(super) fn transferred(&mut self, binding: Span) {
         let id = self.node(Key::Binding(binding));
         self.nodes[id].origin = None;
+        self.nodes[id].publication_origin = None;
         self.nodes[id].external = false;
     }
 
@@ -1383,6 +1387,7 @@ impl Access {
         let from = self.node(Key::Value(value));
         if let Some(&cell) = self.cells.get(&binding) {
             if self.protected_cells.contains(&binding) {
+                self.require_deep_access(value, at, AccessReason::Transfer);
                 self.synchronized_stores.insert(self.stores.len());
             }
             self.checked_store(value, cell, at, Role::cell());
@@ -1617,7 +1622,14 @@ impl Access {
                     .origin
                     .is_some_and(|o| writes.contains(&o))
             {
-                transfers.push((value, span, at));
+                // A synchronized destination grants access to another owner,
+                // independently of the caller's ordinary storage contract.
+                let reason = if self.synchronized_stores.contains(&i) {
+                    AccessReason::Transfer
+                } else {
+                    AccessReason::Store
+                };
+                transfers.push((value, span, at, reason));
             }
             let block = flow.at[at];
             let mut children = vec![];
@@ -1641,7 +1653,7 @@ impl Access {
                 }
             }
         }
-        for (value, span, at) in transfers {
+        for (value, span, at, reason) in transfers {
             if flow.cyclic[at]
                 && self.nodes[value].origin.is_none()
                 && let Some(origin) = self.nodes[value + graph.len()].origin
@@ -1652,8 +1664,7 @@ impl Access {
             {
                 continue;
             }
-            self.required
-                .push((value, span, AccessReason::Store, Some(at)));
+            self.required.push((value, span, reason, Some(at)));
         }
     }
     fn storage(
@@ -1662,9 +1673,26 @@ impl Access {
         events: &[Action],
         stores: &[(usize, usize, Span, Role)],
     ) -> Storage {
+        let abstract_root = self.nodes.len();
+        let abstract_heap = !targets
+            && !stores.is_empty()
+            && self.publication_contract
+            && self.nodes.iter().any(|n| n.external);
         let build = |ordered: bool| {
-            let mut graph = Storage::new(self.nodes.len());
+            let mut graph = Storage::new(self.nodes.len() + usize::from(abstract_heap));
+            if abstract_heap {
+                graph.abstract_root(abstract_root);
+                // Distinct external field slots can hold the same reference.
+                // Share only their unknown initial producer, never evaluated
+                // load values or concrete allocations installed later.
+                for (_, _, value) in &self.loads {
+                    graph.abstract_load(*value, abstract_root);
+                }
+            }
             for (i, node) in self.nodes.iter().enumerate() {
+                if abstract_heap && node.external {
+                    graph.copy(abstract_root, i);
+                }
                 if node.site || targets && node.target.is_some() {
                     graph.site(i);
                 }
@@ -1706,13 +1734,14 @@ impl Access {
                 graph.solve();
             }
             let mut precise = build(true);
+            precise.inherit_abstract_initial(&graph);
             precise.ordered(
                 &graph,
                 events,
                 &self.loads,
                 stores,
                 &self.inputs,
-                |_, site| self.nodes[site].repeated,
+                |_, site| self.nodes.get(site).is_none_or(|node| node.repeated),
             );
             graph = precise;
         }
@@ -1788,9 +1817,34 @@ impl Access {
             EDGE_VISITS.set(EDGE_VISITS.get() + self.nodes[i].users.len());
             for j in 0..self.nodes[i].users.len() {
                 let next = self.nodes[i].users[j];
-                if self.nodes[next].origin.is_none() && !self.nodes[next].checked_store {
+                if self.nodes[next].origin.is_none() {
                     self.note_producer(next);
                     self.nodes[next].origin = self.nodes[i].origin;
+                    pending.push(next);
+                }
+            }
+        }
+        #[cfg(test)]
+        PUBLICATION_EDGES.set(
+            PUBLICATION_EDGES.get()
+                + self
+                    .nodes
+                    .iter()
+                    .map(|node| node.users.len())
+                    .sum::<usize>(),
+        );
+        for i in 0..n {
+            if self.nodes[i].publication_origin.is_some() {
+                pending.push(i);
+            }
+        }
+        while let Some(i) = pending.pop() {
+            #[cfg(test)]
+            PUBLICATION_EDGE_VISITS.set(PUBLICATION_EDGE_VISITS.get() + self.nodes[i].users.len());
+            for j in 0..self.nodes[i].users.len() {
+                let next = self.nodes[i].users[j];
+                if self.nodes[next].publication_origin.is_none() {
+                    self.nodes[next].publication_origin = self.nodes[i].publication_origin;
                     pending.push(next);
                 }
             }
@@ -1806,15 +1860,19 @@ impl Access {
         let mut reported = HashMap::<Span, usize>::new();
         let mut diagnostics: Vec<(Span, Span, AccessReason)> = Vec::new();
         for (id, span, reason, point) in self.required {
-            let origin = self.nodes[id].origin.or_else(|| {
-                graph.flow.points(point?).find_map(|at| {
-                    graph.current_origin(
-                        id,
-                        at,
-                        |v| self.nodes[v].origin,
-                        |v| self.nodes[v + n].origin,
-                    )
-                })
+            let publication = reason == AccessReason::Store && self.publication_contract;
+            let witness = |v: usize| {
+                if publication {
+                    self.nodes[v].publication_origin
+                } else {
+                    self.nodes[v].origin
+                }
+            };
+            let origin = witness(id).or_else(|| {
+                graph
+                    .flow
+                    .points(point?)
+                    .find_map(|at| graph.current_origin(id, at, witness, |v| witness(v + n)))
             });
             let Some(origin) = origin else { continue };
             // Coalesce evidence for one call without moving the diagnostic
@@ -1849,14 +1907,27 @@ impl TypeChecker {
         params: &[Param],
         receiver: Option<Span>,
     ) {
-        let (demand, invokes) = self
+        let (demand, invokes, publication_contract) = self
             .array_call_effect(span)
-            .map(|e| (e.local_capability_demand.clone(), e.invokes))
-            .unwrap_or((None, false));
+            .map(|e| {
+                (
+                    e.local_capability_demand.clone(),
+                    e.invokes,
+                    e.order.is_some() || !e.unknown && !e.unbounded_store && !e.payload_transfers,
+                )
+            })
+            .unwrap_or((None, false, false));
         let access = &mut self.local.array_access;
         // Calling a by-value callable can constrain locally created captures,
         // even when this body's own formals are all scalars.
         access.active |= invokes;
+        access.publication_contract = publication_contract;
+        access.shared_parameters = params
+            .iter()
+            .filter_map(|p| {
+                matches!(p.mode, ParamMode::Reference { mutable: false, .. }).then_some(p.span)
+            })
+            .collect();
         access.irrelevant_parameters.clear();
         if let Some(demand) = demand {
             let demand: HashSet<_> = demand.into_iter().collect();
@@ -1943,6 +2014,10 @@ impl TypeChecker {
             }
         }
     }
+    pub(super) fn record_shared_array_parameter(&mut self, span: Span) {
+        self.local.array_access.shared_parameters.insert(span);
+    }
+
     pub(super) fn record_array_parameter(&mut self, name: &str, info: &VarInfo) {
         if info.is_param && !(name == "self" && self.local.in_constructor) {
             let id = self
@@ -1972,6 +2047,14 @@ impl TypeChecker {
                 .node(Key::Binding(info.declaration_span));
             self.local.array_access.note_producer(id);
             self.local.array_access.nodes[id].origin = Some(info.declaration_span);
+            if self
+                .local
+                .array_access
+                .shared_parameters
+                .contains(&info.declaration_span)
+            {
+                self.local.array_access.nodes[id].publication_origin = Some(info.declaration_span);
+            }
             if array_element(&info.ty).is_none() {
                 self.local
                     .array_access
@@ -3030,18 +3113,6 @@ impl TypeChecker {
                 }
                 true
             }
-            Some(Intrinsic::CellSet | Intrinsic::RwCellWrite) => {
-                if let [arg] = data.args.as_slice() {
-                    access.synchronized_stores.insert(access.stores.len());
-                    access.checked_store(
-                        arg.expr.id(),
-                        data.object.id(),
-                        expr.span(),
-                        Role::cell(),
-                    );
-                }
-                true
-            }
             _ => false,
         }
     }
@@ -3209,12 +3280,15 @@ impl TypeChecker {
             .candidate(&expr.id())
             .is_some_and(|i| i.synchronized_access())
         {
-            if self.builtin_calls.candidate(&expr.id())
-                == Some(&crate::semantic::intrinsics::Intrinsic::ChannelSend)
-                && let Some(arg) = data.args.first()
+            if let Some((operand, role)) = self
+                .builtin_calls
+                .candidate(&expr.id())
+                .and_then(|i| i.synchronized_storage())
+                && let Some(arg) = data.args.get(operand)
             {
+                access.require_deep_access(arg.expr.id(), expr.span(), AccessReason::Transfer);
                 access.synchronized_stores.insert(access.stores.len());
-                access.checked_store(arg.expr.id(), data.object.id(), expr.span(), Role::Element);
+                access.checked_store(arg.expr.id(), data.object.id(), expr.span(), role);
             }
             // Shared receiver operations keep their argument ownership checks.
             // Received values have external producers, not aliases of the handle.
@@ -3350,7 +3424,13 @@ impl TypeChecker {
                             access.write_storage(arg.expr.id(), data.object.id(), expr.span());
                         }
                     } else {
-                        access.require_deep_access(arg.expr.id(), expr.span(), AccessReason::Store);
+                        // No relational destination certificate exists for
+                        // this fallback; never defer it as a known store.
+                        access.require_deep_access(
+                            arg.expr.id(),
+                            expr.span(),
+                            AccessReason::UnprovenCall,
+                        );
                     }
                 }
             }
@@ -3395,6 +3475,8 @@ thread_local! {
     static SYMBOLIC_STATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SYMBOLIC_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SYMBOLIC_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PUBLICATION_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PUBLICATION_EDGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EDGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EXTERNAL_EDGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

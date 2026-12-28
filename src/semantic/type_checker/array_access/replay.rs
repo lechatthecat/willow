@@ -839,6 +839,7 @@ struct Snapshot<'a> {
     graph: &'a Storage,
     point: usize,
     origin: Option<Span>,
+    publication_origin: Option<Span>,
     values: HashMap<usize, ExprId>,
     sites: HashMap<usize, ExprId>,
     pending: Vec<usize>,
@@ -848,6 +849,16 @@ struct Snapshot<'a> {
 impl Snapshot<'_> {
     fn value(&mut self, access: &mut Access, value: usize) -> ExprId {
         let out = *self.values.entry(value).or_insert_with(ExprId::fresh);
+        let publication_origin = self.publication_origin.or_else(|| {
+            self.source
+                .nodes
+                .get(value)
+                .and_then(|node| node.publication_origin)
+        });
+        if publication_origin.is_some() {
+            let node = access.node(Key::Value(out));
+            access.nodes[node].publication_origin = publication_origin;
+        }
         if self.graph.incomplete(value) {
             let node = access.node(Key::Value(out));
             access.note_producer(node);
@@ -878,6 +889,8 @@ impl Snapshot<'_> {
             access.nodes[target].site = true;
             access.nodes[target].closed_targets = !self.graph.incomplete(site);
             if let Some(node) = self.source.nodes.get(site) {
+                access.nodes[target].publication_origin =
+                    self.publication_origin.or(node.publication_origin);
                 access.nodes[target].repeated = node.repeated;
                 access.note_producer(target);
                 access.nodes[target].external = node.external;
@@ -1027,6 +1040,7 @@ impl TypeChecker {
                         graph,
                         point,
                         origin: None,
+                        publication_origin: None,
                         values: HashMap::new(),
                         sites: HashMap::new(),
                         pending: Vec::new(),
@@ -1034,6 +1048,8 @@ impl TypeChecker {
                         expanded: HashSet::new(),
                     });
                     snapshot.origin = (!params[slot].2).then_some(origin);
+                    snapshot.publication_origin =
+                        access.shared_parameters.contains(&origin).then_some(origin);
                     snapshot.import(access, root)
                 } else {
                     let id = ExprId::fresh();
@@ -1042,6 +1058,8 @@ impl TypeChecker {
                     access.nodes[node].external = true;
                     access.note_producer(node);
                     access.nodes[node].origin = (!params[slot].2).then_some(origin);
+                    access.nodes[node].publication_origin =
+                        access.shared_parameters.contains(&origin).then_some(origin);
                     id
                 };
                 if params[slot].1 {
@@ -1171,10 +1189,14 @@ impl Access {
         span: Span,
         labels: &HashMap<Span, WriteWitness>,
     ) {
-        if at.is_some_and(|at| labels.get(&at) == Some(&WriteWitness::Synchronized)) {
+        let witness = at.and_then(|at| labels.get(&at));
+        if witness.is_some_and(WriteWitness::transfers_payload) {
+            self.require_deep_access(value, span, AccessReason::Transfer);
             self.synchronized_stores.insert(self.stores.len());
-            self.checked_store(value, base, span, role.clone());
-            return;
+            if witness == Some(&WriteWitness::Synchronized) {
+                self.checked_store(value, base, span, role.clone());
+                return;
+            }
         }
         if let Some(at) = at
             && let Some(label) = labels.get(at)
@@ -2936,6 +2958,43 @@ fn inferred_callable_modes_are_invocation_local() {
                 assert_eq!(access.nodes[source].origin, Some(at));
                 assert!(access.nodes[source].callable_loan.is_none());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn conditional_storage_mixed_write_preserves_both_obligations() {
+    use crate::semantic::array_method_effects::returns::order::WriteWitness;
+    let at = Span::new(1, 3, 1, 2);
+    for (borrowed_receiver, borrowed_payload) in [(false, false), (false, true), (true, false)] {
+        let mut access = Access {
+            active: true,
+            publication_contract: true,
+            ..Default::default()
+        };
+        let (base, value) = (ExprId::fresh(), ExprId::fresh());
+        for (expr, borrowed) in [(base, borrowed_receiver), (value, borrowed_payload)] {
+            let id = access.node(Key::Value(expr));
+            access.note_producer(id);
+            access.nodes[id].origin = borrowed.then_some(at);
+        }
+        let labels = HashMap::from([(at, WriteWitness::Mixed)]);
+        access.replay_write(base, &Role::Element, value, &Some(at), at, &labels);
+        let ds = access.solve();
+        if borrowed_payload {
+            assert!(
+                ds.iter().any(|(_, _, r)| *r == AccessReason::Transfer),
+                "{ds:?}"
+            );
+        } else if borrowed_receiver {
+            assert!(
+                ds.iter()
+                    .any(|(_, _, r)| matches!(r, AccessReason::AggregateWrite(_))),
+                "{ds:?}"
+            );
+        } else {
+            assert!(ds.is_empty(), "{ds:?}");
         }
     }
 }

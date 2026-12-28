@@ -53,6 +53,9 @@ pub(crate) struct Effect {
     pub write: Option<(String, Span)>,
     #[serde(default)]
     pub synchronized_writes: std::collections::BTreeSet<Span>,
+    /// May publish a payload across an ownership boundary. Unlike receiver
+    /// permission witnesses, this is a union over every possible callee.
+    pub payload_transfers: bool,
     /// Explicit arguments precede the receiver. None denotes an
     /// unlocalized write and therefore constrains every possible input.
     #[serde(default)]
@@ -1405,6 +1408,38 @@ impl<'a> ReceiverResolver<'a, '_> {
         !self.user_declared(ty)
             && matches!(intrinsics::lookup(&**ty, method), MethodLookup::Intrinsic(sig)
                 if sig.intrinsic.synchronized_access())
+    }
+
+    fn record_storage_intrinsic(
+        &mut self,
+        ty: &View<'_>,
+        method: &str,
+        node: usize,
+        args: &[usize],
+    ) -> bool {
+        if let Some(transform) = self.transform(ty, method)
+            && let [callback, base] = args
+        {
+            self.payloads.transform(node, *callback, *base, transform);
+            return true;
+        }
+        if let Some((operand, role)) = self.synchronized_storage(ty, method) {
+            self.payloads
+                .synchronized_storage(node, args, operand, role);
+            return true;
+        }
+        false
+    }
+
+    fn synchronized_storage(&self, ty: &View<'_>, method: &str) -> Option<(usize, returns::Role)> {
+        use super::intrinsics::{self, MethodLookup};
+        if self.user_declared(ty) {
+            return None;
+        }
+        match intrinsics::lookup(&**ty, method) {
+            MethodLookup::Intrinsic(sig) => sig.intrinsic.synchronized_storage(),
+            _ => None,
+        }
     }
 
     fn builtin_reader(&self, ty: &View<'_>, method: &str) -> bool {
@@ -2767,12 +2802,9 @@ impl CallGraph<'_> {
                     {
                         continue;
                     }
-                    if let Some(transform) = ty.as_ref().and_then(|t| resolver.transform(t, method))
-                        && let [callback, base] = args.as_slice()
-                    {
-                        resolver
-                            .payloads
-                            .transform(*node, *callback, *base, transform);
+                    if ty.as_ref().is_some_and(|ty| {
+                        resolver.record_storage_intrinsic(ty, method, *node, args)
+                    }) {
                         continue;
                     }
                     let reader = ty
@@ -3061,6 +3093,7 @@ fn solve_counted<'a>(
             &mut effect,
             carries_storage.then_some(*result_type),
         );
+        effect.payload_transfers = resolver.payloads.has_payload_transfers();
         if carries_storage {
             resolver.payloads.mark_checked_writes(params);
             if class.is_some() && borrowed_receivers.contains(span) {
@@ -3342,6 +3375,7 @@ fn record_write(
 #[derive(Default)]
 struct Delta {
     unknown: bool,
+    payload_transfers: bool,
     invokes: bool,
     unbounded_store: bool,
     unlocalized: Option<(String, Span)>,
@@ -3356,6 +3390,7 @@ impl Delta {
             // Merely passing a mutable reference to a reader is not one.
             unknown: f.unknown || !f.replacements.is_empty(),
             invokes: f.invokes,
+            payload_transfers: f.payload_transfers,
             unbounded_store: f.unbounded_store,
             unlocalized: if f.written_inputs.is_none() {
                 f.write.clone()
@@ -3378,6 +3413,7 @@ impl Delta {
     }
     fn empty(&self) -> bool {
         !self.unknown
+            && !self.payload_transfers
             && !self.invokes
             && !self.unbounded_store
             && self.unlocalized.is_none()
@@ -3403,6 +3439,10 @@ impl Delta {
         mut rebase: impl FnMut(&mut Installation) -> bool,
     ) {
         let mut unknown = from.unknown;
+        if from.payload_transfers && !e.payload_transfers {
+            self.payload_transfers = true;
+            e.payload_transfers = true;
+        }
         if from.invokes && !e.invokes {
             self.invokes = true;
             e.invokes = true;
@@ -3820,6 +3860,7 @@ fn solve_graph(
         joined.unbounded_store |= effect.unbounded_store;
         joined.callback_only &= effect.callback_only;
         joined.invokes |= effect.invokes;
+        joined.payload_transfers |= effect.payload_transfers;
         joined.unknown |= effect.unknown;
         joined.may_external |= effect.may_external;
         if joined.write.is_none() {

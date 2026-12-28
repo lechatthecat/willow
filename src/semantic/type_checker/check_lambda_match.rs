@@ -538,6 +538,9 @@ impl TypeChecker {
         // Type-check the body with params in scope.
         self.symbols.push_scope();
         for (p, ty) in l.params.iter().zip(&param_types) {
+            if matches!(ty, Type::Reference(_, false)) {
+                self.record_shared_array_parameter(p.span);
+            }
             self.define_var(
                 p.name.clone(),
                 crate::semantic::symbols::VarInfo {

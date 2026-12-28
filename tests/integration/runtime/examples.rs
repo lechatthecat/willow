@@ -21,6 +21,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "6\n0\n2.5\nfalse\ntrue\ntrue\n",
         ),
         ("example/readonly_parameters.wi", "2\n1\n9\n"),
+        ("example/storing_objects.wi", "1\n"),
         ("example/lock_nonwaiting_argument.wi", "7\n"),
         ("example/parallel_log_aggregation.wi", "2\n2\n2\n"),
         ("example/parallel_frozen_counts.wi", "2\n2\n1304\n"),
@@ -3038,4 +3039,11 @@ fn test_console_collection_catalog_additions() {
             assert_eq!(out, expected, "{path}");
         }
     }
+}
+
+#[test]
+fn test_conditional_object_storage_example() {
+    let (out, ok) = compile_file_and_run("example/storing_objects.wi");
+    assert!(ok, "{out}");
+    assert_eq!(out, "1\n");
 }

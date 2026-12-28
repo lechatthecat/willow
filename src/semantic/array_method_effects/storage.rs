@@ -1052,6 +1052,11 @@ pub(crate) struct Storage {
     pub flow: Flow,
     bypass: HashMap<usize, Vec<Bypass>>,
     uncertain: HashSet<usize>,
+    // Optional abstract external heap used by capability checking. Reserved
+    // producer IDs are distinct from the load values and never mean freshness.
+    abstract_sites: HashSet<usize>,
+    abstract_loads: HashMap<usize, usize>,
+    abstract_initial: HashSet<(usize, Role, usize)>,
     indirect: HashMap<usize, Vec<usize>>,
     by_site: HashMap<usize, Vec<usize>>,
     seen: HashSet<(usize, usize)>,
@@ -1079,6 +1084,24 @@ impl Storage {
         let id = self.fresh();
         self.site(id);
         id
+    }
+    pub fn abstract_root(&mut self, root: usize) {
+        if self.abstract_sites.insert(root) {
+            #[cfg(test)]
+            measure(|m| m.abstract_addresses += 1);
+        }
+        self.site(root);
+    }
+    pub fn abstract_load(&mut self, value: usize, producer: usize) {
+        self.abstract_loads.insert(value, producer);
+    }
+    pub fn inherit_abstract_initial(&mut self, upper: &Self) {
+        for &site in &upper.abstract_sites {
+            self.abstract_root(site);
+        }
+        for (site, role, producer) in &upper.abstract_initial {
+            self.store(*site, role.clone(), *producer);
+        }
     }
     pub fn sites(&self, id: usize) -> &[usize] {
         &self.entries[id].sites
@@ -1140,7 +1163,17 @@ impl Storage {
         // Wildcard reads see all writes. Wildcard writes reach
         // every read without merging distinct concrete roles.
         let wildcard = role == Role::Any;
-        let slot = self.slot(site, role);
+        let slot = self.slot(site, role.clone());
+        if !store
+            && self.abstract_sites.contains(&site)
+            && let Some(&producer) = self.abstract_loads.get(&v)
+            && self.abstract_initial.insert((site, role, producer))
+        {
+            #[cfg(test)]
+            measure(|m| m.abstract_transitions += 1);
+            self.abstract_root(producer);
+            self.copy(producer, slot);
+        }
         if store {
             self.copy(v, slot);
             if !wildcard && self.wildcard_reads {
@@ -1249,7 +1282,10 @@ impl Storage {
                     self.pending.capacity()
                         + self.entries.capacity()
                         + self.seen.capacity()
-                        + self.copies.capacity(),
+                        + self.copies.capacity()
+                        + self.abstract_sites.capacity()
+                        + self.abstract_loads.capacity()
+                        + self.abstract_initial.capacity(),
                 );
                 m.facts += 1;
             });
@@ -1259,6 +1295,8 @@ impl Storage {
 #[cfg(test)]
 #[derive(Debug, Copy, Clone, Default)]
 pub(crate) struct Work {
+    pub abstract_addresses: usize,
+    pub abstract_transitions: usize,
     pub points: usize,
     pub blocks: usize,
     pub edges: usize,
@@ -2148,7 +2186,7 @@ impl Storage {
         for &(a, b) in &self.loads {
             self.indirect.entry(a).or_default().push(b);
         }
-        let mut pending: Vec<_> = roots.collect();
+        let mut pending: Vec<_> = roots.chain(self.abstract_sites.iter().copied()).collect();
         while let Some(i) = pending.pop() {
             if self.uncertain.insert(i) {
                 let start = self.copies.len();
@@ -3668,5 +3706,109 @@ fn late_result_subscriptions_receive_existing_and_future_facts() {
             }
         });
         assert_eq!(graph.sites(5), &[1]);
+    }
+}
+
+#[test]
+fn conditional_storage_external_graph_preserves_order_and_aliases() {
+    let at = crate::diagnostics::Span::new(0, 1, 1, 1);
+    let loads = vec![(0, Role::Element, 2), (7, Role::Element, 3)];
+    let stores = vec![(1, 0, at, Role::Element)];
+    let events = vec![Action::Load(0), Action::Publish(0), Action::Load(1)];
+    let build = || {
+        let mut graph = Storage::new(8);
+        graph.abstract_root(4);
+        graph.abstract_load(2, 4);
+        graph.abstract_load(3, 4);
+        graph.copy(4, 0);
+        graph.copy(0, 7);
+        graph.site(1);
+        graph
+    };
+    let mut upper = build();
+    for (base, role, result) in &loads {
+        upper.load(*base, role.clone(), *result);
+    }
+    upper.store(0, Role::Element, 1);
+    upper.resolve([0].into_iter());
+    let mut precise = build();
+    precise.inherit_abstract_initial(&upper);
+    precise.ordered(
+        &upper,
+        &events,
+        &loads,
+        &stores,
+        &Bindings::default(),
+        |_, site| site >= 4,
+    );
+    precise.resolve([0].into_iter());
+    assert!(
+        !precise.sites(2).contains(&1),
+        "earlier load sees later producer"
+    );
+    assert!(
+        precise.sites(3).contains(&1),
+        "alias load loses installed producer"
+    );
+    assert!(precise.incomplete(2) && precise.incomplete(3));
+}
+
+#[test]
+fn conditional_storage_external_graph_cycles_are_finite() {
+    for n in [8, 16, 32] {
+        WORK.set(Work::default());
+        let mut graph = Storage::new(2 * n + 1);
+        graph.abstract_root(0);
+        for i in 0..n {
+            let next = (i + 1) % n;
+            graph.abstract_load(next, 0);
+            graph.load(i, Role::Field("next".into()), next);
+        }
+        graph.resolve([0].into_iter());
+        assert_eq!(graph.abstract_sites.len(), 1);
+        assert!(graph.abstract_initial.len() <= (n + 1) * n);
+        let work = WORK.get();
+        println!("conditional storage cyclic n={n}: {work:?}");
+        assert!(work.facts <= graph.len() * (n + 1));
+    }
+}
+
+#[test]
+fn conditional_storage_independent_and_alias_fanout_counts() {
+    for shared in [false, true] {
+        for n in [8, 16, 32] {
+            WORK.set(Work::default());
+            let mut graph = Storage::new(4 * n + 1);
+            let root = 4 * n;
+            if shared {
+                graph.abstract_root(root);
+            }
+            for i in 0..n {
+                if shared {
+                    graph.copy(root, i);
+                    graph.abstract_load(2 * n + i, root);
+                } else {
+                    graph.site(i);
+                }
+                graph.site(n + i);
+                graph.store(i, Role::Element, n + i);
+                graph.load(i, Role::Element, 2 * n + i);
+            }
+            graph.resolve((0..n).filter(|_| shared));
+            let retained: usize = (0..n).map(|i| graph.sites(2 * n + i).len()).sum();
+            for i in 0..n {
+                assert!(graph.sites(2 * n + i).contains(&(n + i)));
+                if !shared {
+                    assert_eq!(graph.sites(2 * n + i), &[n + i]);
+                }
+            }
+            assert_eq!(retained, if shared { n * (n + 1) } else { n });
+            let work = WORK.get();
+            println!(
+                "conditional storage alias_fanout shared={shared} n={n} retained={retained}: {work:?}"
+            );
+            assert!(work.facts <= 8 * n * n + 8 * n);
+            assert_eq!(work.abstract_addresses, usize::from(shared));
+        }
     }
 }

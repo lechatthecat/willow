@@ -1,0 +1,17 @@
+// Storage methods preserve the caller's capabilities without requiring a
+// mutable-reference argument for an element that is only being stored.
+class Item {
+    pub price: i64;
+    pub fn up(&mut self) { self.price = self.price + 1; }
+}
+
+class Cart {
+    pub items: Array<Item>;
+    pub fn add(&mut self, item: Item) { self.items.push(item); }
+}
+
+fn main() {
+    let mut cart = new Cart([]);
+    cart.add(new Item(5));
+    println(cart.items.len());
+}
