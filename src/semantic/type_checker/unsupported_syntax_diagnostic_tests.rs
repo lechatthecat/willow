@@ -25,22 +25,12 @@ fn diagnostics(source: &str) -> Vec<Diagnostic> {
 }
 
 #[test]
-fn loop_hint_and_identifier_compatibility() {
+fn unconditional_loop_identifier_compatibility() {
     for source in [
         "fn main() { loop {} }",
         "fn main() { loop { break; } }",
         "fn main() { if true { loop {} } }",
-        "fn main() { let x = loop {}; }",
-    ] {
-        let errors = diagnostics(source);
-        assert!(
-            errors.iter().any(|d| d.code == ErrorCode::E0102
-                && d.message.contains("`loop { ... }` is not supported")
-                && format!("{d:?}").contains("while true")),
-            "{source}: {errors:?}"
-        );
-    }
-    for source in [
+        "fn main() { let mut loop = 0; loop = 1; println(loop); }",
         "fn main() { while true { break; } }",
         "fn main() { let loop = 1; println(loop); }",
         "fn main() { let loop = true; if loop {} }",
@@ -175,5 +165,220 @@ fn recovery_visits_each_binding_once() {
         assert_eq!(errors.len(), arms, "{errors:?}");
         assert!(errors.iter().all(|d| d.code == ErrorCode::E0201));
         assert_eq!(INVALID_PATTERN_BINDINGS.with(|count| count.get()), arms);
+    }
+}
+
+#[test]
+fn unconditional_loop_semantic_perspectives() {
+    // Every control runs through the same downstream representation.
+    for (name, source, valid) in [
+        (
+            "unreachable break conservative",
+            "fn f() -> i64 { LOOP { continue; break; } }",
+            false,
+        ),
+        (
+            "false branch break conservative",
+            "fn f() -> i64 { LOOP { if false { break; } } }",
+            false,
+        ),
+        (
+            "unreachable constructor read",
+            "class C { pub x: i64; pub init(self) { LOOP {} println(self.x); } }",
+            true,
+        ),
+        (
+            "diverging value function",
+            "fn f() -> i64 { LOOP {} }",
+            true,
+        ),
+        (
+            "continue diverges",
+            "fn f() -> i64 { LOOP { continue; } }",
+            true,
+        ),
+        ("return", "fn f() -> i64 { LOOP { return 7; } }", true),
+        (
+            "break needs return",
+            "fn f() -> i64 { LOOP { break; } }",
+            false,
+        ),
+        (
+            "conditional break",
+            "fn f(b: bool) -> i64 { LOOP { if b { break; } } }",
+            false,
+        ),
+        (
+            "break followed by return",
+            "fn f() -> i64 { LOOP { break; } return 3; }",
+            true,
+        ),
+        (
+            "nested break stays inner",
+            "fn f() -> i64 { LOOP { LOOP { break; } } }",
+            true,
+        ),
+        (
+            "nested for break",
+            "fn f() -> i64 { LOOP { for i in 0..2 { break; } } }",
+            true,
+        ),
+        (
+            "nested while break",
+            "fn f() -> i64 { LOOP { while true { break; } } }",
+            true,
+        ),
+        (
+            "outer break",
+            "fn f() -> i64 { LOOP { LOOP { break; } break; } }",
+            false,
+        ),
+        (
+            "match break",
+            "fn f(b: bool) -> i64 { LOOP { match b { true => { break; }, false => { continue; } } } }",
+            false,
+        ),
+        (
+            "value match continue",
+            "fn f() { LOOP { let n = match true { true => { continue; }, false => 1 }; println(n); break; } }",
+            true,
+        ),
+        (
+            "defer return",
+            "fn f() -> i64 { LOOP { defer { println(1); } return 2; } }",
+            true,
+        ),
+        (
+            "lambda cannot break outer",
+            "fn f() { LOOP { let g = || { break; }; break; } }",
+            false,
+        ),
+        (
+            "lambda own loop",
+            "fn f() { let g = || -> i64 { LOOP {} }; }",
+            true,
+        ),
+        (
+            "waiting divergence",
+            "fn f() -> i64 { LOOP { yield(); } }",
+            true,
+        ),
+        ("scope", "fn f() -> i64 { { LOOP {} } }", true),
+        (
+            "both branches diverge",
+            "fn f(b: bool) -> i64 { if b { LOOP {} } else { return 2; } }",
+            true,
+        ),
+        (
+            "one branch diverges",
+            "fn f(b: bool) -> i64 { if b { LOOP {} } }",
+            false,
+        ),
+        (
+            "constructor assigned on break",
+            "class C { pub x: i64; pub init(self) { LOOP { self.x = 7; break; } } }",
+            true,
+        ),
+        (
+            "constructor missing on break",
+            "class C { pub x: i64; pub init(self) { LOOP { break; } } }",
+            false,
+        ),
+        (
+            "constructor conditional missing",
+            "class C { pub x: i64; pub init(self, b: bool) { LOOP { if b { break; } self.x = 7; break; } } }",
+            false,
+        ),
+        (
+            "constructor divergent",
+            "class C { pub x: i64; pub init(self) { LOOP {} } }",
+            true,
+        ),
+        (
+            "unrelated before and after",
+            "fn f() { println(1); LOOP { break; } println(2); }",
+            true,
+        ),
+    ] {
+        let mut codes = Vec::new();
+        for spelling in ["loop", "while true"] {
+            let source = format!("{} fn main() {{}}", source.replace("LOOP", spelling));
+            let errors: Vec<_> = diagnostics(&source)
+                .into_iter()
+                .filter(|d| d.severity == Severity::Error)
+                .collect();
+            assert_eq!(errors.is_empty(), valid, "{name} ({spelling}): {errors:?}");
+            codes.push(errors.iter().map(|d| d.code).collect::<Vec<_>>());
+        }
+        assert_eq!(codes[0], codes[1], "{name}");
+    }
+}
+
+#[test]
+fn unconditional_loop_malformed_controls() {
+    for source in [
+        "fn main() { loop {",
+        "fn main() { loop { break 1; } }",
+        "fn main() { loop { continue outer; } }",
+        "fn main() { let x = loop {}; }",
+        "fn main() { break; }",
+        "fn main() { continue; }",
+    ] {
+        let found = diagnostics(source);
+        assert!(
+            found.iter().any(|d| d.severity == Severity::Error),
+            "{source}"
+        );
+        assert!(
+            !found
+                .iter()
+                .any(|d| d.message.contains("`loop { ... }` is not supported"))
+        );
+    }
+}
+
+#[test]
+fn unconditional_loop_depth_and_fanout_counts() {
+    use crate::parser::ast::{ExprKind, Item, Stmt};
+    for shape in ["depth", "fanout"] {
+        for n in [8, 16, 32, 64] {
+            for spelling in ["loop", "while true"] {
+                let body = if shape == "depth" {
+                    format!(
+                        "{}{}",
+                        format!("{spelling} {{").repeat(n),
+                        "break; }".repeat(n)
+                    )
+                } else {
+                    format!("{spelling} {{ break; }}").repeat(n)
+                };
+                let source = format!("fn main() {{ {body} }}");
+                let tokens = Lexer::new(&source).tokenize().unwrap();
+                let token_count = tokens.len();
+                let (program, found) = Parser::new(tokens).parse();
+                assert!(found.is_empty(), "{found:?}");
+                let Item::Function(function) = &program.items[0] else {
+                    panic!("function")
+                };
+                let mut pending = vec![&function.body];
+                let mut loops = 0;
+                let mut statements = 0;
+                while let Some(block) = pending.pop() {
+                    for stmt in &block.stmts {
+                        statements += 1;
+                        if let Stmt::While(stmt) = stmt {
+                            assert!(matches!(stmt.cond.kind, ExprKind::Bool { value: true }));
+                            loops += 1;
+                            pending.push(&stmt.body);
+                        }
+                    }
+                }
+                assert_eq!(loops, n);
+                assert_eq!(statements, 2 * n);
+                eprintln!(
+                    "{shape} {spelling} n={n} tokens={token_count} loops={loops} statements={statements}"
+                );
+            }
+        }
     }
 }

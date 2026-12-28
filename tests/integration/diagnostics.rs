@@ -1485,11 +1485,6 @@ fn source_diagnostics_misplaced_import_check_has_actionable_help() {
 fn diagnostic_recovery_end_to_end() {
     for (source, expected, count) in [
         (
-            "fn main() { loop { break; } }",
-            "use `while true { ... }`",
-            1,
-        ),
-        (
             "fn main() { match f64::parse(\"1\") { Option::Some(x) => println(x), Option::None => println(0) } }",
             "error[E0201]",
             2,

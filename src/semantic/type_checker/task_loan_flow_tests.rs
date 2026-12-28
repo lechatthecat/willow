@@ -9,11 +9,11 @@
 use crate::diagnostics::{Diagnostic, ErrorCode, Severity};
 
 const PRELUDE: &str = "import std::collections::Array;
-class Box { pub n: i64; }
+class Box { pub n: i64; pub fn set(&mut self) { self.n = 2; } }
 @sending fn mk() -> Array<i64> { return [1, 2, 3]; }
 fn plain() -> Array<i64> { return [1, 2, 3]; }
 fn take(xs: Array<i64>) -> i64 { return xs.len(); }
-fn boxed(b: Box) -> i64 { b.n = 2; return b.n; }
+fn boxed(b: Box) -> i64 { return b.n; }
 ";
 
 fn errors(body: &str) -> Vec<Diagnostic> {
@@ -393,12 +393,12 @@ fn recovery_exits_limit_value_loan_completion() {
         "let a = [5]; { defer { let info = recover(); } let t = spawn take(a); defer println(plain().len()); t.join(); } a.push(6);",
     ] {
         for shared in [false, true] {
-            // A read-only array with Sync elements bound by `let t = spawn`
-            // is a shared reader: its lexical cleanup drains the task when
-            // the block exits, on every path. Other loans need the join.
-            let body = exclusive_loan(body, shared);
+            // Named read-only task loans drain at lexical scope exit for
+            // arrays and non-Sync classes alike. TaskScope ownership still
+            // requires its explicit completion before a recovering exit.
+            let body = reader_loan(body, shared);
             let found = errors(&body);
-            if shared && body.contains("let t = spawn") {
+            if body.contains("let t = spawn") {
                 assert!(found.is_empty(), "{body}: {found:?}");
             } else {
                 assert!(
@@ -415,15 +415,15 @@ fn recovery_exits_limit_value_loan_completion() {
         "let a = [5]; let s = TaskScope::new(); s.add(spawn take(a)); { defer { let info = recover(); } panic(\"stop\"); } s.finish().join(); a.push(6);",
     ] {
         for shared in [false, true] {
-            let body = exclusive_loan(body, shared);
+            let body = reader_loan(body, shared);
             let found = errors(&body);
             assert!(found.is_empty(), "{body}: {found:?}");
         }
     }
 }
 
-/// Rewrites a shared-reader body into an exclusive loan of a mutable object.
-fn exclusive_loan(body: &str, shared: bool) -> String {
+/// Compare array readers with read-only loans of a non-Sync class.
+fn reader_loan(body: &str, shared: bool) -> String {
     if shared {
         return body.to_owned();
     }
@@ -459,10 +459,10 @@ fn early_cleanup_recovery_limits_value_joins_at_each_exit() {
                     body
                 };
                 for shared in [false, true] {
-                    let body = exclusive_loan(&body, shared);
+                    let body = reader_loan(&body, shared);
                     let found = errors(&body);
-                    // Shared-reader cleanup drains at block exit on every path.
-                    if complete_first || (shared && !scoped) {
+                    // Named reader cleanup drains both types at every block exit.
+                    if complete_first || !scoped {
                         assert!(found.is_empty(), "{body}: {found:?}");
                     } else {
                         assert!(
@@ -472,6 +472,33 @@ fn early_cleanup_recovery_limits_value_joins_at_each_exit() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn unconditional_loop_loan_controls() {
+    for spelling in ["loop", "while true"] {
+        for (body, valid) in [
+            (
+                "LOOP { let c = [1]; let t = spawn take(c); t.join(); println(c[0]); break; }",
+                true,
+            ),
+            (
+                "LOOP { let c = [1]; let t = spawn take(c); println(c[0]); t.join(); break; }",
+                false,
+            ),
+            (
+                "let c = [1]; LOOP { let t = spawn take(c); t.join(); break; }",
+                false,
+            ),
+            (
+                "LOOP { let c = [1]; (spawn take(c)).join(); continue; }",
+                true,
+            ),
+        ] {
+            let found = errors(&body.replace("LOOP", spelling));
+            assert_eq!(found.is_empty(), valid, "{spelling}: {body}: {found:?}");
         }
     }
 }

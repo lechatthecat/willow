@@ -432,6 +432,26 @@ impl Parser {
                 .with_help("move it outside the function, or use `let` for a local value")),
             TokenKind::If => self.parse_if(),
             TokenKind::While => self.parse_while(),
+            TokenKind::Ident(name)
+                if name == "loop" && self.peek_kind_at(1) == &TokenKind::LBrace =>
+            {
+                let span = self.current_span();
+                self.advance();
+                let body = self.parse_block()?;
+                // Share all loop flow, loan, cleanup and lowering paths with
+                // `while true`; keep `loop` usable as an identifier elsewhere.
+                Ok(Stmt::While(WhileStmt {
+                    cond: Expr {
+                        kind: ExprKind::Bool { value: true },
+                        span,
+                        id: ExprId::fresh(),
+                    },
+                    invariants: Vec::new(),
+                    variant: None,
+                    body,
+                    span,
+                }))
+            }
             TokenKind::Break => {
                 let span = self.current_span();
                 self.advance();

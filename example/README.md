@@ -698,3 +698,19 @@ standalone block; use an expression arm or a helper function. No semicolon is
 needed after a standalone block. Braces at statement start always mean a scope,
 not an object or map: construct objects with `new Class(...)` and maps with
 `Map<K, V>::new()`. See [the runnable block example](standalone_blocks.wi).
+
+### Unconditional loops
+
+`loop { ... }` repeats its body unconditionally, with the same semantics as
+`while true { ... }`. `break;` leaves the innermost loop and `continue;`
+starts its next iteration. Deferred cleanup runs when an iteration exits,
+including by `break`, `continue`, or `return`.
+
+A loop without an exit is diverging, so a value-returning function can end in
+`loop { ... }` without a trailing return. A loop with a possible `break`
+requires the normal return handling after it. Nested-loop breaks belong to
+that inner loop. As with `while`, break analysis is conservative.
+
+This is a statement, not a value-producing expression. Loop labels and
+`break` values are not supported. `loop` remains usable as an identifier in
+other contexts. See [the runnable example](unconditional_loop.wi).

@@ -191,3 +191,52 @@ fn brk_20_break_and_return_same_loop() {
     assert!(ok, "{out}");
     assert_eq!(out, "100\n1\n");
 }
+
+#[test]
+fn unconditional_loop_execution_perspectives() {
+    for (source, expected) in [
+        (
+            "fn main() { let mut n = 0; LOOP { n += 1; if n < 3 { continue; } break; } println(n); }",
+            "3\n",
+        ),
+        (
+            "fn main() { let mut n = 0; LOOP { LOOP { n += 1; break; } for i in 0..2 { n += i; } while n < 4 { n += 1; } break; } println(n); }",
+            "4\n",
+        ),
+        (
+            "fn main() { let mut n = 0; LOOP { defer { println(n); } n += 1; if n < 2 { continue; } break; } println(9); }",
+            "1\n2\n9\n",
+        ),
+        (
+            "fn f() -> i64 { LOOP { defer { println(4); } return 7; } } fn main() { println(f()); }",
+            "4\n7\n",
+        ),
+        (
+            "fn main() { let mut n = 0; LOOP { n += 1; match n { 1 => { continue; }, _ => { break; } } } println(n); }",
+            "2\n",
+        ),
+        (
+            "fn main() { let mut out = \"\"; LOOP { let part = \"abc\"; out = out + part; if out.len() >= 6 { break; } } println(out); }",
+            "abcabc\n",
+        ),
+    ] {
+        for spelling in ["loop", "while true"] {
+            let (out, ok) = compile_and_run(&source.replace("LOOP", spelling));
+            assert!(ok, "{spelling}: {out}");
+            assert_eq!(out, expected, "{spelling}");
+        }
+    }
+}
+
+#[test]
+fn unconditional_loop_lock_walk_and_example() {
+    for spelling in ["loop", "while true"] {
+        let source = "fn main() { let a = Mutex::new(2); let mut cursor = a; LOOP { lock walk cursor as n { println(n); break; } break; } println(3); }";
+        let (out, ok) = compile_and_run(&source.replace("LOOP", spelling));
+        assert!(ok, "{out}");
+        assert_eq!(out, "2\n3\n");
+    }
+    let (out, ok) = compile_and_run(include_str!("../../../example/unconditional_loop.wi"));
+    assert!(ok, "{out}");
+    assert_eq!(out, "9\n");
+}

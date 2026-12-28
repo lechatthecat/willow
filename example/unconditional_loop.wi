@@ -1,0 +1,12 @@
+// An unconditional loop exits only through control flow in its body.
+fn main() {
+    let mut total = 0;
+    let mut n = 0;
+    loop {
+        n += 1;
+        if n % 2 == 0 { continue; }
+        total += n;
+        if n >= 5 { break; }
+    }
+    println(total); // 9
+}
