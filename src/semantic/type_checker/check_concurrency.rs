@@ -412,7 +412,11 @@ impl TypeChecker {
                 ErrorCode::E0350,
                 format!("`{lock}<T>` has no method `{}`", spelling),
             )
-            .with_label(Label::primary(call.span, "unknown lock method"));
+            .with_label(Label::primary(call.span, "unknown lock method"))
+            .with_help(builtin_member_help(
+                spelling,
+                &Type::Generic(lock.into(), vec![Type::Void]),
+            ));
             diagnostic = if matches!(B::from_name(lock), Some(B::Mutex | B::RwLock)) {
                 // The removed `get`/`set` are the likely reach, so name the
                 // replacement rather than an empty method list.
@@ -481,6 +485,7 @@ impl TypeChecker {
                     format!("`{atomic}` has no method `{}`", spelling),
                 )
                 .with_label(Label::primary(call.span, "unknown atomic method"))
+                .with_help(builtin_member_help(spelling, &Type::Named(atomic.into())))
                 .with_help("`AtomicI64`: load/store/add/sub/swap/compare_exchange; `AtomicBool`: load/store/swap/compare_exchange"),
             );
             return Type::Void;
@@ -611,7 +616,8 @@ impl TypeChecker {
                         ErrorCode::E0350,
                         format!("`{kind}` has no `{}` method", spelling),
                     )
-                    .with_label(Label::primary(call.span, "unknown method")),
+                    .with_label(Label::primary(call.span, "unknown method"))
+                    .with_help(builtin_member_help(spelling, &Type::Named(kind.into()))),
                 );
                 Type::Void
             }
@@ -623,7 +629,8 @@ impl TypeChecker {
                         ErrorCode::E0350,
                         format!("unknown `{kind}` method `{}`", spelling),
                     )
-                    .with_label(Label::primary(call.span, "unknown method")),
+                    .with_label(Label::primary(call.span, "unknown method"))
+                    .with_help(builtin_member_help(spelling, &Type::Named(kind.into()))),
                 );
                 Type::Void
             }

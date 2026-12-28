@@ -283,13 +283,6 @@ impl TypeChecker {
                     .iter()
                     .find(|method| method.name == spelling)
                 else {
-                    let methods = template
-                        .methods
-                        .iter()
-                        .filter(|method| method.public() && !method.is_static())
-                        .map(|method| method.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
                     let mut diagnostic = Diagnostic::new(
                         Severity::Error,
                         ErrorCode::E0350,
@@ -301,7 +294,17 @@ impl TypeChecker {
                     )
                     .with_missing_method(spelling)
                     .with_label(Label::primary(m.span, "unknown method"))
-                    .with_help(format!("available methods: {methods}"));
+                    .with_help(member_help(
+                        spelling,
+                        template
+                            .methods
+                            .iter()
+                            .take(256)
+                            .filter(|method| {
+                                method.public() && !method.is_static() && method.name != "init"
+                            })
+                            .map(|m| m.name.as_str()),
+                    ));
                     self.label_receiver_call_origin(&mut diagnostic, &m.object, obj_ty);
                     self.report_missing_method_with_args(diagnostic, &m.args);
                     return Self::error_type();
@@ -461,6 +464,7 @@ impl TypeChecker {
                             self.diagnostic_type_name(elem_ty)
                         ),
                     )
+                    .with_help(member_help(spelling, ["len", "is_empty"].into_iter()))
                     .with_missing_method(spelling)
                     .with_label(Label::primary(_m_span.to_owned(), "unknown method"))
                     .with_help("`FrozenArray` supports `.len()` and indexing `fa[i]`"),
@@ -621,6 +625,7 @@ impl TypeChecker {
                         self.diagnostic_type_name(val_ty)
                     ),
                 )
+                .with_help(builtin_member_help(spelling, obj_ty))
                 .with_missing_method(spelling)
                 .with_label(Label::primary(m.span, "unknown map method"));
                 if matches!(other, "set" | "put" | "add" | "update") {
@@ -723,7 +728,8 @@ impl TypeChecker {
                             self.diagnostic_type_name(val_ty)
                         ),
                     )
-                    .with_missing_method(spelling)
+                    .with_help(member_help(spelling, ["get", "get_or", "contains", "len", "is_empty"].into_iter()))
+                .with_missing_method(spelling)
                     .with_label(Label::primary(m.span, "unknown method"))
                     .with_help("`FrozenMap` supports `.get(k)`, `.get_or(k, default)`, `.contains(k)`, `.len()`, `.is_empty()`"),
                 );

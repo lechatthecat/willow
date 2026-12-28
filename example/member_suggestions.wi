@@ -1,0 +1,11 @@
+// Misspelled members report receiver-specific help. For example, changing
+// contains to contain below suggests contains; changing recv_opt to
+// recv_option suggests recv_opt.
+fn main() {
+    let text = "Willow";
+    println(text.contains("Will"));
+    let ch = Channel<i64>::new();
+    ch.send(7);
+    ch.close();
+    println(ch.recv_opt().unwrap());
+}

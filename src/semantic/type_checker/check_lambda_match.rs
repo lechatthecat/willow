@@ -1521,7 +1521,7 @@ impl TypeChecker {
                 format!("no variant `{variant}` in enum `{enum_name}`"),
                 span,
                 "unknown enum variant",
-            ),
+            ).with_help(member_help(variant, self.symbols.lookup_enum(&enum_name).into_iter().flat_map(|e| e.variants.iter().map(|v| v.name.as_str())))),
             None => Self::error_at(
                 ErrorCode::E0201,
                 format!(
@@ -1918,11 +1918,21 @@ impl TypeChecker {
     }
 
     fn push_unknown_variant_pattern(&mut self, enum_name: &str, variant: &str, span: Span) {
-        self.push_error(
-            ErrorCode::E0350,
-            format!("no variant `{}` in enum `{}`", variant, enum_name),
-            span,
-            "unknown enum variant",
+        let help = member_help(
+            variant,
+            self.symbols
+                .lookup_enum(enum_name)
+                .into_iter()
+                .flat_map(|e| e.variants.iter().map(|v| v.name.as_str())),
+        );
+        self.push(
+            Self::error_at(
+                ErrorCode::E0350,
+                format!("no variant `{variant}` in enum `{enum_name}`"),
+                span,
+                "unknown enum variant",
+            )
+            .with_help(help),
         );
     }
 

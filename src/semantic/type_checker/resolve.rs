@@ -11,7 +11,7 @@ use crate::qualified_name::QualifiedName;
 use crate::semantic::builtin_types::BuiltinTypeId as Builtin;
 use std::collections::{HashMap, HashSet};
 
-use crate::diagnostics::{Diagnostic, ErrorCode, FixSuggestion, Label, Severity, Span};
+use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::parser::ast::*;
 use crate::semantic::symbols::*;
 
@@ -304,7 +304,7 @@ impl TypeChecker {
                     format!("`Range<i64>` has no field `{field_name}`"),
                 )
                 .with_label(Label::primary(span, "unknown range field"))
-                .with_help("ranges expose `.start` and `.end`"),
+                .with_help(member_help(field_name, ["start", "end"].into_iter())),
             );
             return Type::Void;
         }
@@ -387,7 +387,13 @@ impl TypeChecker {
                             self.diagnostic_class_name(&class_name)
                         ),
                     )
-                    .with_label(Label::primary(span, "field not found")),
+                    .with_label(Label::primary(span, "field not found"))
+                    .with_help(member_help(
+                        field_name,
+                        self.member_names_in_hierarchy(&class_name, true, false)
+                            .iter()
+                            .map(String::as_str),
+                    )),
                 );
                 Type::Void
             }
@@ -595,6 +601,7 @@ impl TypeChecker {
                         self.diagnostic_type_name(obj_ty)
                     ),
                 )
+                .with_help(builtin_member_help(method_name, obj_ty))
                 .with_missing_method(method_name)
                 .with_label(Label::primary(span, "unknown method"));
                 if let Some(suggestion) =
@@ -667,6 +674,7 @@ impl TypeChecker {
                         self.diagnostic_type_name(obj_ty)
                     ),
                 )
+                .with_help(builtin_member_help(method_name, obj_ty))
                 .with_missing_method(method_name)
                 .with_label(Label::primary(span, "unknown method"));
                 let methods = match obj_ty {
@@ -771,19 +779,11 @@ impl TypeChecker {
                     return Self::error_type();
                 }
 
-                let method_names = self.method_names_in_hierarchy(&class_name);
-                if let Some(suggestion) = suggest_similar_name(method_name, method_names.iter()) {
-                    diagnostic = diagnostic
-                        .with_help(format!(
-                            "there is a method with a similar name: `{}`",
-                            suggestion
-                        ))
-                        .with_fix(FixSuggestion::new(
-                            span,
-                            suggestion,
-                            "replace with suggested method",
-                        ));
-                }
+                let method_names = self.member_names_in_hierarchy(&class_name, false, false);
+                diagnostic = diagnostic.with_help(member_help(
+                    method_name,
+                    method_names.iter().map(String::as_str),
+                ));
 
                 self.push(diagnostic);
                 Type::Void
@@ -930,7 +930,24 @@ impl TypeChecker {
                 span,
                 "method not declared by this interface",
             ));
-            if let Some(suggestion) = suggest_similar_name(method_name, iface.methods.keys()) {
+            diag = diag.with_help(member_help(
+                method_name,
+                iface
+                    .methods
+                    .iter()
+                    .take(256)
+                    .filter(|(_, m)| !m.is_static)
+                    .map(|(n, _)| n.as_str()),
+            ));
+            if let Some(suggestion) = suggest_similar_name(
+                method_name,
+                iface
+                    .methods
+                    .iter()
+                    .take(256)
+                    .filter(|(_, m)| !m.is_static)
+                    .map(|(n, _)| n),
+            ) {
                 diag = diag.with_help(format!("the interface declares a method `{suggestion}`"));
             } else {
                 diag = diag
@@ -1253,11 +1270,17 @@ impl TypeChecker {
             ..
         } = *call;
         let Some(variant) = enum_info.variants.iter().find(|v| v.name == method_name) else {
-            self.push_error(
-                ErrorCode::E0350,
-                format!("no variant `{}` in enum `{}`", method_name, class_name),
-                span,
-                "unknown enum variant",
+            self.push(
+                Self::error_at(
+                    ErrorCode::E0350,
+                    format!("no variant `{method_name}` in enum `{class_name}`"),
+                    span,
+                    "unknown enum variant",
+                )
+                .with_help(member_help(
+                    method_name,
+                    enum_info.variants.iter().map(|v| v.name.as_str()),
+                )),
             );
             return Type::Named(enum_info.name.clone());
         };
@@ -1325,18 +1348,17 @@ impl TypeChecker {
             ..
         } = *call;
         let Some(variant) = enum_info.variants.iter().find(|v| v.name == method_name) else {
-            // Unknown variant in generic enum
-            let valid: Vec<&str> = enum_info.variants.iter().map(|v| v.name.as_str()).collect();
-            self.push_error(
-                ErrorCode::E0350,
-                format!(
-                    "unknown variant `{}` in `{}`; expected one of: {}",
+            self.push(
+                Self::error_at(
+                    ErrorCode::E0350,
+                    format!("unknown variant `{method_name}` in `{class_name}`"),
+                    span,
+                    "unknown variant",
+                )
+                .with_help(member_help(
                     method_name,
-                    class_name,
-                    valid.join(", ")
-                ),
-                span,
-                "unknown variant",
+                    enum_info.variants.iter().map(|v| v.name.as_str()),
+                )),
             );
             return Type::Void;
         };
@@ -1819,17 +1841,23 @@ impl TypeChecker {
                 span,
                 "unknown module or class",
             );
+            let diagnostic = if let Some(kind) = Builtin::from_name(class_name) {
+                diagnostic.with_help(member_help(
+                    method_name,
+                    BuiltinConstructor::ALL
+                        .iter()
+                        .filter(|c| c.class() == kind)
+                        .map(|c| c.method()),
+                ))
+            } else {
+                diagnostic
+            };
             let diagnostic = self.with_std_function_hint(diagnostic, class_name, method_name);
             self.push(diagnostic);
             return Type::Void;
         }
         let Some((owner, mi)) = self.lookup_method_in_hierarchy(class_name, method_name) else {
-            let class = self
-                .symbols
-                .lookup_class(class_name)
-                .cloned()
-                .expect("static receiver class was checked above");
-            self.push_unknown_static_method(call, &class);
+            self.push_unknown_static_method(call);
             return Type::Void;
         };
         let generic = !mi.type_params.is_empty();
@@ -1951,7 +1979,7 @@ impl TypeChecker {
         self.push(diagnostic);
     }
 
-    fn push_unknown_static_method(&mut self, call: &StaticCall<'_>, class: &ClassInfo) {
+    fn push_unknown_static_method(&mut self, call: &StaticCall<'_>) {
         let StaticCall {
             class_name,
             method_name,
@@ -1969,18 +1997,12 @@ impl TypeChecker {
             "method not found",
         );
 
-        if let Some(suggestion) = suggest_similar_name(method_name, class.methods.keys()) {
-            diagnostic = diagnostic
-                .with_help(format!(
-                    "there is a method with a similar name: `{}`",
-                    suggestion
-                ))
-                .with_fix(FixSuggestion::new(
-                    span,
-                    suggestion,
-                    "replace with suggested method",
-                ));
-        }
+        diagnostic = diagnostic.with_help(member_help(
+            method_name,
+            self.member_names_in_hierarchy(class_name, false, true)
+                .iter()
+                .map(String::as_str),
+        ));
 
         self.push(diagnostic);
     }
@@ -2390,7 +2412,13 @@ impl TypeChecker {
                                 field
                             ),
                         )
-                        .with_label(Label::primary(span, "static property not found")),
+                        .with_label(Label::primary(span, "static property not found"))
+                        .with_help(member_help(
+                            field,
+                            self.member_names_in_hierarchy(&resolved, true, true)
+                                .iter()
+                                .map(String::as_str),
+                        )),
                     );
                 }
                 Type::Void

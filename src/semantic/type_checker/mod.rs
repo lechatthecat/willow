@@ -1572,7 +1572,12 @@ impl TypeChecker {
         None
     }
 
-    fn method_names_in_hierarchy(&self, class_name: &str) -> Vec<String> {
+    fn member_names_in_hierarchy(
+        &self,
+        class_name: &str,
+        fields: bool,
+        statics: bool,
+    ) -> Vec<String> {
         let mut names = Vec::new();
         let mut current = Some(class_name.to_string());
         let mut seen = HashSet::new();
@@ -1583,7 +1588,56 @@ impl TypeChecker {
             let Some(class) = self.symbols.lookup_class(&name) else {
                 break;
             };
-            names.extend(class.methods.keys().cloned());
+            let private_access = self.can_access_private_member(&name);
+            let protected_access = self.can_access_protected_member(&name);
+            // Error-only traversal: cap hierarchy depth and inspected entries,
+            // including inaccessible members, independently of emitted names.
+            if fields && statics {
+                names.extend(
+                    class
+                        .static_props
+                        .iter()
+                        .take(256)
+                        .filter(|(n, f)| {
+                            n.len() <= 128
+                                && (f.public || private_access || (f.protected && protected_access))
+                        })
+                        .take(256 - names.len())
+                        .map(|(n, _)| n.clone()),
+                );
+            } else if fields {
+                names.extend(
+                    class
+                        .fields
+                        .iter()
+                        .take(256)
+                        .filter(|(n, f)| {
+                            n.len() <= 128
+                                && (f.public || private_access || (f.protected && protected_access))
+                        })
+                        .take(256 - names.len())
+                        .map(|(n, _)| n.clone()),
+                );
+            } else {
+                names.extend(
+                    class
+                        .methods
+                        .iter()
+                        .take(256)
+                        .filter(|(n, m)| {
+                            n.len() <= 128
+                                // Constructors require `new`, unlike fields named `init`.
+                                && n.as_str() != "init"
+                                && m.is_static == statics
+                                && (m.public || private_access || (m.protected && protected_access))
+                        })
+                        .take(256 - names.len())
+                        .map(|(n, _)| n.clone()),
+                );
+            }
+            if names.len() >= 256 || seen.len() >= 64 {
+                break;
+            }
             current = class.base_class.clone();
         }
         names
@@ -3057,3 +3111,6 @@ pub(super) fn qualify_except(
             .unwrap_or_else(|| name.clone())
     })
 }
+
+#[cfg(test)]
+mod member_suggestion_tests;

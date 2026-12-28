@@ -336,15 +336,16 @@ fn map_setter_names_suggest_insert() {
     for method in ["set", "put", "add", "update"] {
         let helps = map_method_helps(method);
         assert_eq!(
-            helps[0],
+            helps[1],
             format!("use `.insert(k, v)` to set a value; there is no `.{method}`"),
             "{method}"
         );
-        assert!(helps[1].starts_with("maps support"), "{method}: {helps:?}");
+        assert!(helps[2].starts_with("maps support"), "{method}: {helps:?}");
     }
     let helps = map_method_helps("frob");
-    assert_eq!(helps.len(), 1, "{helps:?}");
-    assert!(helps[0].starts_with("maps support"), "{helps:?}");
+    assert_eq!(helps.len(), 2, "{helps:?}");
+    assert!(helps[0].starts_with("available members:"));
+    assert!(helps[1].starts_with("maps support"), "{helps:?}");
 }
 
 #[test]

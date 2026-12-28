@@ -2835,6 +2835,26 @@ impl TypeChecker {
                 .with_label(Label::primary(m.span, "unknown method on a type parameter"));
                 self.label_receiver_call_origin(&mut diagnostic, &m.object, obj_ty);
                 let diagnostic = self.explain_parameter_method(diagnostic, name, m.method.as_str());
+                let names = self
+                    .generics
+                    .parameter_bounds
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .take(64)
+                    .filter_map(|ty| match ty {
+                        Type::Named(n) | Type::Generic(n, _) => self.symbols.lookup_interface(n),
+                        _ => None,
+                    })
+                    .flat_map(|iface| {
+                        iface
+                            .methods
+                            .iter()
+                            .take(256)
+                            .filter(|(_, m)| !m.is_static)
+                            .map(|(n, _)| n.as_str())
+                    });
+                let diagnostic = diagnostic.with_help(member_help(m.method.as_str(), names));
                 self.push(diagnostic);
             }
             for arg in &m.args {

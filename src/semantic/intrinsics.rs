@@ -1144,6 +1144,15 @@ macro_rules! method_names {
         #[derive(Clone, Copy, PartialEq, Eq)]
         pub(crate) enum MethodName { Adt(AdtMethod), $($other,)+ Parse(ScalarTarget), CheckedConvert(ScalarTarget), WrappingConvert(ScalarTarget), Convert(ScalarTarget), Unknown }
         impl MethodName {
+            pub(crate) const SUGGESTION_NAMES: &'static [&'static str] = &[
+                $($spelling,)+ $($name $(:: $part)*,)+
+                "parse_int", "parse_f64",
+                "parse_i8", "parse_i16", "parse_i32", "parse_i64", "parse_u8", "parse_u16", "parse_u32", "parse_u64", "parse_char",
+                "to_i8", "to_i16", "to_i32", "to_i64", "to_u8", "to_u16", "to_u32", "to_u64", "to_char",
+                "checked_to_i8", "checked_to_i16", "checked_to_i32", "checked_to_i64", "checked_to_u8", "checked_to_u16", "checked_to_u32", "checked_to_u64", "checked_to_char",
+                "wrapping_to_i8", "wrapping_to_i16", "wrapping_to_i32", "wrapping_to_i64", "wrapping_to_u8", "wrapping_to_u16", "wrapping_to_u32", "wrapping_to_u64", "wrapping_to_char",
+
+            ];
             pub(crate) fn fixed_spelling(self) -> Option<&'static str> {
                 match self {
                     Self::Adt(method) => Some(method.name()),

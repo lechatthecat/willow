@@ -24,7 +24,6 @@ macro_rules! constructors {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(crate) enum BuiltinConstructor { $($id,)+ }
         impl BuiltinConstructor {
-            #[cfg(test)]
             pub(crate) const ALL: &[Self] = &[$(Self::$id,)+];
             pub(crate) fn lookup(class: Option<B>, method: &str) -> Option<Self> {
                 match (class?, method) {
@@ -35,7 +34,6 @@ macro_rules! constructors {
             pub(crate) const fn class(self) -> B {
                 match self { $(Self::$id => B::$class,)+ }
             }
-            #[cfg(test)]
             pub(crate) const fn method(self) -> &'static str {
                 match self { $(Self::$id => $method,)+ }
             }
