@@ -288,7 +288,7 @@ fn ordinary_nonretaining_calls_are_uses_not_loans_or_escapes() {
     // `one(x)` runs in the current task and its body retains nothing.
     // The value is free again when the call returns. Borrowed and escaped
     // values need no cross-task loan proof for an ordinary call.
-    let extra = "class Bin { pub a: Array<i64>; pub fn bump(self) { self.a[0] = 2; } } fn one(a: Array<i64>) {} fn fwd(a: Array<i64>) { one(a); one(a); } fn sone(a: Array<i64>) { let retained = || a[0]; } fn plain() -> Array<i64> { return [1]; }";
+    let extra = "class Bin { pub a: Array<i64>; pub fn bump(&mut self) { self.a[0] = 2; } } fn one(a: Array<i64>) {} fn fwd(a: Array<i64>) { one(a); one(a); } fn sone(a: Array<i64>) { let retained = || a[0]; } fn plain() -> Array<i64> { return [1]; }";
     for body in [
         "let a = [1]; one(a); println(a[0]); one(a);",
         "let a = [1]; one(a); let m = Mutex::new(a);",
@@ -505,13 +505,14 @@ fn task_loans_generic_class_and_nested_collections() {
 
 #[test]
 fn ownership_reassignment_versions_and_guards() {
-    let extra = "fn change(b:Box){b.n=7;}";
+    // Mutating method receivers establish exclusive task loans.
+    let extra = "";
     for body in [
-        "let mut a=new Box(1);let b=a;a=new Box(2);let x=spawn change(a);let y=spawn change(b);x.join();y.join();",
-        "let a=new Box(1);let mut b=a;b=new Box(2);let x=spawn change(a);let y=spawn change(b);x.join();y.join();",
-        "let mut a=new Box(1);let b=new Box(2);a=b;a=new Box(3);let x=spawn change(a);let y=spawn change(b);x.join();y.join();",
-        "let mut a=new Box(1);let x=spawn change(a);a=new Box(2);let y=spawn change(a);x.join();y.join();",
-        "let mut a=new Box(1);let f=||a.n;a=new Box(2);let x=spawn change(a);x.join();",
+        "let mut a=new Box(1);let b=a;a=new Box(2);let x=spawn a.set(7);let y=spawn b.set(7);x.join();y.join();",
+        "let a=new Box(1);let mut b=a;b=new Box(2);let x=spawn a.set(7);let y=spawn b.set(7);x.join();y.join();",
+        "let mut a=new Box(1);let b=new Box(2);a=b;a=new Box(3);let x=spawn a.set(7);let y=spawn b.set(7);x.join();y.join();",
+        "let mut a=new Box(1);let x=spawn a.set(7);a=new Box(2);let y=spawn a.set(7);x.join();y.join();",
+        "let mut a=new Box(1);let f=||a.n;a=new Box(2);let x=spawn a.set(7);x.join();",
     ] {
         assert!(
             check(body, extra).is_empty(),
@@ -520,12 +521,12 @@ fn ownership_reassignment_versions_and_guards() {
         );
     }
     for body in [
-        "let mut a=new Box(1);let b=new Box(2);a=b;let x=spawn change(a);let y=spawn change(b);x.join();y.join();",
-        "let mut a=new Box(1);let b=new Box(2);if true{a=b;}let x=spawn change(a);let y=spawn change(b);x.join();y.join();",
-        "let mut a=new Box(1);let f=||{a=new Box(2);};a=new Box(3);let x=spawn change(a);x.join();",
-        "let mut a=new Box(1);let b=new Box(2);let m=Mutex::new(b);a=b;let x=spawn change(a);x.join();",
-        "let mut a=new Box(1);let m=Mutex::new(new Box(2));lock m as b{a=b;}let x=spawn change(a);x.join();",
-        "let mut a=new Box(1);let m=Mutex::new(new Box(2));lock m as b{a=b;a=new Box(3);}let x=spawn change(a);x.join();",
+        "let mut a=new Box(1);let b=new Box(2);a=b;let x=spawn a.set(7);let y=spawn b.set(7);x.join();y.join();",
+        "let mut a=new Box(1);let b=new Box(2);if true{a=b;}let x=spawn a.set(7);let y=spawn b.set(7);x.join();y.join();",
+        "let mut a=new Box(1);let f=||{a=new Box(2);};a=new Box(3);let x=spawn a.set(7);x.join();",
+        "let mut a=new Box(1);let b=new Box(2);let m=Mutex::new(b);a=b;let x=spawn a.set(7);x.join();",
+        "let mut a=new Box(1);let m=Mutex::new(new Box(2));lock m as b{a=b;}let x=spawn a.set(7);x.join();",
+        "let mut a=new Box(1);let m=Mutex::new(new Box(2));lock m as b{a=b;a=new Box(3);}let x=spawn a.set(7);x.join();",
     ] {
         assert!(!check(body, extra).is_empty(), "{body}");
     }
@@ -533,7 +534,7 @@ fn ownership_reassignment_versions_and_guards() {
 
 #[test]
 fn ownership_reference_replacement_versions_and_guards() {
-    let extra = "class Holder{pub item:Box;pub fn replace(self,x:&mut Box){x=self.item;}} fn replace(x:&mut Box,y:Box)->i64{x=y;return 0;} fn early(x:Box,n:i64){x.n=8;} fn late(n:i64,x:Box){x.n=8;} fn change(x:Box){x.n=7;}";
+    let extra = "class Holder{pub item:Box;pub fn replace(self,x:&mut Box){x=self.item;}} fn replace(x:&mut Box,y:Box)->i64{x=y;return 0;} fn early(x:Box,n:i64){let observed=x.n;} fn late(n:i64,x:Box){let observed=x.n;} fn change(x:Box){let observed=x.n;}";
     for body in [
         "let mut a=new Box(1);let b=new Box(2);let t=spawn early(a,replace(&mut a,b));let u=spawn change(b);t.join();u.join();",
         "let mut a=new Box(1);let b=new Box(2);let old=a;let t=spawn early(old,replace(&mut a,b));let u=spawn change(b);t.join();u.join();",
@@ -569,13 +570,13 @@ fn ownership_reference_replacement_versions_and_guards() {
 
 #[test]
 fn ownership_reference_replacement_witness_tracks_live_loan() {
-    let source = "class Cell{pub value:i64;} fn replace(x:&mut Cell,y:Cell){x=y;} fn put(c:Cell){c.value=7;} fn main(){let mut a=new Cell(1);let b=new Cell(2);let c=new Cell(3);replace(&mut a,b);let first=spawn put(c);let second=spawn put(b);first.join();println(a.value);second.join();}";
+    let source = "class Cell{pub value:i64;pub fn put(&mut self){self.value=7;}} fn replace(x:&mut Cell,y:Cell){x=y;} fn main(){let mut a=new Cell(1);let b=new Cell(2);let c=new Cell(3);replace(&mut a,b);let first=spawn c.put();let second=spawn b.put();first.join();println(a.value);second.join();}";
     let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
     assert!(errors.is_empty(), "{errors:?}");
     let mut checker = TypeChecker::new();
     checker.set_enforce_send_sync(true);
     checker.check_program(&program);
-    let expected = source.find("spawn put(b)").unwrap() + "spawn put(".len();
+    let expected = source.find("spawn b.put()").unwrap() + "spawn ".len();
     let errors: Vec<_> = checker
         .errors
         .iter()
@@ -602,7 +603,7 @@ fn ownership_reference_replacement_operation_counts() {
         }
         let errors = check(
             &body,
-            "fn replace(x:&mut Box,y:Box)->i64{x=y;return 0;} fn early(x:Box,n:i64){x.n=8;} fn change(x:Box){x.n=7;}",
+            "fn replace(x:&mut Box,y:Box)->i64{x=y;return 0;} fn early(x:Box,n:i64){let observed=x.n;} fn change(x:Box){let observed=x.n;}",
         );
         assert!(errors.is_empty(), "{errors:?}");
         let (events, nodes, steps) = COUNTS.with(std::cell::Cell::get);
@@ -623,11 +624,13 @@ fn ownership_constructor_contents_work_scales() {
             .map(|i| format!("self.field{i}=s.n;"))
             .collect::<String>();
         let extra = format!(
-            "class Cell{{{fields}pub init(self,s:Box){{{stores}s.set(2);}}}} fn put(c:Cell){{c.field0=7;}}"
+            "class Cell{{{fields}pub init(self,s:&mut Box){{{stores}s.set(2);}}}} fn put(c:Cell){{let observed=c.field0;}}"
         );
-        let mut body = String::from("let s=new Box(1);");
+        let mut body = String::from("let mut s=new Box(1);");
         for i in 0..n {
-            body.push_str(&format!("let c{i}=new Cell(s);let t{i}=spawn put(c{i});"));
+            body.push_str(&format!(
+                "let c{i}=new Cell(&mut s);let t{i}=spawn put(c{i});"
+            ));
         }
         for i in 0..n {
             body.push_str(&format!("t{i}.join();"));
@@ -656,7 +659,7 @@ fn ownership_reassignment_operation_counts() {
                 "let old{i}=a;a=new Box(0);let t{i}=spawn change(old{i});t{i}.join();"
             ));
         }
-        assert!(check(&body, "fn change(b:Box){b.n=7;}").is_empty());
+        assert!(check(&body, "fn change(b:Box){let observed=b.n;}").is_empty());
         let (events, nodes, steps) = COUNTS.with(|counts| counts.get());
         assert!(events <= 70 * n + 32, "{events}");
         assert!(nodes <= 12 * n + 8, "{nodes}");
@@ -1035,7 +1038,7 @@ fn ownership_transfer_pattern_and_operand_order() {
     for (body, extra) in [
         (
             "let b = new C(0); b.touch(Mutex::new(b));",
-            "class C { pub n: i64; pub fn touch(self, m: Mutex<C>) { self.n = 1; } }",
+            "class C { pub n: i64; pub fn touch(&mut self, m: Mutex<C>) { self.n = 1; } }",
         ),
         (
             "let m = Mutex::new(Option::Some(new Box(0))); let mut out = new Box(1); lock m as opt { match opt { Option::Some(b) => { out = b; }, Option::None => {} } }",
@@ -1128,7 +1131,8 @@ fn ownership_transfer_callback_escape_counts() {
         eprintln!("ownership callbacks n={size}: events={events} nodes={nodes} root_steps={steps}");
         assert!(events <= 20 * size + 40, "{events}");
         assert!(nodes <= 3 * size + 8, "{nodes}");
-        assert!(steps <= 6 * size + 16, "{steps}");
+        // Component retention adds a constant number of root queries per callback.
+        assert!(steps <= 8 * size + 16, "{steps}");
     }
 }
 

@@ -1338,8 +1338,12 @@ impl<'a> ReceiverResolver<'a, '_> {
                 }
                 Receiver::Literal(_) => break true,
                 Receiver::Variant(Type::Named(owner) | Type::Generic(owner, _), method, ..) => {
-                    break self.decls.collection(self.file, owner).is_some()
-                        && matches!(method.as_str(), "new" | "with_capacity" | "with_len");
+                    break self
+                        .decls
+                        .collection(self.file, owner)
+                        .is_some_and(|owner| {
+                            crate::stdlib_schema::collection_allocation(owner, method).is_some()
+                        });
                 }
                 _ => break false,
             }
@@ -2616,8 +2620,9 @@ impl CallGraph<'_> {
             } else if let Some((owner, method)) = name.rsplit_once("::") {
                 if decls.channel_constructor(resolver.file, owner, method)
                     || decls.lock_constructor(resolver.file, owner, method)
-                    || decls.collection(resolver.file, owner).is_some()
-                        && matches!(method, "new" | "with_len" | "with_capacity")
+                    || decls.collection(resolver.file, owner).is_some_and(|owner| {
+                        crate::stdlib_schema::collection_allocation(owner, method).is_some()
+                    })
                     || decls.enum_names.lookup(resolver.file, owner).is_some()
                     || matches!(
                         (owner, method),

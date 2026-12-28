@@ -1406,7 +1406,8 @@ impl TypeChecker {
         // Source Array constructors dispatch to a specialized
         // provider class. Match its recorded target identity,
         // rather than accepting every method returning Array.
-        let array_constructor = crate::stdlib_schema::is_empty_array_constructor(&call.method)
+        let array_constructor = crate::stdlib_schema::collection_allocation("Array", &call.method)
+            .is_some()
             && self
                 .expr_types
                 .get(&expr.id())
@@ -1605,12 +1606,22 @@ impl TypeChecker {
                 state.graph.escape_via(&call.object, callee);
             }
         }
-        for arg in &call.args {
+        let stored_argument = match self.builtin_calls.storage_flow(&call.id) {
+            Some(crate::semantic::intrinsics::StorageFlow::StoreArgument(index)) => Some(index),
+            _ => None,
+        };
+        for (index, arg) in call.args.iter().enumerate() {
             if send {
                 state.graph.transfer(&arg.expr);
             } else {
                 state.graph.alias(result, &arg.expr);
-                state.graph.escape_via(&arg.expr, callee);
+                // A resolved storage operation retains this argument only in
+                // its receiver. Joining their components propagates escapes
+                // from borrowed/external receivers without inventing an escape
+                // when both the receiver and inserted value are local.
+                if stored_argument != Some(index) {
+                    state.graph.escape_via(&arg.expr, callee);
+                }
                 // Collection insertion retains its argument even when
                 // the return type is scalar or Void.
                 let receiver = state.graph.values.get(&call.object.id()).copied();

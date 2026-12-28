@@ -308,10 +308,14 @@ impl Payloads {
             self.nodes[id] = Node::Site(false, Vec::new());
             return;
         }
-        let kind = match (decls.collection(file, owner), method) {
-            (Some("Array"), "new") => Initializer::Array,
-            (Some("Array"), "with_len") => Initializer::Repeat,
-            (Some("Map"), "new") => Initializer::Map,
+        use crate::stdlib_schema::{CollectionAllocation, collection_allocation};
+        let kind = match decls
+            .collection(file, owner)
+            .and_then(|owner| collection_allocation(owner, method))
+        {
+            Some(CollectionAllocation::EmptyArray) => Initializer::Array,
+            Some(CollectionAllocation::RepeatedArray) => Initializer::Repeat,
+            Some(CollectionAllocation::EmptyMap) => Initializer::Map,
             _ => {
                 self.nodes[id] = Node::Unknown;
                 self.opaque = true;

@@ -1,0 +1,8 @@
+import std::collections::Array;
+
+@sending fn make() -> Array<i64> {
+    let b: Array<i64> = Array::with_len(4, 7);
+    b
+}
+
+fn main() { println(make().len()); }

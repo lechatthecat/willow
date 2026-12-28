@@ -847,6 +847,25 @@ mod recursive_schema_tests {
     }
 }
 
+/// Allocation shape of the resolved collection API. Callers must establish
+/// bundled owner identity before using this spelling-only classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CollectionAllocation {
+    EmptyArray,
+    RepeatedArray,
+    EmptyMap,
+}
+
+pub(crate) fn collection_allocation(owner: &str, method: &str) -> Option<CollectionAllocation> {
+    use CollectionAllocation::*;
+    match (owner, method) {
+        ("Array", "new") => Some(EmptyArray),
+        ("Array", "with_len") => Some(RepeatedArray),
+        ("Map", "new") => Some(EmptyMap),
+        _ => None,
+    }
+}
+
 /// The source-backed empty constructor is the only Array call whose omitted
 /// element type can be supplied by the surrounding expression.
 pub(crate) fn is_empty_array_constructor(method: &str) -> bool {
