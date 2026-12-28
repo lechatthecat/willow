@@ -18,7 +18,7 @@ fn check(before: &str, after: &str, symbol: &str, callers: &[&str], recursive: b
     if recursive {
         assert_eq!(line.matches(&format!("{display} (recursive)")).count(), 1);
     }
-    assert!(!r.human(false).contains("Impacted callers:"));
+    assert!(r.human(false).contains("Impacted callers:"));
     let distinct: BTreeSet<_> = r.changes.iter().flat_map(|c| &c.impacted_callers).collect();
     assert_eq!(r.summary.impacted_callers, Some(distinct.len()));
 }

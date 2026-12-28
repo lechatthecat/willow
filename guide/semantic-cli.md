@@ -169,6 +169,26 @@ v4 JSON report, including bindings, digests, proof/comparison evidence and neste
 effect reports. `--format json` emits the full compact v4 JSON report. These
 presentation choices do not change verification policy or exit codes.
 
+Body edits are reported as `body changed` and `Result change: not checked`,
+including functions annotated `@verified`. Verification checks the new program's
+contracts; it does not determine whether old and new computation results agree
+or whether a computed result is correct. Comparison of results for `@verified`
+functions is planned separately. Whitespace and comments do not count as edits.
+In v3 changes (and v4 effect changes), additive `body_changed` and, when true,
+`result_change: "not checked"` fields expose this evidence. Consumers must not
+interpret a nonempty `changes` list as a violation: use status and violation
+counts. Body-only changes do not trigger `--fail-on effect-growth`.
+Short text lists at most eight impacted callers per body edit; `--explain` and
+JSON include all callers. Output grows with the number of changed declarations.
+Constants and constant static arrays use declaration-signature change reporting.
+Other static initializer expressions are not covered by function body fingerprints;
+reports explicitly list this limitation in `summary.unchecked` (v4: the semantic
+summary) and text.
+Instance fields are initialized in constructor bodies. Default parameter values
+are not supported syntax. This is token-level reporting, not an equivalence
+proof: even an equivalent rewrite or an identifier rename can change a body.
+See `example/verify_edit_body.wi` for a runnable example.
+
 ### Options
 
 | Option | Meaning |

@@ -1,0 +1,8 @@
+// Change score's final literal to 2, then compare with a committed baseline.
+fn score(x: i64) -> i64 { x * x + 1 }
+fn total(n: i64) -> i64 {
+    let mut sum = 0;
+    for i in 0..n { sum = sum + score(i); }
+    sum
+}
+fn main() { println(total(10)); }

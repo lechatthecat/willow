@@ -2166,6 +2166,19 @@ fn delta_snapshot(
     state.elide_unchanged_reference_types(&mut patch);
     let removed_symbols = state.removed_symbols(&patch, &changed_ids, &removed_ids);
     state.merge_effect_only_projections(frontend, &mut patch, &changed_ids);
+    // A projected owner may have no source body (for example a forwarding
+    // selector), but its judged contract summary still depends on callees.
+    // Never replace authoritative evidence with the ABI-only graph bound.
+    // Missing evidence requires the existing full-capture recovery path.
+    if patch.functions.iter().any(|function| {
+        state.records.get(&function.id).is_some_and(|record| {
+            record.semantic.judged.contains_key(&function.id)
+                && !patch.semantic.judged.contains_key(&function.id)
+        })
+    }) {
+        return Ok(SnapshotOutcome::Retry(SnapshotRetry::FullCapture));
+    }
+
     let body_locations = body_locations(&patch);
     let (_, records) = split(&patch);
     state.remove_records(&removed_functions);

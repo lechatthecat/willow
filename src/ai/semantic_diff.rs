@@ -144,6 +144,10 @@ struct CauseLeaf {
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct SymbolChange {
+    /// Token-level source body edit, not evidence of changed results.
+    pub body_changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_change: Option<&'static str>,
     pub cause: Vec<Cause>,
     pub contract: Option<ContractDifference>,
     pub effects: Option<EffectDifference>,
@@ -163,10 +167,63 @@ pub struct SymbolChange {
     pub symbol: String,
     pub targets: Option<TargetDifference>,
 }
+impl SymbolChange {
+    fn ambiguous(stem: String) -> Self {
+        Self {
+            body_changed: false,
+            result_change: None,
+            symbol: stem,
+            matching: MatchKind::Ambiguous,
+            effects: None,
+            cause: vec![],
+            impacted_callers: vec![],
+            recursive: false,
+            forwarding: false,
+            contract: None,
+            public_api: PublicApiChange::Unknown,
+            targets: None,
+            renamed_to: None,
+            signature: None,
+        }
+    }
+    fn human_body(&self, text: &mut String, display_names: &DisplayNames, explain: bool) {
+        if self.body_changed {
+            text.push_str("  body changed\n  Result change: not checked\n");
+            if self
+                .effects
+                .as_ref()
+                .is_some_and(|e| e.added.is_empty() && e.removed.is_empty())
+            {
+                text.push_str("  Effects: unchanged\n");
+            }
+            if !explain {
+                let callers = self
+                    .impacted_callers
+                    .iter()
+                    .take(8)
+                    .map(|name| matching::human_name(name, display_names))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                text.push_str(&format!(
+                    "  Impacted callers: {}{}\n",
+                    if callers.is_empty() { "none" } else { &callers },
+                    if self.impacted_callers.len() > 8 {
+                        format!(" (+{}; --explain for all)", self.impacted_callers.len() - 8)
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+        }
+    }
+}
+
 type AssumptionEvidence = BTreeMap<String, BTreeMap<String, super::super::assumptions::Assumption>>;
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct ReportSummary {
+    /// Source expressions not represented by callable body fingerprints.
+    pub unchecked: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assumptions: Option<Sides<AssumptionEvidence>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -312,6 +369,9 @@ impl SemanticDiff {
             if text.is_empty() { "none".into() } else { text }
         }
         let mut text = format!("Semantic verification: {}\n", self.status);
+        for scope in &self.summary.unchecked {
+            text.push_str(&format!("Not checked: {scope}\n"));
+        }
         if explain {
             self.human_evidence(&mut text);
         } else if let Some(functions) = &self.summary.assumptions {
@@ -338,6 +398,7 @@ impl SemanticDiff {
                 },
                 change.matching
             ));
+            change.human_body(&mut text, &self.display_names, explain);
             if let Some(Some(target)) = &change.renamed_to {
                 text.push_str(&format!(
                     "  Renamed to: {}\n",
@@ -1286,20 +1347,7 @@ fn compare_keys(
     let mut uncertainty = Vec::new();
     for stem in before.ambiguous.clone().union(after.ambiguous.clone()) {
         uncertainty.push(format!("ambiguous symbol: {stem}"));
-        changes.push(SymbolChange {
-            symbol: stem,
-            matching: MatchKind::Ambiguous,
-            effects: None,
-            cause: vec![],
-            impacted_callers: vec![],
-            recursive: false,
-            forwarding: false,
-            contract: None,
-            public_api: PublicApiChange::Unknown,
-            targets: None,
-            renamed_to: None,
-            signature: None,
-        });
+        changes.push(SymbolChange::ambiguous(stem));
     }
     for key in before
         .causes
@@ -1345,12 +1393,14 @@ fn compare_keys(
             || av != 0
             || bv != 0;
         let raw_targets_changed = a.map(|f| &f.callees) != b.map(|f| &f.callees);
+        let body_changed = a.map(|f| &f.body) != b.map(|f| &f.body)
+            && a.into_iter().chain(b).any(|f| !f.body.is_empty());
         // Body-only edits still carry proof evidence. Visiting an identical
         // owner during matching or a full comparison must not add evidence.
         if base_key != new_key
             || summary_changed
             || raw_targets_changed
-            || a.map(|f| &f.body) != b.map(|f| &f.body)
+            || body_changed
             || base_key.and_then(|key| before.panic_evidence.get(key))
                 != new_key.and_then(|key| after.panic_evidence.get(key))
         {
@@ -1368,7 +1418,7 @@ fn compare_keys(
         } else {
             a.map(|f| matching::targets(&f.callees, &renames)).as_ref() != targets_b
         };
-        if !summary_changed && !targets_changed && !renamed {
+        if !summary_changed && !targets_changed && !renamed && !body_changed {
             continue;
         }
         let matching = if renamed {
@@ -1398,6 +1448,8 @@ fn compare_keys(
             _ => PublicApiChange::Unchanged,
         };
         changes.push(SymbolChange {
+            body_changed,
+            result_change: body_changed.then_some("not checked"),
             symbol: key.clone(),
             matching,
             renamed_to: Some(
@@ -1449,6 +1501,7 @@ fn compare_keys(
         target: None,
         changes,
         summary: ReportSummary {
+            unchecked: vec!["static field initializer expressions".into()],
             contract_violations: Some(violations),
             policy_violations: Some(if fail_on_growth { growth } else { 0 }),
             effect_growth: Some(growth),

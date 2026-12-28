@@ -142,6 +142,20 @@ impl Report {
             self.summary.contract_violations(),
             self.summary.policy_violations()
         );
+        for scope in &self.summary.semantic.unchecked {
+            text.push_str(&format!("Not checked: {scope}\n"));
+        }
+        if let Some(effects) = &self.summary.effects {
+            for change in &effects.changes {
+                if change.body_changed {
+                    text.push_str(&format!(
+                        "{}:\n",
+                        matching::human_name(&change.symbol, &self.display_names)
+                    ));
+                    change.human_body(&mut text, &self.display_names, false);
+                }
+            }
+        }
         if let Some(approval) = &self.summary.approval {
             text.push_str(&format!(
                 "Approval: {}; specification provenance: {}\n",
