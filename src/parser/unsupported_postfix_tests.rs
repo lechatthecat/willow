@@ -1,10 +1,11 @@
+thread_local! { pub(super) static HELP_TOKEN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 use super::*;
 use crate::lexer::Lexer;
 use crate::parser::ast::ExprKind;
 
 fn errors(source: &str) -> Vec<Diagnostic> {
     let tokens = Lexer::new(source).tokenize().unwrap();
-    Parser::new(tokens).parse().1
+    Parser::with_source(tokens, source).parse().1
 }
 
 #[test]
@@ -32,7 +33,7 @@ fn unsupported_postfix_call_perspectives() {
             diagnostic
                 .helps
                 .iter()
-                .any(|s| s.contains("result of `pick`"))
+                .any(|s| s.contains("illustrative example"))
         );
         let span = diagnostic.labels[0].span;
         assert_eq!(&source[span.start as usize..span.end as usize], "(");
@@ -198,9 +199,9 @@ fn call_result_help_and_nested_recovery() {
         ] {
             let source = format!("fn broken() {{ {statement} }} pub fn following() {{}}");
             let (program, diagnostics) =
-                Parser::new(Lexer::new(&source).tokenize().unwrap()).parse();
+                Parser::with_source(Lexer::new(&source).tokenize().unwrap(), &source).parse();
             assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
-            assert!(diagnostics[0].helps[0].contains("`choose`"));
+            assert!(diagnostics[0].helps[0].contains("choose("));
             assert!(!diagnostics[0].helps[0].contains("pick"));
             assert!(program.items.iter().any(
                 |item| matches!(item, Item::Function(f) if f.name == "following" && f.public())
@@ -545,6 +546,116 @@ fn spawn_computed_callable_keeps_parent_evaluation_and_marks_only_call() {
                 );
             }
             other => panic!("unexpected callee selection: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn call_result_help_preserves_source_and_recovery() {
+    for (call, args) in [
+        ("mk(3)", "(4)"),
+        ("different(17)", "(29)"),
+        ("mk()", "()"),
+        ("(mk(3))", "(4)"),
+        ("((mk(3)))", "(4)"),
+        ("obj.mk(3)", "(4)"),
+        ("Factory::mk(3)", "(4)"),
+        ("obj.child.mk(3)", "(4)"),
+        ("mk(one(3), two(4))", "(five(6), 7)"),
+        ("mk(3,)", "(4,)"),
+        ("mk([1, 2])", "([3, 4])"),
+        ("mk(0xff)", "(0b11)"),
+        ("mk(1_000)", "(2_000)"),
+        ("mk(1.25)", "(2.5)"),
+        ("mk(\"日本\")", "(\"é)\")"),
+        ("mk(/* first */ 3)", "(/* second */ 4)"),
+        ("mk(3)", "(// comment\n4)"),
+        ("mk<i64>(3)", "(4)"),
+        ("mk(3)", "(|x: i64| { return x; })"),
+        ("mk(3)", "(yes ? one(4) : two(5))"),
+    ] {
+        let source = format!(
+            "fn main() {{ before(); let f = 1; let result = {call} {args}; after(); }} fn later() {{}}"
+        );
+        let (program, diagnostics) =
+            Parser::with_source(Lexer::new(&source).tokenize().unwrap(), &source).parse();
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        let d = &diagnostics[0];
+        assert!(!d.helps.is_empty(), "{source}: {d:?}");
+        assert!(
+            d.helps[0].contains(&format!("`let f = {call}; f{args}`")),
+            "{source}: {d:?}"
+        );
+        assert!(d.helps[0].contains("illustrative example"));
+        assert!(d.helps[0].contains("fresh local name"));
+        assert!(d.fix_suggestions.is_empty());
+        assert_eq!(
+            d.labels[0].span.start,
+            source.find(&format!(" {args};")).unwrap() + 1
+        );
+        assert_eq!(program.items.len(), 2);
+        let Item::Function(main) = &program.items[0] else {
+            panic!()
+        };
+        assert_eq!(main.body.stmts.len(), 3, "{source}: {:?}", main.body.stmts);
+    }
+}
+
+#[test]
+fn call_result_help_is_explanatory_in_expression_contexts() {
+    for body in [
+        "return mk(3)(4);",
+        "let x = mk(3)(4);",
+        "outer(mk(3)(4));",
+        "let x = [mk(3)(4)];",
+        "let x = 1 + mk(3)(4);",
+        "let x = true ? mk(3)(4) : 0;",
+        "mk(3)(4)(5);",
+    ] {
+        let ds = errors(&format!("fn main() {{ {body} }}"));
+        assert!(ds[0].helps[0].contains("`let f = mk(3); f(4)`"));
+        assert!(ds[0].helps[0].contains("adapt the surrounding expression"));
+        assert!(ds[0].fix_suggestions.is_empty());
+    }
+    for source in [
+        "fn main() { mk(3)(4; after(); }",
+        "fn main() { mk(3)(",
+        "fn main() { mk(3)(4 } fn later() {}",
+    ] {
+        let ds = errors(source);
+        assert_eq!(
+            ds[0].helps[0],
+            "store the returned function in a local variable first, then call that variable"
+        );
+    }
+    let ds = Parser::new(Lexer::new("fn main() { mk(3)(4); }").tokenize().unwrap())
+        .parse()
+        .1;
+    assert!(!ds[0].helps[0].contains("illustrative"));
+}
+
+#[test]
+fn call_result_help_scaling() {
+    for shape in ["depth", "fanout", "statements", "valid"] {
+        for n in [16, 32, 64, 128] {
+            let body = match shape {
+                "depth" => format!("mk(3)({}4{});", "(".repeat(n), ")".repeat(n)),
+                "fanout" => format!("mk(3)({}4);", "4,".repeat(n)),
+                "statements" => "mk(3)(4);".repeat(n),
+                _ => "let f = mk(3); f(4);".repeat(n),
+            };
+            HELP_TOKEN_READS.with(|v| v.set(0));
+            let ds = errors(&format!("fn main() {{ {body} }}"));
+            let visits = HELP_TOKEN_READS.with(|v| v.get());
+            let expected = match shape {
+                "depth" | "fanout" => 2 * n + 3,
+                "statements" => 3 * n,
+                _ => 0,
+            };
+            assert_eq!(visits, expected);
+            let bytes: usize = ds.iter().flat_map(|d| &d.helps).map(String::len).sum();
+            assert!(bytes <= 300 * n);
+            eprintln!("call help {shape} n={n} visits={visits} help_bytes={bytes}");
         }
     }
 }

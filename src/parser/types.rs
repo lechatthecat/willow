@@ -4,7 +4,7 @@ use crate::diagnostics::{Diagnostic, ErrorCode};
 use crate::lexer::token::TokenKind;
 
 #[willow_continuations::parser]
-impl Parser {
+impl Parser<'_> {
     pub(super) fn parse_type(&mut self) -> Result<Type, Diagnostic> {
         enum Frame {
             Generic(String, Vec<Type>),

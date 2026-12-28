@@ -14,7 +14,7 @@ enum TaskPrefix {
 }
 
 #[willow_continuations::parser]
-impl Parser {
+impl Parser<'_> {
     pub(super) fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
         // Keep this wrapper direct: an extra continuation per expression would
         // allocate two more boxes for every ordinary expression.
@@ -903,24 +903,9 @@ impl Parser {
                     }
                 )
             {
-                let callee = match &lhs {
-                    Expr {
-                        kind: ExprKind::Call { data: call },
-                        ..
-                    } => call.callee.as_str(),
-                    Expr {
-                        kind: ExprKind::MethodCall { data: call },
-                        ..
-                    } => call.method.as_str(),
-                    Expr {
-                        kind: ExprKind::StaticCall { data: call },
-                        ..
-                    } => call.method.as_str(),
-                    _ => unreachable!(),
-                };
                 return Err(self
                     .err(ErrorCode::E0102, "calling a call result is not supported")
-                    .with_help(format!("bind the result of `{callee}` to a local variable first, then call that variable with the second argument list")));
+                    .with_help(self.call_result_help(chain_start)));
             } else {
                 break;
             }
@@ -2003,7 +1988,7 @@ impl Parser {
     }
 }
 
-impl super::Parser {
+impl super::Parser<'_> {
     // Reserve only the aggregate shape. Binding and builtin identity are
     // resolved by the checker, independently at every call site.
     fn call_callee(&mut self, callee: String, arity: usize) -> String {
@@ -2011,5 +1996,46 @@ impl super::Parser {
             self.tuple_arities.insert(arity);
         }
         callee
+    }
+}
+
+impl Parser<'_> {
+    /// Inspect only the rejected suffix; never advance the recovery cursor.
+    fn call_result_help(&self, start: Span) -> String {
+        let fallback =
+            "store the returned function in a local variable first, then call that variable";
+        let Some(source) = self.source else {
+            return fallback.to_owned();
+        };
+        let mut depth = 0usize;
+        let mut braces = 0usize;
+        for token in &self.tokens[self.pos..] {
+            #[cfg(test)]
+            super::unsupported_postfix_tests::HELP_TOKEN_READS.with(|n| n.set(n.get() + 1));
+            match token.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let end = self.tokens[self.pos - 1].span.end;
+                        if let (Some(call), Some(args)) = (
+                            source.get(start.start..end),
+                            source.get(self.tokens[self.pos].span.start..token.span.end),
+                        ) {
+                            return format!(
+                                "store the function first; illustrative example for this call pair: `let f = {call}; f{args}`. Choose a fresh local name and adapt the surrounding expression; repeat for each further call"
+                            );
+                        }
+                        break;
+                    }
+                }
+                TokenKind::LBrace => braces += 1,
+                TokenKind::RBrace if braces > 0 => braces -= 1,
+                TokenKind::RBrace | TokenKind::Eof => break,
+                TokenKind::Semicolon if braces == 0 => break,
+                _ => {}
+            }
+        }
+        fallback.to_owned()
     }
 }

@@ -472,7 +472,7 @@ fn parse_entry(
                         anyhow::bail!("aborting due to {} lexer error(s)", errors.len());
                     }
                 };
-                parse_phase(tokens)
+                parse_phase(tokens, source)
             }
         }
     };
@@ -1361,8 +1361,8 @@ pub(super) fn lex_phase(
 
 /// Parse into a partial AST and retain all parser diagnostics for downstream
 /// aggregation.
-pub(super) fn parse_phase(tokens: Vec<lexer::token::Token>) -> ParsePhase {
-    let (program, diagnostics) = parser::Parser::new(tokens).parse();
+pub(super) fn parse_phase(tokens: Vec<lexer::token::Token>, source: &str) -> ParsePhase {
+    let (program, diagnostics) = parser::Parser::with_source(tokens, source).parse();
     ParsePhase {
         program,
         outcome: PhaseDiagnostics::new(diagnostics),
@@ -2301,7 +2301,7 @@ mod frontend_phase_tests {
 
     fn parse_source(source: &str) -> parser::ast::Program {
         let tokens = lex_phase(source).expect("test source should lex");
-        let parsed = parse_phase(tokens);
+        let parsed = parse_phase(tokens, source);
         assert_eq!(parsed.outcome.error_count, 0);
         parsed.program
     }
@@ -2544,8 +2544,9 @@ mod frontend_phase_tests {
 
     #[test]
     fn parse_phase_retains_partial_ast_and_error_count() {
-        let tokens = lex_phase("fn good() {} fn broken( {").unwrap();
-        let parsed = parse_phase(tokens);
+        let source = "fn good() {} fn broken( {";
+        let tokens = lex_phase(source).unwrap();
+        let parsed = parse_phase(tokens, source);
         assert!(!parsed.program.items.is_empty());
         assert!(parsed.outcome.error_count > 0);
     }

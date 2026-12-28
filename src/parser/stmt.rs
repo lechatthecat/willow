@@ -5,7 +5,7 @@ use crate::lexer::token::TokenKind;
 use crate::parser::ast::ExprKind;
 
 #[willow_continuations::parser]
-impl Parser {
+impl Parser<'_> {
     /// Callable tails lower to the existing return/cleanup path. Only terminal
     /// conditionals propagate tail position; loop/defer bodies cannot return it.
     pub(super) fn parse_callable_block(&mut self) -> Result<Block, Diagnostic> {

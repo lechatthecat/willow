@@ -20,7 +20,8 @@ use crate::id_collections::IdMap;
 use crate::lexer::token::{Token, TokenKind};
 use ast::*;
 
-pub struct Parser {
+pub struct Parser<'source> {
+    source: Option<&'source str>,
     default_import_usage: import_usage::DefaultImportUsage,
     tuple_arities: std::collections::HashSet<usize>,
     /// Payload nesting of the pattern being parsed; bounded by
@@ -108,9 +109,18 @@ fn ternary_colon_table(tokens: &[Token]) -> Vec<bool> {
 }
 
 #[willow_continuations::parser]
-impl Parser {
+impl<'source> Parser<'source> {
+    /// Borrow the original spelling without copying the source or token text.
+    pub fn with_source(tokens: Vec<Token>, source: &'source str) -> Self {
+        Self {
+            source: Some(source),
+            ..Self::new(tokens)
+        }
+    }
+
     pub fn new(tokens: Vec<Token>) -> Self {
         Self {
+            source: None,
             default_import_usage: Default::default(),
             tuple_arities: Default::default(),
             pattern_depth: 0,

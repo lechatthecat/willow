@@ -200,7 +200,7 @@ pub(crate) fn resolve_imports_in_graph(
             Ok(
                 match Lexer::with_file_id(&source, id.file_id()).tokenize() {
                     Ok(tokens) => {
-                        let (program, diagnostics) = Parser::new(tokens).parse();
+                        let (program, diagnostics) = Parser::with_source(tokens, &source).parse();
                         (program, diagnostics, false)
                     }
                     Err(diagnostics) => (
@@ -797,7 +797,7 @@ fn load_module_program(
                     }
                 };
 
-                Parser::new(tokens).parse()
+                Parser::with_source(tokens, &source).parse()
             }
         }
     };
@@ -915,7 +915,7 @@ mod tests {
 
     fn parse(source: &str) -> Program {
         let tokens = Lexer::new(source).tokenize().unwrap();
-        let (program, diagnostics) = Parser::new(tokens).parse();
+        let (program, diagnostics) = Parser::with_source(tokens, source).parse();
         assert!(diagnostics.is_empty());
         program
     }

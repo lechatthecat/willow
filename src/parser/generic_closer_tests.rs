@@ -9,7 +9,7 @@ thread_local! {
     pub(super) static SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn parser(source: &str) -> Parser {
+fn parser(source: &str) -> Parser<'_> {
     Parser::new(Lexer::new(source).tokenize().unwrap())
 }
 

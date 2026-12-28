@@ -47,7 +47,7 @@ fn closest_effect_contract(name: &str) -> &'static str {
 }
 
 #[willow_continuations::parser]
-impl Parser {
+impl Parser<'_> {
     pub(super) fn parse_module_decl(&mut self) -> Result<ModuleDecl, Diagnostic> {
         let span = self.current_span();
         self.expect(TokenKind::Module)?;

@@ -22,7 +22,7 @@ pub(super) enum MemberHead {
     Field(Modifiers),
 }
 
-impl Parser {
+impl Parser<'_> {
     fn visibility(&mut self, site: Site) -> Modifiers {
         if self.eat(TokenKind::Pub) {
             Modifiers::PUBLIC

@@ -1929,7 +1929,8 @@ impl QueryProvider for SyntaxProvider<'_> {
                                     )
                                 })
                                 .collect();
-                            let (program, diagnostics) = crate::parser::Parser::new(tokens).parse();
+                            let (program, diagnostics) =
+                                crate::parser::Parser::with_source(tokens, &source.text).parse();
                             (program, diagnostics, false)
                         }
                         Err(diagnostics) => (

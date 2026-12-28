@@ -10,7 +10,7 @@ use crate::lexer::token::TokenKind;
 pub(crate) const MAX_PATTERN_DEPTH: usize = 64;
 
 #[willow_continuations::parser]
-impl Parser {
+impl Parser<'_> {
     pub(super) fn parse_pattern(&mut self) -> Result<Pattern, Diagnostic> {
         let span = self.current_span();
         match self.peek_kind().clone() {
@@ -209,7 +209,7 @@ impl Parser {
 }
 
 #[willow_continuations::parser]
-impl Parser {
+impl Parser<'_> {
     /// Willow has no or-patterns. After `first`, consume every `| pattern`
     /// alternative, report them once, and keep `first` so parsing continues.
     /// `match_arm` says whether the guard rewrite applies.

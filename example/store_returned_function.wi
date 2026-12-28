@@ -1,0 +1,8 @@
+// Store the returned function before calling it.
+fn mk(base: i64) -> fn(i64) -> i64 {
+    return |value: i64| base + value;
+}
+fn main() {
+    let f = mk(3);
+    println(f(4));
+}
