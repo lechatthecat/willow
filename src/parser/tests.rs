@@ -3487,3 +3487,65 @@ fn explicit_receiver_preserves_reference_capability() {
         assert!(!parse_errors(source).is_empty());
     }
 }
+
+#[test]
+fn for_patterns_scaling_and_shared_shape() {
+    fn nodes(pattern: &Pattern) -> usize {
+        match pattern {
+            Pattern::EnumVariantTuple { fields, .. } => 1 + fields.iter().map(nodes).sum::<usize>(),
+            _ => 1,
+        }
+    }
+    for size in [4, 8, 16, 32] {
+        for deep in [false, true] {
+            let pattern = if deep {
+                format!("{}a{}", "(".repeat(size), ",)".repeat(size))
+            } else {
+                format!(
+                    "({})",
+                    (0..size)
+                        .map(|i| format!("a{i}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            };
+            for direct in [true, false] {
+                let source = if direct {
+                    format!("fn main() {{ for {pattern} in values {{ println(1); println(2); }} }}")
+                } else {
+                    format!(
+                        "fn main() {{ for element in values {{ let {pattern} = element; println(1); println(2); }} }}"
+                    )
+                };
+                let program = parse_ok(&source);
+                let Stmt::For(stmt) = &first_function(&program).body.stmts[0] else {
+                    panic!()
+                };
+                assert_eq!(stmt.body.stmts.len(), 1);
+                let Stmt::Expr(expr) = &stmt.body.stmts[0] else {
+                    panic!()
+                };
+                let ExprKind::Match { data } = &expr.expr.kind else {
+                    panic!()
+                };
+                assert_eq!(data.source, MatchSource::TupleLet);
+                assert_eq!(data.arms.len(), 1);
+                assert_eq!(nodes(&data.arms[0].pattern), size + 1);
+                let MatchBody::Block(body) = &data.arms[0].body else {
+                    panic!()
+                };
+                assert_eq!(body.stmts.len(), 2);
+                println!(
+                    "size={size} deep={deep} direct={direct} patterns={} wrappers=1 body=2",
+                    size + 1
+                );
+            }
+        }
+    }
+    let source = format!(
+        "fn main() {{ for {}a{} in values {{}} }}",
+        "(".repeat(66),
+        ",)".repeat(66)
+    );
+    assert!(!parse_errors(&source).is_empty());
+}

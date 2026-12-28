@@ -213,49 +213,68 @@ impl Parser {
         self.expect(TokenKind::RBrace)
             .map_err(|error| error.with_label(Label::secondary(start, "block opened here")))?;
         while let Some((mut prefix, pattern, init, else_block, span)) = tuple_scopes.pop() {
-            let mut arms = vec![MatchArm {
+            prefix.push(Self::pattern_binding_stmt(
                 pattern,
-                guard: Vec::new(),
-                span: span.to(end),
-                body: MatchBody::Block(Block {
+                init,
+                else_block,
+                Block {
                     id: BodyId::fresh(),
                     stmts,
                     span: span.to(end),
-                }),
-            }];
-            let source = match else_block {
-                Some(else_block) => {
-                    arms.push(MatchArm {
-                        pattern: Pattern::Wildcard(else_block.span, PatternId::fresh()),
-                        guard: Vec::new(),
-                        span: else_block.span,
-                        body: MatchBody::Block(else_block),
-                    });
-                    MatchSource::LetElse
-                }
-                None => MatchSource::TupleLet,
-            };
-            prefix.push(Stmt::Expr(ExprStmt {
-                span: span.to(end),
-                expr: Expr {
-                    kind: ExprKind::Match {
-                        data: Box::new(MatchExpr {
-                            block_arm_tail: false,
-                            scrutinee: Box::new(init),
-                            source,
-                            arms,
-                        }),
-                    },
-                    span: span.to(end),
-                    id: ExprId::fresh(),
                 },
-            }));
+                span,
+            ));
             stmts = prefix;
         }
         Ok(Block {
             id: crate::parser::ast::BodyId::fresh(),
             stmts,
             span: start.to(end),
+        })
+    }
+
+    /// Shared lexical binding scope for pattern lets and loop elements.
+    /// Move the body once; all subsequent phases see the ordinary let form.
+    fn pattern_binding_stmt(
+        pattern: Pattern,
+        init: Expr,
+        else_block: Option<Block>,
+        body: Block,
+        span: Span,
+    ) -> Stmt {
+        let end = body.span;
+        let mut arms = vec![MatchArm {
+            pattern,
+            guard: Vec::new(),
+            span: span.to(end),
+            body: MatchBody::Block(body),
+        }];
+        let source = match else_block {
+            Some(else_block) => {
+                arms.push(MatchArm {
+                    pattern: Pattern::Wildcard(else_block.span, PatternId::fresh()),
+                    guard: Vec::new(),
+                    span: else_block.span,
+                    body: MatchBody::Block(else_block),
+                });
+                MatchSource::LetElse
+            }
+            None => MatchSource::TupleLet,
+        };
+        Stmt::Expr(ExprStmt {
+            span: span.to(end),
+            expr: Expr {
+                kind: ExprKind::Match {
+                    data: Box::new(MatchExpr {
+                        block_arm_tail: false,
+                        scrutinee: Box::new(init),
+                        source,
+                        arms,
+                    }),
+                },
+                span: span.to(end),
+                id: ExprId::fresh(),
+            },
         })
     }
 
@@ -1170,17 +1189,43 @@ impl Parser {
         let span = self.current_span();
         self.expect(TokenKind::For)?;
         let name_span = self.current_span();
-        let name = self.expect_ident()?;
+        let pattern = self.parse_pattern()?;
+        let pattern = self.reject_or_pattern(pattern, false)?;
+        let (name, pattern) = match pattern {
+            Pattern::Binding { name, .. } => (name, None),
+            // Preserve the existing discard fast path.
+            Pattern::Wildcard(..) => ("_".into(), None),
+            pattern => (format!("$for_binding{}", name_span.start), Some(pattern)),
+        };
         self.expect(TokenKind::In)?;
         let iterable = self.parse_control_head()?;
         let scope = self.default_import_usage.scope();
         self.default_import_usage.bind(&name);
         let result = match self.parse_loop_annotations() {
-            Ok((invariants, variant)) => self.parse_block().map(|body| (invariants, variant, body)),
+            Ok((invariants, variant)) => {
+                if let Some(pattern) = &pattern {
+                    self.default_import_usage.bind_pattern(pattern);
+                }
+                self.parse_block().map(|body| (invariants, variant, body))
+            }
             Err(error) => Err(error),
         };
         self.default_import_usage.restore(scope);
-        let (invariants, variant, body) = result?;
+        let (invariants, variant, mut body) = result?;
+        if let Some(pattern) = pattern {
+            let body_span = body.span;
+            let init = Expr {
+                kind: ExprKind::Var { name: name.clone() },
+                span: name_span,
+                id: ExprId::fresh(),
+            };
+            let binding = Self::pattern_binding_stmt(pattern, init, None, body, name_span);
+            body = Block {
+                id: BodyId::fresh(),
+                stmts: vec![binding],
+                span: body_span,
+            };
+        }
         Ok(Stmt::For(ForStmt {
             invariants,
             variant,

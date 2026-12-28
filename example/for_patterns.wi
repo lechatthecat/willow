@@ -1,0 +1,14 @@
+// Loop patterns use the same irrefutable binding rules as let.
+import std::collections::Map;
+fn main() {
+    let scores: Map<String, i64> = Map::new();
+    scores.insert("Ada", 9);
+    for (name, score) in scores.entries() {
+        println(name);
+        println(score);
+    }
+    for ((x, y), _) in [((2, 3), true), ((4, 5), false)] {
+        println(x + y);
+    }
+    for _ in 0..2 { println("again"); }
+}

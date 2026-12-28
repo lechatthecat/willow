@@ -761,3 +761,12 @@ and map keys are quoted and escaped, for example `{"/": 33390}` and
 `Some(["hello"])`. Printing a String directly leaves its contents unchanged.
 Map entries are sorted by their rendered keys. Unsupported object/function
 leaves still require an explicit conversion. See `example/console_collections.wi`.
+
+Tuple patterns in `for` loops follow the same irrefutable binding rules as
+`let`: `for (key, value) in map.entries() { println(value); }` is equivalent to
+binding each entry and writing `let (key, value) = entry;` at the start of the
+body. Nested tuples and wildcard fields are supported for all supported iterable
+types; `_` can also discard the entire element. Bindings are immutable and scoped
+to the body, so loop annotations cannot refer to destructured names. Patterns that
+can fail to match an element are rejected; use a `match` inside the body to filter
+values. See [the loop-pattern example](example/for_patterns.wi).

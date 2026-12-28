@@ -604,7 +604,7 @@ impl TypeChecker {
             self.push(
                 Self::error_at(
                     ErrorCode::E1213,
-                    format!("refutable pattern in `let`: `{first}` not covered"),
+                    format!("refutable pattern in irrefutable binding (`let` or `for`): `{first}` not covered"),
                     m.arms[0].pattern.span(),
                     "this pattern does not match every value",
                 )

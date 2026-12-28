@@ -75,13 +75,13 @@ fn run(files: &[(&str, &str)], env: &[(&str, &str)]) -> (String, bool) {
 fn tuple_gc_layout_and_evaluation_order() {
     let source = r#"
 import std::collections::Array;
-class Counter { pub n: i64; pub fn next(self) -> i64 { self.n = self.n + 1; gc_collect(); return self.n; } }
+class Counter { pub n: i64; pub fn next(&mut self) -> i64 { self.n = self.n + 1; gc_collect(); return self.n; } }
 class Cell { pub value: i64; }
 interface Value { fn get(self) -> i64; }
 class Number implements Value { pub n: i64; pub fn get(self) -> i64 { return self.n; } }
 fn collect() -> String { gc_collect(); return "b" + "c"; }
 fn main() {
-    let counter = new Counter(0);
+    let mut counter = new Counter(0);
     let (a, b, c) = (counter.next(), counter.next(), counter.next());
     println(a * 100 + b * 10 + c);
     let p: (String, i64, bool, f64, Cell, Value, Array<i64>) =
@@ -285,5 +285,227 @@ fn tuple_same_module_original_repro_check_debug_release() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout), "5\n");
+    }
+}
+
+#[test]
+fn for_patterns_equivalent_to_let() {
+    // Each row runs both surface forms through the same compiler/runtime.
+    let cases = [
+        ("pair", "[(1, 2)]", "(a,b)", "println(a+b);", "3\n"),
+        (
+            "left_nested",
+            "[((1, 2), 3)]",
+            "((a,b),c)",
+            "println(a+b+c);",
+            "6\n",
+        ),
+        (
+            "right_nested",
+            "[(1, (2, 3))]",
+            "(a,(b,c))",
+            "println(a+b+c);",
+            "6\n",
+        ),
+        ("wildcard_field", "[(1, 2)]", "(_,b)", "println(b);", "2\n"),
+        (
+            "all_fields_discarded",
+            "[(1, 2)]",
+            "(_,_)",
+            "println(7);",
+            "7\n",
+        ),
+        ("singleton", "[(3,)]", "(a,)", "println(a);", "3\n"),
+        (
+            "mixed_types",
+            "[(true, 3, \"s\")]",
+            "(a,b,c)",
+            "println(a); println(b); println(c);",
+            "true\n3\ns\n",
+        ),
+        (
+            "shadow",
+            "[(1, 2)]",
+            "(a,b)",
+            "let a = a+b; println(a);",
+            "3\n",
+        ),
+        (
+            "continue",
+            "[(1, 2),(3,4)]",
+            "(a,b)",
+            "if a == 1 { continue; } println(b);",
+            "4\n",
+        ),
+        (
+            "break",
+            "[(1, 2),(3,4)]",
+            "(a,b)",
+            "println(b); break;",
+            "2\n",
+        ),
+        (
+            "closure",
+            "[(1, 2)]",
+            "(a,b)",
+            "let f = || { return a+b; }; println(f());",
+            "3\n",
+        ),
+        (
+            "spawn",
+            "[(1, 2)]",
+            "(a,b)",
+            "let t = spawn (|| { return a+b; })(); println(t.join());",
+            "3\n",
+        ),
+        (
+            "gc",
+            "[(\"a\"+\"b\", (\"c\"+\"d\", 4))]",
+            "(a,(b,c))",
+            "gc_minor_collect(); gc_collect(); println(a); println(b); println(c);",
+            "ab\ncd\n4\n",
+        ),
+        (
+            "frozen",
+            "[(1,2)].freeze()",
+            "(a,b)",
+            "println(a+b);",
+            "3\n",
+        ),
+        (
+            "nested_loops",
+            "[(1,2)]",
+            "(a,b)",
+            "for (a,c) in [(a+b,4)] { println(a+c); } println(a);",
+            "7\n1\n",
+        ),
+        (
+            "defer",
+            "[(1,2),(3,4)]",
+            "(a,b)",
+            "defer println(a+b);",
+            "3\n7\n",
+        ),
+    ];
+    for (label, iterable, pattern, body, expected) in cases {
+        for direct in [true, false] {
+            let binding = if direct { pattern } else { "element" };
+            let prefix = if direct {
+                String::new()
+            } else {
+                format!("let {pattern} = element;")
+            };
+            let source = format!(
+                "fn main() {{ println(99); for {binding} in {iterable} {{ {prefix} {body} }} println(100); }}"
+            );
+            let (out, ok) = run(&[("main.wi", &source)], &[("WILLOW_GC_STRESS", "all")]);
+            assert!(ok, "{label}, direct={direct}: {out}");
+            assert_eq!(
+                out,
+                format!("99\n{expected}100\n"),
+                "{label}, direct={direct}"
+            );
+        }
+    }
+}
+
+#[test]
+fn for_patterns_iterables_and_scope() {
+    let source = r#"
+import std::collections::Map;
+fn first() -> i64 { for (a,b) in [(4,5)] { return a+b; } return 0; }
+fn main() {
+    let m: Map<String,i64> = Map::new(); m.insert("a",7);
+    for (k,v) in m.entries() { println(k); println(v); }
+    for (k,v) in m { println(k); println(v); }
+    let fixed: [(i64,i64); 1] = [(2,3)];
+    for (a,b) in fixed { println(a+b); }
+    for _ in 0..2 { println(8); }
+    for _ in [1,2] { println(9); }
+    let a = [(5,6)]; for (a,b) in a { println(a+b); } println(a.len());
+    let empty: Array<(i64,i64)> = []; for (a,b) in empty { println(0); }
+    println(first());
+    for (Array,b) in [(3,4)] { println(Array+b); }
+    let after = Array<i64>::new(); println(after.len());
+}
+"#;
+    let (out, ok) = run(&[("main.wi", source)], &[]);
+    assert!(ok, "{out}");
+    assert_eq!(out, "a\n7\na\n7\n5\n8\n8\n9\n9\n11\n1\n9\n7\n0\n");
+}
+
+#[test]
+fn for_patterns_negative_controls() {
+    for (head, body, diagnostic) in [
+        ("(a,a) in [(1,2)]", "", "E0351"),
+        ("(a,b,c) in [(1,2)]", "", "pattern type mismatch"),
+        ("(a,b) in 0..3", "", "pattern"),
+        ("(a,b) in 42", "", "cannot iterate"),
+        ("(true,b) in [(true,2)]", "", "refutable pattern"),
+        ("Some(a) in [Option::Some(1)]", "", "refutable pattern"),
+        ("(a,b) in [(1,2)]", "a = 3;", "immutable"),
+    ] {
+        let source = format!("fn main() {{ for {head} {{ {body} }} }}");
+        let (out, ok) = run(&[("main.wi", &source)], &[]);
+        assert!(!ok && out.contains(diagnostic), "{head}: {out}");
+    }
+    let (out, ok) = run(
+        &[(
+            "main.wi",
+            "fn main() { for (a,b) in [(1,2)] {} println(a); }",
+        )],
+        &[],
+    );
+    assert!(!ok && out.contains("cannot find variable"), "{out}");
+}
+
+#[test]
+fn for_patterns_loans_and_annotations_match_let() {
+    for (prelude, pattern, iterable, annotation, body, accepted) in [
+        (
+            "fn read(a: &i64) -> i64 { return a; }",
+            "(a,b)",
+            "[(1,2)]",
+            "",
+            "println(read(&a));",
+            true,
+        ),
+        (
+            "fn write(a: &mut i64) { a = 3; }",
+            "(a,b)",
+            "[(1,2)]",
+            "",
+            "write(&mut a);",
+            false,
+        ),
+        ("", "(a,b)", "[(1,2)]", "invariant a > 0", "", false),
+        (
+            "",
+            "(Array,b)",
+            "[(1,2)]",
+            "invariant Array<i64>::new().len() == 0",
+            "println(Array);",
+            false,
+        ),
+    ] {
+        for direct in [true, false] {
+            let name = if direct { pattern } else { "element" };
+            let prefix = if direct {
+                String::new()
+            } else {
+                format!("let {pattern} = element;")
+            };
+            let source = format!(
+                "{prelude} fn main() {{ for {name} in {iterable} {annotation} {{ {prefix} {body} }} }}"
+            );
+            let (out, ok) = run(&[("main.wi", &source)], &[]);
+            assert_eq!(ok, accepted, "direct={direct}: {source}\n{out}");
+            if annotation.contains("Array") {
+                assert!(
+                    out.contains("E2631"),
+                    "import must resolve before the contract purity check: {out}"
+                );
+            }
+        }
     }
 }
