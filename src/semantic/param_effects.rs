@@ -66,23 +66,24 @@ impl Certainty {
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub struct Judged {
-    pub proven: u8,
-    pub bound: u8,
-    pub unknown: u8,
+    pub proven: u16,
+    pub bound: u16,
+    pub unknown: u16,
 }
 
 impl Judged {
     /// The runtime effect bits the judgment decides. Preemption and
     /// non-preemptible regions are scheduling facts of the single compiled
     /// body (the ABI), which every caller shares, so they stay outside it.
-    pub const BITS: u8 = crate::semantic::effects::RuntimeEffects::MAY_ALLOCATE
+    pub const BITS: u16 = crate::semantic::effects::RuntimeEffects::MAY_ALLOCATE
         .union(crate::semantic::effects::RuntimeEffects::MAY_BLOCK)
         .union(crate::semantic::effects::RuntimeEffects::MAY_SUSPEND)
         .union(crate::semantic::effects::RuntimeEffects::MAY_PANIC)
         .union(crate::semantic::effects::RuntimeEffects::MAY_IO)
+        .union(crate::semantic::effects::RuntimeEffects::IO_CATEGORIES)
         .bits();
 
-    pub(crate) fn insert(&mut self, bit: u8, certainty: Certainty) {
+    pub(crate) fn insert(&mut self, bit: u16, certainty: Certainty) {
         match certainty {
             Certainty::Proven => self.proven |= bit,
             Certainty::Bound => self.bound |= bit,
@@ -91,11 +92,11 @@ impl Judged {
     }
 
     /// Every bit the summary may exhibit, whatever its certainty.
-    pub fn may(self) -> u8 {
+    pub fn may(self) -> u16 {
         self.proven | self.bound | self.unknown
     }
 
-    pub(crate) fn certainty(self, bit: u8) -> Option<Certainty> {
+    pub(crate) fn certainty(self, bit: u16) -> Option<Certainty> {
         if self.proven & bit != 0 {
             Some(Certainty::Proven)
         } else if self.bound & bit != 0 {

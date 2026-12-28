@@ -625,11 +625,11 @@ fn main() {
     for b in q["bridges"].as_array().unwrap() {
         assert_eq!(b["trust"], "developer_declared");
         assert_eq!(b["review_current"], false);
-        let effects = b["effects"].as_u64().unwrap() as u8;
+        let effects = b["effects"].as_u64().unwrap() as u16;
         assert_ne!(effects & willow_abi::RuntimeEffects::MAY_SUSPEND.bits(), 0);
         assert_ne!(effects & willow_abi::RuntimeEffects::MAY_ALLOCATE.bits(), 0);
         assert_ne!(effects & willow_abi::RuntimeEffects::MAY_PANIC.bits(), 0);
-        assert_ne!(effects & willow_abi::ffi::FOREIGN_CALL, 0);
+        assert_ne!(effects & u16::from(willow_abi::ffi::FOREIGN_CALL), 0);
     }
     let record = f.approve_native();
     assert!(
@@ -1038,7 +1038,7 @@ fn main() {{ println(exercise()); }}
             assert_eq!(bridge["execution"], "blocking_pool_in_task");
             assert_eq!(bridge["review_current"], false);
             assert_eq!(bridge["evidence_kind"], "unknown");
-            let bits = bridge["effects"].as_u64().unwrap() as u8;
+            let bits = bridge["effects"].as_u64().unwrap() as u16;
             assert_ne!(bits & RuntimeEffects::MAY_IO.bits(), 0);
             assert_ne!(bits & RuntimeEffects::MAY_SUSPEND.bits(), 0);
         }
@@ -1064,7 +1064,7 @@ fn main() {{ println(exercise()); }}
             assert_eq!(bridge["review_current"], true);
             assert_eq!(bridge["evidence_kind"], "assumption");
             assert_eq!(bridge["official_verified"], false);
-            let bits = bridge["effects"].as_u64().unwrap() as u8;
+            let bits = bridge["effects"].as_u64().unwrap() as u16;
             assert_eq!(bits & RuntimeEffects::MAY_IO.bits(), 0);
             assert_eq!(bits & RuntimeEffects::MAY_SUSPEND.bits() == 0, no_block);
             assert_ne!(bits & RuntimeEffects::MAY_ALLOCATE.bits(), 0);
@@ -1178,7 +1178,7 @@ fn unified_assumption_native_library_no_io_requires_shared_review() {
     assert_eq!(missing["schema"], 2);
     assert_eq!(missing["bridges"][0]["review_current"], false);
     assert_ne!(
-        missing["bridges"][0]["effects"].as_u64().unwrap() as u8 & RuntimeEffects::MAY_IO.bits(),
+        missing["bridges"][0]["effects"].as_u64().unwrap() as u16 & RuntimeEffects::MAY_IO.bits(),
         0
     );
     let output = f.command(&["check", ".", "--offline"]).output().unwrap();

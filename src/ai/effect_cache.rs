@@ -32,7 +32,7 @@ impl GraphReuse {
             .borrow_mut()
             .extend(ids.into_iter().map(FunctionId::free));
     }
-    pub(super) fn changed(&self) -> Vec<(String, u8, bool)> {
+    pub(super) fn changed(&self) -> Vec<(String, u16, bool)> {
         let borrowed = self.0.borrow();
         let Some(solution) = borrowed.as_ref() else {
             return vec![];
@@ -242,7 +242,7 @@ struct Shard {
     method: Option<(String, bool)>,
     complete: Option<bool>,
     witnesses: Option<Vec<evidence::EffectFact>>,
-    compiler: Option<u8>,
+    compiler: Option<u16>,
     panic: Option<crate::semantic::type_checker::PanicEvidence>,
     calls: Vec<semantic::EffectCall>,
     asynchronous: bool,

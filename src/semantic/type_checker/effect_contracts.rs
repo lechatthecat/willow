@@ -7,6 +7,7 @@ use crate::semantic::effects::{EffectFacts, EffectProblem, RuntimeEffects};
 const CONTRACT_EFFECTS: RuntimeEffects = RuntimeEffects::MAY_BLOCK
     .union(RuntimeEffects::MAY_SUSPEND)
     .union(RuntimeEffects::MAY_IO)
+    .union(RuntimeEffects::IO_CATEGORIES)
     .union(RuntimeEffects::MAY_PANIC)
     .union(RuntimeEffects::MAY_CHECKED_PANIC)
     .union(RuntimeEffects::MAY_ALLOCATE);
@@ -181,10 +182,16 @@ enum ContractWorld<'a> {
     Closed,
 }
 
-const CONTRACT_BITS: [RuntimeEffects; 6] = [
+const CONTRACT_BITS: [RuntimeEffects; 12] = [
     RuntimeEffects::MAY_BLOCK,
     RuntimeEffects::MAY_SUSPEND,
     RuntimeEffects::MAY_IO,
+    RuntimeEffects::IO_FS_WRITE,
+    RuntimeEffects::IO_FS_READ,
+    RuntimeEffects::IO_CONSOLE,
+    RuntimeEffects::IO_NET,
+    RuntimeEffects::IO_PROCESS,
+    RuntimeEffects::IO_OTHER,
     RuntimeEffects::MAY_PANIC,
     RuntimeEffects::MAY_CHECKED_PANIC,
     RuntimeEffects::MAY_ALLOCATE,
@@ -397,23 +404,21 @@ fn source_span_index(program: &Program) -> HashMap<(u32, usize, usize), Span> {
 // Purity is a body constraint, not a RuntimeEffects bit. Testing containment
 // of its empty forbidden mask would silently accept an explicitly weaker list.
 fn preserves_contract(declared: &[EffectContract], inherited: EffectContractKind) -> bool {
-    if inherited == EffectContractKind::Pure {
-        declared.iter().any(|c| c.kind == EffectContractKind::Pure)
-    } else if inherited == EffectContractKind::NoIoExceptCallbacks {
-        declared.iter().any(|c| {
-            matches!(
-                c.kind,
-                EffectContractKind::NoIo | EffectContractKind::NoIoExceptCallbacks
-            )
-        })
-    } else {
+    let bits = EffectContractKind::normalize_forbidden(
         declared
             .iter()
             .filter(|c| c.kind != EffectContractKind::NoIoExceptCallbacks)
-            .fold(RuntimeEffects::NONE, |bits, c| {
-                bits.union(c.kind.forbidden())
-            })
-            .contains(inherited.forbidden())
+            .fold(0, |bits, c| bits | c.kind.forbidden().bits()),
+    );
+    if inherited == EffectContractKind::Pure {
+        declared.iter().any(|c| c.kind == EffectContractKind::Pure)
+    } else if inherited == EffectContractKind::NoIoExceptCallbacks {
+        bits & RuntimeEffects::MAY_IO.bits() != 0
+            || declared
+                .iter()
+                .any(|c| c.kind == EffectContractKind::NoIoExceptCallbacks)
+    } else {
+        bits & inherited.forbidden().bits() == inherited.forbidden().bits()
     }
 }
 
@@ -1069,7 +1074,9 @@ impl TypeChecker {
                     RuntimeEffects::MAY_SUSPEND
                 };
                 if !bridge.assumes_no_io() {
-                    effects = effects.union(RuntimeEffects::MAY_IO);
+                    effects = effects
+                        .union(RuntimeEffects::MAY_IO)
+                        .union(RuntimeEffects::IO_CATEGORIES);
                 }
                 // Same identity as the effect summaries: a namespaced
                 // declaration `ns::f` is `f` in namespace `ns`.
@@ -1279,6 +1286,12 @@ impl TypeChecker {
                     (RuntimeEffects::MAY_BLOCK, LockEffectKind::Block),
                     (RuntimeEffects::MAY_SUSPEND, LockEffectKind::Suspend),
                     (RuntimeEffects::MAY_IO, LockEffectKind::Io),
+                    (RuntimeEffects::IO_FS_WRITE, LockEffectKind::Io),
+                    (RuntimeEffects::IO_FS_READ, LockEffectKind::Io),
+                    (RuntimeEffects::IO_CONSOLE, LockEffectKind::Io),
+                    (RuntimeEffects::IO_NET, LockEffectKind::Io),
+                    (RuntimeEffects::IO_PROCESS, LockEffectKind::Io),
+                    (RuntimeEffects::IO_OTHER, LockEffectKind::Io),
                 ] {
                     problem = problem.seed(
                         caller,
@@ -1310,6 +1323,12 @@ impl TypeChecker {
                     RuntimeEffects::MAY_BLOCK,
                     RuntimeEffects::MAY_SUSPEND,
                     RuntimeEffects::MAY_IO,
+                    RuntimeEffects::IO_FS_WRITE,
+                    RuntimeEffects::IO_FS_READ,
+                    RuntimeEffects::IO_CONSOLE,
+                    RuntimeEffects::IO_NET,
+                    RuntimeEffects::IO_PROCESS,
+                    RuntimeEffects::IO_OTHER,
                     RuntimeEffects::MAY_PANIC,
                     RuntimeEffects::MAY_CHECKED_PANIC,
                     RuntimeEffects::MAY_ALLOCATE,
@@ -1324,7 +1343,9 @@ impl TypeChecker {
                         Some(LockEffectKind::Block)
                     } else if bit == RuntimeEffects::MAY_SUSPEND {
                         Some(LockEffectKind::Suspend)
-                    } else if bit == RuntimeEffects::MAY_IO {
+                    } else if bit
+                        .intersects(RuntimeEffects::MAY_IO.union(RuntimeEffects::IO_CATEGORIES))
+                    {
                         Some(LockEffectKind::Io)
                     } else {
                         None
@@ -1381,7 +1402,7 @@ impl TypeChecker {
         }
         let mut visited = 0usize;
         let mut children: HashMap<String, Vec<String>> = HashMap::new();
-        let mut obligations: HashMap<String, HashMap<String, [Option<EffectContract>; 9]>> =
+        let mut obligations: HashMap<String, HashMap<String, [Option<EffectContract>; 15]>> =
             HashMap::new();
         let mut queue = VecDeque::new();
         let mut types = HashSet::new();
@@ -1465,6 +1486,13 @@ impl TypeChecker {
                 EffectContractKind::NoBlock => 1,
                 EffectContractKind::NoSuspend => 2,
                 EffectContractKind::NoIo => 5,
+                EffectContractKind::NoFsWrite => 9,
+                EffectContractKind::NoFsRead => 10,
+                EffectContractKind::NoConsole => 11,
+                EffectContractKind::NoNet => 12,
+                EffectContractKind::NoProcess => 13,
+                EffectContractKind::NoOtherIo => 14,
+
                 EffectContractKind::NoIoExceptCallbacks => 8,
                 EffectContractKind::NoPanic => 6,
                 EffectContractKind::NoAlloc => 7,

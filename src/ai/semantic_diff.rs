@@ -502,7 +502,7 @@ impl From<SymbolKind> for NameKind {
 pub(crate) struct Capture {
     baseline: Baseline,
     io_direct: im::OrdMap<String, BTreeSet<super::super::io_effects::IoOperation>>,
-    io_categories: im::OrdMap<String, u8>,
+    io_categories: im::OrdMap<String, u16>,
     io_facts: im::OrdMap<String, BTreeSet<String>>,
     io_index: Option<Node>,
     io_edge_visits: usize,
@@ -527,16 +527,16 @@ pub(crate) struct Capture {
 }
 #[derive(Clone, Default)]
 struct CausePaths {
-    next: im::OrdMap<(String, u8), String>,
-    leaves: im::OrdMap<(String, u8), CauseLeaf>,
+    next: im::OrdMap<(String, u16), String>,
+    leaves: im::OrdMap<(String, u16), CauseLeaf>,
     unknown: im::OrdSet<String>,
-    locations: im::OrdMap<(String, usize, String, u8), usize>,
+    locations: im::OrdMap<(String, usize, String, u16), usize>,
     /// The compiler's judged summary per stable key: it decides the certainty
     /// of every bit it covers, as `check` and `willow effects` report it.
     judged: im::OrdMap<String, Judged>,
 }
 impl CausePaths {
-    fn render(&self, key: &str, bit: u8) -> Cause {
+    fn render(&self, key: &str, bit: u16) -> Cause {
         let mut chain = vec![key.to_owned()];
         let mut cursor = key;
         while let Some(target) = self.next.get(&(cursor.to_owned(), bit)) {
@@ -585,7 +585,7 @@ impl CausePaths {
 pub(super) fn summary_bits(
     semantic: &super::super::semantic::SemanticFacts,
     f: &Function,
-) -> (u8, u8) {
+) -> (u16, u16) {
     let waiting = RuntimeEffects::MAY_BLOCK
         .union(RuntimeEffects::MAY_SUSPEND)
         .bits();
@@ -611,7 +611,7 @@ pub(super) fn summary_bits(
 }
 /// A function's effect state: a bit its judged summary decides is never an
 /// unknown bound, whatever the monomorphic graph reached.
-pub(super) fn effect_state(may: u8, decided: u8, unknown: bool) -> EffectState {
+pub(super) fn effect_state(may: u16, decided: u16, unknown: bool) -> EffectState {
     EffectState {
         may,
         unknown: if unknown {
@@ -621,7 +621,7 @@ pub(super) fn effect_state(may: u8, decided: u8, unknown: bool) -> EffectState {
         },
     }
 }
-fn effect_names(bits: u8) -> Vec<String> {
+fn effect_names(bits: u16) -> Vec<String> {
     (0..RuntimeEffects::BIT_COUNT)
         .filter_map(|i| {
             let bit = RuntimeEffects::from_bit(i);
@@ -634,6 +634,13 @@ fn effect_names(bits: u8) -> Vec<String> {
                     "no-preempt-region",
                     "may-panic",
                     "may-io",
+                    "may-checked-panic",
+                    "may-io:console",
+                    "may-io:fs-read",
+                    "may-io:fs-write",
+                    "may-io:net",
+                    "may-io:process",
+                    "may-io:other",
                 ][i as usize]
                     .to_owned()
             })
@@ -654,30 +661,44 @@ fn lost_effect_contracts(report: &SemanticDiff) -> usize {
 
 // Relative guarantees are not runtime masks: callback effects remain observable.
 fn contract_guarantees(contracts: &BTreeSet<String>) -> u16 {
-    u16::from(contract_bits(contracts))
-        | if contracts.contains("no_io") || contracts.contains("no_io_except_callbacks") {
-            1 << 8
-        } else {
-            0
-        }
+    let bits = contract_bits(contracts);
+    bits | if bits & RuntimeEffects::MAY_IO.bits() != 0
+        || contracts.contains("no_io_except_callbacks")
+    {
+        1 << 14
+    } else {
+        0
+    }
 }
 
-fn contract_bits(contracts: &BTreeSet<String>) -> u8 {
-    contracts.iter().fold(0, |bits, c| {
-        bits | match c.as_str() {
-            "no_wait" => RuntimeEffects::MAY_BLOCK
-                .union(RuntimeEffects::MAY_SUSPEND)
-                .bits(),
-            "no_block" => RuntimeEffects::MAY_BLOCK.bits(),
-            "no_suspend" => RuntimeEffects::MAY_SUSPEND.bits(),
-            "no_io" => RuntimeEffects::MAY_IO.bits(),
-            "no_panic" => RuntimeEffects::MAY_PANIC
-                .union(RuntimeEffects::MAY_CHECKED_PANIC)
-                .bits(),
-            "no_alloc" => RuntimeEffects::MAY_ALLOCATE.bits(),
-            _ => 0,
-        }
-    })
+fn contract_bits(contracts: &BTreeSet<String>) -> u16 {
+    crate::parser::ast::EffectContractKind::normalize_forbidden(contracts.iter().fold(
+        0,
+        |bits, c| {
+            bits | match c.as_str() {
+                "no_wait" => RuntimeEffects::MAY_BLOCK
+                    .union(RuntimeEffects::MAY_SUSPEND)
+                    .bits(),
+                "no_block" => RuntimeEffects::MAY_BLOCK.bits(),
+                "no_suspend" => RuntimeEffects::MAY_SUSPEND.bits(),
+                "no_io" => RuntimeEffects::MAY_IO
+                    .union(RuntimeEffects::IO_CATEGORIES)
+                    .bits(),
+                "no_fs_write" => RuntimeEffects::IO_FS_WRITE.bits(),
+                "no_fs_read" => RuntimeEffects::IO_FS_READ.bits(),
+                "no_console" => RuntimeEffects::IO_CONSOLE.bits(),
+                "no_net" => RuntimeEffects::IO_NET.bits(),
+                "no_process" => RuntimeEffects::IO_PROCESS.bits(),
+                "no_other_io" => RuntimeEffects::IO_OTHER.bits(),
+
+                "no_panic" => RuntimeEffects::MAY_PANIC
+                    .union(RuntimeEffects::MAY_CHECKED_PANIC)
+                    .bits(),
+                "no_alloc" => RuntimeEffects::MAY_ALLOCATE.bits(),
+                _ => 0,
+            }
+        },
+    ))
 }
 impl Capture {
     fn from_snapshot(snapshot: &Snapshot, diagnostics: Vec<DiagnosticFact>) -> Result<Self> {
@@ -726,7 +747,7 @@ impl Capture {
         // here so merely creating a Task does not introduce a wait.
         // Candidate sets sharing a stable key keep the union of their effects,
         // as the baseline and the retained update do, whatever their order.
-        let mut shared_sets: HashMap<&str, (u8, bool, u8)> = HashMap::new();
+        let mut shared_sets: HashMap<&str, (u16, bool, u16)> = HashMap::new();
         for f in &snapshot.functions {
             if let Some(fact) = baseline.facts.get_mut(&ids[&f.id]).map(Arc::make_mut) {
                 let (mut bits, mut decided) = summary_bits(&snapshot.semantic, f);
@@ -1055,8 +1076,8 @@ fn symbol_pairs<'a>(
 fn contract_difference(
     base: &BTreeSet<String>,
     target: &BTreeSet<String>,
-    base_violations: u8,
-    target_violations: u8,
+    base_violations: u16,
+    target_violations: u16,
 ) -> ContractDifference {
     let change = if base == target {
         ContractChange::Unchanged
@@ -1090,12 +1111,12 @@ fn contract_difference(
 struct ComparisonSide<'a> {
     capture: &'a Capture,
     key: &'a str,
-    bits: u8,
+    bits: u16,
     side: Side,
 }
 
 impl<'a> ComparisonSide<'a> {
-    fn base(capture: &'a Capture, key: &'a str, bits: u8) -> Self {
+    fn base(capture: &'a Capture, key: &'a str, bits: u16) -> Self {
         Self {
             capture,
             key,
@@ -1103,7 +1124,7 @@ impl<'a> ComparisonSide<'a> {
             side: Side::Base,
         }
     }
-    fn target(capture: &'a Capture, key: &'a str, bits: u8) -> Self {
+    fn target(capture: &'a Capture, key: &'a str, bits: u16) -> Self {
         Self {
             capture,
             key,
@@ -1190,21 +1211,22 @@ impl ReportSummary {
 }
 
 impl EffectDifference {
-    fn with_runtime(self, base: u8, target: u8) -> Self {
+    fn with_runtime(self, base: u16, target: u16) -> Self {
+        // Category names also occur in direct-operation evidence. Emit the
+        // shared fact once, preserving runtime-first display order.
+        let merge = |bits, additional: Vec<String>| {
+            let mut seen = std::collections::HashSet::new();
+            effect_names(bits)
+                .into_iter()
+                .chain(additional)
+                .filter(|name| seen.insert(name.clone()))
+                .collect()
+        };
         Self {
-            added: effect_names(target & !base)
-                .into_iter()
-                .chain(self.added)
-                .collect(),
-            removed: effect_names(base & !target)
-                .into_iter()
-                .chain(self.removed)
-                .collect(),
-            base: effect_names(base).into_iter().chain(self.base).collect(),
-            target: effect_names(target)
-                .into_iter()
-                .chain(self.target)
-                .collect(),
+            added: merge(target & !base, self.added),
+            removed: merge(base & !target, self.removed),
+            base: merge(base, self.base),
+            target: merge(target, self.target),
         }
     }
 }

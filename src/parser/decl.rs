@@ -4,11 +4,17 @@ use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::lexer::token::TokenKind;
 use crate::parser::ast::ExprKind;
 
-const EFFECT_CONTRACT_NAMES: [&str; 8] = [
+const EFFECT_CONTRACT_NAMES: [&str; 14] = [
     "no_wait",
     "no_block",
     "no_suspend",
     "no_io",
+    "no_fs_write",
+    "no_fs_read",
+    "no_console",
+    "no_net",
+    "no_process",
+    "no_other_io",
     "no_io_except_callbacks",
     "no_panic",
     "no_alloc",
@@ -213,6 +219,13 @@ impl Parser {
                     "no_block" => EffectContractKind::NoBlock,
                     "no_suspend" => EffectContractKind::NoSuspend,
                     "no_io" => EffectContractKind::NoIo,
+                    "no_fs_write" => EffectContractKind::NoFsWrite,
+                    "no_fs_read" => EffectContractKind::NoFsRead,
+                    "no_console" => EffectContractKind::NoConsole,
+                    "no_net" => EffectContractKind::NoNet,
+                    "no_process" => EffectContractKind::NoProcess,
+                    "no_other_io" => EffectContractKind::NoOtherIo,
+
                     "no_io_except_callbacks" => EffectContractKind::NoIoExceptCallbacks,
                     "no_panic" => EffectContractKind::NoPanic,
                     "no_alloc" => EffectContractKind::NoAlloc,
@@ -1860,7 +1873,7 @@ mod effect_contract_diagnostic_tests {
                 assert_eq!(
                     error.helps,
                     [format!(
-                        "valid effect contracts: no_wait, no_block, no_suspend, no_io, no_io_except_callbacks, no_panic, no_alloc, pure; did you mean `{closest}`?"
+                        "valid effect contracts: no_wait, no_block, no_suspend, no_io, no_fs_write, no_fs_read, no_console, no_net, no_process, no_other_io, no_io_except_callbacks, no_panic, no_alloc, pure; did you mean `{closest}`?"
                     )]
                 );
             }

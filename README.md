@@ -770,3 +770,23 @@ types; `_` can also discard the entire element. Bindings are immutable and scope
 to the body, so loop annotations cannot refer to destructured names. Patterns that
 can fail to match an element are rejected; use a `match` inside the body to filter
 values. See [the loop-pattern example](example/for_patterns.wi).
+
+I/O contracts can prohibit individual kinds of external access:
+`@effects(no_fs_write, no_net)` permits file reads and console output while
+rejecting file writes and networking, including effects of callees. The other
+categories are `no_fs_read`, `no_console`, `no_process`, and `no_other_io`.
+`no_io` prohibits all categories. These are static checks with call-chain
+witnesses and add no runtime permission checks.
+
+File writes include creation/truncation by `fs::write_string` and deletion by
+`fs::remove_file`, including their async variants. Reads include
+`fs::read_to_string` and `fs::exists` and their async variants. There is currently
+no standard rename or directory-mutation API. `fs::temp_path` reads environment
+and process information and is classified as process access. Console covers
+print/eprint variants; network operations are network access; known remaining
+external operations use the other category. Unknown indirect calls and
+unreviewed foreign code can perform every category; they cannot prove a
+category prohibition. Existing reviewed Rust `no_io` assumptions remain a
+trusted boundary, not verification of the Rust body. Category-specific foreign
+assumptions are not introduced. `willow effects` and `verify-edit` use the same
+category classification as contracts.

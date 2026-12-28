@@ -29,11 +29,11 @@ const REASONS: [UnknownReasonCode; 12] = [
 /// Per-body boundary indexes avoid rescanning all sites for each unresolved
 /// target or fallback reason. Ordinary occurrences win each union.
 struct BoundaryMasks<'a> {
-    targets: HashMap<&'a str, u8>,
+    targets: HashMap<&'a str, u16>,
     target_locations: HashMap<&'a str, &'a Location>,
-    fallbacks: HashMap<&'a str, u8>,
-    locations: HashMap<(&'a str, usize, usize), u8>,
-    unknown: Option<u8>,
+    fallbacks: HashMap<&'a str, u16>,
+    locations: HashMap<(&'a str, usize, usize), u16>,
+    unknown: Option<u16>,
 }
 impl<'a> BoundaryMasks<'a> {
     fn new(snapshot: &'a Snapshot, index: &graph::Index<'_>, i: usize) -> Self {
@@ -109,14 +109,14 @@ impl<'a> BoundaryMasks<'a> {
         result
     }
 
-    fn location(&self, location: &Location) -> u8 {
+    fn location(&self, location: &Location) -> u16 {
         self.locations
             .get(&(location.path.as_str(), location.start, location.end))
             .copied()
             .unwrap_or(RuntimeEffects::ALL.bits())
     }
 
-    fn reason(&self, reason: &str) -> u8 {
+    fn reason(&self, reason: &str) -> u16 {
         let mask = if reason == "indirect-or-unresolved" {
             self.unknown
         } else {
@@ -248,7 +248,7 @@ pub struct WitnessEvidence {
 #[derive(Debug, Clone, Serialize)]
 pub struct EffectState<W = WitnessEvidence, R = UnknownReason, A = assumptions::Assumption> {
     pub assumption: Option<A>,
-    pub effect: u8,
+    pub effect: u16,
     pub evidence_kind: EvidenceKind,
     pub state: State,
     pub unknown_reasons: Vec<R>,
@@ -520,7 +520,8 @@ impl Analysis {
                 // exclude worker blocking through their explicit assumption.
                 declared_absent[i] = declared_absent[i].union(RuntimeEffects::MAY_BLOCK);
                 if bridge.symbol.assumes_no_io() {
-                    declared_absent[i] = declared_absent[i].union(RuntimeEffects::MAY_IO);
+                    declared_absent[i] = declared_absent[i]
+                        .union(RuntimeEffects::MAY_IO.union(RuntimeEffects::IO_CATEGORIES));
                 }
                 if bridge.symbol.assumes_no_block() {
                     declared_absent[i] = declared_absent[i].union(RuntimeEffects::MAY_SUSPEND);
@@ -720,7 +721,7 @@ impl Analysis {
             }
         }
     }
-    fn edge_mask(&self, caller: usize, callee: usize) -> u8 {
+    fn edge_mask(&self, caller: usize, callee: usize) -> u16 {
         if self.spawn_only_edges.contains(&(caller, callee)) {
             RuntimeEffects::ALL
                 .difference(RuntimeEffects::MAY_SUSPEND)
@@ -729,13 +730,13 @@ impl Analysis {
             RuntimeEffects::ALL.bits()
         }
     }
-    fn reason(&mut self, function: usize, bits: u8, reason: usize, location: Option<&Location>) {
+    fn reason(&mut self, function: usize, bits: u16, reason: usize, location: Option<&Location>) {
         self.named_reason(function, bits, reason, location, None);
     }
     fn named_reason(
         &mut self,
         function: usize,
-        bits: u8,
+        bits: u16,
         reason: usize,
         location: Option<&Location>,
         callee: Option<&dyn std::fmt::Display>,
@@ -779,8 +780,14 @@ impl Analysis {
         self.facts[function]
             .iter()
             .enumerate()
+            .filter(|(bit, _)| *bit != 7)
             .map(|(bit, fact)| {
-                let assumed = if (1 << bit) == RuntimeEffects::MAY_IO.bits() {
+                let assumed = if (1 << bit)
+                    & RuntimeEffects::MAY_IO
+                        .union(RuntimeEffects::IO_CATEGORIES)
+                        .bits()
+                    != 0
+                {
                     assumptions.no_io
                 } else if (1 << bit) == RuntimeEffects::MAY_BLOCK.bits() {
                     assumptions.no_block
@@ -795,7 +802,7 @@ impl Analysis {
                     .flatten()
                     .map(|&i| reason(&self.reasons[i]))
                     .collect();
-                let mask = 1u8 << bit;
+                let mask = 1u16 << bit;
                 if let Some(judged) = self.judged[function].filter(|_| Judged::BITS & mask != 0) {
                     // The judged summary is the one every consumer reads: it
                     // replaces the monomorphic bound for the bits it decides.
@@ -829,7 +836,7 @@ impl Analysis {
                     };
                 }
                 EffectState {
-                    effect: 1u8 << bit,
+                    effect: 1u16 << bit,
                     state: if fact.witness.is_some() {
                         State::May
                     } else if !reasons.is_empty() {
@@ -868,8 +875,9 @@ impl Analysis {
     }
     pub fn typed_unavailable() -> Vec<EffectState> {
         (0..COUNT)
+            .filter(|&bit| bit != 7)
             .map(|bit| EffectState {
-                effect: 1u8 << bit,
+                effect: 1u16 << bit,
                 state: State::Unknown,
                 evidence_kind: EvidenceKind::Unknown,
                 assumption: None,
@@ -992,7 +1000,7 @@ mod tests {
             semantic,
         }
     }
-    fn witness(s: &mut Snapshot, i: usize, bit: u8, kind: &str, operation: &str) {
+    fn witness(s: &mut Snapshot, i: usize, bit: u16, kind: &str, operation: &str) {
         s.functions[i].runtime_effects |= bit;
         s.semantic.witnesses.entry(format!("f{i}")).or_default().push(serde_json::from_value(json!({"effect":bit,"witness":{
             "kind":kind,"cause":{"operation":operation,"location":{"path":"test.wi","start":i*10+1,"end":i*10+2}}
@@ -1360,7 +1368,16 @@ mod tests {
                     serde_json::to_vec(&owned).unwrap(),
                     serde_json::to_vec(&borrowed).unwrap()
                 );
-                assert_eq!(owned.len(), COUNT);
+                assert_eq!(
+                    owned.len(),
+                    RuntimeEffects::ALL.bits().count_ones() as usize
+                );
+                assert_eq!(owned.len(), Analysis::typed_unavailable().len());
+                assert!(
+                    owned
+                        .iter()
+                        .all(|state| state.effect != RuntimeEffects::MAY_CHECKED_PANIC.bits())
+                );
                 assert!(owned.iter().any(|state| state.witness.is_some()));
                 assert!(owned.iter().any(|state| !state.unknown_reasons.is_empty()));
             }
@@ -1722,7 +1739,10 @@ mod tests {
             );
             let analysis = Analysis::new(&s);
             assert_eq!(analysis.reasons.len(), 1);
-            assert_eq!(analysis.edge_visits, COUNT * (n - 1));
+            assert_eq!(
+                analysis.edge_visits,
+                RuntimeEffects::ALL.bits().count_ones() as usize * (n - 1)
+            );
             assert_eq!(
                 analysis.output(0)[0]["unknown_reasons"][0]["callee"],
                 "receiver.work"

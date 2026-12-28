@@ -951,7 +951,7 @@ pub(super) fn ambiguity_hint(selector: &str, kind: &str, position: Option<&str>)
     hint
 }
 
-fn effect_names(bits: Option<u8>) -> String {
+fn effect_names(bits: Option<u16>) -> String {
     use willow_abi::RuntimeEffects as E;
     let Some(bits) = bits else {
         return "unavailable".into();
@@ -964,6 +964,12 @@ fn effect_names(bits: Option<u8>) -> String {
         (E::NO_PREEMPT_REGION, "may-run-without-preemption"),
         (E::MAY_PANIC, "may-panic"),
         (E::MAY_IO, "may-io"),
+        (E::IO_CONSOLE, "may-io:console"),
+        (E::IO_FS_READ, "may-io:fs-read"),
+        (E::IO_FS_WRITE, "may-io:fs-write"),
+        (E::IO_NET, "may-io:net"),
+        (E::IO_PROCESS, "may-io:process"),
+        (E::IO_OTHER, "may-io:other"),
     ]
     .into_iter()
     .filter_map(|(effect, name)| (bits & effect.bits() != 0).then_some(name))
@@ -1402,7 +1408,7 @@ fn compact_effect_evidence(
     ];
     #[derive(Default)]
     struct Entry {
-        bits: u8,
+        bits: u16,
         fields: [Vec<String>; KEYS.len()],
         location: Option<String>,
         reasons: Vec<usize>,
@@ -1920,16 +1926,16 @@ impl Serialize for PackageSourceJson<'_> {
     }
 }
 
-// These eight complete schema literals are independent of every project and
+// These complete schema literals are independent of every project and
 // request. Reuse their encoding, not query results or evidence, so the common
 // proven-absent state does not repeatedly escape the same six field names.
-static ABSENT_EFFECT_JSON: std::sync::LazyLock<[Box<serde_json::value::RawValue>; 8]> =
+static ABSENT_EFFECT_JSON: std::sync::LazyLock<[Box<serde_json::value::RawValue>; 14]> =
     std::sync::LazyLock::new(|| {
         std::array::from_fn(|bit| {
             use willow_compiler::ai::query_result::{EffectState, EvidenceKind, State};
             let value: EffectState = EffectState {
                 assumption: None,
-                effect: 1u8 << bit,
+                effect: 1u16 << bit,
                 evidence_kind: EvidenceKind::CompilerProven,
                 state: State::None,
                 unknown_reasons: Vec::new(),
@@ -1945,6 +1951,7 @@ fn absent_effect_json(
 ) -> Option<&'static serde_json::value::RawValue> {
     use willow_compiler::ai::query_result::{EvidenceKind, State};
     (value.effect.is_power_of_two()
+        && value.effect.trailing_zeros() < willow_abi::RuntimeEffects::BIT_COUNT
         && value.state == State::None
         && value.evidence_kind == EvidenceKind::CompilerProven
         && value.assumption.is_none()
@@ -3008,7 +3015,7 @@ mod tests {
             serde_json::from_value(v).unwrap()
         });
         ExplainedEffect {
-            effect: value["effect"].as_u64().unwrap() as u8,
+            effect: value["effect"].as_u64().unwrap() as u16,
             status: value["status"].as_str().map(Into::into),
             witness,
             via_function: value["via_function"].as_str().map(str::to_owned),
@@ -3049,8 +3056,8 @@ mod tests {
                     .collect()
             }),
             bounds: value.get("bounds").map(|bounds| EffectBounds {
-                runtime: bounds["runtime"].as_u64().unwrap() as u8,
-                compiler: bounds["compiler"].as_u64().map(|bits| bits as u8),
+                runtime: bounds["runtime"].as_u64().unwrap() as u16,
+                compiler: bounds["compiler"].as_u64().map(|bits| bits as u16),
                 judged: None,
             }),
             effect_evidence: value["effect_evidence"]
@@ -3297,7 +3304,7 @@ mod tests {
                     effects: (0..8)
                         .map(|bit| EffectState {
                             assumption: None,
-                            effect: 1u8 << bit,
+                            effect: 1u16 << bit,
                             evidence_kind: EvidenceKind::CompilerProven,
                             state: State::None,
                             unknown_reasons: Vec::new(),
@@ -3341,7 +3348,9 @@ mod tests {
         use willow_compiler::ai::query_result::{
             EffectState, EvidenceKind, State, UnknownReason, UnknownReasonCode, WitnessEvidence,
         };
-        for effect in [0, 1, 2, 3, 4, 7, 8, 16, 32, 64, 128, 255] {
+        for effect in [
+            0, 1, 2, 3, 4, 7, 8, 16, 32, 64, 128, 255, 256, 512, 1024, 2048, 4096, 8192, 16384,
+        ] {
             for state in [State::None, State::May, State::Unknown] {
                 for evidence_kind in [
                     EvidenceKind::CompilerProven,
@@ -3385,7 +3394,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(ABSENT_EFFECT_JSON.len(), 8);
+        assert_eq!(
+            ABSENT_EFFECT_JSON.len(),
+            willow_abi::RuntimeEffects::BIT_COUNT as usize
+        );
         assert!(
             ABSENT_EFFECT_JSON
                 .iter()

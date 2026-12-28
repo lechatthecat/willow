@@ -2639,3 +2639,221 @@ fn relative_io_contract_generic_and_method_controls() {
         }
     }
 }
+
+#[test]
+fn io_category_contract_controls() {
+    let cases = [
+        ("no_fs_write", r#"let _ = fs::read_to_string("x");"#, false),
+        ("no_fs_write", "println(1);", false),
+        ("no_fs_write", r#"let _ = fs::exists("x");"#, false),
+        (
+            "no_fs_write",
+            r#"let _ = fs::write_string("x", "y");"#,
+            true,
+        ),
+        ("no_fs_write", r#"let _ = fs::remove_file("x");"#, true),
+        (
+            "no_fs_write",
+            r#"let _ = fs::write_string_async("x", "y");"#,
+            true,
+        ),
+        (
+            "no_fs_write",
+            r#"let _ = fs::remove_file_async("x");"#,
+            true,
+        ),
+        (
+            "no_fs_write",
+            r#"let _ = fs::read_to_string_async("x");"#,
+            false,
+        ),
+        ("no_fs_write", r#"let _ = fs::exists_async("x");"#, false),
+        ("no_fs_read", r#"let _ = fs::read_to_string("x");"#, true),
+        ("no_fs_read", r#"let _ = fs::exists("x");"#, true),
+        (
+            "no_fs_read",
+            r#"let _ = fs::write_string("x", "y");"#,
+            false,
+        ),
+        ("no_fs_write", r#"let _ = fs::temp_path("x");"#, false),
+        ("no_fs_read", r#"let _ = fs::temp_path("x");"#, false),
+        ("no_process", r#"let _ = fs::temp_path("x");"#, true),
+        ("no_console", "println(1);", true),
+        ("no_console", "eprintln(1);", true),
+        (
+            "no_console",
+            r#"let _ = fs::write_string("x", "y");"#,
+            false,
+        ),
+        ("no_net", "println(1);", false),
+        ("no_net", r#"let _ = net::bind("127.0.0.1:0");"#, true),
+        ("no_fs_write", r#"let _ = net::bind("127.0.0.1:0");"#, false),
+        ("no_process", "let _ = env::args_len();", true),
+        ("no_fs_write", "let _ = env::args_len();", false),
+        ("no_other_io", "let _ = time::now_ns();", true),
+        ("no_fs_write", "let _ = time::now_ns();", false),
+        ("no_other_io", "println(1);", false),
+        (
+            "no_fs_write,no_console",
+            r#"let _ = fs::exists("x");"#,
+            false,
+        ),
+        ("no_fs_write,no_console", "println(1);", true),
+        ("no_io", r#"let _ = fs::exists("x");"#, true),
+        ("no_io", "println(1);", true),
+    ];
+    for (contract, body, rejected) in cases {
+        for indirect in [false, true] {
+            let source = if indirect {
+                format!(
+                    "import std::fs; fn leaf() {{ {body} }} @effects({contract}) fn guard() {{ leaf(); }} fn main() {{}}"
+                )
+            } else {
+                format!(
+                    "import std::fs; @effects({contract}) fn guard() {{ {body} }} fn main() {{}}"
+                )
+            };
+            let errors = contract_errors(&source);
+            assert_eq!(!errors.is_empty(), rejected, "{source}: {errors:?}");
+            assert!(
+                errors.iter().all(|e| e.code == ErrorCode::E2610),
+                "{source}: {errors:?}"
+            );
+            if rejected {
+                assert!(
+                    errors[0].notes.iter().any(|n| n.contains("call chain:")),
+                    "{errors:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn io_category_contract_equivalent_calls() {
+    let forms = [
+        "fn leaf(){ OP } @effects(no_fs_write) fn guard(){leaf();}",
+        "fn leaf(){ OP } @effects(no_fs_write) fn guard(){let f=leaf; f();}",
+        "fn apply(f:fn()){f();} fn leaf(){OP} @effects(no_fs_write) fn guard(){apply(leaf);}",
+        "@effects(no_fs_write) fn guard(){let f=||{OP}; f();}",
+        "fn apply(f:fn()){f();} @effects(no_fs_write) fn guard(){apply(||{OP});}",
+        "fn leaf(n:i64){if n>0 {leaf(n-1);} OP} @effects(no_fs_write) fn guard(){leaf(2);}",
+        "fn left(n:i64){if n>0 {right(n-1);} OP} fn right(n:i64){left(n);} @effects(no_fs_write) fn guard(){left(2);}",
+        "class C {pub fn run(self){OP}} @effects(no_fs_write) fn guard(){new C().run();}",
+        "fn leaf(){OP} @effects(no_fs_write) fn guard(){spawn leaf();}",
+        "@effects(no_fs_write) fn guard(){println(1); OP println(2);}",
+    ];
+    for form in forms {
+        for (operation, reject) in [
+            (r#"let _ = fs::write_string("x","y");"#, true),
+            (r#"let _ = fs::read_to_string("x");"#, false),
+        ] {
+            let source = format!(
+                "import std::fs; {} fn main(){{}}",
+                form.replace("OP", operation)
+            );
+            let errors = contract_errors(&source);
+            assert_eq!(!errors.is_empty(), reject, "{source}: {errors:?}");
+            assert!(
+                errors.iter().all(|e| e.code == ErrorCode::E2610),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn io_category_contract_unknown_boundaries() {
+    for contract in [
+        "no_fs_write",
+        "no_fs_read",
+        "no_console",
+        "no_net",
+        "no_process",
+        "no_other_io",
+    ] {
+        for body in [
+            "pub fn guard(f:fn()){f();} fn caller(){guard(foreign);}",
+            "pub fn guard(){foreign();}",
+            "pub fn guard(c: &mut I){c.run();}",
+        ] {
+            let import = if body.contains("foreign") {
+                "import native::foreign;"
+            } else {
+                ""
+            };
+            let source = format!(
+                "{import} interface I {{ fn run(self); }} @effects({contract}) {body} fn main(){{}}"
+            );
+            let errors = contract_errors(&source);
+            assert!(!errors.is_empty(), "{source}");
+            assert!(
+                errors.iter().any(|e| e.code == ErrorCode::E2610),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn io_category_contract_reviewed_foreign_trust() {
+    let contracts = "no_fs_write,no_fs_read,no_console,no_net,no_process,no_other_io";
+    let source = format!("@effects({contracts}) fn guard(){{foreign();}} fn main(){{guard();}}");
+    for reviewed in [false, true] {
+        let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
+        let (mut program, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty());
+        let (mut native, errors) = crate::rust_module::parse(
+            std::path::Path::new("native.rs"),
+            "#[willow::assume(no_io)] pub fn foreign() {}",
+            crate::diagnostics::FileId(1),
+        );
+        assert!(errors.is_empty());
+        for item in &mut native.items {
+            if let Item::Function(f) = item {
+                f.rust_bridge.as_mut().unwrap().review_current = reviewed;
+            }
+        }
+        program.items.extend(native.items);
+        let mut checker = TypeChecker::new();
+        checker.check_program(&program);
+        let errors: Vec<_> = checker
+            .errors
+            .iter()
+            .filter(|e| e.severity == Severity::Error)
+            .collect();
+        assert_eq!(errors.is_empty(), reviewed, "{reviewed}: {errors:?}");
+        assert!(
+            errors.iter().all(|e| e.code == ErrorCode::E2610),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn io_category_contract_complete_set_implication() {
+    let kinds = [
+        EffectContractKind::NoFsWrite,
+        EffectContractKind::NoFsRead,
+        EffectContractKind::NoConsole,
+        EffectContractKind::NoNet,
+        EffectContractKind::NoProcess,
+        EffectContractKind::NoOtherIo,
+    ];
+    let declarations: Vec<_> = kinds
+        .into_iter()
+        .map(|kind| EffectContract {
+            kind,
+            span: Span::new(0, 0, 1, 1),
+        })
+        .collect();
+    assert!(preserves_contract(&declarations, EffectContractKind::NoIo));
+    assert!(preserves_contract(
+        &declarations,
+        EffectContractKind::NoIoExceptCallbacks
+    ));
+    assert!(!preserves_contract(
+        &declarations[..5],
+        EffectContractKind::NoIo
+    ));
+}

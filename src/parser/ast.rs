@@ -407,6 +407,13 @@ pub enum EffectContractKind {
     NoBlock,
     NoSuspend,
     NoIo,
+    NoFsWrite,
+    NoFsRead,
+    NoConsole,
+    NoNet,
+    NoProcess,
+    NoOtherIo,
+
     /// No IO except effects of invoked callback parameters.
     NoIoExceptCallbacks,
     NoPanic,
@@ -414,6 +421,17 @@ pub enum EffectContractKind {
 }
 
 impl EffectContractKind {
+    /// For negative guarantees, excluding every I/O category excludes aggregate I/O.
+    /// This is not a normalization of possible runtime effects.
+    pub fn normalize_forbidden(bits: u16) -> u16 {
+        use willow_abi::RuntimeEffects as E;
+        if bits & E::IO_CATEGORIES.bits() == E::IO_CATEGORIES.bits() {
+            bits | E::MAY_IO.bits()
+        } else {
+            bits
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Pure => "pure",
@@ -424,6 +442,13 @@ impl EffectContractKind {
             Self::NoBlock => "no_block",
             Self::NoSuspend => "no_suspend",
             Self::NoIo => "no_io",
+            Self::NoFsWrite => "no_fs_write",
+            Self::NoFsRead => "no_fs_read",
+            Self::NoConsole => "no_console",
+            Self::NoNet => "no_net",
+            Self::NoProcess => "no_process",
+            Self::NoOtherIo => "no_other_io",
+
             Self::NoIoExceptCallbacks => "no_io_except_callbacks",
             Self::NoPanic => "no_panic",
             Self::NoAlloc => "no_alloc",
@@ -437,7 +462,14 @@ impl EffectContractKind {
             Self::NoWait => E::MAY_BLOCK.union(E::MAY_SUSPEND),
             Self::NoBlock => E::MAY_BLOCK,
             Self::NoSuspend => E::MAY_SUSPEND,
-            Self::NoIo | Self::NoIoExceptCallbacks => E::MAY_IO,
+            Self::NoIo | Self::NoIoExceptCallbacks => E::MAY_IO.union(E::IO_CATEGORIES),
+            Self::NoFsWrite => E::IO_FS_WRITE,
+            Self::NoFsRead => E::IO_FS_READ,
+            Self::NoConsole => E::IO_CONSOLE,
+            Self::NoNet => E::IO_NET,
+            Self::NoProcess => E::IO_PROCESS,
+            Self::NoOtherIo => E::IO_OTHER,
+
             Self::NoPanic => E::MAY_PANIC.union(E::MAY_CHECKED_PANIC),
             Self::NoAlloc => E::MAY_ALLOCATE,
         }

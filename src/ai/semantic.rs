@@ -36,7 +36,7 @@ pub struct SemanticFacts {
     pub flows: Vec<Flow>,
     #[serde(serialize_with = "super::evidence::serialize_facts")]
     pub witnesses: BTreeMap<String, Vec<EffectFact>>,
-    pub compiler_effects: BTreeMap<String, u8>,
+    pub compiler_effects: BTreeMap<String, u16>,
     #[serde(default)]
     pub panic_evidence: BTreeMap<String, crate::semantic::type_checker::PanicEvidence>,
     /// The contract judgment's closed summary of each owned callable: the
@@ -173,7 +173,7 @@ pub(super) struct Captured {
     pub builtin_calls: Vec<(FunctionId, Span, FunctionId)>,
     pub io_operations: HashMap<FunctionId, BTreeSet<super::io_effects::IoOperation>>,
     pub witnesses: HashMap<FunctionId, Vec<EffectFact>>,
-    pub compiler_effects: HashMap<FunctionId, u8>,
+    pub compiler_effects: HashMap<FunctionId, u16>,
     pub panic_evidence: HashMap<FunctionId, crate::semantic::type_checker::PanicEvidence>,
     pub judged: HashMap<FunctionId, crate::semantic::param_effects::Judged>,
     // Keep operation sites separate so capability replacement scans stay bounded.
@@ -185,7 +185,7 @@ mod flow;
 use flow::{Body, CapturedExpression};
 // Prefer an explicit allocation over an incidental panic path or a propagated
 // capability. Equal-ranked witnesses retain stable traversal order.
-fn prefer_allocation(effect: u8, candidate: &Witness, existing: &Witness) -> bool {
+fn prefer_allocation(effect: u16, candidate: &Witness, existing: &Witness) -> bool {
     effect == RuntimeEffects::MAY_ALLOCATE.bits()
         && candidate
             .operation()
@@ -272,7 +272,7 @@ impl Captured {
                 paths: None,
             });
     }
-    pub fn capability(&mut self, function: FunctionId, bits: u8, span: Span, operation: &str) {
+    pub fn capability(&mut self, function: FunctionId, bits: u16, span: Span, operation: &str) {
         let operation = CapabilityOperation::from(operation);
         let witnesses = self.witnesses.entry(function).or_default();
         for bit in 0..RuntimeEffects::BIT_COUNT {
@@ -801,11 +801,11 @@ pub(super) fn local_ranges(locations: &[Location]) -> Vec<(&str, usize, usize)> 
 /// One source site/effect is one explanation, even when both the compiler
 /// and runtime ABI observed it. Keep source-less evidence independent.
 trait EvidenceSite {
-    fn effect(&self) -> u8;
+    fn effect(&self) -> u16;
     fn witness(&self) -> Option<&Witness>;
 }
 impl EvidenceSite for EffectFact {
-    fn effect(&self) -> u8 {
+    fn effect(&self) -> u16 {
         self.effect
     }
     fn witness(&self) -> Option<&Witness> {
@@ -813,7 +813,7 @@ impl EvidenceSite for EffectFact {
     }
 }
 impl EvidenceSite for ExplainedEffect {
-    fn effect(&self) -> u8 {
+    fn effect(&self) -> u16 {
         self.effect
     }
     fn witness(&self) -> Option<&Witness> {
@@ -2296,7 +2296,7 @@ struct EffectWalk<'a> {
     // until its source-bearing path has been visited.
     unlocated_tasks: std::collections::VecDeque<(usize, usize)>,
     witness: Vec<Traversal>,
-    evidence: BTreeMap<u8, ExplainedEffect>,
+    evidence: BTreeMap<u16, ExplainedEffect>,
     unknown_causes: Vec<UnknownCause>,
     suspension_sites: Vec<ExplainedEffect>,
     // Child waits remain useful source evidence but do not establish a wait

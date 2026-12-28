@@ -3219,7 +3219,7 @@ fn shared_key_count(capture: &Capture) -> usize {
     }
     members.values().filter(|n| **n > 1).count()
 }
-const IO_BIT: u8 = RuntimeEffects::MAY_IO.bits();
+const IO_BIT: u16 = RuntimeEffects::MAY_IO.bits();
 #[test]
 fn semantic_diff_shared_candidate_keys_never_form_cause_cycles() {
     for (case, source) in shared_candidate_key_sources() {
@@ -4056,4 +4056,127 @@ fn semantic_diff_io_git_destination_regression() {
 fn semantic_diff_io_resource_display_preserves_literal_text() {
     let input = "io-operation:fs-write:fs::write_string resource=\"<function-value candidates:literal>#123\"";
     assert_eq!(matching::human_name(input, &Default::default()), input);
+}
+
+#[test]
+fn semantic_diff_io_category_contract_consistency() {
+    for (before, after, expected) in [
+        (
+            r#"fs::read_to_string("a");"#,
+            r#"fs::read_to_string("a");println(1);"#,
+            true,
+        ),
+        (
+            r#"fs::read_to_string("a");println(1);"#,
+            r#"println(1);fs::read_to_string("a");"#,
+            false,
+        ),
+    ] {
+        let source =
+            |body| format!("@effects(no_fs_write) fn safe(){{{body}}} fn main(){{safe();}}");
+        let (base, target) = captures(&source(before), &source(after));
+        let result = compare(&base, &target, true).unwrap();
+        for bit in [RuntimeEffects::IO_FS_READ, RuntimeEffects::IO_CONSOLE] {
+            for function in ["safe", "main"] {
+                let cause = target
+                    .causes
+                    .render(&format!("main.wi::function::{function}#0"), bit.bits());
+                assert!(cause.location.is_some(), "{cause:?}");
+            }
+        }
+        assert_eq!(result.exit_code(), i32::from(expected), "{result:?}");
+        for effects in result.changes.iter().filter_map(|c| c.effects.as_ref()) {
+            for names in [
+                &effects.added,
+                &effects.removed,
+                &effects.base,
+                &effects.target,
+            ] {
+                assert_eq!(
+                    names.len(),
+                    names.iter().collect::<std::collections::HashSet<_>>().len()
+                );
+            }
+        }
+        let (cold_base, cold_target) = captures_mode(&source(before), &source(after), false);
+        assert_eq!(
+            wire(&result),
+            wire(&compare(&cold_base, &cold_target, true).unwrap())
+        );
+    }
+}
+
+#[test]
+fn semantic_diff_io_category_contract_generic_and_dispatch() {
+    let forms = [
+        "fn leaf<T>(x:T){OP} @effects(no_fs_write) fn guard(){leaf(1);}",
+        "fn leaf<T>(x:T){OP} @effects(no_fs_write) fn guard(){let x:Option<Array<i64>>=Some([1]);leaf(x);}",
+        "fn leaf<T>(x:T){OP} @effects(no_fs_write) fn guard(){let x:Array<Option<i64>>=[Some(1)];leaf(x);}",
+        "interface I{fn run(self);} class C implements I{pub fn run(self){OP}} @effects(no_fs_write) fn guard(c:&mut I){c.run();} fn caller(){let mut c:I=new C();guard(&mut c);}",
+    ];
+    for form in forms {
+        for (op, reject) in [
+            (r#"fs::write_string("x","y");"#, true),
+            (r#"fs::read_to_string("x");"#, false),
+        ] {
+            let source = format!("{} fn main(){{}}", form.replace("OP", op));
+            let (_, capture) = captures(&source, &source);
+            let errors: Vec<_> = capture
+                .baseline
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == "error")
+                .collect();
+            assert_eq!(!errors.is_empty(), reject, "{source}: {errors:?}");
+            assert!(
+                errors.iter().all(|d| d.code == "E2610"),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn semantic_diff_io_category_contract_imports() {
+    for (import, call) in [
+        ("import provider;", "provider::leaf()"),
+        ("import provider as p;", "p::leaf()"),
+        ("import provider::leaf;", "leaf()"),
+    ] {
+        let scratch = tree::Scratch::new().unwrap();
+        let options = Options {
+            root: scratch.0.clone(),
+            entry: Some("main.wi".into()),
+            project: false,
+            base: String::new(),
+            fail_on_growth: false,
+            fail_on_contract_removal: false,
+        };
+        fs::write(scratch.0.join("main.wi"),format!("{import} @effects(no_fs_write) fn guard(){{println(1);{call};println(2);}} fn main(){{guard();}}")).unwrap();
+        let mut revision = crate::compiler_db::revision::AnalysisRevision::default();
+        for (operation, reject) in [
+            (r#"fs::read_to_string("x");"#, false),
+            (r#"fs::write_string("x","y");"#, true),
+            (r#"fs::read_to_string("x");"#, false),
+        ] {
+            fs::write(
+                scratch.0.join("provider.wi"),
+                format!("pub fn leaf(){{{operation}}}"),
+            )
+            .unwrap();
+            let capture = analyze(&options, &scratch, &mut revision, Path::new("main.wi")).unwrap();
+            let errors: Vec<_> = capture
+                .baseline
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == "error")
+                .collect();
+            assert_eq!(
+                !errors.is_empty(),
+                reject,
+                "{import} {operation}: {errors:?}"
+            );
+            assert!(errors.iter().all(|d| d.code == "E2610"), "{errors:?}");
+        }
+    }
 }

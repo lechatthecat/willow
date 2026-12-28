@@ -1023,6 +1023,39 @@ const FAULT_ONLY_ALLOCATION: [&str; 9] = [
     rt::willow_string_byte_at,
 ];
 
+/// Classify a resolved, known I/O builtin for contracts and semantic tooling.
+pub(crate) fn io_category(
+    target: FunctionId,
+    aliases: &std::collections::HashMap<String, String>,
+) -> (&'static str, RuntimeEffects) {
+    use RuntimeEffects as E;
+    if target.output().is_some() {
+        return ("console", E::IO_CONSOLE);
+    }
+    let owner = target.owner();
+    let module = std_function_module(target)
+        .or_else(|| {
+            owner.as_ref().map(|owner| {
+                aliases
+                    .get(owner.as_ref())
+                    .map_or(owner.as_ref(), String::as_str)
+            })
+        })
+        .unwrap_or("");
+    let module = module.strip_prefix("std::").unwrap_or(module);
+    match (module, target.name().as_ref()) {
+        ("fs", "read_to_string" | "read_to_string_async" | "exists" | "exists_async") => {
+            ("fs-read", E::IO_FS_READ)
+        }
+        ("fs", "write_string" | "write_string_async" | "remove_file" | "remove_file_async") => {
+            ("fs-write", E::IO_FS_WRITE)
+        }
+        ("fs", "temp_path") | ("env" | "process", _) => ("process", E::IO_PROCESS),
+        ("net", _) => ("net", E::IO_NET),
+        _ => ("other", E::IO_OTHER),
+    }
+}
+
 /// [`builtin_target_effects`]/[`builtin_static_effects`] as seen by effect
 /// contracts: allocation that happens only while reporting a fault is not a
 /// `no_alloc` violation. Every symbol an intrinsic may call must be
@@ -1033,6 +1066,11 @@ pub(crate) fn builtin_contract_effects(
 ) -> Option<RuntimeEffects> {
     let effects = builtin_target_effects(target)
         .or_else(|| builtin_static_effects(target, module_aliases))?;
+    let effects = if effects.contains(RuntimeEffects::MAY_IO) {
+        effects.union(io_category(*target, module_aliases).1)
+    } else {
+        effects
+    };
     let fault_only = if let Some(intrinsic) = Intrinsic::from_function_id(target) {
         let symbols = intrinsic.runtime_symbols();
         !symbols.is_empty() && symbols.iter().all(|s| FAULT_ONLY_ALLOCATION.contains(s))

@@ -309,7 +309,7 @@ pub struct TaskRelationship {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EffectFact {
-    pub effect: u8,
+    pub effect: u16,
     pub witness: Witness,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paths: Option<BuiltinPaths>,
@@ -446,7 +446,7 @@ pub(crate) fn map_call_chains<'a>(
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExplainedEffect {
-    pub effect: u8,
+    pub effect: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<EvidenceStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -463,7 +463,7 @@ pub struct ExplainedEffect {
     pub call_chain: Option<CallChain>,
 }
 impl ExplainedEffect {
-    pub fn new(effect: u8, witness: Witness, via_function: String) -> Self {
+    pub fn new(effect: u16, witness: Witness, via_function: String) -> Self {
         Self {
             effect,
             status: Some(witness.status()),

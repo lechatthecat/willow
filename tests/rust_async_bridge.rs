@@ -206,7 +206,7 @@ fn async_bridge_diagnostics_and_query() {
     let output = f.successful(&["query", "rust-bridge", "--offline", "--format", "json"]);
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["bridges"][0]["async"], true);
-    let effects = json["bridges"][0]["effects"].as_u64().unwrap() as u8;
+    let effects = json["bridges"][0]["effects"].as_u64().unwrap() as u16;
     assert_ne!(effects & willow_abi::RuntimeEffects::MAY_SUSPEND.bits(), 0);
     assert_eq!(effects & willow_abi::RuntimeEffects::MAY_BLOCK.bits(), 0);
 }

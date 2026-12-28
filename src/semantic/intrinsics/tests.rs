@@ -887,3 +887,38 @@ fn fault_only_contracts_preserve_abi_and_cover_all_symbols() {
         assert!(symbol_effects(symbol).contains(RuntimeEffects::MAY_ALLOCATE));
     }
 }
+
+#[test]
+fn io_category_contract_inventory() {
+    let aliases = std::collections::HashMap::new();
+    let expected = [
+        ("temp_path", "process"),
+        ("read_to_string", "fs-read"),
+        ("exists", "fs-read"),
+        ("read_to_string_async", "fs-read"),
+        ("exists_async", "fs-read"),
+        ("write_string", "fs-write"),
+        ("remove_file", "fs-write"),
+        ("write_string_async", "fs-write"),
+        ("remove_file_async", "fs-write"),
+    ];
+    let fs = crate::stdlib_schema::module("fs").unwrap();
+    assert_eq!(
+        fs.items.len(),
+        expected.len(),
+        "classify every new filesystem operation explicitly"
+    );
+    for item in fs.items {
+        let wanted = expected
+            .iter()
+            .find(|(name, _)| *name == item.name)
+            .expect("unclassified fs operation")
+            .1;
+        let id = std_function_id("fs", item.name);
+        let (category, bit) = io_category(id, &aliases);
+        assert_eq!(category, wanted, "{}", item.name);
+        let effects = builtin_contract_effects(&id, &aliases).unwrap();
+        assert!(effects.contains(RuntimeEffects::MAY_IO.union(bit)));
+        assert_eq!(effects.intersection(RuntimeEffects::IO_CATEGORIES), bit);
+    }
+}

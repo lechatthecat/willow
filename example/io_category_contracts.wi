@@ -1,0 +1,11 @@
+import std::fs;
+
+// Reading and console output remain available under this contract.
+@effects(no_fs_write, no_net)
+fn inspect(path: String) {
+    println(fs::exists(path));
+}
+
+fn main() {
+    inspect("example/io_category_contracts.wi");
+}

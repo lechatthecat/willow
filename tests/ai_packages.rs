@@ -362,7 +362,7 @@ fn scoped_symbol_identities_distinguish_owners_and_shadowed_bindings() {
 /// open class and the same open class in the root package stay precise.
 #[test]
 fn dependency_open_dispatch_is_an_unknown_callee_like_contract_checking() {
-    const IO: u8 = 64;
+    const IO: u16 = 64;
     let library_open = "module util; pub open class Base { pub n: i64; pub open fn run(self, x: i64) -> i64 { return x + self.n; } } pub fn drive(b: Base, x: i64) -> i64 { return b.run(x); }";
     let library_open_callback = "module util; pub open class Base { pub n: i64; pub open fn run(self, f: fn(i64) -> i64, x: i64) -> i64 { return f(x) + self.n; } } pub fn drive(b: Base, x: i64) -> i64 { return b.run(|v: i64| v + 1, x); }";
     // The body also makes a resolved function-value call: its inferred

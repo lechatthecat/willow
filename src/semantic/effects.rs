@@ -73,19 +73,19 @@ impl<W: serde::Serialize> serde::Serialize for EffectSummary<W> {
 }
 impl<'de, W: serde::Deserialize<'de>> serde::Deserialize<'de> for EffectSummary<W> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (bits, witnesses): (u8, BTreeMap<u32, W>) =
+        let (bits, witnesses): (u16, BTreeMap<u32, W>) =
             serde::Deserialize::deserialize(deserializer)?;
         let effects = stored_effect_bits(bits).map_err(serde::de::Error::custom)?;
         if !witnesses
             .keys()
-            .all(|&bit| bit <= RuntimeEffects::BIT_COUNT && effects.intersects(effect_bit(bit)))
+            .all(|&bit| bit < RuntimeEffects::BIT_COUNT && effects.intersects(effect_bit(bit)))
         {
             return Err(serde::de::Error::custom("invalid effect witness bit"));
         }
         Ok(Self { effects, witnesses })
     }
 }
-pub(crate) fn stored_effect_bits(bits: u8) -> anyhow::Result<RuntimeEffects> {
+pub(crate) fn stored_effect_bits(bits: u16) -> anyhow::Result<RuntimeEffects> {
     let mut value = RuntimeEffects::NONE;
     for bit in 0..RuntimeEffects::BIT_COUNT {
         if bits & (1 << bit) != 0 {
@@ -104,7 +104,7 @@ pub(crate) mod effect_bits_wire {
         value: &RuntimeEffects,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u8(value.bits())
+        serializer.serialize_u16(value.bits())
     }
     pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
@@ -219,26 +219,20 @@ impl<W: Clone + Ord> EffectSummary<W> {
 
 /// Decode runtime and compiler-internal witness slots without changing the ABI.
 fn effect_bit(index: u32) -> RuntimeEffects {
-    if index == RuntimeEffects::BIT_COUNT {
+    if index == 7 {
         RuntimeEffects::MAY_CHECKED_PANIC
     } else {
         RuntimeEffects::from_bit(index)
     }
 }
 
-/// Runtime effects plus the compiler-internal checked-panic bit and its witness.
 fn propagated_bits() -> impl Iterator<Item = (u32, RuntimeEffects)> {
-    (0..RuntimeEffects::BIT_COUNT)
-        .map(|bit| (bit, RuntimeEffects::from_bit(bit)))
-        .chain(std::iter::once((
-            RuntimeEffects::BIT_COUNT,
-            RuntimeEffects::MAY_CHECKED_PANIC,
-        )))
+    (0..RuntimeEffects::BIT_COUNT).map(|bit| (bit, effect_bit(bit)))
 }
 
 /// Every effect that owns a witness slot, including the compiler-internal
 /// checked-panic bit. Witness comparisons and size accounting must use this,
-/// not `0..BIT_COUNT`, or the checked-panic witness is silently ignored.
+/// not runtime-only enumeration, which excludes checked panic.
 pub(crate) fn witnessed_effects() -> impl Iterator<Item = RuntimeEffects> {
     propagated_bits().map(|(_, effect)| effect)
 }
@@ -1306,11 +1300,11 @@ pub(crate) struct StoredEffectSolution<W> {
 struct StoredEffectEquation {
     id: FunctionId,
     seed: usize,
-    edges: Vec<(FunctionId, u8)>,
+    edges: Vec<(FunctionId, u16)>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredEffectSummary<W> {
-    effects: u8,
+    effects: u16,
     witnesses: BTreeMap<u32, W>,
 }
 impl<W: Clone> EffectSolution<W> {
@@ -1394,10 +1388,9 @@ impl<W: Clone + Ord> StoredEffectSolution<W> {
         fn summary<W>(s: StoredEffectSummary<W>) -> anyhow::Result<EffectSummary<W>> {
             let value = stored_effect_bits(s.effects)?;
             anyhow::ensure!(
-                s.witnesses
-                    .keys()
-                    .all(|&bit| bit <= RuntimeEffects::BIT_COUNT
-                        && value.intersects(effect_bit(bit))),
+                s.witnesses.keys().all(
+                    |&bit| bit < RuntimeEffects::BIT_COUNT && value.intersects(effect_bit(bit))
+                ),
                 "invalid effect witness bit"
             );
             Ok(EffectSummary {
@@ -2729,6 +2722,59 @@ mod frozen_proof_tests {
             assert!(pops <= 4 * n, "n={n} pops={pops}");
             assert!(edges <= 8 * n + 1, "n={n} edges={edges}");
             println!("competing-solver size={n} queue_pops={pops} edges={edges}");
+        }
+    }
+
+    #[test]
+    fn io_category_contract_scaling() {
+        for shape in ["depth", "fanout"] {
+            for n in [8, 32, 128, 512] {
+                let ids: Vec<_> = (0..n)
+                    .map(|i| FunctionId::free(format!("node{i}")))
+                    .collect();
+                let mut graph = CallGraph::default();
+                let mut problem = EffectProblem::<usize>::new();
+                for i in 0..n {
+                    let target = if i == 0 {
+                        None
+                    } else {
+                        Some(ids[if shape == "depth" { i - 1 } else { 0 }])
+                    };
+                    graph.merge(
+                        ids[i],
+                        CallSites {
+                            targets: target.into_iter().collect(),
+                            ..Default::default()
+                        },
+                    );
+                    problem = problem.body(ids[i]);
+                }
+                problem = problem.seed(
+                    ids[0],
+                    RuntimeEffects::MAY_IO.union(RuntimeEffects::IO_FS_WRITE),
+                    Some(0),
+                );
+                REACHABLE_EDGE_VISITS.with(|v| v.set(0));
+                let facts = problem.solve_reachable(&graph);
+                let visits = REACHABLE_EDGE_VISITS.with(|v| v.get());
+                assert!(visits <= 4 * (n - 1), "{shape} {n}: {visits}");
+                for id in &ids {
+                    let summary = facts.get(id).unwrap();
+                    assert!(summary.contains(RuntimeEffects::IO_FS_WRITE));
+                    assert!(!summary.intersects(RuntimeEffects::IO_FS_READ));
+                    assert_eq!(summary.witness(RuntimeEffects::IO_FS_WRITE), Some(&0));
+                }
+                let summaries = facts.iter().count();
+                assert_eq!(summaries, n);
+                let bytes = serde_json::to_vec(&facts.iter().map(|(_, s)| s).collect::<Vec<_>>())
+                    .unwrap()
+                    .len();
+                assert!(bytes < 128 * n);
+                println!(
+                    "io-categories shape={shape} nodes={n} edges={} visits={visits} summaries={summaries} serialized_bytes={bytes}",
+                    n - 1
+                );
+            }
         }
     }
 

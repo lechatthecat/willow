@@ -154,7 +154,7 @@ pub struct RustBridgeSymbol {
     #[serde(default)]
     pub native_records: RecordDefinitions,
     pub output_type: Scalar,
-    pub effects: u8,
+    pub effects: u16,
     /// Developer assertion; effective only while the shared review is current.
     #[serde(default)]
     pub no_io: bool,
@@ -231,7 +231,8 @@ impl RustBridgeSymbol {
         let effects = willow_abi::RuntimeEffects::MAY_PANIC
             .union(willow_abi::RuntimeEffects::MAY_SUSPEND)
             .union(willow_abi::RuntimeEffects::MAY_ALLOCATE)
-            .union(willow_abi::RuntimeEffects::MAY_IO);
+            .union(willow_abi::RuntimeEffects::MAY_IO)
+            .union(willow_abi::RuntimeEffects::IO_CATEGORIES);
         Self {
             native: None,
             is_async: false,
@@ -253,7 +254,7 @@ impl RustBridgeSymbol {
             enums: Default::default(),
             native_records: Default::default(),
             output_type: output,
-            effects: effects.bits() | willow_abi::ffi::FOREIGN_CALL,
+            effects: effects.bits() | u16::from(willow_abi::ffi::FOREIGN_CALL),
         }
     }
     pub fn declare_no_block(&mut self) {
@@ -277,9 +278,12 @@ impl RustBridgeSymbol {
         use willow_abi::RuntimeEffects as E;
         self.review_current = current;
         self.effects &= !E::MAY_BLOCK.union(E::MAY_SUSPEND).bits();
-        self.effects |= E::MAY_IO.union(E::MAY_SUSPEND).bits();
+        self.effects |= E::MAY_IO
+            .union(E::IO_CATEGORIES)
+            .union(E::MAY_SUSPEND)
+            .bits();
         if self.assumes_no_io() {
-            self.effects &= !E::MAY_IO.bits();
+            self.effects &= !E::MAY_IO.union(E::IO_CATEGORIES).bits();
         }
         if self.assumes_no_block() {
             self.effects &= !E::MAY_SUSPEND.bits();

@@ -640,7 +640,7 @@ fn ai_snapshot_exposes_scalar_signature_symbol_and_foreign_effects() {
     assert_eq!(symbol.output_type, Scalar::I64);
     assert!(symbol.abi_symbol.starts_with("__willow_rust_"));
     assert!(!symbol.rust_crate.is_empty());
-    assert_ne!(symbol.effects & willow_abi::ffi::FOREIGN_CALL, 0);
+    assert_ne!(symbol.effects & u16::from(willow_abi::ffi::FOREIGN_CALL), 0);
     for effect in [
         willow_abi::RuntimeEffects::MAY_PANIC,
         willow_abi::RuntimeEffects::MAY_SUSPEND,
@@ -1919,11 +1919,11 @@ fn nonblocking_task_scalar_aggregate_indirect_lock_and_no_wait() {
     assert_eq!(bridge["trust"], "developer_declared");
     assert_eq!(bridge["official_verified"], false);
     assert_eq!(bridge["review_current"], true);
-    let effects = bridge["effects"].as_u64().unwrap() as u8;
+    let effects = bridge["effects"].as_u64().unwrap() as u16;
     assert_eq!(effects & willow_abi::RuntimeEffects::MAY_BLOCK.bits(), 0);
     assert_ne!(effects & willow_abi::RuntimeEffects::MAY_ALLOCATE.bits(), 0);
     assert_ne!(effects & willow_abi::RuntimeEffects::MAY_PANIC.bits(), 0);
-    assert_ne!(effects & willow_abi::ffi::FOREIGN_CALL, 0);
+    assert_ne!(effects & u16::from(willow_abi::ffi::FOREIGN_CALL), 0);
 }
 
 #[test]

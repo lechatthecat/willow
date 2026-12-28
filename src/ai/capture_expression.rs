@@ -3,7 +3,7 @@
 use super::*;
 
 impl CaptureExpressionContext<'_> {
-    pub(super) fn effects(&self, e: &Expr) -> u8 {
+    pub(super) fn effects(&self, e: &Expr) -> u16 {
         let Self {
             id: _,
             types,
@@ -160,8 +160,8 @@ impl CaptureExpressionContext<'_> {
         &self,
         e: &Expr,
         result: &mut CapturedUnit,
-        bits: &mut u8,
-    ) -> (u8, Span, &'static str) {
+        bits: &mut u16,
+    ) -> (u16, Span, &'static str) {
         let Self {
             id,
             types,
@@ -251,6 +251,12 @@ impl CaptureExpressionContext<'_> {
                         builtin_aliases,
                     )
                     .expect("resolved builtin contract");
+                    let categories = normal.intersection(RuntimeEffects::IO_CATEGORIES);
+                    if !categories.is_empty() {
+                        result
+                            .semantic
+                            .capability(id, categories.bits(), e.span(), &operation);
+                    }
                     let panic =
                         target.builtin() == Some(crate::semantic::intrinsics::FreeBuiltin::Panic);
                     result.semantic.builtin_effect_paths(

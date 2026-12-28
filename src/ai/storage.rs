@@ -371,8 +371,8 @@ pub struct FunctionChange {
     pub before: Option<String>,
     pub after: Option<String>,
     pub kind: String,
-    pub added_effects: u8,
-    pub removed_effects: u8,
+    pub added_effects: u16,
+    pub removed_effects: u16,
     pub added_callees: Vec<String>,
     pub removed_callees: Vec<String>,
 }

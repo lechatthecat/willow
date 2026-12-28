@@ -41,25 +41,7 @@ pub(super) fn builtin(
     let (category, operation, resource_arg) = if let Some(output) = target.output() {
         ("console", output.name().to_owned(), false)
     } else {
-        let category = match module {
-            "fs" if matches!(
-                name.as_ref(),
-                "read_to_string" | "read_to_string_async" | "exists" | "exists_async"
-            ) =>
-            {
-                "fs-read"
-            }
-            "fs" if matches!(
-                name.as_ref(),
-                "write_string" | "write_string_async" | "remove_file" | "remove_file_async"
-            ) =>
-            {
-                "fs-write"
-            }
-            "net" => "net",
-            "env" | "process" => "process",
-            _ => "other",
-        };
+        let category = crate::semantic::intrinsics::io_category(target, aliases).0;
         (
             category,
             format!("{module}::{name}"),
@@ -88,13 +70,13 @@ pub(super) fn builtin(
 
 pub(super) const CATEGORIES: [&str; 6] =
     ["console", "fs-read", "fs-write", "net", "process", "other"];
-pub(super) fn category_bit(category: &str) -> u8 {
+pub(super) fn category_bit(category: &str) -> u16 {
     1 << CATEGORIES
         .iter()
         .position(|candidate| *candidate == category)
         .unwrap_or(5)
 }
-pub(super) fn names(bits: u8) -> impl Iterator<Item = String> {
+pub(super) fn names(bits: u16) -> impl Iterator<Item = String> {
     CATEGORIES
         .into_iter()
         .enumerate()

@@ -142,7 +142,7 @@ pub(crate) struct VerificationSnapshotState {
     units: im::HashMap<UnitId, Unit>,
     keys: im::HashMap<Key, String>,
     reverse: im::HashMap<String, im::OrdSet<String>>,
-    own: im::HashMap<Key, u8>,
+    own: im::HashMap<Key, u16>,
     bodyless: im::HashMap<(UnitId, String), bool>,
     encoded: im::HashMap<String, usize>,
     symbol_types: im::HashMap<String, Arc<Option<Type>>>,
@@ -1857,7 +1857,7 @@ struct SnapshotInputs<'a> {
 }
 /// Projection consumes the unit captures. Move their effect maps intact so
 /// the state can install them after projection and retirement both succeed.
-struct CapturedOwnEffects(Vec<(UnitId, HashMap<FunctionId, u8>)>);
+struct CapturedOwnEffects(Vec<(UnitId, HashMap<FunctionId, u16>)>);
 
 #[cfg(test)]
 thread_local! {
@@ -1993,7 +1993,7 @@ fn compact_function(
 }
 
 /// Retained body-local effects joined with the current solved capabilities.
-fn runtime_bits(frontend: &crate::Frontend, state: &VerificationSnapshotState, key: Key) -> u8 {
+fn runtime_bits(frontend: &crate::Frontend, state: &VerificationSnapshotState, key: Key) -> u16 {
     state.own.get(&key).copied().unwrap_or(0)
         | frontend
             .db

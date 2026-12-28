@@ -222,7 +222,7 @@ pub enum AbiTy {
 
 /// Scheduler, GC, recoverable-panic and external-access effects of a runtime ABI row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RuntimeEffects(u8);
+pub struct RuntimeEffects(u16);
 
 impl RuntimeEffects {
     pub const NONE: Self = Self(0);
@@ -240,20 +240,29 @@ impl RuntimeEffects {
     /// arithmetic that this build mode wraps instead. Runtime ABI rows never
     /// carry it; it keeps checker verdicts independent of the build profile
     /// while [`RuntimeEffects::MAY_PANIC`] stays exact for code generation.
-    /// It lies outside [`RuntimeEffects::ALL`] and [`RuntimeEffects::BIT_COUNT`]:
+    /// It lies outside [`RuntimeEffects::ALL`] and runtime bit enumeration:
     /// `MAY_PANIC` already implies it, so fail-closed defaults stay sound.
     pub const MAY_CHECKED_PANIC: Self = Self(1 << 7);
 
     /// Access to external resources (console, files, network, or foreign I/O).
     pub const MAY_IO: Self = Self(1 << 6);
 
+    /// Compiler-only refinements of aggregate I/O; runtime rows keep MAY_IO.
+    pub const IO_CONSOLE: Self = Self(1 << 8);
+    pub const IO_FS_READ: Self = Self(1 << 9);
+    pub const IO_FS_WRITE: Self = Self(1 << 10);
+    pub const IO_NET: Self = Self(1 << 11);
+    pub const IO_PROCESS: Self = Self(1 << 12);
+    pub const IO_OTHER: Self = Self(1 << 13);
+    pub const IO_CATEGORIES: Self = Self(((1 << 6) - 1) << 8);
+
     /// Every effect at once. The fail-closed default for a fact the compiler
     /// cannot see: an unanalyzed callee is assumed to do everything.
-    pub const ALL: Self = Self((1 << 7) - 1);
+    pub const ALL: Self = Self(((1 << 14) - 1) & !(1 << 7));
 
     /// Number of distinct effect bits, i.e. the exclusive upper bound of the
     /// bit indices [`RuntimeEffects::bits`] can set.
-    pub const BIT_COUNT: u32 = 7;
+    pub const BIT_COUNT: u32 = 14;
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -286,14 +295,14 @@ impl RuntimeEffects {
     }
 
     /// The raw bit set, so an effect-indexed side table can be keyed by bit.
-    pub const fn bits(self) -> u8 {
+    pub const fn bits(self) -> u16 {
         self.0
     }
 
     /// The single effect at bit index `index`, or [`RuntimeEffects::NONE`] when
-    /// the index is outside [`RuntimeEffects::BIT_COUNT`].
+    /// the index is outside [`RuntimeEffects::BIT_COUNT`] or names checked panic.
     pub const fn from_bit(index: u32) -> Self {
-        if index >= Self::BIT_COUNT {
+        if index >= Self::BIT_COUNT || index == 7 {
             return Self::NONE;
         }
         Self(1 << index)

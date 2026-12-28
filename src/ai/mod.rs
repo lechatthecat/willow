@@ -131,7 +131,7 @@ pub struct Function {
     pub fingerprint: String,
     pub body_fingerprint: String,
     pub callees: Vec<String>,
-    pub runtime_effects: u8,
+    pub runtime_effects: u16,
     pub unknown: bool,
     pub unresolved: Vec<unresolved::UnresolvedReason>,
 }
@@ -230,8 +230,8 @@ pub(crate) struct CapturedUnit {
     lambda_names: HashMap<FunctionId, String>,
     lambda_owners: HashMap<FunctionId, FunctionId>,
     rename_calls: Vec<(Span, FunctionId)>,
-    direct: HashMap<FunctionId, u8>,
-    own_effects: HashMap<FunctionId, u8>,
+    direct: HashMap<FunctionId, u16>,
+    own_effects: HashMap<FunctionId, u16>,
     dispatches: HashMap<FunctionId, BTreeSet<FunctionId>>,
     dispatch_sites: HashMap<Span, FunctionId>,
     interfaces: interfaces::Captured,
@@ -1985,7 +1985,7 @@ where
         let (unit, capture) = (self.unit, self.capture);
         let mut flow_reasons: HashMap<FunctionId, BTreeSet<unresolved::UnresolvedReason>> =
             HashMap::new();
-        let mut unknown_masks = HashMap::<FunctionId, u8>::new();
+        let mut unknown_masks = HashMap::<FunctionId, u16>::new();
         let mut located_unknown = std::collections::HashSet::new();
         for semantic::CapturedCallSite {
             caller,

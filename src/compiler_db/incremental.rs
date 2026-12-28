@@ -1508,7 +1508,7 @@ fn decode_tokens(bytes: &Bytes) -> Result<Rc<TokenInventory>> {
 // Exit ordinals associate returned receivers with reaching field definitions.
 // Callable loans, mixed write witnesses and payload-transfer flags are contracts.
 // Executable LIR stores explicit local, capture and ABI-environment identities.
-const DERIVED_WIRE_VERSION: u8 = 25;
+const DERIVED_WIRE_VERSION: u8 = 26;
 
 #[cfg(test)]
 thread_local! {

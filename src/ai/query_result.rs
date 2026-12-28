@@ -74,7 +74,7 @@ pub struct FunctionRecord {
     pub body_fingerprint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callees: Option<Vec<String>>,
-    pub runtime_effects: u8,
+    pub runtime_effects: u16,
     pub unknown: bool,
     pub unresolved: Vec<String>,
 }
@@ -157,7 +157,7 @@ pub struct Traversal {
     pub reason: Option<String>,
     pub unresolved: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub runtime_effects: Option<u8>,
+    pub runtime_effects: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -174,8 +174,8 @@ pub struct UnknownCause {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EffectBounds {
-    pub runtime: u8,
-    pub compiler: Option<u8>,
+    pub runtime: u16,
+    pub compiler: Option<u16>,
     /// The closed parameterized summary the contract judgment produced.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judged: Option<crate::semantic::param_effects::Judged>,

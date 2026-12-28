@@ -243,9 +243,9 @@ fn relative(path: &str, root: &str) -> String {
 #[serde(deny_unknown_fields)]
 pub struct EffectState {
     /// Evidence-backed capabilities, including propagated known callees.
-    pub may: u8,
+    pub may: u16,
     /// Capabilities retained solely because a reachable target is unknown.
-    pub unknown: u8,
+    pub unknown: u16,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

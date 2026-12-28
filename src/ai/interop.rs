@@ -127,7 +127,7 @@ pub struct BridgeRecord<'a> {
     #[serde(rename = "crate")]
     pub crate_identity: Option<&'a RustCrateIdentity>,
     pub abi_symbol: &'a str,
-    pub effects: u8,
+    pub effects: u16,
     pub execution: &'static str,
     #[serde(rename = "async")]
     pub is_async: bool,

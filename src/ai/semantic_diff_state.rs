@@ -41,7 +41,7 @@ impl RelocationIndex {
 }
 
 impl CausePaths {
-    fn remove_leaf(&mut self, address: &(String, u8)) {
+    fn remove_leaf(&mut self, address: &(String, u16)) {
         if let Some(value) = self.leaves.remove(address)
             && let Some(location) = value.location
         {
@@ -49,7 +49,7 @@ impl CausePaths {
                 .remove(&(location.path, location.start, address.0.clone(), address.1));
         }
     }
-    fn insert_leaf(&mut self, address: (String, u8), value: CauseLeaf) {
+    fn insert_leaf(&mut self, address: (String, u16), value: CauseLeaf) {
         self.remove_leaf(&address);
         if let Some(location) = &value.location {
             self.locations.insert(
@@ -128,15 +128,28 @@ pub(super) struct ReportState {
     reverse: im::OrdMap<String, im::OrdSet<String>>,
     asynchronous: im::OrdSet<String>,
     /// Best route of each function, with the stable key it was indexed under.
-    routes: im::OrdMap<(String, u8), (Route, String)>,
+    routes: im::OrdMap<(String, u16), (Route, String)>,
     /// Routes of all functions sharing one stable key. Synthetic candidate sets
     /// of one call type share a key, so the key graph can contain a cycle even
     /// though function routes do not; a key's cause link follows its best member.
-    key_routes: im::OrdMap<(String, u8), im::OrdSet<(Route, String)>>,
+    key_routes: im::OrdMap<(String, u16), im::OrdSet<(Route, String)>>,
     /// Members of each stable key held by indirect candidate sets. Cold capture
     /// summarizes a shared key as the union of its members; edits keep it so.
     shared: im::OrdMap<String, im::OrdSet<String>>,
 }
+/// Retain the same category bounds used by contract and growth judgments so
+/// category witness routes can traverse callers whose runtime ABI is aggregate-only.
+fn report_function(
+    f: &Function,
+    semantic: &super::super::super::semantic::SemanticFacts,
+) -> Function {
+    let mut function = f.clone();
+    let categories = RuntimeEffects::IO_CATEGORIES.bits();
+    function.runtime_effects =
+        (function.runtime_effects & !categories) | (summary_bits(semantic, f).0 & categories);
+    function
+}
+
 impl ReportState {
     pub(super) fn new(
         snapshot: &Snapshot,
@@ -165,7 +178,12 @@ impl ReportState {
             functions: snapshot
                 .functions
                 .iter()
-                .map(|f| (f.id.clone(), std::sync::Arc::new(f.clone())))
+                .map(|f| {
+                    (
+                        f.id.clone(),
+                        std::sync::Arc::new(report_function(f, &snapshot.semantic)),
+                    )
+                })
                 .collect(),
             ids,
             types,
@@ -265,7 +283,7 @@ impl ReportState {
             }
         }
     }
-    fn transmits(&self, caller: &str, callee: &str, bit: u8) -> bool {
+    fn transmits(&self, caller: &str, callee: &str, bit: u16) -> bool {
         self.functions
             .get(caller)
             .is_some_and(|f| f.runtime_effects & bit != 0)
@@ -385,7 +403,7 @@ impl ReportState {
         }
         (visits, edge_visits, queue_operations)
     }
-    fn remove_key_route(&mut self, key: &str, bit: u8, route: Route, id: &str) {
+    fn remove_key_route(&mut self, key: &str, bit: u16, route: Route, id: &str) {
         let address = (key.to_owned(), bit);
         if let Some(members) = self.key_routes.get_mut(&address) {
             members.remove(&(route, id.to_owned()));
@@ -675,9 +693,10 @@ impl Capture {
             }
         }
         for f in &patch.functions {
-            self.retained
-                .functions
-                .insert(f.id.clone(), std::sync::Arc::new(f.clone()));
+            self.retained.functions.insert(
+                f.id.clone(),
+                std::sync::Arc::new(report_function(f, &patch.semantic)),
+            );
             if patch.semantic.async_functions.contains(&f.id) {
                 self.retained.asynchronous.insert(f.id.clone());
             } else {

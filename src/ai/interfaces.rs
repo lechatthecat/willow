@@ -413,7 +413,7 @@ mod tests {
     use super::*;
     use crate::semantic::ids::SymbolInterner;
 
-    fn node(id: &str, runtime_effects: u8) -> Function {
+    fn node(id: &str, runtime_effects: u16) -> Function {
         let mut node = union(
             id.into(),
             &union(String::new(), &root(), "", vec![]),

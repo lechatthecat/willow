@@ -128,7 +128,7 @@ pub struct Proposal {
     pub rust_source: String,
     /// Imports declare native functions through the existing shared bridge IR.
     pub willow_source: String,
-    pub effects: u8,
+    pub effects: u16,
 }
 #[derive(Debug, Clone)]
 struct Rejection(Status, Reason, &'static str);
