@@ -124,7 +124,7 @@ fn verified_heap_frames_perspectives() {
             "@sending c:Cell",
             "ensures c.value==3",
             "c.value=3; return c.value;",
-            Unknown,
+            Proven,
         ),
         (
             "unreachable write",
@@ -686,5 +686,247 @@ fn verified_nested_lock_release_counts_scale_with_actual_exits() {
             proof.nodes
         );
         previous = Some((proof.definitions.len(), proof.nodes));
+    }
+}
+
+#[test]
+fn heap_entry_postcondition_bounded_increment() {
+    for (delta, expected) in [(1, Status::Proven), (2, Status::Counterexample)] {
+        let source = format!(
+            "class Counter {{ pub value:i64; }} @verified(heap) fn bump(@sending counter:Counter) -> () requires counter.value <= 9223372036854775805 ensures counter.value == old(counter.value) + 1 {{ counter.value = counter.value + {delta}; }} fn main() {{}}"
+        );
+        let proof = prove(&source);
+        assert_eq!(proof.reports[0].status, expected, "{:?}", proof.reports);
+        if delta == 1 {
+            check_accepted(&source);
+        }
+    }
+}
+
+#[test]
+fn heap_entry_postcondition_variants() {
+    for (label, post, body, expected) in [
+        ("unchanged", "c.value==old(c.value)", "", Status::Proven),
+        (
+            "explicit return",
+            "c.value==old(c.value)+1",
+            "c.value=c.value+1; return;",
+            Status::Proven,
+        ),
+        (
+            "alias",
+            "c.value==old(c.value)+1",
+            "let a=c; a.value=a.value+1;",
+            Status::Proven,
+        ),
+        (
+            "field preservation",
+            "c.keep==old(c.keep)",
+            "c.value=c.value+1;",
+            Status::Proven,
+        ),
+        (
+            "arithmetic capture",
+            "c.value==old(c.value+1)",
+            "c.value=c.value+1;",
+            Status::Proven,
+        ),
+        (
+            "wrong capture",
+            "c.value==old(c.value+2)",
+            "c.value=c.value+1;",
+            Status::Counterexample,
+        ),
+        (
+            "restore",
+            "c.value==old(c.value)",
+            "let before=c.value; c.value=0; c.value=before;",
+            Status::Proven,
+        ),
+        (
+            "branch",
+            "c.value==old(c.value)+1",
+            "if b {c.value=c.value+1;} else {c.value=c.value+1;}",
+            Status::Proven,
+        ),
+        (
+            "early return",
+            "c.value==old(c.value)+1",
+            "if b {c.value=c.value+1; return;} c.value=c.value+1;",
+            Status::Proven,
+        ),
+        (
+            "wrong branch",
+            "c.value==old(c.value)+1",
+            "if b {c.value=c.value+1;}",
+            Status::Counterexample,
+        ),
+        (
+            "repeated old",
+            "old(c.value)==old(c.value) && c.value==old(c.value)+1",
+            "c.value=c.value+1;",
+            Status::Proven,
+        ),
+        ("constant post", "c.value==8", "c.value=8;", Status::Proven),
+        (
+            "unrelated field",
+            "c.value==old(c.value)+1",
+            "c.keep=0; c.value=c.value+1; c.keep=3;",
+            Status::Proven,
+        ),
+    ] {
+        let source = format!(
+            "class Cell {{pub value:i64;pub keep:i64;}} @verified(heap) fn f(@sending c:Cell,b:bool)->() requires c.value>=0 && c.value<=100 ensures {post} {{{body}}} fn main() {{}}"
+        );
+        let v = prove(&source);
+        assert_eq!(v.reports[0].status, expected, "{label}: {:?}", v.reports);
+        if expected == Status::Proven {
+            check_accepted(&source);
+        }
+    }
+}
+
+#[test]
+fn heap_entry_postcondition_call_summary() {
+    let source = "class Cell {pub value:i64;} @verified(heap) fn bump(@sending c:Cell)->i64 requires c.value>=0 && c.value<100 ensures result==old(c.value)+1 ensures c.value==result {c.value=c.value+1; return c.value;} @verified(heap) fn caller()->i64 ensures result==42 {let c=new Cell(41); return bump(c);} @verified(heap) fn relay(@sending c:Cell)->i64 requires c.value>=0 && c.value<100 ensures result==old(c.value)+1 {return bump(c);} fn main() {}";
+    let v = prove(source);
+    assert!(
+        v.reports.iter().all(|r| r.status == Status::Proven),
+        "{:?}",
+        v.reports
+    );
+    check_accepted(source);
+}
+
+#[test]
+fn heap_entry_postcondition_growth() {
+    for n in [8, 16, 32, 64] {
+        let clauses = (0..n)
+            .map(|_| " ensures c.value==old(c.value)")
+            .collect::<String>();
+        let fanout = summary(&format!(
+            "class C {{pub value:i64;}} @verified(heap) fn f(@sending c:C)->() {clauses} {{}}"
+        ));
+        let expr = format!("c.value{}", "+0".repeat(n));
+        let depth = summary(&format!(
+            "class C {{pub value:i64;}} @verified(heap) fn f(@sending c:C)->() ensures c.value==old({expr}) {{}}"
+        ));
+        println!(
+            "n={n} fanout_nodes={} fanout_bytes={} depth_nodes={} depth_bytes={}",
+            fanout.nodes,
+            fanout.definitions.len(),
+            depth.nodes,
+            depth.definitions.len()
+        );
+        assert!(fanout.nodes < 50 * n && depth.nodes < 50 * n);
+    }
+}
+
+#[test]
+fn heap_entry_postcondition_capture_safety() {
+    let bad = "@pure @verified fn f(x:i64)->i64 ensures true || old(1/x)==0 {return 0;}";
+    let v = prove(bad);
+    assert_eq!(
+        v.reports[0].status,
+        Status::Counterexample,
+        "{:?}",
+        v.reports
+    );
+    let good = "@pure @verified fn identity(x:i64)->i64 ensures result==x {return x;} @pure @verified fn f(x:i64)->i64 ensures result==old(identity(x)) {return x;}";
+    let v = prove(good);
+    assert!(
+        v.reports.iter().all(|r| r.status == Status::Proven),
+        "{:?}",
+        v.reports
+    );
+    check_accepted(good);
+}
+
+#[test]
+fn heap_entry_postcondition_transferred_frame_is_not_stale() {
+    let source = "class C {pub value:i64;} @verified(heap) fn change(@sending c:C)->() ensures c.value==1 {c.value=1;} @verified(heap) fn caller(@sending c:C)->() ensures c.value==old(c.value) {change(c);}";
+    let v = prove(source);
+    assert_eq!(
+        v.reports.last().unwrap().status,
+        Status::Unknown,
+        "{:?}",
+        v.reports
+    );
+}
+
+#[test]
+fn heap_entry_postcondition_scalar_types() {
+    for ty in ["bool", "char", "String", "i8", "u64"] {
+        let source =
+            format!("@pure @verified fn f(x:{ty})->{ty} ensures result==old(x) {{return x;}}");
+        let v = prove(&source);
+        assert_eq!(v.reports[0].status, Status::Proven, "{ty}: {:?}", v.reports);
+        check_accepted(&source);
+    }
+}
+
+#[test]
+fn heap_entry_loop_return_poststates() {
+    let loop_start = "while c.value==0 invariant c.value==0 && c.keep==7 variant 1";
+    let cases = [
+        ("direct",format!("{loop_start} {{c.value=1;return;}}")),
+        ("conditional",format!("{loop_start} {{if b {{c.value=1;return;}} c.value=1;return;}}")),
+        ("nested",format!("{loop_start} {{{loop_start} {{c.value=1;return;}}}}")),
+        ("nested conditional",format!("{loop_start} {{if b {{{loop_start} {{c.value=1;return;}}}} c.value=1;return;}}")),
+        ("earlier return",format!("if b {{c.value=1;return;}} {loop_start} {{c.value=1;return;}}")),
+        ("alias",format!("let alias=c; {loop_start} {{alias.value=1;return;}}")),
+        ("break or return",format!("{loop_start} {{c.value=1;if b {{break;}} return;}}")),
+        ("later loop",format!("{loop_start} {{c.value=1;return;}} while b invariant c.value==1 variant 1 {{c.value=2;break;}}")),
+        ("for", "for i in 0..1 invariant c.value==0 && c.keep==7 {c.value=1;return;} c.value=1;".into()),
+        ("for while", format!("for i in 0..1 invariant c.value==0 && c.keep==7 {{{loop_start} {{c.value=1;return;}}}} c.value=1;")),
+        ("while for",format!("{loop_start} {{for i in 0..1 invariant c.value==0 && c.keep==7 {{c.value=1;return;}} c.value=1;return;}}")),
+        ("nested for","for i in 0..1 invariant c.value==0 && c.keep==7 {for j in 0..1 invariant c.value==0 && c.keep==7 {c.value=1;return;} c.value=1;return;} c.value=1;".into()),
+    ];
+    for (name, body) in cases {
+        for (post, expected) in [
+            (
+                "c.value==old(c.value)+1 && c.keep==old(c.keep)",
+                Status::Proven,
+            ),
+            ("c.value==old(c.value)", Status::Counterexample),
+        ] {
+            let source = format!(
+                "class C {{pub value:i64;pub keep:i64;}} @verified(heap) fn f(@sending c:C,b:bool)->() requires c.value==0 && c.keep==7 ensures {post} {{{body}}} fn main() {{}}"
+            );
+            let v = prove(&source);
+            assert_eq!(v.reports[0].status, expected, "{name}: {:?}", v.reports);
+            if expected == Status::Proven {
+                check_accepted(&source);
+            }
+        }
+    }
+}
+
+#[test]
+fn heap_entry_loop_return_branch_values() {
+    let head = "while c.value==0 invariant c.value==0 variant 1";
+    let branches = "if b {c.value=1;return 1;} c.value=2;return 2;";
+    for body in [
+        format!("{head} {{{branches}}}"),
+        format!("{head} {{{head} {{{branches}}}}}"),
+        format!("if b {{c.value=1;return 1;}} {head} {{c.value=2;return 2;}}"),
+        format!("{head} {{{branches}}} while b invariant true variant 1 {{c.value=3;break;}}"),
+    ] {
+        for (post, expected) in [
+            (
+                "c.value==result && ((b && c.value==1) || (!b && c.value==2))",
+                Status::Proven,
+            ),
+            ("c.value==0", Status::Counterexample),
+        ] {
+            let source = format!(
+                "class C {{pub value:i64;}} @verified(heap) fn f(@sending c:C,b:bool)->i64 requires c.value==0 ensures {post} {{{body} return 0;}} fn main() {{}}"
+            );
+            let v = prove(&source);
+            assert_eq!(v.reports[0].status, expected, "{body}: {:?}", v.reports);
+            if expected == Status::Proven {
+                check_accepted(&source);
+            }
+        }
     }
 }

@@ -285,3 +285,32 @@ fn purity_spelling_generics() {
         assert!(errors.is_empty(), "{source}: {errors:?}");
     }
 }
+
+#[test]
+fn old_contract_context_diagnostics() {
+    for source in [
+        "fn f(x:i64)->i64 {return old(x);}",
+        "fn f(x:i64) requires old(x)>0 {}",
+        "fn f(x:i64) ensures old(old(x))==x {}",
+        "fn f(x:i64)->i64 ensures old(result)==x {return x;}",
+        "fn f(x:i64) ensures old()==x {}",
+        "fn f(x:i64) ensures old(x,x)==x {}",
+        "fn f(x:i64) ensures forall(0,2,|i:i64|old(i)==i) {}",
+        "fn f(x:i64) ensures forall(0,2,|x:i64|old(x)==x) {}",
+        "fn f(x:i64) {for i in 0..1 invariant old(x)==x {}}",
+    ] {
+        let errors = check_source(source);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.code == crate::diagnostics::ErrorCode::E2631),
+            "{source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn old_contract_operator_preserves_ordinary_callable_names() {
+    let source = "@pure fn old(x:i64)->i64 {return x;} fn f(x:i64)->i64 ensures result==old(x) {return old(x);} fn main(){println(old(3));}";
+    assert!(check_source(source).is_empty());
+}

@@ -614,3 +614,53 @@ fn approval_projection_uncertainty_and_mixed_proof_controls() {
         assert_ne!(a.approval_lock, b.approval_lock);
     }
 }
+
+#[test]
+fn contract_comparison_heap_entry_state() {
+    let source = |relation: &str| {
+        format!(
+            "class Cell {{pub value:i64;}} @verified(heap) fn bump(@sending c:Cell)->() requires c.value>=0 && c.value<100 ensures c.value {relation} old(c.value)+1 {{c.value=c.value+1;}}"
+        )
+    };
+    let a = source("==");
+    let b = source(">=");
+    let locked = snapshot(&a);
+    assert_ne!(
+        locked.lock.functions["bump"].contract,
+        snapshot(&b).lock.functions["bump"].contract
+    );
+    assert_eq!(
+        locked.lock,
+        snapshot(&a.replace("old(c.value)", "old( c.value )")).lock
+    );
+    let weaker = result(&a, &b);
+    assert_eq!(
+        weaker["changes"][0]["contract_preserved"], "NOT_PRESERVED",
+        "{weaker}"
+    );
+    let stronger = result(&b, &a);
+    assert_eq!(
+        stronger["changes"][0]["contract_preserved"], "PROVEN",
+        "{stronger}"
+    );
+}
+
+#[test]
+fn contract_heap_entry_cache_invalidation() {
+    let _scope = crate::semantic::verification::service::Scope::begin();
+    let source = "class C {pub value:i64;} @verified(heap) fn f(@sending c:C)->() requires c.value>=0 && c.value<100 ensures c.value==old(c.value)+1 {c.value=c.value+1;}";
+    let mut cache = ProofCache::default();
+    let p = parse(source);
+    for _ in 0..2 {
+        assert_eq!(
+            verify_cached(&p, &options(), false, &mut cache).reports[0].status,
+            Status::Proven
+        );
+    }
+    assert!(cache.hits >= 1);
+    let changed = parse(&source.replace("c.value=c.value+1;", "c.value=c.value+2;"));
+    assert_eq!(
+        verify_cached(&changed, &options(), false, &mut cache).reports[0].status,
+        Status::Counterexample
+    );
+}

@@ -1,8 +1,8 @@
 # Verified owned frames and lock invariants
 
 These two extensions use Willow's existing verification-condition generator and
-Z3 4.15.4 over SMT-LIB. They introduce no proof kernel, external verification
-framework, runtime checks, or replacement locking implementation.
+Z3 4.15.4 over SMT-LIB. They reuse ordinary runtime contract checks and introduce no proof kernel,
+external verification framework, or replacement locking implementation.
 
 ## Phase 1: owned heap frames
 
@@ -41,15 +41,13 @@ No explicit `modifies` annotation is needed for this ownership-derived subset.
 An ordinary borrowed mutable parameter, uncertain identity, indirect mutable
 call, mutable escape, reference replacement, mutable collection, inherited or
 recursive mutable shape is rejected with UNKNOWN. A frame annotation cannot
-override an ownership failure. Calls currently use only the existing pure value
-summaries; stateful callees are rejected until their post-heap can be represented.
+override an ownership failure. Direct checked calls can use owned-input postconditions with call-entry `old` values.
 Direct aliases declared inside loops are also rejected rather than guessed at a
 loop join. Local allocation within an iteration cannot escape the supported frame.
 
 `requires` can inspect scalar fields of a transferred record. `ensures` describes
-scalar results and immutable input snapshots; mutable inputs in `ensures` are
-rejected because a modular post-heap summary is not represented. Return a scalar
-observation when it is needed in the postcondition. Loop invariants can inspect
+scalar results and post-state fields of transferred records, including on void
+functions. `old(expression)` captures scalar or String entry observations. Loop invariants can inspect
 owned record fields. Written frame roots, including aliases, are havoced at loop
 heads; the ordinary invariant/variant obligations must recover the needed facts.
 Untouched fields remain framed across individual writes. A loop must state any

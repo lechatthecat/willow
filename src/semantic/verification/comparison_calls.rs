@@ -71,6 +71,7 @@ fn contract_edges(
     names: &HashMap<&str, usize>,
     data: &DataTypes,
 ) -> BTreeSet<usize> {
+    let entry_expressions = encode::old_expression_ids(f);
     f.requires
         .iter()
         .chain(&f.ensures)
@@ -79,6 +80,9 @@ fn contract_edges(
             let AstEvent::Expr(e) = e else {
                 return None;
             };
+            if entry_expressions.contains(&e.id()) {
+                return None;
+            }
             if !matches!(
                 e,
                 Expr {

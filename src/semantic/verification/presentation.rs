@@ -186,6 +186,7 @@ impl Renderer<'_, '_> {
                 .ok_or_else(|| FailureKind::Infrastructure.error("invalid integer display value"));
         }
         match ty {
+            Type::Void => Ok("()".into()),
             Type::Bool if raw == "true" || raw == "false" => Ok(raw),
             Type::Char => number(&raw)
                 .and_then(|n| u32::try_from(n).ok())

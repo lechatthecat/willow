@@ -5,7 +5,7 @@ use crate::semantic::symbols::VarInfo;
 
 #[willow_continuations::checker]
 impl TypeChecker {
-    fn contract_error(&mut self, span: Span, message: &str) {
+    pub(super) fn contract_error(&mut self, span: Span, message: &str) {
         self.push(
             Diagnostic::new(Severity::Error, ErrorCode::E2631, message)
                 .with_label(Label::primary(span, "invalid contract expression")),
@@ -129,7 +129,11 @@ impl TypeChecker {
                         Expr {
                             kind: ExprKind::Call { data: c },
                             ..
-                        } if matches!(c.callee.as_str(), "forall" | "exists") => true,
+                        } if matches!(c.callee.as_str(), "forall" | "exists")
+                            || post && c.callee == "old" =>
+                        {
+                            true
+                        }
                         Expr {
                             kind: ExprKind::Call { data: c },
                             ..
@@ -171,11 +175,9 @@ impl TypeChecker {
                                         scalar(&v.ty)
                                             || self.verification_immutable_type(&v.ty, immutable)
                                             || (params.is_none()
-                                                || (!post
-                                                    && params.is_some_and(|p| {
-                                                        p.get(name.as_str())
-                                                            .is_some_and(|p| p.sending)
-                                                    })))
+                                                || (params.is_some_and(|p| {
+                                                    p.get(name.as_str()).is_some_and(|p| p.sending)
+                                                })))
                                                 && *owned_records
                                                     .entry(v.ty.clone())
                                                     .or_insert_with(|| {
@@ -246,6 +248,7 @@ impl TypeChecker {
         if f.requires.is_empty() && f.ensures.is_empty() {
             return;
         }
+        self.local.old_entry_names = f.params.iter().map(|p| (p.name.clone(), p.span)).collect();
         let params: HashMap<_, _> = f.params.iter().map(|p| (p.name.as_str(), p)).collect();
         if params.contains_key("result") {
             self.contract_error(f.span, "result is reserved in functions with contracts");
@@ -266,6 +269,7 @@ impl TypeChecker {
                     },
                 );
             }
+            self.local.contract_post = post;
             for clause in clauses {
                 let ty = self.check_expr(clause);
                 self.check_proof_expression(clause, Some(&params), post, &mut immutable);
@@ -276,6 +280,7 @@ impl TypeChecker {
                     );
                 }
             }
+            self.local.contract_post = false;
             self.symbols.pop_scope();
         }
     }

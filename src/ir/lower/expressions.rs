@@ -1088,6 +1088,34 @@ fn lower_call_expr(
             c.span,
         ));
     }
+    if c.callee == "old" && ctx.in_postcondition {
+        if c.args.len() != 1 || !c.type_args.is_empty() || c.spawn.is_some() {
+            return Err(unsupported(c.span, "malformed entry-state expression"));
+        }
+        let value = lower_expr(&c.args[0], ctx)?;
+        let ty = value.ty.clone();
+        let name = ctx
+            .locals
+            .allocate(format!("$old{}", ctx.old_captures.len()));
+        std::sync::Arc::make_mut(
+            ctx.locals
+                .contract_captures
+                .get_or_insert_with(Default::default),
+        )
+        .insert(name);
+        ctx.old_captures.push(HirStmt::Let {
+            name,
+            ty: ty.clone(),
+            value,
+            mutable: false,
+            span: c.span,
+        });
+        return Ok(HirExpr {
+            kind: HirExprKind::Var(name),
+            ty,
+            span: c.span,
+        });
+    }
     if matches!(c.callee.as_str(), "forall" | "exists") {
         if c.args.len() != 3 || !c.type_args.is_empty() {
             return Err(unsupported(c.span, "malformed quantified expression"));

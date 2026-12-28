@@ -1,0 +1,42 @@
+class Counter { pub value: i64; }
+
+@verified(heap)
+fn bump(@sending counter: Counter) -> ()
+    requires counter.value <= 9223372036854775805
+    ensures counter.value == old(counter.value) + 1
+{
+    counter.value = counter.value + 1;
+}
+
+class Label { pub text: String; }
+
+@verified(heap)
+fn rename(@sending label: Label) -> ()
+    requires label.text == "before"
+    ensures label.text == "after" && old(label.text) == "before"
+{
+    label.text = "after";
+}
+
+@verified(heap)
+fn bump_in_loop(@sending counter: Counter) -> ()
+    requires counter.value == 0
+    ensures counter.value == old(counter.value) + 1
+{
+    while counter.value == 0
+        invariant counter.value == 0
+        variant 1
+    {
+        counter.value = 1;
+        return;
+    }
+}
+
+fn main() {
+    let counter = new Counter(41);
+    bump(counter);
+    bump_in_loop(new Counter(0));
+    let label = new Label("before");
+    rename(label);
+    println("entry-state contract passed");
+}

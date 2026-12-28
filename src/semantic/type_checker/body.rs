@@ -134,6 +134,9 @@ pub(super) struct BodyState {
     /// callable: body queries provide its contextual identity; standalone
     /// block lambdas use their block identity. Neither charges the parent
     /// with the lambda's calls or waits.
+    pub(super) old_entry_names: std::collections::HashMap<String, Span>,
+    pub(super) contract_post: bool,
+    pub(super) inside_old: bool,
     pub(super) current_effect_callable: Option<FunctionId>,
     /// The body query being evaluated, so a lambda expression can resolve to
     /// its contextual body identity (`BodyOwner::Lambda { parent, expr }`).
@@ -186,6 +189,9 @@ impl Default for BodyState {
             in_static_method: false,
             in_static_initializer: false,
             in_constructor: false,
+            old_entry_names: Default::default(),
+            contract_post: false,
+            inside_old: false,
             current_effect_callable: None,
             current_body: None,
         }

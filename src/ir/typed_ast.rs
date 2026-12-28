@@ -34,6 +34,7 @@ impl std::fmt::Display for LocalId {
 pub struct LocalArena {
     pub receiver: Option<LocalId>,
     pub contract_result: Option<LocalId>,
+    pub contract_captures: Option<std::sync::Arc<std::collections::HashSet<LocalId>>>,
     pub names: Vec<String>,
 }
 

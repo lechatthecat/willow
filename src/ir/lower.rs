@@ -886,6 +886,7 @@ fn lower_function(
         .iter()
         .map(|e| lower_expr(e, &mut ctx))
         .collect::<Result<Vec<_>, _>>()?;
+    ctx.in_postcondition = true;
     let ensures = if f.ensures.is_empty() {
         Vec::new()
     } else {
@@ -910,9 +911,15 @@ fn lower_function(
         ctx.pop_scope();
         clauses
     };
+    ctx.in_postcondition = false;
     ctx.in_contract = false;
     ctx.deferred_callees.skipped = false;
     let mut body = lower_block(&f.body, &mut ctx, true)?;
+    if !ctx.old_captures.is_empty() {
+        let mut captures = std::mem::take(&mut ctx.old_captures);
+        captures.append(&mut body);
+        body = captures;
+    }
     ctx.deferred_callees
         .resolve(&mut body, Some(&ctx.scopes), ctx.tables.symbols);
     Ok(HirFunction {
@@ -1098,6 +1105,8 @@ struct LowerCtx<'a, 'unit> {
     locals: LocalArena,
     next_defer_id: u32,
     in_contract: bool,
+    in_postcondition: bool,
+    old_captures: Vec<HirStmt>,
     deferred_callees: defer_stability::Callees,
     current_class: Option<String>,
     /// The receiver class an interface default's copy lowers the opaque
@@ -1122,6 +1131,8 @@ impl<'a, 'unit> LowerCtx<'a, 'unit> {
             locals: LocalArena::default(),
             next_defer_id: 0,
             in_contract: false,
+            in_postcondition: false,
+            old_captures: Vec::new(),
             deferred_callees: Default::default(),
             current_class: None,
             receiver: None,

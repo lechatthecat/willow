@@ -173,3 +173,60 @@ fn verified_string_annotation_adds_no_runtime_instructions() {
         counts[0]
     );
 }
+
+#[test]
+fn contracts_old_captures_once_per_occurrence() {
+    for length in [1, 8, 32] {
+        let source = format!(
+            "fn f(x:i64)->i64 ensures result==old(x)+old(0) {{{} return x;}} fn main() {{}}",
+            (0..length)
+                .map(|i| format!("let unused{i}=0;"))
+                .collect::<String>()
+        );
+        let tokens = Lexer::new(&source).tokenize().unwrap();
+        let (program, errors) = Parser::new(tokens).parse();
+        assert!(errors.is_empty());
+        let mut checker = TypeChecker::new();
+        checker.check_program(&program);
+        assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+        let (hir, errors) = lower_program_with(&program, &SemanticFacts::from_checker(&checker));
+        assert!(errors.is_empty());
+        let f = hir
+            .functions
+            .iter()
+            .find(|f| f.name.is_free_named("f"))
+            .unwrap();
+        assert_eq!(
+            f.locals
+                .names
+                .iter()
+                .filter(|name| name.starts_with("$old"))
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn contracts_old_managed_captures_survive_body_cleanup() {
+    let lir = lowered(
+        "class Label {pub text:String;} fn f(@sending x:Label,b:bool)->() ensures old(x.text)==\"before\" {x.text=\"after\"; if b{return;}} fn main(){}",
+    );
+    let f = lir
+        .functions
+        .iter()
+        .find(|f| f.name.is_free_named("f"))
+        .unwrap();
+    let capture = f.locals.iter().find(|local| local.name == "$old0").unwrap();
+    assert!(capture.synthetic);
+    for block in &f.blocks {
+        for (index, instruction) in block.instrs.iter().enumerate() {
+            if matches!(instruction, LirInst::ClearScopeRoots {locals,..} if locals.contains(&capture.id))
+            {
+                assert!(block.instrs[..index].iter().any(|instruction| matches!(instruction,
+                    LirInst::Compute { value: LirRvalue::Binary {lhs: lowered::LirOperand::Local(local), ..} | LirRvalue::Use(lowered::LirOperand::Local(local)), .. } if *local == capture.id
+                )), "capture cleared before its postcondition read: {block:?}");
+            }
+        }
+    }
+}

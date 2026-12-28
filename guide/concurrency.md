@@ -158,7 +158,24 @@ to the caller's proof. See [verified task calls](../example/verified_tasks.wi).
 `spawn` and task joins belong outside the pure function. Sleep, clocks, channels,
 select, locks and waiting on a `Task` parameter are rejected with E2610 under
 plain `@verified`. The separate `@verified(heap)` mode supports its documented
-local lock invariants.
+local lock invariants and closed, nonrecursive, nongeneric owned records.
+For `@sending` record parameters, `ensures` reads fields after the body;
+`old(expression)` reads their entry values. Void-returning functions can prove
+these postconditions too. See [the runnable entry-state example](../example/verified_heap_entry_state.wi).
+
+`old` is allowed only in `ensures`, never in a body, `requires`, or loop invariant.
+Its argument may read entry parameters, fields, scalar arithmetic, and supported
+pure verified calls. It must produce an integer, bool, char or String; whole mutable objects,
+nested `old`, `result`, and local or quantifier bindings are rejected. Each
+occurrence evaluates once after the runtime precondition checks and before the
+body, including occurrences inside short-circuited postconditions. Arithmetic
+safety applies at entry and exit. For example, incrementing an i64 counter needs
+an upper-bound precondition. Caller proofs instantiate a callee's entry snapshot
+at the call, and contract comparison includes distinct entry and exit states.
+Passing an owned record onward consumes its frame: later field observations,
+including a caller postcondition, are unsupported. Entry captures and scalar
+results remain available. A declared ordinary function named `old` still works
+outside postconditions; within `ensures`, `old(...)` denotes the entry operator.
 
 Proofs check arithmetic and callee preconditions, and loops need the supported
 invariant/termination evidence. They do not promise that a scheduler runs a task

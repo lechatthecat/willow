@@ -5037,7 +5037,7 @@ fn call_storage_ordered_edits_match_cold_checks() {
     }
     for (target, ok) in [("own", true), ("old", false), ("own", true)] {
         let src = format!(
-            "{pair}class G{{pub static mut x:V=new V([0]);}}fn old()->V{{G::x}}fn own()->V{{new V([0])}}fn bind(a:Array<i64>,f:fn()->V){{let v=f();v.row=a;}}fn main(){{let a=[1];bind(a,{target});}}"
+            "{pair}class G{{pub static mut x:V=new V([0]);}}fn old()->V{{G::x}}fn own()->V{{new V([0])}}fn bind(a:&Array<i64>,f:fn()->V){{let v=f();v.row=a;}}fn main(){{let a=[1];bind(&a,{target});}}"
         );
         compare_edit(&mut revision, &path, &src, ok);
     }
@@ -5143,7 +5143,7 @@ fn call_storage_control_and_callable_edits_match_cold_checks() {
         last = Some((src.to_owned(), Rc::clone(effects)));
     };
     let defs = "import std::collections::Array;class V{pub row:Array<i64>;}class W{pub x:V;}fn none(w:&mut W,b:&mut W){}fn set(w:&mut W,b:&mut W){w.x=b.x;}";
-    let before = "fn test(a:Array<i64>,out:&mut W,cond:bool){let mut w=new W(new V([0]));let mut b=new W(new V([0]));let mut x=new V([0]);";
+    let before = "fn test(a:&Array<i64>,out:&mut W,cond:bool){let mut w=new W(new V([0]));let mut b=new W(new V([0]));let mut x=new V([0]);";
     for (decl, body, good, bad) in [
         (
             "",

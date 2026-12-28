@@ -1893,9 +1893,15 @@ impl<'r> Builder<'r> {
         binding: LocalId,
         ty: Type,
         source_span: Option<Span>,
-        options: LocalOptions,
+        mut options: LocalOptions,
     ) -> LirLocalId {
         let name = self.hir_locals.name(binding).to_owned();
+        // Entry captures belong to the contract epilogue, beyond body cleanup.
+        options.synthetic |= self
+            .hir_locals
+            .contract_captures
+            .as_ref()
+            .is_some_and(|captures| captures.contains(&binding));
         let local = self.declare_local(name, ty, source_span, options);
         self.locals[local.0 as usize].source_binding = Some(binding);
         assert!(

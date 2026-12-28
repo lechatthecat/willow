@@ -1070,7 +1070,14 @@ impl TypeChecker {
             Expr {
                 kind: ExprKind::Call { data: call },
                 ..
-            } if matches!(call.callee.as_str(), "forall" | "exists") => return,
+            } if (matches!(call.callee.as_str(), "forall" | "exists")
+                || call.callee == "old"
+                    && (self.local.contract_post
+                        || self.symbols.lookup_func("old").is_none()
+                            && self.symbols.lookup_var("old").is_none())) =>
+            {
+                return;
+            }
             Expr {
                 kind: ExprKind::Call { data: call },
 
@@ -1564,6 +1571,42 @@ impl TypeChecker {
                 kind: ExprKind::Unary { .. },
                 ..
             } => self.check_operator_tree(expr),
+            Expr {
+                kind: ExprKind::Call { data: c },
+                ..
+            } if c.callee == "old"
+                && (self.local.contract_post
+                    || self.symbols.lookup_func("old").is_none()
+                        && self.symbols.lookup_var("old").is_none()) =>
+            {
+                if !self.local.contract_post || self.local.inside_old {
+                    self.contract_error(
+                        expr.span(),
+                        "old is allowed only in ensures and cannot be nested",
+                    );
+                    Type::I64
+                } else if c.args.len() != 1
+                    || c.spawn.is_some()
+                    || !c.type_args.is_empty()
+                    || c.args[0].mode != CallArgMode::Value
+                {
+                    self.contract_error(expr.span(), "old requires one value expression");
+                    Type::I64
+                } else {
+                    self.local.inside_old = true;
+                    let ty = self.check_expr(&c.args[0]);
+                    self.local.inside_old = false;
+                    if crate::parser::iter::AstWalk::new(crate::parser::iter::AstEvent::Expr(&c.args[0])).any(|event| matches!(event, crate::parser::iter::AstEvent::Expr(Expr { kind: ExprKind::Var { name }, .. }) if name == "result" || self.local.old_entry_names.get(name).is_none_or(|span| self.symbols.lookup_var(name).is_none_or(|var| var.declaration_span != *span)))) {
+                        self.contract_error(expr.span(), "old can only read entry parameters, not result or local binders");
+                    }
+                    if !matches!(ty, Type::Bool | Type::Char | Type::String)
+                        && ty.integer_layout().is_none()
+                    {
+                        self.contract_error(expr.span(), "old requires an integer, bool, char or String value; whole mutable objects are unsupported");
+                    }
+                    ty
+                }
+            }
             Expr {
                 id: _c_id,
                 kind: ExprKind::Call { data: c },

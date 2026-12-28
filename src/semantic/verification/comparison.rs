@@ -799,6 +799,16 @@ pub fn compare_typed(a: &Snapshot, b: &Snapshot, options: &Options) -> Compariso
                     let ps_b = application(&format!("c{j}_pre_safe"), &args);
                     input_symbols.insert(ret.clone(), "result".to_owned());
                     args.push(ret);
+                    for (n, p) in fa.params.iter().enumerate() {
+                        if data_a.mutable_records.contains(&p.ty)
+                            || data_b.mutable_records.contains(&p.ty)
+                        {
+                            let v = format!("cmp{i}_post{n}");
+                            s.exchange(&format!("(declare-const {v} {})\n", sort(&p.ty)?))?;
+                            domain.push(super::data::domain(&p.ty, &v));
+                            args.push(v);
+                        }
+                    }
                     let post_a = application(&format!("c{i}_post"), &args);
                     let post_b = application(&format!("c{j}_post"), &args);
                     let ss_a = application(&format!("c{i}_post_safe"), &args);

@@ -203,7 +203,7 @@ pub(super) fn sort(ty: &Type) -> VerificationResult<String> {
         | Type::Char
         | Type::U8
         | Type::I64 => Ok("Int".into()),
-        Type::Bool => Ok("Bool".into()),
+        Type::Bool | Type::Void => Ok("Bool".into()),
         Type::String => Ok("String".into()),
         Type::Named(_) => Ok(format!("D{}", type_key(ty))),
         _ if frozen_element(ty).is_some() || scalar_option(ty).is_some() => {
@@ -222,6 +222,7 @@ pub(super) fn domain(ty: &Type, value: &str) -> String {
         Type::Char => format!(
             "(or (and (<= 0 {value}) (<= {value} 55295)) (and (<= 57344 {value}) (<= {value} 1114111)))"
         ),
+        Type::Void => format!("(= {value} false)"),
         Type::Bool => "true".into(),
         // Literals map one byte to one SMT character. Symbolic strings use a
         // larger alphabet: a conservative superset for equality and length.
@@ -242,7 +243,7 @@ pub(super) fn default_value(ty: &Type) -> String {
         | Type::Char
         | Type::U8
         | Type::I64 => "0".into(),
-        Type::Bool => "false".into(),
+        Type::Bool | Type::Void => "false".into(),
         Type::String => "\"\"".into(),
         _ => format!("default_{}", type_key(ty)),
     }
@@ -495,7 +496,8 @@ fn function_roots(
 fn scalar(ty: &Type) -> bool {
     matches!(
         ty,
-        Type::I8
+        Type::Void
+            | Type::I8
             | Type::I16
             | Type::I32
             | Type::U16
@@ -826,7 +828,7 @@ impl DataTypes<'_> {
     pub fn check(&self, ty: &Type) -> VerificationResult<()> {
         if let Some(error) = self.errors.get(ty) {
             Err(error.clone())
-        } else if scalar(ty) || self.constructors.contains_key(ty) {
+        } else if *ty == Type::Void || scalar(ty) || self.constructors.contains_key(ty) {
             Ok(())
         } else {
             Err(Unsupported.error("unsupported verification type"))

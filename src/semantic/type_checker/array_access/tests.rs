@@ -5831,33 +5831,38 @@ fn call_storage_callable_values_follow_the_selected_version() {
 #[test]
 fn call_storage_callable_entry_and_retained_capture() {
     for (visibility, actuals, open) in [
-        ("", "let mut fresh:fn()->V=make;test(a,&mut fresh);", false),
+        ("", "let mut fresh:fn()->V=make;test(&a,&mut fresh);", false),
         (
             "",
-            "let mut fresh:fn()->V=||new V([0]);test(a,&mut fresh);",
+            "let mut fresh:fn()->V=||new V([0]);test(&a,&mut fresh);",
             false,
         ),
         (
             "",
-            "let mut fresh:fn()->V=make;test(a,&mut fresh);let mut shared:fn()->V=get;test(a,&mut shared);",
+            "let mut fresh:fn()->V=make;test(&a,&mut fresh);let mut shared:fn()->V=get;test(&a,&mut shared);",
             true,
         ),
-        ("", "let mut shared:fn()->V=get;test(a,&mut shared);", true),
         (
             "",
-            "let h=test;let mut fresh:fn()->V=make;test(a,&mut fresh);",
+            "let mut shared:fn()->V=get;test(&a,&mut shared);let mut fresh:fn()->V=make;test(&a,&mut fresh);",
+            true,
+        ),
+        ("", "let mut shared:fn()->V=get;test(&a,&mut shared);", true),
+        (
+            "",
+            "let h=test;let mut fresh:fn()->V=make;test(&a,&mut fresh);",
             true,
         ),
         ("", "", true),
         (
             "pub ",
-            "let mut fresh:fn()->V=make;test(a,&mut fresh);",
+            "let mut fresh:fn()->V=make;test(&a,&mut fresh);",
             true,
         ),
     ] {
         check_capabilities(
             &format!(
-                "{FIELD_PAIR}class G{{pub static mut x:V=new V([0]);}}fn get()->V{{G::x}}fn make()->V{{new V([0])}}{visibility}fn test(a:Array<i64>,f:&mut fn()->V){{let v=f();v.row=a;}}fn main(){{let a=[1];{actuals}}}"
+                "{FIELD_PAIR}class G{{pub static mut x:V=new V([0]);}}fn get()->V{{G::x}}fn make()->V{{new V([0])}}{visibility}fn test(a:&Array<i64>,f:&mut fn()->V){{let v=f();v.row=a;}}fn main(){{let a=[1];{actuals}}}"
             ),
             open.then_some(ErrorCode::E2408),
         );

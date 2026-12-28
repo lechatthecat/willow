@@ -44,7 +44,7 @@ pub(super) fn identity(
             "schema":"willow.proof-cache.v2", "typed_semantics":summary.definitions,
             "contracts":summary.contract_definitions, "dependencies":dependencies, "dependency_names":dependency_names,
             "signature":comparison::signature(f), "model":"checked-i64", "vc_generator":"9", "data_model":summary.data_digest,
-            "compiler":crate::ai::compiler_identity(), "solver_version":solver::VERSION,
+            "compiler":crate::ai::compiler_identity(), "solver_version":solver::VERSION, "entry_state_contracts":1,
             "invocation":invocation, "solver":options.solver.as_os_str().as_encoded_bytes(), "timeout_ms":options.timeout_ms,
             "resource_limit":options.resource_limit
         })

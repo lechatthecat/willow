@@ -117,6 +117,10 @@ struct LoopShape<'a> {
 struct Encoder<'a> {
     function_index: usize,
     heap_mode: bool,
+    entry: Option<State>,
+    consumed_frames: std::collections::HashSet<String>,
+    reading_entry: bool,
+    old_expressions: std::collections::HashSet<ExprId>,
     objects: HashMap<String, HeapObject>,
     held: Vec<HeldLock>,
     held_bindings: HashMap<String, usize>,
@@ -168,6 +172,10 @@ impl<'a> Encoder<'a> {
     ) -> Self {
         Self {
             function_index: function_id,
+            entry: None,
+            consumed_frames: Default::default(),
+            reading_entry: false,
+            old_expressions: old_expression_ids(functions[function_id]),
             heap_mode: has(functions[function_id], EffectContractKind::VerificationHeap),
             objects: HashMap::new(),
             held: Vec::new(),
@@ -485,6 +493,11 @@ impl<'a> Encoder<'a> {
                 ..
             } => {
                 if let Some(root) = state.refs.get(n) {
+                    if !self.reading_entry && self.consumed_frames.contains(root) {
+                        return Err(Unsupported.error(
+                            "transferred heap frame cannot be observed after a stateful call",
+                        ));
+                    }
                     if self
                         .objects
                         .get(root)
@@ -771,6 +784,20 @@ impl<'a> Encoder<'a> {
         state: &State,
         gate: &Value,
     ) -> VerificationResult<Value> {
+        if self.old_expressions.contains(&expr_id) {
+            if arguments.len() != 1 {
+                return Err(Unsupported.error("old requires one expression"));
+            }
+            let entry = self
+                .entry
+                .take()
+                .ok_or_else(|| Unsupported.error("old outside postcondition or nested old"))?;
+            self.reading_entry = true;
+            let result = self.expr(&arguments[0], &entry, gate);
+            self.reading_entry = false;
+            self.entry = Some(entry);
+            return result;
+        }
         if !type_args.is_empty() || state.env.contains_key(callee) {
             return Err(Unsupported.error("generic or indirect call"));
         }
@@ -785,10 +812,7 @@ impl<'a> Encoder<'a> {
             .get(name)
             .ok_or_else(|| Unsupported.error("callee body unavailable"))?;
         let f = self.functions[id];
-        if has(f, EffectContractKind::VerificationHeap) {
-            return Err(Unsupported.error("stateful calls require an unavailable heap summary"));
-        }
-        if !has(f, EffectContractKind::Pure) {
+        if !has(f, EffectContractKind::Pure) && !has(f, EffectContractKind::VerificationHeap) {
             return Err(Unsupported.error("callee is not @pure"));
         }
         if arguments.len() != f.params.len() {
@@ -796,8 +820,8 @@ impl<'a> Encoder<'a> {
         }
         let mut args = Vec::new();
         for (a, p) in arguments.iter().zip(&f.params) {
-            if self.data.mutable_records.contains(&p.ty) {
-                return Err(Unsupported.error("mutable frames cannot escape through calls"));
+            if self.data.mutable_records.contains(&p.ty) && !p.sending {
+                return Err(Unsupported.error("mutable calls require sending ownership"));
             }
             if a.mode != CallArgMode::Value {
                 return Err(Unsupported.error("reference argument"));
@@ -807,6 +831,27 @@ impl<'a> Encoder<'a> {
                 return Err(Unsupported.error("argument type mismatch"));
             }
             args.push(v.text);
+        }
+        for (argument, parameter) in arguments.iter().zip(&f.params) {
+            if !self.data.mutable_records.contains(&parameter.ty) {
+                continue;
+            }
+            match &argument.expr.kind {
+                ExprKind::Var { name } => {
+                    let root = state.refs.get(name).ok_or_else(|| {
+                        Unsupported.error("mutable argument requires an owned frame")
+                    })?;
+                    if !self.consumed_frames.insert(root.clone()) {
+                        return Err(Unsupported.error("a transferred frame cannot be passed twice"));
+                    }
+                }
+                ExprKind::New { .. } => {}
+                _ => {
+                    return Err(Unsupported.error(
+                        "mutable call arguments require a direct owned frame or fresh allocation",
+                    ));
+                }
+            }
         }
         self.dependencies.insert(id);
         let id = format!("{}{}", self.data.symbol_namespace, symbol(f));
@@ -835,6 +880,17 @@ impl<'a> Encoder<'a> {
             }
             let mut post_args = args.clone();
             post_args.push(result.text.clone());
+            for p in &f.params {
+                if self.data.mutable_records.contains(&p.ty) {
+                    let value = Value {
+                        text: format!("h{}_{}", self.function_id, self.havoc.len()),
+                        boolean: false,
+                        ty: p.ty.clone(),
+                    };
+                    post_args.push(value.text.clone());
+                    self.havoc.push(value);
+                }
+            }
             let post = application(&format!("f{id}_ensures"), &post_args);
             let range = data::domain(&result.ty, &result.text);
             format!("(=> (and {}) (and {range} {post}))", domain.join(" "))
@@ -1227,14 +1283,18 @@ impl<'a> Encoder<'a> {
                 }
                 Stmt::Return(s) => {
                     self.check_releases(state, "lock invariant on return")?;
-                    let v = self.expr_expecting(
-                        s.value
-                            .as_ref()
-                            .ok_or_else(|| Unsupported.error("void return outside V1"))?,
-                        state,
-                        &state.alive.clone(),
-                        Some(&state.result.ty),
-                    )?;
+                    let v = if let Some(value) = &s.value {
+                        self.expr_expecting(
+                            value,
+                            state,
+                            &state.alive.clone(),
+                            Some(&state.result.ty),
+                        )?
+                    } else if state.result.ty == Type::Void {
+                        state.result.clone()
+                    } else {
+                        return Err(Unsupported.error("missing return value"));
+                    };
                     if v.ty != state.result.ty {
                         return Err(Unsupported.error("return type mismatch"));
                     }
@@ -1529,10 +1589,14 @@ impl<'a> Encoder<'a> {
             format!("(and {} (not {}))", head.alive.text, condition.text),
             true,
         )?;
+        // Both break and function return export the body's guarded values.
+        // Earlier returns are already preserved by the incoming guard on havoc;
+        // carrying the accumulated return guard also preserves nested exits.
+        let body_exit = self.node(format!("(or {} {})", broken.text, body.returned.text), true)?;
         for name in written {
             if let (Some(old), Some(exit)) = (head.env.get(&name), body.env.get(&name)) {
                 let merged = self.typed_node(
-                    format!("(ite {} {} {})", broken.text, exit.text, old.text),
+                    format!("(ite {} {} {})", body_exit.text, exit.text, old.text),
                     &old.ty,
                 )?;
                 head.env.insert(name, merged);
@@ -1862,19 +1926,8 @@ pub(super) fn encode(
     for p in &f.params {
         e.frame_parameter(p, &mut state)?;
     }
-    for clause in &f.ensures {
-        for event in AstWalk::new(AstEvent::Expr(clause)) {
-            if let AstEvent::Expr(Expr {
-                kind: ExprKind::Var { name },
-                ..
-            }) = event
-                && state.refs.contains_key(name)
-            {
-                return Err(Unsupported.error("mutable input in ensures requires an unavailable post-heap summary; return a scalar observation"));
-            }
-        }
-    }
     let initial = state.clone();
+    e.entry = Some(initial.clone());
     let id = format!("{}{}", data.symbol_namespace, symbol(f));
     let pre = e.clauses(&f.requires, &state)?;
     let pre_safe = e.safety();
@@ -1900,10 +1953,32 @@ pub(super) fn encode(
     e.phase = "safe";
     let mut contract_dependencies = e.dependencies.clone();
     index_loop_writes(&f.body, &mut e.loop_writes, 0)?;
+    // Runtime captures are eager at entry, even inside short-circuited clauses.
+    for clause in &f.ensures {
+        for event in AstWalk::new(AstEvent::Expr(clause)) {
+            if let AstEvent::Expr(
+                expr @ Expr {
+                    kind: ExprKind::Call { data: call },
+                    ..
+                },
+            ) = event
+                && call.callee == "old"
+            {
+                e.expr(expr, &initial, &Value::literal("true", true))?;
+            }
+        }
+    }
     e.block(&f.body, &mut state, 0)?;
     definitions += &e.heap_definitions;
     for h in &e.havoc {
         definitions += &format!("(declare-const {} {})\n", h.text, sort(&h.ty)?);
+    }
+    if f.return_type == Type::Void {
+        state.returned = e.node(
+            format!("(or {} {})", state.returned.text, state.alive.text),
+            true,
+        )?;
+        state.alive = Value::literal("false", true);
     }
     e.guard_at(
         &Value::literal("true", true),
@@ -1923,6 +1998,11 @@ pub(super) fn encode(
     definitions += &e.failure_definition(&format!("f{id}_failure_safe"), &params.join(" "), "safe");
     e.phase = "post_safe";
     let mut post_state = initial.clone();
+    for root in initial.refs.values() {
+        if let Some(value) = state.env.get(root) {
+            post_state.env.insert(root.clone(), value.clone());
+        }
+    }
     post_state.env.insert("result".into(), state.result);
     // Arbitrary heads outside an invariant describe no execution. Check the
     // postcondition only on paths that actually returned, including loop returns.
@@ -1968,7 +2048,28 @@ pub(super) fn encode(
     }
     // Separate contract predicate, with an arbitrary return, for callers.
     let mut c = Encoder::new(names[f.name.as_str()], functions, names, data);
+    c.entry = Some(initial.clone());
     let mut cs = initial;
+    let mut post_params = Vec::new();
+    for (index, p) in f.params.iter().enumerate() {
+        if data.mutable_records.contains(&p.ty) {
+            let name = format!("post{index}");
+            post_params.push(format!("({name} {})", sort(&p.ty)?));
+            let root = cs
+                .refs
+                .get(&p.name)
+                .cloned()
+                .unwrap_or_else(|| p.name.clone());
+            cs.env.insert(
+                root,
+                Value {
+                    text: name,
+                    boolean: false,
+                    ty: p.ty.clone(),
+                },
+            );
+        }
+    }
     cs.env.insert(
         "result".into(),
         Value {
@@ -1980,6 +2081,7 @@ pub(super) fn encode(
     let cp = c.clauses(&f.ensures, &cs)?;
     let safe = c.safety();
     params.push(format!("(returned {ret})"));
+    params.extend(post_params);
     definitions += &c.definition(
         &format!("f{id}_ensures"),
         &params.join(" "),
@@ -2162,12 +2264,29 @@ pub(super) fn resolved_edges(
         .collect()
 }
 
+pub(super) fn old_expression_ids(f: &FunctionDecl) -> std::collections::HashSet<ExprId> {
+    f.ensures
+        .iter()
+        .flat_map(|e| AstWalk::new(AstEvent::Expr(e)))
+        .filter_map(|event| match event {
+            AstEvent::Expr(
+                e @ Expr {
+                    kind: ExprKind::Call { data: c },
+                    ..
+                },
+            ) if c.callee == "old" => Some(e.id()),
+            _ => None,
+        })
+        .collect()
+}
+
 // Missing lookups matter to the verifier too. In a body fragment a local
 // ordinary helper is absent from the export table even when declared.
 pub(super) fn call_names<'a>(
     f: &'a FunctionDecl,
     targets: Option<&'a IdMap<ExprId, String>>,
 ) -> impl Iterator<Item = &'a str> {
+    let entry_expressions = old_expression_ids(f);
     AstWalk::new(AstEvent::Block(&f.body))
         .chain(
             f.requires
@@ -2176,6 +2295,7 @@ pub(super) fn call_names<'a>(
                 .flat_map(|e| AstWalk::new(AstEvent::Expr(e))),
         )
         .filter_map(move |event| match event {
+            AstEvent::Expr(e) if entry_expressions.contains(&e.id()) => None,
             AstEvent::Expr(
                 e @ (Expr {
                     kind: ExprKind::Call { .. },
@@ -2257,8 +2377,25 @@ pub(super) fn contract_predicates(
     );
     e.nodes.clear();
     e.assumptions.clear();
+    e.entry = Some(state.clone());
+    let mut post_params = Vec::new();
+    for (index, p) in f.params.iter().enumerate() {
+        if data.mutable_records.contains(&p.ty) {
+            let name = format!("post{index}");
+            post_params.push(format!("({name} {})", sort(&p.ty)?));
+            state.env.insert(
+                p.name.clone(),
+                Value {
+                    text: name,
+                    boolean: false,
+                    ty: p.ty.clone(),
+                },
+            );
+        }
+    }
     state.env.insert("result".into(), state.result.clone());
     params.push(format!("(returned {ret})"));
+    params.extend(post_params);
     let post = e.clauses(&f.ensures, &state)?;
     let safety = e.safety();
     out += &e.definition(
