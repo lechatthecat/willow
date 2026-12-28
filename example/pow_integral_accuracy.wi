@@ -1,0 +1,7 @@
+fn dynamic(x: f64, y: f64) -> f64 { return x ** y; }
+fn main() {
+    println(1.0000001 ** 1000000000.0);
+    println(dynamic(1.0000001, 1000000000.0));
+    println(pow(1.0000001, -1000000000.0));
+    println(2.0 ** -1074.0);
+}

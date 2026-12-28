@@ -60,7 +60,7 @@ fn willow_f64_literal(value: f64) -> String {
 /// to the platform pow only as a secondary oracle. The checked-in hard cases
 /// below cover the cancellation and range-reduction boundaries separately.
 #[test]
-fn pow_f64_27_deterministic_finite_corpus_is_within_four_ulps() {
+fn pow_f64_27_deterministic_finite_corpus_is_within_one_ulp() {
     let mut seed = 0x5eed_5eed_d15c_a11eu64;
     let mut pairs = vec![
         (2.0, 0.5),
@@ -113,13 +113,13 @@ fn pow_f64_27_deterministic_finite_corpus_is_within_four_ulps() {
         let expected = base.powf(exponent);
         let ulps = ulp_distance(actual, expected);
         maximum = maximum.max(ulps);
-        if ulps > 4 {
+        if ulps > 1 {
             errors.push((base, exponent, expected, actual, ulps));
         }
     }
     assert!(
         errors.is_empty(),
-        "f64 pow exceeded 4 ULP (max {maximum}, {} failures): {:?}",
+        "f64 pow exceeded 1 ULP (max {maximum}, {} failures): {:?}",
         errors.len(),
         &errors[..errors.len().min(12)]
     );
@@ -238,7 +238,7 @@ fn pow_f64_30_versioned_high_precision_hard_case_corpus() {
         let expected = f64::from_bits(expected);
         let distance = ulp_distance(actual, expected);
         maximum = maximum.max(distance);
-        if distance > 4 {
+        if distance > 1 {
             failures.push((
                 base,
                 exponent,
@@ -250,11 +250,11 @@ fn pow_f64_30_versioned_high_precision_hard_case_corpus() {
     }
     assert!(
         failures.is_empty(),
-        "high-precision gate exceeded 4 ULP (max {maximum}): {failures:x?}"
+        "high-precision gate exceeded 1 ULP (max {maximum}): {failures:x?}"
     );
 }
 
-// The dynamic form — a non-literal exponent, so the square-and-multiply /
+// The dynamic form — a non-literal exponent, so the compensated
 // helper path rather than any constant folding — printed exactly, so a change
 // in the helper's rounding shows up here rather than being absorbed by a
 // comparison against another build of the same helper.
@@ -498,5 +498,87 @@ fn pow_f64_37_option_a_preserves_bits_across_all_call_paths() {
             .map(|line| line.parse::<f64>().unwrap().to_bits())
             .collect();
         assert_eq!(actual, expected, "release={release}");
+    }
+}
+
+#[test]
+fn pow_f64_integral_accuracy_all_exponent_forms() {
+    let mut pairs = vec![(1.0000001, 1000000000.0), (1.0000001, -1000000000.0)];
+    for base in [
+        0.5,
+        1.5,
+        -1.5,
+        f64::MIN_POSITIVE,
+        f64::from_bits(1),
+        f64::MAX,
+        1.0 + 2.0f64.powi(-44),
+        1.0 - 2.0f64.powi(-44),
+    ] {
+        for exponent in [
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            3.0,
+            -3.0,
+            1000.0,
+            -1074.0,
+            1e9,
+            -1e9,
+            9007199254740991.0,
+            9007199254740992.0,
+            f64::MAX,
+            -f64::MAX,
+        ] {
+            pairs.push((base, exponent));
+        }
+    }
+    let mut source = String::from(
+        "fn dynamic(x: f64, y: f64) -> f64 { return x ** y; } fn main() {\nlet p: fn(f64, f64) -> f64 = pow;\nlet q: fn(f64, f64) -> f64 = powf;\n",
+    );
+    for &(x, y) in &pairs {
+        let x = willow_f64_literal(x);
+        let y = willow_f64_literal(y);
+        for expression in [
+            format!("({x}) ** ({y})"),
+            format!("dynamic({x}, {y})"),
+            format!("pow({x}, {y})"),
+            format!("powf({x}, {y})"),
+            format!("p({x}, {y})"),
+            format!("q({x}, {y})"),
+        ] {
+            source.push_str(&format!("println({expression});\n"));
+        }
+    }
+    source.push('}');
+    for release in [false, true] {
+        let (out, ok) = if release {
+            compile_and_run_release(&source)
+        } else {
+            compile_and_run(&source)
+        };
+        assert!(ok, "{out}");
+        let actual: Vec<f64> = out.lines().map(|line| line.parse().unwrap()).collect();
+        assert_eq!(actual.len(), pairs.len() * 6);
+        for ((x, y), values) in pairs.iter().copied().zip(actual.chunks_exact(6)) {
+            let expected = x.powf(y);
+            for &value in values {
+                if expected.is_nan() {
+                    assert!(value.is_nan(), "{x}^{y}: {value}");
+                } else if !expected.is_finite() || expected == 0.0 {
+                    assert_eq!(value.to_bits(), expected.to_bits(), "{x}^{y}");
+                } else {
+                    assert!(
+                        ulp_distance(value, expected) <= 1,
+                        "{x}^{y}: {value} != {expected}"
+                    );
+                }
+                assert_eq!(
+                    value.to_bits(),
+                    values[0].to_bits(),
+                    "call path mismatch {x}^{y}"
+                );
+            }
+        }
     }
 }

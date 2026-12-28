@@ -14,20 +14,15 @@
 //! emits the specified non-FMA sequence, even on FMA-capable targets, so target
 //! feature detection cannot silently change rounding.
 //!
-//! This is not fdlibm's integral-exponent algorithm: after special cases,
-//! integral exponents with |y| <= 2^53 use canonical binary exponentiation,
-//! followed by a reciprocal for negative y. If the positive power overflows
-//! for negative y, the general kernel computes the result without that
-//! intermediate. Negative literals share the dispatcher; nonnegative literals
-//! unroll the same multiplication order. There is no uniform small-ULP accuracy
-//! guarantee for the integral path: squaring amplifies earlier rounding errors.
-//! The sampled maximum in the floating-point accuracy audit's grid/near-one corpus is 27,174,730,217
-//! ULP, not a global error bound.
+//! All literal, variable and builtin powers share this compensated kernel.
+//! The finite-result accuracy contract is fdlibm's <= 1 ULP, including integral
+//! exponents; repeated squaring is not used. This is not a claim of correct
+//! rounding for every binary64 input. IEEE special cases return exact values.
 
 use anyhow::Result;
 use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::{
-    AbiParam, InstBuilder, InstructionData, MemFlagsData, Opcode, UserFuncName, Value, ValueDef,
+    AbiParam, InstBuilder, MemFlagsData, UserFuncName, Value,
     condcodes::{FloatCC, IntCC},
     types,
 };
@@ -219,7 +214,7 @@ impl UnitCodegenContext<'_> {
 
     #[allow(
         clippy::too_many_lines,
-        reason = "one SSA dispatcher shares exponent classification and the general kernel across IEEE special cases and the integral fast path; keeping block dominance and domain-check ordering visible aids numerical review"
+        reason = "one SSA dispatcher shares exponent classification and the general kernel with IEEE special cases; keeping block dominance and domain-check ordering visible aids numerical review"
     )]
     fn define_pow_f64(
         &mut self,
@@ -429,114 +424,33 @@ impl UnitCodegenContext<'_> {
 
             b.switch_to_block(fast_path_test);
             b.seal_block(fast_path_test);
-            let in_convert_range = b.ins().fcmp(FloatCC::LessThanOrEqual, ay, two53_f);
-            let use_integral = b.ins().band(is_integral, in_convert_range);
-            let integral_check = b.create_block();
-            let integral = b.create_block();
-            b.append_block_param(integral, types::I64);
             let general_negative = b.ins().band(x_negative, is_odd);
+            // The closest nonunit binary64 base is 1 - 2^-53. At |y| >=
+            // 2^64 even that base is beyond the overflow/underflow thresholds.
+            // Resolve the range before split products can produce inf - inf.
+            let huge_exponent = b.ins().icmp_imm_u(
+                IntCC::UnsignedGreaterThanOrEqual,
+                ay_bits,
+                (18446744073709551616.0f64).to_bits() as i64,
+            );
+            let extreme = b.create_block();
             b.ins().brif(
-                use_integral,
-                integral_check,
+                huge_exponent,
+                extreme,
                 &[],
                 generic,
                 &[general_negative.into()],
             );
-
-            b.switch_to_block(integral_check);
-            b.seal_block(integral_check);
-            // Guarded by finite + |y|<=2^53 + integral and verified by the
-            // source-independent bit classifier above. Keep the explicit
-            // round trip as the final fail-closed proof before entering the
-            // integer-only loop.
-            let exponent = b.ins().fcvt_to_sint(types::I64, y);
-            let round_trip = b.ins().fcvt_from_sint(types::F64, exponent);
-            let exact = b.ins().fcmp(FloatCC::Equal, round_trip, y);
-            b.ins().brif(
-                exact,
-                integral,
-                &[exponent.into()],
-                generic,
-                &[general_negative.into()],
-            );
-
-            b.switch_to_block(integral);
-            b.seal_block(integral);
-            let exponent = b.block_params(integral)[0];
-            let exponent_negative = b.ins().icmp_imm_s(IntCC::SignedLessThan, exponent, 0);
-            let neg_exponent = b.ins().ineg(exponent);
-            let remaining = b.ins().select(exponent_negative, neg_exponent, exponent);
-            let abs_x = from_i64_bits(&mut b, ax_bits);
-            let header = b.create_block();
-            let body = b.create_block();
-            let advance = b.create_block();
-            let done = b.create_block();
-            for block in [header, body] {
-                for ty in [types::F64, types::I64, types::F64] {
-                    b.append_block_param(block, ty);
-                }
-            }
-            b.append_block_param(done, types::F64);
-            let one = f64_bits(&mut b, 1.0f64.to_bits());
-            b.ins()
-                .jump(header, &[abs_x.into(), remaining.into(), one.into()]);
-
-            b.switch_to_block(header);
-            let carried = b.block_params(header).to_vec();
-            let is_done = b.ins().icmp_imm_u(IntCC::Equal, carried[1], 0);
-            b.ins().brif(
-                is_done,
-                done,
-                &[carried[2].into()],
-                body,
-                &[carried[0].into(), carried[1].into(), carried[2].into()],
-            );
-
-            b.switch_to_block(body);
-            b.seal_block(body);
-            let carried = b.block_params(body).to_vec();
-            let low = b.ins().band_imm_u(carried[1], 1);
-            let odd = b.ins().icmp_imm_u(IntCC::Equal, low, 1);
-            let product = b.ins().fmul(carried[2], carried[0]);
-            let next_result = b.ins().select(odd, product, carried[2]);
-            let next_remaining = b.ins().ushr_imm_u(carried[1], 1);
-            let finished = b.ins().icmp_imm_u(IntCC::Equal, next_remaining, 0);
-            b.ins()
-                .brif(finished, done, &[next_result.into()], advance, &[]);
-
-            b.switch_to_block(advance);
-            b.seal_block(advance);
-            let next_acc = b.ins().fmul(carried[0], carried[0]);
-            b.ins().jump(
-                header,
-                &[next_acc.into(), next_remaining.into(), next_result.into()],
-            );
-            b.seal_block(header);
-
-            b.switch_to_block(done);
-            b.seal_block(done);
-            let magnitude = b.block_params(done)[0];
-            // A reciprocal of an overflowing positive power would erase a
-            // representable subnormal. Reuse the compensated general kernel
-            // only here, preserving the canonical normal-range rounding.
-            let magnitude_bits = as_i64_bits(&mut b, magnitude);
-            let overflowed = b.ins().icmp(IntCC::Equal, magnitude_bits, inf_bits);
-            let needs_range = b.ins().band(exponent_negative, overflowed);
-            let integral_result = b.create_block();
-            b.ins().brif(
-                needs_range,
-                generic,
-                &[general_negative.into()],
-                integral_result,
-                &[],
-            );
-            b.switch_to_block(integral_result);
-            b.seal_block(integral_result);
-            let reciprocal = b.ins().fdiv(one, magnitude);
-            let magnitude = b.ins().select(exponent_negative, reciprocal, magnitude);
-            let negative = b.ins().band(x_negative, is_odd);
-            let negated = b.ins().fneg(magnitude);
-            let answer = b.ins().select(negative, negated, magnitude);
+            b.switch_to_block(extreme);
+            b.seal_block(extreme);
+            let above_one =
+                b.ins()
+                    .icmp_imm_u(IntCC::UnsignedGreaterThan, ax_bits, 1.0f64.to_bits() as i64);
+            let y_negative = b.ins().icmp_imm_s(IntCC::SignedLessThan, y_bits, 0);
+            let grows = b.ins().bxor(above_one, y_negative);
+            let infinity = f64_bits(&mut b, POS_INFINITY);
+            let zero = f64_bits(&mut b, 0);
+            let answer = b.ins().select(grows, infinity, zero);
             b.ins().return_(&[answer]);
 
             b.switch_to_block(generic);
@@ -964,72 +878,13 @@ fn emit_exp2_f64(b: &mut FunctionBuilder<'_>, p_h: Value, p_l: Value) -> Value {
     b.block_params(done)[0]
 }
 
-fn const_f64_operand(builder: &FunctionBuilder<'_>, mut value: Value) -> Option<f64> {
-    let dfg = &builder.func.dfg;
-    let mut negative = false;
-    loop {
-        let ValueDef::Result(inst, 0) = dfg.value_def(value) else {
-            return None;
-        };
-        match dfg.insts[inst] {
-            InstructionData::UnaryIeee64 {
-                opcode: Opcode::F64const,
-                imm,
-            } => {
-                let value = f64::from_bits(imm.bits());
-                return Some(if negative { -value } else { value });
-            }
-            InstructionData::Unary {
-                opcode: Opcode::Fneg,
-                arg,
-            } => {
-                negative = !negative;
-                value = arg;
-            }
-            _ => return None,
-        }
-    }
-}
-
 impl FuncGen<'_, '_> {
-    /// Emit `f64 ** f64`. Nonnegative integral literals within the exact i64
-    /// conversion range are unrolled. Negative literals share the dispatcher
-    /// so range recovery is emitted once per object, without recomputing powers.
+    /// Share the numerical and special-case semantics for every exponent form.
     pub(super) fn emit_pow_f64(&mut self, base: Value, exponent: Value) -> Value {
-        if let Some(value) = const_f64_operand(self.builder, exponent)
-            && value.is_finite()
-            && value.fract() == 0.0
-            && value >= 0.0
-            && value.abs() <= (1u64 << 53) as f64
-        {
-            return self.emit_pow_f64_integral_literal(base, value);
-        }
         let fid = self.func_id(POW_F64_SYMBOL);
         let fref = self.module.declare_func_in_func(fid, self.builder.func);
         let call = self.builder.ins().call(fref, &[base, exponent]);
         self.builder.inst_results(call)[0]
-    }
-
-    fn emit_pow_f64_integral_literal(&mut self, base: Value, exponent: f64) -> Value {
-        let magnitude = exponent.abs() as u64;
-        let steps = super::emit_pow::pow_unroll_steps(magnitude);
-        let mut accumulator = base;
-        let mut result = None;
-        for step in steps {
-            match step {
-                super::emit_pow::PowStep::Mul => {
-                    result = Some(match result {
-                        None => accumulator,
-                        Some(current) => self.builder.ins().fmul(current, accumulator),
-                    });
-                }
-                super::emit_pow::PowStep::Square => {
-                    accumulator = self.builder.ins().fmul(accumulator, accumulator);
-                }
-            }
-        }
-        let one = self.builder.ins().f64const(1.0);
-        result.unwrap_or(one)
     }
 }
 
