@@ -9,9 +9,11 @@ use crate::semantic::array_method_effects::returns::order::getters::{
 };
 use crate::semantic::array_method_effects::returns::{Plan, Step};
 use std::sync::Arc;
+mod watch;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static LEXICAL_TARGETS_DISABLED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     pub(super) static GETTER_ELISION_DISABLED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     pub(super) static GETTER_ELISIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     pub(super) static GETTER_BIND_EDGES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
@@ -21,6 +23,13 @@ thread_local! {
     pub(super) static REPLAY_REGISTRATIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     pub(super) static REPLAY_NODES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     pub(super) static REPLAY_WRITES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+
+#[cfg(test)]
+fn measure_replayed_nodes(count: usize) {
+    REPLAY_NODES.set(REPLAY_NODES.get() + count);
+    crate::semantic::array_method_effects::returns::order::CALLBACK_REPLAY_WORK
+        .with(|work| work.set(work.get() + count));
 }
 
 // A key names the incoming instruction in the defining program. In
@@ -78,7 +87,7 @@ impl Output {
             }
         }
         #[cfg(test)]
-        REPLAY_NODES.set(REPLAY_NODES.get() + ids.len());
+        measure_replayed_nodes(ids.len());
         ids
     }
 }
@@ -1445,7 +1454,7 @@ impl Access {
                     ROWS.set(ROWS.get() + 1);
                     let program = &plan.bodies[i];
                     #[cfg(test)]
-                    REPLAY_NODES.set(REPLAY_NODES.get() + program.nodes.len());
+                    measure_replayed_nodes(program.nodes.len());
                     let targets = &program.alternatives;
                     if !targets.is_empty() {
                         for _ in 1..targets.len() {
@@ -1566,6 +1575,8 @@ pub(super) struct Indirect {
     owner: Option<usize>,
     site: (usize, usize),
     callee: usize,
+    // Exact immutable binding in the original lexical frame only.
+    pub(super) lexical_target: Option<Callback>,
     repeated: bool,
     abstract_args: Vec<usize>,
     result_aliases: bool,
@@ -1591,6 +1602,7 @@ impl Indirect {
         self.dormant = self.owner.is_none();
         self.repeated |= repeated;
         self.callee = map(self.callee);
+        self.lexical_target = None;
         self.result = map(self.result);
         for id in &mut self.args {
             *id = map(*id);
@@ -1644,6 +1656,7 @@ impl Access {
             owner: Some(self.lambda_starts.len()),
             site: (usize::MAX, self.calls.len()),
             callee,
+            lexical_target: None,
             repeated: self.repeats > 0,
             abstract_args: vec![],
             result_aliases: true,
@@ -1771,6 +1784,8 @@ impl TypeChecker {
             targets.close_definitions(access, &graph, &points);
             let dependencies = Dependencies::new(access, &graph);
             targets.changed.clear();
+            targets.changed_ports.clear();
+            targets.watchers.next_epoch();
             access.links = Some(Vec::new());
             let loads = access.loads.len();
             let mut unresolved = Vec::new();
@@ -1942,6 +1957,7 @@ struct Previous {
     cursor: usize,
     incoming: HashMap<usize, Vec<usize>>,
     outputs: HashSet<usize>,
+    certificate: Option<watch::Certificate>,
 }
 impl Previous {
     fn new(graph: Storage, deps: Dependencies, loads: usize) -> Self {
@@ -1952,6 +1968,7 @@ impl Previous {
             cursor: 0,
             incoming: HashMap::new(),
             outputs: HashSet::new(),
+            certificate: None,
         }
     }
     fn resolve(
@@ -1968,12 +1985,30 @@ impl Previous {
         let links = access.links.as_ref()?;
         for &(from, to) in &links[self.cursor..] {
             self.incoming.entry(to).or_default().push(from);
+            targets.change_port(to);
         }
         self.cursor = links.len();
         for &(_, _, out) in &access.loads[self.loads..] {
             self.outputs.insert(out);
+            targets.change_port(out);
         }
         self.loads = access.loads.len();
+        // Many rounds add no descendant calls. Build the shared certificate
+        // only when a later activation actually consults this old solution.
+        let enabled = true;
+        #[cfg(test)]
+        let enabled = enabled
+            && !crate::semantic::array_method_effects::returns::order::CALLBACK_REUSE_DISABLED
+                .get();
+        if enabled && self.certificate.is_none() {
+            self.certificate = Some(targets.watchers.register(
+                &self.deps,
+                &self.graph,
+                &targets.changed,
+                &targets.changed_ports,
+                &mut targets.pending,
+            ));
+        }
         // Walk backwards from the callee over the logged edges and the
         // old solution's copies and reads. Every port change since the
         // solve came with a logged edge, so the walk sees each new input.
@@ -1992,10 +2027,25 @@ impl Previous {
         // auxiliary entries, not value nodes created since the solve.
         let mut todo = vec![(access.calls[i].callee, false, true, false)];
         while let Some((v, read, entry, internal)) = todo.pop() {
+            #[cfg(test)]
+            crate::semantic::array_method_effects::returns::order::CALLBACK_DEPENDENCY_WORK
+                .with(|work| work.set(work.get() + 1));
             if entry && v < old {
                 entries.push(v);
             }
             if !seen.insert((v, read, internal)) {
+                continue;
+            }
+            if (v < old || internal)
+                && let Some(certificate) = &self.certificate
+                && targets.watchers.clean(certificate, v)
+            {
+                // This solution already includes every old producer. Shared
+                // invalidation retains the dependency path for future changes.
+                entries.push(v);
+                targets
+                    .watchers
+                    .subscribe(certificate, v, i, &mut targets.pending);
                 continue;
             }
             if !internal && let Some(from) = self.incoming.get(&v) {
@@ -2025,7 +2075,12 @@ impl Previous {
             let from = self.deps.incoming[v].iter();
             todo.extend(from.map(|&u| (u, read, false, u >= old)));
         }
-        let sites = entries.iter().flat_map(|&v| self.graph.sites(v));
+        // A storage auxiliary number is not an Access value identity. The
+        // snapshot can only name values that existed when it was solved.
+        let sites = entries
+            .iter()
+            .flat_map(|&v| self.graph.sites(v))
+            .filter(|&&v| v < old);
         let candidates = fresh
             .iter()
             .chain(sites)
@@ -2110,6 +2165,8 @@ struct Targets {
     pending: std::collections::BTreeSet<usize>,
     // Ports and memory roles invalidated since the last ordered solve.
     changed: Changes,
+    changed_ports: HashSet<usize>,
+    watchers: watch::Watchers,
 }
 
 #[derive(Default)]
@@ -2255,6 +2312,12 @@ impl Targets {
         }
     }
     fn direct(&mut self, access: &Access, tree: &Dispatch, i: usize) -> Option<Vec<Callback>> {
+        let lexical = access.calls[i].lexical_target;
+        #[cfg(test)]
+        let lexical = lexical.filter(|_| !LEXICAL_TARGETS_DISABLED.get());
+        if let Some(target) = lexical {
+            return Some(vec![target]);
+        }
         let binding = Role::cell();
         for &(owner, ref role, out) in &access.loads[self.loaded..] {
             if *role == binding {
@@ -2293,6 +2356,12 @@ impl Targets {
         let mut todo = vec![callee];
         let mut seen = HashSet::new();
         while let Some(v) = todo.pop() {
+            #[cfg(test)]
+            crate::semantic::array_method_effects::returns::order::CALLBACK_WATCH_WORK
+                .with(|work| work.set(work.get() + 1));
+            #[cfg(test)]
+            crate::semantic::array_method_effects::returns::order::CALLBACK_DEPENDENCY_WORK
+                .with(|work| work.set(work.get() + 1));
             if !seen.insert(v) {
                 continue;
             }
@@ -2309,10 +2378,13 @@ impl Targets {
         }
     }
     fn change_role(&mut self, role: &Role) {
-        if *role == Role::Any {
-            self.changed.any = true;
+        let fresh = if *role == Role::Any {
+            !std::mem::replace(&mut self.changed.any, true)
         } else {
-            self.changed.roles.insert(role.clone());
+            self.changed.roles.insert(role.clone())
+        };
+        if fresh {
+            self.watchers.role(role, &mut self.pending);
         }
         if *role == Role::Any {
             self.pending.extend(&self.memory);
@@ -2325,6 +2397,9 @@ impl Targets {
         }
     }
     fn change_port(&mut self, id: usize) {
+        if self.changed_ports.insert(id) {
+            self.watchers.port(id, &mut self.pending);
+        }
         if let Some(users) = self.ports.get(&id) {
             self.pending.extend(users);
         }

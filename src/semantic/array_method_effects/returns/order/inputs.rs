@@ -21,6 +21,11 @@ struct Graph {
 
 impl Graph {
     fn insert(&mut self, id: usize, target: Option<Target>) {
+        // A named declaration has no creating environment. Publication does
+        // not consult its caller; retaining callers here would multiply the
+        // same fact across every forwarding edge before deduplicating it.
+        // Closure and captured-environment descriptors keep their full context.
+        let target = target.map(|(caller, value)| (if value.is_ok() { 0 } else { caller }, value));
         let vertex = &mut self.vertices[id];
         let changed = match target {
             Some(target) => {
@@ -34,6 +39,8 @@ impl Graph {
             None => !std::mem::replace(&mut vertex.unknown, true),
         };
         if changed {
+            #[cfg(test)]
+            CLOSED_INPUT_FACTS.set(CLOSED_INPUT_FACTS.get() + 1);
             self.pending.push_back((id, target));
         }
     }
@@ -48,6 +55,7 @@ impl Graph {
                 #[cfg(test)]
                 {
                     self.deliveries += 1;
+                    CLOSED_INPUT_DELIVERIES.set(CLOSED_INPUT_DELIVERIES.get() + 1);
                 }
                 self.insert(user, target);
             }
@@ -259,6 +267,16 @@ pub(super) fn collect(
         vertex.users.dedup();
     }
     graph.solve();
+    #[cfg(test)]
+    CLOSED_INPUT_STATE.set(
+        CLOSED_INPUT_STATE.get().max(
+            graph
+                .vertices
+                .iter()
+                .map(|v| 1 + v.targets.len() + v.ordered.len() + v.users.len())
+                .sum(),
+        ),
+    );
     keys.into_iter()
         .zip(graph.vertices)
         .filter_map(|((callee, slot), vertex)| {
@@ -274,10 +292,219 @@ pub(super) fn collect(
 mod tests {
     use super::*;
 
+    #[test]
+    fn callable_formal_fan_in_matches_unfactored_flow() {
+        let names = [Span::new(1, 2, 1, 1), Span::new(3, 4, 1, 3)];
+        let named = HashMap::from([(names[0], 0), (names[1], 1)]);
+        for formals in [1, 4, 16] {
+            for actual_count in [1, 4, 16] {
+                for uses in [1, 4, 16] {
+                    for mode in ["known", "mixed", "missing", "empty"] {
+                        let consumer = Program {
+                            nodes: (0..formals)
+                                .flat_map(|p| std::iter::repeat_n(Node::Parameter(p), uses))
+                                .collect(),
+                            exits: vec![0],
+                            ..Default::default()
+                        };
+                        let producer = Program {
+                            nodes: (0..formals)
+                                .flat_map(|p| {
+                                    (0..actual_count).map(move |a| {
+                                        if mode == "mixed" && a == 0 {
+                                            Node::Unknown
+                                        } else {
+                                            Node::Named(names[p % 2])
+                                        }
+                                    })
+                                })
+                                .collect(),
+                            exits: vec![0],
+                            ..Default::default()
+                        };
+                        let offsets = [2, 2 + consumer.nodes.len()];
+                        let size = offsets[1] + producer.nodes.len();
+                        let actuals = (0..formals)
+                            .filter(|_| mode != "missing")
+                            .map(|p| {
+                                (
+                                    (0, p),
+                                    if mode == "empty" {
+                                        vec![]
+                                    } else {
+                                        (0..actual_count)
+                                            .map(|a| offsets[1] + p * actual_count + a)
+                                            .collect()
+                                    },
+                                )
+                            })
+                            .collect();
+                        let bodies = [&consumer, &producer];
+                        CALLABLE_FLOW_FACTS.set(0);
+                        CALLABLE_FLOW_EDGES.set(0);
+                        let actual = CallableFlow::build(
+                            &bodies,
+                            &offsets,
+                            size,
+                            &named,
+                            &actuals,
+                            &HashSet::new(),
+                        );
+                        let edges = CALLABLE_FLOW_EDGES.get();
+                        let facts = CALLABLE_FLOW_FACTS.get();
+                        let state = CALLABLE_FLOW_STATE.get();
+                        WITHOUT_FORMAL_PORTS.set(true);
+                        let expected = CallableFlow::build(
+                            &bodies,
+                            &offsets,
+                            size,
+                            &named,
+                            &actuals,
+                            &HashSet::new(),
+                        );
+                        WITHOUT_FORMAL_PORTS.set(false);
+                        assert_eq!(actual, expected, "{formals} {actual_count} {uses} {mode}");
+                        assert!(edges <= formals * (actual_count + uses) + 2);
+                        assert!(facts <= 3 * (size + formals + 2));
+                        assert!(state <= 7 * (size + formals + 2));
+                        println!(
+                            "formal fan-in formals={formals} actuals={actual_count} uses={uses} mode={mode} edges={edges} facts={facts} state={state}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn published_named_callbacks_share_only_declaration_identity() {
+        let first = Span::new(1, 2, 1, 1);
+        let second = Span::new(3, 4, 1, 3);
+        let mut effects = vec![Effect::default(), Effect::default()];
+        let bodies = Arc::new(Vec::<Program>::new().into());
+        let labels = Arc::new(HashMap::new());
+        Proofs::publish_callbacks(
+            &mut effects,
+            vec![(
+                0,
+                0,
+                vec![
+                    (0, Ok(first)),
+                    (1, Ok(first)),
+                    (1, Ok(second)),
+                    (0, Err((0, None))),
+                    (1, Err((0, None))),
+                    (0, Err((0, Some((0, 1))))),
+                    (1, Err((1, Some((0, 1))))),
+                ],
+            )],
+            (&[true, true], &[0, 0], &[true, true]),
+            &bodies,
+            &bodies,
+            &labels,
+        );
+        let targets = &effects[0].callbacks[&0];
+        assert_eq!(targets.len(), 6);
+        assert_eq!(
+            targets
+                .iter()
+                .filter(|v| matches!(v, CallableInput::Named(_)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            targets
+                .iter()
+                .filter(|v| matches!(v, CallableInput::Closure(_)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            targets
+                .iter()
+                .filter(|v| matches!(v, CallableInput::Environment { .. }))
+                .count(),
+            2
+        );
+    }
+
     fn graph(size: usize) -> Graph {
         Graph {
             vertices: (0..size).map(|_| Vertex::default()).collect(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn named_input_propagation_bounds_callers_depth_and_fanout() {
+        let name = Span::new(1, 2, 1, 1);
+        for callers in [1, 8, 64] {
+            for depth in [1, 8, 32] {
+                for width in [1, 4] {
+                    for unknown in [false, true] {
+                        let mut graph = graph(1 + depth * width);
+                        graph.vertices[0].users.extend(1..=width);
+                        for layer in 1..depth {
+                            for column in 0..width {
+                                graph.vertices[1 + (layer - 1) * width + column]
+                                    .users
+                                    .extend(1 + layer * width..1 + (layer + 1) * width);
+                            }
+                        }
+                        // A grounded cycle must preserve the same fixed point.
+                        let last = graph.vertices.len() - 1;
+                        graph.vertices[last].users.push(0);
+                        for caller in 0..callers {
+                            graph.insert(0, Some((caller, Ok(name))));
+                        }
+                        if unknown {
+                            graph.insert(0, None);
+                        }
+                        graph.solve();
+                        let edges = width + (depth - 1) * width * width + 1;
+                        assert_eq!(graph.deliveries, edges * (1 + usize::from(unknown)));
+                        for vertex in &graph.vertices {
+                            assert_eq!(vertex.targets, HashSet::from([(0, Ok(name))]));
+                            assert_eq!(vertex.ordered, vec![(0, Ok(name))]);
+                            assert_eq!(vertex.unknown, unknown);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn named_input_identity_preserves_distinct_names_and_contexts() {
+        let first = Span::new(1, 2, 1, 1);
+        let second = Span::new(3, 4, 1, 3);
+        let mut graph = graph(2);
+        graph.vertices[0].users.push(1);
+        for caller in [3, 9] {
+            graph.insert(0, Some((caller, Ok(first))));
+            graph.insert(0, Some((caller, Ok(second))));
+            graph.insert(0, Some((caller, Err((12, None)))));
+            graph.insert(0, Some((caller, Err((12, Some((17, 23)))))));
+        }
+        graph.solve();
+        assert_eq!(graph.vertices[0].targets.len(), 6);
+        assert!(!graph.vertices[0].unknown);
+        assert_eq!(
+            graph.vertices[1].targets,
+            HashSet::from([
+                (0, Ok(first)),
+                (0, Ok(second)),
+                (3, Err((12, None))),
+                (9, Err((12, None))),
+            ])
+        );
+        assert!(graph.vertices[1].unknown);
+        for caller in [3, 9] {
+            assert!(
+                graph.vertices[0]
+                    .targets
+                    .contains(&(caller, Err((12, Some((17, 23))))))
+            );
         }
     }
 

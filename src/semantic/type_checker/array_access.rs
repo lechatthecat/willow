@@ -211,6 +211,10 @@ pub(super) struct Access {
     // writable storage is known only in a concrete instance, which checks its
     // own body, so a template does not report an unproven call for them.
     abstract_origins: HashSet<Span>,
+    // By-value callables whose result shares no storage. Handing one on only
+    // lets the receiver invoke it, and the caller that supplies the function
+    // checks what an invocation does to the storage it captured.
+    callable_origins: HashSet<Span>,
     // Callable inputs of the checked declaration, bound only once the
     // check activates. An inactive body never reads array method evidence,
     // so editing it cannot invalidate retained array effect inputs.
@@ -481,6 +485,13 @@ impl TypeChecker {
                     .array_access
                     .abstract_origins
                     .insert(info.declaration_span);
+            }
+            if let Type::Fn(_, result) | Type::Closure(_, result) = &info.ty {
+                let mut access = std::mem::take(&mut self.local.array_access);
+                if self.storage_independent(result, &mut access.independent) {
+                    access.callable_origins.insert(info.declaration_span);
+                }
+                self.local.array_access = access;
             }
         }
     }
@@ -1257,6 +1268,18 @@ impl TypeChecker {
                             let target = ExprId::fresh();
                             access.read(target, info.declaration_span);
                             access.schedule(target, args.into_iter(), expr.id(), expr.span());
+                            if access.lambda_starts.is_empty() {
+                                // This immutable lexical binding already has
+                                // an exact callable identity. Keep dispatch
+                                // deferred, but do not rediscover that identity
+                                // by solving the entire storage graph.
+                                access
+                                    .calls
+                                    .last_mut()
+                                    .expect("scheduled call")
+                                    .lexical_target =
+                                    access.callbacks.get(&info.declaration_span).copied();
+                            }
                         }
                         return;
                     }
@@ -1426,6 +1449,7 @@ impl TypeChecker {
     }
     pub(super) fn begin_array_lambda(&mut self, expression: Expr<&LambdaExpr>) -> [usize; 8] {
         let lambda = expression.kind;
+        let mut parameters = !lambda.params.is_empty();
         if let Some((verdict, owners)) = self
             .array_evidence
             .obligation_free(expression.span, self.local.array_reader.as_ref())
@@ -1438,6 +1462,10 @@ impl TypeChecker {
             #[cfg(test)]
             let verdict = verdict && !WITHOUT_LAMBDA_DEMAND.get();
             if verdict {
+                // The same proof that removes formal origins also removes
+                // their standalone declaration checks. Actual invocations
+                // still instantiate and check the body at their call sites.
+                parameters = false;
                 self.local
                     .array_access
                     .irrelevant_parameters
@@ -1456,9 +1484,7 @@ impl TypeChecker {
                     })
                     .copied()
             });
-        self.local
-            .array_access
-            .begin_lambda(forward, !lambda.params.is_empty())
+        self.local.array_access.begin_lambda(forward, parameters)
     }
     pub(super) fn finish_array_lambda(
         &mut self,
@@ -1990,6 +2016,8 @@ thread_local! {
     static EXTERNAL_EDGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+mod identity_tests;
 mod replay;
 #[cfg(test)]
 mod tests;

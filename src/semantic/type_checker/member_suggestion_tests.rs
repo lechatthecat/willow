@@ -103,10 +103,14 @@ fn member_suggestion_receiver_matrix() {
             json.to_string()
                 .contains(&format!("did you mean `{expected}`?"))
         );
-        assert!(
-            errors.iter().all(|d| d.fix_suggestions.is_empty()),
-            "unsafe whole-expression fix: {errors:?}"
-        );
+        for fix in errors.iter().flat_map(|d| &d.fix_suggestions) {
+            let replaced = &source[fix.span.start..fix.span.end];
+            assert!(
+                !replaced.is_empty() && replaced.chars().all(|c| c.is_alphanumeric() || c == '_'),
+                "unsafe whole-expression fix: {errors:?}"
+            );
+            assert_eq!(fix.replacement, expected, "{source}: {errors:?}");
+        }
     }
 }
 

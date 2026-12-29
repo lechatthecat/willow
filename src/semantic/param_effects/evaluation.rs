@@ -613,15 +613,10 @@ impl Evaluator<'_> {
                 self.result(pass, &v, &args)
             }
             Callee::Dispatch { targets, .. } => {
-                // One selectable body is exact; a union of several is a bound.
-                let cert = if targets.len() >= 2 {
-                    Cert::Bound
-                } else {
-                    Cert::Proven
-                };
+                // The dispatch can select every one of these bodies.
                 let mut v = Values::default();
                 for &t in targets {
-                    v.add(Atom::Fn(t, Env::default()), cert);
+                    v.add(Atom::Fn(t, Env::default()), Cert::Proven);
                 }
                 self.invoke(
                     pass,
@@ -632,7 +627,13 @@ impl Evaluator<'_> {
                     site.span,
                     site.spawned,
                 );
-                self.result(pass, &v, &args)
+                let mut result = self.result(pass, &v, &args);
+                // Which body answered is unknown, so a function value they
+                // return is not narrowed to one.
+                if targets.len() >= 2 {
+                    result.cap(Cert::Bound);
+                }
+                result
             }
             Callee::Opaque { .. } => Values::unknown(),
         };

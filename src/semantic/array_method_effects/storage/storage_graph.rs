@@ -41,8 +41,15 @@ impl Storage {
         &self.entries[id].sites
     }
     pub fn site(&mut self, id: usize) {
-        if self.seen.insert((id, id)) {
-            self.pending.push((id, id));
+        self.seed(id, id);
+    }
+    // A stateless producer can have several value occurrences without
+    // introducing a different identity at each occurrence. Seed the fact
+    // directly: a copy from the representative value would also copy its
+    // other incoming producers.
+    pub fn seed(&mut self, value: usize, site: usize) {
+        if self.seen.insert((value, site)) {
+            self.pending.push((value, site));
         }
     }
     pub fn copy(&mut self, from: usize, to: usize) {

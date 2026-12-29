@@ -8,6 +8,7 @@ use willow_compiler::{
     CompilerOptions, CompilerSession,
     ai::{QueryRequest, QuerySession, Snapshot},
     diagnostics::HumanEmitter,
+    semantic::effects::RuntimeEffects,
 };
 
 fn snapshot(source: &str, label: &str) -> Snapshot {
@@ -218,7 +219,11 @@ fn function_field_effects_unknown_names_source_callee() {
         );
         let result = effects(snapshot(&source, name), "Bag::run");
         assert_eq!(result["status"], "unknown", "{result}");
-        assert_eq!(result["bounds"]["runtime"], 127, "{result}");
+        assert_eq!(
+            result["bounds"]["runtime"],
+            RuntimeEffects::ALL.bits(),
+            "{result}"
+        );
         for effect in result["effects"].as_array().unwrap() {
             let reason = effect["unknown_reasons"]
                 .as_array()
@@ -270,34 +275,43 @@ pub fn heap_sort<T>(heap: Heap<T>, a: T, b: T) -> bool {{ return heap.push(a, b)
                 CompilerSession::new(main.to_str().unwrap(), "", &CompilerOptions::debug(), None)
                     .analysis_with_emitter(&mut HumanEmitter)
                     .unwrap();
+            // Any importer may store its own callback in the public field, so
+            // the module's calls stay unknown whichever callback this program
+            // stores there.
+            let assert_unknown = |result: &serde_json::Value, label: &str| {
+                assert_bounded(result, label, true);
+                assert_eq!(result["effects"][1]["effect"], 2, "{label}: {result}");
+                assert_eq!(
+                    result["effects"][1]["state"], "unknown",
+                    "{label}: {result}"
+                );
+            };
             for name in ["Heap::push", "heap_sort"] {
                 let result = effects(snapshot.clone(), name);
-                assert_bounded(&result, name, blocking);
-                if blocking {
-                    let reason = result["effects"][1]["unknown_reasons"]
-                        .as_array()
+                assert_unknown(&result, name);
+                let reason = result["effects"][1]["unknown_reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["code"] == "indirect-call")
+                    .unwrap();
+                assert_eq!(
+                    reason["callee"],
+                    if direct { "self.before" } else { "compare" },
+                    "{result}"
+                );
+                assert!(
+                    reason["location"]["path"]
+                        .as_str()
                         .unwrap()
-                        .iter()
-                        .find(|r| r["code"] == "indirect-call")
-                        .unwrap();
-                    assert_eq!(
-                        reason["callee"],
-                        if direct { "self.before" } else { "compare" },
-                        "{result}"
-                    );
-                    assert!(
-                        reason["location"]["path"]
-                            .as_str()
-                            .unwrap()
-                            .ends_with("heap.wi"),
-                        "{result}"
-                    );
-                }
+                        .ends_with("heap.wi"),
+                    "{result}"
+                );
             }
             // Include persistence: the new source callee survives snapshot IO.
             let encoded = serde_json::to_string(&snapshot).unwrap();
             let restored: Snapshot = serde_json::from_str(&encoded).unwrap();
-            assert_bounded(&effects(restored, "heap_sort"), "restored", blocking);
+            assert_unknown(&effects(restored, "heap_sort"), "restored");
             std::fs::remove_dir_all(directory).unwrap();
         }
     }

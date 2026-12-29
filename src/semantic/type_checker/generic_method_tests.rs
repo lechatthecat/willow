@@ -394,9 +394,12 @@ fn p30c_result_only_parameter_bound_from_the_expected_type() {
 }
 
 #[test]
-fn generic_interface_result_does_not_promise_fresh_storage() {
-    let (errors, _) = check(
+fn generic_interface_results_preserve_actual_storage_provenance() {
+    assert_clean(
         "interface Maker {fn empty<U>(self)->Array<U>;} class Mk implements Maker {pub init(self) {} pub fn empty<U>(self)->Array<U> {return [];}} fn fill<M:Maker>(m:M) {let a:Array<i64> =m.empty(); a.push(1);} fn main() {fill(new Mk());}",
+    );
+    let (errors, _) = check(
+        "interface Maker {fn values(self)->Array<i64>;} class Mk implements Maker {pub data:Array<i64>;pub fn values(self)->Array<i64>{return self.data;}} fn fill<M:Maker>(m:M){let a=m.values();a.push(1);} fn main(){fill(new Mk([0]));}",
     );
     assert!(
         errors.iter().any(|e| e.code == ErrorCode::E0301),

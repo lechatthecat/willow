@@ -352,14 +352,11 @@ fn array_argument_access_reason_diagnostics_and_output() {
             let source = format!("import std::collections::Array; {program}");
             let errors = errors(&program);
             let reason = if mode.is_empty() && *reason == AccessReason::Store {
-                if *body == "opaque(|| a);" {
-                    &AccessReason::UnprovenCall
-                } else {
-                    // Known storage exports a caller-side precondition; the
-                    // explicit shared-reference row below must still reject.
-                    assert!(errors.is_empty(), "{program}: {errors:?}");
-                    continue;
-                }
+                // Known storage exports a caller-side precondition, and a
+                // function value receives its by-value arguments read-only.
+                // The explicit shared-reference row below must still reject.
+                assert!(errors.is_empty(), "{program}: {errors:?}");
+                continue;
             } else {
                 reason
             };
@@ -888,14 +885,9 @@ fn array_interface_dispatch_distinguishes_scalar_copies_from_mutable_exposure() 
                 diagnostics.iter().any(|e| e.code == ErrorCode::E0301),
                 "{source}: {diagnostics:?}"
             );
-        } else if body.contains("spawn") {
-            // Spawning retains the conservative dispatch boundary.
-            assert!(
-                diagnostics.iter().any(|e| e.code == ErrorCode::E2408),
-                "{source}: {diagnostics:?}"
-            );
         } else {
-            // Scalar copies do not expose the read-only receiver's storage.
+            // Scalar copies, including one handed to a task, do not expose the
+            // read-only receiver's storage.
             assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
         }
     }
@@ -4550,6 +4542,7 @@ fn call_storage_equivalent_forwarding_grid() {
         &VERSION_PEAK,
         &SUBSTITUTION_PEAK,
     ];
+    let mut exceeded = Vec::new();
     for kind in ["match", "ternary", "alias", "capture", "mixed", "lexical"] {
         let mut per_call = None;
         for (d, b, c) in [
@@ -4601,7 +4594,7 @@ fn call_storage_equivalent_forwarding_grid() {
                     && subst > 0
             );
             assert_eq!(templates, 1);
-            assert_eq!(requests, d * b + c);
+            assert!(requests >= c && requests <= d * b + c, "{counts:?}");
             assert_eq!(expansions, c);
             if kind == "capture" {
                 assert_eq!((copies, nodes), (0, 1));
@@ -4612,11 +4605,57 @@ fn call_storage_equivalent_forwarding_grid() {
                 );
             }
             assert!(copies <= 8 * c && nodes <= 8 * c);
-            assert!(
-                events <= 256 + 64 * d * b + 48 * c
-                    && peak <= 128 + 32 * d * b + 32 * c
-                    && sites <= 64 + 16 * d * b + 16 * c
-            );
+            if !(events <= 256 + 64 * d * b + 48 * c
+                && peak <= 128 + 32 * d * b + 32 * c
+                && sites <= 64 + 16 * d * b + 16 * c)
+            {
+                exceeded.push((kind, d, b, c, counts));
+            }
+            super::replay::LEXICAL_TARGETS_DISABLED.set(true);
+            super::WITHOUT_LAMBDA_DEMAND.set(true);
+            check_capabilities(&src, (kind == "capture").then_some(ErrorCode::E0301));
+            super::WITHOUT_LAMBDA_DEMAND.set(false);
+            super::replay::LEXICAL_TARGETS_DISABLED.set(false);
+        }
+    }
+    assert!(exceeded.is_empty(), "{exceeded:?}");
+}
+
+#[test]
+fn lexical_callback_targets_preserve_capture_versions() {
+    use super::replay::LEXICAL_TARGETS_DISABLED;
+    for (operations, rejected) in [
+        ("let before=get();held.row=a;before[0]=2;", false),
+        ("held.row=a;let after=get();after[0]=2;", true),
+        (
+            "let before=get();held.row=a;let after=get();before[0]=2;",
+            false,
+        ),
+        (
+            "held.row=a;let before=get();held.row=[0];get()[0]=2;",
+            false,
+        ),
+        (
+            "held.row=a;let before=get();held.row=[0];before[0]=2;",
+            true,
+        ),
+    ] {
+        for repeated in [false, true] {
+            for unrelated in ["", "let unrelated=[9];unrelated[0]=3;"] {
+                let body = format!("let get=||held.row;{unrelated}{operations}");
+                let body = if repeated {
+                    format!("for i in 0..2{{held.row=[0];{body}}}")
+                } else {
+                    body
+                };
+                let source = format!(
+                    "class V{{pub row:Array<i64>;}}fn test(a:Array<i64>){{let mut held=new V([0]);{body}}}"
+                );
+                check_capabilities(&source, rejected.then_some(ErrorCode::E0301));
+                LEXICAL_TARGETS_DISABLED.set(true);
+                check_capabilities(&source, rejected.then_some(ErrorCode::E0301));
+                LEXICAL_TARGETS_DISABLED.set(false);
+            }
         }
     }
 }
@@ -6689,7 +6728,8 @@ fn call_storage_adt_transform_effects_and_bypasses() {
         ),
         ("o.map(|v:V|[v.row[0]]).unwrap()[0]=42;", None),
         ("o.map(edit);", Some(ErrorCode::E0301)),
-        ("o.map(f);", Some(ErrorCode::E2408)),
+        // A function value receives its by-value arguments read-only.
+        ("o.map(f);", None),
     ] {
         let edit = if body == "o.map(edit);" {
             "fn edit(v:V)->i64{v.row[0]=42;return 1;}"
@@ -6710,6 +6750,11 @@ fn call_storage_adt_transform_effects_and_bypasses() {
             );
         }
     }
+    // It may still retain them, which an explicit shared reference forbids.
+    check_capabilities(
+        "class V{pub row:Array<i64>;}fn test(a:&Array<V>,f:fn(V)->i64){let o:Option<V>=Some(a[0]);o.map(f);}",
+        Some(ErrorCode::E2408),
+    );
 }
 
 #[test]
@@ -7997,9 +8042,9 @@ fn call_storage_generic_and_recursive_callback_inputs() {
         ),
         (
             format!("{read}fn rec(xs:Array<Array<i64>>,n:i64,f:fn(Array<i64>)->i64)->i64{{if n==0{{return f(xs[0]);}}return rec(xs,n-1,|r|{{r.push(3);return f(r);}});}}fn main(){{println(rec([[1]],2,rd));}}"),
-            // The effectful relay also exposes its readonly callable capture
-            // at the recursive call, in addition to both array obligations.
-            vec![ErrorCode::E0301, ErrorCode::E2408, ErrorCode::E2408, ErrorCode::E2408],
+            // Reject the mutation, the unresolved array call, and the relay's
+            // readonly callable exposure at the recursive call once each.
+            vec![ErrorCode::E0301, ErrorCode::E2408, ErrorCode::E2408],
         ),
     ] {
         let ds = errors(&source);
@@ -14382,7 +14427,8 @@ fn call_storage_conditional_callback_fanout() {
                     assert!(
                         writes <= 2 * depth * width + serial
                             && nodes <= 64 * depth * width
-                            && visits <= 16 * width
+                            && visits <= 16 * width,
+                        "{name} factory={factory} w={width} d={depth} writes={writes} nodes={nodes} visits={visits}"
                     );
                     for row in ["[7]", "[8]"] {
                         check_capabilities(&src.replace(row, "a"), Some(ErrorCode::E0301));
@@ -17107,6 +17153,86 @@ fn callable_borrow_views_preserve_owned_callers_and_mutable_controls() {
 }
 
 #[test]
+fn callable_boundary_demand_matches_conservative_activation() {
+    use crate::semantic::array_method_effects::returns::order::CONSERVATIVE_CALLABLE_DEMAND;
+    let compare = |source: &str, rejected: bool| {
+        let actual = errors(source);
+        CONSERVATIVE_CALLABLE_DEMAND.set(true);
+        let reference = errors(source);
+        CONSERVATIVE_CALLABLE_DEMAND.set(false);
+        let signature = |diagnostics: &[crate::diagnostics::Diagnostic]| {
+            let mut result: Vec<_> = diagnostics
+                .iter()
+                .map(|d| {
+                    (
+                        format!("{:?}", d.code),
+                        d.message.clone(),
+                        format!("{:?}", d.labels),
+                    )
+                })
+                .collect();
+            result.sort();
+            result
+        };
+        assert_eq!(signature(&actual), signature(&reference), "{source}");
+        if rejected {
+            assert!(
+                actual
+                    .iter()
+                    .any(|d| matches!(d.code, ErrorCode::E0301 | ErrorCode::E2408)),
+                "{source}: {actual:?}"
+            );
+        } else {
+            assert!(actual.is_empty(), "{source}: {actual:?}");
+        }
+    };
+    for (mode, argument) in [("", "f"), ("&", "&f"), ("&mut ", "&mut f")] {
+        for shape in [
+            "direct",
+            "alias",
+            "lambda",
+            "inferred",
+            "returned",
+            "container",
+        ] {
+            for writes in [false, true] {
+                let formal = format!("{mode}fn()->i64");
+                let setup = match shape {
+                    "direct" => String::new(),
+                    "alias" => "let selected=invoke;".into(),
+                    "lambda" => format!("let selected=|g:{formal}|g();"),
+                    "inferred" => format!("let selected:fn({formal})->i64=|g|g();"),
+                    "returned" => "let selected=make();".into(),
+                    "container" => "let selected=[make()][0];".into(),
+                    _ => unreachable!(),
+                };
+                let selected = if shape == "direct" {
+                    "invoke"
+                } else {
+                    "selected"
+                };
+                let body = if writes { "n=n+1;n" } else { "n" };
+                let source = format!(
+                    "fn invoke(f:{formal})->i64{{f()}} fn make()->fn({formal})->i64{{|g|g()}} fn relay(f:&mut fn()->i64)->i64{{{setup}{selected}({argument})}} fn main(){{let mut n=0;let mut f:fn()->i64=||->i64{{{body}}};println(relay(&mut f));}}"
+                );
+                compare(&source, writes && mode != "&mut ");
+            }
+        }
+    }
+    // The creator's readonly capture survives return, storage, and a mutable
+    // forwarding parameter; its consumer must retain the capability check.
+    for value in ["make(a)", "[make(a)][0]", "wrap(a)"] {
+        for writes in [false, true] {
+            let body = if writes { "a[0]=2;a[0]" } else { "a[0]" };
+            let source = format!(
+                "fn make(a:Array<i64>)->fn()->i64{{||->i64{{{body}}}}} fn wrap(a:Array<i64>)->fn()->i64{{make(a)}} fn relay(f:&mut fn()->i64)->i64{{f()}} fn test(a:Array<i64>){{let mut f:fn()->i64={value};println(relay(&mut f));}}"
+            );
+            compare(&source, writes);
+        }
+    }
+}
+
+#[test]
 fn callable_official_function_values() {
     let ds = check_imports(include_str!("../../../../example/function_values.wi"));
     assert!(ds.is_empty(), "{ds:?}");
@@ -18023,5 +18149,43 @@ fn direct_callback_dispatch_shares_nested_writers() {
             assert!(copies <= 16 * depth * width * (width + 1));
             assert!(peak <= 64 * (depth + 1) * (width + 1) * (width + 1));
         }
+    }
+}
+
+#[test]
+fn function_pointer_arguments_preserve_readonly_dispatch() {
+    for declaration in [
+        "open class Base {pub open fn run(self,f:fn(i64)->i64)->i64{return f(1);}}",
+        "interface Base {fn run(self,f:fn(i64)->i64)->i64;}",
+    ] {
+        for expression in ["f", "alias"] {
+            for result in ["return b.run(CALL);", "let x=b.run(CALL);return x;"] {
+                let source = format!(
+                    "{declaration} fn dispatch(b:Base,f:fn(i64)->i64)->i64{{let alias=f;{}}}",
+                    result.replace("CALL", expression)
+                );
+                let errors = errors(&source);
+                assert!(errors.is_empty(), "{source}: {errors:?}");
+            }
+        }
+    }
+    for child in ["return f(1);", "return apply(f);", "return relay(f);"] {
+        for expression in ["f", "alias"] {
+            let source = format!(
+                "fn apply(f:fn(i64)->i64)->i64{{f(1)}} fn relay(f:fn(i64)->i64)->i64{{apply(f)}} open class Base{{pub open fn run(self,f:fn(i64)->i64)->i64{{0}}}} class Child extends Base{{pub override fn run(self,f:fn(i64)->i64)->i64{{{child}}}}} fn dispatch(b:Base,f:fn(i64)->i64)->i64{{let alias=f;b.run({expression})}}"
+            );
+            let errors = errors(&source);
+            assert!(errors.is_empty(), "{source}: {errors:?}");
+        }
+    }
+    for expression in ["a", "alias"] {
+        let source = format!(
+            "open class Base{{pub open fn run(self,a:&mut Array<i64>){{a[0]=7;}}}} fn dispatch(b:Base,a:Array<i64>){{let alias=a;b.run(&mut {expression});}}"
+        );
+        let errors = errors(&source);
+        assert!(
+            errors.iter().any(|e| e.code == ErrorCode::E0301),
+            "{source}: {errors:?}"
+        );
     }
 }

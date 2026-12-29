@@ -2,7 +2,8 @@
 
 use super::{EffectQueries, FunctionId, UnitId};
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
-use crate::semantic::wait_summary::{Bundle, LockSite, Scalar, Summary};
+use crate::semantic::param_effects::Certainty;
+use crate::semantic::wait_summary::{Bundle, Evaluator, LockSite, Scalar, Summary};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -15,11 +16,85 @@ pub(crate) struct WaitProgram {
     open_owners: HashMap<FunctionId, u64>,
 }
 
+/// The waiting path the arguments of one lock-held call select.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArgumentWait {
+    /// The function that waits, with its operation when one is known.
+    description: String,
+    location: Option<Span>,
+    pub(crate) certainty: Certainty,
+    advice: Option<String>,
+}
+
+impl ArgumentWait {
+    /// Judge one lock-held control, or `None` when it cannot wait.
+    pub(crate) fn judge(
+        evaluator: &mut Evaluator<'_>,
+        owner: FunctionId,
+        node: usize,
+        names: &HashMap<FunctionId, String>,
+    ) -> Option<Self> {
+        if !evaluator.may_wait_at(owner, Vec::new(), node) {
+            return None;
+        }
+        let name = |owner| {
+            names
+                .get(&owner)
+                .cloned()
+                .unwrap_or_else(|| "unresolved callable".into())
+        };
+        Some(match evaluator.waiting_at(owner, Vec::new(), node) {
+            Some(cause) => Self {
+                description: match cause.operation {
+                    Some(operation) => format!("{} ({operation})", name(cause.owner)),
+                    None => name(cause.owner),
+                },
+                location: cause.location,
+                certainty: cause.certainty,
+                advice: None,
+            },
+            None => Self {
+                description: name(owner),
+                location: None,
+                certainty: Certainty::Unknown,
+                advice: None,
+            },
+        })
+    }
+
+    pub(crate) fn advise(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        owner: FunctionId,
+        node: usize,
+        domains: &[Vec<(Scalar, String)>],
+    ) {
+        self.advice =
+            evaluator
+                .nonwaiting_argument(owner, node, domains)
+                .map(|(position, value)| {
+                    format!(
+                        "passing {value} for argument {} selects a non-waiting path",
+                        position + 1
+                    )
+                });
+    }
+
+    /// Instances of one call site report the same witness in every revision.
+    fn order(&self) -> (bool, &str, Option<Span>, bool) {
+        (
+            self.location.is_none(),
+            &self.description,
+            self.location,
+            self.certainty != Certainty::Proven,
+        )
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WaitJudgments {
     safe: HashSet<Span>,
-    waiting: HashMap<Span, (Option<Span>, String)>,
-    advice: HashMap<Span, String>,
+    waiting: HashMap<Span, ArgumentWait>,
     by_unit: HashMap<UnitId, Vec<Span>>,
 }
 
@@ -49,13 +124,8 @@ impl WaitJudgments {
             if self.safe.contains(&span) {
                 return false;
             }
-            if let Some((location, owner)) = self.waiting.get(&span) {
-                describe_argument_wait(
-                    diagnostic,
-                    owner,
-                    *location,
-                    self.advice.get(&span).map(String::as_str),
-                );
+            if let Some(wait) = self.waiting.get(&span) {
+                describe_argument_wait(diagnostic, wait);
             }
             true
         });
@@ -83,13 +153,8 @@ impl WaitJudgments {
             .map(|span| (span, &self.waiting[&span]))
             .collect();
         missing.sort_by_key(|(span, _)| (span.file_id, span.start, span.end));
-        for (span, (location, owner)) in missing {
-            let mut diagnostic = argument_wait(
-                span,
-                owner,
-                *location,
-                self.advice.get(&span).map(String::as_str),
-            );
+        for (span, wait) in missing {
+            let mut diagnostic = argument_wait(span, wait);
             crate::diagnostics::checking::Stage::Wait
                 .stamp(std::slice::from_mut(&mut diagnostic), None);
             diagnostics.push(diagnostic);
@@ -98,76 +163,69 @@ impl WaitJudgments {
     }
 }
 
+pub(crate) const FUNCTION_VALUE_WAIT: &str =
+    "cannot call a waiting function value while holding a Willow lock";
+pub(crate) const FUNCTION_VALUE_HELP: &str = "call the function value outside the critical section";
+
 /// The report of a waiting path selected by the arguments of a lock-held
 /// call. An aborted template pass never reaches the judgments of the whole
 /// program, so the unit's own pass must already use the final wording.
-pub(crate) fn argument_wait(
-    span: Span,
-    owner: &str,
-    location: Option<Span>,
-    advice: Option<&str>,
-) -> Diagnostic {
+pub(crate) fn argument_wait(span: Span, wait: &ArgumentWait) -> Diagnostic {
     let mut diagnostic = Diagnostic::new(
         Severity::Error,
         ErrorCode::E2604,
         "cannot call a waiting helper while holding a Willow lock",
     )
     .with_label(Label::primary(span, ""));
-    describe_argument_wait(&mut diagnostic, owner, location, advice);
+    describe_argument_wait(&mut diagnostic, wait);
     diagnostic
 }
 
 /// Replaces the coarse witness of a lock-held call, which can describe a
 /// branch excluded by the actual arguments, with the selected one.
-pub(crate) fn describe_argument_wait(
-    diagnostic: &mut Diagnostic,
-    owner: &str,
-    location: Option<Span>,
-    advice: Option<&str>,
-) {
+pub(crate) fn describe_argument_wait(diagnostic: &mut Diagnostic, wait: &ArgumentWait) {
     use crate::diagnostics::label::LabelKind;
-    let confirms_typed_witness = location.is_some_and(|location| {
-        diagnostic
-            .labels
-            .iter()
-            .any(|label| label.kind != LabelKind::Primary && label.span == location)
-    });
+    let owner = &wait.description;
+    // Always render the selected witness from the same facts. A cold check
+    // may still carry a coarse typed diagnostic, while a retained check
+    // reconstructs this report after replacing that diagnostic.
     for label in &mut diagnostic.labels {
-        if label.kind == LabelKind::Primary && (!confirms_typed_witness || label.message.is_empty())
-        {
+        if label.kind == LabelKind::Primary {
             label.message =
                 format!("the argument-selected path through `{owner}` may suspend or block");
         }
     }
-    if let Some(location) = location {
-        // A selected path can confirm the original typed operation. Preserve
-        // its description only at that exact witness; a different branch's
-        // coarse cause must not survive argument-sensitive selection.
-        let selected = diagnostic
-            .labels
-            .iter()
-            .find(|label| label.kind != LabelKind::Primary && label.span == location)
-            .cloned();
-        diagnostic
-            .labels
-            .retain(|label| label.kind == LabelKind::Primary);
-        diagnostic.labels.push(selected.unwrap_or_else(|| {
-            Label::secondary(location, "the argument-selected path may wait here")
-        }));
+    diagnostic
+        .labels
+        .retain(|label| label.kind == LabelKind::Primary);
+    if let Some(location) = wait.location {
+        diagnostic.labels.push(Label::secondary(
+            location,
+            "the argument-selected path may wait here",
+        ));
     }
     // The labels above replace the coarse cause, and every revision selects
     // its own path, so no producer has to reconstruct this one.
     diagnostic.production.origin = crate::diagnostics::checking::Origin::default();
+    // The advice names the callee kind the message reports.
+    let help = if diagnostic.message == FUNCTION_VALUE_WAIT {
+        FUNCTION_VALUE_HELP
+    } else {
+        "move the helper call outside the critical section; Rust calls here require a current reviewed nonblocking declaration"
+    };
+    diagnostic.helps = vec![help.into()];
     diagnostic.notes.retain(|note| {
         !(note.starts_with("certainty:")
             || note.starts_with("argument-selected waiting path reaches")
             || note.starts_with("passing ") && note.ends_with("selects a non-waiting path"))
     });
-    diagnostic.notes.push("certainty: unknown".into());
+    diagnostic
+        .notes
+        .push(format!("certainty: {}", wait.certainty.label()));
     diagnostic
         .notes
         .push(format!("argument-selected waiting path reaches `{owner}`"));
-    diagnostic.notes.extend(advice.map(str::to_string));
+    diagnostic.notes.extend(wait.advice.clone());
 }
 
 pub(crate) fn qualified(unit: UnitId, owner: FunctionId) -> FunctionId {
@@ -195,46 +253,23 @@ impl EffectQueries {
         for site in &program.sites {
             let independent =
                 site.independently_safe && !program.open_owners.contains_key(&site.owner);
-            if !independent && evaluator.may_wait_at(site.owner, Vec::new(), site.node) {
-                let owner = evaluator
-                    .waiting_owner_at(site.owner, Vec::new(), site.node)
-                    .unwrap_or(site.owner);
-                let location = evaluator.waiting_location_at(site.owner, Vec::new(), site.node);
+            let wait = (!independent)
+                .then(|| ArgumentWait::judge(&mut evaluator, site.owner, site.node, &program.names))
+                .flatten();
+            if let Some(mut wait) = wait {
                 judgments.safe.remove(&site.span);
-                if site_counts[&site.span] == 1
-                    && let Some((position, value)) =
-                        evaluator.nonwaiting_argument(site.owner, site.node, &site.advice_domains)
-                {
-                    judgments.advice.insert(
-                        site.span,
-                        format!(
-                            "passing {value} for argument {} selects a non-waiting path",
-                            position + 1
-                        ),
-                    );
+                if site_counts[&site.span] == 1 {
+                    wait.advise(&mut evaluator, site.owner, site.node, &site.advice_domains);
                 }
-                let mut description = program
-                    .names
-                    .get(&owner)
-                    .cloned()
-                    .unwrap_or_else(|| "unresolved callable".into());
-                if let Some(operation) =
-                    evaluator.waiting_operation_at(site.owner, Vec::new(), site.node)
-                {
-                    description.push_str(&format!(" ({operation})"));
-                }
-                let witness = (location, description);
                 judgments
                     .waiting
                     .entry(site.span)
                     .and_modify(|current| {
-                        if (witness.0.is_none(), &witness.1, witness.0)
-                            < (current.0.is_none(), &current.1, current.0)
-                        {
-                            *current = witness.clone();
+                        if wait.order() < current.order() {
+                            *current = wait.clone();
                         }
                     })
-                    .or_insert(witness);
+                    .or_insert(wait);
             } else if !judgments.waiting.contains_key(&site.span) {
                 judgments.safe.insert(site.span);
             }
@@ -308,6 +343,7 @@ impl EffectQueries {
         let mut summaries = HashMap::new();
         let mut names = HashMap::new();
         let mut bounds = HashMap::new();
+        let mut independent = HashMap::new();
         while let Some((owner_unit, owner, bundle)) = pending.pop() {
             if !visited.insert((owner_unit, owner)) {
                 continue;
@@ -317,6 +353,19 @@ impl EffectQueries {
             };
             for site in bundle.sites.get(&owner).into_iter().flatten() {
                 let mut site = site.clone();
+                // A retained call site may have been safe before a callee was
+                // edited. Revalidate the proof against this revision, sharing
+                // each target lookup across all of its call sites.
+                site.independently_safe &= !site.independent_targets.is_empty()
+                    && site.independent_targets.iter().all(|&target| {
+                        *independent.entry((owner_unit, target)).or_insert_with(|| {
+                            let (unit, target) = self
+                                .external_target(owner_unit, &target, &bundle.imports)
+                                .unwrap_or((owner_unit, target));
+                            self.effect_evidence(unit, target)
+                                .is_some_and(|facts| !facts.intersects(super::LOCK_EFFECT_WAIT))
+                        })
+                    });
                 site.owner = qualified(owner_unit, owner);
                 if let Some(&(origin, anchor)) = bundle.anchors.get(&owner) {
                     relocate(owner_unit, origin, anchor, &mut site.span);

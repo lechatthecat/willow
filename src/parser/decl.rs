@@ -758,10 +758,7 @@ impl Parser<'_> {
         })
     }
 
-    async fn parse_method_params(
-        &mut self,
-        is_static: bool,
-    ) -> Result<(bool, Vec<Param>), Diagnostic> {
+    fn parse_method_params(&mut self, is_static: bool) -> Result<(bool, Vec<Param>), Diagnostic> {
         self.expect(TokenKind::LParen)?;
         let reference = self.eat(TokenKind::Ampersand);
         let receiver_mutable = reference && self.eat(TokenKind::Mut);
@@ -793,7 +790,7 @@ impl Parser<'_> {
             !self.check(TokenKind::RParen) && !self.at_eof()
         };
         while more {
-            params.push(self.parse_param_cont().await?);
+            params.push(self.parse_param()?);
             // After an explicit receiver and a named parameter, a comma
             // requires another parameter, even at ')' or EOF.
             more = self.eat(TokenKind::Comma)
@@ -808,12 +805,12 @@ impl Parser<'_> {
         enclosing: &[String],
     ) -> Result<InterfaceMethodDecl, Diagnostic> {
         let scope = self.default_import_usage.scope();
-        let result = self.parse_interface_method_inner(enclosing).await;
+        let result = self.parse_interface_method_inner(enclosing);
         self.default_import_usage.restore(scope);
         result
     }
 
-    async fn parse_interface_method_inner(
+    fn parse_interface_method_inner(
         &mut self,
         enclosing: &[String],
     ) -> Result<InterfaceMethodDecl, Diagnostic> {
@@ -833,10 +830,10 @@ impl Parser<'_> {
         let (type_params, mut bounds) = self.parse_type_parameters_within(enclosing)?;
         self.default_import_usage.type_parameters(&type_params);
         self.in_self_signature = true;
-        let (receiver_mutable, params) = self.parse_method_params(false).await?;
+        let (receiver_mutable, params) = self.parse_method_params(false)?;
 
         let return_type = if self.eat(TokenKind::Arrow) {
-            self.parse_type_cont().await?
+            self.parse_type()?
         } else {
             Type::Void
         };
@@ -852,7 +849,7 @@ impl Parser<'_> {
             for param in &params {
                 self.default_import_usage.bind(&param.name);
             }
-            let body = self.parse_callable_block_cont().await?;
+            let body = self.parse_callable_block()?;
             let end = self.previous_span();
             (Some(body), end)
         } else {
@@ -1053,9 +1050,8 @@ impl Parser<'_> {
         }
         let (type_params, mut bounds) = self.parse_type_parameters_within(enclosing)?;
         self.in_self_signature = true;
-        let (receiver_mutable, params) = self
-            .parse_method_params(modifiers.contains(Modifiers::STATIC))
-            .await?;
+        let (receiver_mutable, params) =
+            self.parse_method_params(modifiers.contains(Modifiers::STATIC))?;
         let return_type = if self.eat(TokenKind::Arrow) {
             self.parse_type()?
         } else {

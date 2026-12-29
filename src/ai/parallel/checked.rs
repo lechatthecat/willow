@@ -992,6 +992,20 @@ mod tests {
     }
 
     #[test]
+    fn checked_parallel_unused_object_parameters_keep_loan_types() {
+        for operation in ["fn hold(c:Cell){}", "fn hold(c:Cell){let n=c.value;}"] {
+            let facts = Fixture::new(&format!("class Cell{{pub value:i64;pub fn put(&mut self){{self.value=7;}}}} {operation} fn id(n:i64)->i64{{n}} fn main(){{let a=new Cell(1);hold(a);id(a.value);}}" )).facts();
+            let ty = Type::Named("Cell".into());
+            assert_eq!(
+                facts["main"].immutable_types.get(&ty),
+                Some(&false),
+                "{facts:?}"
+            );
+            assert!(facts["main"].loan_types.contains(&ty), "{facts:?}");
+        }
+    }
+
+    #[test]
     fn checked_parallel_finite_dag_scaling() {
         for size in [8, 32, 128] {
             let mut source = String::from("fn leaf(x:i64)->i64{return x;} fn main(){}");

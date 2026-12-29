@@ -1117,7 +1117,7 @@ impl DeltaSolve<'_> {
         queries
             .recomputed
             .set(queries.recomputed.get() + solution.recomputed + io_solution.recomputed);
-        result.facts = solution.facts.clone();
+        result.facts = solution.published();
         queries
             .solutions
             .borrow_mut()

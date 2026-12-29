@@ -795,6 +795,7 @@ impl EffectQueries {
     ) -> Result<HashSet<FunctionId>> {
         self.inherit_retained_unit(unit)?;
         let mut changed = HashSet::new();
+        let mut reshaped = HashSet::new();
         let methods = region.methods.borrow();
         let copies = roots.iter().flat_map(|&source| {
             methods
@@ -823,14 +824,17 @@ impl EffectQueries {
                 .contract_summary(unit, id)
                 .context("changed contract summary")?;
             let params = region.contract_params(unit, id);
+            if match (self.contract_params(unit, id), params.as_ref()) {
+                (Some(before), Some(after)) => !before.same_for_callers(after),
+                (None, None) => false,
+                _ => true,
+            } {
+                reshaped.insert(id);
+                changed.insert(id);
+            }
             if self.purity(unit, id) != purity
                 || self.loan_retention(unit, id) != loan
                 || self.contract_summary(unit, id).as_ref() != Some(&contract)
-                || match (self.contract_params(unit, id), params.as_ref()) {
-                    (Some(before), Some(after)) => !before.same_for_callers(after),
-                    (None, None) => false,
-                    _ => true,
-                }
             {
                 changed.insert(id);
             }
@@ -877,13 +881,18 @@ impl EffectQueries {
             .replace(id, contract);
         }
         drop(methods);
-        self.refresh_contract_joins(unit, &mut changed)?;
+        self.refresh_contract_joins(unit, &reshaped, &mut changed)?;
         Ok(changed)
     }
 
+    /// Re-solve the dispatch nodes above `changed` implementations. A caller
+    /// can observe one implementation without a change of the whole union: it
+    /// narrows a generic interface to an instantiation, and it substitutes its
+    /// arguments into each implementation. Those nodes always reach callers.
     fn refresh_contract_joins(
         &self,
         unit: UnitId,
+        reshaped: &HashSet<FunctionId>,
         changed: &mut HashSet<FunctionId>,
     ) -> Result<()> {
         let mut base = self;
@@ -895,6 +904,9 @@ impl EffectQueries {
         let mut joins = HashSet::new();
         while let Some(id) = pending.pop() {
             for &reader in methods.readers.get(&(unit, id)).into_iter().flatten() {
+                if reshaped.contains(&id) || methods.instantiated.contains(&(unit, reader)) {
+                    changed.insert(reader);
+                }
                 if joins.insert(reader) {
                     pending.push(reader);
                 }
@@ -903,8 +915,11 @@ impl EffectQueries {
         if joins.is_empty() {
             return Ok(());
         }
+        use crate::semantic::effects::{
+            EffectProblem, EffectSummary, RuntimeEffects, witnessed_effects,
+        };
         let mut graph = crate::semantic::call_graph::CallGraph::default();
-        let mut problem = crate::semantic::effects::EffectProblem::new();
+        let mut leaves = Vec::new();
         let mut edges = 0;
         for &id in &joins {
             let targets = &methods.joins[&(unit, id)];
@@ -915,24 +930,38 @@ impl EffectQueries {
                     ..Default::default()
                 },
             );
-            problem = problem.body(id);
             for &target in targets {
                 edges += 1;
                 if !joins.contains(&target) {
                     let summary = self
                         .contract_summary(unit, target)
                         .context("missing dispatch contract evidence")?;
-                    problem =
-                        problem.seed(target, crate::semantic::effects::RuntimeEffects::NONE, None);
-                    for bit in crate::semantic::effects::witnessed_effects() {
-                        if summary.intersects(bit) {
-                            problem = problem.seed(target, bit, summary.witness(bit).cloned());
-                        }
-                    }
+                    leaves.push((target, summary));
                 }
             }
         }
-        let solved = problem.solve_reachable(&graph);
+        let solve = |proven: bool| {
+            let mut problem = EffectProblem::new();
+            for &id in &joins {
+                problem = problem.body(id);
+            }
+            for (target, summary) in &leaves {
+                problem = problem.seed(*target, RuntimeEffects::NONE, None);
+                for bit in witnessed_effects() {
+                    if summary.intersects(bit) && !(proven && summary.bounded().intersects(bit)) {
+                        problem = problem.seed(*target, bit, summary.witness(bit).cloned());
+                    }
+                }
+            }
+            problem.solve_reachable(&graph)
+        };
+        let solved = solve(false);
+        // An implementation that proves an effect outranks one that only
+        // bounds it, as in the solve of the whole unit.
+        let proven = leaves
+            .iter()
+            .any(|(_, summary)| summary.bounded() != RuntimeEffects::NONE)
+            .then(|| solve(true));
         let mut facts = self.contract_facts.borrow_mut();
         let facts = Arc::make_mut(
             facts
@@ -941,9 +970,20 @@ impl EffectQueries {
         );
         for id in joins {
             let summary = solved.get(&id).context("unsolved dispatch contract")?;
-            if facts.get(&id) != Some(summary) {
+            let bounded = proven.as_ref().map_or(RuntimeEffects::NONE, |proven| {
+                let concrete = |summary: Option<&EffectSummary<EffectWitness>>, bit| {
+                    summary
+                        .and_then(|summary| summary.witness(bit))
+                        .is_some_and(EffectWitness::is_concrete)
+                };
+                witnessed_effects()
+                    .filter(|&bit| concrete(Some(summary), bit) && !concrete(proven.get(&id), bit))
+                    .fold(RuntimeEffects::NONE, RuntimeEffects::union)
+            });
+            let summary = summary.clone().with_bounded(bounded);
+            if facts.get(&id) != Some(&summary) {
                 changed.insert(id);
-                facts.replace(id, summary.clone());
+                facts.replace(id, summary);
             }
         }
         crate::query_stats::query_cache(|| {
@@ -1248,6 +1288,24 @@ impl EffectQueries {
             }
         }
         Ok(forward)
+    }
+
+    /// Implementations that another unit unites in a dispatch node of its own.
+    /// That node has no body to evaluate, so it is not a registered reader.
+    pub(crate) fn foreign_implementations(&self) -> HashSet<Target> {
+        let imported: HashMap<_, _> = self
+            .completed
+            .borrow()
+            .iter()
+            .map(|(&unit, state)| (unit, state.plan.imported_targets()))
+            .collect();
+        self.methods
+            .borrow()
+            .joins
+            .iter()
+            .filter_map(|((unit, _), targets)| Some((imported.get(unit)?, targets)))
+            .flat_map(|(origins, targets)| targets.iter().filter_map(|id| origins.get(id).copied()))
+            .collect()
     }
 
     pub(crate) fn lock_imports(&self, unit: UnitId) -> Option<Arc<HashMap<String, String>>> {
@@ -1636,7 +1694,7 @@ impl UnitEffects {
         affected: &HashSet<FunctionId>,
     ) -> Result<Self> {
         let mut result = self.clone();
-        result.facts = solution.facts.clone();
+        result.facts = solution.published();
         for &id in retired {
             if let Some(body) = result.plan.bodies.remove(&id) {
                 result.loop_bodies.remove(&body);

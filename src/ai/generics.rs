@@ -726,11 +726,28 @@ fn restore_callable_identities(
         ids.insert(f.id.clone(), id.clone());
         f.id = id;
     }
+    // Flow buckets name their target set. Project that set before naming the
+    // bucket too, so equivalent concrete instances share the same source
+    // bucket in both whole-program and retained captures.
+    for f in functions {
+        if let crate::qualified_name::SyntheticKind::Indirect { slot, .. } = f.synthetic_kind
+            && super::indirect::is_flow_id(&f.id)
+        {
+            let mut targets: Vec<_> = f
+                .callees
+                .iter()
+                .map(|id| ids.get(id).unwrap_or(id).clone())
+                .collect();
+            targets.sort_unstable();
+            targets.dedup();
+            let id = super::indirect::flow_id(usize::from(slot), f.unknown, &targets);
+            ids.insert(f.id.clone(), id.clone());
+            f.id = id;
+        }
+    }
     ids
 }
 
-/// Merge instantiations into their source functions. Returns each original
-/// id's merged id, or nothing when no function was renamed.
 /// Rename every key to its source declaration, joining the values of keys
 /// that meet. Linear in the entries, with one ordered insert each.
 fn fold_keys<V>(
@@ -750,6 +767,8 @@ fn fold_keys<V>(
     *map = folded;
 }
 
+/// Merge instantiations into their source functions. Returns each original
+/// id's merged id, or nothing when no function was renamed.
 pub(super) fn aggregate(
     sources: &HashMap<UnitId, Source>,
     paths: &HashMap<UnitId, String>,
@@ -831,6 +850,10 @@ pub(super) fn aggregate(
     // Every specialization of one source declaration shares its name; the
     // source declaration may exhibit whatever any of them does.
     fold_keys(&mut semantic.compiler_effects, &remap, |a, b| a | b);
+    fold_keys(&mut semantic.io_operations, &remap, |mut a, b| {
+        a.extend(b);
+        a
+    });
     fold_keys(
         &mut semantic.judged,
         &remap,
@@ -843,12 +866,7 @@ pub(super) fn aggregate(
         panic_evidence
             .entry(id)
             .and_modify(|old: &mut crate::semantic::type_checker::PanicEvidence| {
-                if evidence.status != crate::semantic::type_checker::PanicStatus::Proven
-                    || (old.status == crate::semantic::type_checker::PanicStatus::Proven
-                        && evidence.basis == crate::semantic::type_checker::PanicBasis::SolverProof)
-                {
-                    *old = evidence.clone();
-                }
+                old.merge_projection(&evidence);
             })
             .or_insert(evidence);
     }

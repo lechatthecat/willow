@@ -129,10 +129,7 @@ pub(super) fn report(snapshot: &Snapshot, inputs: &mut Inputs, function: &str) -
             }
             // Source order and lexical lifetime are required for this limited
             // protocol relation. Do not correlate through opaque control/cleanup.
-            let starts_task = op
-                .rewrite
-                .as_ref()
-                .is_some_and(|site| site.spawn.is_some() && !site.immediate);
+            let starts_task = op.starts_task;
             if op.barrier && op.joined_handle.is_none() && !starts_task {
                 starts = HashMap::new();
             }

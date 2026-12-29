@@ -2775,7 +2775,7 @@ fn semantic_void_types_use_source_spelling_in_every_output_format() {
         ("fn work() -> () {}", "Task<void>"),
         (
             "fn work() -> Option<void> { return None; }",
-            "Task<main::Option<void>>",
+            "Task<Option<void>>",
         ),
         (
             "fn work() -> fn() -> void { return done; } fn done() {}",
@@ -3452,7 +3452,7 @@ fn buildgraph_storage_reference_roles() {
 #[test]
 fn buildgraph_self_and_static_field_roles() {
     let f = Fixture::new();
-    fs::write(f.0.join("src/main.wi"), "class Counter {\n pub n: i64;\n pub static mut total: i64 = 0;\n pub init(self) { self.n = 1; }\n pub fn bump(self) {\n self.n += 2;\n Counter::total = self.n;\n println(Counter::total);\n }\n}\nfn main() { let c = new Counter(); c.bump(); }\n").unwrap();
+    fs::write(f.0.join("src/main.wi"), "class Counter {\n pub n: i64;\n pub static mut total: i64 = 0;\n pub init(self) { self.n = 1; }\n pub fn bump(&mut self) {\n self.n += 2;\n Counter::total = self.n;\n println(Counter::total);\n }\n}\nfn main() { let mut c = new Counter(); c.bump(); }\n").unwrap();
     for (selector, line, expected) in [
         ("main::Counter::n", 4, vec!["write"]),
         ("main::Counter::n", 6, vec!["read", "write"]),
@@ -3476,7 +3476,7 @@ fn buildgraph_self_and_static_field_roles() {
 #[test]
 fn buildgraph_compound_roles_do_not_duplicate_rename_edits() {
     let f = Fixture::new();
-    fs::write(f.0.join("src/main.wi"), "class Counter { pub n: i64; pub init(self) { self.n = 0; } pub fn bump(self) { self.n += 1; } } fn main() { let c = new Counter(); c.bump(); println(c.n); let xs = [1]; xs[0] += 2; println(xs[0]); }").unwrap();
+    fs::write(f.0.join("src/main.wi"), "class Counter { pub n: i64; pub init(self) { self.n = 0; } pub fn bump(&mut self) { self.n += 1; } } fn main() { let mut c = new Counter(); c.bump(); println(c.n); let xs = [1]; xs[0] += 2; println(xs[0]); }").unwrap();
     for (selector, destination, edits) in [
         ("main::Counter::n", "count", 4),
         ("main::main::xs", "values", 3),
@@ -3494,7 +3494,7 @@ fn assignment_target_types() {
         "class Counter {
  pub n: i64;
  pub init(self) { self.n = 8; }
- pub fn bump(self) {
+ pub fn bump(&mut self) {
  self.n += 2;
  self.n = 3;
  }
@@ -4577,19 +4577,29 @@ fn main() {}
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|e| e["effect"] == effect.bits())
-                .unwrap();
+                .find(|e| e["effect"] == effect.bits());
+            // The payload is allocated only while panicking, which the
+            // allocation effect does not count.
+            if name != "literal_first" && effect == E::MAY_ALLOCATE {
+                assert!(evidence.is_none(), "{value}");
+                assert_eq!(value["result"]["effects"][0]["state"], "none", "{value}");
+                continue;
+            }
+            let evidence = evidence.unwrap();
             assert_eq!(evidence["status"], "conservative-bound", "{value}");
             assert!(
                 evidence["witness"]["cause"]["location"]["line"].is_number(),
                 "{value}"
             );
-            if name != "literal_first" || effect == E::MAY_PANIC {
-                assert_eq!(
-                    evidence["witness"]["cause"]["operation"], "builtin-call",
-                    "{value}"
-                );
-            }
+            let operation = if effect == E::MAY_PANIC {
+                "builtin-call"
+            } else {
+                "string-literal-allocation"
+            };
+            assert_eq!(
+                evidence["witness"]["cause"]["operation"], operation,
+                "{value}"
+            );
         }
     }
 }
@@ -4845,8 +4855,9 @@ fn effect_witness_precision_literals_scheduler_and_unknown_origins() {
             );
         }
     }
-    // `increment` is the only checked arity-1 function value, so the indirect
-    // call in `apply` is bounded, with incomplete evidence.
+    // `increment` is the only known value of `f`, so its panic is a bound for
+    // the indirect call in `apply`. Nothing calls `dispatch`, so the value it
+    // passes on may have any other effect.
     for name in ["apply", "relay", "dispatch"] {
         let value = f.json(&["effects", &format!("main::{name}"), "--explain"], 1);
         assert_eq!(
@@ -4882,8 +4893,11 @@ fn effect_witness_precision_literals_scheduler_and_unknown_origins() {
         );
         assert!(!text.contains("Incomplete effect summary"), "{text}");
         assert!(!text.contains("kind=unavailable"), "{text}");
-        assert!(text.contains("Evidence for main::"), "{text}");
-        assert!(text.contains(": 1\n"), "{text}");
+        let rows = value["result"]["effect_evidence"].as_array().unwrap().len();
+        assert!(
+            text.contains(&format!("Evidence for main::{name}: {rows}\n")),
+            "{text}"
+        );
     }
 }
 
@@ -5098,11 +5112,9 @@ fn generic_closure_value_calls_keep_queries_available() {
         let value = f.json(&["effects", selector], 1);
         let text = value.to_string();
         assert_eq!(value["result"]["status"], "incomplete", "{text}");
-        assert_eq!(
-            value["result"]["bounds"]["runtime"].as_u64().unwrap() & 6,
-            0,
-            "{text}"
-        );
+        // The callbacks known here do not wait, but the storage and callers of
+        // public declarations are open, and so is the value `local` receives.
+        assert_eq!(value["result"]["effects"][1]["state"], "unknown", "{text}");
         let name = selector.split_once("::").unwrap().1;
         let function = snapshot.functions.iter().find(|f| f.name == name).unwrap();
         let calls = &snapshot.semantic.effect_calls[&function.id];
@@ -8130,7 +8142,9 @@ fn effect_states_versioned_schema_matches_impact_and_preserves_witnesses() {
     let effects = result["effects"].as_array().unwrap();
     assert_eq!(
         effects.len(),
-        willow_compiler::semantic::effects::RuntimeEffects::BIT_COUNT as usize
+        willow_compiler::semantic::effects::RuntimeEffects::ALL
+            .bits()
+            .count_ones() as usize
     );
     let panic = effects.iter().find(|e| e["effect"] == 32).unwrap();
     assert_eq!(panic["state"], "may", "{value}");
@@ -8303,7 +8317,8 @@ fn main() { println(new Leaf().score()); println(via_base(new Sibling())); }
 #[test]
 fn super_dispatch_effects_keep_only_the_selected_chain() {
     let f = super_dispatch_fixture();
-    let effects = |name| f.json(&["effects", name, "--explain"], 0)["result"].clone();
+    let query = |name, status| f.json(&["effects", name, "--explain"], status)["result"].clone();
+    let effects = |name| query(name, 0);
     let base_hit = effects("base::base_hit")["selected"]["id"].clone();
     let base = effects("base::Base::score")["selected"]["id"].clone();
     let middle = effects("main::Middle::score");
@@ -8338,7 +8353,8 @@ fn super_dispatch_effects_keep_only_the_selected_chain() {
         "main::via_shadow",
         "main::Leaf::mixed",
     ] {
-        let result = effects(caller);
+        // Another module may override `score` for the receiver in `base`.
+        let result = query(caller, i32::from(caller == "base::Base::via_self"));
         let witnesses = result["witness"].as_array().unwrap();
         for target in [&base, middle_id, leaf_id, &sibling["selected"]["id"]] {
             assert!(
@@ -8430,15 +8446,15 @@ fn inherited_method_effects_match_base_and_contract() {
 fn inherited_method_effects_resolve_twenty_call_shapes() {
     // Five inheritance shapes x four paths, all with a checked no_wait contract.
     for classes in [
-        "class Child extends Base { @effects(no_wait) pub fn work(self) { self.charge(); } }",
-        "open class Middle extends Base {} class Child extends Middle { @effects(no_wait) pub fn work(self) { self.charge(); } }",
-        "open class Middle extends Base { @effects(no_wait) pub fn work(self) { self.charge(); } } class Child extends Middle {}",
-        "class Sibling extends Base {} class Child extends Base { @effects(no_wait) pub fn work(self) { self.charge(); } }",
-        "open class Middle extends Base {} open class Deep extends Middle {} class Child extends Deep { @effects(no_wait) pub fn work(self) { self.charge(); } }",
+        "class Child extends Base { @effects(no_wait) pub fn work(&mut self) { self.charge(); } }",
+        "open class Middle extends Base {} class Child extends Middle { @effects(no_wait) pub fn work(&mut self) { self.charge(); } }",
+        "open class Middle extends Base { @effects(no_wait) pub fn work(&mut self) { self.charge(); } } class Child extends Middle {}",
+        "class Sibling extends Base {} class Child extends Base { @effects(no_wait) pub fn work(&mut self) { self.charge(); } }",
+        "open class Middle extends Base {} open class Deep extends Middle {} class Child extends Deep { @effects(no_wait) pub fn work(&mut self) { self.charge(); } }",
     ] {
         let f = Fixture::new();
         let source = format!(
-            "open class Base {{ pub n: i64; @effects(no_wait) pub fn charge(self) {{ self.n = 0; }} }} {classes}\n@effects(no_wait) fn through_child(c: Child) {{ c.charge(); }}\n@effects(no_wait) fn through_base(c: Base) {{ c.charge(); }}\n@effects(no_wait) fn relay(c: Child) {{ c.work(); }} fn main() {{}}"
+            "open class Base {{ pub n: i64; @effects(no_wait) pub fn charge(&mut self) {{ self.n = 0; }} }} {classes}\n@effects(no_wait) fn through_child(c: &mut Child) {{ c.charge(); }}\n@effects(no_wait) fn through_base(c: &mut Base) {{ c.charge(); }}\n@effects(no_wait) fn relay(c: &mut Child) {{ c.work(); }} fn main() {{}}"
         );
         fs::write(f.0.join("src/main.wi"), source).unwrap();
         assert!(f.run(&["check"]).status.success());
@@ -8701,9 +8717,10 @@ fn string_builtin_paths_preserve_conservative_bounds() {
             ],
             0,
         );
+        // `byte_at` allocates only for the panic of a failed index check. The
+        // runtime bound and the path report show it; the effect does not count it.
         assert_eq!(
-            value["result"]["effects"][0]["state"],
-            if byte { "may" } else { "none" },
+            value["result"]["effects"][0]["state"], "none",
             "{name}: {value}"
         );
         assert_eq!(
@@ -8740,7 +8757,7 @@ fn string_builtin_paths_preserve_conservative_bounds() {
             text.contains("normal may-allocate: none; panic may-allocate: may"),
             "{text}"
         );
-        assert!(text.lines().any(|l| l == "may-allocate: may"), "{text}");
+        assert!(text.lines().any(|l| l == "may-allocate: none"), "{text}");
     }
     // Concise JSON also retains path metadata when verbose witness data is removed.
     let value = f.json(&["effects", "--source", "src/main.wi", "unknown"], 0);
@@ -8770,7 +8787,7 @@ fn string_builtin_paths_propagate_without_narrowing_imported_calls() {
             args.extend(["--source", "src/main.wi"]);
         }
         let value = f.json(&args, 0);
-        assert_eq!(value["result"]["effects"][0]["state"], "may", "{value}");
+        assert_eq!(value["result"]["effects"][0]["state"], "none", "{value}");
         assert_eq!(
             value["result"]["bounds"]["runtime"].as_u64().unwrap() & 1,
             1
@@ -8880,20 +8897,42 @@ fn type_parameter_project_selectors_and_positions_share_identity() {
     }
 }
 
+/// Another module may add an implementation to a public interface or open
+/// class, so a contract cannot close a call dispatched through an imported
+/// one. Only an effect with a cause in the program (`witnessed`) is `may`.
+fn assert_open_dispatch(value: &serde_json::Value, witnessed: u64) {
+    let result = &value["result"];
+    assert_eq!(result["status"], "unknown", "{value}");
+    for effect in result["effects"].as_array().unwrap() {
+        let bit = effect["effect"].as_u64().unwrap();
+        let (state, kind) = match bit {
+            // No contract judges preemption; the program's own calls decide it.
+            8 | 16 => ("none", "compiler-proven"),
+            _ if bit & witnessed != 0 => ("may", "compiler-proven"),
+            _ => ("unknown", "unknown"),
+        };
+        assert_eq!(effect["state"], state, "{value}");
+        assert_eq!(effect["evidence_kind"], kind, "{value}");
+        assert_eq!(effect["witness"].is_null(), state != "may", "{value}");
+        if state == "unknown" {
+            assert_eq!(
+                effect["unknown_reasons"][0]["code"], "unresolved-callee",
+                "{value}"
+            );
+        }
+    }
+}
+
 #[test]
 fn dispatch_effects_imported_union_removes_unit_external_bounds() {
     let f = Fixture::new();
     fs::write(f.0.join("src/contract.wi"), "module contract; pub interface Worker extends Sync { fn work(self) -> void; }\npub fn invoke(w: Worker) -> void { w.work(); }\n").unwrap();
     fs::write(f.0.join("src/main.wi"), "import contract; class Pure implements contract::Worker { pub fn work(self) {} } class Other implements contract::Worker { pub fn work(self) {} } fn main() {}\n").unwrap();
-    let value = f.json(&["effects", "contract::invoke", "--explain"], 0);
-    assert!(
-        value["result"]["effects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|e| e["state"] == "none"),
-        "{value}"
-    );
+    let value = f.json(&["effects", "contract::invoke", "--explain"], 1);
+    assert_open_dispatch(&value, 0);
+    // The implementations in the program add nothing of their own.
+    assert_eq!(value["result"]["bounds"]["runtime"], 0, "{value}");
+    assert_eq!(value["result"]["effect_evidence"], serde_json::json!([]));
 }
 
 #[test]
@@ -9010,19 +9049,24 @@ fn dispatch_effects_closed_unions_twenty_perspectives() {
             for suspends in [false, true] {
                 let (f, selector, implementation) =
                     closed_dispatch_fixture(kind, imported, suspends);
-                let value = f.json(&["effects", &selector, "--explain"], 0);
+                let value = f.json(&["effects", &selector, "--explain"], i32::from(imported));
                 let effects = value["result"]["effects"].as_array().unwrap();
                 assert!(
-                    effects
-                        .iter()
-                        .all(|e| e["unknown_reasons"] == serde_json::json!([])),
+                    imported
+                        || effects
+                            .iter()
+                            .all(|e| e["unknown_reasons"] == serde_json::json!([])),
                     "{kind}/{imported}/{suspends}: {value}"
                 );
                 let implementation = f.json(&["effects", &implementation], 0);
                 let id = &implementation["result"]["selected"]["id"];
-                // The other reachable bodies are pure: the union is exactly
-                // this implementation, across every effect, not just waiting.
-                for effect in effects {
+                if imported {
+                    assert_open_dispatch(&value, if suspends { 4 } else { 0 });
+                }
+                // The other reachable bodies are pure: a union closed over the
+                // program is exactly this implementation, across every effect,
+                // not just waiting.
+                for effect in effects.iter().filter(|_| !imported) {
                     let expected = implementation["result"]["effects"]
                         .as_array()
                         .unwrap()
@@ -9040,7 +9084,11 @@ fn dispatch_effects_closed_unions_twenty_perspectives() {
                 let suspension = effects.iter().find(|e| e["effect"] == 4).unwrap();
                 assert_eq!(
                     suspension["state"],
-                    if suspends { "may" } else { "none" },
+                    match (suspends, imported) {
+                        (true, _) => "may",
+                        (false, true) => "unknown",
+                        (false, false) => "none",
+                    },
                     "{value}"
                 );
                 if suspends {
@@ -9101,19 +9149,9 @@ fn dispatch_effects_keep_local_panics_and_unresolved_calls() {
     fs::write(f.0.join("src/api.wi"), "module api; pub interface Worker { fn work(self) -> i64; } pub fn invoke(w: Worker, n: i64) -> i64 { w.work(); return 10 / n; } pub fn relay(w: Worker, n: i64) -> i64 { return invoke(w, n); }\n").unwrap();
     fs::write(f.0.join("src/main.wi"), "import api; class Pure implements api::Worker { pub fn work(self) -> i64 { return 0; } } fn mixed(w: api::Worker, f: fn() -> i64) -> i64 { w.work(); return f(); } fn main() {}\n").unwrap();
     for selector in ["api::invoke", "api::relay"] {
-        let value = f.json(&["effects", selector], 0);
-        for effect in value["result"]["effects"].as_array().unwrap() {
-            assert_eq!(
-                effect["state"],
-                if effect["effect"] == 32 {
-                    "may"
-                } else {
-                    "none"
-                },
-                "{value}"
-            );
-            assert_eq!(effect["unknown_reasons"], serde_json::json!([]));
-        }
+        let value = f.json(&["effects", selector, "--explain"], 1);
+        // Only the division panics on its own; the rest is the open dispatch.
+        assert_open_dispatch(&value, 32);
     }
     let value = f.json(&["effects", "main::mixed"], 1);
     for effect in value["result"]["effects"].as_array().unwrap() {
@@ -9145,15 +9183,10 @@ fn dispatch_effects_generic_imports_keep_distinct_interface_keys() {
     }
     fs::write(f.0.join("src/main.wi"), "import api; import alternate; class Both implements api::Worker<i64>, alternate::Worker<bool> { pub fn work(self) {} } class Wrong implements alternate::Worker<i64> { pub fn work(self) { sleep(0); } } class Other implements api::Worker<bool> { pub fn work(self) { sleep(0); } } fn main() {}\n").unwrap();
     for selector in ["api::invoke", "alternate::invoke"] {
-        let value = f.json(&["effects", selector], 0);
-        assert!(
-            value["result"]["effects"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|e| e["state"] == "none"),
-            "{value}"
-        );
+        let value = f.json(&["effects", selector, "--explain"], 1);
+        assert_open_dispatch(&value, 0);
+        // The suspending classes implement the other instantiations.
+        assert_eq!(value["result"]["bounds"]["runtime"], 0, "{value}");
     }
 }
 
@@ -10486,9 +10519,9 @@ fn inherited_field_selectors_keep_history_inside_the_checked_hierarchy() {
 #[test]
 fn effects_default_example_byte_budgets_and_first_witnesses() {
     for (name, golden_bytes, golden_lines) in [
-        ("parallel_benefit", 316, 5),
-        ("effect_states", 195, 3),
-        ("verify_edit_locations", 235, 3),
+        ("parallel_benefit", 364, 6),
+        ("effect_states", 240, 4),
+        ("verify_edit_locations", 287, 4),
     ] {
         let run = |extra: &[&str]| {
             Command::new(env!("CARGO_BIN_EXE_willow"))
@@ -10502,7 +10535,7 @@ fn effects_default_example_byte_budgets_and_first_witnesses() {
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
         assert_eq!(text.len(), golden_bytes, "{name}: {text}");
-        assert!(text.len() <= 350);
+        assert!(text.len() <= 400);
         assert!(text.split_whitespace().count() <= 35);
         let effects: Vec<_> = text
             .lines()

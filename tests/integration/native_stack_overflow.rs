@@ -308,7 +308,10 @@ mod depth_regression {
                 binary,
                 &"x".repeat(depth / STEP),
             ])
-            .env_remove("WILLOW_TASK_STACK_BYTES")
+            // The debug single-pass allocator intentionally trades more spills
+            // for compile latency. Reserve enough task stack to exceed the old
+            // 32k root limit in both modes; process stack limits still vary.
+            .env("WILLOW_TASK_STACK_BYTES", (32 * 1024 * 1024).to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .test_output_timeout(Duration::from_secs(30))

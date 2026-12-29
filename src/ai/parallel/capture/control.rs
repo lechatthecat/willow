@@ -37,6 +37,7 @@ impl Builder<'_, '_> {
         self.walk_blocks(op, &mut blocks, ordinal);
         self.conditional = previous;
         op.joined_handle = None;
+        op.starts_task = false;
         op.value.execution = None;
         op.value.binding = None;
         op.value.call = false;

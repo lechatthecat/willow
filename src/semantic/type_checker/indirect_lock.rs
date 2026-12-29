@@ -2,9 +2,13 @@
 //! [`crate::semantic::indirect_lock`] for the address-taken model.
 
 use crate::parser::ast::ExprKind;
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::compiler_db::effects::EffectWitness;
+use crate::compiler_db::effects::waiting::{
+    ArgumentWait, FUNCTION_VALUE_HELP, FUNCTION_VALUE_WAIT,
+};
 use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::parser::ast::{CallArg, Expr, Type};
 use crate::semantic::call_graph::CallGraph;
@@ -270,7 +274,7 @@ impl TypeChecker {
         let mut summaries = HashMap::new();
         let mut captured_bodies = 0usize;
         let mut sites = Vec::new();
-        let mut independently_safe = Vec::new();
+        let mut independently_safe = HashMap::new();
         let mut advice_domains = HashMap::new();
         let index = WaitCaptureIndex::new(self);
         let constructors: HashMap<_, _> = self.indirect_lock.super_calls.iter().copied().collect();
@@ -402,15 +406,17 @@ impl TypeChecker {
                                 target.map(|target| vec![self.effect_index.local_target(target)])
                             })
                     };
-                    if targets.is_some_and(|targets| {
+                    if let Some(targets) = targets.filter(|targets| {
                         !targets.is_empty()
                             && targets.iter().all(|target| {
                                 coarse.get(target).is_some_and(|facts| {
                                     !facts.intersects(crate::compiler_db::effects::LOCK_EFFECT_WAIT)
-                                })
+                                }) && self
+                                    .lock_wait_cause(target, expression.span(), coarse)
+                                    .is_none()
                             })
                     }) {
-                        independently_safe.push(expression.span());
+                        independently_safe.insert(expression.span(), targets);
                     }
                     let args = match &expression.kind {
                         ExprKind::Call { data } => &data.args,
@@ -459,10 +465,17 @@ impl TypeChecker {
         });
         // Keep captured summaries intact for cross-unit dependency tracking.
         // Final assembly invalidates independent proofs with open callees.
-        for span in independently_safe {
+        for &span in independently_safe.keys() {
             self.judged_locks.insert(span, None);
         }
-        self.judge_scalar_lock_sites(summaries, sites, advice_domains, anchors, retain);
+        self.judge_scalar_lock_sites(
+            summaries,
+            sites,
+            advice_domains,
+            anchors,
+            independently_safe,
+            retain,
+        );
     }
 
     fn add_uncaptured_wait_proofs(
@@ -485,26 +498,24 @@ impl TypeChecker {
                 && coarse.get(&target).is_some_and(|facts| {
                     !facts.intersects(crate::compiler_db::effects::LOCK_EFFECT_WAIT)
                 })
+                && self
+                    .lock_wait_cause(&target, Span::dummy(), coarse)
+                    .is_none()
             {
                 summaries.insert(target, Summary::new(0));
             }
         }
     }
 
-    fn scalar_wait_operation(&self, expression: &Expr) -> Option<(String, bool)> {
+    fn scalar_wait_operation(&self, expression: &Expr) -> Option<String> {
         if let Some(intrinsic) = self.builtin_calls.candidate(&expression.id())
             && let Some(name) = intrinsic.wait_name()
         {
-            Some((name.to_owned(), !intrinsic.is_suspension_point()))
+            Some(name.to_owned())
         } else {
-            self.builtin_calls.free(&expression.id()).map(|builtin| {
-                let blocks =
-                    crate::semantic::intrinsics::builtin_target_effects(&builtin.function_id())
-                        .is_some_and(|effects| {
-                            effects.intersects(crate::semantic::effects::RuntimeEffects::MAY_BLOCK)
-                        });
-                (builtin.function_id().to_string(), blocks)
-            })
+            self.builtin_calls
+                .free(&expression.id())
+                .map(|builtin| builtin.function_id().to_string())
         }
     }
 
@@ -715,9 +726,15 @@ impl TypeChecker {
             | ExprKind::Index { .. }
             | ExprKind::ArrayLiteral { .. }
             | ExprKind::Range { .. }
-            | ExprKind::Lambda { .. } => return Control::Safe,
-            ExprKind::Match { .. } => return Control::Safe,
-            _ => return Control::Wait,
+            | ExprKind::Lambda { .. }
+            | ExprKind::Match { .. }
+            // `Class::field` and `module::function` values only read storage.
+            // The other three run nothing beyond operands captured on their own.
+            | ExprKind::StaticField { .. }
+            | ExprKind::ObjectLiteral { .. }
+            | ExprKind::Print { .. }
+            | ExprKind::TryPropagate { .. } => return Control::Safe,
+            ExprKind::Select { .. } => return Control::Wait,
         };
         use crate::semantic::intrinsics::{
             BuiltinMethod, blocking_std_operation, builtin_static_effects, builtin_target_effects,
@@ -853,6 +870,7 @@ impl TypeChecker {
         mut sites: Vec<(FunctionId, Span, usize)>,
         advice_domains: WaitAdviceDomains,
         anchors: HashMap<FunctionId, (FunctionId, Span)>,
+        independently_safe: HashMap<Span, Vec<FunctionId>>,
         retain: bool,
     ) {
         let mut display_owners: HashMap<_, _> = summaries
@@ -873,10 +891,11 @@ impl TypeChecker {
                                 owner,
                                 span,
                                 node,
-                                independently_safe: matches!(
-                                    self.judged_locks.get(&span),
-                                    Some(None)
-                                ),
+                                independently_safe: independently_safe.contains_key(&span),
+                                independent_targets: independently_safe
+                                    .get(&span)
+                                    .cloned()
+                                    .unwrap_or_default(),
                                 advice_domains: advice_domains
                                     .get(&span)
                                     .cloned()
@@ -915,8 +934,6 @@ impl TypeChecker {
         }
         let mut evaluator = Evaluator::new(&summaries);
         self.scalar_lock_waits.clear();
-        self.scalar_lock_locations.clear();
-        self.scalar_lock_advice.clear();
         for (owner, span, node) in sites {
             // The parameter-effect solver can independently prove the whole
             // call safe, including callable unions not represented by a scalar
@@ -925,41 +942,13 @@ impl TypeChecker {
             if matches!(self.judged_locks.get(&span), Some(None)) {
                 continue;
             }
-            let judgment = evaluator
-                .may_wait_at(owner, Vec::new(), node)
-                .then_some(crate::semantic::param_effects::Certainty::Unknown);
-            self.judged_locks.insert(span, judgment);
-            if judgment.is_some() {
-                if let Some(location) = evaluator.waiting_location_at(owner, Vec::new(), node) {
-                    self.scalar_lock_locations.insert(span, location);
-                }
-                let witness = evaluator
-                    .waiting_owner_at(owner, Vec::new(), node)
-                    .unwrap_or(owner);
-                let mut description = display_owners
-                    .get(&witness)
-                    .cloned()
-                    .unwrap_or_else(|| "unresolved callable".into());
-                if let Some(operation) = evaluator.waiting_operation_at(owner, Vec::new(), node) {
-                    description.push_str(&format!(" ({operation})"));
-                }
-                self.scalar_lock_waits.insert(span, description);
-                if let Some((position, value)) = evaluator.nonwaiting_argument(
-                    owner,
-                    node,
-                    advice_domains
-                        .get(&span)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default(),
-                ) {
-                    self.scalar_lock_advice.insert(
-                        span,
-                        format!(
-                            "passing {value} for argument {} selects a non-waiting path",
-                            position + 1
-                        ),
-                    );
-                }
+            let wait = ArgumentWait::judge(&mut evaluator, owner, node, &display_owners);
+            self.judged_locks
+                .insert(span, wait.as_ref().map(|wait| wait.certainty));
+            if let Some(mut wait) = wait {
+                let domains = advice_domains.get(&span).map(Vec::as_slice);
+                wait.advise(&mut evaluator, owner, node, domains.unwrap_or_default());
+                self.scalar_lock_waits.insert(span, wait);
             }
         }
         crate::query_stats::query_cache(|| {
@@ -987,8 +976,6 @@ impl TypeChecker {
             self.push(crate::compiler_db::effects::waiting::argument_wait(
                 span,
                 &self.scalar_lock_waits[&span],
-                self.scalar_lock_locations.get(&span).copied(),
-                self.scalar_lock_advice.get(&span).map(String::as_str),
             ));
         }
     }
@@ -1033,7 +1020,8 @@ impl TypeChecker {
         if retain && let Some((queries, unit)) = &self.effect_queries {
             queries.bind_values(*unit, graph, &mut self.indirect_lock);
         }
-        let declared = graph.clone();
+        let mut declared = graph.clone();
+        self.restore_dispatch(&mut declared);
         let mut complete: HashMap<FunctionId, bool> = HashMap::new();
         for call in &self.indirect_lock.calls {
             *complete.entry(call.caller).or_insert(true) &= call.targets.is_some();
@@ -1088,13 +1076,8 @@ impl TypeChecker {
     /// Lock-held calls judged with their actual arguments state how certain
     /// the wait is.
     pub(super) fn with_lock_certainty(&self, mut diagnostic: Diagnostic, span: Span) -> Diagnostic {
-        if let Some(owner) = self.scalar_lock_waits.get(&span) {
-            crate::compiler_db::effects::waiting::describe_argument_wait(
-                &mut diagnostic,
-                owner,
-                self.scalar_lock_locations.get(&span).copied(),
-                self.scalar_lock_advice.get(&span).map(String::as_str),
-            );
+        if let Some(wait) = self.scalar_lock_waits.get(&span) {
+            crate::compiler_db::effects::waiting::describe_argument_wait(&mut diagnostic, wait);
             return diagnostic;
         }
         match self.judged_locks.get(&span) {
@@ -1105,10 +1088,44 @@ impl TypeChecker {
         }
     }
 
+    /// An edited body reads the summary of an unchanged dispatch node. The
+    /// judgment follows the node's candidates instead: it narrows a generic
+    /// interface call to its receiver's instantiation, and an interface of
+    /// another unit is closed over the implementations this unit accepted.
+    fn restore_dispatch(&self, graph: &mut CallGraph) {
+        let Some((queries, unit)) = self
+            .effect_queries
+            .as_ref()
+            .filter(|(queries, _)| queries.is_fragment())
+        else {
+            return;
+        };
+        let called: std::collections::BTreeSet<_> = graph
+            .iter()
+            .flat_map(|(_, sites)| &sites.targets)
+            .copied()
+            .collect();
+        for method in called {
+            if graph
+                .get(&method)
+                .is_none_or(|sites| sites.targets.is_empty())
+                && let Some(targets) = queries.dispatch_targets(*unit, method)
+            {
+                graph.merge(
+                    method,
+                    crate::semantic::call_graph::CallSites {
+                        targets: targets.into_iter().collect(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+
     /// Build the shared parameterized-effect judgment from the checked call
     /// identities, the function values and their closed-world buckets.
     fn judge_param_effects(
-        &self,
+        &mut self,
         program: &crate::parser::ast::Program,
         declared: &CallGraph,
         refined: &CallGraph,
@@ -1126,6 +1143,34 @@ impl TypeChecker {
                 .filter(|params| params.shape.publishes())
                 .map(|params| std::sync::Arc::clone(&params.shape))
         };
+        // One pass over the checked graph; the instantiation index itself is
+        // built only when a call selects one of these nodes.
+        let instances =
+            crate::semantic::interface_instances::InterfaceInstances::new(&self.symbols);
+        let generic_unions = declared
+            .iter()
+            .filter(|(id, sites)| sites.targets.len() >= 2 && instances.interface(**id).is_some())
+            .map(|(&id, _)| id)
+            .collect();
+        let partial = self
+            .effect_queries
+            .as_ref()
+            .is_some_and(|(queries, _)| queries.is_fragment());
+        let unanswered = std::cell::Cell::new(false);
+        let narrowed = RefCell::new(HashMap::<
+            FunctionId,
+            crate::semantic::interface_instances::ImplementationIndex,
+        >::new());
+        let instance = |method: FunctionId, receiver: &Type| {
+            let interface = instances.interface(method)?;
+            let key = instances.key(interface, receiver)?;
+            let targets = &declared.get(&method)?.targets;
+            let mut narrowed = narrowed.borrow_mut();
+            let selected = narrowed
+                .entry(method)
+                .or_insert_with(|| instances.implementation_index(interface, targets));
+            Some(selected.select(&key))
+        };
         let judged = crate::semantic::param_effects::Inputs {
             program,
             calls: &self.analysis_calls,
@@ -1140,6 +1185,9 @@ impl TypeChecker {
             local_target: &local_target,
             hierarchy: &index.hierarchy,
             foreign: &foreign,
+            generic_unions,
+            instance: &instance,
+            partial: partial.then_some(&unanswered),
         };
         let locks = self
             .effect_inputs
@@ -1169,6 +1217,7 @@ impl TypeChecker {
                 evaluations.remove(unit);
             }
         }
+        self.unanswered_dispatch |= unanswered.get();
         result
     }
     /// A named function or a lambda of type `ty` became a value that
@@ -1365,10 +1414,10 @@ impl TypeChecker {
                     .get(target)
                     .map_or((cause.span, owner), |&span| (span, None));
                 let diagnostic = Diagnostic::new(Severity::Error,ErrorCode::E2604,
-                    "cannot call a waiting function value while holding a Willow lock")
+                    FUNCTION_VALUE_WAIT)
                     .with_label(Label::primary(call.span,"this function value can suspend the task or block the scheduler worker before returning"))
                     .with_wait_cause(Label::secondary(witness,"this function value may wait and has a matching parameter count"), owner)
-                    .with_help("call the function value outside the critical section");
+                    .with_help(FUNCTION_VALUE_HELP);
                 let diagnostic = self.with_lock_certainty(diagnostic, call.span);
                 self.push(diagnostic);
                 break;
@@ -1576,13 +1625,13 @@ impl TypeChecker {
             let mut diagnostic = Diagnostic::new(
                 Severity::Error,
                 ErrorCode::E2604,
-                "cannot call a waiting function value while holding a Willow lock",
+                FUNCTION_VALUE_WAIT,
             )
             .with_label(Label::primary(
                 span,
                 "this may call a function value that can suspend the task or block the scheduler worker before returning",
             ))
-            .with_help("call the function value outside the critical section");
+            .with_help(FUNCTION_VALUE_HELP);
             let witness = lock_types.get(&span).and_then(|keys| {
                 own_witnesses.matching(keys, hit).or_else(|| {
                     session.as_ref().and_then(|(queries, _)| {

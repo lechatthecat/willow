@@ -19,9 +19,19 @@ impl DiagnosticEmitter for Capture {
     }
 }
 
-/// Check both effects and lock diagnostics from the same independently supplied
-/// expectation. Each waiting diagnostic must carry a source-bearing witness.
-fn verify(label: &str, library: &str, declarations: &str, body: &str, waits: bool, unknown: bool) {
+/// Check both effects and lock diagnostics from independently supplied
+/// expectations. Each waiting diagnostic must carry a source-bearing witness.
+/// The lock rule follows the storage flow to its targets; `unknown` names the
+/// reason a call the effect report cannot resolve must give, as an
+/// `@effects(no_block)` contract would.
+fn verify(
+    label: &str,
+    library: &str,
+    declarations: &str,
+    body: &str,
+    waits: bool,
+    unknown: Option<&str>,
+) {
     let directory = std::env::temp_dir().join(format!(
         "willow-flow-storage-{}-{label}",
         std::process::id()
@@ -63,12 +73,22 @@ fn verify(label: &str, library: &str, declarations: &str, body: &str, waits: boo
         .unwrap()
         .query(QueryRequest::Effects { revision, function })["result"]
         .take();
-    assert_eq!(
-        result["bounds"]["runtime"].as_u64().unwrap() & 6 != 0,
-        waits,
-        "{label}: {result}"
-    );
-    if waits {
+    // Blocking and suspension share the storage that supplies the callee.
+    let states = [1, 2].map(|index| result["effects"][index]["state"].as_str().unwrap());
+    if unknown.is_some() {
+        // A selected operation is evidence even beside an open callee.
+        assert!(
+            states
+                .iter()
+                .all(|state| *state == "unknown" || waits && *state == "may"),
+            "{label}: {result}"
+        );
+    } else if waits {
+        assert!(states.contains(&"may"), "{label}: {result}");
+    } else {
+        assert_eq!(states, ["none"; 2], "{label}: {result}");
+    }
+    if waits && unknown.is_none() {
         assert!(
             result["effects"]
                 .as_array()
@@ -78,9 +98,11 @@ fn verify(label: &str, library: &str, declarations: &str, body: &str, waits: boo
             "{label}: {result}"
         );
     }
-    if unknown {
+    let blocking = &result["effects"][1];
+    assert_eq!(blocking["effect"], 2, "{label}: {result}");
+    if let Some(reason) = unknown {
         assert!(
-            result.to_string().contains("function-flow-unknown-storage"),
+            blocking["unknown_reasons"].to_string().contains(reason),
             "{label}: {result}"
         );
     }
@@ -118,7 +140,7 @@ fn verify(label: &str, library: &str, declarations: &str, body: &str, waits: boo
 fn function_flow_external_storage_calls() {
     for target in ["safe", "slow"] {
         let library = format!(
-            "import std::collections::Array; fn safe(x:i64)->i64 {{ return x; }} fn slow(x:i64)->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} pub fn replace(a:&mut Array<fn(i64)->i64>) {{ a.push({target}); }} pub fn operator()->fn(&mut Array<fn(i64)->i64>) {{ return replace; }} pub class Holder {{ pub f:fn(i64)->i64; }} pub fn replace_holder(h:Holder) {{ h.f={target}; }} pub fn make()->Holder {{ return new Holder({target}); }} pub fn make_array()->Array<fn(i64)->i64> {{ return [{target}]; }} pub fn use_holder(callback:fn(Holder)->i64)->i64 {{ return callback(new Holder({target})); }}"
+            "import std::collections::Array; fn safe(x:i64)->i64 {{ return x; }} fn slow(x:i64)->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} pub fn replace(a:&mut Array<fn(i64)->i64>) {{ a.push({target}); }} pub fn operator()->fn(&mut Array<fn(i64)->i64>) {{ return replace; }} pub class Holder {{ pub f:fn(i64)->i64; }} pub fn replace_holder(h:&mut Holder) {{ h.f={target}; }} pub fn make()->Holder {{ return new Holder({target}); }} pub fn make_array()->Array<fn(i64)->i64> {{ return [{target}]; }} pub fn use_holder(callback:fn(Holder)->i64)->i64 {{ return callback(new Holder({target})); }}"
         );
         for (label, declarations, body) in [
             (
@@ -159,7 +181,7 @@ fn function_flow_external_storage_calls() {
             (
                 "object-argument",
                 "class Local { pub f:fn(i64)->i64; }",
-                "let anchor=new Local(safe); let h=new lib::Holder(safe); let op=lib::replace_holder; op(h); let f=h.f; return f(1);",
+                "let anchor=new Local(safe); let mut h=new lib::Holder(safe); let op=lib::replace_holder; op(&mut h); let f=h.f; return f(1);",
             ),
             (
                 "object-result",
@@ -183,7 +205,12 @@ fn function_flow_external_storage_calls() {
                 declarations,
                 body,
                 target == "slow",
-                true,
+                // The callee itself comes from another module in one case.
+                Some(if label == "unknown-callee" {
+                    "function-flow-unresolved-source"
+                } else {
+                    "function-flow-unknown-storage"
+                }),
             );
         }
     }
@@ -197,7 +224,7 @@ fn function_flow_local_storage_call_keeps_precision() {
         "fn replace(a:&mut Array<fn(i64)->i64>) { a.push(safe); }",
         "let unused=slow; let mut a=[safe]; let op=replace; op(&mut a); let f=a[1]; return f(1);",
         false,
-        false,
+        None,
     );
 }
 
@@ -214,7 +241,7 @@ fn function_flow_memberwise_inherited_and_declared_fields() {
         let body = format!(
             "let unused=slow; let base=new Base(safe,1); let child=new Child({first},2,{second},true); let f=child.{field}; return f(1);"
         );
-        verify(label, "", declarations, &body, waits, false);
+        verify(label, "", declarations, &body, waits, None);
     }
     for target in ["safe", "slow"] {
         verify(
@@ -225,7 +252,7 @@ fn function_flow_memberwise_inherited_and_declared_fields() {
                 "let unused=slow; let base=new Base(safe); let child=new Child({target}); let f=child.f; return f(1);"
             ),
             target == "slow",
-            false,
+            None,
         );
         verify(
             &format!("super-memberwise-{target}"),
@@ -235,7 +262,7 @@ fn function_flow_memberwise_inherited_and_declared_fields() {
                 "let unused=slow; let base=new Base(safe); let child=new Child({target}); let f=child.f; return f(1);"
             ),
             target == "slow",
-            false,
+            None,
         );
     }
 }
@@ -251,7 +278,8 @@ fn function_flow_memberwise_imported_base() {
                 "let unused=slow; let base=new lib::Base(safe,1); let child=new Child({target},2,true); let f=child.f; return f(1);"
             ),
             target == "slow",
-            false,
+            // Another module may assign the field it declares.
+            Some("unresolved-callee"),
         );
     }
 }
@@ -303,7 +331,8 @@ fn function_flow_array_catalog_storage() {
                 "",
                 &body,
                 target == "slow",
-                false,
+                // The constructor body belongs to the standard library.
+                (label == "with-len").then_some("function-flow-unknown-storage"),
             );
         }
     }
@@ -313,7 +342,7 @@ fn function_flow_array_catalog_storage() {
         "",
         "let a=[slow]; a.push(slow); a.fill(slow); a.insert(0,slow); return a.len();",
         false,
-        false,
+        None,
     );
 }
 
@@ -345,7 +374,7 @@ fn function_flow_fs_catalog_imports() {
                 &import,
                 &format!("{callee}({args}); return 0;"),
                 blocking,
-                false,
+                None,
             );
         }
     }

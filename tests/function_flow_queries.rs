@@ -5,11 +5,11 @@
 
 use willow_compiler::{
     CompilerOptions, CompilerSession,
-    ai::{QueryRequest, QuerySession},
+    ai::{QueryRequest, QuerySession, Snapshot},
     diagnostics::HumanEmitter,
 };
 
-fn effects(source: &str, label: &str, name: &str) -> serde_json::Value {
+fn analyze(source: &str, label: &str) -> Option<Snapshot> {
     let directory = std::env::temp_dir().join(format!(
         "willow-function-flow-{}-{label}",
         std::process::id()
@@ -20,8 +20,17 @@ fn effects(source: &str, label: &str, name: &str) -> serde_json::Value {
     let snapshot =
         CompilerSession::new(path.to_str().unwrap(), "", &CompilerOptions::debug(), None)
             .analysis_with_emitter(&mut HumanEmitter)
-            .unwrap();
+            .ok();
     std::fs::remove_dir_all(directory).unwrap();
+    snapshot
+}
+
+fn accepts(source: &str, label: &str) -> bool {
+    analyze(source, label).is_some()
+}
+
+fn effects(source: &str, label: &str, name: &str) -> serde_json::Value {
+    let snapshot = analyze(source, label).unwrap();
     let function = snapshot
         .functions
         .iter()
@@ -63,12 +72,20 @@ fn function_flow_query_preserves_waiting_witness() {
 }
 #[test]
 fn function_flow_query_explains_external_fallback() {
-    let source = "fn safe(x:i64)->i64 { return x; } pub fn apply(f:fn(i64)->i64)->i64 { return f(1); } fn main() { apply(safe); }";
+    let source = "pub class Holder { pub f:fn(i64)->i64; } fn safe(x:i64)->i64 { return x; } pub fn apply(f:fn(i64)->i64)->i64 { return f(1); } fn main() { let h=new Holder(safe); apply(h.f); }";
     let result = effects(source, "external", "apply");
+    assert_eq!(result["effects"][1]["state"], "unknown", "{result}");
     assert!(
-        result.to_string().contains("function-flow-external-escape"),
+        result["effects"][1]["unknown_reasons"]
+            .to_string()
+            .contains("function-flow-external-escape"),
         "{result}"
     );
+    // Exporting a function does not hide the callback its callers pass.
+    let source = "fn safe(x:i64)->i64 { return x; } pub fn apply(f:fn(i64)->i64)->i64 { return f(1); } fn main() { apply(safe); }";
+    let result = effects(source, "exported", "apply");
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(result["bounds"]["runtime"], 0, "{result}");
 }
 #[test]
 fn function_flow_query_explains_candidate_limit() {
@@ -89,12 +106,14 @@ fn function_flow_query_explains_candidate_limit() {
 }
 #[test]
 fn function_flow_query_explains_depth_limit() {
-    let mut source = "fn safe(x:i64)->i64 { return x; } fn main() { let cb0=safe;".to_owned();
+    // The effect judgment resolves a chain that starts at a named function, so
+    // the chain starts at escaped public storage.
+    let mut source = "pub class Holder { pub f:fn(i64)->i64; } fn safe(x:i64)->i64 { return x; } fn read(h:Holder)->i64 { let cb0=h.f;".to_owned();
     for i in 1..100 {
         source.push_str(&format!("let cb{i}=cb{};", i - 1));
     }
-    source.push_str("cb99(1); }");
-    let result = effects(&source, "depth", "main");
+    source.push_str("return cb99(1); } fn main() { read(new Holder(safe)); }");
+    let result = effects(&source, "depth", "read");
     assert!(
         result["effects"]
             .to_string()
@@ -104,12 +123,12 @@ fn function_flow_query_explains_depth_limit() {
 }
 #[test]
 fn function_flow_query_unresolved_values_report_unknown_io() {
-    // When the flow cannot name the callee (escaped public storage, the depth
-    // limit, an open dependency root), check treats the call as an unknown
-    // callee. The effects report must agree: I/O is unknown, with the
-    // indirect call and the flow fallback as the reason, whether or not an
-    // I/O function is used as a value elsewhere in the program. A call the
-    // flow resolves to pure targets stays none.
+    // The effects report must agree with an `@effects(no_io)` contract. A value
+    // read from escaped public storage has no named callee: I/O is unknown,
+    // with the indirect call and the flow fallback as the reason. The effect
+    // judgment resolves a long alias chain and the arguments of an exported
+    // function, so those calls stay none. An I/O function used as a value
+    // elsewhere in the program changes neither answer.
     let noisy = "fn noisy(x:i64)->i64 { println(x); return x; }";
     let mut deep = "fn deep(x:i64)->i64 { let cb0=safe;".to_owned();
     for i in 1..100 {
@@ -126,14 +145,14 @@ fn function_flow_query_unresolved_values_report_unknown_io() {
         ),
         (
             "depth",
-            Some("function-flow-depth-limit"),
+            None,
             "deep",
             format!("fn safe(x:i64)->i64 {{ return x; }} class Box {{ pub f:fn(i64)->i64; }} {deep}"),
             "deep(1)",
         ),
         (
             "public-root",
-            Some("function-flow-external-escape"),
+            None,
             "relay",
             "pub fn relay(f:fn(i64)->i64, x:i64)->i64 { return f(x); }".to_owned(),
             "relay(|v:i64| v + 1, 1)",
@@ -168,13 +187,28 @@ fn function_flow_query_unresolved_values_report_unknown_io() {
                 }
                 None => assert_eq!(state, "none", "{label}-{io}: {result}"),
             }
+            let declaration = format!("fn {subject}(");
+            assert_eq!(source.matches(&declaration).count(), 1, "{label}");
+            let contract = if source.contains(&format!("pub {declaration}")) {
+                source.replace(
+                    &format!("pub {declaration}"),
+                    &format!("@effects(no_io) pub {declaration}"),
+                )
+            } else {
+                source.replace(&declaration, &format!("@effects(no_io) {declaration}"))
+            };
+            assert_eq!(
+                accepts(&contract, &format!("{label}-{io}-contract")),
+                reason.is_none(),
+                "{label}-{io}"
+            );
         }
     }
 }
 #[test]
 fn function_flow_query_explains_storage_fallback() {
-    let source = "pub class Holder { pub f:fn(i64)->i64; } fn safe(x:i64)->i64 { return x; } fn main() { let h=new Holder(safe); let f=h.f; f(1); }";
-    let result = effects(source, "storage", "main");
+    let source = "pub class Holder { pub f:fn(i64)->i64; } fn safe(x:i64)->i64 { return x; } fn read(h:Holder)->i64 { let f=h.f; return f(1); } fn main() { read(new Holder(safe)); }";
+    let result = effects(source, "storage", "read");
     assert!(
         result["effects"]
             .to_string()

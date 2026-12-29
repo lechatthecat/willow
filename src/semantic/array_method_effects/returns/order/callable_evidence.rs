@@ -150,6 +150,7 @@ impl CallableFlow {
             projections: vec![Vec::new(); size + bodies.len()],
             queue: VecDeque::new(),
         };
+        let mut formal_ports = HashMap::new();
         for (i, body) in bodies.iter().enumerate() {
             let offset = offsets[i];
             let returned = flow.returns[i];
@@ -219,13 +220,36 @@ impl CallableFlow {
                         flow.insert(out, token);
                     }
                     Node::Parameter(p) => {
-                        if let Some(values) = actuals.get(&(i, *p)) {
-                            for &value in values {
-                                flow.edge(value, out);
+                        #[cfg(test)]
+                        if WITHOUT_FORMAL_PORTS.get() {
+                            if let Some(values) = actuals.get(&(i, *p)) {
+                                for &value in values {
+                                    flow.edge(value, out);
+                                }
+                            } else {
+                                flow.insert(out, unknown);
                             }
-                        } else {
-                            flow.insert(out, unknown);
+                            continue;
                         }
+                        // Every occurrence of this formal receives the same
+                        // actual union. Share its fan-in, rather than building
+                        // the Cartesian product of callers and occurrences.
+                        let port = *formal_ports.entry((i, *p)).or_insert_with(|| {
+                            let port = flow.facts.len();
+                            flow.facts.push(HashSet::new());
+                            flow.users.push(HashSet::new());
+                            flow.invokes.push(Vec::new());
+                            flow.projections.push(Vec::new());
+                            if let Some(values) = actuals.get(&(i, *p)) {
+                                for &value in values {
+                                    flow.edge(value, port);
+                                }
+                            } else {
+                                flow.insert(port, unknown);
+                            }
+                            port
+                        });
+                        flow.edge(port, out);
                     }
                     Node::Call(callee, _) => {
                         if let Some(&source) = flow.returns.get(*callee) {
@@ -884,11 +908,38 @@ impl Proofs {
             }
         }
         spread(&mut changes, &demand_users);
+        // A capture can carry a permission introduced in its creator, even
+        // when the closure is returned and invoked through a mutable formal.
+        // Keep this reverse edge out of the mutation fixed point: it carries
+        // capability boundaries, not effects of unrelated creator operations.
+        for (owner, body) in bodies.iter().enumerate() {
+            for closure in &body.closures {
+                if closure.body < n {
+                    demand_users[owner].push(closure.body);
+                }
+            }
+        }
+        // Several lexical invokes can use one descriptor port. Classify its
+        // target union once, rather than scanning it for every invocation.
+        let unproved_invocations: Vec<_> = callable_targets
+            .iter()
+            .map(|targets| targets.is_empty() || targets.iter().any(|&id| id >= n || !good[id]))
+            .collect();
         let mut callable_obligations = vec![false; size];
         for (owner, body) in bodies.iter().enumerate() {
-            callable_obligations[owner] = !body.borrowed_parameters.is_empty() && changes[owner]
+            callable_obligations[owner] = !good[owner]
+                || !body.borrowed_parameters.is_empty() && changes[owner]
                 || body.steps.iter().any(|step| match step {
-                    Step::Invoke(target, ..) => changes[offsets[owner] + target],
+                    Step::Invoke(target, ..) => {
+                        #[cfg(test)]
+                        if CONSERVATIVE_CALLABLE_DEMAND.get() {
+                            return changes[offsets[owner] + target];
+                        }
+                        // Mutation alone adds no read-only origin. The
+                        // borrowed defaults of resolved bodies supply their
+                        // boundary seeds, including inferred permissions.
+                        unproved_invocations[offsets[owner] + target]
+                    }
                     _ => false,
                 });
         }
@@ -1365,6 +1416,7 @@ impl Proofs {
         for i in forwarded_slots {
             programs[i].compact(Vec::new());
         }
+        pure_returns::normalize(&mut programs);
         let bodies: Arc<BodyArena> = Arc::new(programs.into());
         Self::publish_callbacks(
             effects,
@@ -1436,7 +1488,15 @@ impl Proofs {
                     }
                 })
                 .collect::<Option<Vec<_>>>();
-            if let Some(targets) = targets {
+            if let Some(mut targets) = targets {
+                // Several callers can supply the same named function. Its
+                // declaration is its complete identity; creator environments
+                // and captured closures still retain every distinct context.
+                let mut named = HashSet::new();
+                targets.retain(|target| match target {
+                    CallableInput::Named(span) => named.insert(*span),
+                    _ => true,
+                });
                 effects[callee].callbacks.insert(slot, targets);
             }
         }

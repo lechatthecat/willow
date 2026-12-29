@@ -18,6 +18,8 @@ use crate::compiler_db::effects::{ConditionalOwnership, LoanRetention, TaskMetho
 use crate::semantic::builtin_constructors::BuiltinConstructor;
 use crate::semantic::ids::FunctionId;
 
+mod projected;
+
 /// Whole-body provenance for prospective shared-array task arguments. Queries
 /// resolve conditional retention with the same interprocedural facts as loans.
 /// Expressions share a component record instead of copying its callee set.
@@ -210,6 +212,7 @@ struct OwnershipState {
     deferred: i32,
     conditional: usize,
     loans: Vec<Loan>,
+    projected: projected::Projections,
     loan_exprs: HashMap<Span, ExprId>,
     /// Whether a method is open, per receiver class and name.
     task_methods: HashMap<(String, String), bool>,
@@ -253,6 +256,7 @@ struct Loan {
     region: Option<usize>,
     shared: bool,
     recovery_exit: usize,
+    projection: Option<projected::Access>,
 }
 
 impl OwnershipState {
@@ -434,7 +438,7 @@ impl OwnershipState {
         // capability used by this body is also read-only. Resolve this once,
         // rather than compare each access with every external loan.
         if self.loans.iter().any(|loan| {
-            loan.shared && {
+            (loan.shared || loan.projection.is_some()) && {
                 let root = self.graph.root(loan.value);
                 self.graph.borrowed[root]
             }
@@ -804,6 +808,7 @@ impl TypeChecker {
                 _ => false,
             };
             state.enter_control(event, straight);
+            self.enter_projected_access(&mut state, event);
             match event {
                 AstEvent::Stmt(Stmt::If(branch)) if straight => {
                     straight_block = Some(branch.then_block.id);
@@ -973,6 +978,7 @@ impl TypeChecker {
     /// Record completion before a join can propagate failure to recovery.
     fn exit_transfer_expr_with_recovery(&mut self, state: &mut OwnershipState, expr: &Expr) {
         self.exit_transfer_expr(state, expr);
+        self.exit_projected_access(state, expr);
         if super::recovery_loans::may_panic(expr, &self.expr_types, &self.builtin_calls) {
             for loan in state.recovery.expression_panic(expr.id(), 0) {
                 state.loans[loan].recovery_exit = state.graph.ticks;
@@ -1086,9 +1092,10 @@ impl TypeChecker {
             moved.entry(root).or_insert(transfer.tick);
         }
         let intervals = loan_intervals(state, &moved);
+        projected::check(state);
         // Unknown replacements may point into any outstanding ownership region.
         // Build one indexed timeline, rather than compare every use with every loan.
-        let uncertain_boundaries = reference_boundary_intervals(state, &intervals, &moved);
+        let uncertain_boundaries = reference_boundary_intervals(state, &moved);
         let mut uncertain_position = 0;
         let mut positions = HashMap::<usize, usize>::new();
         for (id, tick, span) in std::mem::take(&mut state.graph.uses) {
@@ -1618,17 +1625,20 @@ impl TypeChecker {
             if send {
                 state.graph.transfer(&arg.expr);
             } else {
-                // A known container store does not escape two fresh locals,
-                // but a receiver predating the lock lets a protected payload
-                // survive that lock. Record the insertion before joining them.
+                // A store into borrowed storage retains its payload outside
+                // this callable. Two fresh locals do not escape, except when
+                // the receiver predates a protected payload's lock.
+                // Record the insertion before joining their components.
                 if stored_argument == Some(index)
                     && let Some(&receiver) = state.graph.values.get(&call.object.id())
                     && let Some(&value) = state.graph.values.get(&arg.expr.id())
                 {
                     let receiver = state.graph.root(receiver);
                     let value = state.graph.root(value);
-                    if state.graph.locks[value]
-                        .is_some_and(|(start, _)| state.graph.created[receiver] < start)
+                    if state.graph.borrowed[receiver]
+                        || state.graph.external[receiver]
+                        || state.graph.locks[value]
+                            .is_some_and(|(start, _)| state.graph.created[receiver] < start)
                     {
                         state.graph.escape(&arg.expr);
                     }
@@ -2015,7 +2025,8 @@ impl TypeChecker {
         {
             loan_values.push((&call.object, false));
         }
-        if !loan_values.is_empty() {
+        let projected_loans = self.lend_projected_arguments(state, args.map(Vec::as_slice), result);
+        if !loan_values.is_empty() || projected_loans {
             // Only a spawned call lends: the callee must be statically known
             // so its argument retention can be checked once the unit's
             // bodies are all summarized.
@@ -2073,6 +2084,7 @@ impl TypeChecker {
                         region: state.region(),
                         shared,
                         recovery_exit: usize::MAX,
+                        projection: None,
                     });
                     if state.deferred > 0 {
                         state
@@ -2382,19 +2394,22 @@ fn loan_intervals(
                     .flatten()
             })
             .unwrap_or(usize::MAX);
-        let reason = if state.graph.locks[value].is_some() {
+        let reason = if loan.projection.is_some() && state.graph.reference_unknown[value] {
+            Some(OwnershipReason::LoanUnknownIdentity)
+        } else if state.graph.locks[value].is_some() {
             Some(OwnershipReason::LoanProtected)
-        } else if (state.graph.borrowed[value] && !loan.shared)
-            || (loan.shared
-                && (state.graph.unshareable_borrow[value]
-                    || field_projections
-                        .get(&value)
-                        .is_some_and(|tick| *tick <= start)))
+        } else if loan.projection.is_none()
+            && ((state.graph.borrowed[value] && !loan.shared)
+                || (loan.shared
+                    && (state.graph.unshareable_borrow[value]
+                        || field_projections
+                            .get(&value)
+                            .is_some_and(|tick| *tick <= start))))
         {
             Some(OwnershipReason::LoanBorrowed)
         } else if state.graph.unconditional_escaped[value] {
             Some(OwnershipReason::LoanEscaped)
-        } else if state.graph.loan_unsupported[value] {
+        } else if loan.projection.is_none() && state.graph.loan_unsupported[value] {
             Some(OwnershipReason::LoanUnsupported)
         } else if state.graph.origins[value] != loan.loop_id {
             // Each iteration would lend the same value again.
@@ -2416,6 +2431,20 @@ fn loan_intervals(
             && !loan
                 .region
                 .is_some_and(|region| completed.contains_key(&(task, region)));
+        state.projected.ranges.push(projected::Range {
+            root: value,
+            task,
+            start,
+            end,
+            span,
+            elsewhere,
+            access: loan
+                .projection
+                .unwrap_or(projected::Access::whole(loan.shared)),
+        });
+        if loan.projection.is_some() {
+            continue;
+        }
         let ranges = intervals.entry(value).or_default();
         // Multiple aliases captured by this one task share a single loan.
         if let Some(previous) = ranges.last_mut().filter(|r| (r.0, r.1) == (start, end)) {
@@ -2448,19 +2477,16 @@ fn loan_intervals(
 /// component intervals, so already-evaluated operands remain independent.
 fn reference_boundary_intervals(
     state: &OwnershipState,
-    intervals: &HashMap<usize, Vec<(usize, usize, bool, bool)>>,
     moved: &HashMap<usize, usize>,
 ) -> Vec<(usize, usize, Span)> {
     if !state.graph.reference_unknown.iter().any(|unknown| *unknown) {
         return Vec::new();
     }
-    let mut ranges: Vec<_> = intervals
+    let mut ranges: Vec<_> = state
+        .projected
+        .ranges
         .iter()
-        .flat_map(|(root, ranges)| {
-            ranges
-                .iter()
-                .map(|&(start, end, _, _)| (start, end, state.boundary_spans[&(*root, start)]))
-        })
+        .map(|range| (range.start, range.end, range.span))
         .chain(
             moved
                 .iter()

@@ -74,6 +74,7 @@ pub(super) struct Call {
 #[derive(Clone)]
 pub(super) struct RawOperation {
     pub joined_handle: Option<String>,
+    pub starts_task: bool,
     pub value: Operation,
     pub regions: Regions,
     // Potential slot replacement is diagnostic evidence even when pointee identity is unknown.
@@ -562,6 +563,7 @@ fn union_body(snapshot: &Snapshot, f: &crate::ai::Function, at: Location) -> Bod
         nonretaining: false,
         operations: vec![RawOperation {
             joined_handle: None,
+            starts_task: false,
             value,
             regions: Regions::default(),
             reference_writes: HashMap::new(),
@@ -814,6 +816,7 @@ impl Builder<'_, '_> {
     fn empty(&self, span: Span, ordinal: usize) -> RawOperation {
         RawOperation {
             joined_handle: None,
+            starts_task: false,
             regions: Regions::default(),
             reference_writes: HashMap::new(),
             cost: 0,
@@ -1568,6 +1571,7 @@ impl Builder<'_, '_> {
         {
             op.joined_handle = self.symbol(&call.object).map(|symbol| symbol.id.clone());
         }
+        op.starts_task = self.checked.is_some() && expression.spawn_keyword().is_some();
         let immediate = self.immediate_join(expression);
         let computation = immediate.unwrap_or(expression);
         if immediate.is_some() {

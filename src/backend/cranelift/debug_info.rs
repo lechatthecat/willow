@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::{
-    InstBuilder, MemFlagsData as MemFlags, SourceLoc, StackSlot, StackSlotData, StackSlotKind,
-    UserFuncName, Value, ValueLabel, types,
+    InstBuilder, SourceLoc, StackSlot, StackSlotData, StackSlotKind, UserFuncName, Value,
+    ValueLabel, types,
 };
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::isa::unwind::{UnwindInfo, UnwindInfoKind};
@@ -197,9 +197,9 @@ impl DebugInfo {
             .address = Some(address);
     }
 
-    // One native anchor serves all locals. Its address is kept live through
-    // every block exit, including loops and exceptional returns. Inject after
-    // lowering so the definition dominates even async dispatch/preemption CFG.
+    // One native address table serves all locals. Explicit stack accesses
+    // keep its storage live without carrying an SSA address across every
+    // block. Inject after lowering, including async dispatch/preemption CFG.
     pub(super) fn instrument(&self, func: &mut cranelift_codegen::ir::Function) {
         let Some(slot) = self
             .functions
@@ -219,7 +219,6 @@ impl DebugInfo {
             .expect("prepared native debug metadata");
         let mut cursor = FuncCursor::new(func);
         cursor.goto_inst(first);
-        let anchor = cursor.ins().stack_addr(types::I64, slot, 0);
         // Resume dispatch bypasses logical LIR entry. Rebuild these addresses
         // on every native entry; frame bases are native entry parameters.
         let function = self.functions[id(&cursor.func.name) as usize]
@@ -233,12 +232,9 @@ impl DebugInfo {
                 }
                 None => continue,
             };
-            cursor.ins().store(
-                MemFlags::trusted(),
-                address,
-                anchor,
-                ((index + 1) * 8) as i32,
-            );
+            cursor
+                .ins()
+                .stack_store(types::I64, address, slot, ((index + 1) * 8) as i32);
         }
 
         let exits: Vec<_> = cursor
@@ -250,7 +246,8 @@ impl DebugInfo {
         for exit in exits {
             cursor.goto_inst(exit);
             cursor.use_srcloc(exit);
-            cursor.ins().store(MemFlags::trusted(), anchor, anchor, 0);
+            let zero = cursor.ins().iconst(types::I64, 0);
+            cursor.ins().stack_store(types::I64, zero, slot, 0);
             if cursor.func.dfg.insts[exit].opcode() == cranelift_codegen::ir::Opcode::Return {
                 // Cranelift emits the entire epilogue under this location.
                 // Keep the source return on the preceding store, where the
@@ -1100,22 +1097,25 @@ mod tests {
     }
 
     #[test]
-    fn debug_anchor_instrumentation_is_one_definition_and_one_store_per_block() {
+    fn debug_storage_instrumentation_scales_with_locals_and_blocks() {
         use cranelift_codegen::ir::{
             AbiParam, Function as NativeFunction, Opcode, Signature, types,
         };
         use cranelift_codegen::isa::CallConv;
         use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-        for n in [16, 32, 64] {
+        for (n, block_count) in [0, 1, 8, 32, 64]
+            .into_iter()
+            .flat_map(|n| [1, 4, 16, 64].into_iter().map(move |blocks| (n, blocks)))
+        {
             let mut sig = Signature::new(CallConv::SystemV);
             sig.returns.push(AbiParam::new(types::I64));
             let mut func = NativeFunction::with_name_signature(UserFuncName::user(0, 0), sig);
             let mut context = FunctionBuilderContext::new();
             let mut builder = FunctionBuilder::new(&mut func, &mut context);
-            let blocks: Vec<_> = (0..n).map(|_| builder.create_block()).collect();
+            let blocks: Vec<_> = (0..block_count).map(|_| builder.create_block()).collect();
             for (i, &block) in blocks.iter().enumerate() {
                 builder.switch_to_block(block);
-                if i + 1 < n {
+                if i + 1 < block_count {
                     builder.ins().jump(blocks[i + 1], &[]);
                 } else {
                     let zero = builder.ins().iconst(types::I64, 0);
@@ -1163,9 +1163,9 @@ mod tests {
                     anchors += usize::from(func.dfg.insts[inst].opcode() == Opcode::StackAddr);
                 }
             }
-            assert_eq!((anchors, stores), (n + 1, 2 * n));
+            assert_eq!((anchors, stores), (2 * n + block_count, n + block_count));
             eprintln!(
-                "debug instrumentation locals={n}, blocks={n}: addresses={anchors}, stores={stores}"
+                "debug instrumentation locals={n}, blocks={block_count}: addresses={anchors}, stores={stores}"
             );
         }
     }

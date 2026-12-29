@@ -304,6 +304,7 @@ pub(crate) struct RetainedFrontend {
     shifts: source::Shifts,
     packages: HashMap<String, String>,
     callees: HashMap<(UnitId, FunctionId), Vec<(UnitId, FunctionId)>>,
+    foreign_implementations: std::collections::HashSet<(UnitId, FunctionId)>,
     unit_order: HashMap<UnitId, usize>,
     proof_order: Vec<UnitId>,
     work: RegionWork,
@@ -890,6 +891,7 @@ impl RetainedFrontend {
         Self::index_positions(effects, &mut sources, global_calls, &contracts);
         let mut obligations = obligations::Index::capture(effects)?;
         let callees = effects.retained_targets()?;
+        let foreign_implementations = effects.foreign_implementations();
         let mut callers = HashMap::new();
         let mut caller_counts = HashMap::new();
         for (&reader, targets) in &callees {
@@ -973,6 +975,7 @@ impl RetainedFrontend {
             shifts: Default::default(),
             packages,
             callees,
+            foreign_implementations,
             proof_order,
             unit_order,
             work: RegionWork::default(),
@@ -1318,6 +1321,11 @@ impl RetainedFrontend {
         for (functions, local) in [(changed, false), (additional, true)] {
             for function in functions {
                 PublicationReads::check()?;
+                if self.foreign_implementations.contains(&(unit, function)) {
+                    return Err(eligibility::unavailable(
+                        "implementation changed under a dispatch node of another unit",
+                    ));
+                }
                 if !local && candidate.has_retained_body(unit, function) {
                     readers.insert((unit, function));
                 }
@@ -2236,6 +2244,7 @@ impl RetainedFrontend {
         edit: &mut source::Edit,
         providers: &ProviderPatch,
         typed: Option<&TypedBody>,
+        retype: &std::collections::HashSet<(UnitId, FunctionId)>,
     ) -> Result<EditedRegion> {
         let id = self.sources[&unit].id(edit);
         let mut region = self.evaluate_tree(
@@ -2336,7 +2345,10 @@ impl RetainedFrontend {
                 } else {
                     self.shifts.relocate(&mut current);
                 }
-                let body = if current == old {
+                // Callable-flow consumers may also have read revised array or
+                // field facts. Replaying their old typed record would hide the
+                // new capability checks and bypass the later reader queue.
+                let body = if current == old && !retype.contains(&(unit, reader)) {
                     children.push((callable_block(&source.program).id, source.typed));
                     children.extend(source.children);
                     source.program

@@ -145,7 +145,12 @@ fn interface_routes_keep_explicit_spawn_locations() {
     let paths = HashMap::from([(crate::module::ModuleId(site.file_id.0), "main.wi".into())]);
     attach_interface_calls(
         &mut semantic,
-        vec![("caller".into(), "dispatch".into(), site)],
+        vec![interfaces::RoutedCall {
+            caller: "caller".into(),
+            method: "dispatch".into(),
+            target: "dispatch".into(),
+            span: site,
+        }],
         &paths,
         &HashMap::from([(site, keyword)]),
     );

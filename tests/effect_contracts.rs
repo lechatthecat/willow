@@ -509,6 +509,46 @@ fn effect_contract_polymorphic_module_revisions() {
 }
 
 #[test]
+fn imported_higher_order_values_preserve_effect_contracts() {
+    for (contract, effect) in [
+        ("no_block", "c.get();"),
+        ("no_suspend", "sleep(1);"),
+        ("no_io", "println(1);"),
+        ("no_alloc", "let values=[1];values.len();"),
+    ] {
+        for invocation in [
+            "worker::apply(f)",
+            "let invoke=worker::apply;invoke(f)",
+            "let first=worker::apply;let invoke=first;invoke(f)",
+            "let invoke=(worker::apply);invoke(f)",
+            "let invoke=flag?worker::apply:worker::apply;invoke(f)",
+        ] {
+            for violates in [false, true] {
+                let body = if violates { effect } else { "" };
+                let fixture = Fixture::new(&format!(
+                    "import worker; @effects({contract}) fn guard(c:BlockingCell<i64>,flag:bool)->i64 {{let f=||->i64{{{body}return 1;}};{invocation}}} fn main(){{}}"
+                ));
+                fs::write(
+                    fixture.0.join("worker.wi"),
+                    "pub fn apply(f:fn()->i64)->i64{return f();}",
+                )
+                .unwrap();
+                let output = fixture.command("check");
+                let diagnostics = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(
+                    output.status.success(),
+                    !violates,
+                    "{contract} {invocation} violates={violates}: {diagnostics}"
+                );
+                if violates {
+                    assert!(diagnostics.contains("E2610"), "{diagnostics}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn effect_contract_polymorphic_imported_obligations() {
     let fixture = Fixture::new(
         "import worker; class C implements worker::I { pub fn run(self, c: BlockingCell<i64>) { c.get(); } } fn main() {}",
@@ -831,7 +871,7 @@ fn panic_allocation_imported_dispatch_and_obligations() {
 fn no_alloc_imported_ranges_and_typed_storage() {
     for (params, args, body) in [
         ("", "", "let r=0..10;"),
-        ("c:BlockingCell<I>,v:I", "c,v", "c.set(v);"),
+        ("c:BlockingCell<I>,v:&mut I", "c,&mut v", "c.set(v);"),
         (
             "c:BlockingCell<Option<i64>>,v:Option<i64>",
             "c,v",
@@ -869,7 +909,7 @@ fn no_alloc_imported_ranges_and_typed_storage() {
 #[test]
 fn no_alloc_generic_typed_storage_helper() {
     let fixture = Fixture::new(
-        "interface I extends Sync {} @effects(no_alloc) fn guard(c:BlockingCell<I>,v:I) { helper(0,c,v); } fn helper<T>(tag:T,c:BlockingCell<I>,v:I) { c.set(v); } fn main() {}",
+        "interface I extends Sync {} @effects(no_alloc) fn guard(c:BlockingCell<I>,v:&mut I) { helper(0,c,&mut v); } fn helper<T>(tag:T,c:BlockingCell<I>,v:&mut I) { c.set(v); } fn main() {}",
     );
     for command in ["check", "build"] {
         let output = fixture.command(command);
@@ -1914,7 +1954,7 @@ fn lock_wait_scalar_names_selected_waiting_path() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("argument-selected waiting path reaches `selected`"),
+        stderr.contains("argument-selected waiting path reaches `selected (BlockingCell.get)`"),
         "{stderr}"
     );
 }

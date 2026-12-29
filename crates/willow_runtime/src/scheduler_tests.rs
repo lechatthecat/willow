@@ -259,7 +259,7 @@ fn local_scheduler_reinstalls_its_cancelling_context_after_clear() {
 fn workqueue_pops_local_before_global() {
     let mut s = RuntimeScheduler::with_worker_count(2);
     s.enqueue_local(0, 10);
-    s.enqueue_ready(20); // global
+    s.run_queues.push_global(20); // existing external wake, not fresh admission
     assert_eq!(s.pop_for_worker(0), Some(10), "local queue drains first");
     assert_eq!(s.pop_for_worker(0), Some(20), "then the global queue");
     assert_eq!(s.pop_for_worker(0), None);
@@ -271,13 +271,13 @@ fn workqueue_repeated_local_work_cannot_starve_global_overflow() {
     s.enqueue_local(0, 10);
     s.enqueue_local(0, 11);
     s.enqueue_local(0, 12);
-    s.enqueue_ready(20);
+    s.run_queues.push_global(20);
 
     assert_eq!(s.pop_for_worker(0), Some(10), "first turn keeps locality");
     assert_eq!(
         s.pop_for_worker(0),
         Some(20),
-        "next turn must service newly spawned or externally woken work"
+        "next turn must service externally woken work"
     );
 }
 

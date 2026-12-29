@@ -7,6 +7,7 @@
 //! instantiation plus those without a key (shared through one wildcard
 //! union).
 use super::*;
+use crate::semantic::interface_instances::{InterfaceInstances, Selection};
 use crate::semantic::symbols::SymbolTable;
 use std::collections::HashSet;
 
@@ -19,13 +20,12 @@ struct InterfaceCallSite {
 }
 
 /// `sites`: (caller, interface method, receiver key, source span); `targets`: (interface
-/// method, implementation, every instantiation key its class implements, or
-/// `None` when any of them is unknown); `monos`: (method of a `$mono$`
+/// method, implementation, the instantiations that can select it); `monos`: (method of a `$mono$`
 /// instance, the same method of its template).
 #[derive(Default)]
 pub(super) struct Captured {
     sites: Vec<InterfaceCallSite>,
-    targets: Vec<(FunctionId, FunctionId, Option<Vec<String>>)>,
+    targets: Vec<(FunctionId, FunctionId, Selection)>,
     monos: Vec<(FunctionId, FunctionId)>,
 }
 
@@ -42,17 +42,11 @@ impl Captured {
         receiver: Option<&Type>,
         span: Span,
     ) {
-        let Some(interface) = generic_interface(symbols, target) else {
+        let instances = InterfaceInstances::new(symbols);
+        let Some(interface) = instances.interface(target) else {
             return;
         };
-        let key = receiver
-            .filter(|receiver| {
-                matches!(receiver, Type::Generic(name, _)
-                if symbols.lookup_interface(name).is_some_and(|i| {
-                    i.declaration_span == interface.declaration_span
-                }))
-            })
-            .and_then(|receiver| symbols.interface_instance_key(receiver));
+        let key = receiver.and_then(|receiver| instances.key(interface, receiver));
         self.sites.push(InterfaceCallSite {
             caller,
             method: target,
@@ -65,7 +59,7 @@ impl Captured {
     /// every instantiation their class or its ancestors declare
     /// (`implements I<A>, I<B>`).
     pub(super) fn targets(&mut self, symbols: &SymbolTable, graph: &CallGraph) {
-        let mut implemented = ImplementationKeys::default();
+        let instances = InterfaceInstances::new(symbols);
         for (&id, sites) in graph.iter() {
             let Some(owner) = id.owner() else {
                 continue;
@@ -90,142 +84,127 @@ impl Captured {
                 self.monos.push((id, method));
                 continue;
             }
-            let Some(interface) = generic_interface(symbols, id) else {
+            let Some(interface) = instances.interface(id) else {
                 continue;
             };
             for &target in &sites.targets {
-                let keys = target
-                    .owner_type()
-                    .and_then(|class| implemented.get(symbols, class, interface.declaration_span));
-                self.targets.push((id, target, keys));
+                self.targets
+                    .push((id, target, instances.selection(interface, target)));
             }
-        }
-    }
-}
-
-/// The generic interface declaring `method`, unless it is a default body.
-fn generic_interface(
-    symbols: &SymbolTable,
-    method: FunctionId,
-) -> Option<&crate::semantic::symbols::InterfaceInfo> {
-    let interface = symbols.lookup_interface(&method.owner_type()?.to_string())?;
-    (!interface.type_params.is_empty()
-        && method.synthetic_kind() != crate::qualified_name::SyntheticKind::InterfaceDefault)
-        .then_some(interface)
-}
-
-/// Inherited interface instances, indexed once per class across all methods
-/// and interfaces. Persistent maps/sets share unchanged ancestors; a chain of
-/// new instantiations does not copy every preceding prefix. None is an unknown
-/// instantiation (inside the map) or unavailable/cyclic ancestry (in the cache).
-type ClassInstances = im::HashMap<Span, Option<im::OrdSet<String>>>;
-#[derive(Default)]
-struct ImplementationKeys {
-    classes: HashMap<TypeId, Option<ClassInstances>>,
-}
-#[cfg(test)]
-thread_local! {
-    static KEY_ANCESTOR_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-impl ImplementationKeys {
-    fn get(
-        &mut self,
-        symbols: &SymbolTable,
-        class: TypeId,
-        interface: Span,
-    ) -> Option<Vec<String>> {
-        if !self.classes.contains_key(&class) {
-            self.index(symbols, class);
-        }
-        self.classes
-            .get(&class)?
-            .as_ref()?
-            .get(&interface)?
-            .as_ref()
-            .map(|keys| keys.iter().cloned().collect())
-    }
-
-    fn index(&mut self, symbols: &SymbolTable, class: TypeId) {
-        let mut pending = Vec::new();
-        let mut seen = HashSet::new();
-        let mut current = Some(class);
-        let mut instances = Some(ClassInstances::new());
-        while let Some(id) = current {
-            if let Some(cached) = self.classes.get(&id) {
-                instances = cached.clone();
-                break;
-            }
-            if !seen.insert(id) {
-                instances = None;
-                break;
-            }
-            #[cfg(test)]
-            KEY_ANCESTOR_VISITS.with(|n| n.set(n.get() + 1));
-            let Some(info) = symbols.lookup_class(&id.to_string()) else {
-                self.classes.insert(id, None);
-                instances = None;
-                break;
-            };
-            pending.push((id, info));
-            current = info.base_class.as_deref().map(TypeId::from_source_name);
-        }
-        for (id, info) in pending.into_iter().rev() {
-            if let Some(instances) = &mut instances {
-                for ty in &info.implements {
-                    let (Type::Named(name) | Type::Generic(name, _)) = ty else {
-                        continue;
-                    };
-                    let Some(declaration) = symbols.lookup_interface(name) else {
-                        continue;
-                    };
-                    if declaration.type_params.is_empty() {
-                        continue;
-                    }
-                    let keys = instances
-                        .entry(declaration.declaration_span)
-                        .or_insert_with(|| Some(im::OrdSet::new()));
-                    match symbols.interface_instance_key(ty) {
-                        Some(key) => {
-                            if let Some(keys) = keys {
-                                keys.insert(key);
-                            }
-                        }
-                        None => *keys = None,
-                    }
-                }
-            }
-            self.classes.insert(id, instances.clone());
         }
     }
 }
 
 type Key = (UnitId, FunctionId);
 
+/// The implementations every generic interface method dispatches to.
+/// Declarations alone decide them, so an edited body routes its calls through
+/// the accepted table: its own unit cannot see the implementations that other
+/// units declare.
+#[derive(Default)]
+pub(crate) struct Implementations {
+    methods: HashMap<Key, Method>,
+    /// Owners of the dispatched methods.
+    interfaces: HashSet<(UnitId, Option<TypeId>)>,
+}
+
 #[derive(Default)]
 struct Method {
-    keyed: HashMap<String, BTreeSet<String>>,
-    wild: BTreeSet<String>,
+    keyed: HashMap<String, BTreeSet<Key>>,
+    wild: BTreeSet<Key>,
+    /// Implementations without a Willow body are folded into the interface
+    /// node's own bits, not edges: every union keeps them.
+    own: u16,
+    /// The node misses implementations and keeps every caller on it.
+    incomplete: bool,
+}
+
+impl Implementations {
+    /// Units see one implementation through different aliases, and only a unit
+    /// that knows a subclass sees the instantiations it adds: join the keys of
+    /// every unit. A unit that cannot resolve a spelling defers to the others.
+    pub(super) fn new<'a>(
+        captured: impl IntoIterator<Item = (UnitId, &'a Captured)>,
+        nodes: &HashMap<Key, Function>,
+        resolve: &impl Fn(UnitId, FunctionId) -> Key,
+    ) -> Self {
+        let mut implemented = HashMap::<(Key, Key), Option<BTreeSet<&String>>>::new();
+        for (unit, capture) in captured {
+            for (method, target, selection) in &capture.targets {
+                let target = resolve(unit, *target);
+                if nodes.contains_key(&target) {
+                    let known = implemented
+                        .entry((resolve(unit, *method), target))
+                        .or_default();
+                    if selection.complete {
+                        known.get_or_insert_default().extend(&selection.keys);
+                    }
+                }
+            }
+        }
+        let mut result = Self::default();
+        for ((id, target), keys) in implemented {
+            let method = result.methods.entry(id).or_insert_with(|| {
+                result.interfaces.insert((id.0, id.1.owner_type()));
+                let node = nodes.get(&id);
+                Method {
+                    own: node.map_or(0, |node| node.runtime_effects),
+                    incomplete: node.is_none_or(|node| node.unknown),
+                    ..Method::default()
+                }
+            });
+            match keys {
+                Some(keys) => {
+                    for key in keys {
+                        method.keyed.entry(key.clone()).or_default().insert(target);
+                    }
+                }
+                None => {
+                    method.wild.insert(target);
+                }
+            }
+        }
+        result
+    }
+}
+
+/// The accepted records an edited body is projected against.
+pub(super) struct Accepted<'a> {
+    pub function: &'a dyn Fn(UnitId, FunctionId) -> Option<Function>,
+    pub union: &'a dyn Fn(&str) -> Option<Function>,
+    /// Whether the edited unit declares this callable.
+    pub declared: &'a dyn Fn(&Key) -> bool,
 }
 
 pub(super) struct Routing {
     pub functions: Vec<Function>,
     /// One source-bearing edge per routed call site, not sites × candidates.
-    pub calls: Vec<(String, String, Span)>,
+    pub calls: Vec<RoutedCall>,
+}
+
+/// The call of interface node `method` at `span` reaches union `target`.
+#[derive(Debug, PartialEq)]
+pub(super) struct RoutedCall {
+    pub caller: String,
+    pub method: String,
+    pub target: String,
+    pub span: Span,
 }
 
 /// Reroute `edges` of callers whose every call of a known, complete generic
 /// interface method is keyed; returns the new unions. Linear in sites +
 /// targets + distinct (method, key) pairs: each union holds its own targets
-/// and one edge to the method's shared wildcard union.
+/// and one edge to the method's shared wildcard union. An edited body links to
+/// the accepted unions, so only the first use of an instantiation reads its
+/// implementations.
 pub(super) fn route<'a>(
     captured: impl IntoIterator<Item = (UnitId, &'a Captured)>,
-    nodes: &HashMap<Key, Function>,
+    implementations: &Implementations,
+    nodes: &mut HashMap<Key, Function>,
     resolve: &impl Fn(UnitId, FunctionId) -> Key,
     edges: &mut HashMap<Key, BTreeSet<String>>,
-) -> Routing {
-    // Units see one implementation through different aliases; a unit that
-    // cannot resolve them yields no key, and any unit's key is the class's.
-    let mut implemented = HashMap::<(Key, &str), Option<BTreeSet<&String>>>::new();
+    accepted: Option<&Accepted<'_>>,
+) -> Result<Routing> {
     let mut calls = HashMap::<(Key, Key), Option<BTreeSet<&str>>>::new();
     let mut monos = Vec::new();
     let mut source_sites = HashMap::<(Key, Key), Vec<(Option<&str>, Span)>>::new();
@@ -236,16 +215,6 @@ pub(super) fn route<'a>(
                 .iter()
                 .map(|&(mono, template)| (resolve(unit, mono), resolve(unit, template))),
         );
-        for (method, target, key) in &capture.targets {
-            if let Some(target) = nodes.get(&resolve(unit, *target)) {
-                let known = implemented
-                    .entry((resolve(unit, *method), target.id.as_str()))
-                    .or_default();
-                if let Some(keys) = key {
-                    known.get_or_insert_default().extend(keys);
-                }
-            }
-        }
         for InterfaceCallSite {
             caller,
             method,
@@ -268,62 +237,49 @@ pub(super) fn route<'a>(
             }
         }
     }
-    let mut methods = HashMap::<Key, Method>::new();
-    for ((method, target), keys) in implemented {
-        let method = methods.entry(method).or_default();
-        match keys {
-            Some(keys) => {
-                for key in keys {
-                    method
-                        .keyed
-                        .entry(key.clone())
-                        .or_default()
-                        .insert(target.to_owned());
-                }
-            }
-            None => {
-                method.wild.insert(target.to_owned());
-            }
-        }
-    }
     // The checker records interface dispatch on the template only: a
     // monomorphized interface method calls the template's union, and the
     // template's other members (default bodies, which dispatch reaches)
     // stand for their instances. Class instances keep their own edges.
-    let interfaces: HashSet<_> = methods
-        .keys()
-        .map(|(unit, method)| (*unit, method.owner_type()))
-        .collect();
     for (mono, template) in monos {
-        let (Some(node), Some(template_node)) = (nodes.get(&mono), nodes.get(&template)) else {
+        let dispatched = implementations.methods.contains_key(&template);
+        if !dispatched
+            && !implementations
+                .interfaces
+                .contains(&(template.0, template.1.owner_type()))
+        {
+            continue;
+        }
+        let Some(instance) = nodes.get(&mono).map(|node| node.id.clone()) else {
             continue;
         };
-        if methods.contains_key(&template) {
-            edges
-                .entry(mono)
-                .or_default()
-                .insert(template_node.id.clone());
-        } else if interfaces.contains(&(template.0, template.1.owner_type())) {
-            edges.entry(template).or_default().insert(node.id.clone());
+        let Some(source) = node(nodes, accepted, template) else {
+            continue;
+        };
+        if dispatched {
+            let source = source.id.clone();
+            edges.entry(mono).or_default().insert(source);
+        } else if accepted.is_none_or(|accepted| (accepted.declared)(&template)) {
+            edges.entry(template).or_default().insert(instance);
         }
     }
     let mut functions = Vec::new();
     let mut routed_calls = Vec::new();
     let mut made = HashSet::new();
     for ((caller, method_key), keys) in calls {
-        let (Some(keys), Some(method), Some(node)) =
-            (keys, methods.get(&method_key), nodes.get(&method_key))
-        else {
+        let (Some(keys), Some(method)) = (keys, implementations.methods.get(&method_key)) else {
             continue;
         };
-        // An incomplete interface node keeps every caller on it.
-        if node.unknown {
+        if method.incomplete {
             continue;
         }
+        let Some(interface) = nodes.get(&method_key).cloned() else {
+            continue;
+        };
         let Some(caller_edges) = edges.get_mut(&caller) else {
             continue;
         };
-        if !caller_edges.remove(&node.id) {
+        if !caller_edges.remove(&interface.id) {
             continue;
         }
         let mut routed = HashMap::new();
@@ -331,61 +287,116 @@ pub(super) fn route<'a>(
             // No implementation of this instantiation is known: keep the
             // whole union rather than claim the call reaches nothing.
             if !method.keyed.contains_key(key) && method.wild.is_empty() {
-                caller_edges.insert(node.id.clone());
+                caller_edges.insert(interface.id.clone());
                 continue;
             }
-            let id = hash(
-                serde_json::to_vec(&(&node.id, key))
-                    .expect("string-based semantic identities always serialize to JSON"),
-            );
+            let id = union_id(&interface, key);
             caller_edges.insert(id.clone());
             routed.insert(key, id.clone());
             if !made.insert(id.clone()) {
                 continue;
             }
-            let mut callees: Vec<_> = method
-                .keyed
-                .get(key)
-                .into_iter()
-                .flatten()
-                .cloned()
-                .collect();
+            if let Some(union) = accepted.and_then(|accepted| (accepted.union)(&id)) {
+                functions.push(union);
+                continue;
+            }
+            let mut callees = match method.keyed.get(key) {
+                Some(members) => member_ids(nodes, accepted, members)?,
+                None => Vec::new(),
+            };
             if !method.wild.is_empty() {
-                let wild = hash(
-                    serde_json::to_vec(&(&node.id, "*"))
-                        .expect("string-based semantic identities always serialize to JSON"),
-                );
+                let wild = union_id(&interface, "*");
                 if made.insert(wild.clone()) {
-                    functions.push(union(
-                        wild.clone(),
-                        node,
-                        "*",
-                        method.wild.iter().cloned().collect(),
-                    ));
+                    functions.push(
+                        match accepted.and_then(|accepted| (accepted.union)(&wild)) {
+                            Some(union) => union,
+                            None => union(
+                                wild.clone(),
+                                &interface,
+                                method.own,
+                                "*",
+                                member_ids(nodes, accepted, &method.wild)?,
+                            ),
+                        },
+                    );
                 }
                 callees.push(wild);
             }
-            functions.push(union(id, node, key, callees));
+            functions.push(union(id, &interface, method.own, key, callees));
         }
         for (key, span) in source_sites
             .remove(&(caller, method_key))
             .unwrap_or_default()
         {
             if let Some(target) = key.and_then(|key| routed.get(key)) {
-                routed_calls.push((nodes[&caller].id.clone(), target.clone(), span));
+                routed_calls.push(RoutedCall {
+                    caller: nodes[&caller].id.clone(),
+                    method: interface.id.clone(),
+                    target: target.clone(),
+                    span,
+                });
             }
         }
     }
-    Routing {
+    Ok(Routing {
         functions,
         calls: routed_calls,
+    })
+}
+
+/// A node of this projection, or the accepted record it is linked to.
+fn node<'a>(
+    nodes: &'a mut HashMap<Key, Function>,
+    accepted: Option<&Accepted<'_>>,
+    key: Key,
+) -> Option<&'a Function> {
+    match nodes.entry(key) {
+        std::collections::hash_map::Entry::Occupied(entry) => Some(entry.into_mut()),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            Some(entry.insert((accepted?.function)(key.0, key.1)?))
+        }
     }
 }
 
-fn union(id: String, method: &Function, key: &str, mut callees: Vec<String>) -> Function {
+fn member_ids(
+    nodes: &mut HashMap<Key, Function>,
+    accepted: Option<&Accepted<'_>>,
+    members: &BTreeSet<Key>,
+) -> Result<Vec<String>> {
+    members
+        .iter()
+        .map(|&member| {
+            node(nodes, accepted, member)
+                .map(|node| node.id.clone())
+                .context("missing interface implementation projection")
+        })
+        .collect()
+}
+
+fn union_id(interface: &Function, key: &str) -> String {
+    hash(
+        serde_json::to_vec(&(&interface.id, key))
+            .expect("string-based semantic identities always serialize to JSON"),
+    )
+}
+
+fn union(
+    id: String,
+    interface: &Function,
+    own: u16,
+    key: &str,
+    mut callees: Vec<String>,
+) -> Function {
     callees.sort_unstable();
+    callees.dedup();
     Function {
-        synthetic_kind: crate::qualified_name::SyntheticKind::Source,
+        // A dispatch union holds no effects of its own: queries close it over
+        // the implementations of the revision they read.
+        synthetic_kind: if own == 0 {
+            crate::qualified_name::SyntheticKind::Dispatch
+        } else {
+            crate::qualified_name::SyntheticKind::Source
+        },
         identity: None,
         source_name: None,
         body_id: None,
@@ -393,16 +404,14 @@ fn union(id: String, method: &Function, key: &str, mut callees: Vec<String>) -> 
         rename_calls: vec![],
         rename_imports: vec![],
         id,
-        module: method.module.clone(),
-        name: format!("<{} implementations: {key}>", method.name),
+        module: interface.module.clone(),
+        name: format!("<{} implementations: {key}>", interface.name),
         locations: vec![],
         synthetic: true,
         fingerprint: String::new(),
         body_fingerprint: String::new(),
         callees,
-        // Bodyless/builtin implementations reached by the interface node are
-        // folded into its own bits, not edges: every union keeps them.
-        runtime_effects: method.runtime_effects,
+        runtime_effects: own,
         unknown: false,
         unresolved: vec![],
     }
@@ -412,21 +421,22 @@ fn union(id: String, method: &Function, key: &str, mut callees: Vec<String>) -> 
 mod tests {
     use super::*;
     use crate::semantic::ids::SymbolInterner;
+    use crate::semantic::interface_instances::{KEY_ANCESTOR_INDEXES, KEY_ANCESTOR_VISITS};
 
     fn node(id: &str, runtime_effects: u16) -> Function {
         let mut node = union(
             id.into(),
-            &union(String::new(), &root(), "", vec![]),
+            &union(String::new(), &root(), 0, "", vec![]),
+            runtime_effects,
             "",
             vec![],
         );
         node.synthetic = false;
-        node.runtime_effects = runtime_effects;
         node
     }
 
     fn root() -> Function {
-        let mut root = union(String::new(), &placeholder(), "", vec![]);
+        let mut root = union(String::new(), &placeholder(), 0, "", vec![]);
         root.module = "m".into();
         root
     }
@@ -485,6 +495,7 @@ mod tests {
                 source.push_str("fn invoke(w: I0<i64>) -> i64 { return w.work(); } fn main() {}\n");
                 std::fs::write(&path, source).unwrap();
                 KEY_ANCESTOR_VISITS.with(|n| n.set(0));
+                KEY_ANCESTOR_INDEXES.set(0);
                 let snapshot = crate::CompilerSession::new(
                     path.to_str().unwrap(),
                     "",
@@ -494,7 +505,12 @@ mod tests {
                 .analysis_with_emitter(&mut crate::diagnostics::HumanEmitter)
                 .unwrap();
                 let visits = KEY_ANCESTOR_VISITS.with(std::cell::Cell::get);
-                assert_eq!(visits, n + 1, "{shape} n={n}");
+                // Source checking, concrete checking and AI capture each own
+                // an immutable declaration snapshot. Each index must visit
+                // every class once, independent of ancestry/interface width.
+                let indexes = KEY_ANCESTOR_INDEXES.get();
+                assert!((1..=3).contains(&indexes), "{shape} n={n}: {indexes}");
+                assert_eq!(visits, indexes * (n + 1), "{shape} n={n}");
                 let function = snapshot
                     .functions
                     .iter()
@@ -510,7 +526,7 @@ mod tests {
                     "{states}"
                 );
                 println!(
-                    "interface keys shape={shape} classes={} interfaces={interfaces} ancestry_visits={visits}",
+                    "interface keys shape={shape} classes={} interfaces={interfaces} indexes={indexes} ancestry_visits={visits}",
                     n + 1
                 );
             }
@@ -531,35 +547,46 @@ mod tests {
         let caller = FunctionId::free("caller");
         let bits = RuntimeEffects::ALL.bits();
         let mut interfaces = Captured::default();
-        interfaces.targets.push((method, a, Some(vec!["a".into()])));
-        interfaces.targets.push((method, b, Some(vec!["b".into()])));
+        for (target, key) in [(a, "a"), (b, "b")] {
+            let selection = Selection {
+                keys: BTreeSet::from([key.into()]),
+                complete: true,
+            };
+            interfaces.targets.push((method, target, selection));
+        }
         interfaces.sites.push(InterfaceCallSite {
             caller,
             method,
             key: Some("a".into()),
             span: Span::dummy(),
         });
-        let nodes = HashMap::from([
+        let mut nodes = HashMap::from([
             ((unit, method), node("I::m", bits)),
             ((unit, a), node("A::m", 0)),
             ((unit, b), node("B::m", 0)),
             ((unit, caller), node("caller", 0)),
         ]);
         let mut edges = HashMap::from([((unit, caller), BTreeSet::from(["I::m".to_owned()]))]);
+        let resolve = |unit, id| (unit, id);
+        let implementations = Implementations::new([(unit, &interfaces)], &nodes, &resolve);
         let unions = route(
             [(unit, &interfaces)],
-            &nodes,
-            &|unit, id| (unit, id),
+            &implementations,
+            &mut nodes,
+            &resolve,
             &mut edges,
-        );
+            None,
+        )
+        .unwrap();
         assert_eq!(unions.calls.len(), 1);
         assert_eq!(
             unions.calls[0],
-            (
-                "caller".into(),
-                unions.functions[0].id.clone(),
-                Span::dummy()
-            )
+            RoutedCall {
+                caller: "caller".into(),
+                method: "I::m".into(),
+                target: unions.functions[0].id.clone(),
+                span: Span::dummy(),
+            }
         );
         let unions = unions.functions;
         assert_eq!(unions.len(), 1);

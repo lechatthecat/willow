@@ -63,14 +63,13 @@ fn main() { pure(); named(); captured(); generic_pure(); }
     assert_eq!(r["effects"][5]["state"], "may", "{r}");
     let caller = &s.functions.iter().find(|f| f.name == "panics").unwrap().id;
     let hof = &s.functions.iter().find(|f| f.name == "apply").unwrap().id;
-    let chain = r["effect_evidence"]
+    let evidence = r["effect_evidence"]
         .as_array()
         .unwrap()
         .iter()
         .find(|e| e["effect"] == 32)
-        .unwrap()["call_chain"]
-        .as_array()
         .unwrap();
+    let chain = evidence["call_chain"].as_array().unwrap();
     assert_eq!(chain[0], *caller);
     assert_eq!(chain[1], *hof);
     assert_eq!(chain.len(), 3, "{r}");
@@ -99,11 +98,29 @@ fn main() { pure(); named(); captured(); generic_pure(); }
         });
         assert_eq!(actual["result"], effects(&s, name));
     }
+    // The operation lies in the callback, so the evidence locates it, not the
+    // state of the caller.
+    assert_eq!(r["effects"][5]["evidence_kind"], "compiler-proven", "{r}");
     assert!(
-        r["effects"][5]["witness"]["location"]["start"]
+        evidence["witness"]["cause"]["location"]["start"]
             .as_u64()
             .unwrap()
             > 0
+    );
+}
+
+/// A callback that itself receives a function value is bounded by the values
+/// of that type in the program, exactly as `@effects` contracts judge it.
+/// `operation` is the function's own operation the same bound covers, if any.
+fn assert_bounded(name: &str, r: &serde_json::Value, bit: usize, operation: Option<&str>) {
+    assert_eq!(r["status"], "incomplete", "{name}: {r}");
+    let state = &r["effects"][bit];
+    assert_eq!(state["state"], "may", "{name}: {r}");
+    assert_eq!(state["evidence_kind"], "conservative-bound", "{name}: {r}");
+    assert_eq!(
+        state["witness"]["operation"].as_str(),
+        operation,
+        "{name}: {r}"
     );
 }
 
@@ -202,16 +219,16 @@ fn main() { imported_generic(); imported_plain(); }
     let s = CompilerSession::new(main.to_str().unwrap(), "", &CompilerOptions::debug(), None)
         .analysis_with_emitter(&mut HumanEmitter)
         .unwrap();
-    for name in [
-        "imported_generic",
-        "imported_plain",
-        "imported_method",
-        "imported_callback",
-    ] {
+    for name in ["imported_generic", "imported_plain", "imported_method"] {
         let r = effects(&s, name);
         assert_eq!(r["effects"][5]["state"], "none", "{name}: {r}");
         assert_eq!(r["status"], "ok", "{name}: {r}");
     }
+    // The exported `apply` may receive any function of this type, so the
+    // function value passed on inside `invoke` has no closed bound.
+    let r = effects(&s, "imported_callback");
+    assert_eq!(r["effects"][5]["state"], "unknown", "{r}");
+    assert_ne!(r["status"], "ok", "{r}");
     let mut direct = willow_compiler::ai::direct::DirectSession::new(s).unwrap();
     let r = direct
         .query("effects", "main::imported_panic", &Default::default(), true)
@@ -245,7 +262,9 @@ import std::sequence::{map, fold};
 class Box<T> { pub value: T; pub fn apply(self, f: fn(T) -> T) -> T { return f(self.value); } }
 pub fn generic_method(b: Box<f64>) -> f64 { return b.apply(|x: f64| x * x); }
 pub fn nested_arrays(xs: Array<f64>) -> Array<f64> {
-    return map([fold(xs, 0.0, |a, x| a + x * x)], |x| x * 2.0);
+    let mut combine: fn(f64, f64) -> f64 = |a: f64, x: f64| a + x * x;
+    let mut double: fn(f64) -> f64 = |x: f64| x * 2.0;
+    return map([fold(xs, 0.0, &mut combine)], &mut double);
 }
 fn main() { generic_method(new Box<f64>(2.0)); nested_arrays([1.0, 2.0]); }
 "#,
@@ -254,14 +273,15 @@ fn main() { generic_method(new Box<f64>(2.0)); nested_arrays([1.0, 2.0]); }
     let r = effects(&s, "generic_method");
     assert_eq!(r["effects"][5]["state"], "none", "{r}");
     assert_eq!(r["status"], "ok", "{r}");
+    // `map` and `fold` take their callback by reference from another module, so
+    // no closed set of values bounds the calls inside them.
     let r = effects(&s, "nested_arrays");
-    assert_eq!(r["status"], "ok", "{r}");
-    assert!(
-        r["effects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|e| e["unknown_reasons"].as_array().unwrap().is_empty()),
+    assert_ne!(r["status"], "ok", "{r}");
+    assert_eq!(r["effects"][1]["state"], "unknown", "{r}");
+    let allocation = &r["effects"][0];
+    assert_eq!(allocation["evidence_kind"], "compiler-proven", "{r}");
+    assert_eq!(
+        allocation["unknown_reasons"][0]["code"], "indirect-call",
         "{r}"
     );
 }
@@ -297,56 +317,52 @@ fn main() { inferred(); typed(); named(); ignored(); captured_callback(); }
 "#,
         "callback-arguments",
     );
+    // The callback never calls its argument.
+    let r = effects(&s, "ignored");
+    assert_eq!(r["status"], "ok", "{r}");
+    assert_eq!(r["effects"][5]["state"], "none", "{r}");
     for name in [
         "inferred",
         "typed",
         "named",
-        "ignored",
         "captured_callback",
         "generic_callback",
         "method_callback",
         "combined_callback",
-    ] {
-        let r = effects(&s, name);
-        assert_eq!(r["status"], "ok", "{name}: {r}");
-        assert_eq!(r["effects"][5]["state"], "none", "{name}: {r}");
-    }
-    for (name, bit) in [
-        ("callback_panic", 5),
-        ("argument_panic", 5),
-        ("argument_allocate", 0),
-        ("argument_suspend", 2),
-    ] {
-        let r = effects(&s, name);
-        assert_eq!(r["status"], "ok", "{name}: {r}");
-        assert_eq!(r["effects"][bit]["state"], "may", "{name}: {r}");
-    }
-    for name in [
-        "invoke",
+        "argument_panic",
         "named_callback",
-        "unknown_argument",
-        "unknown_callback",
     ] {
+        assert_bounded(name, &effects(&s, name), 5, None);
+    }
+    let r = effects(&s, "argument_allocate");
+    assert_bounded("argument_allocate", &r, 0, Some("lambda-environment"));
+    let r = effects(&s, "argument_suspend");
+    assert_bounded("argument_suspend", &r, 2, None);
+    // The callback's own operation needs no function value to be reached.
+    let r = effects(&s, "callback_panic");
+    assert_eq!(r["effects"][5]["state"], "may", "{r}");
+    assert_eq!(r["effects"][5]["evidence_kind"], "compiler-proven", "{r}");
+    assert_eq!(effects(&s, "invoke")["status"], "incomplete");
+    for name in ["unknown_argument", "unknown_callback"] {
         let r = effects(&s, name);
-        assert_eq!(r["status"], "incomplete", "{name}: {r}");
+        assert_eq!(r["status"], "unknown", "{name}: {r}");
+        assert_ne!(r["effects"][5]["state"], "none", "{name}: {r}");
     }
     let panic = effects(&s, "argument_panic");
-    let chain = panic["effect_evidence"]
+    let evidence = panic["effect_evidence"]
         .as_array()
         .unwrap()
         .iter()
         .find(|e| e["effect"] == 32)
-        .unwrap()["call_chain"]
-        .as_array()
         .unwrap();
-    for (i, name) in ["argument_panic", "invoke", "named_callback"]
-        .iter()
-        .enumerate()
-    {
+    // The bound comes from the indirect call that receives the value.
+    let operation = &evidence["witness"]["cause"]["operation"];
+    assert_eq!(operation, "indirect-call", "{panic}");
+    let chain = evidence["call_chain"].as_array().unwrap();
+    for (i, name) in ["argument_panic", "invoke"].iter().enumerate() {
         let id = &s.functions.iter().find(|f| f.name == *name).unwrap().id;
         assert_eq!(chain[i], *id, "{panic}");
     }
-    assert_eq!(chain.len(), 4, "{panic}");
     let saved: Snapshot = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
     assert_eq!(
         effects(&s, "argument_panic"),

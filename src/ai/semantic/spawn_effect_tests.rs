@@ -63,7 +63,7 @@ fn child_wait_evidence_survives_without_parent_wait_capability() {
     walk.run();
     assert!(walk.suspension_sites.is_empty());
     assert_eq!(walk.child_suspension_sites.len(), 1);
-    assert!(!walk.complete_missing_witnesses());
+    assert!(!walk.complete_missing_witnesses(0));
     let result = session.effects(&function);
     let QueryData::Effects(effects) = result.data else {
         panic!("effects result");
@@ -89,7 +89,7 @@ fn child_wait_evidence_survives_without_parent_wait_capability() {
     session.snapshot.functions[root].runtime_effects |= RuntimeEffects::MAY_SUSPEND.bits();
     let mut walk = EffectWalk::new(&session, root);
     walk.run();
-    assert!(walk.complete_missing_witnesses());
+    assert!(walk.complete_missing_witnesses(0));
     assert_eq!(
         walk.evidence[&RuntimeEffects::MAY_SUSPEND.bits()].status,
         Some(EvidenceStatus::MissingWitness)

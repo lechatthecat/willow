@@ -1,0 +1,26 @@
+// Disjoint scalar storage may be lent to tasks, including through aliases.
+class Pair { pub left: i64; pub right: i64; }
+fn increment(value: &mut i64) { value = value + 1; }
+fn read(value: &i64) -> i64 { return value; }
+fn assert(condition: bool) { if !condition { panic("unexpected scalar value"); } }
+fn main() {
+    let pair = new Pair(10, 20);
+    let alias = pair;
+    let left = spawn increment(&mut pair.left);
+    let right = spawn increment(&mut alias.right);
+    left.join();
+    right.join();
+    assert(pair.left == 11);
+    assert(pair.right == 21);
+    let values = [30, 40];
+    let a = spawn increment(&mut values[0]);
+    let b = spawn increment(&mut values[1]);
+    a.join();
+    b.join();
+    let x = spawn read(&values[0]);
+    let y = spawn read(&values[0]);
+    assert(x.join() == 31);
+    assert(y.join() == 31);
+    assert(values[1] == 41);
+    println("projected scalar loans passed");
+}

@@ -556,9 +556,9 @@ fn indirect_spawn_checks_arguments_as_well_as_the_callable() {
     use willow_compiler::diagnostics::ErrorCode;
     for spawned in [false, true] {
         let source = format!(
-            "fn run(f: fn() -> i64) -> i64 {{ return f(); }} fn main() {{ \
-             let mut x = 1; let callback = || {{ x = x + 1; return x; }}; let invoke = run; \
-             let value = {}invoke(callback); {} println(x); }}",
+            "fn run(f: &mut fn() -> i64) -> i64 {{ return f(); }} fn main() {{ \
+             let mut x = 1; let mut callback = || {{ x = x + 1; return x; }}; let invoke = run; \
+             let value = {}invoke(&mut callback); {} println(x); }}",
             if spawned { "spawn " } else { "" },
             if spawned { "value.join();" } else { "" },
         );
@@ -568,8 +568,15 @@ fn indirect_spawn_checks_arguments_as_well_as_the_callable() {
             usize::from(spawned),
             "{source}: {errors:?}"
         );
+        assert_eq!(
+            errors.iter().filter(|e| e.code == ErrorCode::E1707).count(),
+            usize::from(spawned),
+            "{source}: {errors:?}"
+        );
         assert!(
-            errors.iter().all(|e| e.code == ErrorCode::E2402),
+            errors
+                .iter()
+                .all(|e| matches!(e.code, ErrorCode::E2402 | ErrorCode::E1707)),
             "{source}: {errors:?}"
         );
 

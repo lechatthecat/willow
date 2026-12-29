@@ -1690,6 +1690,11 @@ fn higher_order_summary_work_scales_linearly() {
         s
     }
     let work = |source: &str| {
+        use crate::semantic::array_method_effects::returns::order::{
+            CALLBACK_DEPENDENCY_WORK, CALLBACK_REPLAY_WORK,
+        };
+        CALLBACK_DEPENDENCY_WORK.set(0);
+        CALLBACK_REPLAY_WORK.set(0);
         crate::semantic::param_effects::JUDGE_WORK.with(|w| w.set(0));
         crate::semantic::param_effects::JUDGE_STATE.with(|w| w.set(0));
         crate::semantic::param_effects::JUDGE_STAGE_WORK.with(|w| w.set(0));
@@ -1701,7 +1706,11 @@ fn higher_order_summary_work_scales_linearly() {
         let stage_work = crate::semantic::param_effects::JUDGE_STAGE_WORK.with(|w| w.get());
         let stage_state = crate::semantic::param_effects::JUDGE_STAGE_STATE.with(|w| w.get());
         let state = crate::semantic::param_effects::JUDGE_STATE.with(|w| w.get()) + stage_state;
-        println!("higher-order-owner-stages work={stage_work} entries={stage_state}");
+        println!(
+            "higher-order-owner-stages work={stage_work} entries={stage_state} dependencies={} replay={}",
+            CALLBACK_DEPENDENCY_WORK.get(),
+            CALLBACK_REPLAY_WORK.get()
+        );
         assert!(
             state <= source.len(),
             "retained entries {state} exceed source bytes {}",
@@ -1712,7 +1721,10 @@ fn higher_order_summary_work_scales_linearly() {
             source.len()
         );
         (
-            crate::semantic::param_effects::JUDGE_WORK.with(|w| w.get()) + stage_work,
+            crate::semantic::param_effects::JUDGE_WORK.with(|w| w.get())
+                + stage_work
+                + CALLBACK_DEPENDENCY_WORK.get()
+                + CALLBACK_REPLAY_WORK.get(),
             errors,
         )
     };
@@ -1754,6 +1766,10 @@ fn higher_order_summary_work_scales_linearly() {
 }
 
 fn captured_return_scaling(n: usize) {
+    use crate::semantic::array_method_effects::returns::order::{
+        CALLBACK_DEPENDENCY_WORK, CALLBACK_WATCH_STATE, CALLBACK_WATCH_WORK,
+        CLOSED_INPUT_DELIVERIES, CLOSED_INPUT_FACTS, CLOSED_INPUT_STATE,
+    };
     use crate::semantic::param_effects::{
         JUDGE_CACHE_STATE, JUDGE_STAGE_STATE, JUDGE_STAGE_WORK, JUDGE_WORK,
     };
@@ -1795,6 +1811,13 @@ fn captured_return_scaling(n: usize) {
     JUDGE_STAGE_WORK.with(|c| c.set(0));
     JUDGE_STAGE_STATE.with(|c| c.set(0));
     JUDGE_CACHE_STATE.with(|c| c.set(0));
+    crate::semantic::array_method_effects::storage::WORK.set(Default::default());
+    CLOSED_INPUT_FACTS.set(0);
+    CLOSED_INPUT_DELIVERIES.set(0);
+    CLOSED_INPUT_STATE.set(0);
+    CALLBACK_DEPENDENCY_WORK.set(0);
+    CALLBACK_WATCH_WORK.set(0);
+    CALLBACK_WATCH_STATE.set(0);
     let errors: Vec<_> = super::super::check::check_source(&source)
         .into_iter()
         .filter(|d| d.severity == Severity::Error)
@@ -1808,6 +1831,54 @@ fn captured_return_scaling(n: usize) {
     let stage_work = JUDGE_STAGE_WORK.with(|c| c.get());
     let state = JUDGE_STAGE_STATE.with(|c| c.get());
     let cache_state = JUDGE_CACHE_STATE.get();
+    let storage = crate::semantic::array_method_effects::storage::WORK.get();
+    let input_facts = CLOSED_INPUT_FACTS.get();
+    let input_deliveries = CLOSED_INPUT_DELIVERIES.get();
+    let input_state = CLOSED_INPUT_STATE.get();
+    println!(
+        "capture storage {storage:?}; closed inputs facts={input_facts} deliveries={input_deliveries} state={input_state}; dependency work={} watch={} watcher state={}",
+        CALLBACK_DEPENDENCY_WORK.get(),
+        CALLBACK_WATCH_WORK.get(),
+        CALLBACK_WATCH_STATE.get()
+    );
+    // Repeated references to a named declaration must not multiply facts by
+    // the number of callers. The written argument lists already cost N².
+    assert!(
+        input_facts <= 32 * n * n + 256,
+        "n={n}: facts={input_facts}"
+    );
+    assert!(
+        input_deliveries <= 32 * n * n + 256,
+        "n={n}: deliveries={input_deliveries}"
+    );
+    assert!(
+        input_state <= 64 * n * n + 256,
+        "n={n}: input state={input_state}"
+    );
+    assert!(
+        storage.peak <= 64 * n * n + 256,
+        "n={n}: storage={storage:?}"
+    );
+    assert!(
+        storage.links <= 256 * n * n + 1024,
+        "n={n}: storage links={}",
+        storage.links
+    );
+    assert!(
+        storage.attempts <= 256 * n * n + 1024,
+        "n={n}: storage attempts={}",
+        storage.attempts
+    );
+    assert!(
+        CALLBACK_DEPENDENCY_WORK.get() <= 64 * n * n + 4096,
+        "n={n}: callback dependency work={}",
+        CALLBACK_DEPENDENCY_WORK.get()
+    );
+    assert!(
+        CALLBACK_WATCH_STATE.get() <= 32 * n * n + 1024,
+        "n={n}: retained callback watcher state={}",
+        CALLBACK_WATCH_STATE.get()
+    );
     println!(
         "production-capcompose n={n} body_work={body_work} stage_work={stage_work} stage_entries={state} cache_entries={cache_state} source_bytes={}",
         source.len()
@@ -1823,6 +1894,25 @@ fn captured_return_scaling(n: usize) {
         state + cache_state <= 64 * n * n + 256,
         "n={n}: stage_entries={state} cache_entries={cache_state}"
     );
+    if n == 8 {
+        use crate::semantic::array_method_effects::returns::order::CALLBACK_REUSE_DISABLED;
+        let prior = CALLBACK_REUSE_DISABLED.replace(true);
+        let reference: Vec<_> = super::super::check::check_source(&source)
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        CALLBACK_REUSE_DISABLED.set(prior);
+        assert_eq!(
+            errors
+                .iter()
+                .map(|d| (&d.code, &d.message))
+                .collect::<Vec<_>>(),
+            reference
+                .iter()
+                .map(|d| (&d.code, &d.message))
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]
@@ -1840,6 +1930,102 @@ fn higher_order_return_capture_scaling_128() {
 #[test]
 fn higher_order_return_capture_scaling_512() {
     captured_return_scaling(512);
+}
+
+#[test]
+fn shared_pure_return_plans_match_original_effect_and_capture_checks() {
+    use crate::semantic::array_method_effects::returns::order::CALLBACK_REUSE_DISABLED;
+    use crate::semantic::array_method_effects::returns::order::pure_returns::DISABLED;
+    struct Restore(bool, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DISABLED.set(self.0);
+            CALLBACK_REUSE_DISABLED.set(self.1);
+        }
+    }
+    let check = |source: &str, disabled| {
+        let _restore = Restore(
+            DISABLED.replace(disabled),
+            CALLBACK_REUSE_DISABLED.replace(false),
+        );
+        let mut errors: Vec<_> = super::super::check::check_source(source)
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| format!("{:?}:{}", d.code, d.message))
+            .collect();
+        errors.sort();
+        CALLBACK_REUSE_DISABLED.set(true);
+        let mut reference: Vec<_> = super::super::check::check_source(source)
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| format!("{:?}:{}", d.code, d.message))
+            .collect();
+        reference.sort();
+        assert_eq!(errors, reference, "callback dependency reuse: {source}");
+        errors
+    };
+    for bad in [false, true] {
+        for arguments in [
+            "pure, other",
+            "other, pure",
+            "first, other",
+            "first, captured",
+        ] {
+            for (before, after) in [
+                ("", ""),
+                ("let mut scratch=0; scratch=1;", "scratch=2;"),
+                ("if k < 0 { panic(\"before\"); }", ""),
+                ("", "if k < 0 { panic(\"after\"); }"),
+                ("defer { let recovered = recover(); }", ""),
+            ] {
+                let other = if bad { "loud" } else { "pure" };
+                let captured = if bad {
+                    "|x:i64| { println(k); x+k }"
+                } else {
+                    "|x:i64| x+k"
+                };
+                let source = format!(
+                    "fn pure(x:i64)->i64{{x+1}} fn loud(x:i64)->i64{{println(x);x}} \
+                     fn choose(a:fn(i64)->i64,b:fn(i64)->i64,k:i64)->fn(i64)->i64{{if k==0{{return a;}}return b;}} \
+                     @effects(no_io) fn checked(k:i64)->i64{{let mut answer=0;{{let first=pure;let other={other};let captured={captured};{before}let a=choose({arguments},k);let b=choose({arguments},k+1);{after}answer=a(1)+b(2);}}answer}} \
+                     fn main(){{println(checked(1));}}"
+                );
+                let actual = check(&source, false);
+                assert_eq!(actual, check(&source, true), "{source}");
+                if bad {
+                    assert!(
+                        actual.iter().any(|s| s.contains("E2610")),
+                        "{source}: {actual:?}"
+                    );
+                } else {
+                    assert!(actual.is_empty(), "{source}: {actual:?}");
+                }
+            }
+        }
+    }
+    for (arguments, bad) in [("b,b", false), ("a,b", true), ("b,a", true), ("b,c", false)] {
+        for (before, after) in [
+            ("", ""),
+            ("b[0]=2;", "b[0]=3;"),
+            ("if k<0 {panic(\"before\");}", ""),
+            ("", "if k<0 {panic(\"after\");}"),
+            ("defer {let recovered=recover();}", ""),
+        ] {
+            let source = format!(
+                "fn choose(a:Array<i64>,b:Array<i64>,k:i64)->Array<i64>{{if k==0{{return a;}}return b;}} fn checked(a:Array<i64>,k:i64){{let b=[0];let c=[1];{before}let x=choose({arguments},k);let y=choose(b,b,k+1);{after}x[0]=1;y[0]=4;}}"
+            );
+            let actual = check(&source, false);
+            assert_eq!(actual, check(&source, true), "{source}");
+            if bad {
+                assert!(
+                    actual.iter().any(|s| s.contains("E0301")),
+                    "{source}: {actual:?}"
+                );
+            } else {
+                assert!(actual.is_empty(), "{source}: {actual:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -2553,17 +2739,7 @@ fn relative_io_contract_delegated_values_and_recursion() {
             "import std::collections::Array; @effects(no_io_except_callbacks) pub fn apply({params})->i64{{{body}}} fn main(){{}}"
         );
         let errors = contract_errors(&source);
-        if body == "return f(g);" {
-            // Passing a read-only callback to an opaque callback has a separate
-            // ownership obligation. Its effect remains parameter-relative.
-            assert!(!errors.is_empty());
-            assert!(
-                errors.iter().all(|d| d.code == ErrorCode::E2408),
-                "{errors:?}"
-            );
-        } else {
-            assert_eq!(errors.is_empty(), valid, "{source}: {errors:?}");
-        }
+        assert_eq!(errors.is_empty(), valid, "{source}: {errors:?}");
     }
 }
 

@@ -274,6 +274,9 @@ impl TypeChecker {
                 .collect();
             match queries.interface_dispatch_targets(*unit, inputs) {
                 Ok(results) => {
+                    let instances = crate::semantic::interface_instances::InterfaceInstances::new(
+                        &self.symbols,
+                    );
                     for (id, targets) in results {
                         if let Some((effects, _)) = &self.effect_queries
                             && effects.retains_regions()
@@ -283,6 +286,9 @@ impl TypeChecker {
                             methods.issued.entry((*unit, id)).or_default().targets =
                                 Some(targets.len());
                             methods.joins.insert((*unit, id), targets.clone());
+                            if instances.interface(id).is_some() {
+                                methods.instantiated.insert((*unit, id));
+                            }
                             methods.readers.entry((*unit, id)).or_default();
                             for &target in &targets {
                                 methods.issued.entry((*unit, target)).or_default().readers += 1;

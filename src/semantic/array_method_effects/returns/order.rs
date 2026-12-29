@@ -12,6 +12,7 @@ use super::*;
 use storage::{Boundary, ControlStream};
 pub(crate) mod getters;
 mod inputs;
+pub(crate) mod pure_returns;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum WriteWitness {
@@ -85,6 +86,17 @@ pub(crate) struct Closure {
 
 #[cfg(test)]
 thread_local! { pub(crate) static FORWARD_BINDINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+thread_local! { pub(crate) static CALLBACK_DEPENDENCY_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+thread_local! { pub(crate) static CALLBACK_WATCH_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CALLBACK_WATCH_STATE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CALLBACK_REUSE_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static CALLBACK_REPLAY_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone)]
 enum NormalResult {
@@ -1094,9 +1106,14 @@ struct CallableFlow {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static CONSERVATIVE_CALLABLE_DEMAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WITHOUT_FORMAL_PORTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CALLABLE_FLOW_FACTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CALLABLE_FLOW_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CALLABLE_FLOW_STATE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CLOSED_INPUT_FACTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CLOSED_INPUT_DELIVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CLOSED_INPUT_STATE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

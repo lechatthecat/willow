@@ -8,6 +8,7 @@ use willow_compiler::{
     CompilerOptions, CompilerSession,
     ai::{QueryRequest, QuerySession, Snapshot},
     diagnostics::HumanEmitter,
+    semantic::effects::RuntimeEffects,
 };
 
 fn snapshot(source: &str, label: &str) -> Snapshot {
@@ -231,7 +232,11 @@ fn closure_effects_missing_candidates_remain_unknown() {
         "apply",
     );
     assert_eq!(result["status"], "unknown", "{result}");
-    assert_eq!(result["bounds"]["runtime"], 127);
+    assert_eq!(
+        result["bounds"]["runtime"],
+        RuntimeEffects::ALL.bits(),
+        "{result}"
+    );
 }
 
 #[test]
@@ -251,26 +256,24 @@ fn closure_effects_imported_heap_and_dijkstra_route() {
         CompilerSession::new(main.to_str().unwrap(), "", &CompilerOptions::debug(), None)
             .analysis_with_emitter(&mut HumanEmitter)
             .unwrap();
+    // Every importer of `heap` can store its own comparator in the exported
+    // field, so waiting is unknown, as an `@effects(no_block)` contract reports.
+    let assert_unknown = |result: &serde_json::Value| {
+        assert_bounded_status(result);
+        for (index, effect) in [(1, 2), (2, 4)] {
+            assert_eq!(result["effects"][index]["effect"], effect, "{result}");
+            assert_eq!(result["effects"][index]["state"], "unknown", "{result}");
+        }
+    };
     for name in ["Heap::before", "Dijkstra::route"] {
-        let result = effects(snapshot.clone(), name);
-        assert_bounded_status(&result);
-        assert_eq!(
-            result["bounds"]["runtime"].as_u64().unwrap() & 6,
-            0,
-            "{name}: {result}"
-        );
+        assert_unknown(&effects(snapshot.clone(), name));
     }
     let mut direct = willow_compiler::ai::direct::DirectSession::new(snapshot).unwrap();
     for selector in ["heap::Heap::before", "net::Dijkstra::route"] {
         let result = direct
             .query("effects", selector, &Default::default(), true)
             .unwrap();
-        assert_bounded_status(&result);
-        assert_eq!(
-            result["bounds"]["runtime"].as_u64().unwrap() & 6,
-            0,
-            "{result}"
-        );
+        assert_unknown(&result);
     }
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -362,7 +365,11 @@ fn closure_effects_opaque_value_does_not_disappear_beside_known_candidate() {
     let source = "fn apply(f: fn(f64, f64) -> f64) -> f64 { return f(1.0, 2.0); } fn main() { apply(pow); apply(|a: f64, b: f64| a + b); }";
     let result = effects(snapshot(source, "opaque"), "apply");
     assert_eq!(result["status"], "unknown", "{result}");
-    assert_eq!(result["bounds"]["runtime"], 127);
+    assert_eq!(
+        result["bounds"]["runtime"],
+        RuntimeEffects::ALL.bits(),
+        "{result}"
+    );
 }
 
 #[test]
@@ -408,7 +415,11 @@ fn closure_effects_unresolved_virtual_call_is_not_hidden_by_known_lambda() {
     let source = "interface Run { fn run(self) -> i64; } fn apply(f: fn() -> i64, r: Run) -> i64 { return f() + r.run(); } fn main() { let k = 1; let f = || k; f(); }";
     let result = effects(snapshot(source, "unresolved-virtual"), "apply");
     assert_eq!(result["status"], "unknown", "{result}");
-    assert_eq!(result["bounds"]["runtime"], 127);
+    assert_eq!(
+        result["bounds"]["runtime"],
+        RuntimeEffects::ALL.bits(),
+        "{result}"
+    );
 }
 
 fn evidence_operation(result: &serde_json::Value, effect: u64) -> String {
@@ -438,7 +449,8 @@ fn closure_effects_cite_indirect_site_not_caller_lambda_body() {
         );
         assert_eq!(evidence_operation(&result, 2), "indirect-call", "{name}");
         let state = &result["effects"][1];
-        assert_eq!(state["state"], "unknown", "{name}: {result}");
+        assert_eq!(state["state"], "may", "{name}: {result}");
+        assert_eq!(state["evidence_kind"], "conservative-bound", "{result}");
         assert!(state["witness"].is_null());
         assert!(
             state["unknown_reasons"]
@@ -471,12 +483,12 @@ fn closure_effects_direct_callee_keeps_evidence_beside_foreign_lambda() {
     assert_eq!(evidence_operation(&apply, 2), "BlockingCell.get", "{apply}");
     assert_eq!(apply["effects"][1]["state"], "may", "{apply}");
     assert!(apply["effects"][1]["witness"]["location"].is_object());
-    assert!(
-        !apply["effects"][1]["unknown_reasons"]
-            .as_array()
-            .unwrap()
-            .is_empty()
+    // The wait in `read` is proven, and every other callee is resolved.
+    assert_eq!(
+        apply["effects"][1]["evidence_kind"], "compiler-proven",
+        "{apply}"
     );
+    assert_eq!(apply["status"], "ok", "{apply}");
     // A lambda nested in the queried generic body is its own code; the value
     // it forwards to is still caller-supplied.
     let own = effects(snapshot, "own");

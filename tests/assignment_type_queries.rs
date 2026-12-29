@@ -28,7 +28,7 @@ fn snapshot(source: &str, label: &str) -> Snapshot {
 #[test]
 fn assignment_types_cover_operators_places_and_snapshot_roundtrip() {
     let mut source = String::from(
-        "class Counter { pub n: i64; pub init(self) { self.n = 8; } pub fn bump(self) {\n",
+        "class Counter { pub n: i64; pub init(self) { self.n = 8; } pub fn bump(&mut self) {\n",
     );
     let mut cases = Vec::new();
     let mut add = |source: &mut String, marked: &str, ty: &str| {

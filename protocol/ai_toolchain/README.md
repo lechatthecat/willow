@@ -191,7 +191,9 @@ each caller actually passes. `bounds.judged` holds it as three bit masks:
 `proven` bits are `may` with `evidence_kind: "compiler-proven"`, `bound` bits
 are `may` with `evidence_kind: "conservative-bound"` (no witness reaches the
 bit, but a function value the compiler could not narrow might reach it), and
-`unknown` bits are `unknown`. A bit in none of the masks is `none`.
+`unknown` bits are `unknown`. A bit in none of the masks is `none`. When no bit
+is `unknown`, every callee is resolved and `proven` bits carry no
+`unknown_reasons`.
 Reasons include `indirect-call`, `unresolved-callee`, `incomplete-flow`,
 `missing-body`, `external-interop`, `missing-witness` and `missing-source`.
 One representative location per reason category is retained; null means no

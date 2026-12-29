@@ -1220,14 +1220,31 @@ fn queue_profile(
             );
         }
         QueueProfile::Injection => {
-            // A spawn from a worker that owns its local queue is published to
-            // that queue's spawned inbox, not to the global injector.
-            assert_eq!(metrics.local_pushes, total as u64);
-            assert_eq!(metrics.global_pushes, 0);
+            // Every owner spawn enters the bounded local lane. Overflow
+            // exports old entries; admission can refill another local lane.
+            assert!(metrics.local_pushes >= total as u64);
+            assert!(metrics.global_pushes <= metrics.local_pushes);
+            assert!(metrics.global_pop_hits <= metrics.global_pushes);
+            if workers == 1 {
+                // No stealing/refills race this publisher, so its overflow
+                // batches and original local publications are deterministic.
+                let capacity = SPAWN_LANE_CAPACITY;
+                let batch = capacity / 2;
+                let exported = per_worker.saturating_sub(capacity).div_ceil(batch) * batch;
+                assert_eq!(metrics.local_pushes, total as u64);
+                assert_eq!(metrics.global_pushes, exported as u64);
+                assert_eq!(metrics.global_pop_hits, exported as u64);
+            }
         }
         QueueProfile::SpawnSteal | QueueProfile::InboxSteal => {
             assert_eq!(metrics.local_pushes, total as u64);
-            assert_eq!(metrics.steal_successes, total as u64);
+            // A thief takes a batch, then consumes its remaining entries
+            // locally. Identity checks above cover every token exactly once.
+            assert!((1..=total as u64).contains(&metrics.steal_successes));
+            assert_eq!(
+                metrics.local_pop_hits + metrics.steal_successes,
+                total as u64
+            );
             assert_eq!(metrics.victim_locks, 0);
             assert_eq!(metrics.global_pushes, 0);
         }

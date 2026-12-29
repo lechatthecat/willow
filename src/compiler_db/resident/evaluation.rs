@@ -338,7 +338,13 @@ impl RetainedFrontend {
             targets,
             consumers,
             initializers,
-        } = self.evaluate_edit(unit, &mut edit, &providers, imported.as_ref().map(|t| &t.0))?;
+        } = self.evaluate_edit(
+            unit,
+            &mut edit,
+            &providers,
+            imported.as_ref().map(|t| &t.0),
+            &field_patch.readers,
+        )?;
         self.work.bodies = region.body_checks;
         self.work.regions = 1;
         let span = indexed.span(id).context("diagnostic owner")?;
@@ -1504,6 +1510,25 @@ impl RetainedFrontend {
             .collect()
     }
 
+    fn concrete_region_item(item: &Item) -> bool {
+        match item {
+            Item::Function(f) => {
+                f.type_params.is_empty() && f.rust_bridge.is_none() && f.constant.is_none()
+            }
+            Item::Interface(i) => {
+                i.type_params.is_empty()
+                    && i.methods.len() == 1
+                    && i.methods[0].default_body.is_some()
+            }
+            Item::Class(c) => {
+                c.type_params.is_empty()
+                    && (c.constructors.len() + c.methods.len() == 1
+                        || (c.fields.len() == 1 && c.fields[0].is_static()))
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn evaluate_tree(
         &self,
         unit: UnitId,
@@ -1513,13 +1538,7 @@ impl RetainedFrontend {
         imported: &InstanceSignatures,
     ) -> Result<BodyRegion> {
         anyhow::ensure!(
-            program
-                .items
-                .iter()
-                .all(|item| matches!(item, Item::Function(f)
-                if f.type_params.is_empty() && f.rust_bridge.is_none() && f.constant.is_none())
-                || matches!(item, Item::Interface(i) if i.type_params.is_empty() && i.methods.len()==1 && i.methods[0].default_body.is_some())
-                || matches!(item, Item::Class(c) if c.type_params.is_empty() && (c.constructors.len()+c.methods.len()==1 || (c.fields.len()==1 && c.fields[0].is_static())))) ,
+            program.items.iter().all(Self::concrete_region_item),
             "body region requires concrete function declarations"
         );
         let environment = self
@@ -1600,6 +1619,9 @@ impl RetainedFrontend {
         }
         self.arrays.anchor(&self.sources, &program);
         let mut checker = environment.body_region(Rc::clone(&effects), unit);
+        // Frozen declaration environments can originate in the source pass.
+        // Concrete readers must use this revision's expanded evidence.
+        checker.use_array_evidence(self.frontend.db.field_writes.arrays());
         checker.generics.inferred_storage = self.sources[&unit]
             .templates
             .as_ref()
@@ -1652,6 +1674,11 @@ impl RetainedFrontend {
         self.attempted
             .set((count + bodies.typechecks(), regions + 1));
         issued?;
+        if checker.has_unanswered_dispatch() {
+            return Err(eligibility::unavailable(
+                "function value entered a dispatch outside the region",
+            ));
+        }
         let finish = |checker, program, diagnostics| BodyRegion {
             diagnostic_slot: None,
             diagnostics,

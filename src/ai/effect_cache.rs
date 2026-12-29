@@ -260,30 +260,37 @@ pub(crate) fn save(path: &Path, prepared: Prepared) -> Result<Option<String>> {
 struct Record {
     // Keep one payload per function. A high-degree callee must be usable as a
     // boundary input without decoding its body-sized outgoing edge inventory.
-    boundary: Option<Box<Function>>,
+    boundary: Option<Box<Target>>,
     payload: summary_store::Packed,
 }
 impl Record {
     fn new(shard: Shard) -> Result<Self> {
         let payload = summary_store::Packed::encode(&shard)?;
-        let boundary = if payload.expanded_len() > 4096 {
-            let mut function = shard.function;
-            function.callees = Vec::new();
-            function.unresolved = Vec::new();
-            Some(Box::new(function))
-        } else {
-            None
-        };
+        let boundary =
+            (payload.expanded_len() > 4096).then(|| Box::new(Target::new(shard.function)));
         Ok(Self { boundary, payload })
     }
-    fn target(&self) -> Result<Function> {
-        if let Some(function) = &self.boundary {
-            return Ok((**function).clone());
+    fn target(&self) -> Result<Target> {
+        if let Some(target) = &self.boundary {
+            return Ok((**target).clone());
         }
-        let mut function = self.payload.decode::<Shard>()?.function;
+        Ok(Target::new(self.payload.decode::<Shard>()?.function))
+    }
+}
+
+/// A record as its callers see it, without its outgoing calls.
+#[derive(Clone)]
+struct Target {
+    function: Function,
+    /// Every call the record itself makes is resolved.
+    resolved: bool,
+}
+impl Target {
+    fn new(mut function: Function) -> Self {
+        let resolved = function.unresolved.is_empty();
         function.callees = Vec::new();
         function.unresolved = Vec::new();
-        Ok(function)
+        Self { function, resolved }
     }
 }
 

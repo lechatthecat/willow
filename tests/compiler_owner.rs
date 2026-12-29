@@ -469,8 +469,8 @@ fn owner_effects_inventory_follows_first_demands_across_reordering() {
         if calls.is_empty() {
             check_selected_effects(&project, "main", 1);
         } else {
-            compare_effects(&project, "main", 4, 1);
-            compare_effects(&project, "f", 3, 1);
+            compare_effects(&project, "main", 4, 0);
+            compare_effects(&project, "f", 3, 0);
         }
     }
 }
@@ -484,8 +484,8 @@ fn owner_effects_inventory_relocates_specialized_flow_targets() {
         );
         fs::write(project.0.join("main.wi"), source).unwrap();
         project.check("main.wi");
-        compare_effects(&project, "f", 3, 1);
-        compare_effects(&project, "main", 4, 1);
+        compare_effects(&project, "f", 3, 0);
+        compare_effects(&project, "main", 4, 0);
     }
 }
 
@@ -505,12 +505,7 @@ fn owner_effects_inventory_uses_projected_lexical_witnesses() {
         .unwrap();
         project.check("main.wi");
         let lexical = body.starts_with("let");
-        compare_effects(
-            &project,
-            "main",
-            if lexical { 4 } else { 2 },
-            i32::from(lexical),
-        );
+        compare_effects(&project, "main", if lexical { 4 } else { 2 }, 0);
     }
 }
 
@@ -1696,8 +1691,10 @@ fn compare_revision(project: &Project, args: &[&str]) -> Output {
     assert_eq!(
         actual.status.code(),
         expected.status.code(),
-        "{args:?} {}",
-        stderr(&actual)
+        "{args:?} {}\nretained: {}\ncold: {}",
+        stderr(&actual),
+        String::from_utf8_lossy(&actual.stdout),
+        String::from_utf8_lossy(&expected.stdout)
     );
     assert_eq!(
         diagnostic_text(&actual),

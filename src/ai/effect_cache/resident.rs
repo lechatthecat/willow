@@ -466,7 +466,7 @@ impl Domain {
                         .functions
                         .get(id)
                         .and_then(|&slot| records.shards[slot].as_ref())
-                        .and_then(|r| r.target().ok())
+                        .and_then(|r| r.target().ok().map(|t| t.function))
                         .is_some_and(|f| !f.synthetic)
                 });
             }
@@ -644,11 +644,24 @@ impl Domain {
             if shard.boundary.is_none() {
                 read.set(read.get() + shard.payload.len());
             }
-            let target = shard.target().ok()?;
+            let Target {
+                function: mut target,
+                resolved,
+            } = shard.target().ok()?;
             // The projection deliberately omits outgoing boundary edges.
             // A synthetic terminal here is already resolved by the owner.
             if target.synthetic {
                 fixed.borrow_mut().insert(key.to_owned());
+            }
+            // A later edit of one implementation changes what a union reaches
+            // without republishing its callers. The caller keeps the edge; the
+            // query closes it over the implementations it then selects.
+            if resolved
+                && (target.synthetic_kind == crate::qualified_name::SyntheticKind::Dispatch
+                    || self.joins.contains(key))
+            {
+                target.runtime_effects = 0;
+                target.unknown = false;
             }
             Some(target)
         };

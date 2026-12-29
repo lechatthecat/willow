@@ -326,6 +326,9 @@ pub struct TypeChecker {
     effect_graph_only: Option<crate::semantic::call_graph::CallGraph>,
     /// Shared parameterized-effect judgment of the current effect region.
     param_judgment: Option<crate::semantic::param_effects::Judgment>,
+    /// A single-body check passed a function value into a dispatch whose
+    /// candidates it did not capture.
+    unanswered_dispatch: bool,
     /// Whether the checked unit is the entry program, fixed by an abstract
     /// template checker that has no effect owner of its own.
     closed_world: Option<bool>,
@@ -335,9 +338,7 @@ pub struct TypeChecker {
     /// Lock-held call sites judged with their arguments: `None` when the
     /// call cannot wait, otherwise the certainty that it may.
     judged_locks: HashMap<Span, Option<crate::semantic::param_effects::Certainty>>,
-    scalar_lock_waits: HashMap<Span, String>,
-    scalar_lock_locations: HashMap<Span, Span>,
-    scalar_lock_advice: HashMap<Span, String>,
+    scalar_lock_waits: HashMap<Span, crate::compiler_db::effects::waiting::ArgumentWait>,
 }
 
 /// Internal callable identity for a non-generic interface default body. The

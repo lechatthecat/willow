@@ -465,7 +465,7 @@ fn generic_diagnostics_declared_spelling_matrix() {
             "class Heap<T> { pub value: T; pub fn bad(self) { self.Hep(); } pub fn Heap(self) {} } fn main() { let a = new Heap<i64>(1); }",
             "E0350",
             "no method `Hep` on class `Heap<T>`",
-            "similar name: `Heap`",
+            "did you mean `Heap`?",
             1,
         ),
         (

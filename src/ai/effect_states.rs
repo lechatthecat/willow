@@ -10,7 +10,9 @@ use std::collections::VecDeque;
 
 pub const SCHEMA: &str = "willow.effects.v4";
 const COUNT: usize = RuntimeEffects::BIT_COUNT as usize;
+const INDIRECT_CALL: usize = 0;
 const MISSING_WITNESS: usize = 5;
+const EXTERNAL_ESCAPE: usize = 7;
 const REASONS: [UnknownReasonCode; 12] = [
     UnknownReasonCode::IndirectCall,
     UnknownReasonCode::UnresolvedCallee,
@@ -286,6 +288,8 @@ pub(super) struct Analysis {
     /// The compiler's closed parameterized summary per function, when the
     /// contract judgment produced one. It decides `Judged::BITS` for output.
     judged: Vec<Option<Judged>>,
+    /// The bits outside `Judged::BITS` that a closed summary can still reach.
+    closed_bounds: Vec<u16>,
     /// The reason an open-world judged bit cites when no local reason does.
     judged_unknown: UnknownReason,
     pub edge_visits: usize,
@@ -306,6 +310,7 @@ impl Analysis {
                 .iter()
                 .map(|f| snapshot.semantic.judged.get(&f.id).copied())
                 .collect(),
+            closed_bounds: Vec::new(),
             judged_unknown: UnknownReason {
                 code: UnknownReasonCode::UnresolvedCallee,
                 callee: None,
@@ -476,16 +481,8 @@ impl Analysis {
             }
         }
         result.seed_terminal_unknowns(snapshot, &index);
-        let mut queue = VecDeque::new();
-        for (i, facts) in result.facts.iter().enumerate() {
-            for (bit, fact) in facts.iter().enumerate() {
-                for slot in 0..=REASONS.len() {
-                    if fact.get(slot).is_some() {
-                        queue.push_back((i, bit, slot));
-                    }
-                }
-            }
-        }
+        let mut closed_bounds = result.closed_seeds(snapshot, &index);
+        let queue = result.seed_queue();
         result.propagate(snapshot, &index, queue);
         let mut missing = VecDeque::new();
         // A capability-only cycle can have no local source at all. Retain its
@@ -498,13 +495,84 @@ impl Analysis {
                 {
                     result.reason(i, 1 << bit, MISSING_WITNESS, None);
                     missing.push_back((i, bit, MISSING_WITNESS + 1));
+                    closed_bounds[i] |= (1 << bit) & !Judged::BITS;
                 }
             }
         }
         // Resume the same monotone propagation for previously unexplained
         // bounds, including a cycle beside an independently witnessed path.
         result.propagate(snapshot, &index, missing);
+        result.closed_bounds = Self::close_bounds(closed_bounds, &index);
         result
+    }
+
+    fn seed_queue(&self) -> VecDeque<(usize, usize, usize)> {
+        let mut queue = VecDeque::new();
+        for (i, facts) in self.facts.iter().enumerate() {
+            for (bit, fact) in facts.iter().enumerate() {
+                for slot in 0..=REASONS.len() {
+                    if fact.get(slot).is_some() {
+                        queue.push_back((i, bit, slot));
+                    }
+                }
+            }
+        }
+        queue
+    }
+    /// The judged summary covers `Judged::BITS` only. For the other bits, a
+    /// function with a closed summary passes known workspace values, so the
+    /// candidates of each indirect call bound it. The call's external escape
+    /// describes callers outside the workspace, not this one.
+    fn closed_seeds(&self, snapshot: &Snapshot, index: &graph::Index<'_>) -> Vec<u16> {
+        let unnamed_indirect = |f: &Function| {
+            let semantic = &snapshot.semantic;
+            semantic.unresolved_calls.get(&f.id).is_some_and(|sites| {
+                sites
+                    .iter()
+                    .any(|site| matches!(site.operation, super::operation::Operation::IndirectCall))
+            }) || semantic.effect_calls.get(&f.id).is_some_and(|sites| {
+                sites.iter().any(|site| {
+                    site.indirect.is_some() && !index.by_id.contains_key(site.target.as_str())
+                })
+            })
+        };
+        snapshot
+            .functions
+            .iter()
+            .zip(&self.facts)
+            .map(|(f, facts)| {
+                let indirect = unnamed_indirect(f);
+                (0..COUNT)
+                    .filter(|bit| Judged::BITS & (1 << bit) == 0)
+                    .filter(|&bit| {
+                        let fact = &facts[bit];
+                        fact.witness.is_some()
+                            || fact.reasons.iter().enumerate().any(|(reason, id)| {
+                                id.is_some()
+                                    && match reason {
+                                        INDIRECT_CALL => indirect,
+                                        EXTERNAL_ESCAPE => false,
+                                        _ => true,
+                                    }
+                            })
+                    })
+                    .fold(0, |bits, bit| bits | (1 << bit))
+            })
+            .collect()
+    }
+    /// Union every callee's seed into its callers. Each function is queued
+    /// again only when it gains a bit, at most twice.
+    fn close_bounds(mut bounds: Vec<u16>, index: &graph::Index<'_>) -> Vec<u16> {
+        let mut queue: VecDeque<_> = (0..bounds.len()).filter(|&i| bounds[i] != 0).collect();
+        while let Some(i) = queue.pop_front() {
+            for &caller in &index.callers[i] {
+                if bounds[i] & !bounds[caller] != 0 {
+                    bounds[caller] |= bounds[i];
+                    queue.push_back(caller);
+                }
+            }
+        }
+        bounds
     }
     /// Seed external-interop reasons for Rust bridges and return the effects
     /// each bridged function declares absent.
@@ -807,8 +875,21 @@ impl Analysis {
                     // The judged summary is the one every consumer reads: it
                     // replaces the monomorphic bound for the bits it decides.
                     let (state, evidence_kind) = match judged.certainty(mask) {
-                        Some(Certainty::Proven) => (State::May, EvidenceKind::CompilerProven),
+                        Some(Certainty::Proven) => {
+                            // Reasons describe the monomorphic body. They do
+                            // not apply once the summary resolved every value
+                            // this function's callees receive.
+                            if judged.is_closed() {
+                                reasons.clear();
+                            }
+                            (State::May, EvidenceKind::CompilerProven)
+                        }
                         Some(Certainty::Bound) => (State::May, EvidenceKind::ConservativeBound),
+                        // A unit cannot see the implementations later modules
+                        // add. The program can, and evidence wins.
+                        Some(Certainty::Unknown) if fact.witness.is_some() => {
+                            (State::May, EvidenceKind::CompilerProven)
+                        }
                         Some(Certainty::Unknown) => (State::Unknown, EvidenceKind::Unknown),
                         None => {
                             reasons.clear();
@@ -820,7 +901,7 @@ impl Analysis {
                             (State::None, kind)
                         }
                     };
-                    if state == State::Unknown && reasons.is_empty() {
+                    if judged.certainty(mask) == Some(Certainty::Unknown) && reasons.is_empty() {
                         reasons.push(reason(&self.judged_unknown));
                     }
                     return EffectState {
@@ -833,6 +914,19 @@ impl Analysis {
                             .filter(|_| state == State::May)
                             .map(|i| witness(&self.witnesses[i])),
                         unknown_reasons: reasons,
+                    };
+                }
+                // An unjudged bit no resolved callee can reach is absent too.
+                if self.judged[function].is_some_and(Judged::is_closed)
+                    && self.closed_bounds[function] & mask == 0
+                {
+                    return EffectState {
+                        effect: mask,
+                        state: State::None,
+                        evidence_kind: EvidenceKind::CompilerProven,
+                        assumption: None,
+                        witness: None,
+                        unknown_reasons: Vec::new(),
                     };
                 }
                 EffectState {

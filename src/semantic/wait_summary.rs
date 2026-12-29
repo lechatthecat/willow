@@ -4,6 +4,7 @@
 //! each term once, regardless of how often a guard or argument refers to it.
 
 use crate::semantic::ids::{FunctionId, TypeId};
+use crate::semantic::param_effects::Certainty;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) mod capture;
@@ -58,6 +59,8 @@ pub(crate) struct LockSite {
     pub(crate) span: crate::diagnostics::Span,
     pub(crate) node: usize,
     pub(crate) independently_safe: bool,
+    /// Callees whose current evidence supports the independent proof.
+    pub(crate) independent_targets: Vec<FunctionId>,
     pub(crate) advice_domains: Vec<Vec<(Scalar, String)>>,
 }
 
@@ -519,7 +522,7 @@ pub(crate) struct Summary {
     pub(crate) entry: usize,
     pub(crate) parameters: usize,
     pub(crate) locations: Vec<Option<crate::diagnostics::Span>>,
-    pub(crate) operations: HashMap<usize, (String, bool)>,
+    pub(crate) operations: HashMap<usize, String>,
 }
 
 impl Summary {
@@ -637,8 +640,41 @@ struct Context {
     values_state: ValueState,
     returned: Scalar,
     states: Vec<Option<State>>,
-    witnesses: Vec<(FunctionId, usize)>,
-    witness_users: Vec<Vec<(usize, usize)>>,
+    witnesses: Vec<Witness>,
+    witness_users: Vec<Vec<WitnessUser>>,
+}
+
+/// The waiting control a verdict cites. `union` marks a path that selects
+/// one of several possible callees, which bounds the wait without proving it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Witness {
+    owner: FunctionId,
+    node: usize,
+    union: bool,
+}
+
+/// A control depending on another one, through a union of callees or not.
+#[derive(Clone, Copy)]
+struct WitnessUser {
+    context: usize,
+    node: usize,
+    union: bool,
+}
+
+impl Witness {
+    fn through(self, union: bool) -> Self {
+        Self {
+            union: self.union || union,
+            ..self
+        }
+    }
+}
+
+pub(crate) struct WaitCause<'a> {
+    pub(crate) owner: FunctionId,
+    pub(crate) location: Option<crate::diagnostics::Span>,
+    pub(crate) operation: Option<&'a str>,
+    pub(crate) certainty: Certainty,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -655,7 +691,8 @@ enum ValueWork {
 
 enum Work {
     Enter(usize, usize),
-    Finish(usize, usize, Vec<(usize, usize)>),
+    /// Context, control, dependencies, and whether they are a callee union.
+    Finish(usize, usize, Vec<(usize, usize)>, bool),
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -764,7 +801,11 @@ impl<'a> Evaluator<'a> {
             states: vec![None; summary.controls.len()],
             witness_users: vec![Vec::new(); summary.controls.len()],
             witnesses: (0..summary.controls.len())
-                .map(|node| (owner, node))
+                .map(|node| Witness {
+                    owner,
+                    node,
+                    union: false,
+                })
                 .collect(),
         });
         self.cache.insert(key, context);
@@ -897,57 +938,30 @@ impl<'a> Evaluator<'a> {
         self.may_wait_at(owner, arguments, summary.entry)
     }
 
-    pub(crate) fn waiting_owner_at(
+    /// The operation or unresolved call a waiting control reaches.
+    pub(crate) fn waiting_at(
         &mut self,
         owner: FunctionId,
         arguments: Vec<Scalar>,
         node: usize,
-    ) -> Option<FunctionId> {
+    ) -> Option<WaitCause<'_>> {
         if !self.may_wait_at(owner, arguments.clone(), node) {
             return None;
         }
         let context = self.context(owner, arguments)?;
-        self.contexts[context]
-            .witnesses
-            .get(node)
-            .map(|witness| witness.0)
-    }
-
-    pub(crate) fn waiting_location_at(
-        &mut self,
-        owner: FunctionId,
-        arguments: Vec<Scalar>,
-        node: usize,
-    ) -> Option<crate::diagnostics::Span> {
-        if !self.may_wait_at(owner, arguments.clone(), node) {
-            return None;
-        }
-        let context = self.context(owner, arguments)?;
-        let &(source, source_node) = self.contexts[context].witnesses.get(node)?;
-        self.summaries
-            .get(&source)?
-            .locations
-            .get(source_node)
-            .copied()
-            .flatten()
-    }
-
-    pub(crate) fn waiting_operation_at(
-        &mut self,
-        owner: FunctionId,
-        arguments: Vec<Scalar>,
-        node: usize,
-    ) -> Option<&str> {
-        if !self.may_wait_at(owner, arguments.clone(), node) {
-            return None;
-        }
-        let context = self.context(owner, arguments)?;
-        let &(source, source_node) = self.contexts[context].witnesses.get(node)?;
-        self.summaries
-            .get(&source)?
-            .operations
-            .get(&source_node)
-            .map(|(name, _)| name.as_str())
+        let &witness = self.contexts[context].witnesses.get(node)?;
+        let summary = self.summaries.get(&witness.owner)?;
+        let operation = summary.operations.get(&witness.node);
+        Some(WaitCause {
+            owner: witness.owner,
+            location: summary.locations.get(witness.node).copied().flatten(),
+            operation: operation.map(String::as_str),
+            certainty: match operation {
+                Some(_) if witness.union => Certainty::Bound,
+                Some(_) => Certainty::Proven,
+                None => Certainty::Unknown,
+            },
+        })
     }
 
     pub(crate) fn nonwaiting_argument(
@@ -1063,7 +1077,7 @@ impl<'a> Evaluator<'a> {
         let mut work = vec![Work::Enter(context, node)];
         while let Some(task) = work.pop() {
             match task {
-                Work::Finish(context, node, dependencies) => {
+                Work::Finish(context, node, dependencies, union) => {
                     // Prefer an observed waiting operation to a conservative
                     // recursive back edge, without changing the waiting verdict.
                     let waiting: Vec<_> = dependencies
@@ -1071,15 +1085,23 @@ impl<'a> Evaluator<'a> {
                         .filter(|&(source, source_node)| self.result(source, source_node))
                         .collect();
                     for &(source, source_node) in &waiting {
-                        self.contexts[source].witness_users[source_node].push((context, node));
+                        self.contexts[source].witness_users[source_node].push(WitnessUser {
+                            context,
+                            node,
+                            union,
+                        });
                     }
-                    if let Some(&(source, source_node)) =
-                        waiting.iter().max_by_key(|&&(source, source_node)| {
-                            self.witness_priority(self.contexts[source].witnesses[source_node])
+                    // The last maximum wins, so visiting in reverse execution
+                    // order reports the first executed of equal witnesses.
+                    if let Some(witness) = waiting
+                        .iter()
+                        .rev()
+                        .map(|&(source, source_node)| {
+                            self.contexts[source].witnesses[source_node].through(union)
                         })
+                        .max_by_key(|&witness| self.witness_priority(witness))
                     {
-                        self.contexts[context].witnesses[node] =
-                            self.contexts[source].witnesses[source_node];
+                        self.contexts[context].witnesses[node] = witness;
                         self.propagate_wait_witness(context, node);
                     }
                     self.contexts[context].states[node] =
@@ -1097,6 +1119,9 @@ impl<'a> Evaluator<'a> {
                     let owner = self.contexts[context].owner;
                     let control = &self.summaries[&owner].controls[node];
                     let mut dependencies = Vec::new();
+                    // A dispatched call can select each of its targets; an
+                    // unnarrowed function value only bounds what it runs.
+                    let value_call = matches!(control, Control::Call { .. });
                     match control {
                         Control::Safe | Control::Return(_) => {}
                         Control::Wait => {
@@ -1167,7 +1192,8 @@ impl<'a> Evaluator<'a> {
                             }
                         }
                     }
-                    work.push(Work::Finish(context, node, dependencies.clone()));
+                    let union = value_call && dependencies.len() > 1;
+                    work.push(Work::Finish(context, node, dependencies.clone(), union));
                     work.extend(
                         dependencies
                             .into_iter()
@@ -1182,28 +1208,26 @@ impl<'a> Evaluator<'a> {
 
     // A recursive dependency may finish before its waiting leaf is visited.
     // Improve that diagnostic through the evaluated dependency graph when the
-    // concrete witness arrives. A blocking operation outranks suspension,
-    // matching the coarse effect diagnostics. Each control improves at most
-    // twice, so propagation is linear in evaluated controls and edges.
-    fn witness_priority(&self, (owner, node): (FunctionId, usize)) -> u8 {
-        self.summaries[&owner]
+    // concrete witness arrives. A proven path outranks a union of callees.
+    // Each control improves at most twice, so propagation is linear in
+    // evaluated controls and edges.
+    fn witness_priority(&self, witness: Witness) -> u8 {
+        self.summaries[&witness.owner]
             .operations
-            .get(&node)
-            .map_or(0, |(_, blocks)| if *blocks { 2 } else { 1 })
+            .get(&witness.node)
+            .map_or(0, |_| 1 + u8::from(!witness.union))
     }
 
     fn propagate_wait_witness(&mut self, context: usize, node: usize) {
-        let witness = self.contexts[context].witnesses[node];
-        if self.witness_priority(witness) == 0 {
-            return;
-        }
         let mut work = vec![(context, node)];
         while let Some((source, source_node)) = work.pop() {
-            for (target, target_node) in self.contexts[source].witness_users[source_node].clone() {
-                let previous = self.contexts[target].witnesses[target_node];
+            let witness = self.contexts[source].witnesses[source_node];
+            for user in self.contexts[source].witness_users[source_node].clone() {
+                let witness = witness.through(user.union);
+                let previous = self.contexts[user.context].witnesses[user.node];
                 if self.witness_priority(previous) < self.witness_priority(witness) {
-                    self.contexts[target].witnesses[target_node] = witness;
-                    work.push((target, target_node));
+                    self.contexts[user.context].witnesses[user.node] = witness;
+                    work.push((user.context, user.node));
                 }
             }
         }
@@ -1231,9 +1255,7 @@ mod tests {
                 let leaf = FunctionId::free_from_source_name("wait_leaf");
                 let mut summary = Summary::new(0);
                 let wait = summary.control(Control::Wait);
-                summary
-                    .operations
-                    .insert(wait, ("Channel.recv".into(), false));
+                summary.operations.insert(wait, "Channel.recv".into());
                 summary.entry = wait;
                 let mut summaries = HashMap::from([(leaf, summary)]);
                 for (i, &owner) in owners.iter().enumerate() {
@@ -1259,7 +1281,9 @@ mod tests {
                     assert!(evaluator.may_wait(owner, vec![]));
                     let entry = summaries[&owner].entry;
                     assert_eq!(
-                        evaluator.waiting_operation_at(owner, vec![], entry),
+                        evaluator
+                            .waiting_at(owner, vec![], entry)
+                            .and_then(|cause| cause.operation),
                         Some("Channel.recv")
                     );
                 }

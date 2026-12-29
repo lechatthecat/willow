@@ -767,7 +767,7 @@ mod tests {
             scalar_parse_case("+1", kind, Some(1));
             scalar_parse_case("0001", kind, Some(1));
         }
-        for kind in [-1, 1, 65, 128, 512, 520] {
+        for kind in [-1, 1, 65, 129, 512, 520] {
             scalar_parse_case("1", kind, None);
             assert!(willow_scalar_to_string(1, kind).is_null());
         }

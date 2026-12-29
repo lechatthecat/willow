@@ -682,7 +682,7 @@ impl<'a> ColdUnitSolve<'a> {
                 queries
                     .recomputed
                     .set(queries.recomputed.get() + solution.recomputed);
-                let facts = solution.facts.clone();
+                let facts = solution.published();
                 solutions.insert(unit, Arc::new(solution));
                 facts
             }
@@ -698,7 +698,7 @@ impl<'a> ColdUnitSolve<'a> {
                 }
                 let mut solution = problem.solve_incremental(lock_graph, None);
                 delta::suppress_stackless_helper_seeds(&mut solution, helpers.keys().copied());
-                solution.facts
+                solution.published()
             }
         }
     }

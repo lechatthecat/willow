@@ -655,6 +655,9 @@ impl TypeChecker {
             self.effect_index.clone(),
             std::sync::Arc::clone(&self.nonpreemptible_methods),
         );
+        // The parent may select source or revised concrete evidence while
+        // retaining the same declaration environment.
+        body.array_evidence = std::rc::Rc::clone(&self.array_evidence);
         // Carried nominal aliases are declaration metadata too. Share their
         // normalization identities without copying them for every body.
         body.generics.nominal_aliases = std::rc::Rc::clone(&self.generics.nominal_aliases);

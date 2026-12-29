@@ -152,6 +152,7 @@ enum Alias<'a> {
 /// `self`, never a method named `init`.
 const SUPER_CONSTRUCTOR: &str = "super.init";
 
+mod receiver_ownership;
 pub(crate) mod returns;
 pub(crate) mod storage;
 

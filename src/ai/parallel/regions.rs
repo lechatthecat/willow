@@ -314,14 +314,12 @@ pub(super) fn reasons(
     {
         work.region_access_visits += 1;
         if !matches!(root, Root::Unknown)
-            && let Some(origin) = left_objects.get(root)
+            && let Some(origin) = left_objects.get(root).or_else(|| left_shared.get(root))
         {
             let mut reason = Reason::new("ownership.loan", Certainty::Policy, at.clone());
             reason.origin = Some(origin.clone());
-            reason.detail = Some(
-                "A parent access overlaps an exclusive non-Sync object loan before its join."
-                    .into(),
-            );
+            reason.detail =
+                Some("A parent access overlaps a live task loan before its join.".into());
             reasons.push(reason);
         }
     }

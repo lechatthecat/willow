@@ -139,13 +139,13 @@ fn static_task_sharing_rejects_access_paths() {
         "fn main() { let callback = || { G::data.push(2); }; callback(); }",
         "fn invoke(f: fn()) { f(); } fn helper() { G::data.push(2); } fn main() { invoke(helper); }",
         "class Helper { pub static fn run() { G::data.push(2); } } fn main() { Helper::run(); }",
-        "class Helper { pub fn run(self) { G::data.push(2); } } fn main() { new Helper().run(); }",
+        "class Helper { pub fn run(&mut self) { G::data.push(2); } } fn main() { new Helper().run(); }",
         "class Helper { pub init(self) { G::data.push(2); } } fn main() { let h = new Helper(); }",
-        "interface Run { fn run(self); } class Helper implements Run { pub fn run(self) { G::data.push(2); } } fn invoke(h: Run) { h.run(); } fn main() { invoke(new Helper()); }",
-        "interface Run { fn run(self) { G::data.push(2); } } class Helper implements Run {} fn main() { new Helper().run(); }",
+        "interface Run { fn run(&mut self); } class Helper implements Run { pub fn run(&mut self) { G::data.push(2); } } fn invoke(h: &mut Run) { h.run(); } fn main() { let mut h: Run = new Helper(); invoke(&mut h); }",
+        "interface Run { fn run(&mut self) { G::data.push(2); } } class Helper implements Run {} fn main() { new Helper().run(); }",
         "fn helper<T>(v: T) { G::data.push(2); } fn main() { helper(1); }",
         "fn main() { defer { G::data.push(2); } }",
-        "open class Base { pub open fn run(self) {} } class Helper extends Base { pub override fn run(self) { G::data.push(2); } } fn invoke(h: Base) { h.run(); } fn main() { invoke(new Helper()); }",
+        "open class Base { pub open fn run(&mut self) {} } class Helper extends Base { pub override fn run(&mut self) { G::data.push(2); } } fn invoke(h: &mut Base) { h.run(); } fn main() { let mut h: Base = new Helper(); invoke(&mut h); }",
     ] {
         rejected(&[("main.wi", &format!("{ARRAY} {body}"))]);
     }
@@ -161,7 +161,7 @@ fn static_task_sharing_rejects_storage_shapes() {
         "import std::collections::Array; class Box<T> { pub value: T; } class G { pub static data: Box<Array<i64>> = new Box([1]); } fn main() { println(G::data.value.len()); }",
         "import std::collections::Array; open class Base { pub static data: Array<i64> = [1]; } class Child extends Base {} fn main() { println(Child::data.len()); }",
         "import std::collections::Array; class G { pub static data: Option<Array<i64>> = Option::Some([1]); } fn main() { match G::data { Option::Some(a) => { a.push(2); } Option::None => {} } }",
-        "class Counter { pub n: i64; } class G { pub static data: FrozenArray<Counter> = [new Counter(0)].freeze(); } fn mutate(c: Counter) { c.n = 1; } fn main() { println(G::data.len()); }",
+        "class Counter { pub n: i64; } class G { pub static data: FrozenArray<Counter> = [new Counter(0)].freeze(); } fn mutate(c: &mut Counter) { c.n = 1; } fn main() { println(G::data.len()); }",
     ] {
         rejected(&[("main.wi", source)]);
     }
@@ -235,7 +235,7 @@ fn static_task_sharing_cache_rechecks_reachability_and_field_mutability() {
     fs::write(
         fixture.0.join("main.wi"),
         format!(
-            "{immutable} fn mutate(c: C) {{ c.n = 1; }} fn main() {{ (spawn helper()).join(); }}"
+            "{immutable} fn mutate(c: &mut C) {{ c.n = 1; }} fn main() {{ (spawn helper()).join(); }}"
         ),
     )
     .unwrap();
@@ -243,7 +243,7 @@ fn static_task_sharing_cache_rechecks_reachability_and_field_mutability() {
     assert!(!ok && sharing_errors(&result) > 0, "{result:?}");
     fs::write(
         fixture.0.join("main.wi"),
-        format!("{immutable} fn mutate(c: C) {{ c.n = 1; }} fn main() {{}} "),
+        format!("{immutable} fn mutate(c: &mut C) {{ c.n = 1; }} fn main() {{}} "),
     )
     .unwrap();
     assert!(fixture.check().0);
@@ -252,7 +252,7 @@ fn static_task_sharing_cache_rechecks_reachability_and_field_mutability() {
     fs::write(
         fixture.0.join("main.wi"),
         format!(
-            "{immutable} fn mutate(c: C) {{ c.n = 1; }} fn main() {{ (spawn helper()).join(); }}"
+            "{immutable} fn mutate(c: &mut C) {{ c.n = 1; }} fn main() {{ (spawn helper()).join(); }}"
         ),
     )
     .unwrap();
@@ -275,17 +275,17 @@ fn static_task_sharing_generic_statics_and_imported_dispatch() {
     rejected(&[
         (
             "dep.wi",
-            "module dep; import std::collections::Array; pub class G { pub static data: Array<i64> = [1]; } pub interface Run { fn run(self); } pub fn invoke(r: Run) { r.run(); }",
+            "module dep; import std::collections::Array; pub class G { pub static data: Array<i64> = [1]; } pub interface Run { fn run(&mut self); } pub fn invoke(r: &mut Run) { r.run(); }",
         ),
         (
             "main.wi",
-            "import dep; class R implements dep::Run { pub fn run(self) { dep::G::data.push(2); } } fn main() { dep::invoke(new R()); }",
+            "import dep; class R implements dep::Run { pub fn run(&mut self) { dep::G::data.push(2); } } fn main() { let mut r: dep::Run = new R(); dep::invoke(&mut r); }",
         ),
     ]);
     rejected(&[
         (
             "dep.wi",
-            "module dep; import std::collections::Array; class G { pub static data: Array<i64> = [1]; } pub interface Run { fn run(self) { G::data.push(2); } }",
+            "module dep; import std::collections::Array; class G { pub static data: Array<i64> = [1]; } pub interface Run { fn run(&mut self) { G::data.push(2); } }",
         ),
         (
             "main.wi",
@@ -316,7 +316,7 @@ fn static_task_sharing_nested_lambda_cache_tracks_marker_dependencies() {
     assert!(fixture.check().0);
     fs::write(
         fixture.0.join("main.wi"),
-        format!("{prefix} fn mutate(c: C) {{ c.n = 2; }} {body}"),
+        format!("{prefix} fn mutate(c: &mut C) {{ c.n = 2; }} {body}"),
     )
     .unwrap();
     let (ok, result) = fixture.check();
@@ -332,7 +332,7 @@ fn static_task_sharing_imported_helper_rechecks_global_field_writes() {
     assert!(fixture.check().0);
     fs::write(
         fixture.0.join("main.wi"),
-        format!("{entry} fn mutate(c: dep::C) {{ c.n = 2; }}"),
+        format!("{entry} fn mutate(c: &mut dep::C) {{ c.n = 2; }}"),
     )
     .unwrap();
     let (ok, result) = fixture.check();

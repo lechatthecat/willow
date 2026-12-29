@@ -468,7 +468,7 @@ impl RetainedFrontend {
             targets,
             consumers,
             initializers,
-        } = self.evaluate_edit(unit, &mut edit, &providers, None)?;
+        } = self.evaluate_edit(unit, &mut edit, &providers, None, &proof.fields.readers)?;
         proof
             .demands
             .stage(self, unit, &roots, region.effects.take_demands([unit])?);

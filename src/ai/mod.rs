@@ -545,7 +545,7 @@ fn capture_compiler_effects(
         };
         let witnesses = (0..RuntimeEffects::BIT_COUNT).filter_map(|bit| {
             let effect = RuntimeEffects::from_bit(bit);
-            if !summary.contains(effect) { return None; }
+            if effect.is_empty() || !summary.contains(effect) { return None; }
             let witness = match summary.witness(effect) {
                 Some(EffectWitness::Lock(w)) => {
                     let mut witness = Witness::new(Kind::Wait);
@@ -713,6 +713,7 @@ pub(crate) struct FlowOrigins {
     // A value is resolved under the imports of its creator. Preserve even
     // negative resolutions, which are opaque candidates in the full graph.
     values: HashMap<CallKey, Option<CallKey>>,
+    interfaces: interfaces::Implementations,
 }
 pub(crate) fn resident_snapshot(
     frontend: &crate::Frontend,
@@ -953,14 +954,45 @@ fn snapshot_with_boundary(
         };
         calls.attach(&mut nodes, &mut edges);
     }
-    let interface_routing = interfaces::route(
+    let interfaces = || {
         captured
             .iter()
-            .map(|(&unit, capture)| (unit, &capture.interfaces)),
-        &nodes,
-        &resolve,
-        &mut edges,
-    );
+            .map(|(&unit, capture)| (unit, &capture.interfaces))
+    };
+    let interface_routing =
+        if let (Some(scope), Some(function), Some(union)) = (scoped, retained, retained_id) {
+            let accepted = interfaces::Accepted {
+                function,
+                union,
+                declared: &|(unit, id)| {
+                    captured
+                        .get(unit)
+                        .is_some_and(|capture| capture.declarations.contains_key(id))
+                },
+            };
+            interfaces::route(
+                interfaces(),
+                &scope.domain.flows.interfaces,
+                &mut nodes,
+                &resolve,
+                &mut edges,
+                Some(&accepted),
+            )?
+        } else {
+            let implementations = interfaces::Implementations::new(interfaces(), &nodes, &resolve);
+            let routing = interfaces::route(
+                interfaces(),
+                &implementations,
+                &mut nodes,
+                &resolve,
+                &mut edges,
+                None,
+            )?;
+            if let Some(origins) = flow_origins {
+                origins.borrow_mut().interfaces = implementations;
+            }
+            routing
+        };
     // A dependency checker cannot see subclasses declared by its consumers.
     // Complete virtual dispatch from all checked declarations. Group identical
     // receiver/method queries and share each union, avoiding Q * D new edges.
@@ -1136,42 +1168,8 @@ fn snapshot_with_boundary(
     } else {
         HashMap::new()
     };
-    if let Some(origins) = flow_origins
-        && !merged.is_empty()
-    {
-        let mut roots = HashMap::new();
-        for (unit, capture) in &captured {
-            for (&id, name) in &capture.lambda_names {
-                let raw = node_id(&paths[unit], name);
-                if merged.get(&raw).is_some_and(|key| key != &raw) {
-                    roots.insert(raw, capture.lambda_owners[&id]);
-                }
-            }
-        }
-        if !roots.is_empty() {
-            let mut out = origins.borrow_mut();
-            for (id, targets) in instance_ids.iter().zip(&instance_callees) {
-                if id.starts_with("$indirect-arity:")
-                    && id.contains(":flow:")
-                    && targets.iter().any(|t| roots.contains_key(t))
-                {
-                    out.lexical.insert(
-                        id.clone(),
-                        targets
-                            .iter()
-                            .map(|t| {
-                                (
-                                    merged.get(t).unwrap_or(t).clone(),
-                                    roots.get(t).copied(),
-                                    t.clone(),
-                                )
-                            })
-                            .collect(),
-                    );
-                }
-            }
-        }
-    }
+    // Generic flow buckets are keyed by projected target identities. Their
+    // relocation follows those targets directly, without raw instance IDs.
     if let Some(output) = retained_instances {
         output.borrow_mut().extend(
             instance_ids
@@ -2280,36 +2278,72 @@ fn attach_dispatch_targets(
     }
 }
 
+/// Point every routed call site at the union of its receiver's instantiation.
+/// The site's edge to the interface node is replaced, not joined: that node
+/// also reaches the implementations of other instantiations, and a retained
+/// query loads only what the rerouted caller still calls. Linear in the
+/// routed sites and the call sites of their callers.
 fn attach_interface_calls(
     semantic: &mut SemanticFacts,
-    calls: Vec<(String, String, Span)>,
+    calls: Vec<interfaces::RoutedCall>,
     paths: &HashMap<UnitId, String>,
     spawn_sites: &HashMap<Span, Span>,
 ) {
-    for (caller, target, span) in calls {
-        if let Some(path) = paths.get(&crate::module::ModuleId(span.file_id.0)) {
-            semantic
-                .effect_calls
-                .entry(caller)
-                .or_default()
-                .push(semantic::EffectCall {
-                    indirect: None,
-                    fallback: Vec::new(),
-                    target,
-                    location: Location {
-                        display: None,
-                        path: path.clone(),
-                        start: span.start,
-                        end: span.end,
-                    },
-                    task_site: spawn_sites.get(&span).map(|keyword| Location {
-                        display: None,
-                        path: path.clone(),
-                        start: keyword.start,
-                        end: span.end,
-                    }),
-                });
+    let mut routed =
+        HashMap::<String, HashMap<(String, &str, usize, usize), (String, Span)>>::new();
+    for call in calls {
+        if let Some(path) = paths.get(&crate::module::ModuleId(call.span.file_id.0)) {
+            routed.entry(call.caller).or_default().insert(
+                (call.method, path, call.span.start, call.span.end),
+                (call.target, call.span),
+            );
         }
+    }
+    for (caller, calls) in routed {
+        let sites = semantic.effect_calls.entry(caller).or_default();
+        let mut present = std::collections::HashSet::new();
+        for site in sites.iter_mut() {
+            let location = &site.location;
+            let key = (
+                std::mem::take(&mut site.target),
+                location.path.as_str(),
+                location.start,
+                location.end,
+            );
+            site.target = match calls.get(&key) {
+                Some((target, span)) => {
+                    present.insert(*span);
+                    target.clone()
+                }
+                None => key.0,
+            };
+        }
+        let mut missing: Vec<_> = calls
+            .into_iter()
+            .filter(|(_, (_, span))| !present.contains(span))
+            .collect();
+        missing.sort_unstable();
+        sites.extend(
+            missing
+                .into_iter()
+                .map(|((_, path, start, end), (target, span))| {
+                    let location = |start| Location {
+                        display: None,
+                        path: path.to_owned(),
+                        start,
+                        end,
+                    };
+                    semantic::EffectCall {
+                        indirect: None,
+                        fallback: Vec::new(),
+                        target,
+                        location: location(start),
+                        task_site: spawn_sites
+                            .get(&span)
+                            .map(|keyword| location(keyword.start)),
+                    }
+                }),
+        );
     }
 }
 

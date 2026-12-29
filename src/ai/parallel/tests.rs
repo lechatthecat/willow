@@ -1112,6 +1112,47 @@ fn extended_scoped_capture_and_output_scale_with_statements() {
 }
 
 #[test]
+fn shared_task_loans_exclude_parent_access_but_allow_shared_children() {
+    use super::regions::{Footprint as Regions, Root};
+    let at = crate::ai::Location {
+        path: "test.wi".into(),
+        start: 0,
+        end: 1,
+        display: None,
+    };
+    for same_owner in [false, true] {
+        for projection in [0, 1, 2, 3] {
+            for access in [0, 1, 2] {
+                let mut left = Regions::default();
+                let mut right = Regions::default();
+                left.shared_loans
+                    .insert(Root::Fresh("a".into()), at.clone());
+                let owner = Root::Fresh(if same_owner { "a" } else { "b" }.into());
+                let root = match projection {
+                    0 => owner,
+                    1 => owner.field("value"),
+                    2 => owner.index(Some(0)),
+                    _ => owner.index(None),
+                };
+                let accesses = match access {
+                    0 => &mut right.evaluation_reads,
+                    1 => &mut right.evaluation_writes,
+                    _ => &mut right.shared_loans,
+                };
+                accesses.insert(root, at.clone());
+                let reasons =
+                    regions::reasons(&left, &right, &Default::default(), &mut Work::default());
+                assert_eq!(
+                    reasons.iter().any(|reason| reason.code == "ownership.loan"),
+                    same_owner && access != 2,
+                    "owner={same_owner} projection={projection} access={access}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn extended_index_overlap_is_symmetric_and_wildcards_overlap() {
     use super::regions::{Footprint as Regions, Root};
     let at = crate::ai::Location {

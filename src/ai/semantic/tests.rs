@@ -522,8 +522,8 @@ fn dispatch_effects_workspace_union_scales_with_sites_and_implementations() {
         let mut session = QuerySession::new(snapshot).unwrap();
         let value = session.query(QueryRequest::Effects { revision, function });
         // `api` is checked before the modules that implement `Worker`, so the
-        // contract judgment bounds the dispatch conservatively; effects
-        // reports the same judgment as `check`.
+        // contract judgment leaves the dispatch open; effects reports the
+        // same judgment as `check`.
         let judged = u64::from(crate::semantic::param_effects::Judged::BITS);
         assert!(
             value["result"]["effects"]
@@ -531,7 +531,9 @@ fn dispatch_effects_workspace_union_scales_with_sites_and_implementations() {
                 .unwrap()
                 .iter()
                 .all(|e| if e["effect"].as_u64().unwrap() & judged != 0 {
-                    e["state"] == "may" && e["evidence_kind"] == "conservative-bound"
+                    e["state"] == "unknown"
+                        && e["evidence_kind"] == "unknown"
+                        && e["unknown_reasons"][0]["code"] == "unresolved-callee"
                 } else {
                     e["state"] == "none"
                 }),

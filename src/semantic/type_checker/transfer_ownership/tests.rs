@@ -1,7 +1,7 @@
 use super::*;
 use crate::{lexer::Lexer, parser::Parser};
 
-fn check(body: &str, extra: &str) -> Vec<Diagnostic> {
+pub(super) fn check(body: &str, extra: &str) -> Vec<Diagnostic> {
     let source = format!(
         "import std::collections::Array; import std::collections::Map; class Box {{ pub n: i64; pub fn set(&mut self, n: i64) {{ self.n = n; }} }} {extra} fn main() {{ {body} }}"
     );

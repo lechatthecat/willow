@@ -2,12 +2,12 @@
 // willow parallel main --source example/parallel_proof_scopes.wi --all --explain
 // willow suggest parallel main --source example/parallel_proof_scopes.wi --all --include-unknown --explain
 class Label { pub code: i64; }
-fn normalize(label: &mut Label) { label.code = label.code & 255; }
+fn normalize(code: &mut i64) { code = code & 255; }
 fn main() {
     let mut left = new Label(513);
     let mut right = new Label(514);
-    normalize(&mut left);
-    normalize(&mut right);
+    normalize(&mut left.code);
+    normalize(&mut right.code);
     println(left.code);
     println(right.code);
 }

@@ -64,6 +64,11 @@ pub struct EffectSummary<W> {
     /// Keyed by effect bit index, never by the bit mask, so one entry is one
     /// effect. Only bits present in `effects` appear.
     witnesses: BTreeMap<u32, W>,
+    /// Effects a published contract summary establishes only as a bound over
+    /// function values it could not narrow. A consumer in another solve must
+    /// not read their witnesses as proof. The fixpoint itself never sets or
+    /// reads this, and stored summaries do not carry it.
+    bounded: RuntimeEffects,
 }
 
 impl<W: serde::Serialize> serde::Serialize for EffectSummary<W> {
@@ -82,7 +87,11 @@ impl<'de, W: serde::Deserialize<'de>> serde::Deserialize<'de> for EffectSummary<
         {
             return Err(serde::de::Error::custom("invalid effect witness bit"));
         }
-        Ok(Self { effects, witnesses })
+        Ok(Self {
+            effects,
+            witnesses,
+            bounded: RuntimeEffects::NONE,
+        })
     }
 }
 pub(crate) fn stored_effect_bits(bits: u16) -> anyhow::Result<RuntimeEffects> {
@@ -119,6 +128,7 @@ impl<W> Default for EffectSummary<W> {
         Self {
             effects: RuntimeEffects::NONE,
             witnesses: BTreeMap::new(),
+            bounded: RuntimeEffects::NONE,
         }
     }
 }
@@ -133,6 +143,16 @@ impl<W: Clone + Ord> EffectSummary<W> {
 
     pub fn effects(&self) -> RuntimeEffects {
         self.effects
+    }
+
+    /// The published effects that are a bound rather than a proof.
+    pub(crate) fn bounded(&self) -> RuntimeEffects {
+        self.bounded
+    }
+
+    pub(crate) fn with_bounded(mut self, bounded: RuntimeEffects) -> Self {
+        self.bounded = bounded.intersection(self.effects);
+        self
     }
 
     /// True when every effect in `effects` is present.
@@ -161,6 +181,7 @@ impl<W: Clone + Ord> EffectSummary<W> {
 
     pub(crate) fn remove_effect(&mut self, effect: RuntimeEffects) {
         self.effects = self.effects.difference(effect);
+        self.bounded = self.bounded.difference(effect);
         self.witnesses
             .retain(|&bit, _| !effect.intersects(effect_bit(bit)));
     }
@@ -432,6 +453,7 @@ impl<W: Clone + Ord> EffectProblem<W> {
                 .into_iter()
                 .zip(summaries.into_iter().map(Arc::new))
                 .collect(),
+            equations: OrdMap::new(),
         }
     }
 
@@ -488,6 +510,7 @@ impl<W: Clone + Ord> EffectProblem<W> {
         let mut solution = previous.cloned().unwrap_or_else(|| EffectSolution {
             facts: EffectFacts {
                 summaries: OrdMap::new(),
+                equations: OrdMap::new(),
             },
             equations: OrdMap::new(),
             callers: OrdMap::new(),
@@ -630,6 +653,14 @@ impl<W: Clone> Clone for EffectSolution<W> {
 impl<W: Clone + Ord> EffectSolution<W> {
     pub(crate) fn equation(&self, id: FunctionId) -> Option<&EffectEquation<W>> {
         self.equations.get(&id).map(Arc::as_ref)
+    }
+    /// The solved facts together with the equations they came from, so a
+    /// consumer can read [`EffectFacts::own`]. Both maps are shared.
+    pub(crate) fn published(&self) -> EffectFacts<W> {
+        EffectFacts {
+            summaries: self.facts.summaries.clone(),
+            equations: self.equations.clone(),
+        }
     }
     pub(crate) fn prune_unreferenced_leaf(&mut self, id: FunctionId) -> bool {
         if self
@@ -1396,6 +1427,7 @@ impl<W: Clone + Ord> StoredEffectSolution<W> {
             Ok(EffectSummary {
                 effects: value,
                 witnesses: s.witnesses,
+                bounded: RuntimeEffects::NONE,
             })
         }
         let mut shared = BTreeMap::new();
@@ -1470,7 +1502,10 @@ impl<W: Clone + Ord> StoredEffectSolution<W> {
             witness_equations,
             affected: HashSet::new(),
             callers,
-            facts: EffectFacts { summaries: facts },
+            facts: EffectFacts {
+                summaries: facts,
+                equations: OrdMap::new(),
+            },
             equations,
             recomputed: 0,
             compared: 0,
@@ -1482,11 +1517,20 @@ impl<W: Clone + Ord> StoredEffectSolution<W> {
 #[derive(Debug, Clone)]
 pub struct EffectFacts<W> {
     summaries: OrdMap<FunctionId, Arc<EffectSummary<W>>>,
+    /// Set by [`EffectSolution::published`] only.
+    equations: OrdMap<FunctionId, Arc<EffectEquation<W>>>,
 }
 
 impl<W: Clone + Ord> EffectFacts<W> {
     pub fn get(&self, id: &FunctionId) -> Option<&EffectSummary<W>> {
         self.summaries.get(id).map(Arc::as_ref)
+    }
+
+    /// What `id` does by itself. A summary keeps one witness for each effect,
+    /// and a callee's smaller witness replaces the body's own; a consumer that
+    /// follows the call edges itself must start from this instead.
+    pub(crate) fn own(&self, id: &FunctionId) -> Option<&EffectSummary<W>> {
+        self.equations.get(id).map(|equation| &equation.seed)
     }
 
     /// Fail-closed lookup: an id with no summary is assumed to do `effects`.

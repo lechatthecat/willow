@@ -1082,19 +1082,22 @@ impl Accepted {
                     let index = &self.frontend.sources[&unit];
                     let file = domain.path(unit);
                     // Unchanged readers still carry coordinates relative to
-                    // their recorded origin. Additional newly instantiated
+                    // their recorded origin, in every unit: an earlier edit
+                    // may have moved them. Additional newly instantiated
                     // declarations are parsed at current file coordinates.
                     let multiple = program
                         .items
                         .iter()
                         .skip(1)
                         .any(|item| callable_span(item).start != origin);
-                    let (text, text_origin) = if span.file_id != unit.file_id()
-                        || multiple
-                        || (unit != changed && self.frontend.shifts.is_empty())
-                    {
+                    let current = index
+                        .span(id)
+                        .filter(|_| span.file_id == unit.file_id())
+                        .is_none_or(|current| current.start == origin);
+                    let (text, text_origin) = if current {
                         (index.source.as_str(), 0)
                     } else {
+                        anyhow::ensure!(!multiple, "projection spans two source revisions");
                         (index.text(id).context("projected source")?, origin)
                     };
                     let fingerprint = self

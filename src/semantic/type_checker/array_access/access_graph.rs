@@ -1543,6 +1543,7 @@ impl Access {
             && self.nodes.iter().any(|n| n.external);
         let build = |ordered: bool| {
             let mut graph = Storage::new(self.nodes.len() + usize::from(abstract_heap));
+            let mut named_sites = HashMap::new();
             if abstract_heap {
                 graph.abstract_root(abstract_root);
                 // Distinct external field slots can hold the same reference.
@@ -1557,7 +1558,27 @@ impl Access {
                     graph.copy(abstract_root, i);
                 }
                 if node.site || targets && node.target.is_some() {
-                    graph.site(i);
+                    // Only pristine named leaves share an identity. Captured
+                    // environments, allocations and values with provenance or
+                    // incoming producers retain their own site and metadata.
+                    let site = if targets
+                        && let Some(Callback::Named(name)) = node.target
+                        && !node.site
+                        && !node.produced
+                        && !node.external
+                        && !node.symbolic
+                        && node.origin.is_none()
+                        && node.publication_origin.is_none()
+                        && node.callable_loan.is_none()
+                        && !self.symbolic_invocations.contains(&i)
+                    {
+                        *named_sites
+                            .entry((name, node.repeated, node.closed_targets))
+                            .or_insert(i)
+                    } else {
+                        i
+                    };
+                    graph.seed(i, site);
                 }
                 for &to in &node.users {
                     graph.copy(i, to);
@@ -1670,13 +1691,13 @@ impl Access {
             self.nodes[id + n].users.push(to);
             self.nodes[id].users.push(to);
         }
-        // A value reached from both kinds of origin keeps the concrete one.
-        for abstract_origins in [false, true] {
+        // A value reached from both kinds of origin keeps the one checked here.
+        for caller_checked in [false, true] {
             for i in 0..n {
-                if self.nodes[i]
-                    .origin
-                    .is_some_and(|at| self.abstract_origins.contains(&at) == abstract_origins)
-                {
+                if self.nodes[i].origin.is_some_and(|at| {
+                    (self.abstract_origins.contains(&at) || self.callable_origins.contains(&at))
+                        == caller_checked
+                }) {
                     pending.push(i);
                 }
             }
@@ -1692,7 +1713,7 @@ impl Access {
                     }
                 }
             }
-            if self.abstract_origins.is_empty() {
+            if self.abstract_origins.is_empty() && self.callable_origins.is_empty() {
                 break;
             }
         }
@@ -1733,12 +1754,27 @@ impl Access {
         let mut diagnostics: Vec<(Span, Span, AccessReason)> = Vec::new();
         for (id, span, reason, point) in self.required {
             let publication = reason == AccessReason::Store && self.publication_contract;
+            // Abstract implementations have no executable storage summary, and
+            // a callable's captures belong to the caller that supplied it. Both
+            // are checked there; an explicit shared reference still cannot be
+            // published here. Skipping only the origin keeps other evidence
+            // for the same value.
+            let caller_checked = |at: &Span| match reason {
+                AccessReason::UnprovenCall => {
+                    self.abstract_origins.contains(at) || self.callable_origins.contains(at)
+                }
+                AccessReason::Store => {
+                    self.abstract_origins.contains(at) && !self.shared_parameters.contains(at)
+                }
+                _ => false,
+            };
             let witness = |v: usize| {
                 if publication {
                     self.nodes[v].publication_origin
                 } else {
                     self.nodes[v].origin
                 }
+                .filter(|at| !caller_checked(at))
             };
             let origin = witness(id).or_else(|| {
                 graph
@@ -1747,15 +1783,6 @@ impl Access {
                     .find_map(|at| graph.current_origin(id, at, witness, |v| witness(v + n)))
             });
             let Some(origin) = origin else { continue };
-            if self.abstract_origins.contains(&origin)
-                && (reason == AccessReason::UnprovenCall
-                    || reason == AccessReason::Store && !self.shared_parameters.contains(&origin))
-            {
-                // Abstract implementations have no executable storage summary.
-                // Instantiation checks their concrete publication contract; an
-                // explicit shared reference still cannot be published here.
-                continue;
-            }
             // Coalesce evidence for one call without moving the diagnostic
             // away from the argument that requires mutable access.
             let operation = self.argument_operations.get(&span).copied().unwrap_or(span);

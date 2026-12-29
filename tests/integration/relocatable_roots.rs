@@ -1142,8 +1142,10 @@ fn inline_shadow_roots_reserve_peak_depth_not_total_sites() {
 #[test]
 fn inline_poll_roots_share_resume_restoration_and_reserve_once() {
     for release in [false, true] {
+        let mut sizes = Vec::new();
         for roots in [1, 8, 64] {
             let mut previous = None;
+            let mut suspension_sizes = Vec::new();
             for suspensions in [1, 8, 64] {
                 let mut source = String::from("class Root { pub n: i64; } fn work() -> i64 {");
                 source.push_str(&"yield();".repeat(suspensions));
@@ -1199,9 +1201,28 @@ fn inline_poll_roots_share_resume_restoration_and_reserve_once() {
                 }
                 previous = Some((cold, pushes));
                 let bytes = compile_and_measure_text_bytes(&source, release);
-                assert!(bytes < 16384 + 2048 * (roots + suspensions) as u64);
+                suspension_sizes.push((suspensions, bytes));
                 eprintln!(
                     "inline-poll-root-scaling release={release} roots={roots} suspensions={suspensions} reserve_calls={cold} root_pushes={pushes} text_bytes={bytes}"
+                );
+            }
+            sizes.push((roots, suspension_sizes));
+        }
+        // Calibrate the two independent costs on this native ABI. The joint
+        // bound is additive: restoration duplicated at every suspension would
+        // instead grow with roots * suspensions. Small encoding/alignment
+        // changes may add at most 64 bytes per input item.
+        let base = sizes[0].1[0].1;
+        let root_cost = sizes[1].1[0].1.saturating_sub(base).div_ceil(7);
+        let suspension_cost = sizes[0].1[1].1.saturating_sub(base).div_ceil(7);
+        for (roots, samples) in &sizes {
+            for &(suspensions, bytes) in samples {
+                let bound = base
+                    + (roots - 1) as u64 * (root_cost + 64)
+                    + (suspensions - 1) as u64 * (suspension_cost + 64);
+                assert!(
+                    bytes <= bound,
+                    "release={release} roots={roots} suspensions={suspensions}: bytes={bytes} bound={bound}; native costs={root_cost}/{suspension_cost}"
                 );
             }
         }

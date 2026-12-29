@@ -104,6 +104,16 @@ impl EffectWitness {
         }
     }
 
+    /// Whether the witness names an operation, rather than a callee whose
+    /// behavior is unknown.
+    pub(crate) fn is_concrete(&self) -> bool {
+        match self {
+            Self::Lock(w) => !w.cause.is_conservative,
+            Self::ExplicitPanic { .. } | Self::Panic { .. } | Self::Allocation { .. } => true,
+            Self::External(_) | Self::Helper { .. } => false,
+        }
+    }
+
     pub(crate) fn lock(&self) -> Option<&LockEffectCause> {
         match self {
             Self::Lock(w) => Some(&w.cause),
@@ -341,6 +351,8 @@ pub(crate) struct MethodDeclarations {
     pub(crate) owners: HashMap<(UnitId, FunctionId), MethodOwner>,
     pub(crate) joins: HashMap<(UnitId, FunctionId), Vec<FunctionId>>,
     pub(crate) readers: HashMap<(UnitId, FunctionId), Vec<FunctionId>>,
+    /// Dispatch nodes of generic interfaces, which callers narrow.
+    pub(crate) instantiated: std::collections::HashSet<(UnitId, FunctionId)>,
     pub(crate) indexed: bool,
 }
 impl MethodDeclarations {
@@ -964,8 +976,7 @@ impl EffectQueries {
             let facts = solutions
                 .get(&unit)
                 .ok_or_else(|| anyhow::anyhow!("missing unit effect solution"))?
-                .facts
-                .clone();
+                .published();
             anyhow::ensure!(io.contains_key(&unit), "missing unit IO solution");
             anyhow::ensure!(
                 units
@@ -1122,7 +1133,7 @@ impl EffectQueries {
                 .remove(&unit)
                 .unwrap_or_default();
             if let Some(solution) = self.solutions.borrow().get(&unit) {
-                result.facts = solution.facts.clone();
+                result.facts = solution.published();
             }
             if let Some(tracking) = tracking.filter(|_| !reused || !relocated.is_empty()) {
                 let full = self.full_units.borrow_mut().remove(&unit)
@@ -1517,6 +1528,15 @@ impl EffectQueries {
 
     pub(crate) fn is_fragment(&self) -> bool {
         self.fallback.is_some()
+    }
+    /// The implementations `unit` unites in its dispatch node `method`.
+    pub(crate) fn dispatch_targets(
+        &self,
+        unit: UnitId,
+        method: FunctionId,
+    ) -> Option<Vec<FunctionId>> {
+        let known = self.methods.borrow().joins.get(&(unit, method)).cloned();
+        known.or_else(|| self.fallback.as_ref()?.dispatch_targets(unit, method))
     }
     pub(crate) fn observes_fields(&self) -> bool {
         self.retains_regions() || self.fallback.is_some()

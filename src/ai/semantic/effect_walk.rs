@@ -245,7 +245,7 @@ impl<'a> EffectWalk<'a> {
                     entry
                         .witness
                         .as_ref()
-                        .is_none_or(|existing| !prefer_allocation(effect, witness, existing))
+                        .is_none_or(|existing| !prefer_witness(effect, witness, existing))
                 })
             {
                 continue;
@@ -371,17 +371,18 @@ impl<'a> EffectWalk<'a> {
     }
 
     /// Adds a missing-witness entry for each root effect without evidence and
-    /// reports whether any evidence is incomplete.
-    pub(super) fn complete_missing_witnesses(&mut self) -> bool {
+    /// reports whether any evidence is incomplete. The effect states exclude
+    /// the `absent` bits, which need no evidence.
+    pub(super) fn complete_missing_witnesses(&mut self, absent: u16) -> bool {
         let f = self.root;
         let mut missing = self
             .evidence
             .values()
             .chain(&self.suspension_sites)
-            .any(|e| e.status == Some(EvidenceStatus::MissingSource));
+            .any(|e| e.status == Some(EvidenceStatus::MissingSource) && e.describes(absent));
         for bit in 0..RuntimeEffects::BIT_COUNT {
             let effect = RuntimeEffects::from_bit(bit).bits();
-            if f.runtime_effects & effect == 0
+            if f.runtime_effects & !absent & effect == 0
                 || (effect == RuntimeEffects::MAY_SUSPEND.bits()
                     && !self.suspension_sites.is_empty())
             {

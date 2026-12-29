@@ -9,8 +9,10 @@
 //!
 //! Every effect consumer (contract proofs, lock-held waits, exported contract
 //! summaries) reads the same three graphs built here:
-//! - `proven`: only edges that definitely occur when the caller runs;
-//! - `bound`: `proven` plus closed-world bucket closures and dispatch unions;
+//! - `proven`: calls the source names, a dispatched call contributing every
+//!   implementation it can select;
+//! - `bound`: `proven` plus the closed-world buckets of function values the
+//!   evaluation could not narrow;
 //! - `open`: `bound` plus every unresolved call as an unknown callee.
 mod evaluation;
 
@@ -108,6 +110,12 @@ impl Judged {
         } else {
             None
         }
+    }
+
+    /// Whether no unresolved callee contributes to the summary. Such a callee
+    /// may exhibit every effect, so it always leaves an unknown bit.
+    pub(crate) fn is_closed(self) -> bool {
+        self.unknown == 0
     }
 
     /// Members sharing one name: a bit is present when any member has it, at
@@ -279,6 +287,16 @@ pub(crate) struct Inputs<'a> {
     pub hierarchy: &'a ClassHierarchy,
     /// The parameterized summary a callable of another unit published.
     pub foreign: &'a dyn Fn(FunctionId) -> Option<Arc<ForeignSummary>>,
+    /// Dispatch nodes of generic interface methods with several
+    /// implementations.
+    pub generic_unions: HashSet<FunctionId>,
+    /// The implementations a generic union reaches from a receiver of the
+    /// given type. `None` when the type does not name one instantiation.
+    pub instance: &'a dyn Fn(FunctionId, &Type) -> Option<Vec<FunctionId>>,
+    /// Set while judging single bodies of an accepted unit, whose other
+    /// bodies are not captured. Raised when a function value enters a
+    /// dispatch: only the whole unit shows what its candidates do with it.
+    pub partial: Option<&'a std::cell::Cell<bool>>,
 }
 
 /// What a callable of another unit does with its function parameters:
@@ -321,16 +339,31 @@ impl Tables<'_> {
     /// The bodies a virtual call can select, when every one of them is a
     /// captured body of this unit. `None` keeps the checked edges: an open
     /// dependency's dispatch or a candidate without a body stays on the
-    /// conservative path.
+    /// conservative path. A call narrowed to one interface instantiation
+    /// that passes no function value needs no candidate body: its edges
+    /// carry every effect.
     fn dispatch(
         &self,
         inputs: &Inputs<'_>,
         target: Option<FunctionId>,
-        receiver: &Expr,
-        method: &str,
+        call: &MethodCallExpr,
         exact: Option<&str>,
     ) -> Option<Callee> {
+        let (receiver, method) = (&call.object, call.method.as_str());
+        if let Some(unanswered) = inputs.partial
+            && !call.args.iter().all(|a| data(inputs, &a.expr))
+            && self.leaves_region(inputs, target, receiver, method)
+        {
+            unanswered.set(true);
+        }
+        let mut edges_suffice = false;
         let (candidates, superseded) = match target {
+            Some(t) if inputs.generic_unions.contains(&t) => {
+                self.declared.get(&t).filter(|s| !s.has_unknown)?;
+                let receiver = inputs.types.get(&receiver.id())?;
+                edges_suffice = call.args.iter().all(|a| data(inputs, &a.expr));
+                ((inputs.instance)(t, receiver)?, vec![t])
+            }
             Some(t) if self.interfaces.contains(&t) => {
                 let sites = self.declared.get(&t).filter(|s| !s.has_unknown)?;
                 (sites.targets.iter().copied().collect::<Vec<_>>(), vec![t])
@@ -345,7 +378,9 @@ impl Tables<'_> {
                 (candidates.clone(), candidates)
             }
         };
-        if candidates.is_empty() || !candidates.iter().all(|t| self.bodies.contains(t)) {
+        if candidates.is_empty()
+            || !edges_suffice && !candidates.iter().all(|t| self.bodies.contains(t))
+        {
             return None;
         }
         // An immutable local initialized by `new C` selects C's body.
@@ -357,6 +392,33 @@ impl Tables<'_> {
             targets: exact.map_or(candidates, |f| vec![f]),
             superseded,
         })
+    }
+
+    /// A virtual call that can select a body outside the captured ones.
+    fn leaves_region(
+        &self,
+        inputs: &Inputs<'_>,
+        target: Option<FunctionId>,
+        receiver: &Expr,
+        method: &str,
+    ) -> bool {
+        let captured = |t: &FunctionId| self.bodies.contains(t);
+        match (target, inputs.types.get(&receiver.id())) {
+            // Only a dispatch node has declared targets without a body.
+            (Some(t), _) => {
+                !captured(&t)
+                    && self
+                        .declared
+                        .get(&t)
+                        .is_some_and(|sites| !sites.targets.iter().all(captured))
+            }
+            (None, Some(Type::Named(class) | Type::Generic(class, _))) => !inputs
+                .hierarchy
+                .dispatch_targets(class, method)
+                .iter()
+                .all(captured),
+            (None, _) => false,
+        }
     }
 }
 
@@ -373,12 +435,18 @@ fn arguments(e: &Expr) -> Option<&[CallArg]> {
 /// The operand an argument passes: its tracked value, or nothing callable
 /// when its checked type is not a function type.
 fn argument(inputs: &Inputs<'_>, values: &HashMap<ExprId, Operand>, e: &Expr) -> Operand {
-    match inputs.types.get(&e.id()) {
-        Some(Type::Fn(..) | Type::Closure(..) | Type::Reference(..)) | None => {
-            values.get(&e.id()).cloned().unwrap_or(Operand::Unknown)
-        }
-        Some(_) => Operand::Data,
+    if data(inputs, e) {
+        return Operand::Data;
     }
+    values.get(&e.id()).cloned().unwrap_or(Operand::Unknown)
+}
+
+/// The checked type of `e` holds nothing a callee can invoke.
+fn data(inputs: &Inputs<'_>, e: &Expr) -> bool {
+    !matches!(
+        inputs.types.get(&e.id()),
+        Some(Type::Fn(..) | Type::Closure(..) | Type::Reference(..)) | None
+    )
 }
 
 fn quantifier(e: &Expr) -> bool {
@@ -737,8 +805,7 @@ fn call_value<'p>(
             ExprKind::MethodCall { data: c } => tables.dispatch(
                 inputs,
                 target,
-                &c.object,
-                &c.method,
+                c,
                 frame.classes.get(&c.object.id()).copied(),
             ),
             _ => None,
@@ -969,8 +1036,8 @@ fn capture_root<'p>(
     out.extend(frames.pop().map(|f| f.body));
 }
 
-/// Capture every body of the unit; also returns its interface dispatch nodes.
-fn capture(inputs: &Inputs<'_>, declared: &CallGraph) -> (Vec<Body>, HashSet<FunctionId>) {
+/// Capture every body of the unit.
+fn capture(inputs: &Inputs<'_>, declared: &CallGraph) -> Vec<Body> {
     let mut out = Vec::new();
     let mut tables = Tables {
         classes: HashMap::new(),
@@ -1076,7 +1143,7 @@ fn capture(inputs: &Inputs<'_>, declared: &CallGraph) -> (Vec<Body>, HashSet<Fun
             _ => {}
         }
     }
-    (out, tables.interfaces)
+    out
 }
 
 type Env = Arc<im::OrdMap<Hole, Values>>;
@@ -1688,8 +1755,11 @@ mod capture_index_tests {
                     local_target: &|id| id,
                     hierarchy: &hierarchy,
                     foreign: &|_| None,
+                    generic_unions: HashSet::new(),
+                    partial: None,
+                    instance: &|_, _| None,
                 };
-                let (bodies, _) = capture(&inputs, &CallGraph::default());
+                let bodies = capture(&inputs, &CallGraph::default());
                 assert_eq!(bodies.len(), count * 3);
                 assert_eq!(
                     bodies.iter().map(|body| body.id).collect::<HashSet<_>>(),
@@ -1896,14 +1966,33 @@ impl Graphs {
     }
 }
 
-/// Callees of other units with a parameterized summary: one lookup per
-/// distinct checked call target.
-fn foreign_summaries(inputs: &Inputs<'_>) -> HashMap<FunctionId, Arc<ForeignSummary>> {
+/// Callables of other units with a parameterized summary: one lookup per
+/// distinct call target and per distinct function used as a value. A value is
+/// invoked where it flows to, so its summary is needed even when no call in
+/// this unit names it.
+fn foreign_summaries(
+    inputs: &Inputs<'_>,
+    declared: &CallGraph,
+) -> HashMap<FunctionId, Arc<ForeignSummary>> {
+    let called = inputs.calls.values().flatten();
+    let constructed = inputs.super_calls.values();
+    let values = inputs.origins.values().flatten();
+    // A single body reads what the uncaptured candidates of its dispatches do
+    // with their parameters.
+    let candidates = declared
+        .iter()
+        .filter(|_| inputs.partial.is_some())
+        .flat_map(|(_, sites)| sites.targets.iter().copied());
     let mut foreign = HashMap::new();
     let mut seen = HashSet::new();
-    for &t in inputs.calls.values().flatten() {
-        let t = (inputs.local_target)(t);
-        if seen.insert(t)
+    for t in called
+        .chain(constructed)
+        .map(|&t| (inputs.local_target)(t))
+        .chain(values.copied())
+        .chain(candidates)
+    {
+        if !t.is_lambda()
+            && seen.insert(t)
             && let Some(summary) = (inputs.foreign)(t)
         {
             foreign.insert(t, summary);
@@ -1913,8 +2002,8 @@ fn foreign_summaries(inputs: &Inputs<'_>) -> HashMap<FunctionId, Arc<ForeignSumm
 }
 
 /// Build the shared judgment for one unit. Returns `None` when the unit has
-/// no indirect calls or imported parameterized summaries (every graph equals
-/// the checked call graph).
+/// no indirect calls, imported parameterized summaries or calls narrowed to
+/// one interface instantiation (every graph equals the checked call graph).
 pub(crate) fn judge(
     inputs: &Inputs<'_>,
     declared: &CallGraph,
@@ -1924,7 +2013,7 @@ pub(crate) fn judge(
     locks: &HashSet<Span>,
     cache: &mut Option<Arc<EvaluationCache>>,
 ) -> Option<Judgment> {
-    let foreign = foreign_summaries(inputs);
+    let foreign = foreign_summaries(inputs, declared);
     // A provider can return a callable without invoking one locally. Its
     // symbolic return must still be exported for callers in other units.
     let returns_callable = inputs.program.items.iter().any(|item| {
@@ -1943,11 +2032,17 @@ pub(crate) fn judge(
             _ => false,
         }
     });
-    if inputs.indirect.is_empty() && foreign.is_empty() && !returns_callable {
+    let instantiated = !inputs.generic_unions.is_empty()
+        && inputs
+            .calls
+            .values()
+            .flatten()
+            .any(|&t| inputs.generic_unions.contains(&(inputs.local_target)(t)));
+    if inputs.indirect.is_empty() && foreign.is_empty() && !returns_callable && !instantiated {
         *cache = None;
         return None;
     }
-    let (bodies, interfaces) = capture(inputs, declared);
+    let bodies = capture(inputs, declared);
     #[cfg(test)]
     let stage_work_before = cache.as_ref().map_or(0, |p| p.stages.work());
     let (mut eval, cache_changed) =
@@ -1985,7 +2080,7 @@ pub(crate) fn judge(
                 .or_insert(span);
         }
     }
-    base_edges(&mut g, &eval, declared, &results, &interfaces);
+    base_edges(&mut g, &eval, declared, &results);
     // Instantiated edges of every captured body.
     for (&id, r) in &results {
         g.touch(id);
@@ -2143,7 +2238,6 @@ fn base_edges(
     eval: &Evaluator<'_>,
     declared: &CallGraph,
     results: &HashMap<FunctionId, BodyResult>,
-    interfaces: &HashSet<FunctionId>,
 ) {
     for (&id, sites) in declared.iter() {
         let result = results.get(&id);
@@ -2164,25 +2258,7 @@ fn base_edges(
                 base.call_spans.remove(t);
             }
         }
-        // Unresolved dispatch: a union of several bodies is a bound.
-        let union = interfaces.contains(&id) && sites.targets.len() >= 2;
-        let dispatch = |t: &FunctionId| {
-            union
-                || result.is_some_and(|r| {
-                    !r.targets.contains(t)
-                        && t.owner_type().is_some()
-                        && r.poly.contains(&*t.name())
-                })
-        };
-        let mut proven = base.clone();
-        for t in &base.targets {
-            if dispatch(t) {
-                proven.targets.remove(t);
-                proven.spawned_only.remove(t);
-                proven.call_spans.remove(t);
-            }
-        }
-        g.proven.merge(id, proven);
+        g.proven.merge(id, base.clone());
         g.bound.merge(id, base.clone());
         // Unresolved indirect calls are added later unless the judgment
         // covers them; every other unknown stays.
@@ -2198,7 +2274,14 @@ fn base_edges(
             if superseded(t) {
                 continue;
             }
-            let instantiated = result.is_some_and(|r| r.edges.contains_key(t)) && !dispatch(t);
+            // An unresolved dispatch passes no arguments to its targets, even
+            // when another call of this body instantiates the same callee.
+            let instantiated = result.is_some_and(|r| {
+                r.edges.contains_key(t)
+                    && (r.targets.contains(t)
+                        || t.owner_type().is_none()
+                        || !r.poly.contains(&*t.name()))
+            });
             if !instantiated {
                 for h in eval.holes(t) {
                     g.close(id, h);

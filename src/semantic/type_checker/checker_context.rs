@@ -185,12 +185,11 @@ impl TypeChecker {
             indirect_lock: Default::default(),
             effect_graph_only: None,
             param_judgment: None,
+            unanswered_dispatch: false,
             closed_world: None,
             judged_effects: HashMap::new(),
             judged_locks: HashMap::new(),
             scalar_lock_waits: HashMap::new(),
-            scalar_lock_locations: HashMap::new(),
-            scalar_lock_advice: HashMap::new(),
         }
     }
 
@@ -224,6 +223,11 @@ impl TypeChecker {
         self.callback_environments = Default::default();
         self.array_evidence = writes.arrays();
         self.field_writes = Some(writes);
+    }
+
+    /// This single-body check needs the whole unit: see `unanswered_dispatch`.
+    pub(crate) fn has_unanswered_dispatch(&self) -> bool {
+        self.unanswered_dispatch
     }
 
     /// Read other array evidence than the revision's own, such as the evidence

@@ -186,16 +186,20 @@ pub(super) struct Captured {
 #[path = "flow.rs"]
 mod flow;
 use flow::{Body, CapturedExpression};
-// Prefer an explicit allocation over an incidental panic path or a propagated
-// capability. Equal-ranked witnesses retain stable traversal order.
-fn prefer_allocation(effect: u16, candidate: &Witness, existing: &Witness) -> bool {
-    effect == RuntimeEffects::MAY_ALLOCATE.bits()
+// Prefer a concrete operation over the bound of an indirect call, and explicit
+// allocations over incidental panic paths. Equal ranks retain traversal order.
+fn prefer_witness(effect: u16, candidate: &Witness, existing: &Witness) -> bool {
+    (existing.operation() == Some(&CapabilityOperation::IndirectCall)
         && candidate
             .operation()
-            .is_some_and(CapabilityOperation::explicit_allocation)
-        && !existing
-            .operation()
-            .is_some_and(CapabilityOperation::explicit_allocation)
+            .is_some_and(|op| op != &CapabilityOperation::IndirectCall))
+        || effect == RuntimeEffects::MAY_ALLOCATE.bits()
+            && candidate
+                .operation()
+                .is_some_and(CapabilityOperation::explicit_allocation)
+            && !existing
+                .operation()
+                .is_some_and(CapabilityOperation::explicit_allocation)
 }
 impl Captured {
     pub(super) fn map_types(&mut self, normalize: impl Fn(&Type) -> Type) {
@@ -578,7 +582,9 @@ pub(super) fn finish(
             {
                 result
                     .panic_evidence
-                    .insert(function.id.clone(), evidence.clone());
+                    .entry(function.id.clone())
+                    .and_modify(|old| old.merge_projection(evidence))
+                    .or_insert_with(|| evidence.clone());
             }
         }
         for (&id, &judged) in &captures[&unit].semantic.judged {
@@ -586,7 +592,11 @@ pub(super) fn finish(
             if owner.0 == unit
                 && let Some(function) = functions.get(&owner)
             {
-                result.judged.insert(function.id.clone(), judged);
+                result
+                    .judged
+                    .entry(function.id.clone())
+                    .and_modify(|old| *old = old.join(judged))
+                    .or_insert(judged);
             }
         }
         for (&id, &effects) in &captures[&unit].semantic.compiler_effects {
@@ -813,6 +823,13 @@ impl EvidenceSite for EffectFact {
     }
     fn witness(&self) -> Option<&Witness> {
         Some(&self.witness)
+    }
+}
+impl ExplainedEffect {
+    /// Whether this evidence remains when the summary excludes `absent`.
+    /// Evidence of a spawned or child task describes that task instead.
+    fn describes(&self, absent: u16) -> bool {
+        self.effect == 0 || self.effect & !absent != 0 || self.task_relationship.is_some()
     }
 }
 impl EvidenceSite for ExplainedEffect {
@@ -2010,7 +2027,12 @@ impl QuerySession {
             .into_owned();
         let mut walk = EffectWalk::new(self, i);
         walk.run();
-        let missing = walk.complete_missing_witnesses();
+        // Evidence for a bit the states exclude would contradict them.
+        let absent = states
+            .iter()
+            .filter(|state| state.state == effect_states::State::None)
+            .fold(0, |bits, state| bits | state.effect);
+        let missing = walk.complete_missing_witnesses(absent);
         let EffectWalk {
             witness,
             evidence,
@@ -2029,14 +2051,8 @@ impl QuerySession {
         evidence.extend(builtin_sites);
         deduplicate_evidence(&mut evidence);
         let judged = self.snapshot.semantic.judged.get(&f.id).copied();
-        if let Some(judged) = judged {
-            // Evidence for a bit the judged summary excludes would contradict
-            // the states above: the summary decides those bits. Evidence of a
-            // spawned or child task describes that task, not this function.
-            let absent = crate::semantic::param_effects::Judged::BITS & !judged.may();
-            evidence.retain(|item| {
-                item.effect == 0 || item.effect & !absent != 0 || item.task_relationship.is_some()
-            });
+        if judged.is_some() {
+            evidence.retain(|item| item.describes(absent));
         }
         let builtin_path_count = paths.and_then(|options| options.retain(&mut evidence));
         self.present_lock_types(&mut evidence);
