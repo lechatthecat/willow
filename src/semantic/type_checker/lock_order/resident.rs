@@ -1,4 +1,4 @@
-//! A new lock cycle must contain an added edge. Project its forward
+//! A new lock cycle must contain an added or newly enabled edge. Project its forward
 //! closure, including aliases and imported calls, onto a compact graph.
 //! The local and closed-build passes share the transaction, but only the
 //! latter may cross a unit boundary.
@@ -60,7 +60,7 @@ pub(crate) struct Candidate<'a> {
     types: HashMap<Node, &'a Type>,
     locks: HashSet<Node>,
     edits: HashMap<Node, &'a CallPatch>,
-    held: HashMap<Node, Vec<(usize, Span, Anchor)>>,
+    held: HashMap<Node, Vec<(usize, Span, Anchor, HeldKind)>>,
     external: HashMap<Node, FunctionId>,
     functions: HashMap<(UnitId, FunctionId), usize>,
     seeds: HashMap<UnitId, Vec<usize>>,
@@ -123,17 +123,18 @@ impl<'a> Candidate<'a> {
                     }
                 }
                 candidate.edits.insert((unit, patch.root), patch);
-                for &(from, to, span) in &patch.held {
+                for &(from, to, span, kind) in &patch.held {
                     // A provisional graph has no prior acyclicity certificate.
                     // Reissue each implicated held edge, including equal ones.
-                    if provisional {
+                    if provisional || kind == HeldKind::Call {
                         candidate.seeds.entry(unit).or_default().push(to);
                     }
-                    candidate
-                        .held
-                        .entry((unit, from))
-                        .or_default()
-                        .push((to, span, patch.origin));
+                    candidate.held.entry((unit, from)).or_default().push((
+                        to,
+                        span,
+                        patch.origin,
+                        kind,
+                    ));
                 }
                 candidate.seeds.entry(unit).or_default().extend(
                     patch
@@ -186,6 +187,7 @@ impl<'a> Candidate<'a> {
         local: Option<UnitId>,
         resolve: impl Fn(UnitId, FunctionId) -> Option<(UnitId, FunctionId)>,
         locate: impl Fn(Option<Anchor>, Span) -> Span,
+        safe_call: impl Fn(Span) -> bool,
     ) -> Vec<Diagnostic> {
         let mut slice = Slice::default();
         scoped(&self.seeds, local, |unit, nodes| {
@@ -193,6 +195,35 @@ impl<'a> Candidate<'a> {
                 .pending
                 .extend(nodes.iter().map(|&n| ((unit, n), true)));
         });
+        // A provider edit can change a call's argument-sensitive proof without
+        // changing its caller's raw edges. Visit the held-occurrence index, not
+        // the complete graph, and seed every currently unproved retained call.
+        // This is linear in the sites already covered by the final wait solve.
+        let selected = local.and_then(|unit| self.units.get_key_value(&unit));
+        let units = selected
+            .into_iter()
+            .chain(
+                self.units
+                    .iter()
+                    .take(if local.is_none() { self.units.len() } else { 0 }),
+            );
+        for (&unit, (input, _)) in units {
+            for (&owner, occurrences) in &input.graph.held {
+                if self.edits.contains_key(&(unit, owner)) {
+                    continue;
+                }
+                let anchor = input.anchors.get(&owner).copied();
+                for &(from, slot, kind) in occurrences {
+                    slice.visits += 1;
+                    if kind == HeldKind::Call {
+                        let (to, span) = input.graph.edges[from][slot];
+                        if !safe_call(locate(anchor, span)) {
+                            slice.pending.push(((unit, to), true));
+                        }
+                    }
+                }
+            }
+        }
         if slice.pending.is_empty() {
             return Vec::new();
         }
@@ -249,17 +280,27 @@ impl<'a> Candidate<'a> {
                 .or_else(|| input.graph.edges.get(node));
             for (slot, &(to, span)) in edges.into_iter().flatten().enumerate() {
                 slice.visits += 1;
-                let owner = input.index.held.get(&(node, slot)).map_or(node, |v| v.0);
+                let held = input.index.held.get(&(node, slot));
+                let owner = held.map_or(node, |v| v.0);
                 if owner != node && self.edits.contains_key(&(unit, owner)) {
                     continue;
                 }
                 let anchor = changed
                     .map(|p| p.origin)
                     .or_else(|| input.anchors.get(&owner).copied());
+                if held.is_some_and(|&(owner, offset)| {
+                    input.graph.held[&owner][offset].2 == HeldKind::Call
+                }) && safe_call(locate(anchor, span))
+                {
+                    continue;
+                }
                 slice.add(self, from, (unit, to), (anchor, span));
             }
-            for &(to, span, anchor) in self.held.get(&key).into_iter().flatten() {
+            for &(to, span, anchor, kind) in self.held.get(&key).into_iter().flatten() {
                 slice.visits += 1;
+                if kind == HeldKind::Call && safe_call(locate(Some(anchor), span)) {
+                    continue;
+                }
                 slice.add(self, from, (unit, to), (Some(anchor), span));
             }
             if local.is_none()

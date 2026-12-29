@@ -813,16 +813,27 @@ fn parallel_query_capture_legality_is_separate_from_independence() {
 }
 #[test]
 fn parallel_query_mutable_aliases_and_unknown_targets_never_prove() {
-    for source in [
-        "class Cell{pub x:i64;} fn write(c:&mut Cell){c.x=1;} fn read(c:Cell)->i64{return c.x;} fn test(c:Cell){let a=read(c);let b=read(c);} fn main(){}",
-        "fn test(f:fn(i64)->i64){let a=f(1);let b=f(2);} fn main(){}",
+    for (source, complete) in [
+        (
+            "class Cell{pub x:i64;} fn write(c:&mut Cell){c.x=1;} fn read(c:Cell)->i64{return c.x;} fn test(c:Cell){let a=read(c);let b=read(c);} fn main(){}",
+            true,
+        ),
+        (
+            "fn test(f:fn(i64)->i64){let a=f(1);let b=f(2);} fn main(){}",
+            false,
+        ),
     ] {
         let f = Fixture::new(source);
         let v = f.query("test", &[]);
-        assert!(groups(&v).iter().all(|g| g["rewrite_safety"] != "proven"));
-        assert_eq!(v["result"]["coverage"]["complete"], false);
+        assert!(
+            groups(&v).iter().all(|g| g["rewrite_safety"] != "proven"),
+            "{v}"
+        );
+        // Complete capture of shared aliases still cannot prove independence.
+        assert_eq!(v["result"]["coverage"]["complete"], complete, "{v}");
     }
 }
+
 #[test]
 fn parallel_query_time_and_native_state_are_not_pure() {
     let f = Fixture::new(
@@ -2033,15 +2044,15 @@ fn parallel_extended_entry_facts_survive_only_sound_scope_edges() {
         ),
         (
             "let pair=new Pair(1,2);for value in values{store(&mut pair.left);store(&mut pair.right);}",
-            true,
+            false,
         ),
         (
             "let a:Array<i64>=[1,2];for value in values{store(&mut a[0]);store(&mut a[1]);}",
-            true,
+            false,
         ),
         (
             "let pair=new Pair(1,2);let mut count=0;while count<2{store(&mut pair.left);store(&mut pair.right);count=count+1;}",
-            true,
+            false,
         ),
         (
             "let mut a:Array<i64>=[1,2];if shrink(&mut a){store(&mut a[0]);store(&mut a[1]);}",
@@ -3118,3 +3129,6 @@ fn fault_only_math_keeps_parallel_rewrite_contract_restrictions() {
     );
     contract_rewrite_case(&source, "test", Some("E2610"));
 }
+
+#[path = "parallel_query/receiver_identity.rs"]
+mod receiver_identity;

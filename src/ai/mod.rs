@@ -189,18 +189,44 @@ pub(crate) fn hash_serialized(value: &impl Serialize) -> Result<String> {
     Ok(format!("{:x}", crate::hex::Hex(&writer.0.finalize())))
 }
 
+/// Evidence recomputed jointly for a recursive component. Both projections
+/// depend on its peers and must replace provisional single-body judgments.
+#[derive(Default)]
+pub(crate) struct ComponentEvidence {
+    panic: Option<crate::semantic::type_checker::PanicEvidence>,
+    judged: Option<crate::semantic::param_effects::Judged>,
+}
+
 impl CapturedUnit {
-    pub(crate) fn take_panic_evidence(
-        &mut self,
-    ) -> HashMap<FunctionId, crate::semantic::type_checker::PanicEvidence> {
-        std::mem::take(&mut self.semantic.panic_evidence)
+    pub(crate) fn take_component_evidence(&mut self) -> HashMap<FunctionId, ComponentEvidence> {
+        let mut evidence: HashMap<_, _> = self
+            .identities
+            .keys()
+            .map(|&id| (id, ComponentEvidence::default()))
+            .collect();
+        for (id, panic) in std::mem::take(&mut self.semantic.panic_evidence) {
+            evidence.entry(id).or_default().panic = Some(panic);
+        }
+        for (id, judged) in std::mem::take(&mut self.semantic.judged) {
+            evidence.entry(id).or_default().judged = Some(judged);
+        }
+        evidence
     }
-    pub(crate) fn replace_panic_evidence(
+    pub(crate) fn replace_component_evidence(
         &mut self,
         id: FunctionId,
-        proof: crate::semantic::type_checker::PanicEvidence,
+        evidence: ComponentEvidence,
     ) {
-        self.semantic.panic_evidence.insert(id, proof);
+        if let Some(panic) = evidence.panic {
+            self.semantic.panic_evidence.insert(id, panic);
+        } else {
+            self.semantic.panic_evidence.remove(&id);
+        }
+        if let Some(judged) = evidence.judged {
+            self.semantic.judged.insert(id, judged);
+        } else {
+            self.semantic.judged.remove(&id);
+        }
     }
 }
 

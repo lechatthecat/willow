@@ -1354,8 +1354,28 @@ impl RetainedFrontend {
         proof.summary = candidate
             .proof_summary(proof.unit)
             .context("final proof summary")?;
+        // All suppliers are final. Later witness checks use isolated query regions;
+        // source obligations only memoize identical fallback inputs. Rebuild
+        // judgments with one fresh evaluator, including sites that were safe
+        // before this edit and therefore had no retained diagnostic.
+        let judgments = candidate.finish_wait_judgments_relocated(|unit, owner, anchor, span| {
+            if let Some(mut current) = self
+                .sources
+                .get(&unit)
+                .and_then(|source| source.span(owner))
+            {
+                if self.shifts.is_empty() {
+                    if let Some(shift) = self.shift.filter(|shift| shift.file == current.file_id) {
+                        shift.relocate(&mut current);
+                    }
+                } else {
+                    self.shifts.relocate(&mut current);
+                }
+                source::rebase(anchor, current, span);
+            }
+        });
         let safety = self
-            .stage_proof(proof, candidate)
+            .stage_proof(proof, candidate, &judgments)
             .context("unavailable reader safety evidence")?;
         let mut patches = HashMap::new();
         if self.frontend.db.source_imports_checked {
@@ -1393,25 +1413,6 @@ impl RetainedFrontend {
         if !failed.is_empty() {
             self.assemble_source_contracts(failed, std::mem::take(&mut patches))?;
         }
-        // Every supplier is now checked. Rebuild provisional argument-sensitive
-        // judgments with one fresh evaluator, including sites that were safe
-        // before this edit and therefore had no retained diagnostic.
-        let judgments = candidate.finish_wait_judgments_relocated(|unit, owner, anchor, span| {
-            if let Some(mut current) = self
-                .sources
-                .get(&unit)
-                .and_then(|source| source.span(owner))
-            {
-                if self.shifts.is_empty() {
-                    if let Some(shift) = self.shift.filter(|shift| shift.file == current.file_id) {
-                        shift.relocate(&mut current);
-                    }
-                } else {
-                    self.shifts.relocate(&mut current);
-                }
-                source::rebase(anchor, current, span);
-            }
-        });
         let mut reported = std::collections::HashSet::new();
         for batch in &mut self.diagnostics {
             judgments.refresh(&mut batch.items);

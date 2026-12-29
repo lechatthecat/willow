@@ -84,6 +84,7 @@ pub(super) fn code(reason: &Reason) -> &'static str {
         "analysis.budget" => "ANALYSIS_LIMIT",
         "memory.alias-unknown" => "ALIAS_UNKNOWN",
         "ownership.loan" => "LOAN_CONFLICT",
+        "rewrite.loan-loop" => "LOOP_LOAN_ORIGIN",
         "ownership.capture" => "TASK_ESCAPE",
         "rewrite.contract" => "CONTRACT_CHANGE",
         "sync.lock" | "rewrite.lock" => "LOCK_CONTEXT",
@@ -126,6 +127,7 @@ fn dependency_proof(reasons: &[Reason]) -> Proof {
             "effect.panic"
                 | "progress.unknown"
                 | "rewrite.contract"
+                | "rewrite.loan-loop"
                 | "cleanup.defer"
                 | "cleanup.resource"
                 | "cleanup.unwind"

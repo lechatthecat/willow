@@ -1759,7 +1759,7 @@ fn parallel_extended_edit_lifecycle_native_equivalence() {
                 .map(|c| c["id"].as_str().unwrap().to_owned()),
         );
     }
-    assert_eq!(ids.len(), 10);
+    assert_eq!(ids.len(), 9);
     let output = f.prepare_output(
         &ids.iter().map(String::as_str).collect::<Vec<_>>(),
         &revision,

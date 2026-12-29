@@ -1,0 +1,14 @@
+// Task loans use values created during the current loop iteration.
+class Pair { pub left: i64; pub right: i64; }
+fn store(value: &mut i64) { value = 7; }
+fn main() {
+    for index in 0..3 {
+        let pair = new Pair(index, index);
+        let alias = pair;
+        let first = spawn store(&mut pair.left);
+        let second = spawn store(&mut alias.right);
+        first.join();
+        second.join();
+        if pair.left != 7 || pair.right != 7 { panic("task loan result changed"); }
+    }
+}

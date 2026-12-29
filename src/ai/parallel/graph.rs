@@ -104,9 +104,11 @@ fn summaries_with_facts(
             for r in &op.value.reasons {
                 // These describe the enclosing rewrite shape, not an effect of
                 // executing a callee normally in its own lexical scope.
-                if !(matches!(r.code, "control.exit" | "ownership.capture")
-                    || matches!(r.code, "control.branch" | "control.loop")
-                        && matches!(op.value.kind, "conditional" | "loop"))
+                if !(matches!(
+                    r.code,
+                    "control.exit" | "ownership.capture" | "rewrite.loan-loop"
+                ) || matches!(r.code, "control.branch" | "control.loop")
+                    && matches!(op.value.kind, "conditional" | "loop"))
                 {
                     merge_reason(&mut summary.reasons, r.clone());
                 }

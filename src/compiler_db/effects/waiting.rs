@@ -99,6 +99,10 @@ pub(crate) struct WaitJudgments {
 }
 
 impl WaitJudgments {
+    pub(crate) fn proves_safe(&self, span: Span) -> bool {
+        self.safe.contains(&span)
+    }
+
     pub(crate) fn apply(&self, unit: UnitId, diagnostics: &mut Vec<Diagnostic>) {
         self.refresh(diagnostics);
         let reported = diagnostics
@@ -157,6 +161,9 @@ impl WaitJudgments {
             let mut diagnostic = argument_wait(span, wait);
             crate::diagnostics::checking::Stage::Wait
                 .stamp(std::slice::from_mut(&mut diagnostic), None);
+            // These are whole-program judgments. A source-phase failure can
+            // stop the cold pipeline before this pass, including lock order.
+            diagnostic.production.final_only = true;
             diagnostics.push(diagnostic);
         }
         diagnostics
@@ -362,7 +369,10 @@ impl EffectQueries {
                             let (unit, target) = self
                                 .external_target(owner_unit, &target, &bundle.imports)
                                 .unwrap_or((owner_unit, target));
-                            self.effect_evidence(unit, target)
+                            // Parameterized callback effects are absent from
+                            // coarse runtime facts. Revalidate with the same
+                            // contract summary that establishes no-wait safety.
+                            self.contract_summary(unit, target)
                                 .is_some_and(|facts| !facts.intersects(super::LOCK_EFFECT_WAIT))
                         })
                     });

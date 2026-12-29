@@ -407,14 +407,7 @@ impl TypeChecker {
                             })
                     };
                     if let Some(targets) = targets.filter(|targets| {
-                        !targets.is_empty()
-                            && targets.iter().all(|target| {
-                                coarse.get(target).is_some_and(|facts| {
-                                    !facts.intersects(crate::compiler_db::effects::LOCK_EFFECT_WAIT)
-                                }) && self
-                                    .lock_wait_cause(target, expression.span(), coarse)
-                                    .is_none()
-                            })
+                        self.independent_lock_targets(expression.span(), targets, coarse)
                     }) {
                         independently_safe.insert(expression.span(), targets);
                     }
@@ -478,6 +471,23 @@ impl TypeChecker {
         );
     }
 
+    fn independent_lock_targets(
+        &self,
+        span: Span,
+        targets: &[FunctionId],
+        coarse: &EffectFacts<EffectWitness>,
+    ) -> bool {
+        // Runtime facts omit parameterized callback effects. They cannot erase
+        // a waiting or unresolved judgment from the contract solver.
+        !targets.is_empty()
+            && !matches!(self.judged_locks.get(&span), Some(Some(_)))
+            && targets.iter().all(|target| {
+                coarse.get(target).is_some_and(|facts| {
+                    !facts.intersects(crate::compiler_db::effects::LOCK_EFFECT_WAIT)
+                }) && self.lock_wait_cause(target, span, coarse).is_none()
+            })
+    }
+
     fn add_uncaptured_wait_proofs(
         &self,
         program: &crate::parser::ast::Program,
@@ -495,6 +505,14 @@ impl TypeChecker {
             .chain(uncaptured_functions(program))
         {
             if !summaries.contains_key(&target)
+                // Imported function values must resolve to their owning unit's
+                // parameterized body. A coarse empty placeholder would shadow
+                // that body and discard callbacks supplied by this call site.
+                && !self.effect_queries.as_ref().is_some_and(|(queries, unit)| {
+                    queries
+                        .external_target(*unit, &target, &self.effect_index.imports)
+                        .is_some_and(|(provider, _)| provider != *unit)
+                })
                 && coarse.get(&target).is_some_and(|facts| {
                     !facts.intersects(crate::compiler_db::effects::LOCK_EFFECT_WAIT)
                 })
@@ -1181,6 +1199,11 @@ impl TypeChecker {
                 .map(|v| ((v.creator, v.span), v.target))
                 .collect(),
             super_calls: inputs.super_calls.iter().copied().collect(),
+            memberwise: inputs
+                .memberwise
+                .iter()
+                .map(|(span, fields)| (*span, fields.as_slice()))
+                .collect(),
             indirect: inputs.calls.iter().map(|c| c.span).collect(),
             local_target: &local_target,
             hierarchy: &index.hierarchy,

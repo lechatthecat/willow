@@ -59,6 +59,9 @@ pub fn message(code: &str, detail: &str) -> &'static str {
         "ownership.capture" | "TASK_ESCAPE" => {
             "a task may retain borrowed data; pass owned data and join within its lifetime"
         }
+        "rewrite.loan-loop" | "LOOP_LOAN_ORIGIN" => {
+            "the loan origin is not proven to belong to this loop iteration; keep these calls sequential"
+        }
         "rewrite.contract" | "CONTRACT_CHANGE" => {
             "overlap would change a caller contract; keep this call sequential within that contract"
         }

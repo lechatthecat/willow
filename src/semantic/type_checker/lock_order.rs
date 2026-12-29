@@ -43,11 +43,17 @@ struct Identity {
 #[derive(Clone)]
 struct Graph<S = Span> {
     // Calls and nested acquisitions from a held class, by enclosing body.
-    held: HashMap<usize, Vec<(usize, usize)>>,
+    held: HashMap<usize, Vec<(usize, usize, HeldKind)>>,
     edges: Vec<Vec<(usize, S)>>,
     locks: Vec<bool>,
     #[cfg(test)]
     operations: std::cell::Cell<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldKind {
+    Call,
+    Acquisition,
 }
 
 /// Which nodes act for a type class. Built on the final merged graph, so the
@@ -73,11 +79,11 @@ impl<S> Default for Graph<S> {
 }
 
 impl Graph {
-    fn held_edge(&mut self, owner: usize, from: usize, to: usize, span: Span) {
+    fn held_edge(&mut self, owner: usize, from: usize, to: usize, span: Span, kind: HeldKind) {
         self.held
             .entry(owner)
             .or_default()
-            .push((from, self.edges[from].len()));
+            .push((from, self.edges[from].len(), kind));
         self.edge(from, to, span);
     }
 
@@ -584,7 +590,8 @@ impl Analysis<'_> {
                             .cloned()
                             .expect("the match guard verified a nonempty held-lock stack");
                         for node in nodes {
-                            self.graph.held_edge(owner, node, callee, expr.span());
+                            self.graph
+                                .held_edge(owner, node, callee, expr.span(), HeldKind::Call);
                         }
                     }
                 }
@@ -612,7 +619,13 @@ impl Analysis<'_> {
                                         && let Some((nodes, ..)) = held.last().cloned()
                                     {
                                         for node in nodes {
-                                            self.graph.held_edge(owner, node, callee, expr.span());
+                                            self.graph.held_edge(
+                                                owner,
+                                                node,
+                                                callee,
+                                                expr.span(),
+                                                HeldKind::Call,
+                                            );
                                         }
                                     }
                                 }
@@ -669,7 +682,13 @@ impl Analysis<'_> {
                         // transitively. Never repeat the entire held prefix.
                         for &from in &outer {
                             for &to in &nodes {
-                                self.graph.held_edge(owner, from, to, lock.header_span());
+                                self.graph.held_edge(
+                                    owner,
+                                    from,
+                                    to,
+                                    lock.header_span(),
+                                    HeldKind::Acquisition,
+                                );
                             }
                         }
                     }
@@ -903,7 +922,7 @@ pub(crate) struct CallPatch {
     origin: (FunctionId, Span),
     root: usize,
     edges: Vec<(usize, Span)>,
-    held: Vec<(usize, usize, Span)>,
+    held: Vec<(usize, usize, Span, HeldKind)>,
     added: Vec<usize>,
     classes: Vec<(Class, Option<Type>)>,
     functions: Vec<FunctionId>,
@@ -965,8 +984,8 @@ impl Inputs {
             }
         }
         for (&owner, slots) in &self.graph.held {
-            for (offset, &slot) in slots.iter().enumerate() {
-                self.index.held.insert(slot, (owner, offset));
+            for (offset, &(from, slot, _)) in slots.iter().enumerate() {
+                self.index.held.insert((from, slot), (owner, offset));
             }
         }
         self.index.possible = marked;
@@ -1057,7 +1076,7 @@ impl Inputs {
             }
             visits += self.graph.edges[from].len() + change.edges.len() + change.held.len();
             self.graph.edges[from].clone_from(&change.edges);
-            while let Some((source, slot)) = self.graph.held.get_mut(&from).and_then(Vec::pop) {
+            while let Some((source, slot, _)) = self.graph.held.get_mut(&from).and_then(Vec::pop) {
                 visits += 1;
                 self.index.held.remove(&(source, slot));
                 let adjacent = &mut self.graph.edges[source];
@@ -1068,19 +1087,21 @@ impl Inputs {
                         .held
                         .remove(&(source, adjacent.len()))
                         .expect("owned acquisition");
-                    self.graph
+                    let moved_slot = &mut self
+                        .graph
                         .held
                         .get_mut(&moved.0)
-                        .expect("acquisition owner")[moved.1] = (source, slot);
+                        .expect("acquisition owner")[moved.1];
+                    moved_slot.1 = slot;
                     self.index.held.insert((source, slot), moved);
                 }
             }
             self.graph.held.remove(&from);
-            for (offset, &(source, to, span)) in change.held.iter().enumerate() {
+            for (offset, &(source, to, span, kind)) in change.held.iter().enumerate() {
                 self.index
                     .held
                     .insert((source, self.graph.edges[source].len()), (from, offset));
-                self.graph.held_edge(from, source, to, span);
+                self.graph.held_edge(from, source, to, span, kind);
             }
         }
         for id in changes.iter().flat_map(|c| &c.retire) {
@@ -1113,6 +1134,14 @@ impl Inputs {
 
     pub(crate) fn has_held_calls(&self) -> bool {
         !self.graph.held.is_empty() || !self.globals.is_empty()
+    }
+
+    pub(crate) fn needs_wait_proofs(&self) -> bool {
+        self.graph
+            .held
+            .values()
+            .flatten()
+            .any(|&(_, _, kind)| kind == HeldKind::Call)
     }
 
     // Replace the owned slice of each lock adjacency, preserving other owners.
@@ -1267,7 +1296,7 @@ impl Inputs {
             .map(Vec::as_slice)
             .unwrap_or_default();
         let mut changes = Vec::new();
-        for &(source, index) in sites {
+        for &(source, index, kind) in sites {
             let (to, span) = fresh.graph.edges[source][index];
             let from = *mapped.get(&source)?;
             // Dispatch and value-call nodes are anonymous in the local
@@ -1275,11 +1304,11 @@ impl Inputs {
             // positional target, when replacing an acquisition.
             if !fresh.graph.locks[to] && !mapped.contains_key(&to) {
                 for &(target, _) in &fresh.graph.edges[to] {
-                    changes.push((from, *mapped.get(&target)?, span));
+                    changes.push((from, *mapped.get(&target)?, span, kind));
                 }
                 continue;
             }
-            changes.push((from, *mapped.get(&to)?, span));
+            changes.push((from, *mapped.get(&to)?, span, kind));
         }
         if self.functions.contains_key(&id) && held.is_empty() && changes.is_empty() && old == edges
         {
@@ -1290,12 +1319,12 @@ impl Inputs {
         let mut added: Vec<_> = new_targets.difference(&old_targets).copied().collect();
         let prior: HashSet<_> = held
             .iter()
-            .map(|&(from, slot)| (from, self.graph.edges[from][slot].0))
+            .map(|&(from, slot, _)| (from, self.graph.edges[from][slot].0))
             .collect();
         added.extend(
             changes
                 .iter()
-                .filter_map(|&(from, to, _)| (!prior.contains(&(from, to))).then_some(to)),
+                .filter_map(|&(from, to, _, _)| (!prior.contains(&(from, to))).then_some(to)),
         );
         Some(Some(CallPatch {
             origin: (id, origin),
@@ -1337,6 +1366,7 @@ impl Inputs {
 pub(crate) fn analyze_all(
     units: Vec<(crate::module::UnitId, Inputs)>,
     resolve: impl Fn(crate::module::UnitId, FunctionId) -> Option<(crate::module::UnitId, FunctionId)>,
+    safe_call: impl Fn(Span) -> bool,
 ) -> Vec<Diagnostic> {
     let dummy = Span::dummy();
     let mut graph = Graph::default();
@@ -1369,14 +1399,34 @@ pub(crate) fn analyze_all(
         }
         diagnostics.extend(input.diagnostics);
         graph.locks.extend(input.graph.locks);
-        graph
-            .edges
-            .extend(input.graph.edges.into_iter().map(|mut edges| {
-                for (to, _) in &mut edges {
-                    *to += offset;
-                }
-                edges
-            }));
+        let calls: HashSet<_> = input
+            .graph
+            .held
+            .values()
+            .flatten()
+            .filter_map(|&(from, slot, kind)| (kind == HeldKind::Call).then_some((from, slot)))
+            .collect();
+        graph.edges.extend(
+            input
+                .graph
+                .edges
+                .into_iter()
+                .enumerate()
+                .map(|(from, edges)| {
+                    let mut edges: Vec<_> = edges
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(slot, (to, span))| {
+                            let call = calls.contains(&(from, slot));
+                            (!call || !safe_call(span)).then_some((to, span))
+                        })
+                        .collect();
+                    for (to, _) in &mut edges {
+                        *to += offset;
+                    }
+                    edges
+                }),
+        );
         parts.push((unit, offset, input.external));
     }
     for (unit, offset, external) in parts {
@@ -1433,7 +1483,8 @@ fn collapse_groups<S>(graph: &mut Graph<S>, groups: &[Vec<usize>]) -> Vec<usize>
     roots
 }
 
-pub(super) fn analyze(
+#[cfg(test)]
+fn analyze(
     program: &Program,
     types: &IdMap<ExprId, Type>,
     identity: &dyn Fn(&str) -> String,
@@ -1453,6 +1504,7 @@ pub(super) fn analyze(
             ),
         )],
         |_, _| None,
+        |_| false,
     )
 }
 
@@ -1478,6 +1530,98 @@ mod tests {
         check(&format!(
             "fn main() {{ let a = Mutex::new(1); let b = Mutex::new(2); let c = Mutex::new(3); {body} }}"
         ))
+    }
+
+    #[test]
+    fn argument_safe_calls_filter_occurrences_and_preserve_acquisitions() {
+        for count in [8, 32, 128] {
+            for acquisition in [false, true] {
+                let mut input = Inputs::default();
+                input.graph.node(false);
+                let owner = input.graph.node(false);
+                let lock = input.graph.node(true);
+                let callee = input.graph.node(false);
+                input.graph.edge(callee, lock, Span::new(1, 2, 1, 1));
+                for i in 0..count {
+                    input.graph.held_edge(
+                        owner,
+                        lock,
+                        callee,
+                        Span::new(i + 10, i + 11, 1, i + 10),
+                        HeldKind::Call,
+                    );
+                }
+                if acquisition {
+                    // Even a matching proof span never removes an acquisition.
+                    input.graph.held_edge(
+                        owner,
+                        lock,
+                        lock,
+                        Span::new(10, 11, 1, 10),
+                        HeldKind::Acquisition,
+                    );
+                }
+                let mut aliases = Aliases::default();
+                input.index_acquisitions(UnitId::ENTRY, &mut aliases);
+                let units = HashMap::from([(UnitId::ENTRY, (input.clone(), Default::default()))]);
+                let mut changes = HashMap::new();
+                if acquisition {
+                    changes.insert(
+                        UnitId::ENTRY,
+                        vec![CallPatch {
+                            origin: (FunctionId::free("owner"), Span::dummy()),
+                            root: owner,
+                            edges: vec![],
+                            held: input.graph.held[&owner]
+                                .iter()
+                                .map(|&(from, slot, kind)| {
+                                    let (to, span) = input.graph.edges[from][slot];
+                                    (from, to, span, kind)
+                                })
+                                .collect(),
+                            added: vec![lock],
+                            classes: vec![],
+                            functions: vec![],
+                            external: vec![],
+                            retire: vec![],
+                        }],
+                    );
+                }
+                let candidate = Candidate::new(&units, &aliases, &changes, false);
+                for all_safe in [true, false, true, false] {
+                    let safe = |span: Span| all_safe || span.start != 10;
+                    let cold = analyze_all(vec![(UnitId::ENTRY, input.clone())], |_, _| None, safe);
+                    // With no edit, unsafe retained occurrences still seed the
+                    // slice. Shift coordinates to exercise proof relocation.
+                    let visits = std::cell::Cell::new(0);
+                    let retained = candidate.diagnostics(
+                        None,
+                        |_, _| None,
+                        |_, mut span| {
+                            span.start += 100;
+                            span.end += 100;
+                            span
+                        },
+                        |mut span| {
+                            visits.set(visits.get() + 1);
+                            span.start -= 100;
+                            safe(span)
+                        },
+                    );
+                    assert_eq!(cold.is_empty(), all_safe && !acquisition);
+                    assert_eq!(retained.is_empty(), cold.is_empty());
+                    assert!(visits.get() <= 2 * count, "{}", visits.get());
+                    assert_eq!(
+                        units[&UnitId::ENTRY].0.graph.edges[lock].len(),
+                        count + usize::from(acquisition)
+                    );
+                    println!(
+                        "held calls={count} acquisition={acquisition} safe={all_safe} proof lookups={}",
+                        visits.get()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

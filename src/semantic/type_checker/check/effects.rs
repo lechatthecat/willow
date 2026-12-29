@@ -1,6 +1,8 @@
 use super::*;
+use crate::compiler_db::effects::EffectWitness;
 use crate::diagnostics::checking::Stage;
 use crate::parser::ast::ExprKind;
+use crate::semantic::effects::EffectFacts;
 use crate::semantic::ids::is_self_type_name;
 
 /// Only the authoritative producer can attest that the unit reached
@@ -918,35 +920,7 @@ impl TypeChecker {
             return Analysis::GraphOnly;
         }
         let imports = std::sync::Arc::clone(&self.effect_index.imports);
-        if let Some((queries, unit)) = &self.effect_queries {
-            let globals = queries.lock_globals(*unit);
-            queries.lock_orders.borrow_mut().insert(
-                *unit,
-                (
-                    super::lock_order::collect(
-                        program,
-                        &self.expr_types,
-                        &|name| self.declaration_name_key(name),
-                        &graph,
-                        &self.analysis_calls,
-                        globals,
-                    ),
-                    std::sync::Arc::clone(&imports),
-                ),
-            );
-        } else {
-            let mut diagnostics = super::lock_order::analyze(
-                program,
-                &self.expr_types,
-                &|name| self.declaration_name_key(name),
-                &graph,
-                &self.analysis_calls,
-            );
-            Stage::LockOrder.stamp(&mut diagnostics, None);
-            for diagnostic in diagnostics {
-                self.push(diagnostic);
-            }
-        }
+        let local_locks = self.collect_lock_order(program, &graph);
 
         if let Some((queries, unit)) = &self.effect_queries {
             queries.record_instance_sites(*unit, &graph, &imports);
@@ -1015,19 +989,13 @@ impl TypeChecker {
             // The source checker has the precise pre-expansion graph and
             // intentionally lacks imported effect summaries. Keep only the
             // diagnostics it would expose on a source abort.
-            if self.source_contract_region || capture_source {
-                let effects = compute();
-                let start = self.errors.len();
-                let generation = self.error_generation;
-                self.report_effect_contracts(program, &graph, &effects.facts, false);
-                self.error_generation = generation;
-                if self.source_contract_region {
-                    Stage::Contract.stamp(&mut self.errors[start..], None);
-                } else {
-                    self.retain_source_contracts(program, start);
-                    self.errors.truncate(start);
-                }
-            }
+            let needs_proof = self.source_contract_region
+                || capture_source
+                || local_locks
+                    .as_ref()
+                    .is_some_and(super::lock_order::Inputs::needs_wait_proofs);
+            let effects = needs_proof.then(compute);
+            self.finish_deferred_effects(program, &graph, effects, local_locks, capture_source);
             self.record_annotation_uses(program, contributions);
             return Analysis::DeferredTemplate;
         }
@@ -1105,12 +1073,107 @@ impl TypeChecker {
         if capture_source {
             self.retain_source_contracts(program, contracts);
         }
-        let waits = self.errors.len();
-        self.report_transitive_lock_effects(&effects.facts);
-        self.report_indirect_lock_effects(&graph, &effects.facts);
-        self.report_scalar_lock_waits();
-        Stage::Wait.stamp(&mut self.errors[waits..], None);
+        self.finish_local_lock_order(local_locks);
+        self.report_lock_waits(&graph, &effects.facts);
         Analysis::Solved(effects)
+    }
+
+    fn finish_deferred_effects(
+        &mut self,
+        program: &Program,
+        graph: &crate::semantic::call_graph::CallGraph,
+        effects: Option<crate::compiler_db::effects::UnitEffects>,
+        locks: Option<super::lock_order::Inputs>,
+        capture_source: bool,
+    ) {
+        let start = self.errors.len();
+        let generation = self.error_generation;
+        if let Some(effects) = &effects {
+            self.report_effect_contracts(program, graph, &effects.facts, false);
+        }
+        let mut contracts = self.errors.split_off(start);
+        let contract_generation = self.error_generation - generation;
+        self.error_generation = generation;
+        self.finish_local_lock_order(locks);
+        // Lock order itself needs the argument proof. If it rejects this source
+        // pass, expose the already solved contracts and waits just as a failure
+        // known before effect analysis would; never solve them a second time.
+        let failed = self.errors.iter().any(Stage::aborts_template);
+        if self.source_contract_region || failed {
+            Stage::Contract.stamp(&mut contracts, None);
+            let start = self.errors.len();
+            self.errors.extend(contracts);
+            if failed {
+                self.error_generation += contract_generation;
+                if capture_source {
+                    self.retain_source_contracts(program, start);
+                }
+                if let Some(effects) = &effects {
+                    self.report_lock_waits(graph, &effects.facts);
+                }
+            }
+        } else if capture_source {
+            let start = self.errors.len();
+            self.errors.extend(contracts);
+            self.retain_source_contracts(program, start);
+            self.errors.truncate(start);
+        }
+    }
+
+    fn report_lock_waits(
+        &mut self,
+        graph: &crate::semantic::call_graph::CallGraph,
+        facts: &EffectFacts<EffectWitness>,
+    ) {
+        let start = self.errors.len();
+        self.report_transitive_lock_effects(facts);
+        self.report_indirect_lock_effects(graph, facts);
+        self.report_scalar_lock_waits();
+        Stage::Wait.stamp(&mut self.errors[start..], None);
+    }
+
+    fn collect_lock_order(
+        &self,
+        program: &Program,
+        graph: &crate::semantic::call_graph::CallGraph,
+    ) -> Option<super::lock_order::Inputs> {
+        let globals = self
+            .effect_queries
+            .as_ref()
+            .map(|(queries, unit)| queries.lock_globals(*unit))
+            .unwrap_or_default();
+        let inputs = super::lock_order::collect(
+            program,
+            &self.expr_types,
+            &|name| self.declaration_name_key(name),
+            graph,
+            &self.analysis_calls,
+            globals,
+        );
+        if let Some((queries, unit)) = &self.effect_queries {
+            queries.lock_orders.borrow_mut().insert(
+                *unit,
+                (inputs, std::sync::Arc::clone(&self.effect_index.imports)),
+            );
+            None
+        } else {
+            Some(inputs)
+        }
+    }
+
+    fn finish_local_lock_order(&mut self, inputs: Option<super::lock_order::Inputs>) {
+        let Some(inputs) = inputs else {
+            return;
+        };
+        let mut diagnostics = super::lock_order::analyze_all(
+            vec![(crate::module::UnitId::ENTRY, inputs)],
+            |_, _| None,
+            |span| self.judged_locks.get(&span) == Some(&None),
+        );
+        Stage::LockOrder.stamp(&mut diagnostics, None);
+        for diagnostic in diagnostics {
+            self.push(diagnostic);
+        }
     }
 
     fn capture_source_contracts(&self, program: &Program) -> bool {

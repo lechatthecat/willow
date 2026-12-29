@@ -8,7 +8,8 @@ pub(super) enum Root {
     Parameter(usize),
     /// Checked value-array parameter: no caller-visible writes through aliases.
     ReadOnlyParameter(usize),
-    Fresh(String),
+    /// Allocation identity and its innermost loop, preserved through aliases.
+    Fresh(String, Option<usize>),
     Stack(String),
     Field(Box<Root>, String),
     Index(Box<Root>, Option<i128>),
@@ -27,13 +28,13 @@ impl Root {
         }
     }
     pub fn private(&self) -> bool {
-        matches!(self.owner(), Self::Fresh(_) | Self::Stack(_))
+        matches!(self.owner(), Self::Fresh(..) | Self::Stack(_))
     }
     /// Only direct fields of known storage are projected. Nested mutable object
     /// identities require their own proof, never an invented path identity.
     pub fn field(self, field: &str) -> Self {
         match self {
-            Self::Parameter(_) | Self::ReadOnlyParameter(_) | Self::Fresh(_) | Self::Stack(_) => {
+            Self::Parameter(_) | Self::ReadOnlyParameter(_) | Self::Fresh(..) | Self::Stack(_) => {
                 Self::Field(Box::new(self), field.into())
             }
             Self::Immutable => Self::Immutable,
@@ -42,7 +43,7 @@ impl Root {
     }
     pub fn index(self, index: Option<i128>) -> Self {
         match self {
-            Self::Parameter(_) | Self::ReadOnlyParameter(_) | Self::Fresh(_) | Self::Stack(_) => {
+            Self::Parameter(_) | Self::ReadOnlyParameter(_) | Self::Fresh(..) | Self::Stack(_) => {
                 Self::Index(Box::new(self), index)
             }
             Self::Immutable => Self::Immutable,

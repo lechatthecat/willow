@@ -506,11 +506,11 @@ impl BodyRegion {
         &self,
         unit: UnitId,
         id: FunctionId,
-        proof: Option<crate::semantic::type_checker::PanicEvidence>,
+        proof: Option<crate::ai::ComponentEvidence>,
     ) -> Option<crate::ai::CapturedUnit> {
         let mut capture = self.effects.analysis.borrow_mut().take()?.remove(&unit)?;
         if let Some(proof) = proof {
-            capture.replace_panic_evidence(id, proof);
+            capture.replace_component_evidence(id, proof);
         }
         Some(capture)
     }
@@ -518,18 +518,13 @@ impl BodyRegion {
     fn component_proofs(
         &self,
         unit: UnitId,
-    ) -> impl Iterator<
-        Item = (
-            (UnitId, FunctionId),
-            crate::semantic::type_checker::PanicEvidence,
-        ),
-    > + use<> {
+    ) -> impl Iterator<Item = ((UnitId, FunctionId), crate::ai::ComponentEvidence)> + use<> {
         self.effects
             .analysis
             .borrow_mut()
             .as_mut()
             .and_then(|c| c.get_mut(&unit))
-            .map(|capture| capture.take_panic_evidence())
+            .map(|capture| capture.take_component_evidence())
             .unwrap_or_default()
             .into_iter()
             .map(move |(id, proof)| ((unit, id), proof))
@@ -1081,6 +1076,7 @@ impl RetainedFrontend {
         &mut self,
         edit: &mut EditProof<'_>,
         staged: &EffectQueries,
+        waits: &super::effects::waiting::WaitJudgments,
     ) -> Option<ProofPatch> {
         let unit = edit.unit;
         let shift = edit.shift;
@@ -1238,7 +1234,12 @@ impl RetainedFrontend {
                     })
                 });
             for &u in &source_units {
-                early.extend(candidate.diagnostics(Some(u), |_, _| None, &locate));
+                early.extend(candidate.diagnostics(
+                    Some(u),
+                    |_, _| None,
+                    &locate,
+                    |span| waits.proves_safe(span),
+                ));
             }
             let order = |d: &Diagnostic| {
                 let span = d.primary_span().unwrap_or_else(Span::dummy);
@@ -1255,6 +1256,7 @@ impl RetainedFrontend {
                     None,
                     |u, target| base.external_target(u, &target, &locks.get(&u)?.1),
                     &locate,
+                    |span| waits.proves_safe(span),
                 ));
                 Stage::Build.append(&mut proof_errors, build);
             } else {

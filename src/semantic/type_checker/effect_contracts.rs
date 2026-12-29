@@ -1159,6 +1159,19 @@ impl TypeChecker {
                 problem = problem.seed(id, effects.intersection(CONTRACT_EFFECTS), None);
                 continue;
             }
+            // Memberwise initializers execute no user body. Their allocation
+            // is recorded at the caller. Resolve the owning type canonically
+            // so imported declarations receive the same proof as local ones.
+            if id.name().as_ref() == "init"
+                && id.owner_type().is_some_and(|owner| {
+                    self.symbols
+                        .lookup_class(&owner.to_string())
+                        .is_some_and(|class| class.constructor.is_none())
+                })
+            {
+                problem = problem.seed(id, RuntimeEffects::NONE, None);
+                continue;
+            }
             // A function value a callee of another unit returned: that unit
             // published its own body's summary; the judgment instantiated the
             // parameters it invokes at each edge.
@@ -1192,14 +1205,7 @@ impl TypeChecker {
                     })
                 })
                 .flatten();
-            let local = graph.get(&id).is_some()
-                || (id.is_lambda() && retained_lambda.is_none())
-                || (id.name().as_ref() == "init"
-                    && id.owner().is_some_and(|owner| {
-                        self.symbols.lookup_class(&owner).is_some_and(|info| {
-                            info.constructor.is_none() && id.namespace().is_none()
-                        })
-                    }));
+            let local = graph.get(&id).is_some() || (id.is_lambda() && retained_lambda.is_none());
             if !local
                 && let Some(input) = self
                     .generics

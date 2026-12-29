@@ -279,6 +279,9 @@ pub(crate) struct Inputs<'a> {
     /// the checked callable identity belonging to this concrete body.
     pub origins: HashMap<(Option<FunctionId>, Span), Option<FunctionId>>,
     pub super_calls: HashMap<Span, FunctionId>,
+    /// Checked constructor layouts survive scoped body replay, including
+    /// inherited and imported fields absent from this program fragment.
+    pub memberwise: HashMap<Span, &'a [String]>,
     /// Spans of recorded indirect calls, including callback arguments handed
     /// to callees without a Willow body.
     pub indirect: HashSet<Span>,
@@ -325,9 +328,6 @@ impl ForeignSummary {
 
 /// Unit-wide declarations the capture resolves sites against.
 struct Tables<'a> {
-    /// Classes built by the implicit memberwise constructor: `new C(a, b)`
-    /// stores each argument in the instance field of the same position.
-    classes: HashMap<&'a str, Vec<&'a str>>,
     /// Interface-method dispatch nodes of this unit.
     interfaces: HashSet<FunctionId>,
     /// Callables with a captured body.
@@ -836,19 +836,30 @@ fn call_value<'p>(
         frame.classes.insert(e.id(), n.class_name.as_str());
     }
     match &e.kind {
-        ExprKind::New { data: n } => match tables.classes.get(n.class_name.as_str()) {
-            Some(fields) if fields.len() == args.len() => {
-                let site = &frame.body.sites[index];
-                Operand::Fields(Arc::new(
-                    fields
-                        .iter()
-                        .zip(&site.args)
-                        .map(|(f, op)| ((*f).to_owned(), op.clone()))
-                        .collect(),
-                ))
+        ExprKind::New { .. } => {
+            match inputs.memberwise.get(&e.span()) {
+                Some(fields) if fields.len() == args.len() => {
+                    Operand::Fields(Arc::new(
+                        fields
+                            .iter()
+                            .zip(args)
+                            // Memberwise initialization stores the value itself.
+                            // Ordinary call arguments erase non-callable data, but
+                            // doing so here loses nested aggregate field values.
+                            .map(|(field, arg)| {
+                                (
+                                    field.clone(),
+                                    frame.values.get(&arg.expr.id()).cloned().unwrap_or_else(
+                                        || argument(inputs, &frame.values, &arg.expr),
+                                    ),
+                                )
+                            })
+                            .collect(),
+                    ))
+                }
+                _ => Operand::Ret(frame.body.id, index),
             }
-            _ => Operand::Ret(frame.body.id, index),
-        },
+        }
         _ => Operand::Ret(frame.body.id, index),
     }
 }
@@ -1040,7 +1051,6 @@ fn capture_root<'p>(
 fn capture(inputs: &Inputs<'_>, declared: &CallGraph) -> Vec<Body> {
     let mut out = Vec::new();
     let mut tables = Tables {
-        classes: HashMap::new(),
         interfaces: HashSet::new(),
         bodies: HashSet::new(),
         declared,
@@ -1078,22 +1088,6 @@ fn capture(inputs: &Inputs<'_>, declared: &CallGraph) -> Vec<Body> {
             _ => {}
         }
     }
-    tables.classes = inputs
-        .program
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Class(c) if c.base_class.is_none() && c.constructors.is_empty() => Some((
-                c.name.as_str(),
-                c.fields
-                    .iter()
-                    .filter(|f| !f.is_static())
-                    .map(|f| f.name.as_str())
-                    .collect(),
-            )),
-            _ => None,
-        })
-        .collect();
     for item in &inputs.program.items {
         match item {
             Item::Function(f) if f.rust_bridge.is_none() => capture_root(
@@ -1751,6 +1745,7 @@ mod capture_index_tests {
                     types: &types,
                     origins,
                     super_calls: HashMap::new(),
+                    memberwise: HashMap::new(),
                     indirect: HashSet::new(),
                     local_target: &|id| id,
                     hierarchy: &hierarchy,

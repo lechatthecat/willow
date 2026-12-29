@@ -1,0 +1,27 @@
+class State {
+    pub static value: Mutex<i64> = Mutex::new(7);
+}
+
+fn pure(x: i64) -> i64 {
+    return x;
+}
+
+fn read_locked(x: i64) -> i64 {
+    lock State::value as value {
+        value;
+    }
+    return x;
+}
+
+fn apply(f: fn(i64) -> i64) -> i64 {
+    return f(7);
+}
+
+fn main() {
+    println(apply(read_locked));
+    let mut result = 0;
+    lock State::value as value {
+        result = apply(pure);
+    }
+    println(result);
+}

@@ -1126,8 +1126,8 @@ fn shared_task_loans_exclude_parent_access_but_allow_shared_children() {
                 let mut left = Regions::default();
                 let mut right = Regions::default();
                 left.shared_loans
-                    .insert(Root::Fresh("a".into()), at.clone());
-                let owner = Root::Fresh(if same_owner { "a" } else { "b" }.into());
+                    .insert(Root::Fresh("a".into(), None), at.clone());
+                let owner = Root::Fresh(if same_owner { "a" } else { "b" }.into(), None);
                 let root = match projection {
                     0 => owner,
                     1 => owner.field("value"),
@@ -1171,9 +1171,9 @@ fn extended_index_overlap_is_symmetric_and_wildcards_overlap() {
         let mut a = Regions::default();
         let mut b = Regions::default();
         a.writes
-            .insert(Root::Fresh("array".into()).index(left), at.clone());
+            .insert(Root::Fresh("array".into(), None).index(left), at.clone());
         b.reads
-            .insert(Root::Fresh("array".into()).index(right), at.clone());
+            .insert(Root::Fresh("array".into(), None).index(right), at.clone());
         let reasons = regions::reasons(&a, &b, &Default::default(), &mut Work::default());
         assert_eq!(!reasons.is_empty(), conflict, "{left:?} {right:?}");
     }
@@ -1261,7 +1261,7 @@ fn extended_assignment_receiver_identity_precedes_value_rebinding() {
             .unwrap()
             .id;
         let body = &inputs.bodies[id];
-        let root = regions::Root::Fresh(body.operations[0].value.binding.clone().unwrap());
+        let root = regions::Root::Fresh(body.operations[0].value.binding.clone().unwrap(), None);
         let expected = if indexed {
             root.index(Some(0))
         } else {

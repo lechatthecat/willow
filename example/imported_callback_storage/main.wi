@@ -1,0 +1,14 @@
+import callbacks;
+
+fn inspect(holder: callbacks::Holder) -> i64 {
+    let callback = holder.callback;
+    return callback(7);
+}
+
+fn main() {
+    let operation = callbacks::apply;
+    let mutex = Mutex::new(0);
+    lock mutex as value {
+        println(operation(inspect));
+    }
+}

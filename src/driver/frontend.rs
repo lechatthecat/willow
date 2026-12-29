@@ -1302,6 +1302,7 @@ fn check_frontend(
                     .get(&unit)
                     .and_then(|(_, imports)| db.effects.external_target(unit, &target, imports))
             },
+            |span| wait_judgments.proves_safe(span),
         );
         // A lock-order witness names the acquisitions and calls that must
         // be staged together even if the source is unchanged on a retry.

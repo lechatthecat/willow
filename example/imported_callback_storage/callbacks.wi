@@ -1,0 +1,9 @@
+pub class Holder {
+    pub callback: fn(i64) -> i64;
+}
+
+fn identity(value: i64) -> i64 { return value; }
+
+pub fn apply(callback: fn(Holder) -> i64) -> i64 {
+    return callback(new Holder(identity));
+}

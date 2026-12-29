@@ -298,14 +298,14 @@ fn owner_effects_rebase_lexical_ids_and_replace_component_proofs() {
             "fn main(){let n=1;let f=|x:i64|x+n;println(f(2));}",
             "main",
             3,
-            1,
+            0,
         ),
         ("fn a(){} fn main(){let a=3;}", "a", 1, 1),
         (
             "fn main(){let n=1; let f=|x:i64| leaf(x)+n;println(f(2));}",
             "main",
             4,
-            1,
+            0,
         ),
         (
             "fn a(x:i64)->i64{if x==0{return leaf(x);}return b(x);} fn b(x:i64)->i64{return a(x);} fn main(){println(a(2));}",
@@ -2447,11 +2447,7 @@ fn owner_effects_inventory_rechecks_provider_callback_safety() {
         ("@effects(no_io) pub fn safe(){apply(pure);}", Some("E2610")),
         (
             "class G{pub static a:Mutex<i64> =Mutex::new(1);} fn risk(x:i64)->i64{lock G::a as y{y;}return x;} pub fn safe(){lock G::a as y{apply(pure);}}",
-            Some("E2604"),
-        ),
-        (
-            "class G{pub static data:Array<i64> = [1];} fn risk(x:i64)->i64{println(G::data.len());return x;} fn work(){apply(pure);} pub fn safe(){spawn work();}",
-            Some("E2402"),
+            Some("E2605"),
         ),
     ] {
         let imports = if context.contains("Array") {
@@ -2469,9 +2465,49 @@ fn owner_effects_inventory_rechecks_provider_callback_safety() {
             "import prov; fn main(){prov::safe();BODY}",
             &["", "prov::wrap(1);", ""],
             "apply",
-            code,
+            None,
         );
+        if let Some(code) = code {
+            let project = Project::new();
+            let provider = format!("{imports}{callbacks}{WRAPPER}{context}");
+            fs::write(project.0.join("prov.wi"), &provider).unwrap();
+            fs::write(
+                project.0.join("main.wi"),
+                "import prov; fn main(){prov::safe();prov::wrap(1);}",
+            )
+            .unwrap();
+            assert!(
+                compare_revision(&project, &["check", "main.wi"])
+                    .status
+                    .success()
+            );
+            // The unrelated wrapper must not contaminate apply(pure), while
+            // changing this call's actual callback must invalidate its proof.
+            fs::write(
+                project.0.join("prov.wi"),
+                provider.replace("apply(pure)", "apply(risk)"),
+            )
+            .unwrap();
+            let result = compare_revision(&project, &["check", "main.wi"]);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(
+                diagnostic_text(&result).contains(code),
+                "{}",
+                stderr(&result)
+            );
+        }
     }
+    // Task sharing uses build-wide reachability, independently from the
+    // argument-sensitive effect and lock contracts checked above.
+    compare_callback_changes(
+        &format!(
+            "import std::collections::Array;fn pure(x:i64)->i64{{return x;}}{WRAPPER}class G{{pub static data:Array<i64>=[1];}}fn risk(x:i64)->i64{{println(G::data.len());return x;}}fn work(){{apply(pure);}}pub fn safe(){{spawn work();}}"
+        ),
+        "import prov;fn main(){prov::safe();BODY}",
+        &["", "prov::wrap(1);", ""],
+        "apply",
+        Some("E2402"),
+    );
 }
 
 #[test]
@@ -2598,7 +2634,16 @@ fn owner_effects_inventory_observes_storage_before_first_callback_use() {
     let frame = "import prov; fn pure(x:i64)->i64{return x;} fn risk(x:i64)->i64{return x+1;} class Box{pub f:fn(i64)->i64;} fn change(){prov::other();} @effects(no_panic) fn read(){BODY} fn main(){read();}";
     let provider = "pub class Thing{} pub fn other()->Thing{return new Thing();}";
     let read = "let h=risk;h;let b=new Box(pure);let g=b.f;g(1);";
-    compare_callback_changes(provider, frame, &["", read, ""], "read", Some("E2610"));
+    // Merely storing an unused risky callback does not taint the pure value
+    // selected from a different object. Calling the risky value still fails.
+    compare_callback_changes(provider, frame, &["", read, ""], "read", None);
+    compare_callback_changes(
+        provider,
+        frame,
+        &["", &read.replace("new Box(pure)", "new Box(risk)"), ""],
+        "read",
+        Some("E2610"),
+    );
     compare_callback_changes(
         provider,
         &frame.replace("@effects(no_panic) ", ""),
@@ -6243,3 +6288,9 @@ fn owner_publication_fanout_serves_shutdown_at_the_exchange_boundary() {
     project.check("main.wi");
     assert!(is_retained_noop(&project.check("main.wi")));
 }
+
+#[path = "compiler_owner/effect_judgments.rs"]
+mod effect_judgments;
+
+#[path = "compiler_owner/lock_arguments.rs"]
+mod lock_arguments;

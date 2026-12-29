@@ -1022,11 +1022,10 @@ impl Builder<'_, '_> {
             return Root::Parameter(0);
         }
         if !reference && self.fresh(expression) {
-            return Root::Fresh(format!(
-                "{}:allocation:{}",
-                self.owner,
-                expression.span().start
-            ));
+            return Root::Fresh(
+                format!("{}:allocation:{}", self.owner, expression.span().start),
+                self.active_loops.back().map(|span| span.start),
+            );
         }
         if let Some(symbol) = self.symbol(expression) {
             if self.loop_rebound(symbol)
@@ -1293,7 +1292,10 @@ impl Builder<'_, '_> {
         });
         if let Some(symbol) = found {
             let root = if self.fresh(&stmt.init) {
-                Root::Fresh(symbol.id.clone())
+                Root::Fresh(
+                    symbol.id.clone(),
+                    self.active_loops.back().map(|span| span.start),
+                )
             } else {
                 self.root(&stmt.init, false)
             };
@@ -1350,6 +1352,21 @@ impl Builder<'_, '_> {
         }
         self.roots.insert(symbol.id.clone(), root);
     }
+    fn loop_loan_provenance(&self, op: &mut RawOperation, root: &Root, span: Span) {
+        let current = self.active_loops.back().map(|span| span.start);
+        let certainty = match root.owner() {
+            Root::Fresh(_, origin) if *origin != current => Certainty::Policy,
+            Root::Parameter(_) | Root::ReadOnlyParameter(_) if current.is_some() => {
+                Certainty::Policy
+            }
+            Root::Unknown if current.is_some() => Certainty::Unknown,
+            _ => return,
+        };
+        // This restricts a proposed spawn, not the ordinary callee's effects.
+        // The root is the argument-evaluation snapshot, including its origin.
+        self.reason(op, "rewrite.loan-loop", certainty, span);
+    }
+
     fn shared_loan_provenance(&self, op: &mut RawOperation, argument: &Expr) {
         let fact = self.checked.and_then(|f| f.array_loans.get(&argument.id()));
         if fact == Some(&None) {
@@ -1941,6 +1958,9 @@ impl Builder<'_, '_> {
                 .and_then(|f| f.reference_arg_modes.get(&argument.id()))
             {
                 let root = values.get(&argument.id()).cloned().unwrap_or(Root::Unknown);
+                if retain_arguments {
+                    self.loop_loan_provenance(op, &root, argument.span());
+                }
                 if self.ty(argument).is_some_and(|ty| {
                     crate::semantic::builtin_types::resolve(ty).is_some_and(|ty| {
                         matches!(
@@ -1981,6 +2001,10 @@ impl Builder<'_, '_> {
                 // the call; immutable value slots retain their storage identity.
                 if mode.mutable
                     && !self.ty(argument).is_some_and(|ty| self.immutable(ty))
+                    // A mutable method receiver can change fields, but `self`
+                    // cannot rebind the caller's object-valued variable slot.
+                    // Escapes and collection resizes are handled separately.
+                    && receiver.is_none_or(|object| object.id() != argument.id())
                     && let Some(symbol) = self.symbol(argument)
                 {
                     let id = symbol.id.clone();
@@ -2014,6 +2038,9 @@ impl Builder<'_, '_> {
                         self.shared_loan_provenance(op, argument);
                     }
                     let root = values.get(&argument.id()).cloned().unwrap_or(Root::Unknown);
+                    if retain_arguments {
+                        self.loop_loan_provenance(op, &root, argument.span());
+                    }
                     if !root.private() && !matches!(root, Root::ReadOnlyParameter(_)) {
                         self.reason(op, "ownership.loan", Certainty::Policy, argument.span());
                         if let Some(reason) = op
@@ -2054,12 +2081,15 @@ impl Builder<'_, '_> {
                             reason.detail = Some("Shared task loans require a direct variable argument at this site.".into());
                         }
                     }
+                    let root = values.get(&argument.id()).cloned().unwrap_or(Root::Unknown);
+                    if retain_arguments {
+                        self.loop_loan_provenance(op, &root, argument.span());
+                    }
                     let loans = if retain_arguments {
                         &mut op.regions.loans
                     } else {
                         &mut op.regions.evaluation_loans
                     };
-                    let root = values.get(&argument.id()).cloned().unwrap_or(Root::Unknown);
                     loans
                         .entry(root.clone())
                         .or_insert_with(|| location(self.path, argument.span()));

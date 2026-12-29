@@ -198,6 +198,21 @@ fn function_flow_external_storage_calls() {
                 "class Local { pub f:fn(i64)->i64; } fn inspect(h:lib::Holder)->i64 { let f=h.f; return f(1); }",
                 "let anchor=new Local(safe); let op=lib::use_holder; return op(inspect);",
             ),
+            (
+                "callback-object-direct",
+                "fn inspect(h:lib::Holder)->i64 { let f=h.f; return f(1); }",
+                "return lib::use_holder(inspect);",
+            ),
+            (
+                "callback-object-stored",
+                "fn inspect(h:lib::Holder)->i64 { let f=h.f; return f(1); }",
+                "let callbacks=[inspect]; let callback=callbacks[0]; let op=lib::use_holder; return op(callback);",
+            ),
+            (
+                "callback-object-lambda",
+                "",
+                "let op=lib::use_holder; return op(|h:lib::Holder| { let f=h.f; return f(1); });",
+            ),
         ] {
             verify(
                 &format!("{label}-{target}"),
@@ -206,11 +221,13 @@ fn function_flow_external_storage_calls() {
                 body,
                 target == "slow",
                 // The callee itself comes from another module in one case.
-                Some(if label == "unknown-callee" {
-                    "function-flow-unresolved-source"
-                } else {
-                    "function-flow-unknown-storage"
-                }),
+                Some(
+                    if matches!(label, "callback-object-direct" | "unknown-callee") {
+                        "function-flow-unresolved-source"
+                    } else {
+                        "function-flow-unknown-storage"
+                    },
+                ),
             );
         }
     }

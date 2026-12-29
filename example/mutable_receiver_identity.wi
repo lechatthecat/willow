@@ -1,0 +1,23 @@
+class Pair {
+    pub left: i64;
+    pub right: i64;
+
+    pub fn touch(&mut self) -> bool {
+        self.left = 3;
+        return true;
+    }
+}
+
+fn store(value: &mut i64) {
+    value = 7;
+}
+
+fn main() {
+    let mut pair = new Pair(1, 2);
+    if pair.touch() {
+        store(&mut pair.left);
+        store(&mut pair.right);
+    }
+    println(pair.left);
+    println(pair.right);
+}

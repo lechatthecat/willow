@@ -676,9 +676,9 @@ pub(super) fn capture(
 #[cfg(test)]
 fn assert_fact_work(snapshot: &Snapshot, visits: usize) {
     let edges: usize = snapshot.functions.iter().map(|f| f.callees.len()).sum();
-    // Each of the six peels visits every function once and every call edge
+    // Each of the seven peels visits every function once and every call edge
     // at most twice: once when indexing targets, once when releasing a caller.
-    assert!(visits <= 6 * snapshot.functions.len() + 12 * edges);
+    assert!(visits <= 7 * snapshot.functions.len() + 14 * edges);
     eprintln!(
         "checked functions={} edges={edges} graph_visits={visits}",
         snapshot.functions.len()
@@ -687,6 +687,7 @@ fn assert_fact_work(snapshot: &Snapshot, visits: usize) {
 
 #[derive(Clone, Copy)]
 enum Property {
+    Nonretaining,
     ShareableCallable,
     NoncapturingCallable,
     Pure,
@@ -697,6 +698,7 @@ enum Property {
 impl Property {
     fn known(self, fact: &Checked) -> bool {
         match self {
+            Self::Nonretaining => fact.nonretaining,
             Self::ShareableCallable => fact.shareable_callable,
             Self::NoncapturingCallable => fact.noncapturing_callable,
             Self::Pure => fact.pure,
@@ -707,7 +709,8 @@ impl Property {
     }
     fn local(self, fact: &Checked) -> bool {
         match self {
-            Self::ShareableCallable
+            Self::Nonretaining
+            | Self::ShareableCallable
             | Self::NoncapturingCallable
             | Self::Pure
             | Self::ImmutableResult => fact.dispatch,
@@ -717,6 +720,7 @@ impl Property {
     }
     fn prove(self, fact: &mut Checked) {
         match self {
+            Self::Nonretaining => fact.nonretaining = true,
             Self::ShareableCallable => fact.shareable_callable = true,
             Self::NoncapturingCallable => fact.noncapturing_callable = true,
             Self::Pure => fact.pure = true,
@@ -772,9 +776,10 @@ fn finish_facts(
     }
     // Finite builtin leaves discharge only progress. Panic freedom separately
     // requires their typed ABI summary; neither proves purity or result ownership.
-    // Six monotone DAG peels visit each node/edge a constant number of times.
+    // Seven monotone DAG peels visit each node/edge a constant number of times.
     let mut visits = 0;
     for property in [
+        Property::Nonretaining,
         Property::ShareableCallable,
         Property::NoncapturingCallable,
         Property::Pure,

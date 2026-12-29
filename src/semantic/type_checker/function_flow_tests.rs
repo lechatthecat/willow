@@ -226,6 +226,17 @@ fn function_flow_explicit_constructor_safe() {
     );
 }
 #[test]
+fn function_flow_explicit_constructor_waits_are_preserved() {
+    for extra in [
+        "class Holder { pub init(self) { slow(1); } }",
+        "open class Base { pub init(self) { slow(1); } } class Holder extends Base { pub init(self) { super.init(); } }",
+        "open class Base {} class Holder extends Base { pub init(self) { super.init(); slow(1); } }",
+    ] {
+        reject(extra, "", "let h=new Holder();");
+    }
+}
+
+#[test]
 fn function_flow_full_type_fallback() {
     let errors = check(
         "fn safe(x:i64)->i64 { return x; } fn slow(x:Channel<i64>)->i64 { return x.recv(); } pub fn apply(f:fn(i64)->i64)->i64 { return f(1); } fn main() { let unused=slow; let m=Mutex::new(0); lock m as v { apply(safe); } }",
