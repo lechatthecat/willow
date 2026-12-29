@@ -408,8 +408,15 @@ impl Analysis {
                         bits &= !RuntimeEffects::MAY_SUSPEND.bits();
                     }
                     let location = w.location().cloned();
+                    // A bridge's declared bounds do not prove what foreign
+                    // code does. Its local blocking-pool dispatch, however,
+                    // is a compiler-generated wait at the Willow call site.
+                    let foreign_wait = w.kind == WitnessKind::Wait
+                        && bits == RuntimeEffects::MAY_SUSPEND.bits()
+                        && w.cause.as_ref().is_some_and(|cause| !cause.is_conservative);
                     let reason = if w.kind == WitnessKind::ExternalBoundary
-                        || w.operation() == Some(&CapabilityOperation::ExternRust)
+                        || (w.operation() == Some(&CapabilityOperation::ExternRust)
+                            && !foreign_wait)
                     {
                         Some(4)
                     } else if w.operation() == Some(&CapabilityOperation::IndirectCall) {
@@ -1596,6 +1603,55 @@ mod tests {
         let mut s = fixture(1);
         witness(&mut s, 0, 1, "external-boundary", "ffi");
         assert!(reason(&output(&s, 0), "external-interop"));
+    }
+    #[test]
+    fn foreign_dispatch_wait_is_distinct_from_external_bounds() {
+        for effect in [
+            RuntimeEffects::MAY_SUSPEND,
+            RuntimeEffects::MAY_IO,
+            RuntimeEffects::MAY_ALLOCATE,
+        ] {
+            for conservative in [false, true] {
+                for external in [false, true] {
+                    for transitive in [false, true] {
+                        let mut s = fixture(2);
+                        witness(
+                            &mut s,
+                            1,
+                            effect.bits(),
+                            if external {
+                                "external-boundary"
+                            } else {
+                                "wait"
+                            },
+                            "extern rust",
+                        );
+                        s.semantic.witnesses.get_mut("f1").unwrap()[0]
+                            .witness
+                            .cause
+                            .as_mut()
+                            .unwrap()
+                            .is_conservative = conservative;
+                        link(&mut s, 0, 1);
+                        s.functions[0].runtime_effects = effect.bits();
+                        let state = Analysis::new(&s)
+                            .typed_output(usize::from(!transitive))
+                            .into_iter()
+                            .find(|state| state.effect == effect.bits())
+                            .unwrap();
+                        assert_eq!(
+                            state.state,
+                            if effect == RuntimeEffects::MAY_SUSPEND && !conservative && !external {
+                                State::May
+                            } else {
+                                State::Unknown
+                            },
+                            "{effect:?} conservative={conservative} external={external} transitive={transitive}"
+                        );
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn unavailable_witness_is_unknown() {

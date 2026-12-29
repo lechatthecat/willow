@@ -5179,8 +5179,15 @@ fn call_storage_control_and_callable_edits_match_cold_checks() {
             .frontend;
         let work = &state.work;
         let effects = &state.frontend.db.effects;
+        // A retained enclosing function checks its lexical callback bodies
+        // too. These fixtures use only zero-argument `||` lambdas; count them
+        // separately from the unchanged bound on named owners. For example,
+        // repairing `run` and its caller with two callbacks needs four bodies.
+        let lexical_bodies = src.matches("||").count();
         assert!(
-            work.bodies <= 3 && work.compared <= 8 && work.recomputed <= 3,
+            work.bodies <= 3 + lexical_bodies
+                && work.compared <= 8 + lexical_bodies
+                && work.recomputed <= 3,
             "bodies={} compared={} recomputed={} for {src}",
             work.bodies,
             work.compared,

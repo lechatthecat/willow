@@ -217,11 +217,11 @@ fn assert_contracts_unproven(report: &Value) {
             .find(|cause| cause["side"] == "target" && cause["effect"][0] == effect)
             .unwrap();
         // An unreviewed call parks the task on the blocking pool at the call
-        // site, so suspension is a compiler fact; I/O stays an external bound.
+        // site, so suspension is a compiler fact; foreign I/O is unknown.
         let certainty = if effect == "may-suspend" {
             "compiler-proven"
         } else {
-            "conservative-bound"
+            "unknown"
         };
         assert_eq!(cause["certainty"], certainty, "{report}");
         if effect == "may-suspend" {

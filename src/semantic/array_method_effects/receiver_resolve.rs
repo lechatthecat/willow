@@ -1,7 +1,7 @@
 use super::*;
 
 impl<'a> TypeIndex<'a> {
-    pub(super) fn declaring_class(
+    pub(super) fn declaring_member(
         &mut self,
         decls: &Declarations<'_>,
         mut id: usize,
@@ -17,9 +17,12 @@ impl<'a> TypeIndex<'a> {
             {
                 break *v;
             }
-            if visited.len() >= decls.classes.len() {
-                break None;
-            }
+            // A provisional negative entry also terminates cycles. Both
+            // successful and unresolved paths remain local to this snapshot.
+            self.member_owners
+                .entry((id, method))
+                .or_default()
+                .insert(field.to_owned(), None);
             visited.push(id);
             #[cfg(test)]
             FIELD_LOOKUPS.set(FIELD_LOOKUPS.get() + 1);
@@ -28,17 +31,43 @@ impl<'a> TypeIndex<'a> {
             {
                 break Some(id);
             }
-            let class = decls.classes[id];
-            let Some(base) = class
-                .base_class
-                .as_ref()
-                .and_then(|b| decls.class_names.lookup(class.span.file_id, &b.spelling()))
-            else {
-                break None;
+            let base = if let Some(class) = decls.classes.get(id) {
+                let Some(base) = class.base_class.as_ref() else {
+                    break None;
+                };
+                #[cfg(test)]
+                MEMBER_PARENT_EDGES.set(MEMBER_PARENT_EDGES.get() + 1);
+                let Some(base) = decls
+                    .class_names
+                    .lookup(class.span.file_id, &base.spelling())
+                else {
+                    break None;
+                };
+                if !decls.class_parameters[base].is_empty() {
+                    break None;
+                }
+                base
+            } else {
+                if !method {
+                    break None;
+                }
+                let interface = decls.interfaces[id - decls.classes.len()];
+                // Desugaring composes inherited methods into the child. For
+                // raw declarations, resolve only one fully known parent;
+                // never pick an arbitrary unresolved diamond branch.
+                let [base] = interface.extends.as_slice() else {
+                    break None;
+                };
+                #[cfg(test)]
+                MEMBER_PARENT_EDGES.set(MEMBER_PARENT_EDGES.get() + 1);
+                let Some(base) = decls.interface_names.lookup(interface.span.file_id, base) else {
+                    break None;
+                };
+                if !decls.interface_parameters[base].is_empty() {
+                    break None;
+                }
+                decls.classes.len() + base
             };
-            if !decls.class_parameters[base].is_empty() {
-                break None;
-            }
             id = base;
         };
         for owner in visited {
@@ -540,15 +569,29 @@ impl<'a> ReceiverResolver<'a, '_> {
         let (Type::Named(name) | Type::Generic(name, _)) = &**ty else {
             return None;
         };
-        let owner = self.decls.class_names.lookup(ty.file(), name)?;
+        let owner = self.decls.class_names.lookup(ty.file(), name).or_else(|| {
+            self.decls
+                .interface_names
+                .lookup(ty.file(), name)
+                .map(|id| self.decls.classes.len() + id)
+        })?;
         let id = self
             .types
-            .declaring_class(self.decls, owner, method, true)?;
+            .declaring_member(self.decls, owner, method, true)?;
+        let (parameters, file) = if let Some(class) = self.decls.classes.get(id) {
+            (&self.decls.class_parameters[id], class.span.file_id)
+        } else {
+            let id = id - self.decls.classes.len();
+            (
+                &self.decls.interface_parameters[id],
+                self.decls.interfaces[id].span.file_id,
+            )
+        };
         self.types.project(
             ty,
             self.decls.method_results[&(id, method)],
-            &self.decls.class_parameters[id],
-            self.decls.classes[id].span.file_id,
+            parameters,
+            file,
             self.decls,
         )
     }
@@ -935,7 +978,7 @@ impl<'a> ReceiverResolver<'a, '_> {
                 let owner = self.decls.class_names.lookup(ty.file(), name)?;
                 let id = self
                     .types
-                    .declaring_class(self.decls, owner, field, false)?;
+                    .declaring_member(self.decls, owner, field, false)?;
                 self.types.project(
                     &ty,
                     &self.decls.fields[&(id, field.as_str())].ty,

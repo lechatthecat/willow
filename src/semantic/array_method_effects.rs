@@ -870,6 +870,7 @@ struct Declarations<'a> {
     interfaces: Vec<&'a InterfaceDecl>,
     functions: Vec<&'a FunctionDecl>,
     class_parameters: Vec<HashMap<&'a str, usize>>,
+    interface_parameters: Vec<HashMap<&'a str, usize>>,
     enum_parameters: Vec<HashMap<&'a str, usize>>,
     enum_files: Vec<FileId>,
     enum_names: DeclNames<'a>,
@@ -1007,8 +1008,16 @@ fn declarations<'a>(
                     .iter()
                     .map(move |m| ((id, m.name.as_str()), &m.return_type))
             })
+            .chain(interfaces.iter().enumerate().flat_map(|(id, interface)| {
+                let owner = classes.len() + id;
+                interface
+                    .methods
+                    .iter()
+                    .map(move |m| ((owner, m.name.as_str()), &m.return_type))
+            }))
             .collect(),
         class_parameters: classes.iter().map(|c| index(&c.type_params)).collect(),
+        interface_parameters: interfaces.iter().map(|i| index(&i.type_params)).collect(),
         enum_parameters: enums.iter().map(|e| index(&e.type_params)).collect(),
         classes,
         interfaces,
@@ -1867,6 +1876,7 @@ thread_local! {
     static SUBSTITUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CANONICAL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FIELD_LOOKUPS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    static MEMBER_PARENT_EDGES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     static MEMBER_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MEMBER_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CHILD_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1911,6 +1921,17 @@ mod tests {
     #[test]
     fn generic_member_access_indexes_parameters_once_per_declaration() {
         use crate::{lexer::Lexer, parser::Parser};
+        let prelude_parameters: usize = crate::prelude::program()
+            .items
+            .iter()
+            .filter_map(|item| {
+                if let Item::Interface(interface) = item {
+                    Some(interface.type_params.len())
+                } else {
+                    None
+                }
+            })
+            .sum();
         for n in [16, 64, 256] {
             let params = (0..n)
                 .map(|i| format!("T{i}"))
@@ -1920,7 +1941,7 @@ mod tests {
             let last = n - 1;
             for repeats in [1, n] {
                 let mut source = format!(
-                    "import std::collections::Array;class C<{params}>{{pub xs:T{last};}}enum E<{params}>{{Rows(T{last})}}fn read(c:C<{args}>,e:E<{args}>){{"
+                    "import std::collections::Array;class C<{params}>{{pub xs:T{last};}}enum E<{params}>{{Rows(T{last})}}interface I<{params}>{{fn row(self)->T{last};}}fn read(c:C<{args}>,e:E<{args}>){{"
                 );
                 source.push_str(&"c.xs.len();match e {E::Rows(xs)=>{xs.len();}};".repeat(repeats));
                 source.push('}');
@@ -1934,7 +1955,7 @@ mod tests {
                 RECEIVER_RESOLUTIONS.set(0);
                 let facts = solve(&[("", &program)], &HashMap::new());
                 assert!(!facts[&f.span].unknown);
-                assert_eq!(PARAMETER_BINDINGS.get(), 2 * n);
+                assert_eq!(PARAMETER_BINDINGS.get(), 3 * n + prelude_parameters);
                 assert_eq!(RECEIVER_RESOLUTIONS.get(), 4 * repeats);
                 println!(
                     "generic_arity={n} repetitions={repeats} bindings={} resolutions={}",
@@ -2446,7 +2467,7 @@ mod projection_tests {
                 let mut types = TypeIndex::default();
                 FIELD_LOOKUPS.set(0);
                 for _ in 0..r {
-                    assert_eq!(types.declaring_class(&decls, d, "row", false), Some(0));
+                    assert_eq!(types.declaring_member(&decls, d, "row", false), Some(0));
                 }
                 assert_eq!(FIELD_LOOKUPS.get(), d + 1);
                 println!(
@@ -2454,6 +2475,97 @@ mod projection_tests {
                     FIELD_LOOKUPS.get()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn interface_member_lookup_caches_ancestors_and_failures() {
+        for depth in [1, 4, 16, 64] {
+            for width in [1, 4, 16] {
+                let mut source = String::from("interface Root{fn read(self)->i64;}");
+                for i in 0..depth {
+                    let base = if i == 0 {
+                        "Root".into()
+                    } else {
+                        format!("I{}", i - 1)
+                    };
+                    source.push_str(&format!("interface I{i} extends {base}{{}}"));
+                }
+                for i in 0..width {
+                    source.push_str(&format!("interface Leaf{i} extends I{}{{}}", depth - 1));
+                }
+                let program = parse(&source);
+                let decls = declarations(&[("", &program)], None);
+                let owner = |name: &str| {
+                    decls.classes.len() + decls.interface_names.lookup(FileId::ENTRY, name).unwrap()
+                };
+                let mut types = TypeIndex::default();
+                FIELD_LOOKUPS.set(0);
+                MEMBER_PARENT_EDGES.set(0);
+                for _ in 0..8 {
+                    for leaf in 0..width {
+                        assert_eq!(
+                            types.declaring_member(
+                                &decls,
+                                owner(&format!("Leaf{leaf}")),
+                                "read",
+                                true
+                            ),
+                            Some(owner("Root"))
+                        );
+                        assert_eq!(
+                            types.declaring_member(
+                                &decls,
+                                owner(&format!("Leaf{leaf}")),
+                                "missing",
+                                true
+                            ),
+                            None
+                        );
+                    }
+                }
+                assert!(FIELD_LOOKUPS.get() <= 2 * (depth + width + 1));
+                assert!(MEMBER_PARENT_EDGES.get() <= 2 * (depth + width));
+                println!(
+                    "interface depth={depth} width={width} owners={} edges={}",
+                    FIELD_LOOKUPS.get(),
+                    MEMBER_PARENT_EDGES.get()
+                );
+            }
+        }
+        // Test unsupported/invalid graphs directly: the semantic checker
+        // diagnoses them, while this precheck must not invent a return type.
+        for parents in [
+            "A,B",
+            "B,A",
+            "A,A",
+            "Left,Right",
+            "Missing",
+            "Cycle",
+            "Generic",
+            "Generic<i64>",
+        ] {
+            let mut program = parse(
+                "interface A{fn read(self)->i64;}interface B{fn read(self)->bool;}interface Left extends A{}interface Right extends A{}interface Generic<T>{fn read(self)->T;}interface Cycle extends Child{}interface Child{}",
+            );
+            // The parser rejects generic extends before this pass. Construct
+            // that raw declaration here to exercise its defensive fallback.
+            let Item::Interface(child) = program.items.last_mut().unwrap() else {
+                panic!()
+            };
+            child.extends = parents.split(',').map(str::to_owned).collect();
+            let decls = declarations(&[("", &program)], None);
+            let owner = decls.classes.len()
+                + decls
+                    .interface_names
+                    .lookup(FileId::ENTRY, "Child")
+                    .unwrap();
+            let mut types = TypeIndex::default();
+            assert_eq!(types.declaring_member(&decls, owner, "read", true), None);
+            FIELD_LOOKUPS.set(0);
+            MEMBER_PARENT_EDGES.set(0);
+            assert_eq!(types.declaring_member(&decls, owner, "read", true), None);
+            assert_eq!((FIELD_LOOKUPS.get(), MEMBER_PARENT_EDGES.get()), (0, 0));
         }
     }
 

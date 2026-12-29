@@ -1258,11 +1258,11 @@ impl TypeChecker {
                 bounded |= own.bounded() != RuntimeEffects::NONE;
                 for bit in CONTRACT_BITS {
                     if own.intersects(bit) && !(proven && own.bounded().intersects(bit)) {
+                        // This includes a local Rust bridge dispatch: parking
+                        // on the blocking pool is a concrete Willow operation,
+                        // independent of the unknown foreign implementation.
                         let witness = own.witness(bit).cloned().filter(|w| {
-                            !local
-                                || (w.is_concrete()
-                                    && w.contract_owner() == Some(id)
-                                    && w.lock().is_none_or(|c| c.operation != "extern rust"))
+                            !local || (w.is_concrete() && w.contract_owner() == Some(id))
                         });
                         // A solved runtime bound may include unavailable imported
                         // evidence. Re-resolve those edges against current proofs;

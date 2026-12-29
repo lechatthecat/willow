@@ -18189,3 +18189,79 @@ fn function_pointer_arguments_preserve_readonly_dispatch() {
         );
     }
 }
+
+#[test]
+fn interface_result_types_preserve_readonly_forwarding() {
+    for (ty, value) in [
+        ("i64", "3"),
+        ("bool", "true"),
+        ("String", "\"ok\""),
+        ("Array<i64>", "[3]"),
+    ] {
+        for parents in ["", "Parent", "Parent,Marker", "Marker,Parent"] {
+            for alias in [false, true] {
+                for spawned in [false, true] {
+                    let child = if parents.is_empty() {
+                        String::new()
+                    } else {
+                        format!("interface Child extends {parents} {{}}")
+                    };
+                    let parameter = if parents.is_empty() {
+                        "Parent"
+                    } else {
+                        "Child"
+                    };
+                    let receiver = if alias { "alias" } else { "p" };
+                    let call = if spawned {
+                        format!("let t=spawn {receiver}.read();println(t.join());")
+                    } else {
+                        format!("println({receiver}.read());")
+                    };
+                    let source = format!(
+                        "interface Parent extends Sync{{fn read(self)->{ty};}} interface Marker{{}} {child} class Worker implements {parameter}{{pub fn read(self)->{ty}{{{value}}}}} fn widened(p:{parameter}){{println(1);let alias=p;{call}println(2);}} fn run(c:{parameter}){{widened(c);}} fn main(){{run(new Worker());}}"
+                    );
+                    check_interface_capabilities(&source, None);
+                }
+            }
+        }
+    }
+    for (ty, value) in [("i64", "3"), ("bool", "true")] {
+        for default in [false, true] {
+            for spawned in [false, true] {
+                let method = if default {
+                    "fn read(self)->T{self.value()}".to_owned()
+                } else {
+                    "fn read(self)->T;".into()
+                };
+                let implementation = if default {
+                    String::new()
+                } else {
+                    format!("pub fn read(self)->{ty}{{{value}}}")
+                };
+                let call = if spawned {
+                    "let t=spawn p.read();println(t.join());"
+                } else {
+                    "println(p.read());"
+                };
+                let source = format!(
+                    "interface Parent<T> extends Sync{{fn value(self)->T;{method}}}class Worker implements Parent<{ty}>{{pub fn value(self)->{ty}{{{value}}}{implementation}}}fn widened(p:Parent<{ty}>){{{call}}}fn run(c:Parent<{ty}>){{widened(c);}}fn main(){{run(new Worker());}}"
+                );
+                check_interface_capabilities(&source, None);
+            }
+        }
+    }
+    for result in ["self.row", "[7]"] {
+        let source = format!(
+            "interface Parent{{fn read(self)->Array<i64>;}}interface Child extends Parent{{}}class Worker implements Child{{pub row:Array<i64>;pub fn read(self)->Array<i64>{{{result}}}}}fn widened(p:Parent){{let value=p.read();value[0]=9;}}fn run(c:Child){{widened(c);}}"
+        );
+        let diagnostics = interface_errors(&source);
+        assert_eq!(
+            diagnostics.iter().any(|d| d.code == ErrorCode::E0301),
+            result == "self.row",
+            "{source}: {diagnostics:?}"
+        );
+        if result != "self.row" {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        }
+    }
+}

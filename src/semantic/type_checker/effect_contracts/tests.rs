@@ -1173,8 +1173,6 @@ fn effect_contract_polymorphic_perspectives() {
                 "uncalled function parameter",
                 "unknown helper callback",
                 "uncalled helper callback",
-                "unverified ffi",
-                "ffi cannot prove no suspend",
             ]
             .contains(&label)
             {
@@ -1188,6 +1186,37 @@ fn effect_contract_polymorphic_perspectives() {
             }
         } else {
             assert!(codes.is_empty(), "{label}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn foreign_dispatch_certainty_survives_local_forwarding() {
+    for body in [
+        "foreign();",
+        "relay();",
+        "let f=||{foreign();};f();",
+        "let f=relay;f();",
+        "apply(relay);",
+    ] {
+        for contract in ["no_wait", "no_suspend", "no_io"] {
+            for unrelated in ["", "fn other(f:fn()){f();}"] {
+                let source = format!(
+                    "import native::foreign; fn relay(){{foreign();}} fn apply(f:fn()){{f();}} {unrelated} @effects({contract}) fn guard(){{{body}}}"
+                );
+                let diagnostics = contract_errors(&source);
+                let failures: Vec<_> = diagnostics
+                    .iter()
+                    .filter(|d| d.code == ErrorCode::E2610)
+                    .collect();
+                assert!(!failures.is_empty(), "{source}: {diagnostics:?}");
+                assert!(
+                    failures
+                        .iter()
+                        .all(|d| d.undetermined == (contract == "no_io")),
+                    "{source}: {diagnostics:?}"
+                );
+            }
         }
     }
 }

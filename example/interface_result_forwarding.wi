@@ -1,0 +1,25 @@
+interface Reader extends Sync {
+    fn read(self) -> i64;
+}
+
+interface NamedReader extends Reader {
+    fn name(self) -> String;
+}
+
+class Counter implements NamedReader {
+    pub fn read(self) -> i64 { yield(); return 3; }
+    pub fn name(self) -> String { return "counter"; }
+}
+
+fn display(reader: Reader) {
+    println(reader.read());
+    let task = spawn reader.read();
+    println(task.join());
+}
+
+fn forward(reader: NamedReader) {
+    display(reader);
+    println(reader.name());
+}
+
+fn main() { forward(new Counter()); }
