@@ -1,0 +1,7 @@
+[willow]
+manifest-version = 1
+
+[project]
+name = "imported-callback-storage-example"
+version = "0.1.0"
+entry = "src/main.wi"
