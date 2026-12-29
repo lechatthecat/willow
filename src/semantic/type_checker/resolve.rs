@@ -159,48 +159,6 @@ fn imported_enum_info(
 
 #[willow_continuations::checker]
 impl TypeChecker {
-    /// Whether `method` of an interface value `obj_ty` names `Self` where
-    /// the value's unknown class matters, reporting it: no argument is known
-    /// to be that class, and a result that only contains `Self` would carry
-    /// the class object unconverted. A whole `-> Self` result is rebuilt as
-    /// the interface by the backend, and an interface default's own `self`
-    /// is the opaque receiver, so neither is rejected.
-    fn unknown_self_error(
-        &self,
-        iface: &InterfaceInfo,
-        method: &str,
-        obj_ty: &Type,
-        span: Span,
-    ) -> Option<Diagnostic> {
-        let m = iface.methods.get(method)?;
-        let is_self = |n: &str| is_self_type_name(n);
-        let position = if m
-            .params
-            .iter()
-            .any(|ty| super::generics::mentions(ty, is_self))
-        {
-            "a parameter"
-        } else if !matches!(&m.return_type, Type::Named(name) if is_self_type_name(name))
-            && super::generics::mentions(&m.return_type, is_self)
-        {
-            "its result"
-        } else {
-            return None;
-        };
-        Some(
-            Diagnostic::new(
-                Severity::Error,
-                ErrorCode::E0201,
-                format!(
-                    "method `{method}` names `Self` in {position}, so it cannot be called through interface type `{}`",
-                    self.diagnostic_type_name(obj_ty)
-                ),
-            )
-            .with_label(Label::primary(span, "the implementing class is unknown here"))
-            .with_help("call it on a value of the implementing class"),
-        )
-    }
-
     /// Substitute an interface's generic type parameters with `type_args` and
     /// `Self` with `class_name`, yielding concrete required method signatures
     /// for conformance checking.
@@ -329,7 +287,7 @@ impl TypeChecker {
             return Type::Void;
         }
         let class_name = match obj_ty {
-            Type::Named(n) => n.clone(),
+            Type::Named(n) if self.symbols.lookup_interface(n).is_none() => n.clone(),
             _ => {
                 self.push(
                     Diagnostic::new(
@@ -623,10 +581,6 @@ impl TypeChecker {
         if let Type::Generic(name, type_args) = obj_ty
             && let Some(iface) = self.symbols.lookup_interface(name).cloned()
         {
-            if let Some(error) = self.unknown_self_error(&iface, method_name, obj_ty, span) {
-                self.push(error);
-                return Self::error_type();
-            }
             // `Self` in a method called through the interface is the full
             // receiver instantiation (`Box<i64>`), not bare `Box`.
             let instantiated = Self::instantiate_interface(&iface, type_args, obj_ty);
@@ -703,20 +657,7 @@ impl TypeChecker {
         };
         // Interface-typed receiver: only the interface's declared methods are
         // callable, and the call dispatches through the interface vtable.
-        if let Some(mut iface) = self.symbols.lookup_interface(&class_name).cloned() {
-            if let Some(error) = self.unknown_self_error(&iface, method_name, obj_ty, span) {
-                self.push(error);
-                return Self::error_type();
-            }
-            // Dispatch returns the concrete object for `-> Self`; the backend
-            // rebuilds the receiver's interface pair. Only specialize the
-            // selected return, without traversing every interface signature or
-            // broadening the rules for concrete `Self` parameters.
-            if let Some(method) = iface.methods.get_mut(method_name)
-                && matches!(&method.return_type, Type::Named(name) if is_self_type_name(name))
-            {
-                method.return_type = obj_ty.clone();
-            }
+        if let Some(iface) = self.symbols.lookup_interface(&class_name).cloned() {
             return self.resolve_interface_method(
                 &iface,
                 receiver.id(),
@@ -784,6 +725,13 @@ impl TypeChecker {
                     method_name,
                     method_names.iter().map(String::as_str),
                 ));
+                if let Some(name) = suggest_similar_name(method_name, method_names.iter()) {
+                    diagnostic = diagnostic.with_fix(crate::diagnostics::FixSuggestion::new(
+                        span,
+                        name,
+                        "use the declared method name",
+                    ));
+                }
 
                 self.push(diagnostic);
                 Type::Void
@@ -2444,6 +2392,9 @@ impl TypeChecker {
                     }
                 }
                 self.record_static_sharing(&owner, field, &info, span);
+                self.local
+                    .array_access
+                    .read_static(id, info.declaration_span);
                 info.ty.clone()
             }
             None => {

@@ -1450,7 +1450,7 @@ fn owner_effects_inventory_preserves_returned_and_stored_callbacks() {
             3,
         ),
         (
-            "class Box{pub f:fn(i64)->i64;pub fn set(self){self.f=BODY;}} READER fn main(){let b=new Box(pure);b.set();read(b);}",
+            "class Box{pub f:fn(i64)->i64;pub fn set(&mut self){self.f=BODY;}} READER fn main(){let b=new Box(pure);b.set();read(b);}",
             "read",
             4,
         ),
@@ -1517,7 +1517,7 @@ fn owner_effects_inventory_shares_initially_empty_storage() {
         class Box{pub f:fn(i64)->i64;}
         fn read(box:Box){let g=box.f;g(1);}
         fn a(b:Box,v:fn(i64)->i64){b.f=v;}
-        fn b(c:Box,v:fn(i64)->i64){c.f=v;}
+        fn b(c:&mut Box,v:fn(i64)->i64){c.f=v;}
         fn main(){let obj=new Box(pure);BODY read(obj);}";
     for body in [
         "",

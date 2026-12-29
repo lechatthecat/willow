@@ -1108,7 +1108,11 @@ impl<'r> Builder<'r> {
         let argument = LirOperand::Reference {
             place: captured.clone(),
             span: expr.span,
-            display: reference_place_name(place),
+            display: reference_place_name(
+                place,
+                |id| self.hir_locals.name(id),
+                |id| &self.locals[id.0 as usize].name,
+            ),
         };
         self.push_compute(
             LirRvalue::ReferenceDebug {

@@ -142,15 +142,15 @@ fn consolidated_rule_perspectives_preserve_specific_evidence() {
         ),
         (
             "missing collection",
-            "fn f(x: Array<i64>) {}",
+            "fn f(x: MissingArray<i64>) {}",
             ErrorCode::E0350,
-            "Array",
+            "MissingArray",
         ),
         (
             "missing map",
-            "fn f(x: Map<i64, i64>) {}",
+            "fn f(x: MissingMap<i64, i64>) {}",
             ErrorCode::E0350,
-            "Map",
+            "MissingMap",
         ),
         (
             "missing class",
@@ -422,4 +422,9 @@ fn diagnostic_phase_matches_producer_and_survives_cache() {
     let warning = Diagnostic::new(Severity::Warning, ErrorCode::W2003, "unused")
         .with_phase(DiagnosticPhase::Parsing);
     assert!(!warning.is_syntax_error());
+}
+
+#[test]
+fn prelude_collection_names_are_available_without_imports() {
+    assert!(diagnostics("fn f(xs: Array<i64>, map: Map<i64, i64>) {}").is_empty());
 }

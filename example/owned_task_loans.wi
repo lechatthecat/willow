@@ -6,7 +6,7 @@ fn add(values: Array<i64>, amount: i64) -> i64 {
     return values[0] + amount;
 }
 
-fn put(values: Map<String, i64>) {
+fn put(values: &mut Map<String, i64>) {
     sleep(1);
     values.insert("answer", 42);
 }
@@ -27,7 +27,7 @@ fn main() {
     second[0] = second_result;
     println(second[0]);
 
-    let values: Map<String, i64> = Map::new();
-    put(values);
+    let mut values: Map<String, i64> = Map::new();
+    put(&mut values);
     println(values.len());
 }

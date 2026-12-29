@@ -27,7 +27,7 @@ open class Root {
     pub a: i64;
 
     // Compiled once, against Root's layout, and run on a Leaf below.
-    pub fn bump(self) { self.a = self.a + 1000; }
+    pub fn bump(&mut self) { self.a = self.a + 1000; }
 }
 
 fn main() {

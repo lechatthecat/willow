@@ -313,15 +313,15 @@ class Box {
     pub text: String;
     pub init(self, text: String) { self.text = text; }
 }
-fn swap(b: Box, items: &mut Array<String>) -> String {
+fn swap(b: &mut Box, items: &mut Array<String>) -> String {
     b.text = "new";
     items[0] = "B";
     return "|";
 }
 fn main() {
-    let b = new Box("old");
+    let mut b = new Box("old");
     let mut items = ["A"];
-    let s = b.text + items[0] + swap(b, &mut items) + b.text + items[0];
+    let s = b.text + items[0] + swap(&mut b, &mut items) + b.text + items[0];
     println(s);
 }
 "#;

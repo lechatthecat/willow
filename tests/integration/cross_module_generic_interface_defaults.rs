@@ -526,10 +526,10 @@ fn self_signature_default_keeps_receiver_copy() {
             ),
             (
                 "main.wi",
-                "import util; class A implements util::Get<i64> { pub n: i64; pub fn raw(self) -> i64 { return 1; } } fn main() { println(new A(9).me().n); println(new A(1).get()); }",
+                "import util; class A implements util::Get<i64> { pub n: i64; pub fn raw(self) -> i64 { return 1; } } fn main() { println(new A(9).me().raw()); println(new A(1).me().get()); }",
             ),
         ],
-        "9\n42\n",
+        "1\n42\n",
     );
 }
 
@@ -543,7 +543,7 @@ fn default_calls_abstract_self_method() {
             ),
             (
                 "main.wi",
-                "import util; class A implements util::Get { pub fn me(self) -> A { return self; } } class B implements util::GetT<i64> { pub fn me(self) -> B { return self; } } fn main() { println(new A().get()); println(new B().get()); }",
+                "import util; class A implements util::Get { pub fn me(self) -> util::Get { return self; } } class B implements util::GetT<i64> { pub fn me(self) -> util::GetT<i64> { return self; } } fn main() { println(new A().get()); println(new B().get()); }",
             ),
         ],
         "102\n103\n",

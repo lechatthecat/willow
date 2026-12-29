@@ -224,14 +224,14 @@ fn no_alloc_storage_lowering_paths() {
             "fn f(a:Map<Option<i64>,i64>,v:Option<i64>) { a.contains(v); }",
             true,
         ),
-        ("fn f(a:Map<i64,I>,v:I) { a.insert(0,v); }", true),
+        ("fn f(a:&mut Map<i64,I>,v:I) { a.insert(0,v); }", true),
         ("fn f(a:Map<i64,i64>,v:i64) { a.contains(v); }", true),
-        ("fn f(c:Channel<I>,v:I) { c.send(v); }", true),
+        ("fn f(c:Channel<I>,v:&mut I) { c.send(v); }", true),
         ("fn f(c:Mutex<I>) { lock c as v {} }", true),
         ("fn f(c:RwLock<I>) { lock read c as v {} }", false),
         ("fn f(c:Mutex<i64>) { lock c as v {} }", false),
         (
-            "fn f(c:Channel<I>,v:I) { select { c.send(v) => {} } }",
+            "fn f(c:Channel<I>,v:&mut I) { select { c.send(v) => {} } }",
             true,
         ),
     ] {
@@ -266,7 +266,7 @@ fn no_alloc_range_storage_work_bounds() {
             ("pair-store", "c.set(v);", true),
         ] {
             let source = format!(
-                "interface Send {{}} interface Sync extends Send {{}} interface I extends Sync {{}} enum Option<T> {{ Some(T), None }} enum Result<T,E> {{ Ok(T), Err(E) }} @effects(no_alloc) fn f(c:BlockingCell<I>,v:I) {{ {} }}",
+                "interface Send {{}} interface Sync extends Send {{}} interface I extends Sync {{}} enum Option<T> {{ Some(T), None }} enum Result<T,E> {{ Ok(T), Err(E) }} @effects(no_alloc) fn f(c:BlockingCell<I>,v:&mut I) {{ {} }}",
                 body.repeat(n)
             );
             ALLOCATION_SCAN_WORK.with(|v| v.set(0));
@@ -297,8 +297,8 @@ fn no_alloc_materialized_ranges_and_typed_storage() {
         ("fn f() { for i in 0..10 {} }", false),
         ("fn f(n:i64) { for i in 0..n { for j in 0..i {} } }", false),
         ("fn f() { for i in 0..10 { let r=0..i; } }", true),
-        ("fn f(c:BlockingCell<I>,v:I) { c.set(v); }", true),
-        ("fn f(c:BlockingRwCell<I>,v:I) { c.write(v); }", true),
+        ("fn f(c:BlockingCell<I>,v:&mut I) { c.set(v); }", true),
+        ("fn f(c:BlockingRwCell<I>,v:&mut I) { c.write(v); }", true),
         (
             "fn f(c:BlockingCell<Option<i64>>,v:Option<i64>) { c.set(v); }",
             true,
@@ -316,7 +316,7 @@ fn no_alloc_materialized_ranges_and_typed_storage() {
             true,
         ),
         (
-            "fn f(c:BlockingCell<I>,v:I) { helper(c,v); } fn helper(c:BlockingCell<I>,v:I) { c.set(v); }",
+            "fn f(c:BlockingCell<I>,v:&mut I) { helper(c,&mut v); } fn helper(c:BlockingCell<I>,v:&mut I) { c.set(v); }",
             true,
         ),
         ("fn f(c:BlockingCell<i64>,v:i64) { c.set(v); }", false),
@@ -943,6 +943,15 @@ fn purity_spelling_inherited_work_is_linear() {
 
 #[test]
 fn effect_contract_obligation_and_arity_work_bounds() {
+    let declarations = "fn wait(c: BlockingCell<i64>) { c.get(); }\n";
+    CONTRACT_GRAPH_WORK.with(|v| v.set(0));
+    assert!(
+        check_source(&format!(
+            "{declarations} fn baseline(c: BlockingCell<i64>) {{ let f = wait; f(c); }}"
+        ))
+        .is_empty()
+    );
+    let baseline = CONTRACT_GRAPH_WORK.with(|v| v.get());
     for n in [8, 32, 128] {
         for shape in ["chain", "fanout"] {
             let mut source =
@@ -961,7 +970,7 @@ fn effect_contract_obligation_and_arity_work_bounds() {
             assert_eq!(work, 2 * n - 1, "{shape} {n}");
             println!("contract-obligations shape={shape} classes={n} visits={work}");
         }
-        let mut source = String::from("fn wait(c: BlockingCell<i64>) { c.get(); }\n");
+        let mut source = String::from(declarations);
         for i in 0..n {
             source.push_str(&format!(
                 "fn relay{i}(c: BlockingCell<i64>) {{ let f = wait; f(c); }}\n"
@@ -976,7 +985,10 @@ fn effect_contract_obligation_and_arity_work_bounds() {
         let work = CONTRACT_GRAPH_WORK.with(|v| v.get());
         // One node and one edge per relay in each of the proven, bound and
         // open certainty graphs.
-        assert!(work <= 6 * n + 10, "{n}: {work}");
+        assert!(
+            work - baseline <= 6 * (n - 1),
+            "{n}: {work}, baseline={baseline}"
+        );
         println!("contract-arity callers={n} values={n} visits={work}");
     }
 }

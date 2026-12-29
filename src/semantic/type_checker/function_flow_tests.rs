@@ -118,7 +118,8 @@ fn function_flow_reassignment_wait() {
 }
 #[test]
 fn function_flow_branch_wait() {
-    reject("", "let f=true ? safe : slow;", "f(1);");
+    accept("", "let f=true ? safe : slow;", "f(1);");
+    reject("", "let f=false ? safe : slow;", "f(1);");
 }
 #[test]
 fn function_flow_branch_safe() {

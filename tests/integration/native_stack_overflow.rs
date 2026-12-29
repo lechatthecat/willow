@@ -58,7 +58,7 @@ fn check_call_and_frame_perspectives(task: bool) {
         ("method", "class Dive { pub fn run(self, n: i64) -> i64 { if n == 0 { return 0; } return self.run(n - 1) + 1; } }".into(), "new Dive().run(depth)".into()),
         ("static", "class Dive { pub static fn run(n: i64) -> i64 { if n == 0 { return 0; } return Dive::run(n - 1) + 1; } }".into(), "Dive::run(depth)".into()),
         ("virtual", "open class Base { pub open fn run(self, n: i64) -> i64 { return 0; } } class Dive extends Base { pub override fn run(self, n: i64) -> i64 { if n == 0 { return 0; } return invoke(self, n - 1) + 1; } } fn invoke(value: Base, n: i64) -> i64 { return value.run(n); }".into(), "invoke(new Dive(), depth)".into()),
-        ("interface", "interface Runner { fn run(self, n: i64) -> i64; } class Dive implements Runner { pub fn run(self, n: i64) -> i64 { if n == 0 { return 0; } return invoke(self, n - 1) + 1; } } fn invoke(value: Runner, n: i64) -> i64 { return value.run(n); }".into(), "invoke(new Dive(), depth)".into()),
+        ("interface", "interface Runner { fn run(self, n: i64) -> i64; } class Dive implements Runner { pub fn run(self, n: i64) -> i64 { if n == 0 { return 0; } return invoke(self, n - 1) + 1; } } class Other implements Runner { pub fn run(self, n: i64) -> i64 { return n; } } fn choose(n: i64) -> Runner { if n < 0 { return new Other(); } return new Dive(); } fn invoke(value: Runner, n: i64) -> i64 { return value.run(n); }".into(), "invoke(choose(depth), depth)".into()),
         ("closure", "fn dive(n: i64) -> i64 { if n == 0 { return 0; } let step = n - 1; let callback = || dive(step); return callback() + 1; }".into(), "dive(depth)".into()),
         ("constructor", "class Dive { pub value: i64; pub init(self, n: i64) { self.value = 0; if n > 0 { self.value = new Dive(n - 1).value + 1; } } }".into(), "new Dive(depth).value".into()),
     ];
@@ -76,9 +76,10 @@ fn check_call_and_frame_perspectives(task: bool) {
                 "willow_stack_{id}{}",
                 if cfg!(windows) { ".exe" } else { "" }
             ));
-            // Erased dispatch now uses explicit heap continuations. Native
-            // recursion still exercises the guarded stack overflow path.
-            let heap = matches!(name, "indirect" | "virtual" | "interface" | "closure");
+            // Two interface targets keep dispatch erased, but its capability
+            // guard selects the native entry for these non-suspending methods.
+            // That recursion must exercise the guarded task-stack overflow.
+            let heap = matches!(name, "indirect" | "virtual" | "closure");
             let deep = if heap { 10000 } else { 10000000 };
             let entry = if task {
                 "(spawn entry(depth)).join()"

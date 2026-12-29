@@ -2,7 +2,7 @@
 // Keep protected references inside lock; copy scalar results out.
 class Parcel {
     pub count: i64;
-    pub fn add(self, amount: i64) { self.count += amount; }
+    pub fn add(&mut self, amount: i64) { self.count += amount; }
 }
 
 fn main() {

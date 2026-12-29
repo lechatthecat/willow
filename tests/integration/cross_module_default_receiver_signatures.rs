@@ -1,18 +1,18 @@
 //! Interface defaults copied into an entry-file class whose name a provider
 //! INTERFACE also uses, while the class's own methods are typed with its name.
 //!
-//!
 //! The provider spells its own interfaces bare, so in its scope the entry
-//! class's declared signatures (`fn me(self) -> A`) would name the provider's
-//! interface `A`. The copies' scope reads those signatures with the entry
+//! class's declared signatures (`fn twin(self) -> A`) would name the provider's
+//! interface `A`. `Self` in the provider is the interface it is written in, so
+//! the class spells an abstract `me` result as that interface. The copies' scope reads those signatures with the entry
 //! types respelled under the receiver prefix, and the copies are compiled
 //! under the receiver's respelled identity, `self` included. The receivers'
 //! chains name the provider's own interfaces as the provider spells them, so
 //! `self` converts to the interface it implements there.
 //!
 //! Perspectives:
-//!  1. ticket repro: `me` returns the receiver by name, the default also uses
-//!     the provider's own interface `A`
+//!  1. ticket repro: `me` returns the receiver, the default also uses the
+//!     provider's own interface `A`
 //!  2. runnable example program
 //!  3. leaf default (unrooted `self`) calling the receiver's method
 //!  4. generic interface with a Self-returning abstract method
@@ -71,15 +71,16 @@ fn util(rest: &str) -> String {
 /// The ticket's provider.
 const GET: &str = "pub interface Get { fn me(self) -> Self; fn get(self) -> i64 { return f(new Q()) + self.me().n2(); } fn n2(self) -> i64 { return 100; } }";
 
-const REPRO_MAIN: &str = "import util; class A implements util::Get { pub n: i64; pub fn me(self) -> A { return self; } } fn main() { println(new A(1).get()); }";
+const REPRO_MAIN: &str = "import util; class A implements util::Get { pub n: i64; pub fn me(self) -> util::Get { return self; } } fn main() { println(new A(1).get()); }";
 
 /// A provider whose default calls the receiver's `me` and `n`.
 const ME_N: &str = "pub interface Get { fn me(self) -> Self; fn n(self) -> i64; fn get(self) -> i64 { return self.me().n() + f(new Q()); } }";
 
-/// An entry class `name` implementing `iface`, whose `me` returns it by name.
+/// An entry class `name` implementing `iface`, whose `twin` returns it by name
+/// and whose `me` returns that twin as the interface.
 fn receiver(name: &str, iface: &str, n: &str) -> String {
     format!(
-        "class {name} implements {iface} {{ pub k: i64; pub fn me(self) -> {name} {{ return new {name}(self.k + 1); }} pub fn n(self) -> i64 {{ return {n}; }} }}"
+        "class {name} implements {iface} {{ pub k: i64; pub fn twin(self) -> {name} {{ return new {name}(self.k + 1); }} pub fn me(self) -> {iface} {{ return self.twin(); }} pub fn n(self) -> i64 {{ return {n}; }} }}"
     )
 }
 
@@ -119,7 +120,7 @@ fn leaf_default_calls_receiver_method() {
             ),
             (
                 "main.wi",
-                "import util; class A implements util::Get { pub n: i64; pub fn me(self) -> A { return self; } } fn main() { println(new A(1).n3()); }",
+                "import util; class A implements util::Get { pub n: i64; pub fn me(self) -> util::Get { return self; } } fn main() { println(new A(1).n3()); }",
             ),
         ],
         "100\n",
@@ -240,10 +241,10 @@ fn receiver_method_inherited_from_base_named_like_provider_interface() {
             ),
             (
                 "main.wi",
-                "import util; open class Base { pub k: i64; pub fn me(self) -> A { return new A(self.k + 1); } } class A extends Base implements util::Get { pub fn n(self) -> i64 { return self.k; } } fn main() { println(new A(1).get()); }",
+                "import util; open class Base { pub k: i64; pub fn twin(self) -> Base { return new Base(self.k); } pub fn me(self) -> util::Get { return new A(self.k + 1); } } class A extends Base implements util::Get { pub fn n(self) -> i64 { return self.k; } } fn main() { println(new A(1).get()); println(new A(1).twin().k); }",
             ),
         ],
-        "5\n",
+        "5\n1\n",
     );
 }
 
@@ -386,7 +387,7 @@ fn class_override_of_called_default() {
             ("util.wi", &util(GET)),
             (
                 "main.wi",
-                "import util; class A implements util::Get { pub n: i64; pub fn me(self) -> A { return self; } pub fn n2(self) -> i64 { return 40; } } fn main() { println(new A(1).get()); }",
+                "import util; class A implements util::Get { pub n: i64; pub fn me(self) -> util::Get { return self; } pub fn n2(self) -> i64 { return 40; } } fn main() { println(new A(1).get()); }",
             ),
         ],
         "43\n",
@@ -400,7 +401,7 @@ fn aliased_provider_import() {
             ("util.wi", &util(GET)),
             (
                 "main.wi",
-                "import util as u; class A implements u::Get { pub n: i64; pub fn me(self) -> A { return self; } } fn main() { println(new A(1).get()); }",
+                "import util as u; class A implements u::Get { pub n: i64; pub fn me(self) -> u::Get { return self; } } fn main() { println(new A(1).get()); }",
             ),
         ],
         "103\n",
@@ -415,12 +416,12 @@ fn entry_code_keeps_receiver_signatures() {
             (
                 "main.wi",
                 &format!(
-                    "import util; {} fn take(a: A) -> i64 {{ return a.me().n(); }} fn main() {{ let a = new A(1); println(a.get()); println(take(a.me())); }}",
+                    "import util; {} fn take(a: A) -> i64 {{ return a.twin().n(); }} fn main() {{ let a = new A(1); println(a.get()); println(take(a.twin())); println(take(a)); }}",
                     receiver("A", "util::Get", "self.k")
                 ),
             ),
         ],
-        "5\n3\n",
+        "5\n3\n2\n",
     );
 }
 
@@ -437,7 +438,7 @@ fn runtime_panic_names_the_receiver() {
             ),
             (
                 "main.wi",
-                "import util; class A implements util::Get { pub k: i64; pub fn me(self) -> A { return self; } pub fn n(self) -> i64 { return self.k; } } fn main() { println(new A(2).get()); }",
+                "import util; class A implements util::Get { pub k: i64; pub fn me(self) -> util::Get { return self; } pub fn n(self) -> i64 { return self.k; } } fn main() { println(new A(2).get()); }",
             ),
         ],
     );
@@ -501,7 +502,7 @@ fn receiver_without_collision_keeps_its_spelling() {
             ("util.wi", &util(GET)),
             (
                 "main.wi",
-                "import util; class B implements util::Get { pub fn me(self) -> B { return self; } } fn main() { println(new B().get()); }",
+                "import util; class B implements util::Get { pub fn me(self) -> util::Get { return self; } } fn main() { println(new B().get()); }",
             ),
         ],
     );

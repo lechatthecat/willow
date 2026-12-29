@@ -57,7 +57,7 @@ class Box<T> {
     pub fn map<U>(self, f: fn(T) -> U) -> Box<U> {
         return new Box(f(self.value));
     }
-    pub fn twice<U>(self, f: fn(T) -> U) -> Array<U> {
+    pub fn twice<U>(&mut self, f: fn(T) -> U) -> Array<U> {
         let a = self.map<U>(f);
         return [a.value, f(self.value)];
     }
@@ -735,5 +735,40 @@ fn loud() -> i64 { return new Slot(new B(22)).apply(second); }
             &format!("{rejected}\n{main}"),
             &["E2610", "second"],
         );
+    }
+}
+
+#[test]
+fn generic_method_result_capabilities_are_checked_after_instantiation() {
+    for imported in [false, true] {
+        for (result, accepted) in [("[1]", true), ("self.row", false)] {
+            for (mode, argument) in [("", "m"), ("&", "&m")] {
+                let provider = format!(
+                    "import std::collections::Array;pub interface Read{{fn rows(self)->Array<i64>;}}pub class Item implements Read{{pub row:Array<i64>;pub fn rows(self)->Array<i64>{{{result}}}}}pub fn modify<T:Read>(x:{mode}T){{let a=x.rows();a[0]=2;}}"
+                );
+                let main = format!("fn main(){{let m=new Item([1]);modify({argument});}}");
+                let local = format!("{provider}{main}");
+                let imported_main = format!("import provider::{{Item,modify}};{main}");
+                let files = if imported {
+                    vec![
+                        ("provider.wi", provider.as_str()),
+                        ("main.wi", imported_main.as_str()),
+                    ]
+                } else {
+                    vec![("main.wi", local.as_str())]
+                };
+                let project = TestProject::new("generic_result_capabilities", &files);
+                let output = project.check("main.wi");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(
+                    output.status.success(),
+                    accepted,
+                    "imported={imported} mode={mode} result={result}: {stderr}"
+                );
+                if !accepted {
+                    assert!(stderr.contains("E0301"), "{stderr}");
+                }
+            }
+        }
     }
 }

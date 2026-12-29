@@ -1,7 +1,7 @@
-// An interface default whose signature names `Self` is checked once, with
-// `self` as the opaque receiver, and each implementing class gets it typed
-// as itself: in this module and from another module's generic and plain
-// interfaces, whose private helpers stay reachable.
+// `Self` in an interface signature is the interface type. A default naming
+// it is checked once and works for every implementing class, in this module
+// and from another module's generic and plain interfaces, whose private
+// helpers stay reachable.
 import interface_default_self_signature_support::shapes;
 
 interface Named {
@@ -23,12 +23,12 @@ class Tag implements Named, shapes::Sized, shapes::Scored<i64> {
 }
 
 fn main() {
-    let tag: Tag = new Tag("beta").same();
-    println(tag.label);
-    let early: Tag = tag.first(new Tag("alpha"));
-    println(early.label);
+    let tag = new Tag("beta");
+    println(tag.same().name());
+    let early: Named = tag.first(new Tag("alpha"));
+    println(early.name());
     println(tag.itself().padded());
-    let best: Tag = tag.better(new Tag("gamma!"));
+    let best: shapes::Scored<i64> = tag.better(new Tag("gamma!"));
     println(best.score());
     let named: Named = tag;
     println(named.same().name());

@@ -24,7 +24,7 @@ fn shared_access_cli_reports_causal_boundary() {
         ),
     ] {
         let source = format!(
-            "class Cell {{ pub n: i64; pub fn set(self, n: i64) {{ self.n = n; }} }}\n            class Holder {{ pub cell: Cell; }}\n            fn change(c: Cell) {{ c.set(1); }}\n            fn nested(h: Holder) {{ h.cell.set(1); }}\n            fn main() {{ {body} }}"
+            "class Cell {{ pub n: i64; pub fn set(&mut self, n: i64) {{ self.n = n; }} }}\n            class Holder {{ pub cell: Cell; }}\n            fn change(c: Cell) {{ c.set(1); }}\n            fn nested(h: Holder) {{ h.cell.set(1); }}\n            fn main() {{ {body} }}"
         );
         let (ok, diagnostic) = compile_with_data_race_check(&source);
         assert!(!ok && diagnostic.contains(code), "{diagnostic}");
@@ -43,7 +43,7 @@ fn ownership_transfer_rejects_original_alias_routes() {
         "let c: Channel<Box> = Channel::new(); let b = new Box(0); c.send(b); b.set(1);",
     ] {
         let source = format!(
-            "class Box {{ pub n: i64; pub fn set(self, n: i64) {{ self.n = n; }} }} fn main() {{ {body} }}"
+            "class Box {{ pub n: i64; pub fn set(&mut self, n: i64) {{ self.n = n; }} }} fn main() {{ {body} }}"
         );
         let (ok, diagnostics) = compile_with_data_race_check(&source);
         assert!(!ok && diagnostics.contains("E2408"), "{diagnostics}");
@@ -62,31 +62,31 @@ fn ownership_transfer_try_error_paths() {
     for (name, declarations, function, reject) in [
         (
             "non-Sync error with scalar success",
-            "class Box { pub n: i64; pub fn set(self) { self.n = 1; } }",
+            "class Box { pub n: i64; pub fn set(&mut self) { self.n = 1; } }",
             "fn leak(m: Mutex<Result<i64, Box>>) -> Result<i64, Box> { lock m as value { let n = value?; } return Result::Ok(0); }",
             true,
         ),
         (
             "aliased error",
-            "class Box { pub n: i64; pub fn set(self) { self.n = 1; } }",
+            "class Box { pub n: i64; pub fn set(&mut self) { self.n = 1; } }",
             "fn leak(m: Mutex<Result<i64, Box>>) -> Result<i64, Box> { lock m as value { let alias = value; let n = alias?; } return Result::Ok(0); }",
             true,
         ),
         (
             "implicit conversion to scalar error",
-            "class Box implements Into<i64> { pub n: i64; pub fn set(self) { self.n = 1; } pub fn into(self) -> i64 { return self.n; } }",
+            "class Box implements Into<i64> { pub n: i64; pub fn set(&mut self) { self.n = 1; } pub fn into(self) -> i64 { return self.n; } }",
             "fn leak(m: Mutex<Result<i64, Box>>) -> Result<i64, i64> { lock m as value { let n = value?; } return Result::Ok(0); }",
             true,
         ),
         (
             "implicit conversion retains the error",
-            "class Wrapped { pub source: Box; } class Box implements Into<Wrapped> { pub n: i64; pub fn set(self) { self.n = 1; } pub fn into(self) -> Wrapped { return new Wrapped(self); } }",
+            "class Wrapped { pub source: Box; } class Box implements Into<Wrapped> { pub n: i64; pub fn set(&mut self) { self.n = 1; } pub fn into(self) -> Wrapped { return new Wrapped(self); } }",
             "fn leak(m: Mutex<Result<i64, Box>>) -> Result<i64, Wrapped> { lock m as value { let n = value?; } return Result::Ok(0); }",
             true,
         ),
         (
             "conversion hidden in a receiver method",
-            "class Box implements Into<i64> { pub n: i64; pub fn set(self) { self.n = 1; } pub fn into(self) -> i64 { return self.n; } } class Holder { pub value: Result<i64, Box>; pub fn read(self) -> Result<i64, i64> { let n = self.value?; return Result::Ok(n); } }",
+            "class Box implements Into<i64> { pub n: i64; pub fn set(&mut self) { self.n = 1; } pub fn into(self) -> i64 { return self.n; } } class Holder { pub value: Result<i64, Box>; pub fn read(self) -> Result<i64, i64> { let n = self.value?; return Result::Ok(n); } }",
             "fn leak(m: Mutex<Holder>) -> Result<i64, i64> { lock m as value { let result = value.read(); } return Result::Ok(0); }",
             true,
         ),
@@ -98,13 +98,13 @@ fn ownership_transfer_try_error_paths() {
         ),
         (
             "non-Sync success stays protected, scalar error escapes",
-            "class Box { pub n: i64; pub fn set(self) { self.n = 1; } }",
+            "class Box { pub n: i64; pub fn set(&mut self) { self.n = 1; } }",
             "fn safe(m: Mutex<Result<Box, i64>>) -> Result<i64, i64> { lock m as value { let b = value?; b.set(); } return Result::Ok(0); }",
             false,
         ),
         (
             "Option absence carries no protected payload",
-            "class Box { pub n: i64; pub fn set(self) { self.n = 1; } }",
+            "class Box { pub n: i64; pub fn set(&mut self) { self.n = 1; } }",
             "fn safe(m: Mutex<Option<Box>>) -> Option<i64> { lock m as value { let b = value?; b.set(); } return Option::Some(0); }",
             false,
         ),
@@ -152,7 +152,7 @@ fn ownership_transfer_static_helpers_are_not_constructors() {
         ("new", "Mutex<i64>", "Mutex::new(0)"),
     ] {
         let source = format!(
-            "import std::collections::Array; import std::collections::Map;\n             class Box {{ pub n: i64; pub fn set(self) {{ self.n = 1; }} }}\n             class Holder {{ pub item: Box; }}\n             class Helper {{ pub static fn {method}(dst: Holder, b: Box) -> {result} {{ dst.item = b; return {value}; }} }}\n             fn main() {{\n                 let dst = new Holder(new Box(0));\n                 let m = Mutex::new(new Box(1));\n                 lock m as b {{ let ignored = Helper::{method}(dst, b); }}\n                 dst.item.set();\n             }}"
+            "import std::collections::Array; import std::collections::Map;\n             class Box {{ pub n: i64; pub fn set(&mut self) {{ self.n = 1; }} }}\n             class Holder {{ pub item: Box; }}\n             class Helper {{ pub static fn {method}(dst: Holder, b: Box) -> {result} {{ dst.item = b; return {value}; }} }}\n             fn main() {{\n                 let dst = new Holder(new Box(0));\n                 let m = Mutex::new(new Box(1));\n                 lock m as b {{ let ignored = Helper::{method}(dst, b); }}\n                 dst.item.set();\n             }}"
         );
         let (ok, diagnostics) = compile_with_data_race_check(&source);
         assert!(
@@ -192,7 +192,7 @@ fn ownership_transfer_select_received_values() {
             ("let alias = b; out.send(b); let reused = alias;", true),
         ] {
             let source = format!(
-                "class Box {{ pub n: i64; pub fn set(self) {{ self.n = 1; }} }}\n                 fn main() {{\n                     let c: Channel<Box> = Channel::new();\n                     let out: Channel<{payload}> = Channel::new();\n                     select {{ let b = c.{receive}() => {{ {body} }} }}\n                 }}"
+                "class Box {{ pub n: i64; pub fn set(&mut self) {{ self.n = 1; }} }}\n                 fn main() {{\n                     let c: Channel<Box> = Channel::new();\n                     let out: Channel<{payload}> = Channel::new();\n                     select {{ let b = c.{receive}() => {{ {body} }} }}\n                 }}"
             );
             let (ok, diagnostics) = compile_with_data_race_check(&source);
             assert_eq!(ok, !reject, "{receive}: {body}: {diagnostics}");
@@ -207,7 +207,7 @@ fn ownership_transfer_select_received_values() {
 fn ownership_transfer_select_received_values_run() {
     let (out, ok) = compile_and_run(
         r#"
-class Box { pub n: i64; pub fn increment(self) { self.n += 1; } }
+class Box { pub n: i64; pub fn increment(&mut self) { self.n += 1; } }
 fn main() {
     let input: Channel<Box> = Channel::new();
     let output: Channel<Box> = Channel::new();
@@ -288,7 +288,7 @@ fn ownership_transfer_option_result_callbacks_retain_payloads() {
                 format!("let ignored = value.{method}(keep); let m = Mutex::new(value);")
             };
             let source = format!(
-                "class Box {{ pub n: i64; pub fn set(self) {{ self.n = 1; }} }}\n                 class Saved {{ pub static mut value: Box = new Box(0); }}\n                 fn keep(b: Box) -> {output} {{ Saved::value = b; return {returned}; }}\n                 fn main() {{ let value: {ty} = {init}; {body} Saved::value.set(); }}"
+                "class Box {{ pub n: i64; pub fn set(&mut self) {{ self.n = 1; }} }}\n                 class Saved {{ pub static mut value: Box = new Box(0); }}\n                 fn keep(b: Box) -> {output} {{ Saved::value = b; return {returned}; }}\n                 fn main() {{ let value: {ty} = {init}; {body} Saved::value.set(); }}"
             );
             let (ok, diagnostics) = compile_with_data_race_check(&source);
             assert!(
@@ -378,7 +378,7 @@ fn ownership_transfer_option_result_scalar_callback_controls() {
         ),
     ] {
         let source = format!(
-            "class Box {{ pub n: i64; pub fn set(self) {{ self.n = 1; }} }}\n             fn callback({input}) -> {output} {{ return {returned}; }}\n             fn main() {{ let value: {ty} = {init}; let m = Mutex::new(value);\n                 lock m as value {{ let ignored = value.{method}(callback); }} }}"
+            "class Box {{ pub n: i64; pub fn set(&mut self) {{ self.n = 1; }} }}\n             fn callback({input}) -> {output} {{ return {returned}; }}\n             fn main() {{ let value: {ty} = {init}; let m = Mutex::new(value);\n                 lock m as value {{ let ignored = value.{method}(callback); }} }}"
         );
         let (ok, diagnostics) = compile_with_data_race_check(&source);
         assert!(ok, "{ty}.{method}: {diagnostics}");
@@ -389,7 +389,7 @@ fn ownership_transfer_option_result_scalar_callback_controls() {
 fn ownership_transfer_callback_results_are_borrowed() {
     let (ok, diagnostics) = compile_with_data_race_check(
         r#"
-class Box { pub n: i64; pub fn set(self) { self.n = 1; } }
+class Box { pub n: i64; pub fn set(&mut self) { self.n = 1; } }
 class Saved { pub static value: Box = new Box(0); }
 fn existing(n: i64) -> Box { return Saved::value; }
 fn main() {
@@ -425,7 +425,7 @@ fn main() {
 
 #[test]
 fn ownership_transfer_follows_let_chain_step_bindings() {
-    let class = "class Box { pub n: i64; pub fn set(self, n: i64) { self.n = n; } }";
+    let class = "class Box { pub n: i64; pub fn set(&mut self, n: i64) { self.n = n; } }";
     // A name bound by a chain step owns what its step scrutinee owns, like
     // the same name bound by a plain `if let`.
     for body in [

@@ -388,12 +388,12 @@ fn main() { let t = spawn worker(); println(t.join()); }
     assert_eq!(out, "1\n");
 }
 
-const COUNTER: &str = "class Counter { pub n: i64; }\nfn bump(c: Counter) -> i64 { yield(); c.n = c.n + 1; return c.n; }\n";
+const COUNTER: &str = "class Counter { pub n: i64; }\nfn bump(c: &mut Counter) -> i64 { yield(); c.n = c.n + 1; return c.n; }\n";
 
 #[test]
 fn same_task_23_non_sync_argument_is_shared_by_a_direct_await() {
     let source = format!(
-        "{COUNTER}fn main() {{ let c = new Counter(0); println(bump(c)); println(bump(c)); println(c.n); }}"
+        "{COUNTER}fn main() {{ let mut c = new Counter(0); println(bump(&mut c)); println(bump(&mut c)); println(c.n); }}"
     );
     let (out, ok) = compile_and_run(&source);
     assert!(ok, "{out}");
@@ -403,15 +403,15 @@ fn same_task_23_non_sync_argument_is_shared_by_a_direct_await() {
 #[test]
 fn same_task_24_non_sync_argument_at_spawn_is_still_rejected() {
     let source = format!(
-        "{COUNTER}fn shared() -> Counter {{ return new Counter(0); }}\nfn main() {{ let c = shared(); let t = spawn bump(c); println(t.join()); }}"
+        "{COUNTER}fn shared() -> Counter {{ return new Counter(0); }}\nfn main() {{ let mut c = shared(); let t = spawn bump(&mut c); println(t.join()); }}"
     );
     let (ok, stderr) = compile_with_data_race_check(&source);
     assert!(!ok, "{stderr}");
-    assert!(stderr.contains("error[E2408]"), "{stderr}");
+    assert!(stderr.contains("error[E2402]"), "{stderr}");
     assert!(stderr.contains("spawned task"), "{stderr}");
     // The direct form of the same call compiles.
     let direct = format!(
-        "{COUNTER}fn shared() -> Counter {{ return new Counter(0); }}\nfn main() {{ let c = shared(); println(bump(c)); }}"
+        "{COUNTER}fn shared() -> Counter {{ return new Counter(0); }}\nfn main() {{ let mut c = shared(); println(bump(&mut c)); }}"
     );
     let (ok, stderr) = compile_with_data_race_check(&direct);
     assert!(ok, "{stderr}");

@@ -315,7 +315,7 @@ fn await_capture_keeps_summary_scans_bounded() {
         assert_eq!(captured.suspension_sites[&function].len(), n);
         assert_eq!(
             captured.witnesses[&function].len(),
-            RuntimeEffects::BIT_COUNT as usize
+            RuntimeEffects::ALL.bits().count_ones() as usize
         );
         let visits = std::cell::Cell::new(0);
         captured.map_types(|_| {
@@ -325,7 +325,10 @@ fn await_capture_keeps_summary_scans_bounded() {
                 vec![Type::Generic("model::Box".into(), vec![Type::I64])],
             )
         });
-        assert_eq!(visits.get(), n + RuntimeEffects::BIT_COUNT as usize);
+        assert_eq!(
+            visits.get(),
+            n + RuntimeEffects::ALL.bits().count_ones() as usize
+        );
         for fact in captured.witnesses[&function]
             .iter()
             .chain(&captured.suspension_sites[&function])
@@ -365,7 +368,7 @@ fn channel_capture_keeps_summary_scans_bounded() {
         assert_eq!(captured.suspension_sites[&function].len(), 2 * n);
         assert_eq!(
             captured.witnesses[&function].len(),
-            RuntimeEffects::BIT_COUNT as usize
+            RuntimeEffects::ALL.bits().count_ones() as usize
         );
         println!(
             "pairs={n}, stored sites={}, summary scan bound={}",
@@ -462,7 +465,14 @@ fn boundary_call_provenance_scales_with_disconnected_callers_and_wrappers() {
         }
         // One unresolved reason per effect traverses each wrapper/chain
         // edge. A closed pure union propagates no evidence at all.
-        assert_eq!(analysis.edge_visits, if resolved { 0 } else { 14 * n });
+        assert_eq!(
+            analysis.edge_visits,
+            if resolved {
+                0
+            } else {
+                2 * RuntimeEffects::ALL.bits().count_ones() as usize * n
+            }
+        );
         println!(
             "boundary resolved={resolved} callers={n} seeds={seeds} propagated_edge_visits={}",
             analysis.edge_visits

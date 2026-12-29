@@ -173,6 +173,8 @@ pub(super) struct SourceIndex {
     imports: HashMap<String, Vec<ImportDecl>>,
     pub(super) templates: Option<Box<super::Templates>>,
     by_name: HashMap<crate::semantic::ids::FunctionId, usize>,
+    /// Spans at capture of the declarations an accepted edit replaced.
+    captured: HashMap<usize, Span>,
     /// Project-wide names of methods with their own type parameters, shared
     /// by every unit; `None` when the project declares none. Expansion strips
     /// those templates from the retained declarations, so a reparsed body
@@ -573,6 +575,7 @@ impl SourceIndex {
             imports,
             templates: templates.map(Box::new),
             by_name,
+            captured: HashMap::new(),
             method_type_params: None,
         }
     }
@@ -651,6 +654,17 @@ impl SourceIndex {
             Callable::Default(i, m) if i.type_params.is_empty() => &m.effect_contracts,
             _ => &[],
         }
+    }
+
+    /// Where the declaration of a callable was when this unit was captured.
+    /// An instance belongs to its source declaration.
+    pub(super) fn captured(&self, id: FunctionId) -> Option<Span> {
+        let slot = self
+            .by_name
+            .get(&id)
+            .or_else(|| self.by_name.get(&super::templates::source_id(id)))?;
+        let span = self.captured.get(slot).copied();
+        Some(span.unwrap_or_else(|| self.functions[*slot].1.span()))
     }
 
     pub(super) fn anchor(&self, id: FunctionId) -> Option<Span> {
@@ -1152,10 +1166,11 @@ impl SourceIndex {
             edit.receivers,
             &edit.retired,
         );
-        match (
-            &mut self.functions[edit.owner].1,
-            edit.program.items.into_iter().next(),
-        ) {
+        let declaration = &mut self.functions[edit.owner].1;
+        self.captured
+            .entry(edit.owner)
+            .or_insert_with(|| declaration.span());
+        match (declaration, edit.program.items.into_iter().next()) {
             (Callable::Free(old), Some(Item::Function(mut f))) => {
                 if old.type_params.is_empty() {
                     f.body.stmts = Vec::new();

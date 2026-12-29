@@ -4,7 +4,7 @@ import std::collections::Array;
 fn last<T>(xs: &mut Array<T>) -> T { return xs.pop(); }
 class Values<T> {
     pub xs: Array<T>;
-    pub fn last(self) -> T { return self.xs.pop(); }
+    pub fn last(&mut self) -> T { return self.xs.pop(); }
 }
 fn main() {
     let mut numbers = [5, 6];

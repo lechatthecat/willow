@@ -1165,12 +1165,12 @@ fn mutating_intrinsics_and_unresolved_calls_block_borrowed_reads() {
     let program = lowered(
         r#"
             import std::collections::Map;
-            fn store(m: Map<String, i64>) -> String {
+            fn store(m: &mut Map<String, i64>) -> String {
                 m.insert("k", 1);
                 return "!";
             }
-            fn via_map(x: &String, m: Map<String, i64>) -> String {
-                return x + ":" + store(m);
+            fn via_map(x: &String, m: &mut Map<String, i64>) -> String {
+                return x + ":" + store(&mut m);
             }
             fn via_callback(x: &String, f: fn() -> String) -> String {
                 return x + ":" + f();
@@ -1239,7 +1239,7 @@ fn a_mutating_intrinsic_can_return_a_new_container() {
     let program = lowered(
         r#"
             import std::collections::Map;
-            fn take(m:Map<String,String>)->Option<String> { return m.remove("k"); }
+            fn take(m:&mut Map<String,String>)->Option<String> { return m.remove("k"); }
         "#,
     );
     let take = function(&program, "take");
@@ -1285,7 +1285,7 @@ fn field_reads_use_the_last_stored_owner_on_the_same_object() {
             class Holder { pub items: Array<String>; }
             class Pair { pub left: Array<String>; pub right: Array<String>; }
             fn grow(items:&mut Array<String>,n:String)->String { items.push(n); return n; }
-            fn replace(h:Holder,a:&mut Array<String>) { h.items=a; }
+            fn replace(h:&mut Holder,a:&mut Array<String>) { h.items=a; }
             fn private(n:String, other:&mut Array<String>)->String {
                 let a=new Holder([n,n]); let b=new Holder(other);
                 return grow(&mut a.items,n);
@@ -1299,7 +1299,7 @@ fn field_reads_use_the_last_stored_owner_on_the_same_object() {
                 return grow(&mut a.items,n);
             }
             fn replaced(n:String, other:&mut Array<String>)->String {
-                let a=new Holder([n,n]); replace(a,&mut other);
+                let mut a=new Holder([n,n]); replace(&mut a,&mut other);
                 return grow(&mut a.items,n);
             }
             fn restored(n:String, other:&mut Array<String>)->String {

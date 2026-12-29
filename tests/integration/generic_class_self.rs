@@ -1,4 +1,6 @@
-//! Generic class receiver identity.
+//! Generic class receiver identity. An explicit `-> Cell<T>` keeps the class
+//! instance; `Self` in an interface signature is the interface, reached here
+//! through its methods.
 use super::support::*;
 
 fn runs(files: &[(&str, &str)], expected: &str) {
@@ -34,7 +36,7 @@ fn conformance() {
     runs(
         &[(
             "main.wi",
-            "interface P { fn me(self) -> Self; } class C2<T> implements P { pub value: T; pub fn me(self) -> C2<T> { return self; } } fn main() { println(new C2<i64>(5).me().value); }",
+            "interface P<T> { fn me(self) -> Self; fn get(self) -> T; } class C2<T> implements P<T> { pub value: T; pub fn me(self) -> P<T> { return self; } pub fn get(self) -> T { return self.value; } } fn main() { println(new C2<i64>(5).me().get()); }",
         )],
         "5\n",
     );
@@ -45,7 +47,7 @@ fn default_return() {
     runs(
         &[(
             "main.wi",
-            "interface P { fn me(self) -> Self { return self; } } class C2<T> implements P { pub value: T; } fn main() { println(new C2<i64>(5).me().value); }",
+            "interface P<T> { fn get(self) -> T; fn me(self) -> Self { return self; } } class C2<T> implements P<T> { pub value: T; pub fn get(self) -> T { return self.value; } } fn main() { println(new C2<i64>(5).me().get()); }",
         )],
         "5\n",
     );
@@ -55,8 +57,9 @@ fn one(source: &str, expected: &str) {
     runs(&[("main.wi", source)], expected);
 }
 
-const DEFAULT: &str = "interface P { fn me(self) -> Self { return self; } fn choose(self, other: Self) -> Self { return other; } }";
-const CELL: &str = "class Cell<T> implements P { pub value: T; }";
+const DEFAULT: &str = "interface P<T> { fn get(self) -> T; fn me(self) -> Self { return self; } fn choose(self, other: Self) -> Self { return other; } }";
+const CELL: &str =
+    "class Cell<T> implements P<T> { pub value: T; pub fn get(self) -> T { return self.value; } }";
 
 #[test]
 fn explicit_receiver() {
@@ -78,7 +81,7 @@ fn inferred_result() {
 fn two_instantiations() {
     one(
         &format!(
-            "{DEFAULT} {CELL} fn main() {{ println(new Cell<i64>(9).me().value); println(new Cell<String>(\"x\").me().value); }}"
+            "{DEFAULT} {CELL} fn main() {{ println(new Cell<i64>(9).me().get()); println(new Cell<String>(\"x\").me().get()); }}"
         ),
         "9\nx\n",
     );
@@ -88,7 +91,7 @@ fn two_instantiations() {
 fn self_parameter() {
     one(
         &format!(
-            "{DEFAULT} {CELL} fn main() {{ println(new Cell<i64>(1).choose(new Cell<i64>(2)).value); }}"
+            "{DEFAULT} {CELL} fn main() {{ println(new Cell<i64>(1).choose(new Cell<i64>(2)).get()); }}"
         ),
         "2\n",
     );
@@ -98,7 +101,7 @@ fn self_parameter() {
 fn default_chain() {
     one(
         &format!(
-            "{DEFAULT} {CELL} fn main() {{ println(new Cell<i64>(3).me().me().me().value); }}"
+            "{DEFAULT} {CELL} fn main() {{ println(new Cell<i64>(3).me().me().me().get()); }}"
         ),
         "3\n",
     );
@@ -124,9 +127,9 @@ fn generic_function_argument() {
 fn multiple_type_parameters() {
     one(
         &format!(
-            "{DEFAULT} class Pair<A, B> implements P {{ pub a: A; pub b: B; }} fn main() {{ let p = new Pair<i64, String>(6, \"six\").me(); println(p.a); println(p.b); }}"
+            "{DEFAULT} interface Q<A, B> {{ fn first(self) -> A; fn second(self) -> B; fn both(self) -> Self {{ return self; }} }} class Pair<A, B> implements P<B>, Q<A, B> {{ pub a: A; pub b: B; pub fn get(self) -> B {{ return self.b; }} pub fn first(self) -> A {{ return self.a; }} pub fn second(self) -> B {{ return self.b; }} }} fn main() {{ let p = new Pair<i64, String>(6, \"six\"); println(p.both().first()); println(p.both().second()); println(p.me().get()); }}"
         ),
-        "6\nsix\n",
+        "6\nsix\nsix\n",
     );
 }
 
@@ -141,9 +144,7 @@ fn generic_interface_default() {
 #[test]
 fn super_interface_default() {
     one(
-        &format!(
-            "{DEFAULT} interface Q extends P {{ }} class Cell<T> implements Q {{ pub value: T; }} fn main() {{ println(new Cell<i64>(8).me().value); }}"
-        ),
+        "interface P { fn code(self) -> i64; fn me(self) -> Self { return self; } } interface Q extends P { } class Cell<T> implements Q { pub value: T; pub fn code(self) -> i64 { return 8; } } fn main() { println(new Cell<bool>(true).me().code()); }",
         "8\n",
     );
 }
@@ -152,16 +153,16 @@ fn super_interface_default() {
 fn explicit_override() {
     one(
         &format!(
-            "{DEFAULT} class Cell<T> implements P {{ pub value: T; pub fn me(self) -> Cell<T> {{ return self; }} }} fn main() {{ println(new Cell<i64>(9).me().value); }}"
+            "{DEFAULT} class Cell<T> implements P<T> {{ pub value: T; pub fn get(self) -> T {{ return self.value; }} pub fn me(self) -> P<T> {{ println(\"own\"); return self; }} }} fn main() {{ println(new Cell<i64>(9).me().get()); }}"
         ),
-        "9\n",
+        "own\n9\n",
     );
 }
 
 #[test]
 fn nested_self_array() {
     one(
-        "import std::collections::Array; interface P { fn all(self) -> Array<Self> { return [self]; } } class Cell<T> implements P { pub value: T; } fn main() { println(new Cell<i64>(10).all()[0].value); }",
+        "import std::collections::Array; interface P<T> { fn get(self) -> T; fn all(self) -> Array<Self> { return [self]; } } class Cell<T> implements P<T> { pub value: T; pub fn get(self) -> T { return self.value; } } fn main() { println(new Cell<i64>(10).all()[0].get()); }",
         "10\n",
     );
 }
@@ -172,11 +173,11 @@ fn cross_module_plain_default() {
         &[
             (
                 "p.wi",
-                "module p; pub interface P { fn me(self) -> Self { return self; } }",
+                "module p; pub interface P { fn code(self) -> i64; fn me(self) -> Self { return self; } }",
             ),
             (
                 "main.wi",
-                "import p; class Cell<T> implements p::P { pub value: T; } fn main() { println(new Cell<i64>(11).me().value); }",
+                "import p; class Cell<T> implements p::P { pub value: T; pub fn code(self) -> i64 { return 11; } } fn main() { println(new Cell<i64>(1).me().code()); }",
             ),
         ],
         "11\n",
@@ -206,11 +207,11 @@ fn imported_generic_class() {
         &[
             (
                 "p.wi",
-                "module p; interface P { fn me(self) -> Self { return self; } } pub class Cell<T> implements P { pub value: T; }",
+                "module p; pub interface P<T> { fn get(self) -> T; fn me(self) -> Self { return self; } } pub class Cell<T> implements P<T> { pub value: T; pub fn get(self) -> T { return self.value; } }",
             ),
             (
                 "main.wi",
-                "import p; fn main() { println(new p::Cell<i64>(13).me().value); }",
+                "import p; fn main() { println(new p::Cell<i64>(13).me().get()); }",
             ),
         ],
         "13\n",
@@ -245,7 +246,7 @@ fn wrong_conformance_rejected() {
 fn non_generic_receiver_unchanged() {
     one(
         &format!(
-            "{DEFAULT} class Cell implements P {{ pub value: i64; }} fn main() {{ println(new Cell(15).me().value); }}"
+            "{DEFAULT} class Cell implements P<i64> {{ pub value: i64; pub fn get(self) -> i64 {{ return self.value; }} }} fn main() {{ println(new Cell(15).me().get()); }}"
         ),
         "15\n",
     );
@@ -264,7 +265,7 @@ fn receiver_codegen_scales_with_instances_not_calls() {
     for instances in [1, 4, 16] {
         for calls in [1, 8, 32] {
             let mut source = String::from(
-                "interface Identity { fn me(self) -> Self { return self; } } class Cell<T> implements Identity { pub value: T; static fn tag() -> i64 { return 1; } pub fn code(self) -> i64 { return Cell::tag(); } }",
+                "interface Identity<T> { fn get(self) -> T; fn me(self) -> Self { return self; } } class Cell<T> implements Identity<T> { pub value: T; pub fn get(self) -> T { return self.value; } static fn tag() -> i64 { return 1; } pub fn code(self) -> i64 { return Cell::tag(); } }",
             );
             for i in 0..instances {
                 source.push_str(&format!("class Payload{i} {{ pub value: i64; }}"));
@@ -276,7 +277,7 @@ fn receiver_codegen_scales_with_instances_not_calls() {
                 ));
                 for _ in 0..calls {
                     source.push_str(&format!(
-                        "println(c{i}.me().value.value); println(c{i}.code());"
+                        "println(c{i}.me().get().value); println(c{i}.code());"
                     ));
                 }
             }
@@ -306,11 +307,11 @@ fn imported_receiver_with_same_named_consumer_argument() {
         &[
             (
                 "p.wi",
-                "module p; interface P { fn me(self) -> Self { return self; } } pub class Cell<T> implements P { pub value: T; }",
+                "module p; pub interface P<T> { fn get(self) -> T; fn me(self) -> Self { return self; } } pub class Cell<T> implements P<T> { pub value: T; pub fn get(self) -> T { return self.value; } }",
             ),
             (
                 "main.wi",
-                "import p; class Cell { pub value: i64; } fn main() { println(new p::Cell<Cell>(new Cell(16)).me().value.value); }",
+                "import p; class Cell { pub value: i64; } fn main() { println(new p::Cell<Cell>(new Cell(16)).me().get().value); }",
             ),
         ],
         "16\n",
@@ -372,7 +373,7 @@ fn access_control_internal_fields_and_calls() {
     for visibility in ["", "prot "] {
         one(
             &format!(
-                "class Cell<T> {{ {visibility}value: T; pub init(self, value: T) {{ self.value = value; }} {visibility}fn read(self) -> T {{ return self.value; }} pub fn get(self) -> T {{ return self.read(); }} pub fn set(self, value: T) {{ self.value = value; }} }} fn main() {{ let c = new Cell<i64>(1); println(c.get()); c.set(2); println(c.get()); }}"
+                "class Cell<T> {{ {visibility}value: T; pub init(self, value: T) {{ self.value = value; }} {visibility}fn read(self) -> T {{ return self.value; }} pub fn get(self) -> T {{ return self.read(); }} pub fn set(&mut self, value: T) {{ self.value = value; }} }} fn main() {{ let c = new Cell<i64>(1); println(c.get()); c.set(2); println(c.get()); }}"
             ),
             "1\n2\n",
         );
@@ -395,7 +396,7 @@ fn access_control_external_fields_and_calls_rejected() {
 #[test]
 fn access_control_protected_base_and_super() {
     one(
-        "open class Base { prot value: i64; pub init(self, value: i64) { self.value = value; } prot fn read(self) -> i64 { return self.value; } } class Cell<T> extends Base { extra: T; pub init(self, value: i64, extra: T) { super.init(value); self.extra = extra; } pub fn get(self) -> i64 { self.value = self.value + 1; return super.read(); } } fn main() { println(new Cell<i64>(3, 4).get()); }",
+        "open class Base { prot value: i64; pub init(self, value: i64) { self.value = value; } prot fn read(self) -> i64 { return self.value; } } class Cell<T> extends Base { extra: T; pub init(self, value: i64, extra: T) { super.init(value); self.extra = extra; } pub fn get(&mut self) -> i64 { self.value = self.value + 1; return super.read(); } } fn main() { println(new Cell<i64>(3, 4).get()); }",
         "4\n",
     );
 }

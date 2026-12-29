@@ -180,12 +180,12 @@ fn parallel_shared_engine_verdicts_and_witnesses() {
         ),
         (
             "private",
-            "class C{pub n:i64;} fn f(c:C){c.n=1;} fn subject(){let a=new C(0);let b=new C(0);f(a);f(b);}",
+            "class C{pub n:i64;} fn f(c:&mut C){c.n=1;} fn subject(){let mut a=new C(0);let mut b=new C(0);f(&mut a);f(b);}",
             "proven",
         ),
         (
             "aliased_private",
-            "class C{pub n:i64;} fn f(c:C){c.n=1;} fn subject(){let a=new C(0);let b=a;f(a);f(b);}",
+            "class C{pub n:i64;} fn f(c:C){c.n=1;} fn subject(){let mut a=new C(0);let b=a;f(a);f(b);}",
             "blocked",
         ),
         (
@@ -467,7 +467,7 @@ fn parallel_proof_scopes_same_input_all_formats() {
                         .as_array()
                         .unwrap()
                         .iter()
-                        .zip(["normalize(left);", "normalize(right);"])
+                        .zip(["normalize(&mut left);", "normalize(&mut right);"])
                     {
                         let start = span["start"].as_u64().unwrap() as usize;
                         let end = span["end"].as_u64().unwrap() as usize;
@@ -814,7 +814,7 @@ fn parallel_query_capture_legality_is_separate_from_independence() {
 #[test]
 fn parallel_query_mutable_aliases_and_unknown_targets_never_prove() {
     for source in [
-        "class Cell{pub x:i64;} fn write(c:Cell){c.x=1;} fn read(c:Cell)->i64{return c.x;} fn test(c:Cell){let a=read(c);let b=read(c);} fn main(){}",
+        "class Cell{pub x:i64;} fn write(c:&mut Cell){c.x=1;} fn read(c:Cell)->i64{return c.x;} fn test(c:Cell){let a=read(c);let b=read(c);} fn main(){}",
         "fn test(f:fn(i64)->i64){let a=f(1);let b=f(2);} fn main(){}",
     ] {
         let f = Fixture::new(source);
@@ -1780,10 +1780,10 @@ fn parallel_extended_scopes_heap_protocol_and_map() {
 
 #[test]
 fn parallel_extended_adversarial_alias_bounds_control_and_cleanup() {
-    let prefix = "import std::collections::Array; fn id(x:i64)->i64{return x;} fn store(x:&mut i64){x=7;} class Cell{pub value:i64;} fn set(c:Cell){c.value=7;} ";
+    let prefix = "import std::collections::Array; fn id(x:i64)->i64{return x;} fn store(x:&mut i64){x=7;} class Cell{pub value:i64;} fn set(c:&mut Cell){c.value=7;} ";
     for (definition, reason) in [
         (
-            "fn subject(){let a=new Cell(1);let b=a;set(a);set(b);}",
+            "fn subject(){let mut a=new Cell(1);let mut b=a;set(&mut a);set(b);}",
             "LOAN_CONFLICT",
         ),
         ("fn subject(a:Cell,b:Cell){set(a);set(b);}", "ALIAS_UNKNOWN"),
@@ -2010,7 +2010,7 @@ fn parallel_extended_reassigned_array_has_new_bounded_identity() {
 
 #[test]
 fn parallel_extended_entry_facts_survive_only_sound_scope_edges() {
-    let prefix = "import std::collections::Array; class Pair{pub left:i64;pub right:i64;} fn store(x:&mut i64){x=7;} fn shrink(a:&mut Array<i64>)->bool{a.pop();return true;} fn replace(x:&mut Pair,y:Pair)->bool{x=y;return true;} fn touch(p:Pair)->bool{p.left=3;return true;} ";
+    let prefix = "import std::collections::Array; class Pair{pub left:i64;pub right:i64;} fn store(x:&mut i64){x=7;} fn shrink(a:&mut Array<i64>)->bool{a.pop();return true;} fn replace(x:&mut Pair,y:Pair)->bool{x=y;return true;} fn touch(p:&mut Pair)->bool{p.left=3;return true;} ";
     for (body, proven) in [
         (
             "let pair=new Pair(1,2);if flag{store(&mut pair.left);store(&mut pair.right);}",
@@ -2283,7 +2283,7 @@ fn parallel_joined_frozen_bounds_and_mutable_effects() {
             false,
         ),
         (
-            "class C{pub n:i64;}fn work(x:C){x.n=x.n+1;}fn subject(){let x=new C(0);let y=new C(0);work(x);work(y);}",
+            "class C{pub n:i64;}fn work(x:&mut C){x.n=x.n+1;}fn subject(){let mut x=new C(0);let mut y=new C(0);work(&mut x);work(y);}",
             false,
         ),
     ] {

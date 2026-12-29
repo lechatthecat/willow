@@ -761,6 +761,7 @@ impl Refresh<'_> {
         }
         let mut checker = self.db.environments[&unit]
             .body_region(Rc::new(self.candidate.source_precheck()), unit);
+        self.db.arrays.precheck(&mut checker);
         checker.template_precheck = true;
         for id in functions {
             boundary.remove(id);
@@ -769,6 +770,7 @@ impl Refresh<'_> {
         checker.source_contract_region = true;
         self.work.bodies += group.items.len();
         self.work.regions += 1;
+        self.db.arrays.anchor(&self.db.sources, &group);
         checker.check_function_region(&group)?;
 
         let summaries = checker.generics.take_source_summaries();

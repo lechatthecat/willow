@@ -382,7 +382,7 @@ fn clo_25_a_capturing_lambda_is_a_fn_value() {
     // One function type: a capturing lambda passes wherever a named function does.
     assert_program_output(
         "fn apply(f: fn(i64) -> i64, v: i64) -> i64 { return f(v); }\n\
-         fn main() { let n = 1; println(apply(|x: i64| x + n, 2)); let mut m = 0; println(apply(|x: i64| { m = m + x; return m; }, 5)); println(m); }",
+         fn apply_mut(f: &mut fn(i64) -> i64, v: i64) -> i64 { return f(v); } fn main() { let n = 1; println(apply(|x: i64| x + n, 2)); let mut m = 0; let mut add = |x: i64| { m = m + x; return m; }; println(apply_mut(&mut add, 5)); println(m); }",
         "3\n5\n5\n",
     );
 }
@@ -774,14 +774,14 @@ fn deferred_read_only_callable_reference_freezes_aliased_storage() {
 fn first() { println(1); }
 fn second() { println(2); }
 class Holder { pub f: fn() -> void; }
-fn set(h: Holder, f: fn() -> void) { h.f = f; }
-fn work(view: & fn() -> void, owner: Holder) {
+fn set(h: &mut Holder, f: fn() -> void) { h.f = f; }
+fn work(view: & fn() -> void, owner: &mut Holder) {
     defer view();
     owner.f = second;
     gc_collect();
     view();
 }
-fn main() { let h = new Holder(first); set(h, first); work(&h.f, h); }
+fn main() { let mut h = new Holder(first); set(&mut h, first); work(&h.f, &mut h); }
 "#,
         "2\n1\n",
     );

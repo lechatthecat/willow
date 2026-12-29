@@ -699,7 +699,11 @@ impl<'e> ScalarLowering<'_, 'e, '_> {
         let argument = LirOperand::Reference {
             place: captured,
             span: node.span,
-            display: super::super::super::reference_place_name(place),
+            display: super::super::super::reference_place_name(
+                place,
+                |id| &self.locals[self.names[&id].0 as usize].name,
+                |id| &self.locals[id.0 as usize].name,
+            ),
         };
         if let Some((callee, index)) = self.reference_sites.get(&std::ptr::from_ref(node)) {
             self.emit(

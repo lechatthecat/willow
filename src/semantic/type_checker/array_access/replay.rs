@@ -757,14 +757,44 @@ fn shared_bodies(plan: &Plan) -> (HashSet<usize>, HashSet<Site>, Factories) {
         // Recursive invocations already have repeated allocation sites.
         // Keep the row boundary on every edge inside the component. Map
         // only reachable bodies, since the plan arena spans other roots.
-        let ids: HashMap<_, _> = seen
+        // Factory installation can expose a callable body that was absent
+        // from the root's direct-call walk. Include these newly reachable
+        // bodies and their descendants before assigning component indices.
+        let mut component_bodies = seen.clone();
+        let mut pending: Vec<_> = edges.iter().map(|(_, _, child)| *child).collect();
+        while let Some(body) = pending.pop() {
+            if !component_bodies.insert(body) {
+                continue;
+            }
+            let program = &plan.bodies[body];
+            pending.extend(&program.alternatives);
+            pending.extend(program.steps.iter().filter_map(|step| match step {
+                Step::Eval(id) => match program.nodes[*id] {
+                    Term::Call(child, _) => Some(child),
+                    _ => None,
+                },
+                _ => None,
+            }));
+        }
+        let ids: HashMap<_, _> = component_bodies
             .iter()
             .enumerate()
             .map(|(i, &body)| (body, i))
             .collect();
         let mut graph = vec![Vec::new(); ids.len()];
-        for (child, parents) in incoming {
-            graph[ids[&child]].extend(parents.iter().map(|p| ids[p]));
+        for (&body, &index) in &ids {
+            let program = &plan.bodies[body];
+            graph[index].extend(program.alternatives.iter().map(|child| ids[child]));
+            for step in &program.steps {
+                if let Step::Eval(id) = step
+                    && let Term::Call(child, _) = program.nodes[*id]
+                {
+                    graph[index].push(ids[&child]);
+                }
+            }
+        }
+        for &(owner, _, child) in &edges {
+            graph[ids[&owner]].push(ids[&child]);
         }
         let components = crate::semantic::effects::strongly_connected_components(&graph);
         edges.retain(|(owner, _, child)| components[ids[owner]] != components[ids[child]]);
@@ -863,6 +893,10 @@ impl Snapshot<'_> {
             let node = access.node(Key::Value(out));
             access.note_producer(node);
             access.nodes[node].external = true;
+            // The creator's own frame checks each call through a captured
+            // formal, and its callers check the actual function. The callee
+            // only learns that this input is not one of its own producers.
+            access.nodes[node].symbolic = self.source.symbolic_invocations.contains(&value);
             if self.origin.is_some() {
                 access.note_producer(node);
                 access.nodes[node].origin = self.origin;
@@ -894,6 +928,10 @@ impl Snapshot<'_> {
                 access.nodes[target].repeated = node.repeated;
                 access.note_producer(target);
                 access.nodes[target].external = node.external;
+                // The imported site is another view of the same producer.
+                // Preserve a formal hole's provenance just as value() does;
+                // otherwise its site contributes a spurious opaque origin.
+                access.nodes[target].symbolic = self.source.symbolic_invocations.contains(&site);
                 if node.target.is_none() && self.origin.is_some() {
                     access.note_producer(target);
                     access.nodes[target].origin = self.origin;
@@ -1004,6 +1042,7 @@ impl TypeChecker {
                         let node = creator.node(Key::Value(id));
                         creator.note_producer(node);
                         creator.nodes[node].external = true;
+                        creator.nodes[node].symbolic = true;
                         id
                     })
                     .collect();
@@ -1013,6 +1052,7 @@ impl TypeChecker {
                 self.expand_calls(&mut creator);
                 let mut graph = creator.storage(true, &creator.events, &creator.stores);
                 graph.index_contents();
+                creator.index_symbolic_invocations(&graph);
                 #[cfg(test)]
                 ENV_RETAINED.set(
                     ENV_RETAINED.get() + creator.nodes.len() + creator.events.len() + graph.len(),
@@ -1520,7 +1560,10 @@ impl Access {
 pub(super) struct Indirect {
     // Calls in an uninstantiated closure cannot see executable captures.
     // Keep parameter-dependent declaration checks live in its own frame.
-    dormant: Option<usize>,
+    dormant: bool,
+    // Lexical depth of the closure body which executes this call. None marks
+    // a call copied along with a nested closure that has not been invoked.
+    owner: Option<usize>,
     site: (usize, usize),
     callee: usize,
     repeated: bool,
@@ -1532,10 +1575,20 @@ pub(super) struct Indirect {
     span: Span,
 }
 impl Indirect {
-    pub(super) fn remap(&mut self, map: impl Fn(usize) -> usize, repeated: bool, depth: usize) {
-        if self.dormant == Some(depth) {
-            self.dormant = None;
-        }
+    // Copy a call of the closure body at `depth` into a frame at `caller`.
+    // Instantiating a closure executes only its own calls. The declaration
+    // already checks every nested body, and invoking a nested closure
+    // instantiates it from that declaration. Dispatching nested calls from
+    // this copy as well would double the work at every nesting level.
+    pub(super) fn remap(
+        &mut self,
+        map: impl Fn(usize) -> usize,
+        repeated: bool,
+        depth: usize,
+        caller: usize,
+    ) {
+        self.owner = (self.owner == Some(depth)).then_some(caller);
+        self.dormant = self.owner.is_none();
         self.repeated |= repeated;
         self.callee = map(self.callee);
         self.result = map(self.result);
@@ -1587,7 +1640,8 @@ impl Access {
             dormant: self
                 .lambda_starts
                 .last()
-                .and_then(|frame| (!frame.parameters).then_some(self.lambda_starts.len())),
+                .is_some_and(|frame| !frame.parameters),
+            owner: Some(self.lambda_starts.len()),
             site: (usize::MAX, self.calls.len()),
             callee,
             repeated: self.repeats > 0,
@@ -1737,7 +1791,7 @@ impl TypeChecker {
                         && seen.insert(cb)
                     {
                         if tree.recursive(access, i, cb)
-                            || matches!(cb,Callback::Named(at) if self.field_writes.as_ref().is_none_or(|w|!w.array_methods.contains_key(&at)))
+                            || matches!(cb, Callback::Named(at) if !self.declares_array_effect(at))
                         {
                             unknown = true;
                         } else {
@@ -1982,8 +2036,7 @@ impl Previous {
             if !unique.insert(cb) {
                 continue;
             }
-            if matches!(cb, Callback::Named(at) if checker.field_writes.as_ref().is_none_or(|w| !w.array_methods.contains_key(&at)))
-            {
+            if matches!(cb, Callback::Named(at) if !checker.declares_array_effect(at)) {
                 return None;
             }
             found.push(cb);
@@ -2297,7 +2350,7 @@ impl Targets {
             TARGET_EVENTS.set(TARGET_EVENTS.get() + range.len());
             for action in &access.events[range] {
                 match *action {
-                    Action::Invoke(i) if access.calls[i].dormant.is_none() => {
+                    Action::Invoke(i) if !access.calls[i].dormant => {
                         if live {
                             self.active.insert(i);
                             self.ready.insert(i);
@@ -2674,7 +2727,10 @@ impl Access {
             loans[i] = node.callable_loan;
             bits[i] = if node.symbolic {
                 1
-            } else if node.external || node.origin.is_some() {
+            } else if node.external || node.origin.is_some() && node.callable_loan.is_none() {
+                // A borrowed callable view adds a permission obligation, not a
+                // new producer. Its alias edge carries the source provenance;
+                // real external producers still contribute the opaque bit.
                 2
             } else {
                 0
@@ -2741,7 +2797,13 @@ impl Access {
                 }
                 continue;
             }
-            self.require_deep_access(arg, call.span, AccessReason::UnprovenCall);
+            // A formal callable's by-value parameters carry the same read-only
+            // contract as named parameters. Its actual implementation is checked
+            // when the caller substitutes the callable; only an opaque producer
+            // needs an unproven-access obligation at this declaration.
+            if !symbolic {
+                self.require_deep_access(arg, call.span, AccessReason::UnprovenCall);
+            }
             self.alias(arg, common);
             sites.extend_from_slice(graph.sites(id));
         }
@@ -2769,232 +2831,4 @@ impl Access {
 }
 
 #[cfg(test)]
-#[test]
-fn call_storage_fresh_initialization_invalidates_on_new_producers() {
-    for kind in 0..6 {
-        let mut access = Access {
-            producer_changes: Some(HashSet::new()),
-            ..Default::default()
-        };
-        let mut targets = Targets::default();
-        let value = ExprId::fresh();
-        let parent = ExprId::fresh();
-        access.store_role(value, parent, Role::Any);
-        let id = access.keys[&Key::Value(parent)];
-        targets.initializations(&mut access, 0, 0);
-        assert!(!targets.changed.any);
-        assert!(targets.initializers.contains_key(&id));
-        // Both ends already exist. A new producer must wake consumers even
-        // when no newly allocated node points back to an old port.
-        targets.ports.entry(id).or_default().insert(7);
-        let nodes = access.nodes.len();
-        let slots = access.slots.len();
-        match kind {
-            0 => access.alias(value, parent),
-            1 => access.select(value, parent, Role::Element),
-            2 => access.edge(
-                Key::BindingContents(Span::new(0, 1, 1, 1)),
-                Key::Value(parent),
-            ),
-            3 => {
-                access.note_producer(id);
-                access.nodes[id].external = true;
-            }
-            4 => {
-                access.note_producer(id);
-                access.nodes[id].origin = Some(Span::new(0, 1, 1, 1));
-            }
-            5 => access.store_role(value, parent, Role::Any),
-            _ => unreachable!(),
-        }
-        targets.initializations(&mut access, nodes, slots);
-        assert!(targets.changed.any, "producer kind {kind}");
-        if kind != 5 {
-            assert!(!targets.initializers.contains_key(&id));
-            assert!(targets.pending.contains(&7));
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn call_storage_retired_writer_restores_checks() {
-    let mut access = Access::default();
-    let span = Span::new(0, 1, 1, 1);
-    let f = ExprId::fresh();
-    access.schedule(f, std::iter::empty(), ExprId::fresh(), span);
-    let mut tree = Dispatch::new(&access);
-    let writer = Some(Callback::Lambda(ExprId::fresh(), None));
-    let reader = Some(Callback::Lambda(ExprId::fresh(), None));
-    access.events.extend([
-        Action::Control(Boundary::Enter),
-        Action::Write(0),
-        Action::Control(Boundary::Leave),
-        Action::Control(Boundary::Enter),
-        Action::Control(Boundary::Leave),
-    ]);
-    access
-        .required
-        .push((0, span, AccessReason::ElementWrite, Some(2)));
-    tree.checks.push((1, 0..1));
-    tree.frames[0].known.insert(writer, 1..4);
-    tree.frames[0].live = vec![writer];
-    // The first change discovers the reader and retires the writer.
-    assert_eq!(tree.frames[0].replace(vec![reader]).len(), 2);
-    tree.frames[0].known.insert(reader, 4..6);
-    let (before, _) = tree.render(&access.events);
-    assert!(!before.iter().any(|e| matches!(e, Action::Write(_))));
-    // Both targets are now materialized. Only membership changes.
-    assert_eq!(tree.frames[0].replace(vec![writer]).len(), 1);
-    assert!(tree.frames[0].replace(vec![writer]).is_empty());
-    let (after, points) = tree.render(&access.events);
-    tree.finish(&mut access, after, &points);
-    assert_eq!(access.required.len(), 1);
-    let point = access.required[0].3.unwrap();
-    assert!(matches!(access.events[point], Action::Write(0)));
-}
-
-#[cfg(test)]
-#[test]
-fn allocating_getter_subscriptions_own_distinct_sites() {
-    use crate::semantic::array_method_effects::returns::order::Program;
-    let body = Program {
-        nodes: vec![
-            Term::Parameter(0),
-            Term::Site(false, vec![(Role::Field("row".into()), 0)]),
-            Term::Join(vec![1]),
-        ],
-        exits: vec![2],
-        ..Default::default()
-    };
-    let plan = Plan {
-        root: 0,
-        entry_panic: false,
-        bodies: Arc::new(vec![body].into()),
-        write_labels: Default::default(),
-    };
-    let analysis = Analysis::get(&plan);
-    assert!(analysis.factories.contains_key(&0));
-    let mut access = Access::default();
-    let input = ExprId::fresh();
-    for _ in 0..2 {
-        bind_getter(
-            &analysis.getters,
-            &plan,
-            &mut access,
-            0,
-            &[input],
-            ExprId::fresh(),
-        );
-    }
-    assert_eq!(access.nodes.iter().filter(|node| node.site).count(), 2);
-    assert!(access.nodes.iter().all(|node| !node.repeated));
-}
-
-#[cfg(test)]
-#[test]
-fn captured_and_protected_cell_replay_requires_definite_write_capability() {
-    let mut access = Access {
-        active: true,
-        ..Default::default()
-    };
-    let base = ExprId::fresh();
-    let value = ExprId::fresh();
-    let call = Span::new(4, 5, 1, 5);
-    access.replay_write(base, &Role::cell(), value, &None, call, &HashMap::new());
-    assert_eq!(access.required.len(), 1);
-    assert_eq!(access.required[0].2, AccessReason::CellWrite);
-    let origin = Span::new(0, 1, 1, 1);
-    let diagnostic = access.required[0].2.diagnostic(call, origin);
-    assert_eq!(diagnostic.code, ErrorCode::E0301);
-    assert!(diagnostic.labels.iter().any(|label| label.span == origin));
-    assert!(diagnostic.helps.iter().any(|help| help.contains("&mut")));
-    assert!(!diagnostic.undetermined);
-}
-
-#[cfg(test)]
-#[test]
-fn inferred_callable_modes_are_invocation_local() {
-    use crate::semantic::array_method_effects::returns::order::Program;
-    let at = Span::new(10, 12, 1, 1);
-    for inferred in [false, true] {
-        let plan = Plan {
-            root: 0,
-            entry_panic: false,
-            bodies: Arc::new(
-                vec![Program {
-                    nodes: vec![Term::Parameter(0)],
-                    borrowed_parameters: std::collections::BTreeMap::from([(0, at)]),
-                    inferred_parameters: if inferred {
-                        std::collections::BTreeSet::from([0])
-                    } else {
-                        Default::default()
-                    },
-                    ..Default::default()
-                }]
-                .into(),
-            ),
-            write_labels: Default::default(),
-        };
-        for order in [[true, false, true], [false, true, false]] {
-            let mut access = Access::default();
-            let input = ExprId::fresh();
-            let source = access.node(Key::Value(input));
-            access.nodes[source].origin = Some(at);
-            for mutable in order {
-                let values = access.bind_nodes(
-                    &plan,
-                    (0, if mutable { &[0] } else { &[] }),
-                    &[input],
-                    ExprId::fresh(),
-                    None,
-                    false,
-                );
-                let node = access.node(Key::Value(values[0]));
-                assert_eq!(
-                    access.nodes[node].callable_loan.is_some(),
-                    !inferred || !mutable
-                );
-                assert_eq!(access.nodes[source].origin, Some(at));
-                assert!(access.nodes[source].callable_loan.is_none());
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn conditional_storage_mixed_write_preserves_both_obligations() {
-    use crate::semantic::array_method_effects::returns::order::WriteWitness;
-    let at = Span::new(1, 3, 1, 2);
-    for (borrowed_receiver, borrowed_payload) in [(false, false), (false, true), (true, false)] {
-        let mut access = Access {
-            active: true,
-            publication_contract: true,
-            ..Default::default()
-        };
-        let (base, value) = (ExprId::fresh(), ExprId::fresh());
-        for (expr, borrowed) in [(base, borrowed_receiver), (value, borrowed_payload)] {
-            let id = access.node(Key::Value(expr));
-            access.note_producer(id);
-            access.nodes[id].origin = borrowed.then_some(at);
-        }
-        let labels = HashMap::from([(at, WriteWitness::Mixed)]);
-        access.replay_write(base, &Role::Element, value, &Some(at), at, &labels);
-        let ds = access.solve();
-        if borrowed_payload {
-            assert!(
-                ds.iter().any(|(_, _, r)| *r == AccessReason::Transfer),
-                "{ds:?}"
-            );
-        } else if borrowed_receiver {
-            assert!(
-                ds.iter()
-                    .any(|(_, _, r)| matches!(r, AccessReason::AggregateWrite(_))),
-                "{ds:?}"
-            );
-        } else {
-            assert!(ds.is_empty(), "{ds:?}");
-        }
-    }
-}
+mod tests;

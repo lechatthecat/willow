@@ -655,34 +655,21 @@ impl TypeChecker {
         }
 
         if key.field == "array_methods" {
-            if let Some(writes) = &self.field_writes {
-                writes.array_methods_used.set(true);
-            }
             let spans: Vec<Span> =
                 crate::compiler_db::syntax::decode_artifact(key.key.clone().expect("method keys"))
                     .expect("validated method keys");
             return crate::semantic::array_method_effects::returns::method_fingerprint(
-                spans.iter().map(|span| {
-                    self.field_writes
-                        .as_ref()
-                        .and_then(|w| w.array_methods.get(span))
-                        .cloned()
-                }),
+                spans
+                    .iter()
+                    .map(|&span| self.array_evidence.read(span, None).cloned()),
             );
         }
         if key.field == "array_method" {
-            if let Some(writes) = &self.field_writes {
-                writes.array_methods_used.set(true);
-            }
             let span: Span =
                 crate::compiler_db::syntax::decode_artifact(key.key.clone().expect("method key"))
                     .expect("validated method key");
-            return serde_json::to_value(
-                self.field_writes
-                    .as_ref()
-                    .and_then(|w| w.array_methods.get(&span)),
-            )
-            .expect("method effect");
+            return serde_json::to_value(self.array_evidence.read(span, None))
+                .expect("method effect");
         }
         if key.field == "field_write" {
             let (name, span): (String, Span) = crate::compiler_db::syntax::decode_artifact(

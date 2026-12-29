@@ -360,7 +360,7 @@ fn task_groups_wait_effect_direct_helper_deferred_and_function_value_rejected() 
         "let mut callback: fn(&mut TaskScope) = body; group(&mut callback);",
         "helper();",
         "defer { let mut callback: fn(&mut TaskScope) = body; group(&mut callback); }",
-        "let wait = group; wait(body);",
+        "let wait = group; let mut callback: fn(&mut TaskScope) = body; wait(&mut callback);",
         "let s = TaskScope::new(); s.finish().join();",
     ] {
         let source = format!(

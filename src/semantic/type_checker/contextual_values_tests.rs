@@ -54,7 +54,7 @@ fn contextual_values_positive_perspectives() {
         ),
         (
             "match field assignment",
-            format!("class H {{ pub x: Filter; pub fn set(self, e: E) {{ self.x = {m}; }} }}"),
+            format!("class H {{ pub x: Filter; pub fn set(&mut self, e: E) {{ self.x = {m}; }} }}"),
         ),
         (
             "match local assignment",

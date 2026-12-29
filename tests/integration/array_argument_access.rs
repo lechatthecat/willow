@@ -286,7 +286,7 @@ fn array_aggregate_static_store_rejection_and_copy_execution() {
         "Global::rows.insert(0,xs);",
     ] {
         let source = format!(
-            "import std::collections::Array;class Global{{pub static mut rows:Array<Array<i64>>=[[0]];}}fn store(xs:Array<i64>){{{body}}}fn main(){{store([1]);}}"
+            "import std::collections::Array;class Global{{pub static mut rows:Array<Array<i64>>=[[0]];}}fn store(xs:&Array<i64>){{{body}}}fn main(){{let xs=[1];store(&xs);}}"
         );
         let error = compile_error_stderr(&source);
         assert!(
@@ -320,8 +320,9 @@ fn array_argument_access_local_task_select_preserves_copies() {
 #[test]
 fn array_argument_access_generic_results_keep_receiver_types() {
     let item = |name: &str, write: &str| {
+        let mode = if write.is_empty() { "" } else { "&mut " };
         format!(
-            "{name} Item{{pub n:i64;pub fn change(self){{self.n=3;}}pub fn to_string(self)->String{{{write}return self.n.to_string();}}}}"
+            "{name} Item{{pub n:i64;pub fn change(&mut self){{self.n=3;}}pub fn to_string({mode}self)->String{{{write}return self.n.to_string();}}}}"
         )
     };
     // A local generic identity resolves to the caller's class, so a field
@@ -410,8 +411,8 @@ fn array_argument_access_recover_resolution_across_modules() {
     let worker = |imports: &str, defer: &str| {
         format!(
             "import std::collections::Array; {imports} class V {{ pub row: Array<i64>; }} class W {{ pub x: V; }} \
-             fn run(w: W, b: W) {{ {defer} w.x = b.x; panic(\"stop\"); w.x.row = [0]; }} \
-             pub fn test(a: Array<i64>) {{ let w = new W(new V([0])); let b = new W(new V([0])); b.x.row = a; run(w, b); w.x.row[0] = 42; }}"
+             fn run(w: &mut W, b: &mut W) {{ {defer} w.x = b.x; panic(\"stop\"); w.x.row = [0]; }} \
+             pub fn test(a: Array<i64>) {{ let mut w = new W(new V([0])); let mut b = new W(new V([0])); b.x.row = a; run(&mut w, &mut b); w.x.row[0] = 42; }}"
         )
     };
     let builtin = "defer { let r = recover(); }";
@@ -476,9 +477,9 @@ fn array_argument_access_module_qualified_calls_keep_summaries() {
     let program = |body: &str| {
         format!(
             "import std::collections::Array; import util; class V {{ pub row: Array<i64>; }} class W {{ pub x: V; }} \
-             fn run(w: W, b: W) {{ {body} }} \
+             fn run(w: &mut W, b: &mut W) {{ {body} }} \
              fn helper(a: Array<i64>) -> i64 {{ return util::f() + util::rd(a) + util::keep(a)[0]; }} \
-             pub fn test(a: Array<i64>) {{ let w = new W(new V([0])); let b = new W(new V([0])); b.x.row = a; run(w, b); w.x.row[0] = 42; println(helper(a)); }} \
+             pub fn test(a: Array<i64>) {{ let mut w = new W(new V([0])); let mut b = new W(new V([0])); b.x.row = a; run(&mut w, &mut b); w.x.row[0] = 42; println(helper(a)); }} \
              fn main() {{ test([1]); }}"
         )
     };

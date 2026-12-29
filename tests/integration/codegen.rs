@@ -232,12 +232,12 @@ fn named(s: String) -> Named { return new Item(s); }
 // One class behind TWO interfaces (j37+). `Ticker` slot 0 is `tick`, `Counted`
 // slot 0 is `count`, so a box that carried the wrong vtable would call the
 // wrong function through the same slot index.
-interface Ticker { fn tick(self); }
+interface Ticker { fn tick(&mut self); }
 interface Counted { fn count(self) -> i64; }
 
 class Meter implements Ticker, Counted {
     pub hits: i64;
-    pub fn tick(self) { self.hits = self.hits + 1; }
+    pub fn tick(&mut self) { self.hits = self.hits + 1; }
     pub fn count(self) -> i64 { return self.hits; }
 }
 
@@ -248,7 +248,7 @@ class TwoWay {
 
     // Mutate through one box, read back through the OTHER. The answer is only
     // right if both boxes hold the same concrete object.
-    pub fn bumpThenRead(self, times: i64) -> i64 {
+    pub fn bumpThenRead(&mut self, times: i64) -> i64 {
         let mut i = 0;
         while i < times { self.ticker.tick(); i = i + 1; }
         return self.reader.count();
@@ -287,7 +287,7 @@ class Meters {
 
     // Bump every element of one array, then total the OTHER array — which
     // holds the same objects behind different boxes.
-    pub fn bumpAllThenTotal(self) -> i64 {
+    pub fn bumpAllThenTotal(&mut self) -> i64 {
         let mut i = 0;
         while i < self.tickers.len() { self.tickers[i].tick(); i = i + 1; }
         let mut total = 0;

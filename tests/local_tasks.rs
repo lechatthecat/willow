@@ -188,7 +188,7 @@ fn local_executor_direct_method_static_and_function_value_dispatch() {
     runs(
         r#"
 class Counter { value: i64; pub init(self, n: i64) { self.value = n; }
-    pub fn add(self, n: i64) -> i64 { yield(); self.value = self.value + n; return self.value; }
+    pub fn add(&mut self, n: i64) -> i64 { yield(); self.value = self.value + n; return self.value; }
     pub static fn value(n: i64) -> i64 { yield(); return n; }
 }
 fn value(n: i64) -> i64 { yield(); return n; }
@@ -357,9 +357,9 @@ fn local_executor_module_and_generic_callee() {
 fn local_executor_virtual_dispatch_with_local_receiver() {
     runs(
         r#"
-interface Value { fn read(self) -> i64; }
+interface Value { fn read(&mut self) -> i64; }
 class Counter implements Value { n: i64; pub init(self, n: i64) { self.n = n; }
-    pub fn read(self) -> i64 { yield(); self.n = self.n + 1; return self.n; } }
+    pub fn read(&mut self) -> i64 { yield(); self.n = self.n + 1; return self.n; } }
 fn main() { let value: Value = new Counter(41);
     local { let t = spawn value.read(); println(t.join()); } }
 "#,

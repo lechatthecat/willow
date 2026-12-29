@@ -796,7 +796,6 @@ impl EffectQueries {
         self.inherit_retained_unit(unit)?;
         let mut changed = HashSet::new();
         let methods = region.methods.borrow();
-        let mut wait_comparison = crate::semantic::wait_summary::ExportComparison::default();
         let copies = roots.iter().flat_map(|&source| {
             methods
                 .defaults
@@ -828,9 +827,7 @@ impl EffectQueries {
                 || self.loan_retention(unit, id) != loan
                 || self.contract_summary(unit, id).as_ref() != Some(&contract)
                 || match (self.contract_params(unit, id), params.as_ref()) {
-                    (Some(before), Some(after)) => {
-                        !before.equal_for_publication(after, &mut wait_comparison)
-                    }
+                    (Some(before), Some(after)) => !before.same_for_callers(after),
                     (None, None) => false,
                     _ => true,
                 }

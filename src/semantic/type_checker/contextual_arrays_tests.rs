@@ -35,7 +35,7 @@ fn contextual_arrays_positive_perspectives() {
         ),
         (
             "field assignment",
-            "class H { pub xs: Array<Search>; pub fn set(self) { self.xs = [new A(), new B()]; } }",
+            "class H { pub xs: Array<Search>; pub fn set(&mut self) { self.xs = [new A(), new B()]; } }",
         ),
         (
             "nested",
@@ -329,7 +329,7 @@ fn freeze_inference_contexts() {
             format!("fn g(xs: {ty}) {{}} fn f() {{ g({value}); }}"),
             format!("class H {{ pub xs: {ty}; }} fn f() {{ let h = new H({value}); }}"),
             format!("class H {{ pub static xs: {ty} = {value}; }}"),
-            format!("class H {{ pub xs: {ty}; pub fn set(self) {{ self.xs = {value}; }} }}"),
+            format!("class H {{ pub xs: {ty}; pub fn set(&mut self) {{ self.xs = {value}; }} }}"),
             format!("fn f() {{ let mut xs: {ty} = {value}; xs = {value}; }}"),
             format!("fn f(b: bool) -> {ty} {{ return b ? {value} : {value}; }}"),
             format!(
@@ -384,10 +384,10 @@ fn freeze_inference_preserves_errors() {
 
 #[test]
 fn freeze_inference_unresolved_has_one_diagnostic() {
-    for value in [
-        "Map::new().freeze()",
-        "Array::new().freeze()",
-        "[].freeze()",
+    for (value, code) in [
+        ("Map::new().freeze()", ErrorCode::E1001),
+        ("Array::new().freeze()", ErrorCode::E0201),
+        ("[].freeze()", ErrorCode::E0201),
     ] {
         let errors = check_source(&format!(
             "import std::collections::Map; import std::collections::Array; fn f() {{ let x: i64 = {value}; }}"
@@ -397,7 +397,7 @@ fn freeze_inference_unresolved_has_one_diagnostic() {
             .filter(|d| d.severity == Severity::Error)
             .collect();
         assert_eq!(errors.len(), 1, "{value}: {errors:?}");
-        assert!(errors[0].message.contains("known"), "{errors:?}");
+        assert_eq!(errors[0].code, code, "{errors:?}");
     }
 }
 

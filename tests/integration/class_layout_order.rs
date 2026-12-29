@@ -343,12 +343,13 @@ class Leaf extends Middle {
 }
 open class Middle extends Root { pub b: i64; }
 open class Root { pub a: i64; }
-fn bump(r: Root) {
+fn bump(r: &mut Root) {
     r.a = r.a + 1000;
 }
 fn main() {
-    let leaf = new Leaf(1, 2, 3);
-    bump(leaf);
+    let mut leaf = new Leaf(1, 2, 3);
+    let mut root: Root = leaf;
+    bump(&mut root);
     println(leaf.a);
     println(leaf.b);
     println(leaf.c);

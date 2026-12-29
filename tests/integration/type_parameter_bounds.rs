@@ -115,7 +115,7 @@ pub fn tag<T: ord::Label>(x: T) -> String { return \"[\" + x.label() + \"]\"; }
 pub class Keeper<T: Rank<T>> {
     pub best: T;
     pub init(self, first: T) { self.best = first; }
-    pub fn offer(self, x: T) { self.best = top(self.best, x); }
+    pub fn offer(&mut self, x: T) { self.best = top(self.best, x); }
 }
 pub enum Maybe<T: ord::Label> { Some(T), None }
 ";

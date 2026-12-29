@@ -1008,7 +1008,11 @@ impl<'b, 'e, 'r: 'e> NestedCfg<'b, 'e, 'r> {
                 Spawn, TryPropagate, Lambda, Match, Select
             ) => return None,
         };
-        let display = reference_place_name(place);
+        let display = reference_place_name(
+            place,
+            |id| self.builder.hir_locals.name(id),
+            |id| &self.builder.locals[id.0 as usize].name,
+        );
         self.builder.push_compute(
             LirRvalue::ReferenceDebug {
                 argument: LirOperand::Reference {

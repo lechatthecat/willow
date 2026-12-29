@@ -237,3 +237,48 @@ fn many_dependent_uses_still_report_one_error() {
         );
     }
 }
+
+#[test]
+fn protected_container_stores_respect_receiver_lifetime() {
+    for (declaration, store, read) in [
+        (
+            "let h: Array<Array<f64>> = [];",
+            "TARGET.push(r.params);",
+            "TARGET[0]",
+        ),
+        (
+            "let h = Map<i64,Array<f64>>::new();",
+            "TARGET.insert(0,r.params);",
+            "TARGET.get(0).unwrap()",
+        ),
+    ] {
+        for alias in [false, true] {
+            for depth in [0, 1, 4] {
+                for outside in [false, true] {
+                    let target = if alias { "alias" } else { "h" };
+                    let declarations =
+                        format!("{declaration}{}", if alias { "let alias = h;" } else { "" });
+                    let store = store.replace("TARGET", target);
+                    let read = read.replace("TARGET", target);
+                    let nested = format!("{}{store}{}", "{ ".repeat(depth), " }".repeat(depth));
+                    let body = if outside {
+                        format!("{declarations} lock m as r {{ {nested} }} return total({read});")
+                    } else {
+                        format!(
+                            "lock m as r {{ {declarations} {nested} return total({read}); }} return 0.0;"
+                        )
+                    };
+                    let (source, errors) = check(&body);
+                    if outside {
+                        let found = escapes(&source, &errors);
+                        assert_eq!(errors.len(), 1, "{body}: {errors:?}");
+                        assert_eq!(found[0].0, OPERATION, "{body}: {errors:?}");
+                        assert_eq!(found[0].1, "params", "{body}: {errors:?}");
+                    } else {
+                        assert!(errors.is_empty(), "{body}: {errors:?}");
+                    }
+                }
+            }
+        }
+    }
+}

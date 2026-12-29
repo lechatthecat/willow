@@ -507,9 +507,10 @@ fn dispatch_27_unrelated_same_named_classes_cost_little_code() {
     const COLD_CLASSES: usize = 32;
     /// Between the ~10 KB the 32 method bodies legitimately cost and the
     /// ~200 KB an unfiltered chain costs.
-    const MAX_OVERHEAD_BYTES: u64 = 64 * 1024;
+    // Allow native section alignment and a small fixed per-site metadata delta.
+    const MAX_AMPLIFICATION_BYTES: u64 = 8 * 1024 + (CALL_SITES as u64 - 1) * 16;
 
-    fn program(cold_classes: usize) -> String {
+    fn program(cold_classes: usize, calls: usize) -> String {
         let mut src = String::from(
             "class Hot {\n    pub n: i64;\n    pub fn tick(self) -> i64 { return self.n + 1; }\n}\n",
         );
@@ -519,14 +520,14 @@ fn dispatch_27_unrelated_same_named_classes_cost_little_code() {
             ));
         }
         src.push_str("fn main() {\n    let h = new Hot(1);\n    let mut t = 0;\n");
-        for _ in 0..CALL_SITES {
+        for _ in 0..calls {
             src.push_str("    t = t + h.tick();\n");
         }
         src.push_str("    println(t);\n}\n");
         src
     }
 
-    fn build(label: &str, source: &str) -> u64 {
+    fn build(label: &str, source: &str, calls: usize) -> u64 {
         let project = TestProject::new(label, &[("main.wi", source)]);
         let compiled = project.compile_with_env("main.wi", &[]);
         assert!(
@@ -536,19 +537,31 @@ fn dispatch_27_unrelated_same_named_classes_cost_little_code() {
         );
         let run = project.run();
         assert!(run.status.success(), "binary failed");
-        assert_eq!(String::from_utf8_lossy(&run.stdout), "512\n");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            format!("{}\n", calls * 2)
+        );
         project.binary_size()
     }
 
-    let baseline = build("dispatch_size_base", &program(0));
-    let with_cold = build("dispatch_size_many", &program(COLD_CLASSES));
-
+    // Class bodies and debug metadata have a cost even when no dispatch site
+    // refers to them. Subtract that cost at one call site, then measure whether
+    // unrelated classes amplify the growth across the remaining call sites.
+    let one_base = build("dispatch_size_one_base", &program(0, 1), 1);
+    let one_cold = build("dispatch_size_one_cold", &program(COLD_CLASSES, 1), 1);
+    let baseline = build("dispatch_size_base", &program(0, CALL_SITES), CALL_SITES);
+    let with_cold = build(
+        "dispatch_size_many",
+        &program(COLD_CLASSES, CALL_SITES),
+        CALL_SITES,
+    );
     let overhead = with_cold.saturating_sub(baseline);
+    let amplification = overhead.saturating_sub(one_cold.saturating_sub(one_base));
     assert!(
-        overhead < MAX_OVERHEAD_BYTES,
-        "{COLD_CLASSES} unrelated same-named classes added {overhead} bytes across \
-         {CALL_SITES} call sites (limit {MAX_OVERHEAD_BYTES}); the dispatch chain is \
-         no longer filtered to the receiver's own hierarchy"
+        amplification < MAX_AMPLIFICATION_BYTES,
+        "{COLD_CLASSES} unrelated same-named classes amplified {CALL_SITES} call sites by \
+         {amplification} bytes (limit {MAX_AMPLIFICATION_BYTES}); one-site sizes={one_base}/{one_cold}, \
+         many-site sizes={baseline}/{with_cold}"
     );
 }
 

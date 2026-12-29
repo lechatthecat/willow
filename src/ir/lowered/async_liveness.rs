@@ -30,6 +30,25 @@ pub(crate) fn clear_local_scratch(set: &mut HashSet<LirLocalId>) {
     }
 }
 
+/// Full liveness requires every binding; capture discovery selects only inputs.
+pub(super) trait LocalLookup {
+    fn lookup(&self, name: &LocalId) -> Option<LirLocalId>;
+}
+
+impl LocalLookup for LocalMap<LirLocalId> {
+    fn lookup(&self, name: &LocalId) -> Option<LirLocalId> {
+        Some(*self.get(name).expect("materialized HIR local"))
+    }
+}
+
+pub(super) struct SelectedLocals(pub std::collections::HashMap<LocalId, LirLocalId>);
+
+impl LocalLookup for SelectedLocals {
+    fn lookup(&self, name: &LocalId) -> Option<LirLocalId> {
+        self.0.get(name).copied()
+    }
+}
+
 pub(super) enum LocalAccess {
     Read,
     Write,
@@ -57,7 +76,7 @@ pub(crate) fn instruction_use_def(
 /// within one instruction. Each consumer chooses which IDs it needs to retain.
 pub(super) fn visit_instruction_locals(
     inst: &SourceInst,
-    names: &LocalMap<LirLocalId>,
+    names: &impl LocalLookup,
     mut visit: impl FnMut(LocalAccess, LirLocalId),
 ) {
     use LocalAccess::{Read, Write};
@@ -211,7 +230,7 @@ pub(crate) fn terminator_uses(
 
 pub(super) fn visit_terminator_uses(
     terminator: &SourceTerminator,
-    names: &LocalMap<LirLocalId>,
+    names: &impl LocalLookup,
     read: impl FnMut(LirLocalId),
 ) {
     match terminator {
@@ -240,24 +259,31 @@ fn visit_select_uses(operation: &LirSelectOp, mut read: impl FnMut(LirLocalId)) 
 
 fn visit_expr_uses(
     mut expr: &HirExpr,
-    names: &LocalMap<LirLocalId>,
+    names: &impl LocalLookup,
     mut visit: impl FnMut(LirLocalId),
 ) {
-    let read = |name: &LocalId| *names.get(name).expect("materialized HIR local");
     let mut pending = Vec::new();
     loop {
         match &expr.kind {
-            HirExprKind::Var(name) => visit(read(name)),
+            HirExprKind::Var(name) => {
+                if let Some(id) = names.lookup(name) {
+                    visit(id);
+                }
+            }
             HirExprKind::Storage(id) => visit(*id),
             HirExprKind::Call { binding, args, .. } => {
-                if let crate::ir::typed_ast::HirCallBinding::Local { local, .. } = binding {
-                    visit(read(local));
+                if let crate::ir::typed_ast::HirCallBinding::Local { local, .. } = binding
+                    && let Some(id) = names.lookup(local)
+                {
+                    visit(id);
                 }
                 pending.extend(args);
             }
             HirExprKind::Lambda { captures, .. } => {
                 for capture in captures {
-                    visit(read(&capture.source));
+                    if let Some(id) = names.lookup(&capture.source) {
+                        visit(id);
+                    }
                 }
                 // Constructing the closure reads its environment. Its body runs later.
             }

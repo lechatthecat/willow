@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use std::{collections::HashMap, rc::Rc};
 
 mod abstract_contracts;
+mod array_evidence;
 mod batch;
 pub(crate) mod check;
 mod eligibility;
@@ -288,6 +289,7 @@ pub(crate) struct RetainedFrontend {
     // providers by module id, without duplicating another module table.
     imported: InstanceSignatures,
     fields: fields::Index,
+    arrays: array_evidence::Index,
     obligations: obligations::Index,
     demands: templates::DemandOrder,
     projections: Vec<Option<(UnitId, Program, crate::ai::CapturedUnit)>>,
@@ -929,6 +931,7 @@ impl RetainedFrontend {
         }
         let waits = frontend.db.effects.retained_waits.borrow_mut().take();
         let store = Rc::clone(&artifacts.store);
+        let arrays = array_evidence::Index::capture(&mut frontend)?;
         frontend.db.retain_body_evaluators(store);
         // Resolution and declarations are frozen in the body environments and
         // the position and dependency indexes. No provider syntax is needed.
@@ -954,6 +957,7 @@ impl RetainedFrontend {
             retired_instances: Vec::new(),
             imported: None,
             fields,
+            arrays,
             obligations,
             demands,
             caller_counts,
@@ -1305,6 +1309,7 @@ impl RetainedFrontend {
         candidate: &EffectQueries,
         changed: std::collections::HashSet<FunctionId>,
         additional: std::collections::HashSet<FunctionId>,
+        batch: Option<&batch::Batch>,
     ) -> Result<std::collections::HashSet<(UnitId, FunctionId)>> {
         let mut readers = std::collections::HashSet::new();
         let mut validations = 0;
@@ -1316,7 +1321,8 @@ impl RetainedFrontend {
                 if !local && candidate.has_retained_body(unit, function) {
                     readers.insert((unit, function));
                 }
-                for &reader in self.registered_readers((unit, function))? {
+                let gained = batch.map_or(&[][..], |b| b.gained_readers((unit, function)));
+                for &reader in self.registered_readers((unit, function))?.chain(gained) {
                     PublicationReads::check()?;
                     validations += 1;
                     if local || reader.0 != unit {
@@ -1338,6 +1344,7 @@ impl RetainedFrontend {
         validate: &dyn Fn(&Frontend) -> Result<()>,
     ) -> Result<()> {
         PublicationReads::check()?;
+        self.arrays_settled()?;
         self.eligibility.borrow().require_rechecked(&self.pending)?;
         if !self.verification_owners.is_empty() {
             concrete
@@ -1594,30 +1601,6 @@ impl RetainedFrontend {
         edit: &mut source::Edit,
         failed_waits: &mut Option<crate::semantic::permanent_wait::RetainedWaits>,
     ) -> Result<Option<BodyDiagnostics>> {
-        // Source rejection can return before concrete evaluation. Invalidate
-        // changed capability evidence before either path observes old callers.
-        let writes = &self.frontend.db.field_writes;
-        if writes.array_methods_used.get() {
-            let changed = |span: Span, body: &crate::parser::ast::Block| {
-                writes.array_method_inputs.get(&(span.file_id, span.start))
-                    != Some(&crate::semantic::array_method_effects::Raw::collect(body))
-            };
-            if edit.program.items.iter().any(|item| match item {
-                Item::Function(f) => changed(f.span, &f.body),
-                Item::Class(c) => {
-                    c.constructors.iter().any(|m| changed(m.span, &m.body))
-                        || c.methods.iter().any(|m| changed(m.span, &m.body))
-                }
-                Item::Interface(i) => i.methods.iter().any(|m| {
-                    m.default_body
-                        .as_ref()
-                        .is_some_and(|body| changed(m.span, body))
-                }),
-                _ => false,
-            }) {
-                return Err(topology_change("array method effect evidence changed"));
-            }
-        }
         if !edit.generics.is_empty()
             || self.sources[&unit]
                 .templates
@@ -1634,6 +1617,8 @@ impl RetainedFrontend {
                 self.fragment_queries(&self.frontend.db.effects, unit, &edit.program)?,
                 unit,
             );
+            self.arrays.precheck(&mut checker);
+            self.arrays.anchor(&self.sources, &edit.program);
             self.sources[&unit]
                 .templates
                 .as_ref()
@@ -1972,6 +1957,8 @@ impl RetainedFrontend {
                 {
                     let mut checker = self.environments[&provider]
                         .body_region(Rc::new(EffectQueries::region(&overlay)), provider);
+                    self.arrays.precheck(&mut checker);
+                    self.arrays.anchor(&self.sources, &declaration.program);
                     let children =
                         scope.expand_provider(&mut checker, &self.sources, &mut declaration)?;
                     checker.finish_body_queries()?;

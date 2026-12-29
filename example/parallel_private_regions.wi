@@ -4,24 +4,25 @@ class Cell {
     pub value: i64;
     // The checked helper does not retain the newly allocated receiver.
     pub init(self, value: i64) { self.value = identity(value); }
+    pub fn update(&mut self) { set(&mut self); }
 }
-fn set(cell: Cell) { if cell.value > 0 { cell.value = 7; } else { cell.value = 8; } }
-fn set_private(cell: Cell) { set(cell); }
+fn set(cell: &mut Cell) { if cell.value > 0 { cell.value = 7; } else { cell.value = 8; } }
+fn set_private(cell: &mut Cell) { set(&mut cell); }
 
 fn initialise() {
     let left = new Cell(1);
-    let alias = left;
-    let right = new Cell(2);
-    set_private(alias);
-    set_private(right);
+    let mut alias = left;
+    let mut right = new Cell(2);
+    set_private(&mut alias);
+    set_private(&mut right);
     println(left.value);
     println(right.value);
 }
 fn explicit() {
-    let left = new Cell(1);
-    let right = new Cell(2);
-    let first = spawn set_private(left);
-    let second = spawn set_private(right);
+    let mut left = new Cell(1);
+    let mut right = new Cell(2);
+    let first = spawn left.update();
+    let second = spawn right.update();
     first.join();
     second.join();
     println(left.value);
@@ -39,12 +40,12 @@ fn evaluate_before_task() {
     println(value);
 }
 class GenericCell<T> { pub value: T; }
-fn generic_store(cell: GenericCell<i64>) { cell.value = 7; }
+fn generic_store(cell: &mut GenericCell<i64>) { cell.value = 7; }
 fn generic_regions() {
-    let left = new GenericCell<i64>(1);
-    let right = new GenericCell<i64>(2);
-    generic_store(left);
-    generic_store(right);
+    let mut left = new GenericCell<i64>(1);
+    let mut right = new GenericCell<i64>(2);
+    generic_store(&mut left);
+    generic_store(&mut right);
     println(left.value);
     println(right.value);
 }
@@ -68,22 +69,22 @@ fn text_slots() {
 }
 fn replacement_regions() {
     let mut current = new Cell(1);
-    let original = current;
+    let mut original = current;
     current = new Cell(2);
-    set_private(original);
-    set_private(current);
+    set_private(&mut original);
+    set_private(&mut current);
     println(original.value);
     println(current.value);
 }
 fn replace_cell(slot: &mut Cell, value: Cell) -> i64 { slot = value; return 0; }
-fn use_evaluated(cell: Cell, ignored: i64) { cell.value = 8; }
+fn use_evaluated(cell: Cell, ignored: i64) { println(cell.value); }
 fn evaluated_values() {
     let mut current = new Cell(1);
     let original = current;
-    let other = new Cell(2);
+    let mut other = new Cell(2);
     // The first argument is copied before replace_cell changes current.
     use_evaluated(current, replace_cell(&mut current, other));
-    set_private(other);
+    set_private(&mut other);
     println(original.value);
     println(other.value);
 }

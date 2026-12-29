@@ -348,6 +348,7 @@ fn render_report(
         "total": report.total, "eligible": report.eligible,
         "shown": report.shown, "truncated": report.truncated,
         "assumptions": report.assumptions, "work": report.work,
+        "candidate_identity": report.candidate_identity,
         "candidates": [],
     });
     let mut unavailable_sources = HashMap::new();

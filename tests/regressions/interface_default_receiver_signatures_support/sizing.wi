@@ -1,5 +1,5 @@
 // The provider keeps a private interface named like the entry file's class
-// `Box`; the copied defaults use it and the receiver's `Box`-typed methods.
+// `Box`; the copied defaults use it next to the receiver's own methods.
 interface Box {
     fn weight(self) -> i64;
 }

@@ -22,7 +22,7 @@ open class Holder {
     pub maybe: Option<Node>;
     pub slot: Slot;
     pub items: Array<Node>;
-    pub fn replace(self, value: i64) { self.node = new Node(value); }
+    pub fn replace(&mut self, value: i64) { self.node = new Node(value); }
 }
 class Labeled extends Holder { pub tag: String; }
 

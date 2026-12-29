@@ -1,15 +1,21 @@
-fn bump(m: &mut Map<String, i64>, k: String) {
-    if m.contains(k) { m.insert(k, m.get(k).unwrap() + 1); }
-    else { m.insert(k, 1); }
-}
 fn by_status(lines: Array<String>) -> i64 {
-    let mut m = Map<String, i64>::new();
-    for i in 0..lines.len() { let parts = lines[i].split(" "); bump(&mut m, parts[1]); }
+    let m = Map<String, i64>::new();
+    for i in 0..lines.len() {
+        let parts = lines[i].split(" ");
+        let key = parts[1];
+        if m.contains(key) { m.insert(key, m.get(key).unwrap() + 1); }
+        else { m.insert(key, 1); }
+    }
     return m.len();
 }
 fn by_path(lines: Array<String>) -> i64 {
-    let mut m = Map<String, i64>::new();
-    for i in 0..lines.len() { let parts = lines[i].split(" "); bump(&mut m, parts[0]); }
+    let m = Map<String, i64>::new();
+    for i in 0..lines.len() {
+        let parts = lines[i].split(" ");
+        let key = parts[0];
+        if m.contains(key) { m.insert(key, m.get(key).unwrap() + 1); }
+        else { m.insert(key, 1); }
+    }
     return m.len();
 }
 fn total_ms(lines: Array<String>) -> i64 {

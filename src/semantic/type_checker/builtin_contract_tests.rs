@@ -52,7 +52,7 @@ fn builtin_contract_diagnostics() {
         (
             "Task<i64>",
             &["result", "cancel", "is_cancelled", "join", "try_join"],
-            5007401862090353743,
+            13023203291394246312,
         ),
         (
             "CancellationToken",
@@ -65,7 +65,7 @@ fn builtin_contract_diagnostics() {
                 "add",
                 "missing",
             ],
-            12272479017824855143,
+            11419208538635731199,
         ),
         (
             "TaskScope",
@@ -78,7 +78,7 @@ fn builtin_contract_diagnostics() {
                 "add",
                 "missing",
             ],
-            6526045949379893387,
+            2860151770743758212,
         ),
         (
             "AtomicI64",
@@ -91,22 +91,22 @@ fn builtin_contract_diagnostics() {
                 "compare_exchange",
                 "missing",
             ],
-            15731657083104349419,
+            1686677534763152015,
         ),
         (
             "AtomicBool",
             &["load", "store", "add", "swap", "compare_exchange"],
-            5120904941082026844,
+            3635219370726189690,
         ),
         (
             "BlockingCell<i64>",
             &["get", "set", "missing"],
-            2746212305467590693,
+            10335246085958405607,
         ),
         (
             "BlockingRwCell<i64>",
             &["read", "write", "missing"],
-            7739921902972798865,
+            16667058375604472151,
         ),
         (
             "Map<String, i64>",
@@ -122,12 +122,12 @@ fn builtin_contract_diagnostics() {
                 "freeze",
                 "to_string",
             ],
-            2744871404850066489,
+            6184300826423619446,
         ),
         (
             "Array<i64>",
             &["push", "pop", "len", "get", "set"],
-            18380108022557252416,
+            12343004568112597941,
         ),
         (
             "i64",

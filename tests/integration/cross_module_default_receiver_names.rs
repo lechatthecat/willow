@@ -114,7 +114,7 @@ fn self_returning_abstract_method() {
             ),
             (
                 "main.wi",
-                "import util; class A implements util::Get { pub n: i64; pub fn me(self) -> A { return new A(self.n + 1); } } fn main() { println(new A(1).get()); }",
+                "import util; class A implements util::Get { pub n: i64; pub fn me(self) -> util::Get { return new A(self.n + 1); } } fn main() { println(new A(1).get()); }",
             ),
         ],
         "102\n",
@@ -148,7 +148,7 @@ fn generic_interface_self_returning_method() {
             ),
             (
                 "main.wi",
-                "import util; class A implements util::Get<i64> { pub n: i64; pub fn me(self) -> A { return new A(self.n + 1); } pub fn val(self) -> i64 { return self.n; } } fn main() { println(new A(1).get()); }",
+                "import util; class A implements util::Get<i64> { pub n: i64; pub fn me(self) -> util::Get<i64> { return new A(self.n + 1); } pub fn val(self) -> i64 { return self.n; } } fn main() { println(new A(1).get()); }",
             ),
         ],
         "2\n",

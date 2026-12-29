@@ -1,10 +1,11 @@
 //! Interface defaults whose signature names `Self`.
 //!
-//! The body is checked once at the interface, with `self: Self` an opaque
-//! receiver that converts to the interface and reaches its methods; every
-//! implementing class's copy is lowered with `Self` as that class. This holds
-//! in one module and for another module's plain and generic interfaces, whose
-//! private items stay reachable from the default.
+//! `Self` in an interface signature is the interface type itself, never the
+//! implementing class. The body is checked once at the interface, where the
+//! `self` value is an opaque receiver that converts to the interface and
+//! reaches its methods; every implementing class's copy converts its own
+//! receiver. This holds in one module and for another module's plain and
+//! generic interfaces, whose private items stay reachable from the default.
 //!
 //! Perspectives:
 //!  1. ticket repro: `fn me(self) -> Self { return self; }` in one module
@@ -16,7 +17,8 @@
 //!  7. `self` bound to an interface-typed `let`
 //!  8. `self` converts to a super-interface
 //!  9. a super-interface's `Self` default called on the class
-//! 10. two receivers share one checked default, each typed as itself
+//! 10. two receivers share one checked default, each result a `Get` that
+//!     still dispatches to its own class
 //! 11. dynamic call through an interface value returns the interface
 //! 12. a lambda capturing a `Self` local
 //! 13. a `Self` default calls another `Self` default
@@ -25,25 +27,24 @@
 //! 16. two instantiations of one generic provider interface
 //! 17. implementing class in a non-entry module
 //! 18. runnable example
-//! 19. returning the interface where `Self` is expected is rejected
+//! 19. an interface value is a `Self`; the implementing class is not the
+//!     static type of a `Self` result
 //! 20. field access on `self` names `Self` and the interface
 //! 21. `self` where a concrete class is expected is rejected
 //! 22. an undeclared method on `self` names the interface
-//! 23. a `Self` argument of another class is rejected at the call site
+//! 23. a `Self` argument takes any implementer and rejects other classes
 //! 24. a default's error is reported once with two implementers
 //! 25. a `Self` default is checked with no implementer
 //! 26. a cross-module generic `Self` default's error is reported once
-//! 27. a `Self` parameter through a plain/generic interface value is rejected
-//!     (the generic form used to fail Cranelift verification)
-//! 28. an `Option<Self>` result through an interface value is rejected (the
-//!     generic form used to print nothing)
-//! 29. inside a default, another interface value's `Self` is not the receiver
+//! 27. a `Self` parameter through a plain/generic interface value
+//! 28. an `Option<Self>` result through a plain/generic interface value
+//! 29. inside a default, another interface value's `Self` takes the receiver
 //! 30. generic functions infer a whole `self` as the interface; enums and a
 //!     converted `self` carry the payload through a generic callee
 //! 31. `Self` inside a generic argument (`Option`, variable, array, closure)
 //!     is rejected once, naming the conversion
-//! 32. limitation: `id(self)` returns the interface, not `Self`, same-module
-//!     and cross-module generic
+//! 32. `id(self)` returns the interface, which is `Self`, same-module and
+//!     cross-module generic
 //! 33. a module's generic function instantiated at the module's own generic
 //!     interface (`id<Get<i64>>`), from a function and a copied default: the
 //!     argument is not the entry's shadowed type (was an ICE)
@@ -51,6 +52,10 @@
 //!     arguments in one unit: only the entry's is respelled, and the alias
 //!     never replaces the declaration in resolution/registry tables
 //! 35. the same for same-named enums and classes
+//! 36. a module interface's copied default calls the class's own methods
+//!     whose signature names the module's types: interface result, generic
+//!     interface result, class result and interface parameter
+//! 37. field access on an interface-typed value names the interface
 
 use super::support::*;
 
@@ -96,7 +101,7 @@ fn with_get(extra: &str, main: &str) -> String {
 #[test]
 fn ticket_repro_returns_self() {
     one(
-        &with_get("", "let b: Box = new Box(5).me(); println(b.value);"),
+        &with_get("", "let b: Get = new Box(5).me(); println(b.v());"),
         "5\n",
     );
 }
@@ -104,7 +109,7 @@ fn ticket_repro_returns_self() {
 #[test]
 fn self_parameter_is_returned() {
     one(
-        "interface Get { fn v(self) -> i64; fn pick(self, other: Self) -> Self { if other.v() > self.v() { return other; } return self; } } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { let b: Box = new Box(1).pick(new Box(9)); println(b.value); let c: Box = new Box(4).pick(new Box(2)); println(c.value); }",
+        "interface Get { fn v(self) -> i64; fn pick(self, other: Self) -> Self { if other.v() > self.v() { return other; } return self; } } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { let b: Get = new Box(1).pick(new Box(9)); println(b.v()); let c: Get = new Box(4).pick(new Box(2)); println(c.v()); }",
         "9\n4\n",
     );
 }
@@ -120,7 +125,7 @@ fn self_result_chains() {
 #[test]
 fn option_of_self() {
     one(
-        "interface Get { fn v(self) -> i64; fn wrap(self) -> Option<Self> { return Option::Some(self); } } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { match new Box(6).wrap() { Option::Some(b) => println(b.value), Option::None => println(0) } }",
+        "interface Get { fn v(self) -> i64; fn wrap(self) -> Option<Self> { return Option::Some(self); } } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { match new Box(6).wrap() { Option::Some(b) => println(b.v()), Option::None => println(0) } }",
         "6\n",
     );
 }
@@ -128,7 +133,7 @@ fn option_of_self() {
 #[test]
 fn array_of_self() {
     one(
-        "import std::collections::Array; interface Many { fn v(self) -> i64; fn me(self) -> Self; fn many(self) -> Array<Self> { return [self, self.me()]; } } class Two implements Many { pub n: i64; pub fn v(self) -> i64 { return self.n; } pub fn me(self) -> Two { return new Two(self.n + 1); } } fn main() { let xs: Array<Two> = new Two(1).many(); println(xs.len()); println(xs[1].n); }",
+        "import std::collections::Array; interface Many { fn v(self) -> i64; fn me(self) -> Self; fn many(self) -> Array<Self> { return [self, self.me()]; } } class Two implements Many { pub n: i64; pub fn v(self) -> i64 { return self.n; } pub fn me(self) -> Many { return new Two(self.n + 1); } } fn main() { let xs: Array<Many> = new Two(1).many(); println(xs.len()); println(xs[1].v()); }",
         "2\n2\n",
     );
 }
@@ -136,7 +141,7 @@ fn array_of_self() {
 #[test]
 fn self_converts_to_interface_parameter() {
     one(
-        "interface Get { fn v(self) -> i64; fn shown(self) -> i64 { return show(self); } fn me(self) -> Self { show(self); return self; } } fn show(g: Get) -> i64 { return g.v() * 10; } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { println(new Box(3).shown()); println(new Box(4).me().value); }",
+        "interface Get { fn v(self) -> i64; fn shown(self) -> i64 { return show(self); } fn me(self) -> Self { show(self); return self; } } fn show(g: Get) -> i64 { return g.v() * 10; } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { println(new Box(3).shown()); println(new Box(4).me().v()); }",
         "30\n4\n",
     );
 }
@@ -144,7 +149,7 @@ fn self_converts_to_interface_parameter() {
 #[test]
 fn self_converts_to_interface_let() {
     one(
-        "interface Get { fn v(self) -> i64; fn me(self) -> Self { let g: Get = self; println(g.v()); return self; } } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { println(new Box(8).me().value); }",
+        "interface Get { fn v(self) -> i64; fn me(self) -> Self { let g: Get = self; println(g.v()); return self; } } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { println(new Box(8).me().v()); }",
         "8\n8\n",
     );
 }
@@ -152,21 +157,21 @@ fn self_converts_to_interface_let() {
 #[test]
 fn self_converts_to_super_interface() {
     one(
-        "interface Base { fn id(self) -> i64; } interface Get extends Base { fn me(self) -> Self { println(base(self)); return self; } } fn base(b: Base) -> i64 { return b.id(); } class Box implements Get { pub value: i64; pub fn id(self) -> i64 { return self.value + 1; } } fn main() { println(new Box(2).me().value); }",
-        "3\n2\n",
+        "interface Base { fn id(self) -> i64; } interface Get extends Base { fn me(self) -> Self { println(base(self)); return self; } } fn base(b: Base) -> i64 { return b.id(); } class Box implements Get { pub value: i64; pub fn id(self) -> i64 { return self.value + 1; } } fn main() { println(new Box(2).me().id()); }",
+        "3\n3\n",
     );
 }
 
 #[test]
 fn super_interface_self_default() {
     one(
-        "interface Base { fn id(self) -> i64; fn same(self) -> Self { return self; } } interface Get extends Base { fn me(self) -> Self { return self.same(); } } class Box implements Get { pub value: i64; pub fn id(self) -> i64 { return self.value; } } fn main() { let a: Box = new Box(2).same(); let b: Box = new Box(3).me(); println(a.value + b.value); }",
-        "5\n",
+        "interface Base { fn id(self) -> i64; fn same(self) -> Self { return self; } } interface Get extends Base { fn me(self) -> Self { println(self.same().id()); return self; } } class Box implements Get { pub value: i64; pub fn id(self) -> i64 { return self.value; } } fn main() { let a: Base = new Box(2).same(); let b: Get = new Box(3).me(); println(a.id() + b.id()); }",
+        "3\n5\n",
     );
 }
 
 #[test]
-fn two_receivers_are_each_typed_as_themselves() {
+fn two_receivers_share_one_default() {
     one(
         &with_get(
             "",
@@ -174,9 +179,9 @@ fn two_receivers_are_each_typed_as_themselves() {
         )
         .replace(
             "fn main() {  }",
-            "class Pair implements Get { pub a: i64; pub b: i64; pub fn v(self) -> i64 { return self.a + self.b; } } fn main() { let b: Box = new Box(1).me(); let p: Pair = new Pair(2, 3).me(); println(b.value); println(p.b); }",
+            "class Pair implements Get { pub a: i64; pub b: i64; pub fn v(self) -> i64 { return self.a + self.b; } } fn main() { let b: Get = new Box(1).me(); let p: Get = new Pair(2, 3).me(); println(b.v()); println(p.v()); }",
         ),
-        "1\n3\n",
+        "1\n5\n",
     );
 }
 
@@ -202,7 +207,7 @@ fn lambda_captures_self_local() {
 #[test]
 fn self_default_calls_self_default() {
     one(
-        "interface Get { fn v(self) -> i64; fn me(self) -> Self { return self; } fn again(self) -> Self { return self.me().me(); } } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { let b: Box = new Box(11).again(); println(b.value); }",
+        "interface Get { fn v(self) -> i64; fn me(self) -> Self { return self; } fn again(self) -> Self { return self.me().me(); } } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { let b: Get = new Box(11).again(); println(b.v()); }",
         "11\n",
     );
 }
@@ -217,7 +222,7 @@ fn cross_module_plain_interface_private_helper() {
             ),
             (
                 "main.wi",
-                "import util; class Box implements util::Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { let b: Box = new Box(3).me(); println(b.value); println(b.plus()); }",
+                "import util; class Box implements util::Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { let b: util::Get = new Box(3).me(); println(b.v()); println(b.plus()); }",
             ),
         ],
         "3\n23\n",
@@ -234,7 +239,7 @@ fn cross_module_generic_interface_private_helper() {
             ),
             (
                 "main.wi",
-                "import util; class Box implements util::Get<i64> { pub value: i64; pub fn n(self) -> i64 { return self.value; } } fn main() { let b: Box = new Box(3).pick(new Box(8)); println(b.value); let c: Box = new Box(9).pick(b); println(c.n()); }",
+                "import util; class Box implements util::Get<i64> { pub value: i64; pub fn n(self) -> i64 { return self.value; } } fn main() { let b: util::Get<i64> = new Box(3).pick(new Box(8)); println(b.n()); let c: util::Get<i64> = new Box(9).pick(b); println(c.n()); }",
             ),
         ],
         "8\n8\n",
@@ -251,7 +256,7 @@ fn cross_module_generic_two_instantiations() {
             ),
             (
                 "main.wi",
-                "import util; class A implements util::Get<i64> { pub k: i64; pub fn n(self) -> i64 { return self.k; } } class B implements util::Get<String> { pub s: String; pub fn n(self) -> String { return self.s; } } fn main() { println(new A(1).me().k); println(new B(\"b\").me().s); }",
+                "import util; class A implements util::Get<i64> { pub k: i64; pub fn n(self) -> i64 { return self.k; } } class B implements util::Get<String> { pub s: String; pub fn n(self) -> String { return self.s; } } fn main() { println(new A(1).me().n()); println(new B(\"b\").me().n()); }",
             ),
         ],
         "!1\n!b\n",
@@ -268,7 +273,7 @@ fn implementing_class_in_non_entry_module() {
             ),
             (
                 "shapes.wi",
-                "module shapes; import util; class Box implements util::Get<i64> { pub value: i64; pub fn n(self) -> i64 { return self.value; } } pub fn make() -> i64 { let b: Box = new Box(6).me(); return b.value; }",
+                "module shapes; import util; class Box implements util::Get<i64> { pub value: i64; pub fn n(self) -> i64 { return self.value; } } pub fn make() -> i64 { let b: util::Get<i64> = new Box(6).me(); return b.n(); }",
             ),
             (
                 "main.wi",
@@ -299,12 +304,23 @@ fn example_program() {
 }
 
 #[test]
-fn interface_is_not_self() {
+fn interface_value_is_self() {
+    one(
+        "interface Get { fn v(self) -> i64; fn swap(self, g: Get) -> Self { return g; } } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { println(new Box(1).swap(new Box(2)).v()); }",
+        "2\n",
+    );
     let stderr = fails(&[(
         "main.wi",
-        "interface Get { fn v(self) -> i64; fn bad(self, g: Get) -> Self { return g; } } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } fn main() { println(new Box(1).v()); }",
+        &with_get("", "let b: Box = new Box(1).me(); println(b.value);"),
     )]);
-    assert!(stderr.contains("expected `Self`, found `Get`"), "{stderr}");
+    assert!(stderr.contains("expected `Box`, found `Get`"), "{stderr}");
+}
+
+#[test]
+fn field_access_on_interface_value_names_interface() {
+    let stderr = fails(&[("main.wi", &with_get("", "println(new Box(1).me().value);"))]);
+    assert!(stderr.contains("E0835"), "{stderr}");
+    assert!(stderr.contains("type `Get` has no fields"), "{stderr}");
 }
 
 #[test]
@@ -342,22 +358,31 @@ fn undeclared_method_names_interface() {
 }
 
 #[test]
-fn self_argument_of_other_class_is_rejected() {
+fn self_argument_takes_any_implementer() {
+    let source = |other: &str| {
+        format!(
+            "interface Get {{ fn v(self) -> i64; fn pick(self, other: Self) -> Self {{ return other; }} }} class Box implements Get {{ pub value: i64; pub fn v(self) -> i64 {{ return self.value; }} }} {other} fn main() {{ let b: Get = new Box(1).pick(new Other()); println(b.v()); }}"
+        )
+    };
+    one(
+        &source("class Other implements Get { pub fn v(self) -> i64 { return 40; } }"),
+        "40\n",
+    );
     let stderr = fails(&[(
         "main.wi",
-        "interface Get { fn v(self) -> i64; fn pick(self, other: Self) -> Self { return other; } } class Box implements Get { pub value: i64; pub fn v(self) -> i64 { return self.value; } } class Other implements Get { pub fn v(self) -> i64 { return 0; } } fn main() { let b: Box = new Box(1).pick(new Other()); println(b.value); }",
+        &source("class Other { pub fn v(self) -> i64 { return 40; } }"),
     )]);
-    assert!(stderr.contains("expected `Box`, found `Other`"), "{stderr}");
+    assert!(stderr.contains("expected `Get`, found `Other`"), "{stderr}");
 }
 
 #[test]
 fn default_error_reported_once_with_two_implementers() {
     let stderr = fails(&[(
         "main.wi",
-        "interface Get { fn v(self) -> i64; fn bad(self, g: Get) -> Self { return g; } } class A implements Get { pub fn v(self) -> i64 { return 1; } } class B implements Get { pub fn v(self) -> i64 { return 2; } } fn main() { println(new A().v() + new B().v()); }",
+        "interface Get { fn v(self) -> i64; fn bad(self) -> Self { return 1; } } class A implements Get { pub fn v(self) -> i64 { return 1; } } class B implements Get { pub fn v(self) -> i64 { return 2; } } fn main() { println(new A().v() + new B().v()); }",
     )]);
     assert_eq!(
-        stderr.matches("expected `Self`, found `Get`").count(),
+        stderr.matches("expected `Get`, found `i64`").count(),
         1,
         "{stderr}"
     );
@@ -369,7 +394,7 @@ fn self_default_checked_without_implementer() {
         "main.wi",
         "interface Get { fn v(self) -> i64; fn bad(self) -> Self { return 1; } } fn main() { println(1); }",
     )]);
-    assert!(stderr.contains("expected `Self`, found `i64`"), "{stderr}");
+    assert!(stderr.contains("expected `Get`, found `i64`"), "{stderr}");
 }
 
 #[test]
@@ -384,60 +409,58 @@ fn cross_module_generic_error_reported_once() {
             "import util; class A implements util::Get<i64> { pub fn n(self) -> i64 { return 1; } } class B implements util::Get<i64> { pub fn n(self) -> i64 { return 2; } } fn main() { println(new A().n() + new B().n()); }",
         ),
     ]);
-    assert_eq!(
-        stderr
-            .matches("mismatched types: expected `Self`, found `i64`")
-            .count(),
-        1,
-        "{stderr}"
-    );
+    assert_eq!(stderr.matches("found `i64`").count(), 1, "{stderr}");
 }
 
 #[test]
-fn self_parameter_through_interface_value_is_rejected() {
+fn self_parameter_through_interface_value() {
     for (decl, ty) in [("Get", "Get"), ("Get<T>", "Get<i64>")] {
-        let stderr = fails(&[(
-            "main.wi",
+        one(
             &format!(
-                "interface {decl} {{ fn n(self) -> i64; fn pick(self, other: Self) -> Self {{ return other; }} }} class Box implements {ty} {{ pub value: i64; pub fn n(self) -> i64 {{ return self.value; }} }} fn main() {{ let g: {ty} = new Box(3); println(g.pick(new Box(9)).n()); }}"
+                "interface {decl} {{ fn n(self) -> i64; fn pick(self, other: Self) -> Self {{ return other; }} }} class Box implements {ty} {{ pub value: i64; pub fn n(self) -> i64 {{ return self.value; }} }} fn main() {{ let g: {ty} = new Box(3); println(g.pick(new Box(9)).n()); println(g.pick(g).n()); }}"
             ),
-        )]);
-        assert!(
-            stderr.contains(&format!(
-                "method `pick` names `Self` in a parameter, so it cannot be called through interface type `{ty}`"
-            )),
-            "{stderr}"
+            "9\n3\n",
         );
     }
 }
 
 #[test]
-fn compound_self_result_through_interface_value_is_rejected() {
+fn compound_self_result_through_interface_value() {
     for (decl, ty) in [("Get", "Get"), ("Get<T>", "Get<i64>")] {
-        let stderr = fails(&[(
-            "main.wi",
+        one(
             &format!(
                 "interface {decl} {{ fn n(self) -> i64; fn wrap(self) -> Option<Self> {{ return Option::Some(self); }} }} class Box implements {ty} {{ pub value: i64; pub fn n(self) -> i64 {{ return self.value; }} }} fn main() {{ let g: {ty} = new Box(3); match g.wrap() {{ Option::Some(x) => println(x.n()), Option::None => println(0) }} }}"
             ),
-        )]);
-        assert!(
-            stderr.contains(&format!(
-                "method `wrap` names `Self` in its result, so it cannot be called through interface type `{ty}`"
-            )),
-            "{stderr}"
+            "3\n",
         );
     }
 }
 
 #[test]
-fn self_of_another_interface_value_is_not_the_receiver() {
-    let stderr = fails(&[(
-        "main.wi",
-        "interface Get { fn n(self) -> i64; fn pick(self, other: Self) -> Self { return other; } fn mix(self, g: Get) -> i64 { return g.pick(self).n(); } } class Box implements Get { pub value: i64; pub fn n(self) -> i64 { return self.value; } } fn main() { println(new Box(1).n()); }",
-    )]);
-    assert!(
-        stderr.contains("method `pick` names `Self` in a parameter, so it cannot be called through interface type `Get`"),
-        "{stderr}"
+fn self_of_another_interface_value_takes_the_receiver() {
+    one(
+        "interface Get { fn n(self) -> i64; fn pick(self, other: Self) -> Self { return other; } fn mix(self, g: Get) -> i64 { return g.pick(self).n() * 10 + self.pick(g).n(); } } class Box implements Get { pub value: i64; pub fn n(self) -> i64 { return self.value; } } fn main() { println(new Box(1).mix(new Box(2))); }",
+        "12\n",
+    );
+}
+
+/// The default is copied into the class and lowered in the interface's own
+/// module, where the class's spelling `util::Item` of a signature type names
+/// nothing: the class method must be recorded under its build-wide types.
+#[test]
+fn copied_module_default_calls_class_methods_naming_module_types() {
+    runs(
+        &[
+            (
+                "util.wi",
+                "module util; pub class Item { pub n: i64; } pub interface Plain { fn me(self) -> Self; fn item(self) -> Item; fn add(self, g: Plain) -> i64; fn n(self) -> i64; fn all(self) -> i64 { return self.me().n() + self.item().n * 10 + self.add(self) * 100; } } pub interface Typed<T> { fn back(self) -> Self; fn t(self) -> T; fn typed(self) -> T { return self.back().t(); } }",
+            ),
+            (
+                "main.wi",
+                "import util; class A implements util::Plain, util::Typed<i64> { pub x: i64; pub fn me(self) -> util::Plain { return new A(self.x + 1); } pub fn item(self) -> util::Item { return new util::Item(self.x + 2); } pub fn add(self, g: util::Plain) -> i64 { return self.x + g.n(); } pub fn n(self) -> i64 { return self.x; } pub fn back(self) -> util::Typed<i64> { return new A(self.x + 4); } pub fn t(self) -> i64 { return self.x; } } fn main() { println(new A(1).all()); println(new A(1).typed()); }",
+            ),
+        ],
+        "232\n5\n",
     );
 }
 
@@ -489,31 +512,26 @@ fn self_inside_generic_argument_is_rejected() {
 #[test]
 fn generic_identity_of_self_is_the_interface() {
     let id = "fn id<T>(x: T) -> T { return x; }";
-    let same = fails(&[(
-        "main.wi",
+    one(
         &format!(
             "interface Get {{ fn n(self) -> i64; fn me(self) -> Self {{ return id(self); }} }} {id} class Box implements Get {{ pub fn n(self) -> i64 {{ return 1; }} }} fn main() {{ println(new Box().me().n()); }}"
         ),
-    )]);
-    assert!(
-        same.contains("mismatched types: expected `Self`, found `Get`"),
-        "{same}"
+        "1\n",
     );
-    let cross = fails(&[
-        (
-            "util.wi",
-            &format!(
-                "module util; pub interface Get<T> {{ fn n(self) -> T; fn me(self) -> Self {{ return id(self); }} }} {id}"
+    runs(
+        &[
+            (
+                "util.wi",
+                &format!(
+                    "module util; pub interface Get<T> {{ fn n(self) -> T; fn me(self) -> Self {{ return id(self); }} }} {id}"
+                ),
             ),
-        ),
-        (
-            "main.wi",
-            "import util; class A implements util::Get<i64> { pub fn n(self) -> i64 { return 1; } } fn main() { println(new A().me().n()); }",
-        ),
-    ]);
-    assert!(
-        cross.contains("mismatched types: expected `Self`, found `Get<i64>`"),
-        "{cross}"
+            (
+                "main.wi",
+                "import util; class A implements util::Get<i64> { pub fn n(self) -> i64 { return 6; } } fn main() { println(new A().me().n()); }",
+            ),
+        ],
+        "6\n",
     );
     runs(
         &[

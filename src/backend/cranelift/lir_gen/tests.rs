@@ -1032,7 +1032,7 @@ fn local_maps_confinement_twenty_perspectives() {
         assert!(!super::super::local_maps::confined_scalar_maps(f), "{body}");
     }
     for source in [
-        "fn probe(m: Map<i64,i64>) { m.insert(1,2); }",
+        "fn probe(m: &mut Map<i64,i64>) { m.insert(1,2); }",
         "fn probe() -> Map<i64,i64> { return Map::new(); }",
         "fn consume(m: Map<i64,i64>) {} fn probe() { let m: Map<i64,i64> = Map::new(); consume(m); }",
         "fn probe() { let m: Map<i64,String> = Map::new(); m.insert(1,\"x\"); }",
@@ -1101,7 +1101,7 @@ fn local_string_maps_confinement_twenty_perspectives() {
         assert!(!super::super::local_maps::confined_scalar_maps(f), "{body}");
     }
     for source in [
-        r#"fn probe(m: Map<String,i64>) { m.insert("x",2); }"#,
+        r#"fn probe(m: &mut Map<String,i64>) { m.insert("x",2); }"#,
         "fn probe() -> Map<String,i64> { return Map::new(); }",
         "fn consume(m: Map<String,i64>) {} fn probe() { let m: Map<String,i64> = Map::new(); consume(m); }",
         r#"fn probe() { let m: Map<String,String> = Map::new(); m.insert("x","y"); }"#,
@@ -1716,7 +1716,7 @@ fn eligibility_mixed_nonoperator_chains_use_a_one_megabyte_stack() {
                 assert_eq!(accepted, known);
                 assert_eq!(reason.is_none(), known);
                 if let Some(reason) = reason {
-                    assert!(reason.contains("value"));
+                    assert!(reason.contains("the variable `%0`"), "{reason}");
                 }
             }
         })
@@ -1991,7 +1991,7 @@ fn eligibility_operator_chains_use_a_one_megabyte_stack() {
                 if known {
                     assert!(rejection.is_none());
                 } else {
-                    assert!(rejection.unwrap().contains("value"));
+                    assert!(rejection.unwrap().contains("the variable `%0`"));
                 }
             }
         })
@@ -6174,13 +6174,29 @@ fn r13_super_init_without_registered_base_layout_is_rejected() {
     );
 }
 
-// r14. a `return` of a `void` value has no slot in the signature; the
-// message says that rather than blaming the expression.
+// A source-level void return evaluates its call and returns no operand.
+// Malformed final IR must still reject a void operand in a return slot.
 #[test]
 fn r14_void_return_value_reason() {
     let src = "fn g() {} fn f() { return g(); }";
-    let reason = rejected(src, "f", &["f", "g"]);
-    assert!(reason.contains("yields a `void` value"), "{reason}");
+    let (mut function, tables) = lir_fn_and_tables(src, "f", &["f", "g"]);
+    assert!(tables.with_ctx(|ctx| lir_supported_function(&function, ctx)));
+    let block = function
+        .blocks
+        .iter_mut()
+        .find(|block| matches!(block.terminator, Terminator::Return(None)))
+        .expect("void source return");
+    block.terminator = Terminator::Return(Some(crate::ir::lowered::LirOperand::Integer {
+        value: 0,
+        ty: Type::Void,
+    }));
+    let reason = tables
+        .with_ctx(|ctx| lir_rejection_reason(&function, ctx))
+        .expect("invalid void operand");
+    assert!(
+        reason.contains("a return has an incompatible operand or signature"),
+        "{reason}"
+    );
 }
 
 // r15. when a lambda IS the blocker — here because its lifted symbol was

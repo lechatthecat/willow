@@ -662,7 +662,7 @@ class Holder {
     pub items: Array<Node>;
 
     // A method passes its own (young, moving) receiver's field.
-    pub fn bump_own(self) -> i64 {
+    pub fn bump_own(&mut self) -> i64 {
         add_after_churn(&mut self.count, 3);
         return self.count;
     }

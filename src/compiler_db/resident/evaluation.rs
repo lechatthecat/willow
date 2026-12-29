@@ -24,7 +24,9 @@ impl RetainedFrontend {
         }
         let mut result = self.apply_sources_inner(sources, import, validate);
         if self.rejected.is_some()
-            && let Err(error) = validate(&self.frontend)
+            && let Err(error) = self
+                .arrays_settled()
+                .and_then(|()| validate(&self.frontend))
         {
             result = Err(error);
         }
@@ -38,12 +40,18 @@ impl RetainedFrontend {
             .as_ref()
             .is_err_and(|e| e.is::<check::ResumeProofs>())
         {
+            self.restore_arrays();
             return result;
         }
         let outcome = self
             .eligibility
             .borrow()
             .outcome(result, self.rejected.is_some());
+        if matches!(outcome, eligibility::Outcome::Accepted(_)) {
+            self.accept_arrays();
+        } else {
+            self.restore_arrays();
+        }
         match outcome {
             eligibility::Outcome::Accepted(evidence) => {
                 self.obligations.finish_edges(&self.callees, |unit, id| {
@@ -155,6 +163,7 @@ impl RetainedFrontend {
         }
         // Include attempted provider work on every exit, including a
         // rejected certificate or a failure before the reader queue runs.
+        self.stage_source_arrays(&owners)?;
         let abstract_patches = self.stage_abstract_contracts(&mut owners)?;
         let mut providers = RegionWork::default();
         let result = if owners.len() == 1 && sources_len == 1 {
@@ -296,6 +305,10 @@ impl RetainedFrontend {
             declarations.template(self, unit, edit, checked);
             return declarations.finish_declarations(self, validate);
         }
+        let array_readers = match &mut batch {
+            Some(batch) => std::mem::take(&mut batch.array_readers),
+            None => self.stage_arrays([(unit, &edit)].into_iter())?,
+        };
         let (previous, writes, changes) = if let Some(batch) = &mut batch {
             let (previous, writes) = batch
                 .boundaries
@@ -310,6 +323,7 @@ impl RetainedFrontend {
         let Some(mut field_patch) = self.fields.stage(&self.frontend.db.effects, changes) else {
             return Ok(false);
         };
+        field_patch.readers.extend(array_readers);
         let mut providers = self.stage_providers(
             std::mem::take(&mut edit.foreign),
             &mut field_patch,
@@ -1051,8 +1065,9 @@ impl RetainedFrontend {
         let Some(mut queue) = self.field_readers(proof, &candidate)? else {
             return Ok(false);
         };
-        if let Some(batch) = &proof.batch {
+        if let Some(batch) = &mut proof.batch {
             queue.pending.extend(batch.pending.keys().copied());
+            batch.gain_readers(self, unit, proof.targets);
         }
         let mut bodies = HashMap::new();
         let mut projections = Vec::new();
@@ -1150,7 +1165,13 @@ impl RetainedFrontend {
                         .stage(&region.effects.proofs.borrow())?;
                 }
             }
-            let mut readers = self.affected_readers(unit, &candidate, changed, additional)?;
+            let mut readers = self.affected_readers(
+                unit,
+                &candidate,
+                changed,
+                additional,
+                proof.batch.as_deref(),
+            )?;
             readers.extend(proof_readers);
             queue.schedule(self, &candidate, (unit, id), roots, readers)?;
             let position = replace_projection.take();
@@ -1234,18 +1255,7 @@ impl RetainedFrontend {
                 current = Some((unit, id, region, None));
             }
         }
-        crate::query_stats::query_cache(|| {
-            serde_json::json!({"resident_dependents":{
-            "functions":queue.completed.len(), "body_checks":queue.typechecks, "effect_equations_compared":compared,
-            "effect_summaries_recomputed":recomputed, "temporary_body_bytes_written":queue.serialized
-        }}).to_string()
-        });
-        self.work = RegionWork {
-            bodies: queue.typechecks,
-            regions: queue.completed.len(),
-            compared,
-            recomputed,
-        };
+        self.record_region_work(&queue, compared, recomputed);
         PublicationReads::check()?;
         if !self.finish_readers(&queue.completed, &candidate, proof, &mut edit, validate)? {
             return Ok(false);
@@ -1255,6 +1265,25 @@ impl RetainedFrontend {
         self.boundaries.extend(boundaries);
         self.accept_edit(unit, edit);
         Ok(true)
+    }
+
+    fn record_region_work(&mut self, queue: &ReaderQueue, compared: usize, recomputed: usize) {
+        let work = RegionWork {
+            bodies: queue.typechecks,
+            regions: queue.completed.len(),
+            compared,
+            recomputed,
+        };
+        crate::query_stats::query_cache(|| {
+            serde_json::json!({"resident_dependents":{
+                "functions": work.regions, "body_checks": work.bodies,
+                "effect_equations_compared": work.compared,
+                "effect_summaries_recomputed": work.recomputed,
+                "temporary_body_bytes_written": queue.serialized
+            }})
+            .to_string()
+        });
+        self.work = work;
     }
 
     // Stage all dependent results before the final acceptance guard. No
@@ -1569,6 +1598,7 @@ impl RetainedFrontend {
         if self.frontend.db.inputs().cache_analysis {
             *effects.analysis.borrow_mut() = Some(HashMap::new());
         }
+        self.arrays.anchor(&self.sources, &program);
         let mut checker = environment.body_region(Rc::clone(&effects), unit);
         checker.generics.inferred_storage = self.sources[&unit]
             .templates

@@ -187,7 +187,7 @@ fn json_parser_operation_counts_are_linear() {
         )
         .replace(
             "pub fn peek(self) -> i64 {",
-            "pub fn peek(self) -> i64 { self.steps = self.steps + 1;",
+            "pub fn peek(&mut self) -> i64 { self.steps = self.steps + 1;",
         )
         .replace(
             "new Parser(input, 0, \"\")",

@@ -1937,21 +1937,53 @@ fn l21_text_dump_shape() {
     let p = lir("fn f(c: bool) -> i64 { if c { return 1; } return 2; }");
     let text = format_source_program(&p);
     assert!(text.contains("bb0:"), "{text}");
-    assert!(text.contains("branch c: bool bb"), "{text}");
+    assert!(text.contains("branch %0: bool bb"), "{text}");
     assert!(text.contains("return 1: i64"), "{text}");
 }
 
-// 22. expression-level control flow (ternary/match) stays in instructions
+// 22. A tail ternary selects one value before the common return cleanup.
 #[test]
 fn l22_expression_control_flow_becomes_blocks() {
     let p = lir("fn f(c: bool) -> i64 { return c ? 1 : 2; }");
     let f = func(&p, "f");
-    assert!(matches!(
-        &f.blocks[0].terminator,
-        SourceTerminator::Branch { .. }
-    ));
-    assert!(f.blocks.iter().any(|block| matches!(&block.terminator,
-            SourceTerminator::Return(Some(v)) if matches!(v.kind, HirExprKind::Var(_)))));
+    let SourceTerminator::Branch {
+        then_block,
+        else_block,
+        ..
+    } = &f.blocks[0].terminator
+    else {
+        panic!("ternary branch");
+    };
+    let mut selected = None;
+    for (block, expected) in [(then_block, 1), (else_block, 2)] {
+        let arm = &f.blocks[block.0];
+        let local = arm
+            .instrs
+            .iter()
+            .find_map(|instruction| match instruction {
+                SourceInst::Assign { local, value, .. } | SourceInst::Let { local, value, .. }
+                    if matches!(value.kind, HirExprKind::Int(n) if n == expected) =>
+                {
+                    Some(*local)
+                }
+                _ => None,
+            })
+            .expect("selected literal is stored before cleanup");
+        let SourceTerminator::Jump(join) = arm.terminator else {
+            panic!("shared return: {arm:?}");
+        };
+        let SourceTerminator::Return(Some(value)) = &f.blocks[join.0].terminator else {
+            panic!("return join");
+        };
+        let HirExprKind::Storage(returned) = value.kind else {
+            panic!("return storage: {value:?}");
+        };
+        assert!(f.blocks[join.0].instrs.iter().any(|instruction| {
+            matches!(instruction, SourceInst::Assign { local: target, value, .. }
+                if *target == returned && matches!(value.kind, HirExprKind::Storage(id) if id == local))
+        }), "selected value must reach the common return: {:?}", f.blocks[join.0]);
+        assert_eq!(*selected.get_or_insert((local, join)), (local, join));
+    }
 }
 
 #[test]

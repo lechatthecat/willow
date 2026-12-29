@@ -20,6 +20,11 @@ pub(super) struct Batch {
     extra: HashMap<Key, RegionBoundary>,
     prior_sites: Vec<Span>,
     pub(super) boundaries: HashMap<Key, (RegionBoundary, fields::Writes)>,
+    // Callers gained by this revision, keyed by callee. The accepted reader
+    // index does not contain them until the whole transaction is published.
+    gained: HashMap<Key, Vec<Key>>,
+    /// Unedited bodies that read array evidence this revision changed.
+    pub(super) array_readers: Vec<Key>,
 }
 pub(super) struct Replacement {
     pub(super) unit: UnitId,
@@ -250,6 +255,34 @@ impl Batch {
     pub(super) fn finish_imports(&mut self, db: &mut RetainedFrontend, accepted: bool) {
         db.finish_imports(self.imports.drain(), accepted);
     }
+    pub(super) fn gain_readers(
+        &mut self,
+        db: &RetainedFrontend,
+        unit: UnitId,
+        targets: &[crate::compiler_db::effects::resident::RegionEdges],
+    ) {
+        for (owner, edges) in targets {
+            let reader = (unit, *owner);
+            let old = db
+                .callees
+                .get(&reader)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for &callee in edges {
+                if self.programs.contains_key(&callee) && old.binary_search(&callee).is_err() {
+                    self.gained.entry(callee).or_default().push(reader);
+                }
+            }
+        }
+    }
+
+    pub(super) fn gained_readers(&self, callee: Key) -> &[Key] {
+        self.gained
+            .get(&callee)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     // The queue ranks come from the accepted graph. A new edge to another
     // dirty owner can therefore have been checked before its new callee.
     // Reconstruct joint obligations against the solved candidate in that unit.
@@ -397,9 +430,18 @@ impl RetainedFrontend {
             }
             batch.pending.insert(rank, edit);
         }
+        batch.array_readers = self.stage_arrays(
+            batch
+                .pending
+                .iter()
+                .map(|(&(_, _, unit, _), edit)| (unit, edit)),
+        )?;
         batch.join_inputs(self);
         if let Some(((_, _, unit, _), edit)) = batch.pending.pop_first() {
             return self.apply_candidate(unit, edit, None, validate, work, Some(batch));
+        }
+        if !batch.array_readers.is_empty() {
+            return Err(topology_change("array method effect evidence changed"));
         }
         batch.finish_declarations(self, validate)
     }
@@ -455,6 +497,7 @@ impl RetainedFrontend {
         proof.changed_waits |= region.update_waits(unit, &mut proof.waits, &[])?;
         proof.fields.observe(unit, &roots, &region.effects)?;
         proof.sites.extend_from_slice(&boundary.access_keys);
+        batch.gain_readers(self, unit, &targets);
         batch.ready.push(Replacement {
             unit,
             edit,

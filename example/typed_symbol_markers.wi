@@ -15,7 +15,7 @@ class Counter implements Value {
         return new Counter(value);
     }
     pub fn get(self) -> i64 { return self.value; }
-    pub fn duplicate(self) -> Counter { return Self::make(self.value); }
+    pub fn duplicate(self) -> Value { return Self::make(self.value); }
 }
 
 fn identity<T>(value: T) -> T { return value; }

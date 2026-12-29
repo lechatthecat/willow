@@ -198,20 +198,24 @@ mod task_boundary_callback_tests {
         let mut backend = Codegen::for_tests(&crate::CompilerOptions::debug()).unwrap();
         let codegen = backend.declaration_context();
         codegen.prepare_suspension_lir(&mut lir);
-        let reserved = lir
-            .locals
-            .iter()
-            .filter(|local| local.parameter)
-            .map(|local| AsyncFrameSlot {
-                storage_kind: local.storage_kind,
-                source_span: local.source_span,
-                name: local.name.clone(),
-                ty: local.ty.clone(),
-            })
-            .collect();
+        let mut reserved = vec![
+            AsyncFrameSlot::scalar_padding(),
+            AsyncFrameSlot::scalar_padding(),
+        ];
+        reserved.extend(
+            lir.locals
+                .iter()
+                .filter(|local| local.parameter)
+                .map(|local| AsyncFrameSlot {
+                    storage_kind: local.storage_kind,
+                    source_span: local.source_span,
+                    name: local.name.clone(),
+                    ty: local.ty.clone(),
+                }),
+        );
         let LirAsyncLayoutPlan {
             layout, offsets, ..
-        } = codegen.lir_async_layout(&lir, reserved, 0).unwrap();
+        } = codegen.lir_async_layout(&lir, reserved, 2).unwrap();
         (lir, layout, offsets)
     }
 
@@ -233,9 +237,9 @@ mod task_boundary_callback_tests {
                         local.storage_kind,
                         crate::ir::lowered::LirStorageKind::ReferenceCell
                     );
-                    assert_eq!(offsets[&local.id], async_frame_slot_offset(2 * i, 8));
-                    assert!(layout.slot_is_gc_ref(2 * i));
-                    assert!(!layout.slot_is_gc_ref(2 * i + 1));
+                    assert_eq!(offsets[&local.id], async_frame_slot_offset(2 + 2 * i, 8));
+                    assert!(layout.slot_is_gc_ref(2 + 2 * i));
+                    assert!(!layout.slot_is_gc_ref(2 + 2 * i + 1));
                 }
                 assert_eq!(
                     layout
@@ -285,9 +289,9 @@ mod task_boundary_callback_tests {
                             local.storage_kind,
                             crate::ir::lowered::LirStorageKind::ReferenceCell
                         );
-                        assert_eq!(offsets[&local.id], async_frame_slot_offset(2 * i, 8));
-                        assert!(layout.slot_is_gc_ref(2 * i));
-                        assert!(!layout.slot_is_gc_ref(2 * i + 1));
+                        assert_eq!(offsets[&local.id], async_frame_slot_offset(2 + 2 * i, 8));
+                        assert!(layout.slot_is_gc_ref(2 + 2 * i));
+                        assert!(!layout.slot_is_gc_ref(2 + 2 * i + 1));
                     }
                     assert_eq!(
                         layout
@@ -327,7 +331,16 @@ mod task_boundary_callback_tests {
                 layout,
                 send_offsets: scratch,
                 ..
-            } = codegen.lir_async_layout(&lir, Vec::new(), 0).unwrap();
+            } = codegen
+                .lir_async_layout(
+                    &lir,
+                    vec![
+                        AsyncFrameSlot::scalar_padding(),
+                        AsyncFrameSlot::scalar_padding(),
+                    ],
+                    2,
+                )
+                .unwrap();
             assert_eq!(scratch.len(), count);
             assert_eq!(
                 scratch

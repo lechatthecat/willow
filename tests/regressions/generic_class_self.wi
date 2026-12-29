@@ -1,17 +1,19 @@
-// Generic receivers preserve their concrete type through interface defaults.
-interface Identity {
+// A generic receiver keeps its instance through an explicit `-> Cell<T>`, and
+// an interface default's `Self` is the interface at that instance.
+interface Identity<T> {
+    fn get(self) -> T;
     fn me(self) -> Self { return self; }
     fn choose(self, other: Self) -> Self { return other; }
 }
 
-class Cell<T> implements Identity {
+class Cell<T> implements Identity<T> {
     pub value: T;
+    pub fn get(self) -> T { return self.value; }
     pub fn direct(self) -> Cell<T> { return self; }
 }
 
 fn main() {
-    let number: Cell<i64> = new Cell<i64>(5).direct().me();
-    println(number.value);
-    let text = new Cell<String>("first").choose(new Cell<String>("second"));
-    println(text.me().value);
+    println(new Cell<i64>(5).direct().value);
+    let text: Identity<String> = new Cell<String>("first").choose(new Cell<String>("second"));
+    println(text.me().get());
 }

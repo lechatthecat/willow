@@ -205,6 +205,7 @@ struct MethodCallWireRef<'a> {
     id: &'a ExprId,
     object: &'a Expr,
     method: &'a MethodSpelling,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     type_args: &'a Vec<Type>,
     args: &'a Vec<CallArg>,
     span: &'a Span,
@@ -244,6 +245,7 @@ struct StaticCallWireRef<'a> {
     class: &'a String,
     type_args: &'a Vec<Type>,
     method: &'a String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     method_type_args: &'a Vec<Type>,
     args: &'a Vec<CallArg>,
     span: &'a Span,

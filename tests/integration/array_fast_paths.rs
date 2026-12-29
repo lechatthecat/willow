@@ -199,7 +199,7 @@ fn spin(ready: AtomicBool) {
 }
 fn worker(ready: AtomicBool) {
     defer println("cleanup");
-    spin(&mut ready);
+    spin(ready);
 }
 fn main() {
     let ready = AtomicBool::new(false);

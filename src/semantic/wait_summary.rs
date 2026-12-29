@@ -21,7 +21,6 @@ impl Bundle {
     /// older unit generation. Import bindings remain shared across fragments.
     pub(crate) fn export(&self, owner: FunctionId) -> Export {
         Export {
-            owner,
             bundle: std::sync::Arc::new(Self {
                 anchors: self
                     .anchors
@@ -47,74 +46,11 @@ impl Bundle {
     }
 }
 
-/// Contracts compare their own contribution, not every body sharing the unit
-/// bundle. Otherwise replacing F owners compares the same N nodes F times.
+/// One owner's contribution to its unit's bundle.
 #[derive(Clone, Debug)]
 pub(crate) struct Export {
-    pub(crate) owner: FunctionId,
     pub(crate) bundle: std::sync::Arc<Bundle>,
 }
-
-/// One publication may compare many owners sharing the same revision bindings.
-/// Keep map identities alive only for that publication, so pointer reuse cannot
-/// invalidate memoized equality and no historical revisions survive in a cache.
-#[derive(Default)]
-pub(crate) struct ExportComparison {
-    imports: HashMap<(usize, usize), ImportComparison>,
-    #[cfg(test)]
-    entries: usize,
-}
-
-type ImportBindings = std::sync::Arc<HashMap<String, String>>;
-struct ImportComparison {
-    _maps: (ImportBindings, ImportBindings),
-    equal: bool,
-}
-
-impl ExportComparison {
-    fn imports_equal(&mut self, left: &ImportBindings, right: &ImportBindings) -> bool {
-        if std::sync::Arc::ptr_eq(left, right) {
-            return true;
-        }
-        let a = std::sync::Arc::as_ptr(left) as usize;
-        let b = std::sync::Arc::as_ptr(right) as usize;
-        let key = (a.min(b), a.max(b));
-        self.imports
-            .entry(key)
-            .or_insert_with(|| {
-                let equal = left.len() == right.len()
-                    && left.iter().all(|(name, target)| {
-                        #[cfg(test)]
-                        {
-                            self.entries += 1;
-                        }
-                        right.get(name) == Some(target)
-                    });
-                ImportComparison {
-                    _maps: (left.clone(), right.clone()),
-                    equal,
-                }
-            })
-            .equal
-    }
-
-    pub(crate) fn equal(&mut self, left: &Export, right: &Export) -> bool {
-        left.owner == right.owner
-            && (std::sync::Arc::ptr_eq(&left.bundle, &right.bundle)
-                || (left.bundle.anchors.get(&left.owner) == right.bundle.anchors.get(&right.owner)
-                    && self.imports_equal(&left.bundle.imports, &right.bundle.imports)
-                    && left.bundle.summaries.get(&left.owner)
-                        == right.bundle.summaries.get(&right.owner)
-                    && left.bundle.sites.get(&left.owner) == right.bundle.sites.get(&right.owner)))
-    }
-}
-
-impl PartialEq for Export {
-    fn eq(&self, other: &Self) -> bool {
-        ExportComparison::default().equal(self, other)
-    }
-}
-impl Eq for Export {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LockSite {
@@ -583,6 +519,7 @@ pub(crate) struct Summary {
     pub(crate) entry: usize,
     pub(crate) parameters: usize,
     pub(crate) locations: Vec<Option<crate::diagnostics::Span>>,
+    pub(crate) operations: HashMap<usize, (String, bool)>,
 }
 
 impl Summary {
@@ -655,6 +592,7 @@ impl Summary {
             entry: 0,
             parameters,
             locations: vec![None],
+            operations: HashMap::new(),
         }
     }
 
@@ -700,6 +638,7 @@ struct Context {
     returned: Scalar,
     states: Vec<Option<State>>,
     witnesses: Vec<(FunctionId, usize)>,
+    witness_users: Vec<Vec<(usize, usize)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -823,6 +762,7 @@ impl<'a> Evaluator<'a> {
             values_state: ValueState::New,
             returned: Scalar::Unknown,
             states: vec![None; summary.controls.len()],
+            witness_users: vec![Vec::new(); summary.controls.len()],
             witnesses: (0..summary.controls.len())
                 .map(|node| (owner, node))
                 .collect(),
@@ -992,6 +932,24 @@ impl<'a> Evaluator<'a> {
             .flatten()
     }
 
+    pub(crate) fn waiting_operation_at(
+        &mut self,
+        owner: FunctionId,
+        arguments: Vec<Scalar>,
+        node: usize,
+    ) -> Option<&str> {
+        if !self.may_wait_at(owner, arguments.clone(), node) {
+            return None;
+        }
+        let context = self.context(owner, arguments)?;
+        let &(source, source_node) = self.contexts[context].witnesses.get(node)?;
+        self.summaries
+            .get(&source)?
+            .operations
+            .get(&source_node)
+            .map(|(name, _)| name.as_str())
+    }
+
     pub(crate) fn nonwaiting_argument(
         &mut self,
         owner: FunctionId,
@@ -1106,14 +1064,26 @@ impl<'a> Evaluator<'a> {
         while let Some(task) = work.pop() {
             match task {
                 Work::Finish(context, node, dependencies) => {
-                    let waiting = dependencies
-                        .iter()
-                        .find(|&&(context, node)| self.result(context, node));
-                    if let Some(&(source, source_node)) = waiting {
+                    // Prefer an observed waiting operation to a conservative
+                    // recursive back edge, without changing the waiting verdict.
+                    let waiting: Vec<_> = dependencies
+                        .into_iter()
+                        .filter(|&(source, source_node)| self.result(source, source_node))
+                        .collect();
+                    for &(source, source_node) in &waiting {
+                        self.contexts[source].witness_users[source_node].push((context, node));
+                    }
+                    if let Some(&(source, source_node)) =
+                        waiting.iter().max_by_key(|&&(source, source_node)| {
+                            self.witness_priority(self.contexts[source].witnesses[source_node])
+                        })
+                    {
                         self.contexts[context].witnesses[node] =
                             self.contexts[source].witnesses[source_node];
+                        self.propagate_wait_witness(context, node);
                     }
-                    self.contexts[context].states[node] = Some(State::Complete(waiting.is_some()));
+                    self.contexts[context].states[node] =
+                        Some(State::Complete(!waiting.is_empty()));
                 }
                 Work::Enter(context, node) => {
                     let Some(state) = self.contexts[context].states.get(node) else {
@@ -1210,6 +1180,35 @@ impl<'a> Evaluator<'a> {
         self.result(context, node)
     }
 
+    // A recursive dependency may finish before its waiting leaf is visited.
+    // Improve that diagnostic through the evaluated dependency graph when the
+    // concrete witness arrives. A blocking operation outranks suspension,
+    // matching the coarse effect diagnostics. Each control improves at most
+    // twice, so propagation is linear in evaluated controls and edges.
+    fn witness_priority(&self, (owner, node): (FunctionId, usize)) -> u8 {
+        self.summaries[&owner]
+            .operations
+            .get(&node)
+            .map_or(0, |(_, blocks)| if *blocks { 2 } else { 1 })
+    }
+
+    fn propagate_wait_witness(&mut self, context: usize, node: usize) {
+        let witness = self.contexts[context].witnesses[node];
+        if self.witness_priority(witness) == 0 {
+            return;
+        }
+        let mut work = vec![(context, node)];
+        while let Some((source, source_node)) = work.pop() {
+            for (target, target_node) in self.contexts[source].witness_users[source_node].clone() {
+                let previous = self.contexts[target].witnesses[target_node];
+                if self.witness_priority(previous) < self.witness_priority(witness) {
+                    self.contexts[target].witnesses[target_node] = witness;
+                    work.push((target, target_node));
+                }
+            }
+        }
+    }
+
     fn result(&self, context: usize, node: usize) -> bool {
         match self.contexts[context].states.get(node) {
             Some(Some(State::Complete(wait))) => *wait,
@@ -1221,6 +1220,53 @@ impl<'a> Evaluator<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursive_wait_witness_reaches_cached_dependents() {
+        for depth in [2, 8, 32, 128] {
+            for reverse in [false, true] {
+                let owners: Vec<_> = (0..depth)
+                    .map(|n| FunctionId::free_from_source_name(&format!("wait_cycle_{n}")))
+                    .collect();
+                let leaf = FunctionId::free_from_source_name("wait_leaf");
+                let mut summary = Summary::new(0);
+                let wait = summary.control(Control::Wait);
+                summary
+                    .operations
+                    .insert(wait, ("Channel.recv".into(), false));
+                summary.entry = wait;
+                let mut summaries = HashMap::from([(leaf, summary)]);
+                for (i, &owner) in owners.iter().enumerate() {
+                    let mut summary = Summary::new(0);
+                    let next = summary.control(Control::Dispatch {
+                        targets: vec![owners[(i + 1) % depth]],
+                        arguments: vec![],
+                    });
+                    let tail = summary.control(Control::Dispatch {
+                        targets: vec![leaf],
+                        arguments: vec![],
+                    });
+                    let order = if reverse {
+                        vec![tail, next]
+                    } else {
+                        vec![next, tail]
+                    };
+                    summary.entry = summary.control(Control::Sequence(order));
+                    summaries.insert(owner, summary);
+                }
+                let mut evaluator = Evaluator::new(&summaries);
+                for &owner in &owners {
+                    assert!(evaluator.may_wait(owner, vec![]));
+                    let entry = summaries[&owner].entry;
+                    assert_eq!(
+                        evaluator.waiting_operation_at(owner, vec![], entry),
+                        Some("Channel.recv")
+                    );
+                }
+                assert!(evaluator.control_visits <= depth * 4 + 2);
+            }
+        }
+    }
 
     #[test]
     fn partial_revision_exports_retain_only_current_owner_nodes() {
@@ -1330,92 +1376,6 @@ mod tests {
                 evaluator.statistics()
             );
         }
-    }
-
-    #[test]
-    fn export_publication_import_work_scales_independently_of_owners() {
-        for owners in [1, 16, 64, 256] {
-            for imports in [0, 1, 32, 256] {
-                let bindings: HashMap<_, _> = (0..imports)
-                    .map(|n| (format!("alias_{n}"), format!("unit_{n}")))
-                    .collect();
-                let left = Bundle {
-                    anchors: HashMap::new(),
-                    summaries: HashMap::new(),
-                    sites: HashMap::new(),
-                    imports: std::sync::Arc::new(bindings.clone()),
-                };
-                let right = Bundle {
-                    imports: std::sync::Arc::new(bindings.clone()),
-                    ..left.clone()
-                };
-                let mut changed_bindings = bindings;
-                changed_bindings.insert("alias_0".into(), "different_unit".into());
-                let changed = Bundle {
-                    imports: std::sync::Arc::new(changed_bindings),
-                    ..left.clone()
-                };
-                let mut comparison = ExportComparison::default();
-                for n in 0..owners {
-                    let owner = FunctionId::free_from_source_name(&format!("owner_{n}"));
-                    let a = left.export(owner);
-                    let b = right.export(owner);
-                    assert!(comparison.equal(&a, &b));
-                    assert!(comparison.equal(&b, &a));
-                    assert!(comparison.equal(&a, &left.export(owner)));
-                }
-                assert_eq!(comparison.entries, imports);
-                assert_eq!(comparison.imports.len(), 1);
-                let before = comparison.entries;
-                for n in 0..owners {
-                    let owner = FunctionId::free_from_source_name(&format!("owner_{n}"));
-                    assert!(!comparison.equal(&left.export(owner), &changed.export(owner)));
-                }
-                assert!(comparison.entries - before <= imports);
-                assert_eq!(comparison.imports.len(), 2);
-                // Only two revision pairs are retained, regardless of owner count.
-                assert_eq!(std::sync::Arc::strong_count(&left.imports), 3);
-                drop(comparison);
-                assert_eq!(std::sync::Arc::strong_count(&left.imports), 1);
-                println!(
-                    "owners={owners} imports={imports} equal_entry_visits={before} retained_pairs=2"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn exports_compare_only_the_selected_owner() {
-        let owner = FunctionId::free_from_source_name("export_owner");
-        let other = FunctionId::free_from_source_name("export_other");
-        let bundle = Bundle {
-            anchors: HashMap::new(),
-            summaries: HashMap::from([(owner, Summary::new(0)), (other, Summary::new(0))]),
-            imports: Default::default(),
-            sites: HashMap::new(),
-        };
-        let before = Export {
-            owner,
-            bundle: std::sync::Arc::new(bundle.clone()),
-        };
-        let mut changed = bundle.clone();
-        let body = changed.summaries.get_mut(&other).unwrap();
-        body.entry = body.control(Control::Wait);
-        let unrelated = Export {
-            owner,
-            bundle: std::sync::Arc::new(changed),
-        };
-        assert_eq!(before, unrelated);
-        let mut changed = bundle;
-        let body = changed.summaries.get_mut(&owner).unwrap();
-        body.entry = body.control(Control::Wait);
-        assert_ne!(
-            before,
-            Export {
-                owner,
-                bundle: std::sync::Arc::new(changed)
-            }
-        );
     }
 
     #[test]
@@ -1775,6 +1735,7 @@ mod tests {
             entry: 2,
             parameters: 1,
             locations: vec![None; 3],
+            operations: HashMap::new(),
         }
     }
 
@@ -1798,6 +1759,7 @@ mod tests {
                     entry: 0,
                     parameters: 2,
                     locations: vec![None],
+                    operations: HashMap::new(),
                 },
             ),
         ]);
@@ -1836,6 +1798,7 @@ mod tests {
                         entry: 2,
                         parameters: 0,
                         locations: vec![None; 3],
+                        operations: HashMap::new(),
                     },
                 ),
             ]);
@@ -1859,6 +1822,7 @@ mod tests {
                 entry: 0,
                 parameters: 1,
                 locations: vec![None],
+                operations: HashMap::new(),
             },
         )]);
         let mut callbacks = Vec::new();
@@ -1877,6 +1841,7 @@ mod tests {
                     entry: 0,
                     parameters: 0,
                     locations: vec![None],
+                    operations: HashMap::new(),
                 },
             );
         }

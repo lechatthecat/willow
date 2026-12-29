@@ -124,16 +124,6 @@ impl ContractLevels {
         // an unknown callee (a Rust bridge, a missing body) contributes stays
         // unknown.
         if let Some(index) = bits.iter().position(|&bit| proven(1, bit)) {
-            if std::env::var_os("JDBG").is_some() {
-                eprintln!(
-                    "JDBG {id} bit {:?} w {:?}",
-                    bits[index],
-                    self.levels[1]
-                        .1
-                        .get(id)
-                        .and_then(|s| s.witness(bits[index]))
-                );
-            }
             return Some((1, index, Certainty::Bound));
         }
         bits.iter()
@@ -743,7 +733,7 @@ impl TypeChecker {
                             let hub = FunctionId::synthetic_free(format!("$contract$into${conversion}"), crate::qualified_name::SyntheticKind::ContractInto);
                             // Share the virtual target union across callers and repeated ? sites.
                             if conversion_hubs.insert(conversion) {
-                                let targets = self.method_effect_ids(&Type::Named(conversion.owner_type().expect("Into conversion targets are owned methods").to_string()), "into");
+                                let targets = self.method_effect_ids(&Type::Named(conversion.owner_type().expect("Into conversion targets are owned methods").to_string()), "into", crate::semantic::intrinsics::MethodName::Unknown);
                                 graph.merge(hub, CallSites {
                                     has_unknown: targets.is_empty(),
                                     targets: targets.into_iter().map(|id| self.effect_index.local_target(id)).collect(),

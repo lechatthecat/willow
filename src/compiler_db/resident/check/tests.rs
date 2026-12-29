@@ -762,7 +762,7 @@ fn retained_safety_wait_matches_reader_phase() {
 #[test]
 fn retained_safety_combined_proof_rejection_recovers() {
     check_sequence(
-        "class Box{pub value:i64;pub fn set(self,n:i64){BODY} pub fn other(self,n:i64){BODY}} class G{pub static data:Box = new Box(0);} fn work(){println(G::data.value);} fn main(){spawn work();}",
+        "class Box{pub value:i64;pub fn set(&mut self,n:i64){BODY} pub fn other(&mut self,n:i64){BODY}} class G{pub static data:Box = new Box(0);} fn work(){println(G::data.value);} fn main(){spawn work();}",
         &[
             ("", true),
             ("self.value=n;", false),
@@ -837,7 +837,7 @@ fn retained_safety_simultaneous_fields_and_lexical_arguments() {
         }
         check_sequence(
             &format!(
-                "class X{{pub v:i64;pub w:i64;}} fn a(x:X){{x.BODY=1;}} {padding}fn b(x:X){{x.BODY=1;}} fn main(){{}}"
+                "class X{{pub v:i64;pub w:i64;}} fn a(x:&mut X){{x.BODY=1;}} {padding}fn b(x:&mut X){{x.BODY=1;}} fn main(){{}}"
             ),
             &[("v", true), ("w", true), ("v", true)],
         );
@@ -1335,7 +1335,7 @@ fn retained_verification_heap_construction_roots() {
 
 #[test]
 fn retained_verification_heap_roots_replace_field_readers() {
-    let frame = "class Counter{pub n:i64;pub fn set(self){WRITE}} class Box{pub c:Counter;} @verified(heap) fn caller()->i64 ensures result==1 {BODY return 1;} fn main(){}";
+    let frame = "class Counter{pub n:i64;pub fn set(&mut self){WRITE}} class Box{pub c:Counter;} @verified(heap) fn caller()->i64 ensures result==1 {BODY return 1;} fn main(){}";
     let project = super::super::tests::Project::new();
     let path = project.0.join("main.wi");
     let mut revision = CheckingRevision::default();
@@ -2456,30 +2456,71 @@ fn retained_callback_warning_keeps_its_producer_phase_on_replay() {
 fn retained_callback_forwarding_rechecks_each_proof_before_publication() {
     let apps = "fn pure(x:i64)->i64{return x;} fn apply(f:fn(i64)->i64)->i64{return f(1);} fn other(f:fn(i64)->i64)->i64{return f(1);}";
     let relay = "fn relay(f:fn(fn(i64)->i64)->i64){f(risk);}";
-    for frame in [
-        format!(
-            "{apps} fn pass(g:fn(fn(i64)->i64)->i64)->fn(fn(i64)->i64)->i64{{return g;}} fn risk(x:i64)->i64{{println(x);return x+1;}} @effects(no_io) fn safe(){{apply(pure);}} fn main(){{let h=pass(BODY);h(risk);safe();}}"
+    // An effect contract follows the calls that its own body makes. The other
+    // proofs cover every body, so they also see the forwarded callable.
+    for (forwarded, frame) in [
+        (
+            true,
+            format!(
+                "{apps} fn pass(g:fn(fn(i64)->i64)->i64)->fn(fn(i64)->i64)->i64{{return g;}} fn risk(x:i64)->i64{{println(x);return x+1;}} @effects(no_io) fn safe(){{apply(pure);}} fn main(){{let h=pass(BODY);h(risk);safe();}}"
+            ),
         ),
-        format!(
-            "{apps}{relay} fn risk(x:i64)->i64{{println(x);return x+1;}} @effects(no_io) fn safe(){{apply(pure);}} fn main(){{safe();relay(BODY);}}"
+        (
+            true,
+            format!(
+                "{apps}{relay} fn risk(x:i64)->i64{{println(x);return x+1;}} @effects(no_io) fn safe(){{apply(pure);}} fn main(){{safe();relay(BODY);}}"
+            ),
         ),
-        format!(
-            "{apps}{relay} class G{{pub static a:i64=make();}} fn risk(x:i64)->i64{{return G::a;}} fn make()->i64{{return apply(pure);}} fn main(){{println(G::a);relay(BODY);}}"
+        (
+            false,
+            format!(
+                "{apps}{relay} class G{{pub static a:i64=make();}} fn risk(x:i64)->i64{{return G::a;}} fn make()->i64{{return apply(pure);}} fn main(){{println(G::a);relay(BODY);}}"
+            ),
         ),
-        format!(
-            "import std::collections::Array; class G{{pub static data:Array<i64> = [1];}} {apps}{relay} fn risk(x:i64)->i64{{println(G::data.len());return x;}} fn work(){{apply(pure);}} fn main(){{spawn work();}} fn also(){{relay(BODY);}}"
+        (
+            false,
+            format!(
+                "import std::collections::Array; class G{{pub static data:Array<i64> = [1];}} {apps}{relay} fn risk(x:i64)->i64{{println(G::data.len());return x;}} fn work(){{apply(pure);}} fn main(){{spawn work();}} fn also(){{relay(BODY);}}"
+            ),
         ),
-        format!(
-            "class G{{pub static a:Mutex<i64> =Mutex::new(1);}} {apps}{relay} fn risk(x:i64)->i64{{lock G::a as y{{y;}}return x;}} fn main(){{lock G::a as x{{apply(pure);}}relay(BODY);}}"
+        (
+            false,
+            format!(
+                "class G{{pub static a:Mutex<i64> =Mutex::new(1);}} {apps}{relay} fn risk(x:i64)->i64{{lock G::a as y{{y;}}return x;}} fn main(){{lock G::a as x{{apply(pure);}}relay(BODY);}}"
+            ),
         ),
-        format!(
-            "{apps} fn risk(x:i64)->i64{{return x+1;}} fn also(){{let g=risk;g(1);}} pub fn expose()->fn(fn(i64)->i64)->i64{{return BODY;}} @effects(no_panic) fn safe(){{apply(pure);}} fn main(){{safe();}}"
+        (
+            true,
+            format!(
+                "{apps} fn risk(x:i64)->i64{{return x+1;}} fn also(){{let g=risk;g(1);}} pub fn expose()->fn(fn(i64)->i64)->i64{{return BODY;}} @effects(no_panic) fn safe(){{apply(pure);}} fn main(){{safe();}}"
+            ),
         ),
     ] {
         check_sequence(
             &frame,
-            &[("other", true), ("apply", false), ("other", true)],
+            &[("other", true), ("apply", forwarded), ("other", true)],
         );
+    }
+    let loud = "fn risk(x:i64)->i64{println(x);return x+1;}";
+    for frame in [
+        format!(
+            "{apps} {loud} fn relay(f:fn(fn(i64)->i64)->i64){{f(BODY);}} @effects(no_io) fn safe(){{relay(apply);}} fn main(){{safe();}}"
+        ),
+        format!(
+            "{apps} {loud} fn pass(g:fn(fn(i64)->i64)->i64)->fn(fn(i64)->i64)->i64{{return g;}} @effects(no_io) fn safe(){{let h=pass(apply);h(BODY);}} fn main(){{safe();}}"
+        ),
+        format!(
+            "{apps} fn risk(x:i64)->i64{{return x+1;}} fn relay(f:fn(fn(i64)->i64)->i64){{f(BODY);}} @effects(no_panic) fn safe(){{relay(apply);}} fn main(){{safe();}}"
+        ),
+    ] {
+        // The edit changes which functions an open callback can reach, so these
+        // compare verdicts only: the checker may start over.
+        let project = super::super::tests::Project::new();
+        let path = project.0.join("main.wi");
+        let mut revision = CheckingRevision::default();
+        for (body, valid) in [("pure", true), ("risk", false), ("pure", true)] {
+            compare_edit(&mut revision, &path, &frame.replace("BODY", body), valid);
+        }
     }
     check_sequence(
         "fn pure(x:i64)->i64{return x;} fn risk(x:i64)->i64{println(x);return x+1;} fn choose()->fn(i64)->i64{return BODY;} class G{pub static f:fn(i64)->i64=choose();} @effects(no_io) fn safe(){let g=G::f;g(1);} fn main(){safe();}",
@@ -2512,14 +2553,24 @@ fn retained_callback_results_update_contract_and_safety_readers() {
 #[test]
 fn retained_callback_arguments_revalidate_contracts_and_shared_readers() {
     let functions = "fn apply(f:fn(i64)->i64)->i64{return f(1);} fn pure(x:i64)->i64{return x;} fn risk(x:i64)->i64{println(x);return x+1;}";
-    for caller in [
-        "@effects(no_io) fn safe(){apply(BODY);} fn main(){safe();}",
-        "fn relay(g:fn(i64)->i64)->i64{return apply(g);} @effects(no_io) fn safe(){relay(BODY);} fn main(){safe();}",
-        "@effects(no_io) fn safe(){apply(pure);} fn main(){safe();apply(BODY);}",
+    for (caller, risky) in [
+        (
+            "@effects(no_io) fn safe(){apply(BODY);} fn main(){safe();}",
+            false,
+        ),
+        (
+            "fn relay(g:fn(i64)->i64)->i64{return apply(g);} @effects(no_io) fn safe(){relay(BODY);} fn main(){safe();}",
+            false,
+        ),
+        // Another caller's argument does not reach the contract.
+        (
+            "@effects(no_io) fn safe(){apply(pure);} fn main(){safe();apply(BODY);}",
+            true,
+        ),
     ] {
         check_sequence(
             &format!("{functions} {caller}"),
-            &[("pure", true), ("risk", false), ("pure", true)],
+            &[("pure", true), ("risk", risky), ("pure", true)],
         );
     }
 }
@@ -2923,7 +2974,7 @@ fn retained_qualified_instances_keep_their_declaring_environment() {
 #[test]
 fn retained_writes_invalidate_sharing_readers_and_rollback() {
     check_sequence(
-        "interface Value extends Sync {fn get(self)->i64;} class Box implements Value{pub value:i64;pub fn get(self)->i64{return self.value;} pub fn set(self,n:i64){BODY}} fn main(){}",
+        "interface Value extends Sync {fn get(self)->i64;} class Box implements Value{pub value:i64;pub fn get(self)->i64{return self.value;} pub fn set(&mut self,n:i64){BODY}} fn main(){}",
         &[
             ("", true),
             ("self.value=n;", false),
@@ -2932,7 +2983,7 @@ fn retained_writes_invalidate_sharing_readers_and_rollback() {
             ("", true),
         ],
     );
-    let class = "class Box{pub value:i64;pub fn set(self,n:i64){BODY}}";
+    let class = "class Box{pub value:i64;pub fn set(&mut self,n:i64){BODY}}";
     check_sequence(
         &format!("{class} fn main(){{new Box(0).set(1);}}"),
         &[

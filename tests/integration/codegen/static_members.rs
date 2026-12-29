@@ -164,7 +164,7 @@ class Counter {
         self.value = value;
     }
     value: i64;
-    pub fn bump(self) { self.value = self.value + 1; }
+    pub fn bump(&mut self) { self.value = self.value + 1; }
     pub fn get(self) -> i64 { return self.value; }
 }
 fn main() {

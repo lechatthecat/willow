@@ -186,7 +186,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
                 // Constructors are statically selected, including super.init;
                 // they have no virtual slot even when descendants define init.
                 symbol = class_method_symbol_name(self.known_modules, &owner.to_string(), "init");
-                user_callee = symbol.clone();
+                user_callee = QualifiedName::join(owner.to_string(), "init");
             } else {
                 let plan = self.plan_virtual_call(&owner.to_string(), callee.name().as_ref());
                 symbol = plan.mangled.clone();

@@ -11,6 +11,36 @@ mod check;
 )]
 fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
     &[
+        ("example/callback_relative_effects.wi", "42\n7\n"),
+        (
+            "example/channel_constructor_context.wi",
+            "constructor context ok\n",
+        ),
+        ("example/debug_register_pressure.wi", "56\n"),
+        ("example/fault_only_no_alloc.wi", "3\n9\n0.0\n"),
+        ("example/for_patterns.wi", "Ada\n9\n5\n9\nagain\nagain\n"),
+        ("example/io_category_contracts.wi", "true\n"),
+        ("example/local_identity.wi", "inner\nouter\nouter\nouter\n"),
+        ("example/member_suggestions.wi", "true\n7\n"),
+        (
+            "example/pow_integral_accuracy.wi",
+            "2.6881038582144647e43\n2.6881038582144647e43\n3.7200943592418933e-44\n5e-324\n",
+        ),
+        ("example/self_type.wi", "42\n"),
+        ("example/sending_array_with_len.wi", "4\n"),
+        ("example/shared_task_stats.wi", "2\n"),
+        ("example/store_returned_function.wi", "7\n"),
+        ("example/unconditional_loop.wi", "9\n"),
+        (
+            "example/verified_heap_entry_state.wi",
+            "entry-state contract passed\n",
+        ),
+        ("example/verified_result_comparison.wi", "10\n"),
+        ("example/verify_edit_body.wi", "295\n"),
+        (
+            "example/verify_edit_io.wi",
+            "verify-edit checks save without executing its file write\n",
+        ),
         (
             "example/array_argument_access.wi",
             "1\n1\n9\n2\n100\n9\n77\n9\n",
@@ -118,7 +148,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ),
         (
             "example/parallel_private_regions.wi",
-            "8\n7\n7\n7\n7\n7\n1\n7\n7\n7\n7\n7\nok\nok\n7\n7\n",
+            "1\n1\n7\n7\n7\n7\n7\n1\n7\n7\n7\n7\n7\nok\nok\n7\n7\n",
         ),
         ("example/parallel_proof_scopes.wi", "1\n2\n"),
         ("example/parallel_stdlib_origins.wi", "a|b\ndone\n"),

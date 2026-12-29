@@ -52,7 +52,7 @@ fn test_interface_marker_contract_diagnostic_batch_matrix() {
                     ""
                 };
                 let writer = format!(
-                    "import players::RandomPlayer; pub fn mutate(p: RandomPlayer) {{ {write} }}"
+                    "import players::RandomPlayer; pub fn mutate(p: &mut RandomPlayer) {{ {write} }}"
                 );
                 let main = if separate_writer {
                     format!("import writer; {template} fn main() {{}}")

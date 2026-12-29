@@ -7,7 +7,7 @@ class Counter {
 }
 
 // Suspends once, then updates the counter it was given.
-fn bump(c: Counter) -> i64 {
+fn bump(c: &mut Counter) -> i64 {
     yield();
     c.n = c.n + 1;
     return c.n;
@@ -37,9 +37,9 @@ fn label(n: i64) -> String {
 
 fn main() {
     // A ordinary call shares the counter with the callee: no task boundary.
-    let c = new Counter(0);
-    println(bump(c));
-    println(bump(c));
+    let mut c = new Counter(0);
+    println(bump(&mut c));
+    println(bump(&mut c));
     println(c.n);
 
     println(depth(1000));

@@ -67,3 +67,19 @@ pub interface Display {
 
 /// Core collection names available through the common prelude.
 pub(crate) const COLLECTION_TYPES: &[&str] = &["Array", "Map", "FrozenArray", "FrozenMap"];
+
+/// Shared declarations for semantic passes, with a source identity distinct
+/// from user files. In particular an implicit interface method must use the
+/// same evidence key when registered and when its implementation family is solved.
+pub(crate) fn program() -> &'static crate::parser::ast::Program {
+    static PROGRAM: std::sync::OnceLock<crate::parser::ast::Program> = std::sync::OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let tokens =
+            crate::lexer::Lexer::with_file_id(PRELUDE_SOURCE, crate::diagnostics::FileId(u32::MAX))
+                .tokenize()
+                .expect("prelude lexes");
+        let (program, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty(), "prelude parses: {errors:?}");
+        program
+    })
+}

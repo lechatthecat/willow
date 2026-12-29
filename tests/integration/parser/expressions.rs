@@ -246,7 +246,7 @@ fn make() -> Holder { println(90); return new Holder(|x: i64| x + 1); }
 fn argument() -> i64 { println(91); return 2; }
 fn main() {
     let offset = 3;
-    let h = new Holder(|x: i64| x + offset);
+    let mut h = new Holder(|x: i64| x + offset);
     let b = new Box<i64>(|x: i64| x * offset);
     let o = new Outer(h);
     let z = new Zero(|| offset);
@@ -295,15 +295,15 @@ class Holder { pub f: fn(i64) -> i64; }
 class Function { pub f: fn(i64) -> i64; }
 class Sink { pub f: fn(i64) -> void; }
 fn increment(x: i64) -> i64 { return x + 1; }
-fn replace(h: Holder) -> i64 {
+fn replace(h: &mut Holder) -> i64 {
     h.f = |x: i64| x + 100;
     return 2;
 }
 fn main() {
     let offset = 5;
-    let h = new Holder(|x: i64| x + offset);
+    let mut h = new Holder(|x: i64| x + offset);
     // Capture the old callable before evaluating the mutating argument.
-    println((h.f)(replace(h)));
+    println((h.f)(replace(&mut h)));
     println((h.f)(2));
     let function = new Function(increment);
     println((function.f)(3));

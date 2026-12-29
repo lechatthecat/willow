@@ -586,7 +586,7 @@ fn valid_forms_still_run_in_release() {
 class Counter {
     pub value: i64;
 
-    pub fn bump(self) -> i64 {
+    pub fn bump(&mut self) -> i64 {
         self.value = self.value + 1;
         return self.value;
     }

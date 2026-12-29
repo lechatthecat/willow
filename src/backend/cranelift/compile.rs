@@ -2462,16 +2462,23 @@ impl UnitCodegenContext<'_> {
                 .entry(TypeId::from_source_name(&c.name))
                 .or_default()
                 .insert(self.func_ids.scope().lookup_id(&mangled));
+            // Interface defaults copied into this class call its methods from
+            // the interface's own unit, where this unit's spelling of an
+            // imported type (`util::Get`) names nothing.
+            let call_return_type = self.canonical_declared_type(&call_return_type);
             self.func_return_types
                 .insert(mangled.clone(), call_return_type.clone());
             self.func_param_modes.insert(
                 mangled.clone(),
                 m.params.iter().map(|p| p.mode.clone()).collect(),
             );
-            self.func_param_debug
-                .insert(mangled.clone(), param_debug_from_params(&m.params));
+            let mut param_debug = param_debug_from_params(&m.params);
+            for param in &mut param_debug {
+                param.ty = self.canonical_declared_type(&param.ty);
+            }
             let mut param_types = vec![Type::Named(c.name.clone().into())]; // self
-            param_types.extend(m.params.iter().map(|p| Type::from(&p.ty)));
+            param_types.extend(param_debug.iter().map(|param| param.ty.clone()));
+            self.func_param_debug.insert(mangled.clone(), param_debug);
             self.fn_types
                 .insert(mangled, Type::Fn(param_types, Box::new(call_return_type)));
         }

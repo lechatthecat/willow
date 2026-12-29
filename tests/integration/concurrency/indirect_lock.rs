@@ -4,8 +4,6 @@
 use super::*;
 
 const WAITING: &str = "fn helper(ch: Channel<i64>) -> i64 { return ch.recv(); }\n";
-const VALUE_WITNESS: &str = "this function value may wait and has a matching parameter count";
-const IMPORTED_LOCK: &str = "a waiting function value can be called while holding a Willow lock";
 
 fn check(name: &str, files: &[(&str, &str)]) -> (String, bool) {
     let project = TestProject::new(name, files);
@@ -39,7 +37,7 @@ fn locked(prelude: &str, body: &str) -> String {
 }
 
 /// Perspective 1: a local holding a waiting named function, called under the
-/// lock, is rejected at the call with the value as the witness.
+/// lock, is rejected at the call with the selected wait as the witness.
 #[test]
 fn indirect_lock_01_direct_local_call() {
     let out = rejected("ind01", &locked(WAITING, "let op = helper; op(ch);"));
@@ -47,7 +45,16 @@ fn indirect_lock_01_direct_local_call() {
         out.contains("cannot call a waiting function value while holding a Willow lock"),
         "{out}"
     );
-    assert!(out.contains(VALUE_WITNESS), "{out}");
+    assert!(out.contains("helper (Channel.recv)"), "{out}");
+    assert!(out.contains("main.wi:2"), "{out}");
+    assert!(
+        out.contains("1 | fn helper(ch: Channel<i64>) -> i64 { return ch.recv(); }"),
+        "{out}"
+    );
+    assert!(
+        out.contains("the argument-selected path may wait here"),
+        "{out}"
+    );
     assert!(
         out.contains("call the function value outside the critical section"),
         "{out}"
@@ -256,9 +263,10 @@ fn indirect_lock_18_nested_lambda_under_lock() {
 }
 
 /// Perspective 19: a critical section in an imported module that calls a
-/// function value is reported at the waiting value made by the importer.
+/// function value is reported at its call, with the imported actual's wait
+/// operation retained as the cross-file witness.
 #[test]
-fn indirect_lock_19_imported_critical_section_reported_at_value() {
+fn indirect_lock_19_imported_critical_section_reports_call_and_wait_witness() {
     let (out, ok) = check(
         "ind19",
         &[
@@ -274,8 +282,13 @@ fn indirect_lock_19_imported_critical_section_reported_at_value() {
     );
     assert!(!ok, "{out}");
     assert!(out.contains("error[E2604]"), "{out}");
-    assert!(out.contains(IMPORTED_LOCK), "{out}");
-    assert!(out.contains("main.wi:3"), "{out}");
+    assert!(
+        out.contains("cannot call a waiting helper while holding a Willow lock"),
+        "{out}"
+    );
+    assert!(out.contains("worker.wi:1"), "{out}");
+    assert!(out.contains("main.wi:2"), "{out}");
+    assert!(out.contains("helper (Channel.recv)"), "{out}");
 }
 
 /// Perspective 20: an imported waiting function passed to an imported helper
@@ -377,12 +390,13 @@ fn indirect_lock_cross_module_full_signature_fallback() {
 
 #[test]
 fn indirect_lock_cross_module_conditional_signature_chain() {
-    for (label, slow_type, accepted) in [
-        ("conditional_type_distinct", "bool", true),
-        ("conditional_type_wait", "i64", false),
+    for (label, slow_type, selected, accepted) in [
+        ("conditional_type_distinct", "bool", "safe", true),
+        ("conditional_unused_wait", "i64", "safe", true),
+        ("conditional_selected_wait", "i64", "slow", false),
     ] {
         let main = format!(
-            "import worker; fn safe(x:i64)->i64 {{ return x; }} fn slow(x:{slow_type})->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} fn bridge(f:fn(i64)->i64)->i64 {{ return worker::apply(f); }} fn main() {{ let unused=slow; let m=Mutex::new(0); lock m as v {{ println(worker::invoke(bridge,safe)); }} }}"
+            "import worker; fn safe(x:i64)->i64 {{ return x; }} fn slow(x:{slow_type})->i64 {{ let c=Channel<i64>::new(); return c.recv(); }} fn bridge(f:fn(i64)->i64)->i64 {{ return worker::apply(f); }} fn main() {{ let unused=slow; let m=Mutex::new(0); lock m as v {{ println(worker::invoke(bridge,{selected})); }} }}"
         );
         let (out, ok) = check(
             label,

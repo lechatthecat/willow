@@ -696,6 +696,9 @@ fn std_additions_runnable_examples() {
 #[test]
 fn sorted_map_operation_counts_are_logarithmic() {
     let mut source = include_str!("../../std/sorted_map.wi")
+        .replace("fn find(self,", "fn find(&mut self,")
+        .replace("fn get(self,", "fn get(&mut self,")
+        .replace("fn contains(self,", "fn contains(&mut self,")
         .replace("    freed: i64;", "    freed: i64;\n    pub steps: i64;")
         .replace(
             "        self.freed = -1;\n    }",
@@ -793,6 +796,7 @@ fn main() {
 #[test]
 fn set_and_builder_operation_counts_are_constant() {
     let set = include_str!("../../std/set.wi")
+        .replace("pub fn contains(self,", "pub fn contains(&mut self,")
         .replace(
             "    slots: Map<T, i64>;",
             "    slots: Map<T, i64>;\n    pub steps: i64;",

@@ -736,9 +736,14 @@ impl TypeChecker {
         &self,
         obj_ty: &Type,
         method: &str,
+        name: crate::semantic::intrinsics::MethodName,
     ) -> Vec<FunctionId> {
+        // Container display lowers to its runtime intrinsic, never to the
+        // bundled class body, so the call keeps its intrinsic target.
         if matches!(obj_ty, Type::Array(_) | Type::FixedArray(..))
-            && !crate::semantic::intrinsics::MethodName::classify(method).is_abi_storage()
+            && !name.is_abi_storage()
+            && !(name == crate::semantic::intrinsics::MethodName::ToString
+                && crate::semantic::intrinsics::container_display_supported(obj_ty))
             && let Some(owner) = self.array_storage_method_class(obj_ty)
         {
             return vec![FunctionId::method(TypeId::from_source_name(owner), method)];

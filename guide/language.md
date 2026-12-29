@@ -259,10 +259,12 @@ callable parameter such as `callback: &mut fn()`, with `&mut callback` at the
 call site. Proven readers can remain by value. Mutable callable access never
 grants writes through captures derived from read-only parameters.
 
-Synchronized handles obey these permissions too: atomic writes and mutable lock
-access need writable provenance. Read-only collections may be lent to concurrent
-readers, with overlapping writes excluded until the readers finish. Scoped loans
-do not make mutable collection types intrinsically `Sync`.
+Operations that a handle synchronizes itself need no write permission. A
+read-only parameter may store to an atomic, send on a channel, lock a `Mutex` or
+`RwLock`, and read or write a `BlockingCell` or `BlockingRwCell`. Read-only
+collections may be lent to concurrent readers, with overlapping writes excluded
+until the readers finish. Scoped loans do not make mutable collection types
+intrinsically `Sync`.
 
 Rebinding a local and mutating the storage it refers to are distinct operations.
 `let mut` permits rebinding; it does not grant write access to read-only shared

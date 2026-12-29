@@ -245,7 +245,6 @@ impl Graph {
 struct Evaluation<'a, 'p> {
     eval: &'a mut super::super::Evaluator<'p>,
     generation: usize,
-    imported: &'a BTreeSet<FunctionId>,
     initial: &'a mut BTreeMap<Node, Answer>,
     reset: &'a mut BTreeSet<Node>,
     retired: &'a mut BTreeMap<FunctionId, Option<Arc<super::super::Summary>>>,
@@ -320,14 +319,6 @@ impl super::topology::Domain<Node> for Evaluation<'_, '_> {
             Node::Body(owner) => {
                 let Some(&index) = self.eval.index.get(&owner) else {
                     self.retired.insert(owner, None);
-                    // Region inventories retire local equations while retaining
-                    // their owners as imported symbolic providers.
-                    if !self.imported.contains(&owner) {
-                        self.eval
-                            .stages
-                            .borrow_mut()
-                            .replace_import(&BTreeSet::from([owner]), BTreeMap::new());
-                    }
                     return;
                 };
                 self.eval.summaries[index] = Arc::default();
@@ -430,10 +421,20 @@ impl super::super::Evaluator<'_> {
             .collect();
         {
             let mut store = self.stages.borrow_mut();
-            dirty.extend(store.tables.queued.iter().copied().map(Node::Stage));
-            dirty.extend(store.invalidated.iter().copied().map(Node::Body));
             store.coordinated = true;
             store.mixed.discovering = true;
+            // A retired owner's record is gone whatever the other bodies
+            // answer. Drop it before any transfer: an edited body can call an
+            // owner that left the inventory, and that read has no local edge
+            // which would order it after the retirement.
+            let gone = retired
+                .keys()
+                .filter(|owner| !imported.contains(owner))
+                .copied()
+                .collect();
+            store.replace_import(&gone, BTreeMap::new());
+            dirty.extend(store.tables.queued.iter().copied().map(Node::Stage));
+            dirty.extend(store.invalidated.iter().copied().map(Node::Body));
         }
         // Keep the pre-edit answers and the once-only reset inventory across
         // discovery repairs. Partial bottom-up values remain valid; only the
@@ -470,7 +471,6 @@ impl super::super::Evaluator<'_> {
                 &mut Evaluation {
                     eval: self,
                     generation,
-                    imported: &imported,
                     initial: &mut initial,
                     reset: &mut reset,
                     retired: &mut retired,

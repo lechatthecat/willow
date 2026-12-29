@@ -652,7 +652,7 @@ fn main() {
             "error[E0350]",
             "no method `greett` on class `User`",
             "method not found",
-            "help: there is a method with a similar name: `greet`",
+            "help: did you mean `greet`?",
             "return user.greet();",
         ],
     );

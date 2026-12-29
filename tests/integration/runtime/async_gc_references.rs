@@ -463,10 +463,10 @@ fn async_gc_reference_heap_places_and_aliases() {
     let source = r#"import std::collections::Array;
         class Box { pub value: String; }
         fn update(x: &mut String) { yield(); x = "new" + " value"; gc_collect(); }
-        fn mutate(x: Box) { x.value = "aliased"; }
+        fn mutate(x: &mut Box) { x.value = "aliased"; }
         fn main() {
-            let b = new Box("old"); let alias = b;
-            mutate(b); println(alias.value);
+            let mut b = new Box("old"); let alias = b;
+            mutate(&mut b); println(alias.value);
             update(&mut b.value); println(alias.value);
             let values: Array<String> = ["old", "untouched"];
             update(&mut values[0]); println(values[0]); println(values[1]);

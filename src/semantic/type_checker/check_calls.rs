@@ -1702,6 +1702,10 @@ impl TypeChecker {
                     .insert(arg.expr.span(), place.declaration_span);
             }
         }
+        // Reference places bypass ordinary expression checking. Retain the
+        // callable type as well as its binding so capture-flow analysis knows
+        // that an opaque callee can invoke a supplied callback.
+        self.record_callable_join(&arg.expr, &place.ty);
         self.reference_arg_modes.insert(
             arg.expr.id(),
             ReferenceArgMode {

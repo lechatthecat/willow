@@ -60,9 +60,9 @@ enum Either { Left(Node), Right(Cell) }
 interface Shape { fn area(self) -> i64; }
 class Square implements Shape { pub side: i64; pub fn area(self) -> i64 { return self.side * self.side; } }
 class Circle implements Shape { pub r: i64; pub fn area(self) -> i64 { return 3 * self.r * self.r; } }
-fn bump(n: Node, v: i64) -> i64 { n.v = v; return 0; }
-fn set_side(q: Square, v: i64) -> i64 { q.side = v; return 0; }
-fn put(c: Cell, n: Node) -> i64 { c.n = n; return 0; }
+fn bump(n: &mut Node, v: i64) -> i64 { n.v = v; return 0; }
+fn set_side(q: &mut Square, v: i64) -> i64 { q.side = v; return 0; }
+fn put(c: &mut Cell, n: Node) -> i64 { c.n = n; return 0; }
 fn note(v: i64) -> i64 { return v; }
 fn collect_then(v: i64) -> i64 { gc_minor_collect(); return v; }
 fn keep(n: Node) -> i64 { let c = new Cell(n); gc_minor_collect(); return c.n.v; }
@@ -123,15 +123,15 @@ fn assert_walker_compiled(source: &str, functions: &[&str]) {
 #[test]
 fn binding_roots_01_enum_payload_written_after_a_collection() {
     assert_binding(
-        r#"fn relabel(x: Boxed) -> i64 {
+        r#"fn relabel(x: &mut Boxed) -> i64 {
     match x {
-        Boxed::One(n) => { gc_minor_collect(); bump(n, 99); }
-        Boxed::Pair(n, k) => { bump(n, k); }
+        Boxed::One(n) => { gc_minor_collect(); let mut n = n; bump(&mut n, 99); }
+        Boxed::Pair(n, k) => { let mut n = n; bump(&mut n, k); }
         Boxed::Empty => {}
     }
     return peek(x);
 }
-fn main() { println(relabel(Boxed::One(new Node(7)))); }
+fn main() { let mut input1 = Boxed::One(new Node(7)); println(relabel(&mut input1)); }
 "#,
         "99\n",
         &["relabel", "peek", "main"],
@@ -169,13 +169,13 @@ fn main() { println(allocate_then_read(Boxed::One(new Node(7)))); }
 #[test]
 fn binding_roots_03_a_nested_enum_payload() {
     assert_binding(
-        r#"fn nested(w: Wrap) -> i64 {
+        r#"fn nested(w: &mut Wrap) -> i64 {
     match w {
         Wrap::Inner(b) => {
             gc_minor_collect();
             match b {
-                Boxed::One(n) => { gc_minor_collect(); bump(n, 55); }
-                Boxed::Pair(n, k) => { bump(n, k); }
+                Boxed::One(n) => { gc_minor_collect(); let mut n = n; bump(&mut n, 55); }
+                Boxed::Pair(n, k) => { let mut n = n; bump(&mut n, k); }
                 Boxed::Empty => {}
             }
             return peek(b);
@@ -183,7 +183,7 @@ fn binding_roots_03_a_nested_enum_payload() {
         Wrap::Nil => { return -1; }
     }
 }
-fn main() { println(nested(Wrap::Inner(Boxed::One(new Node(7))))); }
+fn main() { let mut input2 = Wrap::Inner(Boxed::One(new Node(7))); println(nested(&mut input2)); }
 "#,
         "55\n",
         &["nested", "main"],
@@ -197,13 +197,13 @@ fn main() { println(nested(Wrap::Inner(Boxed::One(new Node(7))))); }
 #[test]
 fn binding_roots_04_a_class_downcast_binding() {
     assert_binding(
-        r#"fn regrow(s: Shape) -> i64 {
+        r#"fn regrow(s: &mut Shape) -> i64 {
     match s {
-        Square(q) => { gc_minor_collect(); set_side(q, 9); return side_of(s); }
+        Square(q) => { gc_minor_collect(); let mut q = q; set_side(&mut q, 9); return side_of(s); }
         Circle(c) => { return c.r; }
     }
 }
-fn main() { println(regrow(new Square(2))); }
+fn main() { let mut input3: Shape = new Square(2); println(regrow(&mut input3)); }
 "#,
         "9\n",
         &["regrow", "side_of", "main"],
@@ -260,14 +260,14 @@ fn main() { println(text(Note::Text("kept"))); }
 #[test]
 fn binding_roots_07_gc_and_non_gc_in_one_variant() {
     assert_binding(
-        r#"fn mixed(x: Boxed) -> i64 {
+        r#"fn mixed(x: &mut Boxed) -> i64 {
     match x {
-        Boxed::Pair(n, k) => { gc_minor_collect(); bump(n, k * 2); return peek(x); }
+        Boxed::Pair(n, k) => { gc_minor_collect(); let mut n = n; bump(&mut n, k * 2); return peek(x); }
         Boxed::One(n) => { return -2; }
         Boxed::Empty => { return -1; }
     }
 }
-fn main() { println(mixed(Boxed::Pair(new Node(7), 20))); }
+fn main() { let mut input = Boxed::Pair(new Node(7), 20); println(mixed(&mut input)); }
 "#,
         "60\n",
         &["mixed", "peek", "main"],
@@ -282,9 +282,9 @@ fn binding_roots_08_the_binding_stored_into_an_object() {
         r#"fn cellwise(x: Boxed) -> i64 {
     match x {
         Boxed::One(n) => {
-            let c = new Cell(n);
+            let mut c = new Cell(n);
             gc_minor_collect();
-            put(c, new Node(3));
+            put(&mut c, new Node(3));
             gc_minor_collect();
             return n.v + c.n.v;
         }
@@ -304,7 +304,7 @@ fn main() { println(cellwise(Boxed::One(new Node(7)))); }
 #[test]
 fn binding_roots_09_a_match_in_a_loop() {
     assert_binding(
-        r#"fn total(x: Boxed) -> i64 {
+        r#"fn total(x: &mut Boxed) -> i64 {
     let mut sum = 0;
     let mut i = 0;
     while i < 200 {
@@ -317,7 +317,7 @@ fn binding_roots_09_a_match_in_a_loop() {
     }
     return sum;
 }
-fn main() { println(total(Boxed::One(new Node(2)))); }
+fn main() { let mut input4 = Boxed::One(new Node(2)); println(total(&mut input4)); }
 "#,
         "400\n",
         &["total", "main"],
@@ -326,22 +326,22 @@ fn main() { println(total(Boxed::One(new Node(2)))); }
 
 // 10. A `match` in statement position is typed `Void`, and its result variable
 //     is an `I8`, but an arm may still end in an expression statement that has
-//     an `i64` value -- `bump(n, 41);` here. Handing that word to the result
+//     an `i64` value -- `let mut n = n; bump(&mut n, 41);` here. Handing that word to the result
 //     variable is a Cranelift type error that aborted the compiler; the arm
 //     value is dropped now, the way the AST emitter already dropped it.
 //
 #[test]
 fn binding_roots_10_a_void_match_with_a_non_void_arm_tail() {
     assert_binding(
-        r#"fn drop_tail(x: Boxed) -> i64 {
+        r#"fn drop_tail(x: &mut Boxed) -> i64 {
     match x {
-        Boxed::One(n) => { gc_minor_collect(); bump(n, 41); }
-        Boxed::Pair(n, k) => { bump(n, k); }
+        Boxed::One(n) => { gc_minor_collect(); let mut n = n; bump(&mut n, 41); }
+        Boxed::Pair(n, k) => { let mut n = n; bump(&mut n, k); }
         Boxed::Empty => {}
     }
     return peek(x);
 }
-fn main() { println(drop_tail(Boxed::One(new Node(1)))); }
+fn main() { let mut input5 = Boxed::One(new Node(1)); println(drop_tail(&mut input5)); }
 "#,
         "41\n",
         &["drop_tail", "main"],
@@ -364,7 +364,7 @@ fn binding_roots_11_a_binding_held_across_two_awaits() {
             yield();
             gc_minor_collect();
             yield();
-            bump(n, 88);
+            let mut n = n; bump(&mut n, 88);
             return peek(x);
         }
         Boxed::Pair(n, k) => { return -2; }
@@ -407,14 +407,14 @@ fn main() { println(twice(Wrap::Inner(Boxed::One(new Node(7))))); }
 #[test]
 fn binding_roots_13_a_nested_match_mutates_the_inner_binding() {
     assert_binding(
-        r#"fn deep(w: Wrap) -> i64 {
+        r#"fn deep(w: &mut Wrap) -> i64 {
     match w {
         Wrap::Inner(b) => {
             match b {
                 Boxed::One(n) => {
                     let junk = new Node(1);
                     gc_minor_collect();
-                    bump(n, 33);
+                    let mut n = n; bump(&mut n, 33);
                     return peek(b) + junk.v;
                 }
                 Boxed::Pair(n, k) => { return -2; }
@@ -424,7 +424,7 @@ fn binding_roots_13_a_nested_match_mutates_the_inner_binding() {
         Wrap::Nil => { return -1; }
     }
 }
-fn main() { println(deep(Wrap::Inner(Boxed::One(new Node(7))))); }
+fn main() { let mut input6 = Wrap::Inner(Boxed::One(new Node(7))); println(deep(&mut input6)); }
 "#,
         "34\n",
         &["deep", "main"],
@@ -457,15 +457,15 @@ fn main() { println(tally(Boxed::Pair(new Node(1), 3))); }
 #[test]
 fn binding_roots_15_sibling_arms_bind_different_types() {
     assert_binding(
-        r#"fn pick(e: Either) -> i64 {
+        r#"fn pick(e: &mut Either) -> i64 {
     match e {
-        Either::Left(n) => { gc_minor_collect(); bump(n, 11); return read_either(e); }
-        Either::Right(c) => { gc_minor_collect(); put(c, new Node(22)); return read_either(e); }
+        Either::Left(n) => { gc_minor_collect(); let mut n = n; bump(&mut n, 11); return read_either(e); }
+        Either::Right(c) => { gc_minor_collect(); let mut c = c; put(&mut c, new Node(22)); return read_either(e); }
     }
 }
 fn main() {
-    println(pick(Either::Left(new Node(1))));
-    println(pick(Either::Right(new Cell(new Node(2)))));
+    let mut input7 = Either::Left(new Node(1)); println(pick(&mut input7));
+    let mut input8 = Either::Right(new Cell(new Node(2))); println(pick(&mut input8));
 }
 "#,
         "11\n22\n",
@@ -479,17 +479,17 @@ fn main() {
 #[test]
 fn binding_roots_16_one_arm_falls_through_and_one_returns() {
     assert_binding(
-        r#"fn mix(x: Boxed) -> i64 {
+        r#"fn mix(x: &mut Boxed) -> i64 {
     match x {
-        Boxed::One(n) => { gc_minor_collect(); bump(n, 12); }
+        Boxed::One(n) => { gc_minor_collect(); let mut n = n; bump(&mut n, 12); }
         Boxed::Pair(n, k) => { gc_minor_collect(); return peek(x) + k; }
         Boxed::Empty => { return 0; }
     }
     return peek(x);
 }
 fn main() {
-    println(mix(Boxed::One(new Node(1))));
-    println(mix(Boxed::Pair(new Node(3), 4)));
+    let mut input9 = Boxed::One(new Node(1)); println(mix(&mut input9));
+    let mut input10 = Boxed::Pair(new Node(3), 4); println(mix(&mut input10));
 }
 "#,
         "12\n11\n",
@@ -525,14 +525,14 @@ fn main() { println(guard(Boxed::One(new Node(1)))); }
 #[test]
 fn binding_roots_18_the_collect_is_inside_a_callee() {
     assert_binding(
-        r#"fn indirect(x: Boxed) -> i64 {
+        r#"fn indirect(x: &mut Boxed) -> i64 {
     match x {
-        Boxed::One(n) => { let k = collect_then(5); bump(n, k); return peek(x); }
+        Boxed::One(n) => { let k = collect_then(5); let mut n = n; bump(&mut n, k); return peek(x); }
         Boxed::Pair(n, k) => { return -2; }
         Boxed::Empty => { return -1; }
     }
 }
-fn main() { println(indirect(Boxed::One(new Node(1)))); }
+fn main() { let mut input11 = Boxed::One(new Node(1)); println(indirect(&mut input11)); }
 "#,
         "5\n",
         &["indirect", "collect_then", "main"],
@@ -544,16 +544,16 @@ fn main() { println(indirect(Boxed::One(new Node(1)))); }
 #[test]
 fn binding_roots_19_a_wildcard_arm_beside_a_binding_arm() {
     assert_binding(
-        r#"fn wild(x: Boxed) -> i64 {
+        r#"fn wild(x: &mut Boxed) -> i64 {
     match x {
-        Boxed::One(n) => { gc_minor_collect(); bump(n, 13); }
+        Boxed::One(n) => { gc_minor_collect(); let mut n = n; bump(&mut n, 13); }
         _ => {}
     }
     return peek(x);
 }
 fn main() {
-    println(wild(Boxed::One(new Node(1))));
-    println(wild(Boxed::Empty));
+    let mut input12 = Boxed::One(new Node(1)); println(wild(&mut input12));
+    let mut input13 = Boxed::Empty; println(wild(&mut input13));
 }
 "#,
         "13\n-1\n",
@@ -567,12 +567,12 @@ fn main() {
 #[test]
 fn binding_roots_20_two_matches_on_one_scrutinee() {
     assert_binding(
-        r#"fn twice_match(x: Boxed) -> i64 {
-    match x { Boxed::One(n) => { gc_minor_collect(); bump(n, 21); } _ => {} }
-    match x { Boxed::One(n) => { gc_minor_collect(); bump(n, n.v + 1); } _ => {} }
+        r#"fn twice_match(x: &mut Boxed) -> i64 {
+    match x { Boxed::One(n) => { gc_minor_collect(); let mut n = n; bump(&mut n, 21); } _ => {} }
+    match x { Boxed::One(n) => { gc_minor_collect(); let mut n = n; bump(&mut n, n.v + 1); } _ => {} }
     return peek(x);
 }
-fn main() { println(twice_match(Boxed::One(new Node(1)))); }
+fn main() { let mut input14 = Boxed::One(new Node(1)); println(twice_match(&mut input14)); }
 "#,
         "22\n",
         &["twice_match", "main"],
@@ -584,19 +584,19 @@ fn main() { println(twice_match(Boxed::One(new Node(1)))); }
 #[test]
 fn binding_roots_21_a_downcast_across_two_collects() {
     assert_binding(
-        r#"fn twicecast(s: Shape) -> i64 {
+        r#"fn twicecast(s: &mut Shape) -> i64 {
     match s {
         Square(q) => {
             gc_minor_collect();
             let junk = new Node(1);
             gc_minor_collect();
-            set_side(q, 6);
+            let mut q = q; set_side(&mut q, 6);
             return side_of(s) + junk.v;
         }
         Circle(c) => { return c.r; }
     }
 }
-fn main() { println(twicecast(new Square(2))); }
+fn main() { let mut input15: Shape = new Square(2); println(twicecast(&mut input15)); }
 "#,
         "7\n",
         &["twicecast", "main"],
@@ -628,19 +628,19 @@ fn main() { println(feed(Boxed::One(new Node(7)))); }
 #[test]
 fn binding_roots_23_an_if_collects_on_one_branch() {
     assert_binding(
-        r#"fn branchy(x: Boxed, flag: bool) -> i64 {
+        r#"fn branchy(x: &mut Boxed, flag: bool) -> i64 {
     match x {
         Boxed::One(n) => {
             if flag { gc_minor_collect(); }
-            bump(n, 31);
+            let mut n = n; bump(&mut n, 31);
             return peek(x);
         }
         _ => { return -1; }
     }
 }
 fn main() {
-    println(branchy(Boxed::One(new Node(1)), true));
-    println(branchy(Boxed::One(new Node(1)), false));
+    let mut input16 = Boxed::One(new Node(1)); println(branchy(&mut input16, true));
+    let mut input17 = Boxed::One(new Node(1)); println(branchy(&mut input17, false));
 }
 "#,
         "31\n31\n",

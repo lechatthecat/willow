@@ -819,7 +819,7 @@ mod recursive_schema_tests {
             ("collections", 4),
             ("option", 1),
             ("result", 1),
-            ("io", 3),
+            ("io", 4),
             ("time", 1),
             ("env", 5),
             ("fs", 9),

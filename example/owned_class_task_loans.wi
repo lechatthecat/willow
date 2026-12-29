@@ -2,15 +2,10 @@ import std::collections::Array;
 
 class Buffer {
     pub values: Array<i64>;
-    pub fn add(self, amount: i64) {
+    pub fn add(&mut self, amount: i64) {
         sleep(1);
         self.values[0] = self.values[0] + amount;
     }
-}
-
-fn add(buffer: Buffer, amount: i64) {
-    sleep(1);
-    buffer.values[0] = buffer.values[0] + amount;
 }
 
 fn increment(values: Array<i64>) -> i64 {
@@ -19,13 +14,13 @@ fn increment(values: Array<i64>) -> i64 {
 }
 
 fn main() {
-    let first = new Buffer([10]);
+    let mut first = new Buffer([10]);
     let alias = first.values;
-    add(first, 1);
+    first.add(1);
     println(alias[0]);
-    let second = new Buffer([20]);
+    let mut second = new Buffer([20]);
     let left = spawn first.add(2);
-    let right = spawn add(second, 3);
+    let right = spawn second.add(3);
     left.join();
     println(first.values[0]);
     right.join();

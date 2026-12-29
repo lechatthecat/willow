@@ -77,11 +77,10 @@ fn fixed_arrays_reject_length_and_mutability_errors() {
 }
 
 #[test]
-fn fixed_arrays_preserve_dynamic_import_and_type_separation() {
+fn fixed_arrays_preserve_dynamic_type_separation() {
     for source in [
         "import std::collections::Array; fn main() { let xs: [i64; 1] = [1]; let ys: Array<i64> = xs; }",
         "fn main() { let xs = [1]; let ys: [i64; 1] = xs; }",
-        "fn main() { let xs: Array<i64> = [1]; }",
     ] {
         assert!(expect_compile_error(source), "{source}");
     }

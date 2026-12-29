@@ -801,21 +801,23 @@ class Square implements Shape {
     pub side: i64;
     pub fn area(self) -> i64 { return self.side * self.side; }
 }
-fn update_box(x: Boxed) -> i64 {
+fn update_box(x: &mut Boxed) -> i64 {
     match x {
         Boxed::One(n) => { n.value = 5; return n.value; }
         Boxed::Empty => { return -1; }
     }
 }
-fn update_shape(shape: Shape) -> i64 {
+fn update_shape(shape: &mut Shape) -> i64 {
     match shape {
         Square(square) => { square.side = 9; return square.side; }
         _ => { return -1; }
     }
 }
 fn main() {
-    println(update_box(Boxed::One(new Node(1))).to_string());
-    println(update_shape(new Square(2)).to_string());
+    let mut boxed = Boxed::One(new Node(1));
+    println(update_box(&mut boxed).to_string());
+    let mut square: Shape = new Square(2);
+    println(update_shape(&mut square).to_string());
 }
 ",
         "5\n9\n",

@@ -32,8 +32,8 @@ class Owner {
     pub calls: i64;
     pub values: Array<i64>;
     pub init(self) { self.calls = 0; self.values = [10]; }
-    pub fn array(self) -> Array<i64> { self.calls = self.calls + 1; return self.values; }
-    pub fn index(self) -> i64 { self.calls = self.calls + 1; return 0; }
+    pub fn array(&mut self) -> Array<i64> { self.calls = self.calls + 1; return self.values; }
+    pub fn index(&mut self) -> i64 { self.calls = self.calls + 1; return 0; }
 }
 fn main() {
     let owner = new Owner();
@@ -56,7 +56,7 @@ class Owner {
     pub calls: i64;
     pub cell: Cell;
     pub init(self) { self.calls = 0; self.cell = new Cell(); }
-    pub fn target(self) -> Cell { self.calls = self.calls + 1; return self.cell; }
+    pub fn target(&mut self) -> Cell { self.calls = self.calls + 1; return self.cell; }
 }
 fn main() {
     let owner = new Owner();

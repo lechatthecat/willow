@@ -321,6 +321,30 @@ fn incremental_codegen_restores_object_and_debug_metadata() {
 }
 
 #[test]
+fn incremental_codegen_restores_trailing_debug_storage_at_offset_zero() {
+    // Cached frame metadata omits trailing stack slots at offset zero. Here
+    // the debug storage of `main` is the last slot of its frame.
+    let functions = "fn id(x: i64) -> i64 { return x; } fn get(x: &i64) -> i64 { return x; } fn set(x: &mut i64) { x = 7; }";
+    for (body, expected) in [
+        ("let a = 1; println(a);", "1\n"),
+        (
+            "let mut x = 1; let a = id(get(&x)); set(&mut x); println(a); println(x);",
+            "1\n7\n",
+        ),
+        (
+            "let mut x = 1; let a = id(get(&x)); let b = id(get(&x)); set(&mut x); println(a + b); println(x);",
+            "2\n7\n",
+        ),
+    ] {
+        let fixture = Fixture::new(&format!("{functions} fn main() {{ {body} }}"));
+        fixture.build(&["--debug"], true);
+        assert_eq!(fixture.run(), expected);
+        fixture.warm(&["--debug"]);
+        assert_eq!(fixture.run(), expected, "warm: {body}");
+    }
+}
+
+#[test]
 fn incremental_codegen_optimized_call_audit_uses_fresh_ir() {
     let fixture = Fixture::new(include_str!("../example/incremental_build.wi"));
     fixture.build(&[], true);

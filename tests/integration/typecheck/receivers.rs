@@ -11,8 +11,8 @@ class Counter {
         self.n = n;
     }
     n: i64;
-    pub fn inc(self) { self.n = self.n + 1; }
-    pub fn add(self, n: i64) { self.n = self.n + n; }
+    pub fn inc(&mut self) { self.n = self.n + 1; }
+    pub fn add(&mut self, n: i64) { self.n = self.n + n; }
     pub fn get(self) -> i64 { return self.n; }
 }
 fn main() {
@@ -58,7 +58,7 @@ open class Base {
     pub score: i64;
 }
 class Child extends Base {
-    pub fn boost(self, n: i64) { self.score = self.score + n; }
+    pub fn boost(&mut self, n: i64) { self.score = self.score + n; }
     pub fn get(self) -> i64 { return self.score; }
 }
 fn main() {
@@ -81,7 +81,7 @@ class Acc {
         self.total = total;
     }
     total: i64;
-    pub fn accumulate(self, n: i64) {
+    pub fn accumulate(&mut self, n: i64) {
         let mut i = 0;
         while i < n {
             if i >= 0 {

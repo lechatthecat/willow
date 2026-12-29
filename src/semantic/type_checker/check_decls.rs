@@ -251,7 +251,7 @@ impl TypeChecker {
                     }
                 }));
         self.local.in_static_method = false;
-        self.prepare_array_parameters(m.span, &m.params, Some(m.span));
+        self.prepare_array_parameters(body.id, m.span, &m.params, Some(m.span));
         self.symbols.push_scope();
         self.define_var(
             "self".to_string(),
@@ -477,7 +477,7 @@ impl TypeChecker {
         let previous_return = std::mem::replace(&mut self.local.current_return_type, Type::Void);
         let previous_ctor = self.local.in_constructor;
         self.local.in_constructor = true;
-        self.prepare_array_parameters(ctor.span, &ctor.params, Some(ctor.span));
+        self.prepare_array_parameters(ctor.body.id, ctor.span, &ctor.params, Some(ctor.span));
         self.symbols.push_scope();
         // `self` is the new instance being constructed.
         self.define_var(
@@ -947,7 +947,7 @@ impl TypeChecker {
             s.span,
         );
         self.check_call_args_against_param_infos(&param_infos, &s.args, false);
-        self.check_array_super_arguments(&s.args, s.span);
+        self.check_array_super_arguments(&base, &s.args, s.span);
     }
 
     /// Whether `object` is the `super` receiver of `super.method(...)`: the
@@ -2255,7 +2255,12 @@ impl TypeChecker {
         let previous_static_method = self.local.in_static_method;
         self.local.in_static_method = m.is_static();
         self.local.current_return_type = return_type.clone();
-        self.prepare_array_parameters(m.span, &m.params, (!m.is_static()).then_some(m.span));
+        self.prepare_array_parameters(
+            m.body.id,
+            m.span,
+            &m.params,
+            (!m.is_static()).then_some(m.span),
+        );
         self.symbols.push_scope();
 
         // The parser requires an explicit receiver and removes it from user
@@ -2391,7 +2396,7 @@ impl TypeChecker {
             .current_effect_callable
             .replace(FunctionId::free(f.name.as_str()));
         self.local.current_return_type = return_type.clone();
-        self.prepare_array_parameters(f.span, &f.params, None);
+        self.prepare_array_parameters(f.body.id, f.span, &f.params, None);
         self.symbols.push_scope();
         for (param, ty) in f.params.iter().zip(param_types.iter()) {
             self.define_var(

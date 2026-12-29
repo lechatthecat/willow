@@ -11,7 +11,7 @@ open class Base {
 
 class Counter extends Base implements Value {
     pub override fn get(self) -> i64 { super.get() + 1 }
-    pub fn add(self, amount: i64) { self.value += amount; }
+    pub fn add(&mut self, amount: i64) { self.value += amount; }
     pub fn delayed(self) -> i64 { yield(); self.value + 1 }
     pub static fn identity(value: i64) -> i64 { value }
 }

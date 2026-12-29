@@ -1201,6 +1201,7 @@ impl TypeChecker {
         // Declaration-scoped storage evidence is equally valid for symbolic
         // bodies. Dropping it makes generic callers lose known callback plans.
         checker.field_writes = self.field_writes.clone();
+        checker.array_evidence = std::rc::Rc::clone(&self.array_evidence);
         checker
     }
 

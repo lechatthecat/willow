@@ -77,6 +77,9 @@ pub(super) struct BodyState {
     pub(super) expected_method_results: IdMap<ExprId, Type>,
     /// Element-independent calls awaiting their concrete source specialization.
     pub(super) pending_array_methods: IdSet<ExprId>,
+    /// The callable whose check reads array evidence. Its nested lambdas read
+    /// on its behalf, so they never replace it.
+    pub(super) array_reader: Option<crate::semantic::array_evidence::Reader>,
     /// Unannotated map constructors and uses awaiting their first insertion.
     pub(super) inferred_maps: HashMap<Span, Vec<ExprId>>,
     /// Every use recorded in `inferred_maps`, for the lambda boundary: a use
@@ -169,6 +172,7 @@ impl Default for BodyState {
             inferred_array_calls: Default::default(),
             expected_method_results: Default::default(),
             pending_array_methods: Default::default(),
+            array_reader: None,
             inferred_maps: HashMap::new(),
             pending_map_uses: Default::default(),
             capture_writes: HashSet::new(),
@@ -708,11 +712,13 @@ impl TypeChecker {
         check: impl FnOnce(&mut TypeChecker),
     ) {
         let parent_access = std::mem::take(&mut self.local.array_access);
+        let parent_reader = self.local.array_reader.take();
         self.query_body_with_array_access(id, syntax, |checker| {
             check(checker);
             checker.check_array_access();
         });
         self.local.array_access = parent_access;
+        self.local.array_reader = parent_reader;
     }
 
     fn query_body_with_array_access(

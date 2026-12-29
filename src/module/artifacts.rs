@@ -74,6 +74,15 @@ impl Drop for UnitLease {
 
 pub(crate) type ParsedRecords = HashMap<FileId, (String, usize)>;
 
+/// The program a source checker sees, and the evidence solved over it. A
+/// retained check solves it again when an edit changes a source body.
+#[derive(Debug)]
+pub(crate) struct SourceArrays {
+    /// Unit identities and declarations, in checking order.
+    pub(crate) programs: Vec<(String, Program)>,
+    pub(crate) evidence: Rc<crate::semantic::array_evidence::ArrayEvidence>,
+}
+
 #[derive(Debug)]
 pub(crate) struct UnitArtifacts {
     pub(crate) store: Rc<ArtifactStore>,
@@ -86,6 +95,8 @@ pub(crate) struct UnitArtifacts {
     /// syntax is still resident.
     field_writes: HashMap<BodyId, HashSet<RawFieldWrite>>,
     array_methods: HashMap<BodyId, crate::semantic::array_method_effects::Raw>,
+    /// Declarations before expansion and the evidence solved over them.
+    pub(crate) source_arrays: Option<SourceArrays>,
     /// Function-value stores of each offloaded body or initializer, recorded
     /// with its field writes.
     callable_stores: HashMap<BodyId, HashSet<RawStore>>,
@@ -422,6 +433,7 @@ impl UnitArtifacts {
                         initializers: Default::default(),
                         field_writes: HashMap::new(),
                         array_methods: HashMap::new(),
+                        source_arrays: None,
                         callable_stores: HashMap::new(),
                         sources: HashMap::new(),
                         templates: None,
@@ -452,6 +464,30 @@ impl UnitArtifacts {
         }
     }
 
+    /// A copy of a default method has a body of its own, but no syntax: only
+    /// the interface's body was recorded. The copy has the same solver input.
+    pub(crate) fn share_array_methods(&mut self, program: &Program) {
+        for item in &program.items {
+            let Item::Class(class) = item else { continue };
+            for method in class.methods.iter().filter(|m| m.is_interface_default) {
+                let id = method.body.id;
+                if !self.array_methods.contains_key(&id)
+                    && let Some(raw) = self.array_methods.get(&self.bodies.source_body(id))
+                {
+                    self.array_methods.insert(id, raw.clone());
+                }
+            }
+        }
+    }
+
+    /// Solver inputs of every body in this revision. A retained check keeps
+    /// them because an edit solves the whole program again.
+    pub(crate) fn take_array_methods(
+        &mut self,
+    ) -> HashMap<BodyId, crate::semantic::array_method_effects::Raw> {
+        std::mem::take(&mut self.array_methods)
+    }
+
     /// A resident revision hydrates executable syntax from the immutable
     /// block and initializer offsets. The source, declaration, store and
     /// field-write indexes have already been transferred to their readers.
@@ -460,6 +496,7 @@ impl UnitArtifacts {
         self.callable_stores = HashMap::new();
         self.field_writes = HashMap::new();
         self.array_methods = HashMap::new();
+        self.source_arrays = None;
         self.sources = HashMap::new();
         self.parsed = HashMap::new();
         self.expanded = HashMap::new();
@@ -814,52 +851,21 @@ impl UnitArtifacts {
             );
         }
         let inventory: Vec<_> = programs.clone().into_iter().collect();
-        let mut result = FieldWrites::resolve_with_index(
+        let result = FieldWrites::resolve_with_index(
             programs,
             Some(dependencies),
             writes.into_iter().chain(&resident),
             index,
         );
-        for (_, program) in &inventory {
-            for item in &program.items {
-                let mut record = |span: crate::diagnostics::Span, body: &Block| {
-                    result.array_method_inputs.insert(
-                        (span.file_id, span.start),
-                        self.array_methods
-                            .get(&body.id)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                crate::semantic::array_method_effects::Raw::collect(body)
-                            }),
-                    );
-                };
-                match item {
-                    Item::Function(f) => record(f.span, &f.body),
-                    Item::Interface(i) => {
-                        for m in &i.methods {
-                            if let Some(body) = &m.default_body {
-                                record(m.span, body);
-                            }
-                        }
-                    }
-                    Item::Class(c) => {
-                        for init in &c.constructors {
-                            record(init.span, &init.body);
-                        }
-                        for m in &c.methods {
-                            record(m.span, &m.body);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        result.array_methods = crate::semantic::array_method_effects::solve_with_dependencies(
-            &inventory,
-            &self.array_methods,
-            Some(dependencies),
-        );
-        result.index_non_rebinding_closures();
+        result.set_arrays(Rc::new(
+            crate::semantic::array_evidence::ArrayEvidence::new(
+                crate::semantic::array_method_effects::solve_with_dependencies(
+                    &inventory,
+                    &self.array_methods,
+                    Some(dependencies),
+                ),
+            ),
+        ));
         result
     }
 

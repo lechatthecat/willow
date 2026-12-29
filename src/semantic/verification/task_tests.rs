@@ -191,7 +191,7 @@ fn verified_task_effects_reject_with_purity_diagnostic() {
         ),
         (
             "cancel",
-            "@verified fn f(t:Task<i64>)->i64 {t.cancel(); return 0;}",
+            "@verified fn f(t:&mut Task<i64>)->i64 {t.cancel(); return 0;}",
         ),
         (
             "spawn",

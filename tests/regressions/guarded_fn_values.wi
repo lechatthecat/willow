@@ -17,7 +17,7 @@ fn boolean(x: bool) -> bool { return !x; }
 fn apply_bool(op: fn(bool) -> bool, x: bool) -> bool { return op(x); }
 class Counter {
     pub value: i64;
-    pub fn next(self) -> i64 { self.value = self.value + 1; return self.value; }
+    pub fn next(&mut self) -> i64 { self.value = self.value + 1; return self.value; }
 }
 fn main() {
     let mut op: fn(i64) -> i64 = leaf;

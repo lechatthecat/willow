@@ -726,7 +726,9 @@ impl TypeChecker {
                 );
             }
         }
-        self.local.array_access.publish(s.value.id(), s.span);
+        self.local
+            .array_access
+            .write_static(s.value.id(), info.declaration_span, s.span);
         if info.ty != Type::Void && !self.types_compatible(&info.ty, &val_ty) {
             self.push_value_type_mismatch(&info.ty, &val_ty, s.span, &s.value);
         }

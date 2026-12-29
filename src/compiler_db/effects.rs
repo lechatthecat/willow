@@ -44,8 +44,9 @@ const NO_PREEMPT: RuntimeEffects = RuntimeEffects::NO_PREEMPT_REGION;
 
 /// A callable's contract with its parameters left open: callers in other
 /// units substitute their own arguments, as callers in its unit do.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct ParamContract {
+    /// Read only by the waiting judgments, never through an accepted region.
     pub(crate) waits: Option<crate::semantic::wait_summary::Export>,
     /// Effects of the callable's own body, without its parameters.
     pub(crate) own: EffectSummary<EffectWitness>,
@@ -57,19 +58,11 @@ pub(crate) struct ParamContract {
 }
 
 impl ParamContract {
-    fn equal_for_publication(
-        &self,
-        other: &Self,
-        comparison: &mut crate::semantic::wait_summary::ExportComparison,
-    ) -> bool {
-        self.own == other.own
-            && self.shape == other.shape
-            && self.returned == other.returned
-            && match (&self.waits, &other.waits) {
-                (Some(left), Some(right)) => comparison.equal(left, right),
-                (None, None) => true,
-                _ => false,
-            }
+    /// Whether every caller judges the same contract. The waiting summary is
+    /// left out: it mirrors the body, so most edits change it, and the final
+    /// judgment of each revision reads the current one for every lock site.
+    fn same_for_callers(&self, other: &Self) -> bool {
+        self.own == other.own && self.shape == other.shape && self.returned == other.returned
     }
 }
 

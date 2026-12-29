@@ -56,19 +56,19 @@ fn main() {
 }
 
 #[test]
-fn cfg_local_spellings_change_only_on_collision() {
+fn cfg_local_identities_preserve_colliding_source_spellings() {
     let source = "
 fn probe(x:i64)->i64 { let __for0_unused = x + 1; return __for0_unused + x; }
 fn loop_before(x:i64)->i64 {
     let mut sum = x;
     for i in 0..2 { sum = sum + i; }
-    let __for0_i = sum + 1;
-    return __for0_i + sum;
+    let for0_i = sum + 1;
+    return for0_i + sum;
 }
 fn loop_after(x:i64)->i64 {
-    let mut __for0_i = x;
-    for i in 0..2 { __for0_i = __for0_i + i; }
-    return __for0_i;
+    let mut for0_i = x;
+    for i in 0..2 { for0_i = for0_i + i; }
+    return for0_i;
 }
 fn nested_defer(__defer0_print: i64) {
     defer println(__defer0_print);
@@ -85,11 +85,9 @@ fn main() { println(probe(3)); println(loop_before(3)); println(loop_after(3)); 
     let lir = String::from_utf8(output.stdout).unwrap();
     for (instruction, name, count) in [
         ("Let {", "__for0_unused", 1),
-        ("Let {", "__for0_i", 2),
-        ("Let {", "__for0_i$", 2),
+        ("Let {", "for0_i", 4),
         ("Let {", "__for0_end", 2),
-        ("Assign {", "__for0_i", 1),
-        ("Assign {", "__for0_i$", 2),
+        ("Assign {", "for0_i", 3),
     ] {
         let field = format!("name: \"{name}\"");
         let occurrences = lir

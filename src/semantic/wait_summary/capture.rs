@@ -16,7 +16,7 @@ pub(crate) struct CapturedTerms {
 
 pub(crate) struct CapturedBody {
     pub(crate) summary: Summary,
-    pub(crate) expression_effects: HashMap<ExprId, usize>,
+    pub(crate) expression_effects: HashMap<ExprId, (usize, usize)>,
 }
 
 struct EffectFrame {
@@ -48,10 +48,15 @@ impl EffectFrame {
 /// Capture control effects once using checked operation identities. `operation`
 /// supplies only an expression's own operation; receiver and argument effects
 /// are collected here. An unavailable checked bound must return `Wait`.
+pub(crate) struct BodyBindings<'a> {
+    pub(crate) parameters: &'a [(&'a str, bool)],
+    pub(crate) captures: &'a HashMap<ExprId, Vec<(&'a str, bool)>>,
+    pub(crate) constructors: &'a HashMap<Span, crate::semantic::ids::FunctionId>,
+}
+
 pub(crate) fn capture_body(
     root: AstEvent<'_>,
-    parameters: &[(&str, bool)],
-    capture_slots: &HashMap<ExprId, Vec<(&str, bool)>>,
+    bindings: BodyBindings<'_>,
     binding_policy: impl Fn(&str) -> (bool, bool),
     resolved_constant: impl Fn(&Expr) -> Option<Scalar>,
     pattern_constant: impl Fn(&Expr, &crate::parser::ast::Pattern) -> Option<Scalar>,
@@ -59,8 +64,8 @@ pub(crate) fn capture_body(
 ) -> CapturedBody {
     let mut captured = capture_terms(
         root,
-        parameters,
-        capture_slots,
+        bindings.parameters,
+        bindings.captures,
         binding_policy,
         resolved_constant,
         &pattern_constant,
@@ -69,12 +74,13 @@ pub(crate) fn capture_body(
     let yes_term = captured.terms.push(Term::Constant(Scalar::Bool(true)));
     let no_term = captured.terms.push(Term::Constant(Scalar::Bool(false)));
     let mut effects = ControlCapture {
-        summary: Summary::new(parameters.len()),
+        summary: Summary::new(bindings.parameters.len()),
         captured,
         expressions: HashMap::new(),
         statements: HashMap::new(),
         fallthrough: HashMap::new(),
         expression_fallthrough: HashMap::new(),
+        operations: HashMap::new(),
         yes_term,
         no_term,
         frames: vec![EffectFrame::new(yes_term)],
@@ -87,7 +93,7 @@ pub(crate) fn capture_body(
             }
             AstEvent::Lambda(_) => walk.skip_children(),
             AstEvent::ExitExpr(expression) => effects.expression(expression, &pattern_constant),
-            AstEvent::ExitStmt(statement) => effects.statement(statement),
+            AstEvent::ExitStmt(statement) => effects.statement(statement, bindings.constructors),
             _ => {}
         }
     }
@@ -101,6 +107,7 @@ struct ControlCapture {
     statements: HashMap<Span, usize>,
     fallthrough: HashMap<Span, TermId>,
     expression_fallthrough: HashMap<ExprId, TermId>,
+    operations: HashMap<ExprId, usize>,
     yes_term: TermId,
     no_term: TermId,
     frames: Vec<EffectFrame>,
@@ -122,6 +129,7 @@ impl ControlCapture {
                 .expect("captured operation"),
         );
         self.summary.locations[own] = Some(expression.span());
+        self.operations.insert(expression.id(), own);
         // Scalar evaluation and effect evaluation use the same branch
         // selection. In particular a short-circuited operand is not an
         // unconditional effect of the enclosing expression.
@@ -268,7 +276,11 @@ impl ControlCapture {
         );
     }
 
-    fn statement(&mut self, statement: &Stmt) {
+    fn statement(
+        &mut self,
+        statement: &Stmt,
+        constructors: &HashMap<Span, crate::semantic::ids::FunctionId>,
+    ) {
         let frame = self.frames.pop().expect("statement frame");
         let mut children = frame.children;
         let effects = match statement {
@@ -323,9 +335,24 @@ impl ControlCapture {
                 self.summary.control(Control::Sequence(children))
             }
             Stmt::Lock(_) | Stmt::SuperInit(_) => {
-                // Implicit acquisition and constructor dispatch need
-                // checked metadata before their effects can be reduced.
-                let waiting = self.summary.control(Control::Wait);
+                // Constructor dispatch uses the same checked identity and
+                // argument terms as ordinary calls. Missing metadata remains
+                // conservative, as does implicit lock acquisition.
+                let operation = if let Stmt::SuperInit(init) = statement
+                    && let Some(&target) = constructors.get(&init.span)
+                {
+                    Control::Dispatch {
+                        targets: vec![target],
+                        arguments: init
+                            .args
+                            .iter()
+                            .map(|arg| self.captured.expressions[&arg.expr.id()])
+                            .collect(),
+                    }
+                } else {
+                    Control::Wait
+                };
+                let waiting = self.summary.control(operation);
                 self.summary.locations[waiting] = Some(statement.span());
                 children.push(waiting);
                 self.summary.control(Control::Sequence(children))
@@ -376,7 +403,11 @@ impl ControlCapture {
         self.summary.terms = self.captured.terms;
         CapturedBody {
             summary: self.summary,
-            expression_effects: self.expressions,
+            expression_effects: self
+                .expressions
+                .into_iter()
+                .map(|(id, effects)| (id, (effects, self.operations[&id])))
+                .collect(),
         }
     }
 }

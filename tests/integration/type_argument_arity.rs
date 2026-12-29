@@ -249,7 +249,7 @@ pub interface I {
 pub class C implements I {
     pub init(self) {}
     pub fn f(self, x: Wrap) -> i64 { return match x { Wrap::Value(n) => n }; }
-    pub fn me(self) -> C { return new C(); }
+    pub fn me(self) -> I { return new C(); }
 }
 
 pub enum Wrap { Value(i64) }
@@ -348,7 +348,7 @@ fn p19_module_class_field_naming_a_later_generic_enum() {
                  w: Wrap<i64>;\n\
                  pub init(self) { self.w = Wrap::Value(3); }\n\
                  pub fn get(self) -> Wrap<i64> { return self.w; }\n\
-                 pub fn set(self, w: Wrap<i64>) { self.w = w; }\n\
+                 pub fn set(&mut self, w: Wrap<i64>) { self.w = w; }\n\
              }\n\
              pub enum Wrap<T> { Value(T), Empty }\n\
              pub enum Later { Holds(Wrap<i64>), Nothing }\n\

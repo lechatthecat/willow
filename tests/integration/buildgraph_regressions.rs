@@ -53,12 +53,12 @@ fn contextual_constructor_twenty_perspectives_and_gc() {
     ];
     for (i, (key, value, k, v)) in pairs.into_iter().enumerate() {
         let ty = format!("Map<{key}, {value}>");
-        source.push_str(&format!("class H{i} {{ pub m: {ty}; }} class E{i} {{ pub m: {ty}; pub init(self, m: {ty}) {{ self.m = m; }} }} fn empty{i}() -> {ty} {{ return Map::new(); }} fn use{i}(m: {ty}) -> i64 {{ m.insert({k}, {v}); return m.len(); }}\n"));
+        source.push_str(&format!("class H{i} {{ pub m: {ty}; }} class E{i} {{ pub m: {ty}; pub init(self, m: {ty}) {{ self.m = m; }} }} fn empty{i}() -> {ty} {{ return Map::new(); }} fn use{i}(m: &mut {ty}) -> i64 {{ m.insert({k}, {v}); return m.len(); }}\n"));
         // Memberwise argument, explicit argument, field assignment, return,
         // and ordinary call argument, each for scalar/reference combinations.
-        body.push_str(&format!("let h{i} = new H{i}(Map::new()); println(use{i}(h{i}.m)); let e{i} = new E{i}(Map::new()); println(use{i}(e{i}.m)); h{i}.m = Map::new(); println(use{i}(h{i}.m)); println(use{i}(empty{i}())); println(use{i}(Map::new()));\n"));
+        body.push_str(&format!("let mut h{i} = new H{i}(Map::new()); println(use{i}(&mut h{i}.m)); let mut e{i} = new E{i}(Map::new()); println(use{i}(&mut e{i}.m)); h{i}.m = Map::new(); println(use{i}(&mut h{i}.m)); let mut returned{i} = empty{i}(); println(use{i}(&mut returned{i})); let mut fresh{i}: {ty} = Map::new(); println(use{i}(&mut fresh{i}));\n"));
         body.push_str(&format!(
-            "let typed{i} = new H{i}(Map<{key}, {value}>::new()); println(use{i}(typed{i}.m));\n"
+            "let mut typed{i} = new H{i}(Map<{key}, {value}>::new()); println(use{i}(&mut typed{i}.m));\n"
         ));
     }
     body.push('}');
@@ -98,7 +98,7 @@ fn contextual_constructor_generated_calls_scale_with_sites() {
         );
         for i in 0..n {
             source.push_str(&format!(
-                "let h{i} = new H(Map::new()); println(h{i}.m.len());"
+                "let mut h{i} = new H(Map::new()); println(h{i}.m.len());"
             ));
         }
         source.push('}');

@@ -48,7 +48,7 @@ fn constrained_methods_validate_unused_alternatives_and_availability() {
 fn source_arrays_literal_methods_do_not_require_imports() {
     let source = r#"
 fn main() {
-    let xs = [[1], [2, 3]];
+    let xs: Array<Array<i64>> = [[1], [2, 3]];
     println(xs.len());
     xs.push([4]);
     println(xs.pop()[0]);
@@ -69,7 +69,6 @@ fn main() {
         assert_eq!(out, "2\n4\n1\n[true, false]\n[1.5, 2.0]\n");
     }
     for source in [
-        "fn main() { let xs: Array<i64> = [1]; }",
         "fn main() { [1].__abi_len(); }",
         "fn main() { [1].__abi_resize(9); }",
         "fn main() { [1].__abi_copy(); }",
@@ -110,8 +109,11 @@ fn main() {
         assert!(ok, "{out}");
         assert_eq!(out, "42\nhello\ntrue\n9\n");
     }
+    let (out, ok) =
+        compile_and_run("fn main() { let a = Array<i64>::new(); a.push(7); println(a[0]); }");
+    assert!(ok, "{out}");
+    assert_eq!(out, "7\n");
     for source in [
-        "fn main() { let a = Array<i64>::new(); }",
         "import std::collections::Array; fn main() { let a = Array<i64>::new(1); }",
         "import std::collections::Array; fn main() { let a = Array<i64, String>::new(); }",
     ] {

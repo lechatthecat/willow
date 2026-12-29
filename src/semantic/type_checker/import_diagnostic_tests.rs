@@ -30,8 +30,8 @@ fn diagnostics(source: &str) -> Vec<Diagnostic> {
 #[test]
 fn collection_annotation_spans() {
     for (annotation, code) in [
-        ("Array<i64>", ErrorCode::E0350),
-        ("Map<i64, i64>", ErrorCode::E0350),
+        ("Items<i64>", ErrorCode::E0350),
+        ("Lookup<i64, i64>", ErrorCode::E0350),
     ] {
         for source in [
             format!("fn main() {{ let data: {annotation} = 0; }}"),
@@ -375,11 +375,11 @@ fn import_usage_default_implicit_collection_imports() {
 #[test]
 fn return_annotation_diagnostic_spans() {
     for annotation in [
-        "Array",
-        "Array<i64>",
-        "Array<Array<i64>>",
-        "Map<i64, i64>",
-        "Array< Map<i64, i64> >",
+        "Items",
+        "Items<i64>",
+        "Items<Array<i64>>",
+        "Lookup<i64, i64>",
+        "Items< Map<i64, i64> >",
     ] {
         for declaration in [
             format!("pub fn all() -> {annotation} {{ return [1]; }}"),
@@ -392,16 +392,9 @@ fn return_annotation_diagnostic_spans() {
             let errors = diagnostics(&source);
             let relevant: Vec<_> = errors
                 .iter()
-                .filter(|d| {
-                    matches!(d.code, ErrorCode::E0350)
-                        || (annotation == "Array" && d.code == ErrorCode::E1001)
-                })
+                .filter(|d| d.code == ErrorCode::E0350)
                 .collect();
-            let expected = if annotation == "Array" {
-                ErrorCode::E1001
-            } else {
-                ErrorCode::E0350
-            };
+            let expected = ErrorCode::E0350;
             assert!(
                 relevant.iter().any(|d| d.code == expected),
                 "{source}: {errors:?}"

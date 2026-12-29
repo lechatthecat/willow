@@ -4,7 +4,8 @@ import mutable;
 import stats::{Stats, work};
 fn read(r: Record) -> i64 { return r.cell; }
 fn main() {
-    mutable::update(new mutable::Record(0));
+    let mut written = new mutable::Record(0);
+    mutable::update(&mut written);
     println(read(new Record(7)));
     let s = new Stats(AtomicI64::new(0), AtomicI64::new(0), AtomicI64::new(0));
     let tasks: Array<Task<void>> = [];

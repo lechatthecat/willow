@@ -9,7 +9,7 @@ class Counter {
         self.values = [10];
     }
 
-    pub fn bump(self) {
+    pub fn bump(&mut self) {
         self.count += 1;
         self.values[0] -= 2;
     }

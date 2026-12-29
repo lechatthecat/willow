@@ -116,13 +116,13 @@ fn main() {
 fn generic_interface_06_self_return_on_concrete() {
     let (out, ok) = compile_and_run(
         r#"
-interface From<E> { fn from(self, e: E) -> Self; }
+interface From<E> { fn from(self, e: E) -> Self; fn val(self) -> i64; }
 class W implements From<i64> {
     pub init(self, n: i64) {
         self.n = n;
     }
     n: i64;
-    pub fn from(self, e: i64) -> W { return new W(e); }
+    pub fn from(self, e: i64) -> From<i64> { return new W(e); }
     pub fn val(self) -> i64 { return self.n; }
 }
 fn main() {

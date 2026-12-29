@@ -853,7 +853,7 @@ fn parallel_suggestions_conditional_arguments_and_immutable_comparisons() {
         ),
         (
             "mutable_field_comparison",
-            "fn id(x:bool)->bool{return x;} class R{pub text:String;} fn change(r:R){r.text=\"changed\";} fn subject(r:R,y:String){let a=id(r.text==y);let b=id(r.text!=y);}",
+            "fn id(x:bool)->bool{return x;} class R{pub text:String;} fn change(r:&mut R){r.text=\"changed\";} fn subject(r:R,y:String){let a=id(r.text==y);let b=id(r.text!=y);}",
             true,
             "",
         ),
@@ -1578,7 +1578,7 @@ const QUALIFIED_CALLABLE_CASES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "task_local_capture",
-        r#"fn id(x:i64)->i64{return x;} fn run(f:fn(i64)->i64,x:i64)->i64{return f(x);} fn subject(){let mut value=0;let f=|x:i64|->i64{value=x;return x;};let a=run(f,1);let b=run(f,2);} fn main(){}"#,
+        r#"fn id(x:i64)->i64{return x;} fn run(f:&mut fn(i64)->i64,x:i64)->i64{return f(x);} fn subject(){let mut value=0;let mut f=|x:i64|->i64{value=x;return x;};let a=run(&mut f,1);let b=run(&mut f,2);} fn main(){}"#,
         1,
         "TASK_ESCAPE",
     ),
@@ -1954,7 +1954,7 @@ const LOAN_BRANCH_CASES: &[(&str, &str, bool, &str)] = &[
     ),
     (
         "review_branch",
-        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:Cell){c.value=7;} fn put(c:Cell,flag:bool){if flag{c.value=7;}else{c.value=8;}} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a,true);put(b,false);} fn main(){}"#,
+        r#"class Cell{pub value:i64;} fn nop(x:&mut i64){} fn read(x:&mut i64)->i64{return x;} fn shared(x:&i64)->i64{return x;} fn id(x:i64)->i64{return x;} fn store(c:&mut Cell){c.value=7;} fn put(c:&mut Cell,flag:bool){if flag{c.value=7;}else{c.value=8;}} fn subject(){let mut a=new Cell(1);let mut b=new Cell(2);put(&mut a,true);put(&mut b,false);} fn main(){}"#,
         true,
         "",
     ),
@@ -2138,7 +2138,7 @@ fn parallel_suggestions_declared_loans_and_conditional_summaries() {
 const EVALUATION_PHASE_CASES: &[(&str, &str, bool, &str)] = &[
     (
         "phase_read",
-        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:Cell){c.value=7;}  fn subject(){let mut x=1;let a=id(get(&x));set(&mut x);} fn main(){}"#,
+        r#"class Cell{pub value:i64;} fn id(x:i64)->i64{return x;} fn get(x:&i64)->i64{return x;} fn set(x:&mut i64){x=7;} fn write(x:&mut i64)->i64{x=7;return x;} fn read(c:Cell)->i64{return c.value;} fn put(c:&mut Cell){c.value=7;}  fn subject(){let mut x=1;let a=id(get(&x));set(&mut x);} fn main(){}"#,
         true,
         "",
     ),
@@ -2333,7 +2333,7 @@ fn parallel_suggestions_argument_access_phases() {
 const GENERIC_FIELD_CASES: &[(&str, &str, bool, &str)] = &[
     (
         "field_owner_loan_first",
-        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn hold(c:Cell){} fn nop(x:&mut i64){} fn subject(){let a=new Cell(1);hold(a);nop(&mut a.value);} fn main(){}"#,
+        r#"class Cell{pub value:i64;} fn put(c:&mut Cell){c.value=7;} fn hold(c:Cell){} fn nop(x:&mut i64){} fn subject(){let a=new Cell(1);hold(a);nop(&mut a.value);} fn main(){}"#,
         false,
         "LOAN_CONFLICT",
     ),
@@ -2551,7 +2551,7 @@ fn parallel_suggestions_generic_objects_and_field_references() {
 const STORAGE_SLOT_CASES: &[(&str, &str, bool, &str)] = &[
     (
         "rebind_nested_reference",
-        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_slot(x:&mut Cell,n:i64){x.value=8;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);use_slot(&mut a,replace(&mut a,b));put(b);} fn main(){}"#,
+        r#"class Cell{pub value:i64;} fn put(c:&mut Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn use_slot(x:&mut Cell,n:i64){x.value=8;} fn subject(){let mut a=new Cell(1);let mut b=new Cell(2);use_slot(&mut a,replace(&mut a,b));put(&mut b);} fn main(){}"#,
         false,
         "ALIAS_UNKNOWN",
     ),
@@ -2805,7 +2805,7 @@ fn parallel_suggestions_reference_slots_and_reassignment() {
 const CONSTRUCTOR_CASES: &[(&str, &str, bool, &str)] = &[
     (
         "ctor_scalar",
-        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;}} fn put(c:Cell){c.value=7;} fn subject(){let a=new Cell(1);let b=new Cell(2);put(a);put(b);} fn main(){}"#,
+        r#"class Cell{pub value:i64;pub init(self,n:i64){self.value=n;}} fn put(c:&mut Cell){c.value=7;} fn subject(){let mut a=new Cell(1);let mut b=new Cell(2);put(&mut a);put(&mut b);} fn main(){}"#,
         true,
         "",
     ),
@@ -3011,7 +3011,7 @@ fn parallel_suggestions_checked_constructors() {
 const EVALUATION_ORDER_CASES: &[(&str, &str, bool, &str)] = &[
     (
         "unknown_parent_read",
-        r#"class Cell{pub value:i64;} fn put(c:Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn id(n:i64)->i64{return n;} fn subject(){let mut a=new Cell(1);let b=new Cell(2);replace(&mut a,b);put(b);id(a.value);} fn main(){}"#,
+        r#"class Cell{pub value:i64;} fn put(c:&mut Cell){c.value=7;} fn replace(x:&mut Cell,y:Cell)->i64{x=y;return 0;} fn id(n:i64)->i64{return n;} fn subject(){let mut a=new Cell(1);let mut b=new Cell(2);replace(&mut a,b);put(&mut b);id(a.value);} fn main(){}"#,
         false,
         "ALIAS_UNKNOWN",
     ),

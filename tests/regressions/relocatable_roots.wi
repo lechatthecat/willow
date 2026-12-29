@@ -19,7 +19,7 @@ class Node {
     pub next: Option<Node>;
 
     // The receiver's slot is rewritten while the method allocates.
-    pub fn grow(self, n: i64) -> i64 {
+    pub fn grow(&mut self, n: i64) -> i64 {
         let mut i = 0;
         while i < n {
             let scratch = new Node(i, Option::None);

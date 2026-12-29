@@ -1270,7 +1270,7 @@ mod tests {
         let mut warm = AnalysisRevision::default();
         for value in ["1", "2", "3"] {
             f.write("mid.wi", &format!(
-                "module mid; import stk::Stack; pub enum Op {{ A(i64), B }} pub fn exercise() {{ let s = new Stack<Op>(); s.push(Op::A({value})); println(s.len()); match s.pop().unwrap() {{ Op::A(n) => println(n), Op::B => println(0), }} }}"
+                "module mid; import stk::Stack; pub enum Op {{ A(i64), B }} pub fn exercise() {{ let mut s = new Stack<Op>(); s.push(Op::A({value})); println(s.len()); match s.pop().unwrap() {{ Op::A(n) => println(n), Op::B => println(0), }} }}"
             ));
             assert!(f.compare(&mut warm));
         }

@@ -51,12 +51,12 @@ class Circle implements Shape {
     pub fn area(self) -> i64 { return 3 * self.r * self.r; }
 }
 
-fn bump(n: Node, v: i64) -> i64 {
+fn bump(n: &mut Node, v: i64) -> i64 {
     n.v = v;
     return 0;
 }
 
-fn set_side(q: Square, v: i64) -> i64 {
+fn set_side(q: &mut Square, v: i64) -> i64 {
     q.side = v;
     return 0;
 }
@@ -78,13 +78,13 @@ fn side_of(s: Shape) -> i64 {
 }
 
 // An enum payload written through the binding after the payload has moved.
-fn relabel(x: Boxed) -> i64 {
+fn relabel(x: &mut Boxed) -> i64 {
     match x {
         Boxed::One(n) => {
             gc_minor_collect();
-            bump(n, 99);
+            let mut n = n; bump(&mut n, 99);
         }
-        Boxed::Pair(n, k) => { bump(n, k); }
+        Boxed::Pair(n, k) => { let mut n = n; bump(&mut n, k); }
         Boxed::Empty => {}
     }
     return peek(x);
@@ -106,13 +106,13 @@ fn allocate_then_read(x: Boxed) -> i64 {
 
 // A payload that is itself an enum: the outer and the inner binding are both
 // roots, and the inner one moves out from under the outer one.
-fn nested(w: Wrap) -> i64 {
+fn nested(w: &mut Wrap) -> i64 {
     match w {
         Wrap::Inner(b) => {
             gc_minor_collect();
             match b {
-                Boxed::One(n) => { gc_minor_collect(); bump(n, 55); }
-                Boxed::Pair(n, k) => { bump(n, k); }
+                Boxed::One(n) => { gc_minor_collect(); let mut n = n; bump(&mut n, 55); }
+                Boxed::Pair(n, k) => { let mut n = n; bump(&mut n, k); }
                 Boxed::Empty => {}
             }
             return peek(b);
@@ -122,11 +122,11 @@ fn nested(w: Wrap) -> i64 {
 }
 
 // The same hazard through an interface box rather than an enum.
-fn regrow(s: Shape) -> i64 {
+fn regrow(s: &mut Shape) -> i64 {
     match s {
         Square(q) => {
             gc_minor_collect();
-            set_side(q, 9);
+            let mut q = q; set_side(&mut q, 9);
             return side_of(s);
         }
         Circle(c) => { return c.r; }
@@ -148,7 +148,7 @@ fn caption(note: Note) -> String {
 
 // A binding inside a loop: every iteration collects, and the arm's root has to
 // come back off the stack again or the root depth would grow without bound.
-fn total(x: Boxed) -> i64 {
+fn total(x: &mut Boxed) -> i64 {
     let mut sum = 0;
     let mut i = 0;
     while i < 100 {
@@ -177,11 +177,11 @@ fn handed_off(x: Boxed) -> i64 {
 }
 
 fn main() {
-    println(relabel(Boxed::One(new Node(7))));
+    let mut input1 = Boxed::One(new Node(7)); println(relabel(&mut input1));
     println(allocate_then_read(Boxed::One(new Node(7))));
-    println(nested(Wrap::Inner(Boxed::One(new Node(7)))));
-    println(regrow(new Square(2)));
+    let mut input2 = Wrap::Inner(Boxed::One(new Node(7))); println(nested(&mut input2));
+    let mut input3: Shape = new Square(2); println(regrow(&mut input3));
     println(caption(Note::Text("kept")));
-    println(total(Boxed::One(new Node(3))));
+    let mut input4 = Boxed::One(new Node(3)); println(total(&mut input4));
     println(handed_off(Boxed::One(new Node(7))));
 }

@@ -166,7 +166,7 @@ fn main() {
 fn completed_results_wait_effect_direct_helper_defer_and_implicit_drain() {
     for body in [
         "set.next();",
-        "helper(set);",
+        "helper(&mut set);",
         "defer { set.next(); }",
         " let mut group_body_1: fn(&mut Results<i64>) = |inner: &mut Results<i64>| {}; Results<i64>::group(&mut group_body_1);",
     ] {
@@ -174,7 +174,7 @@ fn completed_results_wait_effect_direct_helper_defer_and_implicit_drain() {
             &format!(
                 r#"
 import std::tasks::Results;
-fn helper(set: Results<i64>) {{ set.next(); }}
+fn helper(set: &mut Results<i64>) {{ set.next(); }}
 fn main() {{
     let mutex = Mutex::new(0); let mut group_body_1: fn(&mut Results<i64>) = |set: &mut Results<i64>| {{ lock mutex as value {{ {body} }} }};
     Results<i64>::group(&mut group_body_1);

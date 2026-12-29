@@ -8,6 +8,7 @@ use crate::parser::ast::{BinOp, Type, UnaryOp};
 
 use super::typed_ast::{
     HirDeferBody, HirExpr, HirExprKind, HirFunction, HirGuard, HirPattern, HirProgram, HirStmt,
+    LocalArena, LocalId,
 };
 
 /// Render a whole HIR program as indented pseudo-code with inline types.
@@ -27,12 +28,13 @@ pub fn format_program(program: &HirProgram) -> String {
 }
 
 fn format_function(f: &HirFunction, level: usize, out: &mut String) {
+    let locals = Some(&f.locals);
     let params = f
         .params
         .iter()
         .map(|p| {
             let amp = if p.by_reference { "&" } else { "" };
-            format!("{}: {amp}{}", p.name, type_str(&p.ty))
+            format!("{}: {amp}{}", local_name(locals, p.name), type_str(&p.ty))
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -45,12 +47,12 @@ fn format_function(f: &HirFunction, level: usize, out: &mut String) {
     ));
     for (kind, clauses) in [("requires", &f.requires), ("ensures", &f.ensures)] {
         for clause in clauses {
-            out.push_str(&format!(" {kind} {}", format_expr(clause)));
+            out.push_str(&format!(" {kind} {}", format_expr(clause, locals)));
         }
     }
     out.push_str(" {\n");
     for stmt in &f.body {
-        format_stmt(stmt, level + 1, out);
+        format_stmt(stmt, level + 1, out, locals);
     }
     indent(level, out);
     out.push_str("}\n");
@@ -63,17 +65,17 @@ fn indent(level: usize, out: &mut String) {
 }
 
 #[willow_continuations::function(format_expr, format_stmt)]
-fn format_stmt(stmt: &HirStmt, level: usize, out: &mut String) {
+fn format_stmt(stmt: &HirStmt, level: usize, out: &mut String, locals: Option<&LocalArena>) {
     indent(level, out);
     match stmt {
         HirStmt::Break { .. } => out.push_str("break;\n"),
         HirStmt::Continue { .. } => out.push_str("continue;\n"),
         HirStmt::Defer { body, .. } => match body {
-            HirDeferBody::Expr(e) => out.push_str(&format!("defer {};\n", format_expr(e))),
+            HirDeferBody::Expr(e) => out.push_str(&format!("defer {};\n", format_expr(e, locals))),
             HirDeferBody::Block(stmts) => {
                 out.push_str("defer {\n");
                 for stmt in stmts {
-                    format_stmt(stmt, level + 1, out);
+                    format_stmt(stmt, level + 1, out, locals);
                 }
                 indent(level, out);
                 out.push_str("}\n");
@@ -89,12 +91,13 @@ fn format_stmt(stmt: &HirStmt, level: usize, out: &mut String) {
             body,
             ..
         } => {
+            let binding = local_name(locals, *binding);
             let mutability = if *mutable { "mut " } else { "" };
             out.push_str(&format!(
                 "{}{} {} as {mutability}{binding}",
                 mode.keyword(),
                 if *walk { " walk" } else { "" },
-                format_expr(target)
+                format_expr(target, locals)
             ));
             for member in additional {
                 let prefix = match member.mode {
@@ -105,13 +108,13 @@ fn format_stmt(stmt: &HirStmt, level: usize, out: &mut String) {
                 let mutable = if member.mutable { "mut " } else { "" };
                 out.push_str(&format!(
                     ", {prefix}{} as {mutable}{}",
-                    format_expr(&member.target),
-                    member.binding
+                    format_expr(&member.target, locals),
+                    local_name(locals, member.binding)
                 ));
             }
             out.push_str(" {\n");
             for stmt in body {
-                format_stmt(stmt, level + 1, out);
+                format_stmt(stmt, level + 1, out, locals);
             }
             indent(level, out);
             out.push_str("}\n");
@@ -123,21 +126,23 @@ fn format_stmt(stmt: &HirStmt, level: usize, out: &mut String) {
             value,
             ..
         } => {
+            let name = local_name(locals, *name);
             let kw = if *mutable { "let mut" } else { "let" };
             // A binding type that differs from the initialiser's is a widening
             // annotation (`let a: Animal = new Dog();`) and is worth showing.
             if ty == &value.ty {
-                out.push_str(&format!("{kw} {name} = {};\n", format_expr(value)));
+                out.push_str(&format!("{kw} {name} = {};\n", format_expr(value, locals)));
             } else {
                 out.push_str(&format!(
                     "{kw} {name}: {} = {};\n",
                     type_text(ty),
-                    format_expr(value)
+                    format_expr(value, locals)
                 ));
             }
         }
         HirStmt::Assign { name, value, .. } => {
-            out.push_str(&format!("{name} = {};\n", format_expr(value)));
+            let name = local_name(locals, *name);
+            out.push_str(&format!("{name} = {};\n", format_expr(value, locals)));
         }
         HirStmt::If {
             cond,
@@ -145,16 +150,16 @@ fn format_stmt(stmt: &HirStmt, level: usize, out: &mut String) {
             else_branch,
             ..
         } => {
-            out.push_str(&format!("if {} {{\n", format_expr(cond)));
+            out.push_str(&format!("if {} {{\n", format_expr(cond, locals)));
             for s in then_branch {
-                format_stmt(s, level + 1, out);
+                format_stmt(s, level + 1, out, locals);
             }
             indent(level, out);
             out.push('}');
             if let Some(else_branch) = else_branch {
                 out.push_str(" else {\n");
                 for s in else_branch {
-                    format_stmt(s, level + 1, out);
+                    format_stmt(s, level + 1, out, locals);
                 }
                 indent(level, out);
                 out.push('}');
@@ -162,27 +167,31 @@ fn format_stmt(stmt: &HirStmt, level: usize, out: &mut String) {
             out.push('\n');
         }
         HirStmt::While { cond, body, .. } => {
-            out.push_str(&format!("while {} {{\n", format_expr(cond)));
+            out.push_str(&format!("while {} {{\n", format_expr(cond, locals)));
             for s in body {
-                format_stmt(s, level + 1, out);
+                format_stmt(s, level + 1, out, locals);
             }
             indent(level, out);
             out.push_str("}\n");
         }
         HirStmt::Return { value, .. } => match value {
-            Some(v) => out.push_str(&format!("return {};\n", format_expr(v))),
+            Some(v) => out.push_str(&format!("return {};\n", format_expr(v, locals))),
             None => out.push_str("return;\n"),
         },
-        HirStmt::Expr(e) => out.push_str(&format!("{};\n", format_expr(e))),
+        HirStmt::Expr(e) => out.push_str(&format!("{};\n", format_expr(e, locals))),
         HirStmt::For {
             name,
             iterable,
             body,
             ..
         } => {
-            out.push_str(&format!("for {name} in {} {{\n", format_expr(iterable)));
+            let name = local_name(locals, *name);
+            out.push_str(&format!(
+                "for {name} in {} {{\n",
+                format_expr(iterable, locals)
+            ));
             for s in body {
-                format_stmt(s, level + 1, out);
+                format_stmt(s, level + 1, out, locals);
             }
             indent(level, out);
             out.push_str("}\n");
@@ -195,8 +204,8 @@ fn format_stmt(stmt: &HirStmt, level: usize, out: &mut String) {
         } => {
             out.push_str(&format!(
                 "{}.{field} = {};\n",
-                format_expr(object),
-                format_expr(value)
+                format_expr(object, locals),
+                format_expr(value, locals)
             ));
         }
         HirStmt::IndexAssign {
@@ -207,9 +216,9 @@ fn format_stmt(stmt: &HirStmt, level: usize, out: &mut String) {
         } => {
             out.push_str(&format!(
                 "{}[{}] = {};\n",
-                format_expr(array),
-                format_expr(index),
-                format_expr(value)
+                format_expr(array, locals),
+                format_expr(index, locals),
+                format_expr(value, locals)
             ));
         }
         HirStmt::StaticFieldAssign {
@@ -218,12 +227,15 @@ fn format_stmt(stmt: &HirStmt, level: usize, out: &mut String) {
             value,
             ..
         } => {
-            out.push_str(&format!("{class}::{field} = {};\n", format_expr(value)));
+            out.push_str(&format!(
+                "{class}::{field} = {};\n",
+                format_expr(value, locals)
+            ));
         }
         HirStmt::SuperInit { args, .. } => {
             let args = args
                 .iter()
-                .map(|expr| format_expr(expr))
+                .map(|expr| format_expr(expr, locals))
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!("super.init({args});\n"));
@@ -233,36 +245,39 @@ fn format_stmt(stmt: &HirStmt, level: usize, out: &mut String) {
 
 /// Render an expression with its resolved type as a `<expr>: <type>` suffix.
 #[willow_continuations::function(format_expr, format_stmt)]
-fn format_expr(e: &HirExpr) -> String {
+fn format_expr(e: &HirExpr, locals: Option<&LocalArena>) -> String {
     let inner = match &e.kind {
         HirExprKind::StaticArray(value) => format!("static {value:?}"),
         HirExprKind::Int(n) => n.to_string(),
         HirExprKind::Float(f) => format!("{f:?}"),
         HirExprKind::Bool(b) => b.to_string(),
         HirExprKind::Str(s) => format!("{s:?}"),
-        HirExprKind::Var(name) => name.to_string(),
+        HirExprKind::Var(name) => local_name(locals, *name).into_owned(),
         HirExprKind::Storage(id) => format!("storage%{}", id.0),
         HirExprKind::FnRef(name) => name.to_string(),
         HirExprKind::Binary { op, lhs, rhs } => {
             format!(
                 "({} {} {})",
-                format_expr(lhs),
+                format_expr(lhs, locals),
                 binop_str(op),
-                format_expr(rhs)
+                format_expr(rhs, locals)
             )
         }
         HirExprKind::Unary { op, operand } => {
-            format!("{}{}", unaryop_str(op), format_expr(operand))
+            format!("{}{}", unaryop_str(op), format_expr(operand, locals))
         }
         HirExprKind::Invoke { callee, args, .. } => format!(
             "({})({})",
-            format_expr(callee),
-            args.iter().map(format_expr).collect::<Vec<_>>().join(", ")
+            format_expr(callee, locals),
+            args.iter()
+                .map(|e| format_expr(e, locals))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
         HirExprKind::Call { callee, args, .. } => {
             let args = args
                 .iter()
-                .map(|expr| format_expr(expr))
+                .map(|expr| format_expr(expr, locals))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{callee}({args})")
@@ -283,7 +298,7 @@ fn format_expr(e: &HirExpr) -> String {
                 "{name}({})",
                 values
                     .iter()
-                    .map(format_expr)
+                    .map(|e| format_expr(e, locals))
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -291,13 +306,17 @@ fn format_expr(e: &HirExpr) -> String {
         HirExprKind::Array { elements } => {
             let items = elements
                 .iter()
-                .map(|expr| format_expr(expr))
+                .map(|expr| format_expr(expr, locals))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("[{items}]")
         }
         HirExprKind::Index { array, index } => {
-            format!("{}[{}]", format_expr(array), format_expr(index))
+            format!(
+                "{}[{}]",
+                format_expr(array, locals),
+                format_expr(index, locals)
+            )
         }
         HirExprKind::Ternary {
             condition,
@@ -305,20 +324,20 @@ fn format_expr(e: &HirExpr) -> String {
             else_expr,
         } => format!(
             "({} ? {} : {})",
-            format_expr(condition),
-            format_expr(then_expr),
-            format_expr(else_expr)
+            format_expr(condition, locals),
+            format_expr(then_expr, locals),
+            format_expr(else_expr, locals)
         ),
         HirExprKind::New { class, args } => {
             let args = args
                 .iter()
-                .map(|expr| format_expr(expr))
+                .map(|expr| format_expr(expr, locals))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("new {class}({args})")
         }
         HirExprKind::FieldAccess { object, field } => {
-            format!("{}.{field}", format_expr(object))
+            format!("{}.{field}", format_expr(object, locals))
         }
         HirExprKind::MethodCall {
             object,
@@ -329,18 +348,18 @@ fn format_expr(e: &HirExpr) -> String {
         } => {
             let args = args
                 .iter()
-                .map(|expr| format_expr(expr))
+                .map(|expr| format_expr(expr, locals))
                 .collect::<Vec<_>>()
                 .join(", ");
             match super_class {
                 Some(base) => format!("super({base}).{method}({args})"),
-                None => format!("{}.{method}({args})", format_expr(object)),
+                None => format!("{}.{method}({args})", format_expr(object, locals)),
             }
         }
         HirExprKind::ObjectLiteral { class, fields } => {
             let mut rendered = Vec::with_capacity(fields.len());
             for (name, value) in fields {
-                let value = format_expr(value);
+                let value = format_expr(value, locals);
                 rendered.push(format!("{name}: {value}"));
             }
             let items = rendered.join(", ");
@@ -354,18 +373,23 @@ fn format_expr(e: &HirExpr) -> String {
         } => {
             let args = args
                 .iter()
-                .map(|expr| format_expr(expr))
+                .map(|expr| format_expr(expr, locals))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{class}::{method}({args})")
         }
-        HirExprKind::ReferenceArg { place } => format!("&{}", format_expr(place)),
+        HirExprKind::ReferenceArg { place } => format!("&{}", format_expr(place, locals)),
         HirExprKind::Range { start, end } => {
-            format!("({}..{})", format_expr(start), format_expr(end))
+            format!(
+                "({}..{})",
+                format_expr(start, locals),
+                format_expr(end, locals)
+            )
         }
-        HirExprKind::Spawn { call } => format!("spawn {}", format_expr(call)),
-        HirExprKind::TryPropagate { inner } => format!("{}?", format_expr(inner)),
+        HirExprKind::Spawn { call } => format!("spawn {}", format_expr(call, locals)),
+        HirExprKind::TryPropagate { inner } => format!("{}?", format_expr(inner, locals)),
         HirExprKind::Lambda {
+            locals: lambda_locals,
             params,
             captures,
             body,
@@ -373,7 +397,13 @@ fn format_expr(e: &HirExpr) -> String {
         } => {
             let params = params
                 .iter()
-                .map(|p| format!("{}: {}", p.name, type_str(&p.ty)))
+                .map(|p| {
+                    format!(
+                        "{}: {}",
+                        local_name(Some(lambda_locals), p.name),
+                        type_str(&p.ty)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             // The environment is printed before the parameters because that is
@@ -385,14 +415,19 @@ fn format_expr(e: &HirExpr) -> String {
                     "[{}] ",
                     captures
                         .iter()
-                        .map(|c| format!("{} = {}: {}", c.name, c.source, type_str(&c.ty)))
+                        .map(|c| format!(
+                            "{} = {}: {}",
+                            local_name(Some(lambda_locals), c.name),
+                            local_name(locals, c.source),
+                            type_str(&c.ty)
+                        ))
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
             };
             let mut body_text = String::new();
             for s in body {
-                format_stmt(s, 0, &mut body_text);
+                format_stmt(s, 0, &mut body_text, Some(lambda_locals));
             }
             format!(
                 "{captures}|{params}| {{ {} }}",
@@ -405,27 +440,27 @@ fn format_expr(e: &HirExpr) -> String {
                 .map(|arm| {
                     let mut body_text = String::new();
                     for s in &arm.body {
-                        format_stmt(s, 0, &mut body_text);
+                        format_stmt(s, 0, &mut body_text, locals);
                     }
                     let mut guard = String::new();
                     for (index, step) in arm.guard.iter().enumerate() {
                         guard.push_str(if index == 0 { " if " } else { " && " });
                         if let HirGuard::Let { pattern, .. } = step {
                             guard.push_str("let ");
-                            guard.push_str(&format_pattern(pattern));
+                            guard.push_str(&format_pattern(pattern, locals));
                             guard.push_str(" = ");
                         }
-                        guard.push_str(&format_expr(step.expr()));
+                        guard.push_str(&format_expr(step.expr(), locals));
                     }
                     format!(
                         "{}{guard} => {{ {} }}",
-                        format_pattern(&arm.pattern),
+                        format_pattern(&arm.pattern, locals),
                         body_text.trim_end().replace('\n', " ")
                     )
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("match {} {{ {arms} }}", format_expr(scrutinee))
+            format!("match {} {{ {arms} }}", format_expr(scrutinee, locals))
         }
         HirExprKind::Select { .. } => "select { .. }".to_string(),
     };
@@ -435,7 +470,14 @@ fn format_expr(e: &HirExpr) -> String {
 /// Expression rendering for private source-graph regression fixtures.
 #[cfg(test)]
 pub(crate) fn expr_text(e: &HirExpr) -> String {
-    format_expr(e)
+    format_expr(e, None)
+}
+
+fn local_name(locals: Option<&LocalArena>, id: LocalId) -> std::borrow::Cow<'_, str> {
+    match locals {
+        Some(locals) => std::borrow::Cow::Borrowed(locals.name(id)),
+        None => std::borrow::Cow::Owned(id.to_string()),
+    }
 }
 
 /// Type rendering shared with the LIR dump (`lowered.rs`).
@@ -443,10 +485,12 @@ pub(crate) fn type_text<N: std::fmt::Display>(ty: &Type<N>) -> String {
     type_str(ty)
 }
 
-fn format_pattern(p: &HirPattern) -> String {
+fn format_pattern(p: &HirPattern, locals: Option<&LocalArena>) -> String {
     match p {
         HirPattern::Wildcard => "_".to_string(),
-        HirPattern::Binding { name, ty } => format!("{name}: {}", type_str(ty)),
+        HirPattern::Binding { name, ty } => {
+            format!("{}: {}", local_name(locals, *name), type_str(ty))
+        }
         HirPattern::LiteralBool(b) => b.to_string(),
         HirPattern::LiteralInt(n) => n.to_string(),
         HirPattern::LiteralString(value) => format!("{value:?}"),
@@ -461,7 +505,7 @@ fn format_pattern(p: &HirPattern) -> String {
                 .map(|(name, ty)| {
                     format!(
                         "{}: {}",
-                        name.map_or_else(|| "_".into(), |id| id.to_string()),
+                        name.map_or_else(|| "_".into(), |id| local_name(locals, id).into_owned()),
                         type_str(ty)
                     )
                 })
@@ -475,7 +519,7 @@ fn format_pattern(p: &HirPattern) -> String {
             binding_ty,
         } => format!(
             "{class_name}({}: {})",
-            binding.map_or_else(|| "_".into(), |id| id.to_string()),
+            binding.map_or_else(|| "_".into(), |id| local_name(locals, id).into_owned()),
             type_str(binding_ty)
         ),
     }

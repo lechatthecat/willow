@@ -3,7 +3,7 @@ import imported_enum_stack_support::stack::Stack;
 enum Op { Add(i64), Label(String), Stop }
 
 fn main() {
-    let stack = new Stack<Op>();
+    let mut stack = new Stack<Op>();
     stack.push(Op::Add(42));
     stack.push(Op::Label("saved"));
     println(stack.len());

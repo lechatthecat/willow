@@ -638,13 +638,12 @@ fn a50_generic_interface_signature_unknown_parameter() {
     assert_eq!(all[0].message, "cannot find type `U`");
 }
 
-// 51. `Self` is bound by every interface: conformance substitutes the
-// receiver for it.
+// 51. `Self` names the declaring interface, including in conformance.
 #[test]
 fn a51_self_in_interface_signature() {
     ok("interface From<E> { fn from(self, e: E) -> Self; } fn main() {}");
     ok("interface Dup { fn dup(self) -> Self; } \
-        class C implements Dup { pub init(self) {} pub fn dup(self) -> C { return new C(); } } \
+        class C implements Dup { pub init(self) {} pub fn dup(self) -> Dup { return new C(); } } \
         fn main() {}");
 }
 
@@ -709,7 +708,7 @@ fn a55_module_class_field_before_generic_enum_shares_its_identity() {
     let checker = check_module(
         "pub class Holder { w: Wrap<i64>; pub init(self) { self.w = Wrap::Empty; } \
             pub fn get(self) -> Wrap<i64> { return self.w; } \
-            pub fn set(self, w: Wrap<i64>) { self.w = w; } } \
+            pub fn set(&mut self, w: Wrap<i64>) { self.w = w; } } \
          pub enum Wrap<T> { Value(T), Empty }",
     );
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
@@ -757,7 +756,7 @@ fn a57_module_interface_before_generic_enum_conformance_holds() {
 fn bound_parameters_shadow_module_enum_during_normalization() {
     for other in ["pub enum T { X }", "pub enum T<U> { X(U) }"] {
         let checker = check_module(&format!(
-            "pub enum Wrap<T> {{ Val(T), Nested(Option<T>) }}              pub interface I<T> {{ fn f(self, x: T) -> Option<T>; fn me(self) -> Self; }}              {other} pub enum Self {{ X }}"
+            "pub enum Wrap<T> {{ Val(T), Nested(Option<T>) }}              pub interface I<T> {{ fn f(self, x: T) -> Option<T>; fn me(self) -> Self; }}              {other}"
         ));
         assert!(checker.errors.is_empty(), "{:?}", checker.errors);
         let wrap = checker.symbols.lookup_enum("Wrap").unwrap();
@@ -778,7 +777,10 @@ fn bound_parameters_shadow_module_enum_during_normalization() {
             iface.methods["f"].return_type,
             Type::Generic("Option".into(), vec![Type::Named("T".into())])
         );
-        assert_eq!(iface.methods["me"].return_type, Type::Named("Self".into()));
+        assert_eq!(
+            iface.methods["me"].return_type,
+            Type::Generic("I".into(), vec![Type::Named("T".into())])
+        );
     }
 }
 

@@ -2,7 +2,7 @@
 class Counter {
     pub value: i64;
     pub init(self) { self.value = 8; }
-    pub fn bump(self) { self.value += 2; }
+    pub fn bump(&mut self) { self.value += 2; }
 }
 fn main() {
     let mut count = 8;

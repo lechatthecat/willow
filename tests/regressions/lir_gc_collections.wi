@@ -47,7 +47,7 @@ fn lookup_table() -> Map<i64, String> {
     return m;
 }
 
-fn snapshot(m: Map<String, i64>) -> FrozenMap<String, i64> {
+fn snapshot(m: &mut Map<String, i64>) -> FrozenMap<String, i64> {
     // `freeze` copies, so the source stays rooted across the copy's
     // allocation. The copy is independent: a later insert into the source is
     // invisible through the frozen handle.
@@ -95,7 +95,7 @@ fn buckets(n: i64) -> i64 {
 
 fn main() {
     let words: Array<String> = ["alpha", "beta", "gamma"];
-    let m = counts(words.freeze());
+    let mut m = counts(words.freeze());
     println(m.len());
     println(m.to_string());
     println(m.contains("beta:1"));
@@ -103,7 +103,7 @@ fn main() {
 
     println(lookup_table().to_string());
 
-    let frozen = snapshot(m);
+    let frozen = snapshot(&mut m);
     println(frozen.len());
     println(frozen.contains("added-after"));
     println(m.len());

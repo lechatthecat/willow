@@ -329,9 +329,13 @@ impl DebugInfo {
                 target_lexicon::Architecture::Aarch64(_) => gimli::Register(29),
                 target => anyhow::bail!("unsupported debug storage frame target: {target}"),
             };
-            let storage = frame.stackslots.get(slot).ok_or_else(|| {
-                anyhow::anyhow!("debug storage stack slot is missing from frame metadata")
-            })?;
+            anyhow::ensure!(
+                context.func.sized_stack_slots.is_valid(slot),
+                "debug storage stack slot is missing from the compiled function"
+            );
+            // A cached function omits trailing slots at offset zero. Indexing
+            // the map restores that default; `get` reports them as absent.
+            let storage = &frame.stackslots[slot];
             let offset = i64::from(storage.offset) - i64::from(frame.frame_to_fp_offset);
             let mut expression = Expression::new();
             expression.op_breg(register, offset);

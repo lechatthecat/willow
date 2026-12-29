@@ -307,10 +307,10 @@ fn super_12_base_field_writes_are_visible_through_self() {
         r#"
 open class A {
     pub n: i64;
-    pub open fn bump(self) { self.n = self.n + 1; }
+    pub open fn bump(&mut self) { self.n = self.n + 1; }
 }
 class B extends A {
-    pub override fn bump(self) { super.bump(); super.bump(); self.n = self.n * 10; }
+    pub override fn bump(&mut self) { super.bump(); super.bump(); self.n = self.n * 10; }
 }
 fn main() { let b = new B(1); b.bump(); println(b.n); }
 "#,

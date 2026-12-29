@@ -106,12 +106,13 @@ fn lir_diff_j41_one_object_into_two_interface_parameters_at_one_call_site() {
     assert_program_output(
         &boxing_source(
             r#"
-fn wire(t: Ticker, c: Counted, times: i64) -> i64 {
+fn wire(t: &mut Ticker, c: Counted, times: i64) -> i64 {
     return new TwoWay(t, c).bumpThenRead(times);
 }
 fn main() {
     let m = new Meter(4);
-    println(wire(m, m, 3));
+    let mut ticker: Ticker = m;
+    println(wire(&mut ticker, m, 3));
 }
 "#,
         ),
@@ -334,13 +335,14 @@ fn lir_diff_j50_two_boxes_of_one_object_beside_an_allocating_argument_stress() {
     assert_output_under_gc_stress(
         &boxing_source(
             r#"
-fn wireAlloc(t: Ticker, c: Counted, s: String) -> i64 {
+fn wireAlloc(t: &mut Ticker, c: Counted, s: String) -> i64 {
     if (s + "!") == "never" { return -1; }
     return new TwoWay(t, c).bumpThenRead(2);
 }
 fn runAlloc(n: i64) -> i64 {
     let m = new Meter(n);
-    return wireAlloc(m, m, "-" + "z") * 100 + m.hits;
+    let mut ticker: Ticker = m;
+    return wireAlloc(&mut ticker, m, "-" + "z") * 100 + m.hits;
 }
 fn main() {
     let mut i = 0;

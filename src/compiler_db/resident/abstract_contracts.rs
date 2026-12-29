@@ -263,6 +263,7 @@ impl Request<'_> {
             Rc::new(self.db.frontend.db.effects.source_precheck()),
             self.unit,
         );
+        self.db.arrays.precheck(&mut checker);
         let mut items = group
             .iter()
             .map(|&id| self.input(id, &mut checker))
@@ -349,6 +350,7 @@ impl Request<'_> {
             program.items.push(item);
         }
         drop(methods);
+        self.db.arrays.anchor(&self.db.sources, &program);
         let result = checker.check_template_contract_region(self.unit.file_id(), &program, &|id| {
             patch
                 .facts

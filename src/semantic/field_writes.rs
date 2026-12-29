@@ -30,11 +30,14 @@
 
 use crate::parser::ast::ExprKind;
 use crate::qualified_name::QualifiedName;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::diagnostics::{FileId, Span};
 use crate::parser::ast::*;
 use crate::parser::iter::{AstEvent, AstWalk};
+use crate::semantic::array_evidence::ArrayEvidence;
 use crate::semantic::scopes::Scopes;
 
 /// One syntactic field write. `self_class` is the receiver's nominal type
@@ -73,11 +76,9 @@ pub(crate) enum WriteContext<'a> {
 /// Fields that may be written after their object has been constructed.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FieldWrites {
-    pub(crate) array_methods_used: std::cell::Cell<bool>,
-    pub(crate) array_method_inputs: HashMap<(FileId, usize), super::array_method_effects::Raw>,
-    pub(crate) array_methods: HashMap<Span, super::array_method_effects::Effect>,
-    pub(crate) non_rebinding_closures: HashMap<Span, (bool, Vec<Span>)>,
-    pub(crate) obligation_free_closures: HashMap<Span, (bool, Vec<Span>)>,
+    /// A retained check replaces this between revisions; every environment
+    /// that shares this summary then reads the new evidence.
+    arrays: RefCell<Rc<ArrayEvidence>>,
     /// Field names written through an unresolved receiver.
     pub(crate) by_name: HashMap<String, usize>,
     /// Resolved field declarations, including writes through other receivers.
@@ -87,50 +88,14 @@ pub struct FieldWrites {
     escaping_base_init: HashSet<Span>,
 }
 
-fn index_closure_verdicts(
-    effects: impl Iterator<Item = (Span, Span, bool)>,
-) -> HashMap<Span, (bool, Vec<Span>)> {
-    let mut index = HashMap::<Span, (bool, Vec<Span>)>::new();
-    for (owner, span, verdict) in effects {
-        let entry = index.entry(span).or_insert((true, Vec::new()));
-        entry.0 &= verdict;
-        entry.1.push(owner);
-    }
-    for (_, owners) in index.values_mut() {
-        owners.sort();
-        owners.dedup();
-    }
-    index
-}
-
 impl FieldWrites {
-    pub(crate) fn index_non_rebinding_closures(&mut self) {
-        self.non_rebinding_closures =
-            index_closure_verdicts(self.array_methods.iter().flat_map(|(&owner, effect)| {
-                effect
-                    .non_rebinding_closures
-                    .iter()
-                    .map(move |&(span, verdict)| (owner, span, verdict))
-            }));
-        self.obligation_free_closures =
-            index_closure_verdicts(self.array_methods.iter().flat_map(|(&owner, effect)| {
-                let mut certificates = HashMap::<Span, bool>::new();
-                for &(span, verdict) in &effect.obligation_free_closures {
-                    *certificates.entry(span).or_insert(true) &= verdict;
-                }
-                // The source occurrence inventory also includes contexts
-                // with absent or older serialized demand evidence.
-                effect
-                    .non_rebinding_closures
-                    .iter()
-                    .map(move |&(span, complete)| {
-                        (
-                            owner,
-                            span,
-                            complete && certificates.get(&span).copied().unwrap_or(false),
-                        )
-                    })
-            }));
+    /// The array evidence every checker of the current revision reads.
+    pub(crate) fn arrays(&self) -> Rc<ArrayEvidence> {
+        Rc::clone(&self.arrays.borrow())
+    }
+
+    pub(crate) fn set_arrays(&self, evidence: Rc<ArrayEvidence>) -> Rc<ArrayEvidence> {
+        self.arrays.replace(evidence)
     }
 
     /// Whether the instance field declared at `span` as `name` may be
@@ -192,10 +157,10 @@ impl FieldWrites {
         for_each_body(program, |body, context, params, type_params| {
             writes.extend(body.collect_with_bindings(context, params, type_params));
         });
-        let mut result = Self::resolve_programs(std::iter::once(("", program)), None, &writes);
-        result.array_methods =
-            super::array_method_effects::solve(&[("", program)], &HashMap::new());
-        result.index_non_rebinding_closures();
+        let result = Self::resolve_programs(std::iter::once(("", program)), None, &writes);
+        result.set_arrays(Rc::new(ArrayEvidence::new(
+            super::array_method_effects::solve(&[("", program)], &HashMap::new()),
+        )));
         result
     }
 }
@@ -210,6 +175,7 @@ pub(crate) struct DeclNames<'a> {
     pub(crate) dependencies: Option<&'a crate::compiler_db::dependencies::ModuleDependencies>,
     local: HashMap<FileId, HashMap<std::borrow::Cow<'a, str>, usize>>,
     qualified: HashMap<String, usize>,
+    implicit: HashMap<String, usize>,
     imports: HashMap<FileId, HashMap<String, String>>,
 }
 
@@ -224,6 +190,7 @@ impl<'a> DeclNames<'a> {
             dependencies: None,
             local,
             qualified: HashMap::new(),
+            implicit: HashMap::new(),
             imports: HashMap::new(),
         }
     }
@@ -241,6 +208,12 @@ impl<'a> DeclNames<'a> {
             QualifiedName::join(namespace, name)
         };
         self.qualified.insert(qualified, id);
+    }
+
+    /// Register a prelude name after local declarations and explicit imports,
+    /// but before another unit's unqualified declaration.
+    pub(crate) fn add_implicit(&mut self, name: &str, id: usize) {
+        self.implicit.insert(name.to_owned(), id);
     }
 
     /// Record the import aliases of `program`.
@@ -296,7 +269,10 @@ impl<'a> DeclNames<'a> {
                 None => self.qualified(file, path, dependencies),
             };
         }
-        self.qualified(file, name, dependencies)
+        self.implicit
+            .get(name)
+            .copied()
+            .or_else(|| self.qualified(file, name, dependencies))
     }
 
     fn qualified(
@@ -707,7 +683,12 @@ fn is_super(expr: &Expr) -> bool {
 }
 
 impl Collector<'_> {
-    fn nominal(&self, ty: &Type) -> Option<String> {
+    fn nominal(&self, mut ty: &Type) -> Option<String> {
+        // Lambda annotations retain reference mode in the type. The inventory
+        // still resolves field writes against the referenced nominal owner.
+        while let Type::Reference(inner, _) = ty {
+            ty = inner;
+        }
         match ty {
             Type::Named(name) | Type::Generic(name, _)
                 if !self.type_params.contains(name.as_str()) =>
@@ -1329,29 +1310,33 @@ mod tests {
                 close = "}".repeat(depth),
             );
             let program = parse(&source);
-            let summary = std::thread::Builder::new()
+            // The program returns with the answers: dropping it here would
+            // measure the parser's tree instead of the collector.
+            let (answers, _program) = std::thread::Builder::new()
                 .stack_size(64 * 1024)
                 .spawn(move || {
                     let summary = FieldWrites::from_program(&program);
-                    (summary, program)
+                    let field = |class: &str, name: &str| {
+                        let decl = classes(&program)
+                            .find(|c| c.name == class)
+                            .and_then(|c| c.fields.iter().find(|f| f.name == name))
+                            .unwrap();
+                        summary.is_reassigned(&decl.name, decl.span)
+                    };
+                    let answers = [
+                        field("A", "n"),
+                        field("A", "m"),
+                        field("B", "n"),
+                        summary.by_name.is_empty(),
+                    ];
+                    (answers, program)
                 })
                 .unwrap()
                 .join()
                 .unwrap();
-            let (summary, program) = summary;
-            let field = |class: &str, name: &str| {
-                let decl = classes(&program)
-                    .find(|c| c.name == class)
-                    .and_then(|c| c.fields.iter().find(|f| f.name == name))
-                    .unwrap();
-                summary.is_reassigned(&decl.name, decl.span)
-            };
-            // `self.n = 2` follows the statement where `self` escapes.
-            assert!(field("A", "n"), "depth {depth}");
+            // `self.n = 2` follows the statement where `self` escapes, and
             // `self.m = 1` precedes the escape inside the same statement.
-            assert!(field("A", "m"), "depth {depth}");
-            assert!(!field("B", "n"), "depth {depth}");
-            assert!(summary.by_name.is_empty(), "depth {depth}");
+            assert_eq!(answers, [true, true, false, true], "depth {depth}");
         }
     }
 }
@@ -1378,27 +1363,51 @@ fn closure_demand_index_meets_negative_and_missing_owner_evidence() {
         vec![(span, true)],
     ] {
         let expected = other == vec![(span, true)];
-        let mut writes = FieldWrites::default();
-        writes.array_methods.insert(
-            first,
-            Effect {
-                non_rebinding_closures: vec![(span, true)],
-                obligation_free_closures: vec![(span, true)],
-                ..Default::default()
-            },
+        let evidence = ArrayEvidence::new(
+            [(first, vec![(span, true)]), (second, other)]
+                .into_iter()
+                .map(|(owner, obligation_free_closures)| {
+                    let effect = Effect {
+                        non_rebinding_closures: vec![(span, true)],
+                        obligation_free_closures,
+                        ..Default::default()
+                    };
+                    (owner, effect)
+                })
+                .collect(),
         );
-        writes.array_methods.insert(
-            second,
-            Effect {
-                non_rebinding_closures: vec![(span, true)],
-                obligation_free_closures: other,
-                ..Default::default()
-            },
-        );
-        writes.index_non_rebinding_closures();
         assert_eq!(
-            writes.obligation_free_closures[&span],
-            (expected, vec![first, second])
+            evidence.obligation_free(span, None),
+            Some((expected, [first, second].as_slice()))
         );
+    }
+}
+
+#[test]
+fn implicit_names_respect_local_and_imported_declarations() {
+    let mut names = DeclNames::new([(FileId(0), "Into"), (FileId(1), "Into")]);
+    names.qualify("", "Into", 0);
+    names.qualify("other", "Into", 1);
+    names.add_implicit("Into", 2);
+    assert_eq!(names.lookup(FileId(0), "Into"), Some(0));
+    assert_eq!(names.lookup(FileId(1), "Into"), Some(1));
+    assert_eq!(names.lookup(FileId(2), "Into"), Some(2));
+    for source in ["import other::Into;", "import other::Into as Convert;"] {
+        let tokens = crate::lexer::Lexer::with_file_id(source, FileId(2))
+            .tokenize()
+            .unwrap();
+        let (program, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty());
+        let mut imported = DeclNames::new([]);
+        imported.qualify("other", "Into", 1);
+        imported.add_implicit("Into", 2);
+        imported.add_imports(&program);
+        let selected = if source.contains("Convert") {
+            "Convert"
+        } else {
+            "Into"
+        };
+        assert_eq!(imported.lookup(FileId(2), selected), Some(1));
+        assert_eq!(imported.lookup(FileId(3), "Into"), Some(2));
     }
 }

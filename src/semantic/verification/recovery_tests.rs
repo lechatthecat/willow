@@ -1,7 +1,7 @@
 //! Recovery must preserve independent proofs and fail closed on invalid dependencies.
 use super::*;
 use crate::semantic::TypeChecker;
-const TASK_ERROR: &str = "fn invoke(f: fn() -> i64) -> i64 { return f(); } fn broken() { let mut n = 0; let f = || { n = n + 1; return n; }; spawn invoke(f); }";
+const TASK_ERROR: &str = "fn invoke(f: fn() -> i64) -> i64 { return f(); } fn broken() { let mut n = 0; let f = || n; spawn invoke(f); n = 1; }";
 fn checked(source: &str) -> TypeChecker {
     let (program, errors) =
         crate::parser::Parser::new(crate::lexer::Lexer::new(source).tokenize().unwrap()).parse();

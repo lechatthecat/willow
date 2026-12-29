@@ -36,7 +36,7 @@ pub(crate) enum StorageFlow {
 impl Intrinsic {
     pub(crate) const fn storage_flow(self) -> Option<StorageFlow> {
         match self {
-            Self::ArrayInit => Some(StorageFlow::StoreArgument(1)),
+            Self::ArrayInit | Self::MapInsert => Some(StorageFlow::StoreArgument(1)),
             Self::ArrayCopy => Some(StorageFlow::ReceiverToResult),
             Self::ArrayLen
             | Self::ArrayResize
@@ -621,6 +621,10 @@ impl Intrinsic {
             Self::ChannelSend => Some("Channel.send"),
             Self::ChannelRecv => Some("Channel.recv"),
             Self::ChannelRecvOpt => Some("Channel.recv_opt"),
+            Self::CellGet => Some("BlockingCell.get"),
+            Self::CellSet => Some("BlockingCell.set"),
+            Self::RwCellRead => Some("BlockingRwCell.read"),
+            Self::RwCellWrite => Some("BlockingRwCell.write"),
             _ => None,
         }
     }
@@ -1571,6 +1575,16 @@ impl MethodName {
         })
     }
 
+    /// Effect discovery runs before checked signatures exist. Select only the
+    /// operation identity from the shared contract, without allocating a result
+    /// type or classifying the source spelling again.
+    pub(crate) fn intrinsic_identity<N: builtin_types::TypeName>(
+        self,
+        recv: &Type<N>,
+    ) -> Option<Intrinsic> {
+        intrinsic_contract(recv, self, |intrinsic, _, _| intrinsic)
+    }
+
     pub(crate) fn has_method_on<N: builtin_types::TypeName>(self, recv: &Type<N>) -> bool {
         !matches!(self.lookup_with(recv, |_, _, _| ()), Lookup::Missing(_))
     }
@@ -1938,6 +1952,12 @@ pub(crate) fn std_function_module(id: FunctionId) -> Option<&'static str> {
         .iter()
         .copied()
         .find(|name| *name == module)
+}
+
+/// The operation a standard library function blocks its native worker on.
+/// Direct calls and helper summaries share this rule for lock bodies.
+pub(crate) fn blocking_std_operation(target: FunctionId) -> Option<&'static str> {
+    crate::stdlib_schema::item(std_function_module(target)?, &target.name())?.blocking_operation
 }
 
 pub(crate) struct NamespaceBuiltin {

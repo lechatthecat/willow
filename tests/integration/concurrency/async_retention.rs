@@ -62,14 +62,15 @@ fn async_retention_intermediate_rejections() {
 import std::collections::Array;
 class Holder {{ pub value: fn(i64) -> i64; }}
 fn identity(op: fn(i64) -> i64) -> fn(i64) -> i64 {{ return op; }}
-fn consume(op: fn(i64) -> i64, n: i64) {{ println(op(n)); }}
+fn consume(op: &mut fn(i64) -> i64, n: i64) {{ println(op(n)); }}
 fn number() -> i64 {{ return 1; }}
 fn main() {{
     let mut base = 1;
     let op: fn(i64) -> i64 = |x| {{ base = base + x; return base; }};
     let holder = new Holder(op);
     let ops: Array<fn(i64) -> i64> = [op];
-    consume({operand}, number());
+    let mut selected = {operand};
+    consume(&mut selected, number());
 }}
 "#
         );

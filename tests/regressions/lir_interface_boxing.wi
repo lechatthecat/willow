@@ -97,7 +97,7 @@ fn held(label: String, n: i64) -> Holder {
 
 // A widening store into an object field: the owner has to stay rooted across
 // the box allocation, not just across the value expression.
-fn repointed(h: Holder, label: String) -> Holder {
+fn repointed(h: &mut Holder, label: String) -> Holder {
     h.first = new Item(label);
     return h;
 }
@@ -132,7 +132,7 @@ fn pairedUp(label: String, n: i64) -> Holder {
 // function through the same slot index.
 
 interface Ticker {
-    fn tick(self);
+    fn tick(&mut self);
 }
 
 interface Counted {
@@ -142,7 +142,7 @@ interface Counted {
 class Meter implements Ticker, Counted {
     pub hits: i64;
 
-    pub fn tick(self) {
+    pub fn tick(&mut self) {
         self.hits = self.hits + 1;
     }
 
@@ -158,7 +158,7 @@ class TwoWay {
     // Mutates through one box and reads back through the OTHER. The count is
     // only right because a box copies a POINTER: both boxes reach one set of
     // fields, so the ticks are visible from the far side.
-    pub fn bumpThenRead(self, times: i64) -> i64 {
+    pub fn bumpThenRead(&mut self, times: i64) -> i64 {
         let mut i = 0;
         while i < times {
             self.ticker.tick();
@@ -233,7 +233,8 @@ fn listed(r: Roster) -> String {
 
 fn main() {
     println(describe(held("alpha", 7)));
-    println(describe(repointed(held("beta", 8), "gamma")));
+    let mut value = held("beta", 8);
+    println(describe(repointed(&mut value, "gamma")));
     println(describe(pairedUp("delta", 9)));
 
     let mut entries: Array<Named> = [wrapped("one"), tagged(2)];

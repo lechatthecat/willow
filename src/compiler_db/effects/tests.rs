@@ -1445,7 +1445,7 @@ fn checked_panic_witness_participates_in_seed_equality() {
         EffectEvidence::new(summary(4)),
         EffectEvidence::new(summary(9))
     );
-    let runtime_slots = RuntimeEffects::BIT_COUNT as usize;
+    let runtime_slots = RuntimeEffects::ALL.bits().count_ones() as usize;
     assert_eq!(
         EffectEvidence::new(summary(4)).heap_bytes(),
         (runtime_slots + 1) * (std::mem::size_of::<EffectWitness>() + 64)
@@ -1518,7 +1518,7 @@ fn imported_interface_missing_facts_keep_waits_without_fabricated_witnesses() {
         let mut checker = crate::semantic::TypeChecker::new();
         checker.register_module("alias", "dependency", "dependency", &worker);
         checker.set_effect_queries(queries.clone(), UnitId::ENTRY);
-        checker.check_program(&program("import dependency as alias; fn invoke(p: alias::Player) { p.choose(); } fn main(p: alias::Player) { let m = Mutex::new(0); lock m as n { invoke(p); } }"));
+        checker.check_program(&program("import dependency as alias; fn invoke(p: &mut alias::Player) { p.choose(); } fn main(p: &mut alias::Player) { let m = Mutex::new(0); lock m as n { invoke(&mut p); } }"));
         assert_eq!(
             checker.errors.len(),
             usize::from(!available),
@@ -1550,7 +1550,7 @@ fn effect_contract_imported_proofs_require_current_verification() {
         let dependency = crate::module::ModuleId(7);
         let mut worker = program(match mode {
             "waiting" => "pub fn run(c: BlockingCell<i64>) { c.get(); }",
-            "callback" => "pub fn run(f: fn()) { f(); }",
+            "callback" => "pub fn run(f: &mut fn()) { f(); }",
             "ffi" => "pub fn foreign() {} pub fn run() { foreign(); }",
             _ => "pub fn run() {}",
         });
@@ -1585,7 +1585,7 @@ fn effect_contract_imported_proofs_require_current_verification() {
                 "import dependency as alias; @effects(no_wait) fn guard(c: BlockingCell<i64>) { alias::run(c); }"
             }
             "callback" => {
-                "import dependency as alias; @effects(no_wait) fn guard(f: fn()) { alias::run(f); }"
+                "import dependency as alias; @effects(no_wait) fn guard(f: &mut fn()) { alias::run(&mut f); }"
             }
             _ => "import dependency as alias; @effects(no_wait) fn guard() { alias::run(); }",
         };

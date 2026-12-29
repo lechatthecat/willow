@@ -17,6 +17,17 @@ pub(super) struct Foreign {
     pub receivers: HashMap<String, Receiver>,
 }
 
+/// Tell the array evidence which declarations new bodies belong to.
+fn anchor_bodies(
+    checker: &TypeChecker,
+    indexes: &HashMap<UnitId, source::SourceIndex>,
+    items: &[Item],
+) {
+    if let Some(anchors) = checker.array_anchors() {
+        array_evidence::anchor(&anchors, indexes, items);
+    }
+}
+
 struct Expansion<'a> {
     program: &'a mut Program,
     shift: Option<source::Shift>,
@@ -376,7 +387,12 @@ impl Templates {
             });
         }
     }
-    fn precheck(&self, checker: &mut TypeChecker, edit: &mut source::Edit) -> Result<Vec<BodyId>> {
+    fn precheck(
+        &self,
+        checker: &mut TypeChecker,
+        edit: &mut source::Edit,
+        indexes: &HashMap<UnitId, source::SourceIndex>,
+    ) -> Result<Vec<BodyId>> {
         checker.generics.registry.borrow_mut().retained_bindings = Some(Default::default());
         self.bind(checker, &edit.generics);
         if let Item::Interface(i) = &edit.program.items[0]
@@ -486,6 +502,8 @@ impl Templates {
         }
         checker.template_precheck = true;
         let start = checker.errors.len();
+        // Substitution gave every instance a body of its own.
+        anchor_bodies(checker, indexes, &edit.program.items);
         checker.check_function_region(&edit.program)?;
         if template_source {
             Stage::Instance.stamp(
@@ -506,7 +524,7 @@ impl Templates {
         edit: &mut source::Edit,
         indexes: &HashMap<UnitId, source::SourceIndex>,
     ) -> Result<()> {
-        let ids = self.precheck(checker, edit)?;
+        let ids = self.precheck(checker, edit, indexes)?;
         if ids.is_empty() {
             edit.source_imports = Some(checker.take_region_imports());
             return Ok(());
@@ -809,6 +827,7 @@ impl Templates {
                 }
             }
             let before = checker.errors.len();
+            anchor_bodies(checker, indexes, std::slice::from_ref(&instance.item));
             checker.check_generic_instance(instance);
             Stage::Instance.stamp(&mut checker.errors[before..], None);
             report(0, 0, 1);

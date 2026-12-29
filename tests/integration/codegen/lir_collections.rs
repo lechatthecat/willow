@@ -370,7 +370,7 @@ fn main() {
 }
 "#,
         ),
-        "{a!: 0, b!: 1, c!: 2}\n",
+        "{\"a!\": 0, \"b!\": 1, \"c!\": 2}\n",
     );
 }
 
@@ -427,11 +427,11 @@ fn make() -> Map<String, String> {
     m.insert("b", "beta");
     return m;
 }
-fn grow(m: Map<String, String>) -> Map<String, String> {
+fn grow(m: &mut Map<String, String>) -> Map<String, String> {
     m.insert("c", "gamma");
     return m;
 }
-fn main() { println(grow(make()).to_string()); }
+fn main() { let mut m = make(); println(grow(&mut m).to_string()); }
 "#,
         ),
         "{\"a\": \"alpha\", \"b\": \"beta\", \"c\": \"gamma\"}\n",

@@ -178,15 +178,15 @@ fn one() -> i64 { return 1; }
                 "",
             ),
             (
-                "let writer = || { f = || b.len(); }; let opaque = || { one(); }; invoke(writer); f = || a.len(); opaque(); let _ = spawn run(f);",
+                "let mut writer = || { f = || b.len(); }; let opaque = || { one(); }; invoke(&mut writer); f = || a.len(); opaque(); let _ = spawn run(f);",
                 "",
             ),
             (
-                "let writer = || { f = || b.len(); }; let opaque = || { f = || a.len(); one(); }; invoke(writer); opaque(); let _ = spawn run(f);",
+                "let mut writer = || { f = || b.len(); }; let opaque = || { f = || a.len(); one(); }; invoke(&mut writer); opaque(); let _ = spawn run(f);",
                 "",
             ),
             (
-                "let writer = || { f = || b.len(); }; let opaque = || { one(); f = || a.len(); }; invoke(writer); opaque(); let _ = spawn run(f);",
+                "let mut writer = || { f = || b.len(); }; let opaque = || { one(); f = || a.len(); }; invoke(&mut writer); opaque(); let _ = spawn run(f);",
                 "a",
             ),
             (
@@ -194,16 +194,16 @@ fn one() -> i64 { return 1; }
                 "a",
             ),
             (
-                "let writer = || { f = || b.len(); }; let opaque = || { f = || a.len(); one(); }; let wrapper = || { opaque(); opaque(); }; invoke(writer); wrapper(); let _ = spawn run(f);",
+                "let mut writer = || { f = || b.len(); }; let opaque = || { f = || a.len(); one(); }; let wrapper = || { opaque(); opaque(); }; invoke(&mut writer); wrapper(); let _ = spawn run(f);",
                 "",
             ),
             ("replace(&mut f); let _ = spawn run(f);", ""),
             (
-                "let writer = || { f = || b.len(); }; let callbacks = [writer]; invoke_all(callbacks); let _ = spawn run(f);",
+                "let writer = || { f = || b.len(); }; let mut callbacks = [writer]; invoke_all(&mut callbacks); let _ = spawn run(f);",
                 "",
             ),
             (
-                "let writer = || { f = || b.len(); }; let callbacks = new Callbacks(|| {}); callbacks.callback = writer; invoke_holder(callbacks); let _ = spawn run(f);",
+                "let writer = || { f = || b.len(); }; let mut callbacks = new Callbacks(|| {}); callbacks.callback = writer; invoke_holder(&mut callbacks); let _ = spawn run(f);",
                 "",
             ),
             (
@@ -211,7 +211,7 @@ fn one() -> i64 { return 1; }
                 "b",
             ),
             (
-                "let writer = || { f = || b.len(); }; let save = || { let old = f; invoke(writer); return old; }; let g = save(); let _ = spawn run(g);",
+                "let mut writer = || { f = || b.len(); }; let save = || { let old = f; invoke(&mut writer); return old; }; let g = save(); let _ = spawn run(g);",
                 "a",
             ),
             (
@@ -332,15 +332,15 @@ fn one() -> i64 { return 1; }
                 "b",
             ),
             (
-                "let writer = || { f = || b.len(); }; let wrapper = || { invoke(writer); }; wrapper(); let _ = spawn run(f);",
+                "let mut writer = || { f = || b.len(); }; let wrapper = || { invoke(&mut writer); }; wrapper(); let _ = spawn run(f);",
                 "",
             ),
             (
-                "let writer = || { f = || b.len(); }; if true { defer invoke(writer); } let _ = spawn run(f);",
+                "let mut writer = || { f = || b.len(); }; if true { defer { invoke(&mut writer); } } let _ = spawn run(f);",
                 "",
             ),
             (
-                "let writer = || { f = || b.len(); }; invoke(writer); let _ = spawn run(f);",
+                "let mut writer = || { f = || b.len(); }; invoke(&mut writer); let _ = spawn run(f);",
                 "",
             ),
         ] {
@@ -350,7 +350,7 @@ fn one() -> i64 { return 1; }
 
     fn assert_capture_call_scenario(body: &str, expected: &str) {
         let source = format!(
-            "{DECLS}\nfn reject(value: void) -> bool {{ return false; }}\nfn invoke(f: fn()) {{ f(); }}\nfn replace(f: &mut fn() -> i64) {{ f = one; }}\nfn observe(f: &fn() -> i64) {{ }}\nfn invoke_all(callbacks: Array<fn()>) {{ for callback in callbacks {{ callback(); }} }}\nclass Callbacks {{ pub callback: fn(); }}\nfn invoke_holder(callbacks: Callbacks) {{ let callback = callbacks.callback; callback(); }}\nfn main() {{ let a = [1]; let b = [2]; let mut f = || a.len(); {body} }}"
+            "{DECLS}\nfn run(f: fn() -> i64) -> i64 {{ return f(); }}\nfn reject(value: void) -> bool {{ return false; }}\nfn invoke(f: &mut fn()) {{ f(); }}\nfn replace(f: &mut fn() -> i64) {{ f = one; }}\nfn observe(f: &fn() -> i64) {{ }}\nfn invoke_all(callbacks: &mut Array<fn()>) {{ for callback in callbacks {{ callback(); }} }}\nclass Callbacks {{ pub callback: fn(); }}\nfn invoke_holder(callbacks: &mut Callbacks) {{ let callback = callbacks.callback; callback(); }}\nfn main() {{ let a = [1]; let b = [2]; let mut f = || a.len(); {body} }}"
         );
         let errors = check_source(&source);
         assert!(
@@ -1044,7 +1044,7 @@ fn one() -> i64 { return 1; }
         // cleanup mutates the binding. Transfer that returned value afterward
         // so the original provenance obligation remains observable.
         let source = format!(
-            "{DECLS}\nfn main() {{ let a = [1]; let b = [2]; let mut f = || a.len(); let produce = || {{ defer {{ f = || b.len(); }} return f; }}; let result = produce(); let _ = spawn run(result); }}"
+            "{DECLS}\nfn run(f:fn()->i64)->i64{{f()}}\nfn main() {{ let a = [1]; let b = [2]; let mut f = || a.len(); let produce = || {{ defer {{ f = || b.len(); }} return f; }}; let result = produce(); let _ = spawn run(result); }}"
         );
         let errors = check_source(&source);
         let error = errors

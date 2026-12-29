@@ -2,17 +2,7 @@ use super::*;
 use crate::semantic::type_checker::ModuleAlias;
 
 pub(crate) fn register_prelude(checker: &mut semantic::TypeChecker) -> Result<()> {
-    let tokens = lexer::Lexer::new(prelude::PRELUDE_SOURCE)
-        .tokenize()
-        .map_err(|error| errors::InternalCompilerError::new("prelude lexing", error))?;
-    let (program, errors) = parser::Parser::new(tokens).parse();
-    if !errors.is_empty() {
-        return Err(errors::InternalCompilerError::new(
-            "prelude parsing",
-            format!("{} diagnostic(s)", errors.len()),
-        )
-        .into());
-    }
+    let program = prelude::program();
     // Register only declarations; do not type-check the prelude body.
     use parser::ast::Item;
     for item in &program.items {
@@ -688,6 +678,17 @@ fn expand_templates(
                 None,
             ),
         );
+        if inputs.resident_check {
+            storage.source_arrays = Some(crate::module::artifacts::SourceArrays {
+                programs: graph
+                    .files
+                    .iter()
+                    .map(|module| (module.identity_path().to_string(), module.program.clone()))
+                    .chain(std::iter::once((String::new(), program.clone())))
+                    .collect(),
+                evidence: field_writes.arrays(),
+            });
+        }
         // Only units declaring templates receive instance checks after their
         // own pass. Every other checker is final once its unit is checked: it
         // expands and is released at once, and template owners are checked
@@ -970,6 +971,9 @@ fn prepare_database(
             .register_unit(&mut module.program, module.id);
     }
     artifacts.body_index_mut().finish_revision();
+    for program in std::iter::once(&program).chain(graph.files.iter().map(|m| &m.program)) {
+        artifacts.share_array_methods(program);
+    }
     // Final class bodies acquire their reconciled identities during expansion.
     // Instantiated owners use the syntax of their indexed source body.
     if let Some(old) = reuse.prechecks() {

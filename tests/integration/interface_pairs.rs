@@ -8,7 +8,7 @@ interface Value extends Sync { fn get(self) -> i64; fn copy(self) -> Self; }
 class Number implements Value {
     pub n: i64;
     pub fn get(self) -> i64 { return self.n; }
-    pub fn copy(self) -> Number { return new Number(self.n); }
+    pub fn copy(self) -> Value { return new Number(self.n); }
 }
 "#;
 
@@ -54,7 +54,7 @@ perspective!(
 
 perspective!(
     iface_pair_05_rewiden_second_super,
-    r#"interface Pad { fn pad(self) -> i64; } interface More extends Pad, Value { fn more(self) -> i64; } class Extra implements More { pub fn pad(self) -> i64 { return 1; } pub fn get(self) -> i64 { return 19; } pub fn copy(self) -> Extra { return new Extra(); } pub fn more(self) -> i64 { return 2; } } fn main() { let m: More = new Extra(); let v: Value = m; println(v.get()); }"#,
+    r#"interface Pad { fn pad(self) -> i64; } interface More extends Pad, Value { fn more(self) -> i64; } class Extra implements More { pub fn pad(self) -> i64 { return 1; } pub fn get(self) -> i64 { return 19; } pub fn copy(self) -> Value { return new Extra(); } pub fn more(self) -> i64 { return 2; } } fn main() { let m: More = new Extra(); let v: Value = m; println(v.get()); }"#,
     "19\n"
 );
 
@@ -334,7 +334,7 @@ perspective!(
         pub n: i64;
         pub fn pad(self) -> i64 { return 0; }
         pub fn get(self) -> i64 { return self.n + 100; }
-        pub fn copy(self) -> Other { return new Other(self.n); }
+        pub fn copy(self) -> Value { return new Other(self.n); }
     }
     fn write(v: &mut Value, a: &mut Array<Value>) {
         let old = a.pop(); gc_collect();

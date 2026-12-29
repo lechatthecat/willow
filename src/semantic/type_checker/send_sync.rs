@@ -101,9 +101,11 @@ impl TypeChecker {
         self.marker_cached(ty, Marker::Sync, cache)
     }
 
-    /// A lock may satisfy Sync while retaining a replaceable protected
-    /// slot. Use the same structural walk for containers and classes, with
-    /// a private cache so this stronger property cannot affect Send/Sync.
+    /// True if no write reachable from `ty` depends on the provenance of the
+    /// value. A synchronized handle qualifies when its payload does: its own
+    /// slot is replaceable, but every shared holder may replace it. Use the
+    /// same structural walk for containers and classes, with a private cache
+    /// so this stronger property cannot affect Send/Sync.
     pub(super) fn storage_independent(&self, ty: &Type, cache: &mut StorageCache) -> bool {
         self.marker_cached(ty, Marker::Sync, &mut cache.0)
     }
@@ -644,20 +646,21 @@ impl TypeChecker {
             Type::Closure(_, _) | Type::Reference(_, _) => false,
 
             Type::Generic(name, args) => match Builtin::from_name(name) {
-                // Synchronized handles retain mutable caller-visible state.
-                // Channel payloads transfer ownership on receive, but the
-                // queue and closed state still belong to the shared handle.
-                // Storage provenance is distinct from Send/Sync eligibility.
+                // Every operation on these handles is available through a
+                // read-only parameter, so only a payload can carry storage
+                // whose provenance still matters.
                 Some(
                     Builtin::Channel
-                    | Builtin::Task
-                    | Builtin::JoinHandle
-                    | Builtin::Future
-                    | Builtin::TaskResult
                     | Builtin::Mutex
                     | Builtin::RwLock
                     | Builtin::BlockingCell
                     | Builtin::BlockingRwCell,
+                ) if visiting.storage => args
+                    .iter()
+                    .all(|t| self.marker_holds_with_reason(t, Marker::Sync, visiting, reasons)),
+                // Cancelling a task needs writable provenance.
+                Some(
+                    Builtin::Task | Builtin::JoinHandle | Builtin::Future | Builtin::TaskResult,
                 ) if visiting.storage => false,
                 Some(Builtin::LocalTask) => false,
                 // Immutable: Send iff args Send, Sync iff args Sync (the frozen
@@ -703,14 +706,9 @@ impl TypeChecker {
             },
 
             Type::Named(name) => match Builtin::from_name(name) {
-                // Synchronized atomics and task controls still share writable
-                // storage when their handles are copied.
-                Some(
-                    Builtin::AtomicI64
-                    | Builtin::AtomicBool
-                    | Builtin::CancellationToken
-                    | Builtin::TaskScope,
-                ) if visiting.storage => false,
+                // Atomics are fully usable through a read-only parameter;
+                // cancelling a token or using a scope needs writable provenance.
+                Some(Builtin::CancellationToken | Builtin::TaskScope) if visiting.storage => false,
                 Some(
                     Builtin::AtomicI64
                     | Builtin::AtomicBool
@@ -1318,8 +1316,9 @@ mod tests {
     }
 
     // Resolved readers must satisfy the array contract even on task calls.
-    // Exercise the independent provenance diagnostic with an open callable
-    // and check that it leaves every task diagnostic intact.
+    // A symbolic callback is checked when supplied with a concrete target.
+    // A direct write still reports its independent capability violation without
+    // changing any task diagnostic in the preceding source.
     fn check_capture_access(source: &str, contrast: bool) -> TypeChecker {
         let check = |source: &str| {
             let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
@@ -1339,15 +1338,23 @@ mod tests {
             let open = format!(
                 "{source} fn open(value: Array<i64>, f: fn(Array<i64>) -> void) {{ f(value); }}"
             );
-            let mut other = check(&open);
-            let readonly: Vec<_> = other.errors.iter().filter(|d| d.undetermined).collect();
-            assert_eq!(readonly.len(), 1, "{open}: {:?}", other.errors);
-            let d = readonly[0];
-            assert_eq!(d.code, ErrorCode::E2408);
-            assert!(d.message.contains("read-only array"));
-            let span = d.primary_span().unwrap();
-            assert_eq!(span.start, open.rfind("f(value)").unwrap());
-            other.errors.retain(|d| !d.undetermined);
+            assert_eq!(check(&open).errors, resolved.errors);
+            let write = format!("{source} fn write(value: Array<i64>) {{ value.push(1); }}");
+            let mut other = check(&write);
+            let readonly: Vec<_> = other
+                .errors
+                .iter()
+                .filter(|d| {
+                    d.primary_span()
+                        .is_some_and(|span| span.start >= source.len())
+                })
+                .collect();
+            assert_eq!(readonly.len(), 1, "{write}: {:?}", other.errors);
+            assert_eq!(readonly[0].code, ErrorCode::E0301);
+            other.errors.retain(|d| {
+                d.primary_span()
+                    .is_none_or(|span| span.start < source.len())
+            });
             assert_eq!(other.errors, resolved.errors);
         }
         resolved
@@ -1373,7 +1380,9 @@ mod tests {
             ] {
                 for wait in ["direct", "parenthesized", "later", "bare"] {
                     // A named handle proves the read-only array loan ends here.
-                    let code = if ty == "Array<i64>" && wait == "later" {
+                    let code = if matches!(ty, "Array<i64>" | "Map<i64, i64>" | "Sheet")
+                        && wait == "later"
+                    {
                         None
                     } else {
                         code

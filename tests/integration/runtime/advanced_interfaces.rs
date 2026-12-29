@@ -359,7 +359,7 @@ fn iface_adv_14_generic_default_substitution() {
 #[test]
 fn iface_adv_15_self_on_generic_interface_receiver() {
     let (out, ok) = compile_and_run(
-        "interface Box<T> {\n    fn get(self) -> T;\n    fn copy(self) -> Self;\n}\nclass IntBox implements Box<i64> {\n    value: i64;\n    pub init(self, value: i64) { self.value = value; }\n    pub fn get(self) -> i64 { return self.value; }\n    pub fn copy(self) -> IntBox { return new IntBox(self.value); }\n}\nfn main() {\n    let b: Box<i64> = new IntBox(5);\n    let c: Box<i64> = b.copy();\n    println(c.get());\n}\n",
+        "interface Box<T> {\n    fn get(self) -> T;\n    fn copy(self) -> Self;\n}\nclass IntBox implements Box<i64> {\n    value: i64;\n    pub init(self, value: i64) { self.value = value; }\n    pub fn get(self) -> i64 { return self.value; }\n    pub fn copy(self) -> Box<i64> { return new IntBox(self.value); }\n}\nfn main() {\n    let b: Box<i64> = new IntBox(5);\n    let c: Box<i64> = b.copy();\n    println(c.get());\n}\n",
     );
     assert!(ok, "Self on generic interface receiver failed: {out}");
     assert_eq!(out, "5\n");

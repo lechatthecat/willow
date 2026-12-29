@@ -139,6 +139,8 @@ struct Graph {
     escaped: Vec<bool>,
     unconditional_escaped: Vec<bool>,
     origins: Vec<usize>,
+    /// Earliest creation point in each alias component.
+    created: Vec<usize>,
     loan_unsupported: Vec<bool>,
     loan_payload: Vec<bool>,
     loan_borrowed: Vec<bool>,
@@ -561,6 +563,7 @@ impl Graph {
         self.escaped.push(false);
         self.unconditional_escaped.push(false);
         self.origins.push(self.loop_id);
+        self.created.push(self.ticks);
         self.loan_unsupported.push(false);
         self.loan_payload.push(false);
         self.loan_borrowed.push(false);
@@ -596,6 +599,7 @@ impl Graph {
             (ScopeIdentity::Local(a), ScopeIdentity::Local(b)) if a == b => ScopeIdentity::Local(a),
             _ => ScopeIdentity::Ambiguous,
         };
+        self.created[a] = self.created[a].min(self.created[b]);
         self.borrowed[a] |= self.borrowed[b];
         self.unshareable_borrow[a] |= self.unshareable_borrow[b];
         self.reference_unknown[a] |= self.reference_unknown[b];
@@ -1614,6 +1618,21 @@ impl TypeChecker {
             if send {
                 state.graph.transfer(&arg.expr);
             } else {
+                // A known container store does not escape two fresh locals,
+                // but a receiver predating the lock lets a protected payload
+                // survive that lock. Record the insertion before joining them.
+                if stored_argument == Some(index)
+                    && let Some(&receiver) = state.graph.values.get(&call.object.id())
+                    && let Some(&value) = state.graph.values.get(&arg.expr.id())
+                {
+                    let receiver = state.graph.root(receiver);
+                    let value = state.graph.root(value);
+                    if state.graph.locks[value]
+                        .is_some_and(|(start, _)| state.graph.created[receiver] < start)
+                    {
+                        state.graph.escape(&arg.expr);
+                    }
+                }
                 state.graph.alias(result, &arg.expr);
                 // A resolved storage operation retains this argument only in
                 // its receiver. Joining their components propagates escapes

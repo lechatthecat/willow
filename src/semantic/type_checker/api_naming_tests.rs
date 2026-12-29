@@ -212,11 +212,14 @@ fn interface_receiver_with_new_name_gets_rename_diagnostic() {
 }
 
 #[test]
-fn receivers_without_to_string_get_no_rename_hint() {
-    for (param, receiver) in [("o: Option<i64>", "o"), ("r: Result<i64, String>", "r")] {
+fn display_containers_get_the_to_string_rename_hint() {
+    for (param, receiver, renamed) in [
+        ("o: Option<i64>", "o", 1),
+        ("r: Result<i64, String>", "r", 0),
+    ] {
         let diagnostics = check_body(param, &format!("{receiver}.toString();"));
         assert!(!diagnostics.is_empty(), "{receiver}");
-        assert_eq!(rename_diagnostics(&diagnostics), 0, "{diagnostics:?}");
+        assert_eq!(rename_diagnostics(&diagnostics), renamed, "{diagnostics:?}");
     }
 }
 

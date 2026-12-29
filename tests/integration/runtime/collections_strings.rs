@@ -73,26 +73,36 @@ fn test_map_float_nan_faults_propagate_and_recover() {
         ),
     ];
     for (index, (ty, _, operation)) in operations.iter().enumerate() {
+        let access = if operation.contains(".insert(") || operation.contains(".remove(") {
+            "&mut "
+        } else {
+            ""
+        };
         source.push_str(&format!(
-            "fn probe{index}(keys: {ty}, nan: f64) {{ {operation}; println(999); }}\n"
+            "fn probe{index}(keys: {access}{ty}, nan: f64) {{ {operation}; println(999); }}\n"
         ));
     }
     source.push_str(
         r#"
 fn main() {
-    let keys: Map<f64, i64> = Map::new();
+    let mut keys: Map<f64, i64> = Map::new();
     keys.insert(-0.0, 20);
-    let strings: Map<f64, String> = Map::new();
+    let mut strings: Map<f64, String> = Map::new();
     strings.insert(-0.0, "alive");
     let nan = 0.0 / 0.0;
 "#,
     );
-    for (index, (_, receiver, _)) in operations.iter().enumerate() {
+    for (index, (_, receiver, operation)) in operations.iter().enumerate() {
+        let access = if operation.contains(".insert(") || operation.contains(".remove(") {
+            "&mut "
+        } else {
+            ""
+        };
         source.push_str(&format!(
             r#"
     if true {{
         defer match recover() {{ Some(info) => println(info.message), None => {{}} }}
-        probe{index}({receiver}, nan);
+        probe{index}({access}{receiver}, nan);
         println(888);
     }}
 "#
@@ -131,7 +141,7 @@ fn test_map_float_nan_without_recover_fails() {
         r#"
 import std::collections::Map;
 fn main() {
-    let keys: Map<f64, i64> = Map::new();
+    let mut keys: Map<f64, i64> = Map::new();
     keys.contains(0.0 / 0.0);
     println("unreachable");
 }
@@ -192,21 +202,21 @@ fn main() {
 fn string_concat_snapshots_live_through_repeated_alias_writes_and_gc() {
     let source = r#"
 class Cell { pub text: String; pub count: i64; }
-fn change(c: Cell, tag:String) -> String {
+fn change(c: &mut Cell, tag:String) -> String {
     println(c.text);
     c.text = tag + "!";
     c.count += 1;
     gc_collect();
     return tag;
 }
-fn render(x:&String, i:&i64, c:Cell) -> String {
-    return x + ":" + i.to_string() + change(c,"a") +
-           x + ":" + i.to_string() + change(c,"b") +
-           x + ":" + i.to_string() + change(c,"c");
+fn render(x:&String, i:&i64, c:&mut Cell) -> String {
+    return x + ":" + i.to_string() + change(&mut c,"a") +
+           x + ":" + i.to_string() + change(&mut c,"b") +
+           x + ":" + i.to_string() + change(&mut c,"c");
 }
 fn main() {
-    let c = new Cell("start" + "!", 1);
-    println(render(&c.text, &c.count, c));
+    let mut c = new Cell("start" + "!", 1);
+    println(render(&c.text, &c.count, &mut c));
     println(c.text);
     println(c.count);
 }
@@ -244,18 +254,18 @@ fn string_concat_reads_a_borrowed_parameter_before_its_heap_alias_changes() {
     let source = r#"
 class Cell { pub text: String; }
 fn change(x: &mut String) -> String { x = "new"; return "!"; }
-fn replace(c: Cell) -> String { c.text = "new"; return "!"; }
-fn through_reference(x: &String, c: Cell) -> String {
+fn replace(c: &mut Cell) -> String { c.text = "new"; return "!"; }
+fn through_reference(x: &String, c: &mut Cell) -> String {
     return x + ":" + change(&mut c.text);
 }
-fn through_object(x: &String, c: Cell) -> String {
-    return x + ":" + replace(c);
+fn through_object(x: &String, c: &mut Cell) -> String {
+    return x + ":" + replace(&mut c);
 }
 fn main() {
-    let c = new Cell("old");
-    println(through_reference(&c.text, c));
+    let mut c = new Cell("old");
+    println(through_reference(&c.text, &mut c));
     c.text = "old";
-    println(through_object(&c.text, c));
+    println(through_object(&c.text, &mut c));
 }
 "#;
     let (out, ok) = compile_and_run(source);

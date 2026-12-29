@@ -84,7 +84,7 @@ mod tests {
             ),
             (
                 "external write",
-                "class C {pub x:i64;} @pure fn f(c:C) { c.x=1; }",
+                "class C {pub x:i64;} @pure fn f(c:&mut C) { c.x=1; }",
                 false,
             ),
         ] {
@@ -164,7 +164,7 @@ mod tests {
             ),
             (
                 "field write",
-                "class C { pub x:i64; } @pure fn f(c:C) { c.x=2; }",
+                "class C { pub x:i64; } @pure fn f(c:&mut C) { c.x=2; }",
                 true,
             ),
             (
@@ -190,7 +190,7 @@ mod tests {
             ),
             (
                 "no wait write",
-                "class C { pub x:i64; } @effects(no_wait) fn g(c:C) { c.x=2; } @pure fn f(c:C) { g(c); }",
+                "class C { pub x:i64; } @effects(no_wait) fn g(c:&mut C) { c.x=2; } @pure fn f(c:&mut C) { g(&mut c); }",
                 true,
             ),
             ("defer", "@pure fn f() { defer { println(1); } }", true),
@@ -349,7 +349,7 @@ mod tests {
             ),
             (
                 "shared field",
-                "class Value {pub x:i64;} fn change(v:Value){v.x=2;} @effects(pure) fn f(v:Value)->i64{return v.x;}",
+                "class Value {pub x:i64;} fn change(v:&mut Value){v.x=2;} @effects(pure) fn f(v:Value)->i64{return v.x;}",
                 true,
             ),
         ] {
@@ -394,7 +394,7 @@ mod tests {
             ),
             (
                 "foreign mutation",
-                "class C {pub x:i64;} fn change(c:C){c.x=3;} @pure fn f(c:C)->i64{return c.x;}",
+                "class C {pub x:i64;} fn change(c:&mut C){c.x=3;} @pure fn f(c:C)->i64{return c.x;}",
                 true,
             ),
             (
@@ -404,7 +404,7 @@ mod tests {
             ),
             (
                 "mutable frozen element",
-                "class C {pub x:i64;} fn change(c:C){c.x=3;} @pure fn f(a:FrozenArray<C>)->i64{return a[0].x;}",
+                "class C {pub x:i64;} fn change(c:&mut C){c.x=3;} @pure fn f(a:FrozenArray<C>)->i64{return a[0].x;}",
                 true,
             ),
             (

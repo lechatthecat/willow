@@ -106,7 +106,7 @@ fn main() { println(new Point(2, 3).sum() + Point::origin()); }";
 fn lir_method_02_instance_method_reads_and_writes_self() {
     let src = "class Cell {
     pub v: i64;
-    pub fn bump(self) { self.v = self.v + 1; }
+    pub fn bump(&mut self) { self.v = self.v + 1; }
     pub fn get(self) -> i64 { return self.v; }
 }
 

@@ -107,7 +107,7 @@ const GUARDS_OUT: &str = "zero\nsmall-neg\nneg\ntriple\neven\nodd\n12\n999\n9\n1
 
 const IF_WHILE_LET: &str = r#"enum Token { Num(i64), Word(String), End }
 class Queue { pub i: i64; pub n: i64; }
-fn next(q: Queue) -> Option<i64> {
+fn next(q: &mut Queue) -> Option<i64> {
     if q.i < q.n { q.i = q.i + 1; return Some(q.i); }
     return None;
 }
@@ -116,9 +116,9 @@ fn first_word(t: Token) -> String {
     return "-";
 }
 fn sum_until(limit: i64) -> i64 {
-    let q = new Queue(0, 100);
+    let mut q = new Queue(0, 100);
     let mut s = 0;
-    while let Some(v) = next(q) {
+    while let Some(v) = next(&mut q) {
         if v % 2 == 0 { continue; }
         if v > limit { break; }
         s = s + v;
@@ -126,8 +126,8 @@ fn sum_until(limit: i64) -> i64 {
     return s;
 }
 fn find(target: i64) -> i64 {
-    let q = new Queue(0, 10);
-    while let Some(v) = next(q) {
+    let mut q = new Queue(0, 10);
+    while let Some(v) = next(&mut q) {
         if v == target { return v * 10; }
     }
     return -1;
@@ -162,9 +162,9 @@ fn main() {
     println(find(40));
     println(new Holder(Some(7)).v);
     println(new Holder(None).v);
-    let q = new Queue(0, 3);
+    let mut q = new Queue(0, 3);
     let mut calls = 0;
-    while let Some(v) = next(q) { calls = calls + v; }
+    while let Some(v) = next(&mut q) { calls = calls + v; }
     println(calls);
     println(q.i);
 }
@@ -184,7 +184,7 @@ fn label(n: Note) -> String {
         Note::Num(k) => "nonpos",
     };
 }
-fn bump(b: Boxed) -> i64 {
+fn bump(b: &mut Boxed) -> i64 {
     if let Boxed::One(n) = b {
         churn();
         n.v = n.v + 1;
@@ -230,8 +230,10 @@ fn main() {
     println(label(Note::Text("ab")));
     println(label(Note::Num(1)));
     println(label(Note::Num(0)));
-    println(bump(Boxed::One(new Node(4))));
-    println(bump(Boxed::Empty));
+    let mut boxed = Boxed::One(new Node(4));
+    println(bump(&mut boxed));
+    let mut empty = Boxed::Empty;
+    println(bump(&mut empty));
     println(pick(Some(10)));
     println(pick(Some(3)));
     println(pick(None));

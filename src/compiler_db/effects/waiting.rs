@@ -50,37 +50,12 @@ impl WaitJudgments {
                 return false;
             }
             if let Some((location, owner)) = self.waiting.get(&span) {
-                for label in &mut diagnostic.labels {
-                    if label.kind == crate::diagnostics::label::LabelKind::Primary {
-                        label.message = format!(
-                            "the argument-selected path through `{owner}` may suspend or block"
-                        );
-                    }
-                }
-                if let Some(location) = location {
-                    diagnostic.labels.retain(|label| {
-                        label.kind == crate::diagnostics::label::LabelKind::Primary
-                    });
-                    diagnostic.labels.push(Label::secondary(
-                        *location,
-                        "the argument-selected path may wait here",
-                    ));
-                }
-                diagnostic.production.origin = crate::diagnostics::checking::Origin::ArgumentWait;
-                let note = format!("argument-selected waiting path reaches `{owner}`");
-                diagnostic.notes.retain(|note| {
-                    !(note.starts_with("certainty:")
-                        || note.starts_with("argument-selected waiting path reaches")
-                        || note.starts_with("passing ")
-                            && note.ends_with("selects a non-waiting path"))
-                });
-                diagnostic.notes.push("certainty: unknown".into());
-                diagnostic.notes.push(note);
-                if let Some(advice) = self.advice.get(&span)
-                    && !diagnostic.notes.contains(advice)
-                {
-                    diagnostic.notes.push(advice.clone());
-                }
+                describe_argument_wait(
+                    diagnostic,
+                    owner,
+                    *location,
+                    self.advice.get(&span).map(String::as_str),
+                );
             }
             true
         });
@@ -109,32 +84,90 @@ impl WaitJudgments {
             .collect();
         missing.sort_by_key(|(span, _)| (span.file_id, span.start, span.end));
         for (span, (location, owner)) in missing {
-            let mut diagnostic = Diagnostic::new(
-                Severity::Error,
-                ErrorCode::E2604,
-                "cannot call a waiting helper while holding a Willow lock",
-            )
-            .with_label(Label::primary(
+            let mut diagnostic = argument_wait(
                 span,
-                format!("the argument-selected path through `{owner}` may suspend or block"),
-            ));
-            if let Some(location) = location {
-                diagnostic.labels.push(Label::secondary(
-                    *location,
-                    "the argument-selected path may wait here",
-                ));
-            }
-            diagnostic.production.origin = crate::diagnostics::checking::Origin::ArgumentWait;
-            if let Some(advice) = self.advice.get(&span) {
-                diagnostic.notes.push(advice.clone());
-            }
+                owner,
+                *location,
+                self.advice.get(&span).map(String::as_str),
+            );
             crate::diagnostics::checking::Stage::Wait
                 .stamp(std::slice::from_mut(&mut diagnostic), None);
             diagnostics.push(diagnostic);
         }
-        self.refresh(&mut diagnostics);
         diagnostics
     }
+}
+
+/// The report of a waiting path selected by the arguments of a lock-held
+/// call. An aborted template pass never reaches the judgments of the whole
+/// program, so the unit's own pass must already use the final wording.
+pub(crate) fn argument_wait(
+    span: Span,
+    owner: &str,
+    location: Option<Span>,
+    advice: Option<&str>,
+) -> Diagnostic {
+    let mut diagnostic = Diagnostic::new(
+        Severity::Error,
+        ErrorCode::E2604,
+        "cannot call a waiting helper while holding a Willow lock",
+    )
+    .with_label(Label::primary(span, ""));
+    describe_argument_wait(&mut diagnostic, owner, location, advice);
+    diagnostic
+}
+
+/// Replaces the coarse witness of a lock-held call, which can describe a
+/// branch excluded by the actual arguments, with the selected one.
+pub(crate) fn describe_argument_wait(
+    diagnostic: &mut Diagnostic,
+    owner: &str,
+    location: Option<Span>,
+    advice: Option<&str>,
+) {
+    use crate::diagnostics::label::LabelKind;
+    let confirms_typed_witness = location.is_some_and(|location| {
+        diagnostic
+            .labels
+            .iter()
+            .any(|label| label.kind != LabelKind::Primary && label.span == location)
+    });
+    for label in &mut diagnostic.labels {
+        if label.kind == LabelKind::Primary && (!confirms_typed_witness || label.message.is_empty())
+        {
+            label.message =
+                format!("the argument-selected path through `{owner}` may suspend or block");
+        }
+    }
+    if let Some(location) = location {
+        // A selected path can confirm the original typed operation. Preserve
+        // its description only at that exact witness; a different branch's
+        // coarse cause must not survive argument-sensitive selection.
+        let selected = diagnostic
+            .labels
+            .iter()
+            .find(|label| label.kind != LabelKind::Primary && label.span == location)
+            .cloned();
+        diagnostic
+            .labels
+            .retain(|label| label.kind == LabelKind::Primary);
+        diagnostic.labels.push(selected.unwrap_or_else(|| {
+            Label::secondary(location, "the argument-selected path may wait here")
+        }));
+    }
+    // The labels above replace the coarse cause, and every revision selects
+    // its own path, so no producer has to reconstruct this one.
+    diagnostic.production.origin = crate::diagnostics::checking::Origin::default();
+    diagnostic.notes.retain(|note| {
+        !(note.starts_with("certainty:")
+            || note.starts_with("argument-selected waiting path reaches")
+            || note.starts_with("passing ") && note.ends_with("selects a non-waiting path"))
+    });
+    diagnostic.notes.push("certainty: unknown".into());
+    diagnostic
+        .notes
+        .push(format!("argument-selected waiting path reaches `{owner}`"));
+    diagnostic.notes.extend(advice.map(str::to_string));
 }
 
 pub(crate) fn qualified(unit: UnitId, owner: FunctionId) -> FunctionId {
@@ -180,14 +213,17 @@ impl EffectQueries {
                         ),
                     );
                 }
-                let witness = (
-                    location,
-                    program
-                        .names
-                        .get(&owner)
-                        .cloned()
-                        .unwrap_or_else(|| "unresolved callable".into()),
-                );
+                let mut description = program
+                    .names
+                    .get(&owner)
+                    .cloned()
+                    .unwrap_or_else(|| "unresolved callable".into());
+                if let Some(operation) =
+                    evaluator.waiting_operation_at(site.owner, Vec::new(), site.node)
+                {
+                    description.push_str(&format!(" ({operation})"));
+                }
+                let witness = (location, description);
                 judgments
                     .waiting
                     .entry(site.span)

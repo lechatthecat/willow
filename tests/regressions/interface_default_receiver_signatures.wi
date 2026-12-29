@@ -5,12 +5,13 @@ import interface_default_receiver_signatures_support::sizing;
 
 class Box implements sizing::Sized {
     pub side: i64;
-    pub fn grown(self) -> Box { return new Box(self.side + 1); }
+    pub fn wider(self) -> Box { return new Box(self.side + 1); }
+    pub fn grown(self) -> sizing::Sized { return self.wider(); }
     pub fn size(self) -> i64 { return self.side * self.side; }
 }
 
 class Sheet implements sizing::Sized {
-    pub fn grown(self) -> Sheet { return self; }
+    pub fn grown(self) -> sizing::Sized { return self; }
     pub fn size(self) -> i64 { return 1; }
 }
 

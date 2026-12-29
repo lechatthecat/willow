@@ -722,7 +722,7 @@ fn array_method_effects_receiver_alias_reads_and_writes() {
     }
 }
 #[test]
-fn array_method_effects_receiver_alias_shadow_and_rebind_fail_closed() {
+fn array_method_effects_receiver_alias_shadow_and_rebind_keep_read_contracts() {
     for body in [
         "let mut g=self;g=other;return g.cost();",
         "let mut g=self;while false{g.cost();g=other;}return 1;",
@@ -730,7 +730,14 @@ fn array_method_effects_receiver_alias_shadow_and_rebind_fail_closed() {
         let source = format!(
             "class G{{pub c:i64;pub fn cost(self)->i64{{return self.c;}}pub fn indirect(self,other:G)->i64{{{body}}}}}fn read(a:Array<G>,g:G)->i64{{return a[0].indirect(g);}}fn main(){{let g=new G(1);g.c=2;}}"
         );
-        assert!(!errors(&source).is_empty(), "{source}");
+        assert!(errors(&source).is_empty(), "{source}");
+        let writer = source
+            .replace("return self.c;", "self.c=7;return self.c;")
+            .replace("fn cost(self)", "fn cost(&mut self)");
+        assert!(
+            errors(&writer).iter().any(|d| d.code == ErrorCode::E0301),
+            "{writer}"
+        );
     }
 }
 
@@ -938,7 +945,7 @@ fn array_aggregate_read_summaries() {
 
 #[test]
 fn array_aggregate_store_diagnostic_is_local() {
-    let source = "class Hold { pub seats:Array<i64>; } class Engine { pub holds:Array<Hold>; pub ids:Array<i64>; pub fn tick(self) {} pub fn hold(&mut self,seats:Array<i64>) { self.tick(); self.holds.push(new Hold(seats)); self.ids.push(1); } }";
+    let source = "class Hold { pub seats:Array<i64>; } class Engine { pub holds:Array<Hold>; pub ids:Array<i64>; pub fn tick(self) {} pub fn hold(&mut self,seats:&Array<i64>) { self.tick(); self.holds.push(new Hold(seats)); self.ids.push(1); } }";
     let found = errors(source);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].message.contains("writable storage"), "{found:?}");
@@ -1195,7 +1202,7 @@ fn array_aggregate_external_alias_graph_scales() {
 fn array_aggregate_index_stores_and_fresh_construction() {
     for value in ["xs", "xs.slice(0,xs.len())"] {
         let source = format!(
-            "class Engine{{pub rows:Array<Array<i64>>;pub ids:Array<i64>;pub fn tick(self){{}}pub fn add(&mut self,xs:Array<i64>){{self.tick();self.rows[0]={value};self.ids.push(1);}}}}"
+            "class Engine{{pub rows:Array<Array<i64>>;pub ids:Array<i64>;pub fn tick(self){{}}pub fn add(&mut self,xs:&Array<i64>){{self.tick();self.rows[0]={value};self.ids.push(1);}}}}"
         );
         let found = errors(&source);
         assert_eq!(found.len(), usize::from(value == "xs"), "{found:?}");
@@ -2384,12 +2391,37 @@ fn array_argument_access_frozen_wrappers_keep_reachable_mutable_rows() {
 }
 
 fn check_capabilities(source: &str, code: Option<ErrorCode>) {
+    check_capability_errors(source, code.as_slice());
+}
+
+fn check_capability_errors(source: &str, codes: &[ErrorCode]) {
     let ds = errors(source);
     assert_eq!(
         ds.iter().map(|d| d.code).collect::<Vec<_>>(),
-        code.into_iter().collect::<Vec<_>>(),
+        codes,
         "{source}: {ds:?}"
     );
+}
+
+// Publication is itself the rejected operation. A later write through the
+// published alias can also be diagnosed when its precise storage is known;
+// opaque constructor results need not invent that additional alias witness.
+fn check_publication(source: &str, rejected: bool) {
+    let ds = errors(source);
+    if rejected {
+        assert_eq!(
+            ds.iter().filter(|d| d.code == ErrorCode::E2408).count(),
+            1,
+            "{source}: {ds:?}"
+        );
+        assert!(
+            ds.iter()
+                .all(|d| matches!(d.code, ErrorCode::E0301 | ErrorCode::E2408)),
+            "{source}: {ds:?}"
+        );
+    } else {
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
 }
 
 #[test]
@@ -2497,7 +2529,7 @@ fn projected_builtin_reads_and_writes() {
     ] {
         check_capabilities(
             &format!(
-                "import std::collections::Map;fn id(x:Map<i64,i64>)->Map<i64,i64>{{x}}fn test(a:Array<Map<i64,i64>>){{{body}}}"
+                "import std::collections::Map;fn id(x:Map<i64,i64>)->Map<i64,i64>{{x}}fn test(a:&Array<Map<i64,i64>>){{{body}}}"
             ),
             None,
         );
@@ -2505,29 +2537,29 @@ fn projected_builtin_reads_and_writes() {
     for op in ["keys", "values"] {
         check_capabilities(
             &format!(
-                "import std::collections::Map;fn copy(a:Array<i64>)->Array<i64>{{let m=Map<i64,i64>::new();m.insert(0,a[0]);return m.{op}();}}fn test(a:Array<i64>){{copy(a)[0]=2;}}"
+                "import std::collections::Map;fn copy(a:&Array<i64>)->Array<i64>{{let m=Map<i64,i64>::new();m.insert(0,a[0]);return m.{op}();}}fn test(a:&Array<i64>){{copy(&a)[0]=2;}}"
             ),
             None,
         );
     }
     check_capabilities(
-        "import std::collections::Map;fn copy(a:Array<i64>)->Array<Array<i64>>{let m=Map<i64,Array<i64>>::new();m.insert(0,a);return m.values();}fn test(a:Array<i64>){copy(a)[0][0]=2;}",
+        "import std::collections::Map;fn copy(a:&Array<i64>)->Array<Array<i64>>{let m=Map<i64,Array<i64>>::new();m.insert(0,a);return m.values();}fn test(a:&Array<i64>){copy(&a)[0][0]=2;}",
         Some(ErrorCode::E0301),
     );
     check_capabilities(
-        r#"fn copy(a:Array<String>)->Array<Array<String>>{[[a.join("")]]}fn test(a:Array<String>){copy(a)[0][0]="x";}"#,
+        r#"fn copy(a:&Array<String>)->Array<Array<String>>{[[a.join("")]]}fn test(a:&Array<String>){copy(&a)[0][0]="x";}"#,
         None,
     );
     check_capabilities(
-        "fn copy(a:Array<i64>)->Array<Array<i64>>{let z=a.freeze();return [[z[0]]];}fn test(a:Array<i64>){copy(a)[0][0]=2;}",
+        "fn copy(a:&Array<i64>)->Array<Array<i64>>{let z=a.freeze();return [[z[0]]];}fn test(a:&Array<i64>){copy(&a)[0][0]=2;}",
         None,
     );
     check_capabilities(
-        "import std::collections::Map;fn test(a:Array<Map<i64,i64>>){a[0].insert(0,2);}",
+        "import std::collections::Map;fn test(a:&Array<Map<i64,i64>>){a[0].insert(0,2);}",
         Some(ErrorCode::E0301),
     );
     check_capabilities(
-        "import std::collections::Map;fn test(a:Array<i64>,m:&mut Map<i64,Array<i64>>){m.insert(0,a);}",
+        "import std::collections::Map;fn test(a:&Array<i64>,m:&mut Map<i64,Array<i64>>){m.insert(0,a);}",
         Some(ErrorCode::E2408),
     );
 }
@@ -3337,11 +3369,11 @@ fn allocation_contract_opaque_and_initialized() {
 #[test]
 fn allocation_contract_external() {
     for template in [
-        "class Global{pub static mut rows:Array<Array<i64>>=[[1]];}fn get()->Array<Array<i64>>{Global::rows}fn test(a:Array<i64>){get()[0]=ROW;Global::rows[0][0]=42;}",
-        "class Global{pub static mut m:Map<i64,Array<i64>>=Map<i64,Array<i64>>::new();}fn get()->Map<i64,Array<i64>>{Global::m}fn test(a:Array<i64>){get().insert(1,ROW);Global::m.get(1).unwrap()[0]=42;}",
+        "class Global{pub static mut rows:Array<Array<i64>>=[[1]];}fn get()->Array<Array<i64>>{Global::rows}fn test(a:&Array<i64>){get()[0]=ROW;Global::rows[0][0]=42;}",
+        "class Global{pub static mut m:Map<i64,Array<i64>>=Map<i64,Array<i64>>::new();}fn get()->Map<i64,Array<i64>>{Global::m}fn test(a:&Array<i64>){get().insert(1,ROW);Global::m.get(1).unwrap()[0]=42;}",
     ] {
-        for (row, code) in [("[a[0]]", None), ("a", Some(ErrorCode::E2408))] {
-            check_capabilities(
+        for (row, code) in [("[a[0]]", false), ("a", true)] {
+            check_publication(
                 &format!(
                     "import std::collections::Map;{}",
                     template.replace("ROW", row)
@@ -3350,8 +3382,11 @@ fn allocation_contract_external() {
             );
         }
     }
-    for (receiver, code) in [("new Item(1)", None), ("a[0]", Some(ErrorCode::E0301))] {
-        check_capabilities(
+    for (receiver, code) in [
+        ("new Item(1)", &[][..]),
+        ("a[0]", &[ErrorCode::E0301, ErrorCode::E0301][..]),
+    ] {
+        check_capability_errors(
             &format!(
                 "import std::collections::Map;class Item{{pub n:i64;pub fn escape(&mut self,m:&mut Map<i64,Item>){{m.insert(1,self);}}}}fn test(a:Array<Item>,m:&mut Map<i64,Item>){{{receiver}.escape(&mut m);m.get(1).unwrap().n=42;}}"
             ),
@@ -3523,10 +3558,10 @@ fn allocation_contract_caller_counts() {
 
 #[test]
 fn constructor_and_closure_static_roots() {
-    for (source, code) in [("Global::rows", Some(ErrorCode::E2408)), ("[[1]]", None)] {
-        check_capabilities(
+    for (source, code) in [("Global::rows", true), ("[[1]]", false)] {
+        check_publication(
             &format!(
-                "class Global{{pub static mut rows:Array<Array<i64>>=[[0]];}}class W{{pub x:Array<Array<i64>>;pub fn set(&mut self){{self.x={source};}}}}fn test(a:Array<i64>){{let w=new W([[0]]);let alias=w;alias.set();w.x[0]=a;Global::rows[0][0]=42;}}"
+                "class Global{{pub static mut rows:Array<Array<i64>>=[[0]];}}class W{{pub x:Array<Array<i64>>;pub fn set(&mut self){{self.x={source};}}}}fn test(a:&Array<i64>){{let w=new W([[0]]);let alias=w;alias.set();w.x[0]=a;Global::rows[0][0]=42;}}"
             ),
             code,
         );
@@ -3541,23 +3576,20 @@ fn constructor_and_closure_static_roots() {
         "fn opaque()->Array<Array<i64>>{let f=||{return Global::rows;};f()}fn get()->Array<Array<i64>>{opaque()}",
         "fn cp()->Array<Array<Array<i64>>>{let f=||Global::rows;return [f()];}fn get()->Array<Array<i64>>{cp()[0]}",
     ] {
-        for (src, code) in [("Global::rows", Some(ErrorCode::E2408)), ("[[0]]", None)] {
-            check_capabilities(
+        for (src, code) in [("Global::rows", true), ("[[0]]", false)] {
+            check_publication(
                 &format!(
-                    "class Global{{pub static mut rows:Array<Array<i64>>=[[1]];}}{}fn test(a:Array<i64>){{get()[0]=a;Global::rows[0][0]=42;}}",
+                    "class Global{{pub static mut rows:Array<Array<i64>>=[[1]];}}{}fn test(a:&Array<i64>){{get()[0]=a;Global::rows[0][0]=42;}}",
                     helper.replace("Global::rows", src)
                 ),
                 code,
             );
         }
     }
-    for (src, code) in [
-        ("Global::m", Some(ErrorCode::E2408)),
-        ("Map<i64,Array<i64>>::new()", None),
-    ] {
-        check_capabilities(
+    for (src, code) in [("Global::m", true), ("Map<i64,Array<i64>>::new()", false)] {
+        check_publication(
             &format!(
-                "import std::collections::Map;class Global{{pub static mut m:Map<i64,Array<i64>>=Map<i64,Array<i64>>::new();}}class W{{pub x:Map<i64,Array<i64>>;pub init(self){{self.x={src};}}}}fn test(a:Array<i64>){{let w=new W();w.x.insert(1,a);Global::m.get(1).unwrap()[0]=42;}}"
+                "import std::collections::Map;class Global{{pub static mut m:Map<i64,Array<i64>>=Map<i64,Array<i64>>::new();}}class W{{pub x:Map<i64,Array<i64>>;pub init(self){{self.x={src};}}}}fn test(a:&Array<i64>){{let w=new W();w.x.insert(1,a);Global::m.get(1).unwrap()[0]=42;}}"
             ),
             code,
         );
@@ -3584,11 +3616,7 @@ fn constructor_and_closure_shared_children() {
     ] {
         check_capabilities(&template.replace("ROW", "[a[0]]"), None);
         let ds = errors(&template.replace("ROW", "a"));
-        let expected = if template.contains("Global") {
-            vec![ErrorCode::E2408]
-        } else {
-            vec![ErrorCode::E0301]
-        };
+        let expected = vec![ErrorCode::E0301];
         assert_eq!(
             ds.iter().map(|d| d.code).collect::<Vec<_>>(),
             expected,
@@ -3635,7 +3663,7 @@ fn projected_callee_effects_and_witnesses() {
         ] {
             check_capabilities(
                 &format!(
-                    "{decl}fn write(t:&mut Item){{t.n=42;}}{body}fn test(a:Array<Item>){{let mut w=new W({args});relay(&mut w);}}"
+                    "{decl}fn write(t:&mut Item){{t.n=42;}}{body}fn test(a:&Array<Item>){{let mut w=new W({args});relay(&mut w);}}"
                 ),
                 code,
             );
@@ -3644,7 +3672,7 @@ fn projected_callee_effects_and_witnesses() {
     for (field, code) in [("x", Some(ErrorCode::E2408)), ("y", None)] {
         check_capabilities(
             &format!(
-                "{decl}fn put(m:&mut Map<i64,Item>,w:&mut W){{m.insert(1,w.{field});}}fn test(a:Array<Item>){{let mut m=Map<i64,Item>::new();let mut w=new W(a[0],new Item(1));put(&mut m,&mut w);m.get(1).unwrap().n=42;}}"
+                "{decl}fn put(m:&mut Map<i64,Item>,w:&mut W){{m.insert(1,w.{field});}}fn test(a:&Array<Item>){{let mut m=Map<i64,Item>::new();let mut w=new W(a[0],new Item(1));put(&mut m,&mut w);m.get(1).unwrap().n=42;}}"
             ),
             (field == "x").then_some(ErrorCode::E0301),
         );
@@ -3652,7 +3680,7 @@ fn projected_callee_effects_and_witnesses() {
         // destination exposes the value at the setter call itself.
         check_capabilities(
             &format!(
-                "{decl}fn edit(i:&mut Item){{i.n=42;}}fn put(m:&mut Map<i64,Item>,w:&mut W){{m.insert(1,w.{field});}}fn test(a:Array<Item>,m:&mut Map<i64,Item>){{let mut w=new W(a[0],new Item(1));put(&mut m,&mut w);}}"
+                "{decl}fn edit(i:&mut Item){{i.n=42;}}fn put(m:&mut Map<i64,Item>,w:&mut W){{m.insert(1,w.{field});}}fn test(a:&Array<Item>,m:&mut Map<i64,Item>){{let mut w=new W(a[0],new Item(1));put(&mut m,&mut w);}}"
             ),
             code,
         );
@@ -3666,13 +3694,13 @@ fn projected_callee_effects_and_witnesses() {
         ] {
             check_capabilities(
                 &format!(
-                    "class W{{pub x:Array<i64>;pub y:Array<i64>;}}fn cmp(a:i64,b:i64)->bool{{a<b}}fn edit(w:&mut W){{let mut callback:fn(i64,i64)->bool=cmp;w.{field}.{op};}}fn test(a:Array<i64>){{let mut w=new W(a,[1]);edit(&mut w);}}"
+                    "class W{{pub x:Array<i64>;pub y:Array<i64>;}}fn cmp(a:i64,b:i64)->bool{{a<b}}fn edit(w:&mut W){{let mut callback:fn(i64,i64)->bool=cmp;w.{field}.{op};}}fn test(a:&Array<i64>){{let mut w=new W(a,[1]);edit(&mut w);}}"
                 ),
                 (field == "x").then_some(ErrorCode::E0301),
             );
         }
     }
-    let src = "class Item{pub n:i64;pub k:i64;}class W{pub x:Item;pub y:Item;}fn edit(w:&mut W){w.y.n=4;w.x.k=42;}fn test(a:Array<Item>){let mut w=new W(a[0],new Item(2,3));edit(&mut w);}";
+    let src = "class Item{pub n:i64;pub k:i64;}class W{pub x:Item;pub y:Item;}fn edit(w:&mut W){w.y.n=4;w.x.k=42;}fn test(a:&Array<Item>){let mut w=new W(a[0],new Item(2,3));edit(&mut w);}";
     let ds = errors(src);
     assert_eq!(ds.len(), 1);
     assert!(
@@ -3775,7 +3803,7 @@ fn call_storage_setters_preserve_selected_aliases() {
         }
     }
     for order in ["w.x=[[1]];w.y=G::rows;", "w.y=G::rows;w.x=[[1]];"] {
-        for (field, code) in [("x", None), ("y", Some(ErrorCode::E2408))] {
+        for (field, code) in [("x", None), ("y", Some(ErrorCode::E0301))] {
             check_capabilities(
                 &format!(
                     "class G{{pub static mut rows:Array<Array<i64>>=[[0]];}}class W{{pub x:Array<Array<i64>>;pub y:Array<Array<i64>>;}}fn set(w:&mut W){{{order}}}fn test(a:Array<i64>){{let mut w=new W([[0]],[[0]]);set(&mut w);w.{field}[0]=a;G::rows[0][0]=42;}}"
@@ -3789,7 +3817,7 @@ fn call_storage_setters_preserve_selected_aliases() {
 #[test]
 fn call_storage_stable_getters_and_lexical_bindings() {
     for bind in ["let f=get;", "let h=get;let f=h;"] {
-        for (src, code) in [("G::rows", Some(ErrorCode::E2408)), ("[[0]]", None)] {
+        for (src, code) in [("G::rows", Some(ErrorCode::E0301)), ("[[0]]", None)] {
             for call in ["cp()", "f()"] {
                 check_capabilities(
                     &format!(
@@ -3818,11 +3846,11 @@ fn call_storage_stable_getters_and_lexical_bindings() {
 #[test]
 fn call_storage_construction_and_forwarded_store() {
     check_capabilities(
-        "class Item{pub n:i64;pub init(self,n:i64){self.n=n;}}fn cp(x:Item)->Item{new Item(x.n)}fn test(a:Array<Item>){cp(a[0]).n=42;}",
+        "class Item{pub n:i64;pub init(self,n:i64){self.n=n;}}fn cp(x:Item)->Item{new Item(x.n)}fn test(a:&Array<Item>){cp(a[0]).n=42;}",
         None,
     );
     check_capabilities(
-        "class Item{pub n:i64;}class W{pub x:Item;pub init(self,x:Item){self.x=x;}}fn cp(x:Item)->W{new W(x)}fn test(a:Array<Item>){cp(a[0]).x.n=42;}",
+        "class Item{pub n:i64;}class W{pub x:Item;pub init(self,x:Item){self.x=x;}}fn cp(x:Item)->W{new W(x)}fn test(a:&Array<Item>){cp(a[0]).x.n=42;}",
         Some(ErrorCode::E0301),
     );
     for (field, code) in [("y", None), ("x", Some(ErrorCode::E2408))] {
@@ -3833,7 +3861,7 @@ fn call_storage_construction_and_forwarded_store() {
         ] {
             check_capabilities(
                 &format!(
-                    "import std::collections::Map;class Item{{pub n:i64;pub fn touch(&mut self){{self.n=42;}}}}class W{{pub x:Item;pub y:Item;}}class Outer{{pub pair:W;}}fn put(m:&mut Map<i64,Item>,w:&mut W){{m.insert(1,w.{field});}}fn relay(m:&mut Map<i64,Item>,w:&mut W){{put(&mut m,&mut w);}}fn outer(m:&mut Map<i64,Item>,o:&mut Outer){{relay(&mut m,&mut o.pair);}}fn test(a:Array<Item>,m:&mut Map<i64,Item>){{let mut w=new W(a[0],new Item(1));{call};}}"
+                    "import std::collections::Map;class Item{{pub n:i64;pub fn touch(&mut self){{self.n=42;}}}}class W{{pub x:Item;pub y:Item;}}class Outer{{pub pair:W;}}fn put(m:&mut Map<i64,Item>,w:&mut W){{m.insert(1,w.{field});}}fn relay(m:&mut Map<i64,Item>,w:&mut W){{put(&mut m,&mut w);}}fn outer(m:&mut Map<i64,Item>,o:&mut Outer){{relay(&mut m,&mut o.pair);}}fn test(a:&Array<Item>,m:&mut Map<i64,Item>){{let mut w=new W(a[0],new Item(1));{call};}}"
                 ),
                 code,
             );
@@ -3946,7 +3974,7 @@ fn call_storage_checked_at_the_selected_destination() {
         ] {
             check_capabilities(
                 &format!(
-                    "class V{{pub row:Array<i64>;}}class W{{pub x:V;}}fn set(w:&mut W,v:&mut V){{w.x=v;}}fn relay(w:&mut W,v:&mut V){{set(&mut w,&mut v);}}fn test(a:Array<i64>,external:&mut W){{let mut w={target};let mut v=new V(a);{call};println(w.x.row);}}"
+                    "class V{{pub row:Array<i64>;}}class W{{pub x:V;}}fn set(w:&mut W,v:&mut V){{w.x=v;}}fn relay(w:&mut W,v:&mut V){{set(&mut w,&mut v);}}fn test(a:&Array<i64>,external:&mut W){{let mut w={target};let mut v=new V(a);{call};println(w.x.row);}}"
                 ),
                 code,
             );
@@ -3956,7 +3984,7 @@ fn call_storage_checked_at_the_selected_destination() {
         for (field, code) in [("x", None), ("y", Some(ErrorCode::E2408))] {
             check_capabilities(
                 &format!(
-                    "class G{{pub static mut r:Array<i64>=[1];}}class W{{pub x:Array<i64>;pub y:Array<i64>;}}fn put(w:&mut W){{G::r=w.{field};}}fn relay(w:&mut W){{put(&mut w);}}fn test(a:Array<i64>){{let mut w=new W([0],a);{call};}}"
+                    "class G{{pub static mut r:Array<i64>=[1];}}class W{{pub x:Array<i64>;pub y:Array<i64>;}}fn put(w:&mut W){{G::r=w.{field};}}fn relay(w:&mut W){{put(&mut w);}}fn test(a:&Array<i64>){{let mut w=new W([0],a);{call};}}"
                 ),
                 code,
             );
@@ -4947,7 +4975,7 @@ fn call_storage_exposure_sees_current_fields() {
     ] {
         check_capabilities(
             &format!(
-                "{FIELD_PAIR}class O{{pub w:W;}}fn test(a:Array<i64>,o:&mut O){{{FIELD_ARGS}w.x.row=a;{body}}}"
+                "{FIELD_PAIR}class O{{pub w:W;}}fn test(a:&Array<i64>,o:&mut O){{{FIELD_ARGS}w.x.row=a;{body}}}"
             ),
             bad.then_some(ErrorCode::E2408),
         );
@@ -5044,20 +5072,20 @@ fn call_storage_external_and_many_receivers() {
         let bad = row == "a";
         check_capabilities(
             &format!(
-                "{FIELD_PAIR}fn test(a:Array<i64>,v:&mut V){{let mut x=new V({row});let y=false ? x : v;y.row=[0];x.row[0]=42;}}"
+                "{FIELD_PAIR}fn test(a:&Array<i64>,v:&mut V){{let mut x=new V({row});let y=false ? x : v;y.row=[0];x.row[0]=42;}}"
             ),
             bad.then_some(ErrorCode::E0301),
         );
         check_capabilities(
             &format!(
-                "{FIELD_PAIR}fn make()->Array<V>{{let m:Array<V>=[];for i in 0..2{{m.push(new V([0]));}}return m;}}fn test(a:Array<i64>){{let m=make();m[0].row={row};m[1].row=[2];m[0].row[0]=42;}}"
+                "{FIELD_PAIR}fn make()->Array<V>{{let m:Array<V>=[];for i in 0..2{{m.push(new V([0]));}}return m;}}fn test(a:&Array<i64>){{let m=make();m[0].row={row};m[1].row=[2];m[0].row[0]=42;}}"
             ),
             bad.then_some(ErrorCode::E0301),
         );
         for store in ["out.x=x;", "install(&mut out,&mut x);"] {
             check_capabilities(
                 &format!(
-                    "{FIELD_PAIR}fn install(out:&mut W,v:&mut V){{out.x=v;}}fn test(a:Array<i64>,out:&mut W){{let mut x=new V([0]);let alias=x;{store}alias.row={row};}}"
+                    "{FIELD_PAIR}fn install(out:&mut W,v:&mut V){{out.x=v;}}fn test(a:&Array<i64>,out:&mut W){{let mut x=new V([0]);let alias=x;{store}alias.row={row};}}"
                 ),
                 bad.then_some(ErrorCode::E2408),
             );
@@ -5248,11 +5276,11 @@ fn call_storage_cleanup_edges_and_publication() {
             "defer match recover(){Some(info)=>{w.x.row[0]=42;},None=>{}}w.x.row=ROW;fail();w.x.row=[0];",
             "defer match recover(){Some(info)=>{w.x.row[0]=42;},None=>{}}w.x.row=ROW;let i=a[8];w.x.row=[0];",
         ] {
-            check_capabilities(&format!("{FIELD_PAIR}fn fail(){{panic(\"bad\");}}fn test(a:Array<i64>){{{FIELD_ARGS}{body}}}").replace("ROW",row),error);
+            check_capabilities(&format!("{FIELD_PAIR}fn fail(){{panic(\"bad\");}}fn test(a:&Array<i64>){{{FIELD_ARGS}{body}}}").replace("ROW",row),error);
         }
         check_capabilities(
             &format!(
-                "{FIELD_PAIR}fn test(a:Array<i64>)->Result<void,String>{{{FIELD_ARGS}defer {{w.x.row[0]=42;}}w.x.row={row};if true{{return Result::Ok();}}w.x.row=[0];return Result::Ok();}}"
+                "{FIELD_PAIR}fn test(a:&Array<i64>)->Result<void,String>{{{FIELD_ARGS}defer {{w.x.row[0]=42;}}w.x.row={row};if true{{return Result::Ok();}}w.x.row=[0];return Result::Ok();}}"
             ),
             error,
         );
@@ -5270,7 +5298,7 @@ fn call_storage_cleanup_edges_and_publication() {
                 false,
             ),
         ] {
-            check_capabilities(&format!("import std::collections::Map;{FIELD_PAIR}class Global{{pub static mut x:V=new V([0]);}}fn store(x:&mut V){{Global::x=x;}}fn insert(m:&mut Map<i64,V>,x:&mut V){{m.insert(0,x);}}fn test(a:Array<i64>,out:&mut W,m:&mut Map<i64,V>,cond:bool){{let mut x=new V([0]);{body}}}").replace("ROW",row),(escape&&error.is_some()).then_some(ErrorCode::E2408));
+            check_capabilities(&format!("import std::collections::Map;{FIELD_PAIR}class Global{{pub static mut x:V=new V([0]);}}fn store(x:&mut V){{Global::x=x;}}fn insert(m:&mut Map<i64,V>,x:&mut V){{m.insert(0,x);}}fn test(a:&Array<i64>,out:&mut W,m:&mut Map<i64,V>,cond:bool){{let mut x=new V([0]);{body}}}").replace("ROW",row),(escape&&error.is_some()).then_some(ErrorCode::E2408));
         }
     }
 }
@@ -5547,7 +5575,7 @@ fn call_storage_unwind_continuations_keep_their_versions() {
     ] {
         check_capabilities(
             &format!(
-                "{FIELD_PAIR}fn test(a:Array<i64>,out:&mut W,c:bool,d:bool){{let x=new V([0]);{body}}}"
+                "{FIELD_PAIR}fn test(a:&Array<i64>,out:&mut W,c:bool,d:bool){{let x=new V([0]);{body}}}"
             ),
             error,
         );
@@ -5559,8 +5587,8 @@ fn call_storage_saved_static_elements_keep_their_value() {
     for (body, error) in [
         ("G::x[0]=m[0];m[0]=a;", None),
         ("let row=m[0];m[0]=a;G::x[0]=row;", None),
-        ("m[0]=a;G::x[0]=m[0];", Some(ErrorCode::E2408)),
-        ("G::x=m;m[0]=a;", Some(ErrorCode::E2408)),
+        ("m[0]=a;G::x[0]=m[0];", Some(ErrorCode::E0301)),
+        ("G::x=m;m[0]=a;", Some(ErrorCode::E0301)),
     ] {
         check_capabilities(
             &format!(
@@ -6242,9 +6270,19 @@ fn lock_binding_writes_follow_protected_storage() {
             (format!("{save}edit(&mut other);"), true),
             ("edit(&mut other);".into(), false),
         ] {
-            check_capabilities(
-                &format!("{head}{helpers}fn test(a:Array<i64>){{{init}{body}}}"),
-                writes.then_some(ErrorCode::E0301),
+            let transfers = (body.contains("x=a;") && !body.contains("let mut x=[0];"))
+                || body.contains("new V(a)");
+            let source = format!("{head}{helpers}fn test(a:Array<i64>){{{init}{body}}}");
+            let diagnostics = errors(&source);
+            let expected: Vec<_> = transfers
+                .then_some(ErrorCode::E2408)
+                .into_iter()
+                .chain(writes.then_some(ErrorCode::E0301))
+                .collect();
+            assert_eq!(
+                diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
+                expected,
+                "{source}: {diagnostics:?}"
             );
         }
     }
@@ -6262,7 +6300,7 @@ fn lock_binding_resolution_scales_with_members() {
         }
         src.push_str(&format!("lock {}{{", names.join(",")));
         for i in 0..n {
-            src.push_str(&format!("x{i}=a;println(x{i}[0]);"));
+            src.push_str(&format!("x{i}=[a[0]];println(x{i}[0]);"));
         }
         src.push_str("}}");
         let (program, diagnostics) =
@@ -7229,12 +7267,20 @@ fn call_storage_method_operands_keep_effectful_selections() {
         }
     }
     // Two evaluations of an unknown callback need not yield the same key.
+    let declarations = "class V{pub row:Array<i64>;}class W{pub vs:Array<V>;}fn edit(v:&mut V){v.row=[42];}fn act(w:&mut W,f:&mut fn(i64)->i64){let x=[0];if true{edit(&mut w.vs[x.contains(f(1))?0:1]);}else{edit(&mut w.vs[x.contains(f(1))?0:1]);}}";
+    super::replay::REPLAY_WRITES.set(0);
+    check_capabilities(declarations, None);
+    let declaration_writes = super::replay::REPLAY_WRITES.get();
     super::replay::REPLAY_WRITES.set(0);
     check_capabilities(
-        "class V{pub row:Array<i64>;}class W{pub vs:Array<V>;}fn edit(v:&mut V){v.row=[42];}fn act(w:&mut W,f:&mut fn(i64)->i64){let x=[0];if true{edit(&mut w.vs[x.contains(f(1))?0:1]);}else{edit(&mut w.vs[x.contains(f(1))?0:1]);}}fn test(a:Array<V>,f:&mut fn(i64)->i64){let mut w=new W([a[0],new V([0])]);act(&mut w,&mut f);}",
+        &format!(
+            "{declarations}fn test(a:Array<V>,f:&mut fn(i64)->i64){{let mut w=new W([a[0],new V([0])]);act(&mut w,&mut f);}}"
+        ),
         Some(ErrorCode::E0301),
     );
-    assert_eq!(super::replay::REPLAY_WRITES.get(), 2);
+    // Declaration-side callable obligations are checked independently. The
+    // application still needs two distinct effectful selections of its own.
+    assert_eq!(super::replay::REPLAY_WRITES.get() - declaration_writes, 2);
 }
 
 #[test]
@@ -7922,12 +7968,12 @@ fn call_storage_generic_and_recursive_callback_inputs() {
         ),
         (
             "fn apply<T>(xs:Array<Array<T>>,f:fn(Array<T>)->i64)->i64{return f(xs[0]);}fn main(){println(apply([[1]],|r|{r.push(2);return 0;}));}".to_owned(),
-            vec![ErrorCode::E0301, ErrorCode::E2408],
+            vec![ErrorCode::E0301],
         ),
-        // A swapped formal is not the same input; it stays open.
+        // Swapped formals stay symbolic; the concrete writer is rejected.
         (
             "fn rec(xs:Array<Array<i64>>,n:i64,f:fn(Array<i64>)->i64,g:fn(Array<i64>)->i64)->i64{if n==0{return f(xs[0]);}return rec(xs,n-1,g,f);}fn main(){println(rec([[1]],2,|r|r.len(),|r|{r.push(2);return 0;}));}".to_owned(),
-            vec![ErrorCode::E2408, ErrorCode::E2408, ErrorCode::E0301],
+            vec![ErrorCode::E0301],
         ),
         // An eta-expanded relay `|y| f(y)` is the same input as `f`.
         (
@@ -7945,8 +7991,8 @@ fn call_storage_generic_and_recursive_callback_inputs() {
         // A relay of the other formal, or one with its own effect, is open.
         (
             "fn rec(xs:Array<Array<i64>>,n:i64,f:fn(Array<i64>)->i64,g:fn(Array<i64>)->i64)->i64{if n==0{return f(xs[0]);}return rec(xs,n-1,|r|g(r),|r|f(r));}fn main(){println(rec([[1]],2,|r|r.len(),|r|{r.push(2);return 0;}));}".to_owned(),
-            // The open formal call and each relay's call of an open formal.
-            vec![ErrorCode::E2408, ErrorCode::E2408, ErrorCode::E2408, ErrorCode::E0301],
+            // Each concrete relay retains its read-only callable capture.
+            vec![ErrorCode::E2408, ErrorCode::E2408, ErrorCode::E0301],
         ),
         (
             format!("{read}fn rec(xs:Array<Array<i64>>,n:i64,f:fn(Array<i64>)->i64)->i64{{if n==0{{return f(xs[0]);}}return rec(xs,n-1,|r|{{r.push(3);return f(r);}});}}fn main(){{println(rec([[1]],2,rd));}}"),
@@ -7957,6 +8003,29 @@ fn call_storage_generic_and_recursive_callback_inputs() {
     ] {
         let ds = errors(&source);
         assert_eq!(ds.iter().map(|d| d.code).collect::<Vec<_>>(), code, "{source}: {ds:?}");
+    }
+}
+
+#[test]
+fn recursive_callback_formal_ports_survive_scalar_specialization() {
+    for (ty, value) in [
+        ("i64", "1"),
+        ("f64", "1.0"),
+        ("bool", "true"),
+        ("char", "'a'"),
+        ("String", "\"a\""),
+    ] {
+        for generic in [false, true] {
+            for relay in ["f", "|x|f(x)"] {
+                let parameter = if generic { "T" } else { ty };
+                let generics = if generic { "<T>" } else { "" };
+                let source = format!(
+                    "fn map_cl<T>(xs:Array<T>,f:fn(T)->T)->Array<T>{{let out:Array<T>=[];for x in xs{{out.push(f(x));}}return out;}}                     fn drain{generics}(xs:Array<{parameter}>,n:i64,f:fn({parameter})->{parameter})->Array<{parameter}>{{if n==0{{return xs;}}return drain(map_cl(xs,{relay}),n-1,{relay});}}                     fn main(){{let ys:Array<{ty}>=drain([{value}],2,|v|v);println(ys);}}"
+                );
+                let ds = errors(&source);
+                assert!(ds.is_empty(), "{source}: {ds:?}");
+            }
+        }
     }
 }
 
@@ -15909,7 +15978,7 @@ fn storage_live_versions_share_predecessor_walks() {
     use crate::semantic::array_method_effects::storage::LIVE_VISITS;
     let source = |first: &str, blocks: usize, stores: usize, middle: &str| {
         let mut src = String::from(
-            "class V{pub row:Array<i64>;}class W{pub x:V;}class G{pub static mut s:V=new V([0]);}fn test(a:Array<i64>,cond:bool,out:&mut W){let v=new V([0]);",
+            "class V{pub row:Array<i64>;}class W{pub x:V;}class G{pub static mut s:V=new V([0]);}fn test(a:&Array<i64>,cond:bool,out:&mut W){let v=new V([0]);",
         );
         src.push_str(first);
         for _ in 0..blocks {
@@ -16213,11 +16282,11 @@ fn parameter_capabilities_complete_order_controls() {
         "class W{pub row:Array<i64>;}fn ignore(w:&mut W){}fn test(w:W){ignore(&mut w);}",
         "fn invoke(f:&mut fn()->i64)->i64{f()}fn test(a:Array<i64>){let mut f:fn()->i64=||{a[0]=2;1};invoke(&mut f);}",
         "fn replace(x:&mut Array<i64>,a:Array<i64>){x=a;}fn forward(x:&mut Array<i64>,a:Array<i64>){replace(&mut x,a);}fn test(a:Array<i64>){let mut x=[0];forward(&mut x,a);x[0]=2;}",
-        "class Global{pub static mut row:Array<i64>=[];}fn invoke(f:&mut fn()){f();}fn test(a:Array<i64>){let mut f:fn()=||{Global::row=a;};invoke(&mut f);}",
-        "pub fn invoke(f:fn(Array<i64>),a:Array<i64>){f(a);}",
+        "class Global{pub static mut row:Array<i64>=[];}fn invoke(f:&mut fn()){f();}fn test(a:&Array<i64>){let mut f:fn()=||{Global::row=a;};invoke(&mut f);}",
+        "pub fn invoke(f:fn(Array<i64>),a:Array<i64>){f(a);}fn main(){invoke(|x:Array<i64>|{x[0]=1;},[0]);}",
         "class Holder{pub f:fn()->i64;}fn invoke(f:&mut fn()->i64)->i64{f()}fn test(h:Holder){invoke(&mut h.f);}",
         "fn ret(f:fn())->fn(){f}fn invoke(f:&mut fn()){f();}fn test(a:Array<i64>){let mut f=ret(||{a[0]=2;});invoke(&mut f);}",
-        "class Global{pub static mut f:fn()=||{};}fn retain(f:fn()){Global::f=f;}fn test(a:Array<i64>){retain(||{println(a[0]);});}",
+        "class Global{pub static mut f:fn()=||{};}fn retain(f:fn()){Global::f=f;}fn test(a:&Array<i64>){retain(||{println(a[0]);});}",
     ] {
         let ds = errors(source);
         assert!(
@@ -16373,7 +16442,7 @@ fn parameter_capabilities_local_slot_escape_and_unwind() {
             "z.row=s.row;Global::saved=z;",
         ] {
             let source = format!(
-                "class V{{pub row:Array<i64>;}}class Global{{pub static mut saved:V=new V([0]);}}fn expose(s:&mut V){{let z=new V([0]);{body}}}fn test(a:Array<i64>){{let mut s=new V({row});expose(&mut s);}}"
+                "class V{{pub row:Array<i64>;}}class Global{{pub static mut saved:V=new V([0]);}}fn expose(s:&mut V){{let z=new V([0]);{body}}}fn test(a:&Array<i64>){{let mut s=new V({row});expose(&mut s);}}"
             );
             let ds = errors(&source);
             assert_eq!(ds.is_empty(), row != "a", "{source}: {ds:?}");
@@ -16390,7 +16459,7 @@ fn parameter_capabilities_local_slot_escape_and_unwind() {
                 "t.row=[0];let n=[0][9];"
             };
             let source = format!(
-                "class V{{pub row:Array<i64>;}}fn set(t:&mut V,s:&mut V){{t.row=s.row;}}fn inner(t:&mut V,s:&mut V){{let mut z=new V([0]);if true{{z.row=s.row;}}else{{z.row=s.row;}}set(&mut t,&mut z);{update}}}fn test(a:Array<i64>){{let mut t=new V([0]);let mut s=new V({row});defer match recover(){{Some(info)=>{{t.row[0]=42;}},None=>{{}}}}inner(&mut t,&mut s);}}"
+                "class V{{pub row:Array<i64>;}}fn set(t:&mut V,s:&mut V){{t.row=s.row;}}fn inner(t:&mut V,s:&mut V){{let mut z=new V([0]);if true{{z.row=s.row;}}else{{z.row=s.row;}}set(&mut t,&mut z);{update}}}fn test(a:&Array<i64>){{let mut t=new V([0]);let mut s=new V({row});defer match recover(){{Some(info)=>{{t.row[0]=42;}},None=>{{}}}}inner(&mut t,&mut s);}}"
             );
             let ds = errors(&source);
             assert_eq!(ds.is_empty(), !(after && row == "a"), "{source}: {ds:?}");
@@ -17799,4 +17868,37 @@ fn mutable_argument_forwarders_preserve_storage_provenance() {
     ] {
         assert!(!interface_errors(source).is_empty(), "{source}");
     }
+}
+
+#[test]
+fn synchronized_witnesses_share_paths_through_forwarding() {
+    for calls in [1, 2, 8] {
+        let writes = "ch.send(1);".repeat(calls);
+        for spawn in ["", "spawn "] {
+            check_capabilities(
+                &format!(
+                    "fn leaf(ch:Channel<i64>){{{writes}}}fn relay0(ch:Channel<i64>){{{spawn}leaf(ch);{spawn}leaf(ch);}}fn relay1(ch:Channel<i64>){{{spawn}relay0(ch);{spawn}relay0(ch);}}"
+                ),
+                None,
+            );
+        }
+    }
+}
+
+#[test]
+fn callable_cleanup_registration_keeps_its_unwind_frame() {
+    let source = "fn fail() { panic(\"cleanup\"); } fn main() { let mut op: fn(i64) -> i64 = |x| x; defer { recover(); } defer { println(op(1)); } defer { op = |x| x + 1; fail(); } sleep(0); }";
+    assert!(errors(source).is_empty());
+}
+
+#[test]
+fn recursive_wait_witness_identifies_the_waiting_operation() {
+    let ds = errors(
+        "class C{pub ch:Channel<i64>;pub fn leaf(self)->i64{self.ch.recv();7}pub fn recur(self,n:i64)->i64{if n>0{return self.recur(n-1);}return self.leaf();}pub fn run(self)->i64{self.recur(0)}}fn main(){let c=new C(Channel<i64>::new());let m=Mutex::new(0);lock m as n {println(c.run());}}",
+    );
+    assert!(
+        ds.iter()
+            .any(|d| d.code == ErrorCode::E2604 && format!("{d:?}").contains("Channel.recv")),
+        "{ds:?}"
+    );
 }

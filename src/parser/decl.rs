@@ -1936,7 +1936,8 @@ mod effect_contract_diagnostic_tests {
         for length in [16, 256, 4096] {
             EDIT_CELLS.with(|n| n.set(0));
             closest_effect_contract(&"x".repeat(length));
-            EDIT_CELLS.with(|n| assert_eq!(n.get(), 72 * length));
+            let vocabulary_bytes: usize = EFFECT_CONTRACT_NAMES.iter().map(|name| name.len()).sum();
+            EDIT_CELLS.with(|n| assert_eq!(n.get(), vocabulary_bytes * length));
         }
     }
 }

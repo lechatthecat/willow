@@ -382,7 +382,7 @@ fn p32_instantiated_body_is_type_checked() {
 #[test]
 fn p33_explicit_constructor_and_mutating_method() {
     runs(
-        "class Cell<T> { pub value: T; pub init(self, value: T) { self.value = value; } pub fn set(self, value: T) { self.value = value; } } fn main() { let c = new Cell<i64>(1); c.set(22); println(c.value); }",
+        "class Cell<T> { pub value: T; pub init(self, value: T) { self.value = value; } pub fn set(&mut self, value: T) { self.value = value; } } fn main() { let c = new Cell<i64>(1); c.set(22); println(c.value); }",
         "22\n",
     );
 }
@@ -1505,7 +1505,7 @@ fn inferred_array_provider_preserves_frozen_type_identity() {
 
 #[test]
 fn imported_template_collection_spelling_follows_provider_imports() {
-    let provider = "import std::collections::Array; pub class Bag<T> { pub xs: Array<T>; pub fn last(self) -> T { return self.xs.pop(); } }";
+    let provider = "import std::collections::Array; pub class Bag<T> { pub xs: Array<T>; pub fn last(&mut self) -> T { return self.xs.pop(); } }";
     for entry in [
         "import util; fn main() { println(new util::Bag<i64>([5, 6]).last()); }",
         "import util::Bag; fn main() { println(new Bag<i64>([5, 6]).last()); }",
@@ -1515,16 +1515,23 @@ fn imported_template_collection_spelling_follows_provider_imports() {
         assert!(ok, "{out}");
         assert_eq!(out, "6\n");
     }
-    let stderr = compile_temp_project_error_stderr(
+    let implicit = &provider["import std::collections::Array; ".len()..];
+    let (out, ok) = compile_temp_project_and_run(
         &[
-            (
-                "util.wi",
-                &provider["import std::collections::Array; ".len()..],
-            ),
+            ("util.wi", implicit),
             (
                 "main.wi",
                 "import util; fn main() { println(new util::Bag<i64>([5, 6]).last()); }",
             ),
+        ],
+        "main.wi",
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "6\n");
+    let stderr = compile_temp_project_error_stderr(
+        &[
+            ("util.wi", "pub class Bag<T> { pub xs: Items<T>; }"),
+            ("main.wi", "import util; fn main() {}"),
         ],
         "main.wi",
     );
@@ -1582,8 +1589,8 @@ import std::collections::Array;
 pub class Stack<T> {
     items: Array<T>;
     pub init(self) { self.items = []; }
-    pub fn push(self, value: T) { self.items.push(value); }
-    pub fn pop(self) -> Option<T> { if self.items.len() == 0 { return None; } return Some(self.items.pop()); }
+    pub fn push(&mut self, value: T) { self.items.push(value); }
+    pub fn pop(&mut self) -> Option<T> { if self.items.len() == 0 { return None; } return Some(self.items.pop()); }
     pub fn len(self) -> i64 { return self.items.len(); }
 }
 "#;

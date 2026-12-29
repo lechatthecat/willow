@@ -13,7 +13,7 @@ enum Shape { Circle(i64), Rect(i64, i64) }
 
 class Stack {
     pub items: Array<i64>;
-    pub fn pop(self) -> Option<i64> {
+    pub fn pop(&mut self) -> Option<i64> {
         if self.items.len() == 0 { return None; }
         return Some(self.items.pop());
     }

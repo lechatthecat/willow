@@ -234,8 +234,8 @@ fn object_field_store_sites_add_one_cold_barrier_and_phase_load_each() {
         let source = format!(
             "class Node {{ pub v: i64; }} \
              class Box {{ pub n: Node; pub i: i64; pub static mut g: Node = new Node(0); }} \
-             fn work(b: Box, n: Node, i: i64) {{ {} }} \
-             fn main() {{ work(new Box(new Node(1), 0), new Node(2), 3); }}",
+             fn work(b: &mut Box, n: Node, i: i64) {{ {} }} \
+             fn main() {{ let mut b = new Box(new Node(1), 0); work(&mut b, new Node(2), 3); }}",
             body.repeat(sites),
         );
         let names = compile_and_collect_panic_events_mode(&source, &[], true);

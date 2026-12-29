@@ -463,7 +463,7 @@ fn interface_default_receiver_copies_scale_with_the_final_type() {
                 let owner_ty = Type::Named(owner.name.clone());
                 let expected_leaf = match leaf {
                     "i64" => Type::I64,
-                    "Self" => owner_ty,
+                    "Self" => Type::Named("I".into()),
                     _ => Type::Generic("Option".into(), vec![owner_ty]),
                 };
                 let expected_payload = (0..depth).fold(expected_leaf, |ty, _| {
@@ -622,7 +622,7 @@ fn composite_receivers_build_only_their_final_types() {
                 let (program, checker) = checked(&format!(
                     "import std::collections::{{Array, Map}};
                      fn identity(x: {map}) -> {map} {{ return x; }}
-                     fn probe(flag: bool, left: {map}, right: {map}, maps: Array<{map}>, frozen: FrozenArray<{map}>, callback: fn({map}) -> {map}) {{ {capture} {} }}",
+                     fn probe(flag: bool, left: &mut {map}, right: &mut {map}, maps: Array<{map}>, frozen: FrozenArray<{map}>, callback: fn({map}) -> {map}) {{ {capture} {} }}",
                     format!("{receiver}.len();").repeat(count)
                 ));
                 let f = program

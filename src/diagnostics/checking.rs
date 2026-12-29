@@ -29,9 +29,6 @@ pub(crate) enum Origin {
     Syntax,
     SharedStatic,
     TaskLoan(crate::semantic::ids::FunctionId),
-    /// A waiting witness selected by actual arguments. A coarse effect seed
-    /// cannot reconstruct it; retained checks must reissue its path proof.
-    ArgumentWait,
     WaitCause {
         owner: crate::semantic::ids::FunctionId,
         label: usize,
@@ -97,10 +94,7 @@ impl Diagnostic {
 
     pub(crate) fn needs_path(&self, joint: bool) -> bool {
         self.production.stage.needs_path(joint)
-            || matches!(
-                self.production.origin,
-                Origin::TaskLoan(_) | Origin::ArgumentWait
-            )
+            || matches!(self.production.origin, Origin::TaskLoan(_))
     }
 
     pub(crate) fn verification_unavailable(&self) -> bool {

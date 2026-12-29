@@ -65,7 +65,7 @@ fn nestassign_16_write_inside_loop() {
 #[test]
 fn nestassign_17_write_via_self_in_method() {
     let (out, ok) = compile_and_run(
-        "class B { pub v: i64; } class A { pub b: B; pub fn set(self, n: i64) { self.b.v = n; } }\nfn main() { let a = new A(new B(1)); a.set(42); println(a.b.v); }",
+        "class B { pub v: i64; } class A { pub b: B; pub fn set(&mut self, n: i64) { self.b.v = n; } }\nfn main() { let a = new A(new B(1)); a.set(42); println(a.b.v); }",
     );
     assert!(ok, "{out}");
     assert_eq!(out, "42\n");

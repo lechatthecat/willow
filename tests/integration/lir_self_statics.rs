@@ -393,7 +393,7 @@ fn lir_self_19_an_explicit_receiver_writes_a_field() {
     assert_project_output(
         "class Counter {
     pub value: i64;
-    pub fn bump(self, by: i64) { self.value = self.value + by; }
+    pub fn bump(&mut self, by: i64) { self.value = self.value + by; }
 }
 
 fn main() {

@@ -541,6 +541,7 @@ mod alloc_effects_tests {
     /// therefore every symbol this column must mark. Adding a runtime ABI that
     /// builds a GC object means adding it here too; `a18` fails otherwise.
     const ALLOCATING: &[&str] = &[
+        rt::willow_container_to_string,
         rt::willow_pow_negative_exponent,
         rt::willow_i64_abs,
         rt::willow_i64_clamp,

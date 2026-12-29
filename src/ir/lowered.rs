@@ -38,7 +38,7 @@ use std::collections::HashMap;
 
 use super::typed_ast::{
     HirCallBinding, HirCapture, HirDeferBody, HirDeferId, HirExpr, HirExprKind, HirFunction,
-    HirGuard, HirParam, HirPattern, HirProgram, HirStmt, LocalArena, LocalId, LocalMap,
+    HirGuard, HirParam, HirPattern, HirProgram, HirStmt, LocalArena, LocalId,
 };
 
 pub mod async_liveness;
@@ -917,13 +917,17 @@ pub fn lambda_placeholder_name(id: ExprId) -> String {
     format!("$lambda@{id}")
 }
 
-pub(crate) fn reference_place_name(place: &HirExpr) -> String {
+pub(crate) fn reference_place_name<'a>(
+    place: &HirExpr,
+    local_name: impl Fn(LocalId) -> &'a str,
+    storage_name: impl Fn(LirLocalId) -> &'a str,
+) -> String {
     let mut current = place;
     let mut suffixes = Vec::new();
     let mut out = loop {
         match &current.kind {
-            HirExprKind::Var(name) => break name.to_string(),
-            HirExprKind::Storage(id) => break format!("storage%{}", id.0),
+            HirExprKind::Var(name) => break local_name(*name).to_owned(),
+            HirExprKind::Storage(id) => break storage_name(*id).to_owned(),
             HirExprKind::FieldAccess { object, field } => {
                 suffixes.push((Some(field.as_str()), None));
                 current = object;
@@ -948,8 +952,8 @@ pub(crate) fn reference_place_name(place: &HirExpr) -> String {
             out.push('[');
             match &index.kind {
                 HirExprKind::Int(value) => out.push_str(&value.to_string()),
-                HirExprKind::Var(name) => out.push_str(&name.to_string()),
-                HirExprKind::Storage(id) => out.push_str(&format!("storage%{}", id.0)),
+                HirExprKind::Var(name) => out.push_str(local_name(*name)),
+                HirExprKind::Storage(id) => out.push_str(storage_name(*id)),
                 ir_variants!(
                     HirExprKind;
                     Float, Bool, StaticArray, Str, FnRef, Binary, Unary, Call, Invoke, Print, Array, Index,
@@ -1432,17 +1436,19 @@ fn cleanup_captures(
         return Vec::new();
     }
     // Region-local IDs in the input prefix map directly to the caller's ordered IDs.
-    let names = locals[..inputs.len()]
-        .iter()
-        .filter_map(|local| {
-            #[cfg(test)]
-            CAPTURE_DISCOVERY_VISITS.set(CAPTURE_DISCOVERY_VISITS.get() + 1);
-            local.source_binding.map(|binding| (binding, local.id))
-        })
-        .collect::<LocalMap<_>>();
+    let names = async_liveness::SelectedLocals(
+        locals[..inputs.len()]
+            .iter()
+            .filter_map(|local| {
+                #[cfg(test)]
+                CAPTURE_DISCOVERY_VISITS.set(CAPTURE_DISCOVERY_VISITS.get() + 1);
+                local.source_binding.map(|binding| (binding, local.id))
+            })
+            .collect(),
+    );
     let mut seen = vec![0; inputs.len().div_ceil(64)];
     #[cfg(test)]
-    CAPTURE_DISCOVERY_STORAGE.set((names.len(), seen.len()));
+    CAPTURE_DISCOVERY_STORAGE.set((names.0.len(), seen.len()));
 
     let mut mark = |id: LirLocalId| {
         if (id.0 as usize) < inputs.len() && !liveness::contains(&seen, id) {

@@ -343,10 +343,11 @@ fn lir_inh_12_field_write_through_a_base_slot() {
     assert_project_output(
         &format!(
             "{HIERARCHY}
-fn grow(s: Shape) {{ s.size = s.size + 10; }}
+fn grow(s: &mut Shape) {{ s.size = s.size + 10; }}
 fn main() {{
-    let t = new Tile(3);
-    grow(t);
+    let mut t = new Tile(3);
+    let mut shape: Shape = t;
+    grow(&mut shape);
     println(t.size);
     println(t.area());
 }}"

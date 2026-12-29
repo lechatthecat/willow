@@ -10,6 +10,7 @@ use crate::diagnostics::{Diagnostic, ErrorCode, Severity};
 
 const PRELUDE: &str = "import std::collections::Array;
 class Box { pub n: i64; pub fn set(&mut self) { self.n = 2; } }
+class SharedBoxes { pub static mut values: Array<Box> = []; }
 @sending fn mk() -> Array<i64> { return [1, 2, 3]; }
 fn plain() -> Array<i64> { return [1, 2, 3]; }
 fn take(xs: Array<i64>) -> i64 { return xs.len(); }
@@ -123,6 +124,12 @@ fn task_loans_follow_blocks_and_iterations() {
 
 #[test]
 fn task_loans_reject_unsound_paths_with_a_specific_reason() {
+    // A shared read-only loan may retain other local aliases. A writing
+    // receiver below still requires exclusive ownership of its object.
+    let shared = errors(
+        "let a=[1];let h:Array<Array<i64>>=[];if a.len()>0{h.push(a);(spawn take(a)).join();}",
+    );
+    assert!(shared.is_empty(), "{shared:?}");
     for (name, body, message, help) in [
         (
             "outer value in loop",
@@ -204,9 +211,9 @@ fn task_loans_reject_unsound_paths_with_a_specific_reason() {
         ),
         (
             "escaped alias in branch",
-            "let a = [1]; let h: Array<Array<i64>> = []; if a.len() > 0 { h.push(a); (spawn take(a)).join(); }",
-            "alias may have escaped",
-            "join the task",
+            "let a = new Box(1); if a.n > 0 { SharedBoxes::values.push(a); (spawn a.set()).join(); }",
+            "cannot lend a borrowed non-Sync value",
+            "`@sending`",
         ),
     ] {
         let found = errors(body);

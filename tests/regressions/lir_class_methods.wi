@@ -46,7 +46,7 @@ open class Ledger {
 
     // A synchronous loop and field write inside a method. Task-aware stack
     // preemption preserves the induction variable when another task runs.
-    pub fn add_all(self, amounts: FrozenArray<i64>) {
+    pub fn add_all(&mut self, amounts: FrozenArray<i64>) {
         let mut i = 0;
         while i < amounts.len() {
             self.total = self.total + amounts[i];

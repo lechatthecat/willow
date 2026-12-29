@@ -82,13 +82,13 @@ fn string_patterns_evaluate_once_and_preserve_guard_order() {
     runs(
         r#"
 class Counter { pub reads: i64; pub guards: i64; }
-fn input(c: Counter) -> String { c.reads = c.reads + 1; return "eco" + "nomy"; }
-fn guard(c: Counter) -> bool { c.guards = c.guards + 1; return false; }
+fn input(c: &mut Counter) -> String { c.reads = c.reads + 1; return "eco" + "nomy"; }
+fn guard(c: &mut Counter) -> bool { c.guards = c.guards + 1; return false; }
 fn main() {
-    let c = new Counter(0, 0);
-    println(match input(c) {
-        "miss" if guard(c) => 0,
-        "economy" if guard(c) => 1,
+    let mut c = new Counter(0, 0);
+    println(match input(&mut c) {
+        "miss" if guard(&mut c) => 0,
+        "economy" if guard(&mut c) => 1,
         "economy" => 2,
         _ => 3
     });

@@ -269,15 +269,14 @@ fn channel_element_15_annotated_array_element() {
 }
 
 // 16. The inference is the `let` annotation's, not the call's. Without one the
-//     element stays `void` and the first send is a type error — the placeholder
-//     must keep being visible rather than silently becoming `i64`.
+//     constructor is rejected rather than silently inferring `i64` from a later send.
 #[test]
-fn channel_element_16_no_annotation_stays_void() {
+fn channel_element_16_no_annotation_requires_type_argument() {
     let stderr =
         compile_error_stderr("fn main() {\n    let ch = Channel::new();\n    ch.send(1);\n}\n");
     assert!(
-        stderr.contains("E0201") && stderr.contains("Channel<void>"),
-        "expected a send-into-`Channel<void>` error, got: {stderr}"
+        stderr.contains("E1001") && stderr.contains("cannot infer type argument for `Channel<T>`"),
+        "expected an unresolved constructor type argument error, got: {stderr}"
     );
 }
 

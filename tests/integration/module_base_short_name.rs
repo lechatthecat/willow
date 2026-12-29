@@ -57,7 +57,7 @@ pub open class Sized {
     pub width: i64;
     pub static mut made: i64 = 0;
     pub open fn area(self) -> i64 { return self.width; }
-    pub fn widen(self, by: i64) { self.width = self.width + by; }
+    pub fn widen(&mut self, by: i64) { self.width = self.width + by; }
 }
 pub open class Rect extends Sized {
     pub height: i64;

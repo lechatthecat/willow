@@ -209,7 +209,7 @@ fn lir_diff_66_function_value_into_a_class_method() {
         r#"
 class Counter {
     pub total: i64;
-    pub fn bump(self, by: fn(i64) -> i64) -> i64 {
+    pub fn bump(&mut self, by: fn(i64) -> i64) -> i64 {
         self.total = by(self.total);
         return self.total;
     }

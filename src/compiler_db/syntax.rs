@@ -41,6 +41,19 @@ pub(crate) fn move_program(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// Serialized facts whose source locations are replaced by `map`.
+pub(crate) fn located(
+    value: &impl serde::Serialize,
+    map: &dyn Fn(Span) -> Option<Span>,
+) -> serde_json::Result<Value> {
+    serde_json::to_value(transport::Mapped {
+        value,
+        map,
+        ids: transport::Ids::Keep,
+        tag_spans: false,
+    })
+}
+
 /// Imported ASTs and their typed tables travel together. Rebind *keys* as
 /// well as values and preserve the accepted declaration's root body identity.
 /// The normal parser and artifact decoder pay no per-ID lookup cost.

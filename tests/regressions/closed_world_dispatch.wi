@@ -11,7 +11,7 @@ class Item implements Work {
     pub fn update(self, n: &mut i64) { n = n + 2; }
     pub fn value(self, x: f64) -> f64 { return x + 0.5; }
     pub fn label(self) -> String { gc_collect(); return self.name + "!"; }
-    pub fn same(self) -> Item { gc_collect(); return self; }
+    pub fn same(self) -> Work { gc_collect(); return self; }
     pub fn get(self) -> i64 { return 7; }
 }
 fn run(w: Work) {

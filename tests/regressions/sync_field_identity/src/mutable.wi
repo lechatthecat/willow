@@ -1,2 +1,2 @@
 pub class Record { pub cell: i64; }
-pub fn update(r: Record) { r.cell = 99; }
+pub fn update(r: &mut Record) { r.cell = 99; }
