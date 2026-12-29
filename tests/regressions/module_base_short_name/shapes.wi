@@ -8,7 +8,7 @@ pub open class Sized {
         return self.width;
     }
 
-    pub fn widen(self, by: i64) {
+    pub fn widen(&mut self, by: i64) {
         self.width = self.width + by;
     }
 

@@ -1089,7 +1089,7 @@ fn effect_contract_polymorphic_perspectives() {
         (
             "uncalled function parameter",
             "@effects(no_wait) fn guard(f: fn()) { f(); }",
-            None,
+            Some(ErrorCode::E2610),
         ),
         (
             "unknown helper callback",
@@ -1099,7 +1099,7 @@ fn effect_contract_polymorphic_perspectives() {
         (
             "uncalled helper callback",
             "fn wait() { let ch=Channel<i64>::new(); ch.recv(); } fn relay(f: fn()) { f(); } @effects(no_wait) fn guard(f: fn()) { relay(f); } fn elsewhere() { relay(wait); }",
-            None,
+            Some(ErrorCode::E2610),
         ),
         (
             "waiting named function value",
@@ -1170,7 +1170,9 @@ fn effect_contract_polymorphic_perspectives() {
             if [
                 "unknown interface target",
                 "unknown function parameter",
+                "uncalled function parameter",
                 "unknown helper callback",
+                "uncalled helper callback",
                 "unverified ffi",
                 "ffi cannot prove no suspend",
             ]
@@ -1187,6 +1189,20 @@ fn effect_contract_polymorphic_perspectives() {
         } else {
             assert!(codes.is_empty(), "{label}: {errors:?}");
         }
+    }
+}
+
+#[test]
+fn no_wait_contract_allows_unused_callback_parameters() {
+    for source in [
+        "@effects(no_wait) fn guard(f: fn()) {}",
+        "fn relay(f: fn()) {} @effects(no_wait) fn guard(f: fn()) { relay(f); }",
+    ] {
+        let errors = check_source(source);
+        assert!(
+            errors.iter().all(|d| d.severity != Severity::Error),
+            "{source}: {errors:?}"
+        );
     }
 }
 

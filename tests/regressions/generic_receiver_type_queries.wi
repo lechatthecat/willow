@@ -3,9 +3,9 @@
 // show compiler-internal instantiation aliases.
 
 interface PQueue<T> {
-    fn pop(self) -> Option<T>;
-    fn push(self, value: T);
-    fn peek_or(self, fallback: T) -> T {
+    fn pop(&mut self) -> Option<T>;
+    fn push(&mut self, value: T);
+    fn peek_or(&mut self, fallback: T) -> T {
         let found = self.pop();
         return match found {
             Some(v) => v,
@@ -21,13 +21,13 @@ class Heap<T> implements PQueue<T> {
         self.item = None;
         self.less = less;
     }
-    pub fn pop(self) -> Option<T> {
+    pub fn pop(&mut self) -> Option<T> {
         let less = self.less;
         let current = self.item;
         self.item = None;
         return current;
     }
-    pub fn push(self, value: T) {
+    pub fn push(&mut self, value: T) {
         let less = self.less;
         let current = self.item;
         self.item = match current {
@@ -35,7 +35,7 @@ class Heap<T> implements PQueue<T> {
             None => Some(value),
         };
     }
-    pub fn pair(self, other: T) -> Pair<T, T> {
+    pub fn pair(&mut self, other: T) -> Pair<T, T> {
         let held = self.pop();
         return new Pair<T, T>(other, other);
     }
@@ -53,7 +53,7 @@ class Patient {
     pub id: i64;
 }
 
-fn drain<T>(queue: PQueue<T>, fallback: T) -> T {
+fn drain<T>(queue: &mut PQueue<T>, fallback: T) -> T {
     let next = queue.pop();
     return queue.peek_or(fallback);
 }
@@ -71,7 +71,7 @@ fn main() {
     let swapped = pair.swap();
     let nested = new Heap<Option<Patient>>(|a: Option<Patient>, b: Option<Patient>| true);
     let maybe = nested.pop();
-    let fallback = drain(waiting, new Patient(9));
+    let fallback = drain(&mut waiting, new Patient(9));
     println(first.id);
     println(swapped.first);
     println(fallback.id);

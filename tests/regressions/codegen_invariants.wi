@@ -41,7 +41,7 @@ class Person implements Named {
     }
 
     // Direct class dispatch, not routed through any interface.
-    pub fn bump(self) -> i64 {
+    pub fn bump(&mut self) -> i64 {
         self.score = self.score + 1;
         return self.score;
     }

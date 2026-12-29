@@ -125,7 +125,7 @@ fn generic_bodies_report_template_types_without_aliases() {
             ("let next", 0, "next", "Option<T>"),
             // Declarations keep their generic signatures.
             (
-                "fn pop(self) -> Option<T> {",
+                "fn pop(&mut self) -> Option<T> {",
                 0,
                 "pop",
                 "fn<T>() -> Option<T>",
@@ -178,9 +178,12 @@ fn builtin_members_and_plain_symbols_are_unchanged() {
     let display = result["result"]["type_display"].as_str().unwrap_or("");
     assert!(!display.contains('T') && !display.contains('$'), "{result}");
     // A static generic function call keeps its declaration signature.
-    let at = byte(SOURCE, "drain(waiting", 0, "drain");
+    let at = byte(SOURCE, "drain(&mut waiting", 0, "drain");
     let result = type_at(&mut session, &revision, "main.wi", at);
-    assert_eq!(result["result"]["type_display"], "fn<T>(PQueue<T>, T) -> T");
+    assert_eq!(
+        result["result"]["type_display"],
+        "fn<T>(&mut PQueue<T>, T) -> T"
+    );
 }
 
 #[test]
