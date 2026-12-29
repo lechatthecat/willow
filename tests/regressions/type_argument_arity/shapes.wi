@@ -6,7 +6,7 @@ module shapes;
 
 // Declarations are judged once the whole module is registered, so this
 // interface may name `Wrap<i64>` before `Wrap` is declared, and `Self`
-// stands for whichever class implements it.
+// stands for this interface.
 pub interface Labelled {
     fn label(self, w: Wrap<i64>) -> String;
     fn me(self) -> Self;
@@ -44,7 +44,7 @@ pub class Doubler implements Conv<i64>, Labelled {
             Wrap::Empty => "empty",
         };
     }
-    pub fn me(self) -> Doubler { return new Doubler(self.n); }
+    pub fn me(self) -> Labelled { return new Doubler(self.n); }
 }
 
 // A module function whose return type is a prelude generic. The original

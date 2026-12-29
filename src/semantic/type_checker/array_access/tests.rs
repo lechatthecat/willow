@@ -7561,12 +7561,12 @@ fn call_storage_fixed_callback_inputs_require_complete_literals() {
             "run([reader],a);run([writer],a);",
             Some(ErrorCode::E0301),
         ),
-        ("pub ", "run([reader],a);", Some(ErrorCode::E2408)),
-        ("", "let alias=run;run([reader],a);", Some(ErrorCode::E2408)),
+        ("pub ", "run([reader],a);", None),
+        ("", "let alias=run;run([reader],a);", None),
         (
             "",
             "let fs:[fn(V);1]=[reader];fs[0]=writer;run(fs,a);",
-            Some(ErrorCode::E2408),
+            None,
         ),
     ] {
         let src = format!(
@@ -7574,7 +7574,8 @@ fn call_storage_fixed_callback_inputs_require_complete_literals() {
         );
         let ds = errors(&src);
         // The writer declaration is itself invalid under the by-value rule,
-        // even when only reader is selected. Preserve the separate call proof.
+        // even when only reader is selected. Known writers add a call-site
+        // error; unknown targets retain the by-value parameter contract.
         let expected: Vec<_> = std::iter::once(ErrorCode::E0301).chain(code).collect();
         assert_eq!(
             ds.iter().map(|d| d.code).collect::<Vec<_>>(),
@@ -17901,4 +17902,126 @@ fn recursive_wait_witness_identifies_the_waiting_operation() {
             .any(|d| d.code == ErrorCode::E2604 && format!("{d:?}").contains("Channel.recv")),
         "{ds:?}"
     );
+}
+
+#[test]
+fn nested_readonly_callback_template_growth() {
+    for unrelated in ["", "println(1);"] {
+        for depth in [8, 16, 32, 64, 128] {
+            let source = format!(
+                "fn apply<T>(x:T,f:fn(T)->T)->T{{f(x)}}fn test()->i64{{{unrelated}let result={}a{};{unrelated}result}}",
+                "apply(1, |a:i64| ".repeat(depth),
+                ")".repeat(depth)
+            );
+            super::CLOSURE_COPIES.set(0);
+            super::ACCESS_PEAK.set(0);
+            check_capabilities(&source, None);
+            let copies = super::CLOSURE_COPIES.get();
+            let peak = super::ACCESS_PEAK.get();
+            println!(
+                "nested readonly depth={depth} unrelated={unrelated:?} copies={copies} peak={peak}"
+            );
+            assert_eq!(copies, 0);
+            assert!(peak <= 16 * depth + 32);
+        }
+    }
+    for width in [4, 16, 64, 128] {
+        let source = format!(
+            "fn apply<T>(x:T,f:fn(T)->T)->T{{f(x)}}fn test()->i64{{apply(1, |a:i64|{{{}a}})}}",
+            "apply(1, |b:i64| b);".repeat(width)
+        );
+        super::CLOSURE_COPIES.set(0);
+        super::ACCESS_PEAK.set(0);
+        check_capabilities(&source, None);
+        let copies = super::CLOSURE_COPIES.get();
+        let peak = super::ACCESS_PEAK.get();
+        println!("sibling readonly width={width} copies={copies} peak={peak}");
+        assert_eq!(copies, 0);
+        assert!(peak <= 32 * width + 32);
+    }
+}
+
+#[test]
+fn extracted_named_callback_inputs_preserve_capture_writes() {
+    for visibility in ["", "pub "] {
+        for (ty, value) in [
+            ("i64", "1"),
+            ("i32", "1"),
+            ("f64", "1.0"),
+            ("bool", "true"),
+            ("String", "\"a\""),
+        ] {
+            for alias in [false, true] {
+                for writes in [false, true] {
+                    let write = if writes {
+                        format!("captured={value};")
+                    } else {
+                        String::new()
+                    };
+                    let callback = format!("||{{{write}captured}}");
+                    let (binding, actual) = if alias {
+                        (
+                            format!("let callback={callback};let alias=callback;"),
+                            "alias".to_owned(),
+                        )
+                    } else {
+                        (String::new(), callback)
+                    };
+                    let source = format!(
+                        "{visibility}fn invoke<T>(f:fn()->T)->T{{f()}}fn test(){{let mut captured:{ty}={value};{binding}let outer=|n:i64|{{invoke({actual});n}};outer(1);}}"
+                    );
+                    check_capabilities(&source, writes.then_some(ErrorCode::E0301));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn call_storage_independent_callback_results_preserve_unwind() {
+    for call in ["f()", "invoke(f)"] {
+        let unknown = format!(
+            "class V{{pub row:Array<i64>;}}fn invoke(f:fn()->i64)->i64{{f()}}fn test(a:Array<i64>,f:fn()->i64){{let w=new V([0]);w.row=a;defer{{w.row[0]=42;}}{call};w.row=[0];}}"
+        );
+        check_capabilities(&unknown, Some(ErrorCode::E0301));
+        for (body, code) in [
+            ("w.n", None),
+            ("w.row[0]", Some(ErrorCode::E0301)),
+            ("return w.n;let unused=w.row[0];", None),
+        ] {
+            let source = format!(
+                "class V{{pub row:Array<i64>;pub n:i64;}}fn invoke(f:fn()->i64)->i64{{f()}}fn test(a:Array<i64>){{let w=new V([0],1);w.row=a;let f=||{{{body}}};defer{{w.row[0]=42;}}{call};w.row=[0];}}"
+            );
+            check_capabilities(&source, code);
+        }
+    }
+}
+
+#[test]
+fn direct_callback_dispatch_shares_nested_writers() {
+    for width in [1, 2, 4, 8, 16] {
+        for depth in [4, 8, 16, 32] {
+            let mut source = String::from(
+                "fn invoke(f:fn()->i64)->i64{f()}fn test(a:Array<i64>){let mut value=0;let w0=||{value=1;};",
+            );
+            for i in 1..=depth {
+                source.push_str(&format!(
+                    "let w{i}=||{{{}}};",
+                    format!("w{}();", i - 1).repeat(width)
+                ));
+            }
+            source.push_str(&format!("w{depth}();let read=||a[0]+value;invoke(read);}}"));
+            super::CLOSURE_COPIES.set(0);
+            super::ACCESS_PEAK.set(0);
+            check_capabilities(&source, None);
+            let copies = super::CLOSURE_COPIES.get();
+            let peak = super::ACCESS_PEAK.get();
+            println!("direct writer depth={depth} width={width} copies={copies} peak={peak}");
+            // Each distinct call site keeps an ordered context for a body
+            // containing `width` calls. Bound contexts times body size,
+            // independently of the exponentially many execution paths.
+            assert!(copies <= 16 * depth * width * (width + 1));
+            assert!(peak <= 64 * (depth + 1) * (width + 1) * (width + 1));
+        }
+    }
 }

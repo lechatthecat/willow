@@ -2177,7 +2177,9 @@ mod tests {
             )
             .parse();
             assert!(errors.is_empty(), "{errors:?}");
-            let (facts, work) = solve_counted(&[("", &program)], &HashMap::new(), None);
+            let (mut facts, work) = solve_counted(&[("", &program)], &HashMap::new(), None);
+            // Count source declarations separately from implicit prelude methods.
+            facts.retain(|span, _| span.file_id != crate::diagnostics::FileId(u32::MAX));
             assert_eq!(facts.len(), n);
             assert!(
                 facts
@@ -2209,7 +2211,9 @@ mod tests {
             )
             .parse();
             assert!(errors.is_empty(), "{errors:?}");
-            let (facts, work) = solve_counted(&[("", &program)], &HashMap::new(), None);
+            let (mut facts, work) = solve_counted(&[("", &program)], &HashMap::new(), None);
+            // Count source declarations separately from implicit prelude methods.
+            facts.retain(|span, _| span.file_id != crate::diagnostics::FileId(u32::MAX));
             assert_eq!(facts.len(), n + 2);
             assert!(work.total() <= 24 * n + 24, "{n}: {work:?}");
             let Item::Class(base) = &program.items[0] else {
@@ -2221,6 +2225,12 @@ mod tests {
     }
     #[test]
     fn array_method_summary_deep_families_have_linear_discovery_and_storage() {
+        let (empty, errors) =
+            crate::parser::Parser::new(crate::lexer::Lexer::new("").tokenize().expect("tokens"))
+                .parse();
+        assert!(errors.is_empty());
+        // Keep fixed prelude work separate from the input-dependent bound.
+        let (_, baseline) = solve_counted(&[("", &empty)], &HashMap::new(), None);
         for overrides in [false, true] {
             for n in [16, 64, 256] {
                 let mut source = String::new();
@@ -2248,10 +2258,22 @@ mod tests {
                 .parse();
                 assert!(errors.is_empty(), "{errors:?}");
                 let (facts, measured) = solve_counted(&[("", &program)], &HashMap::new(), None);
-                assert!(measured.discovery <= 10 * n, "{n}: {measured:?}");
-                assert!(measured.nodes <= 4 * n + 2, "{n}: {measured:?}");
-                assert!(measured.edges <= 5 * n, "{n}: {measured:?}");
-                assert!(measured.propagation <= 10 * n, "{n}: {measured:?}");
+                assert!(
+                    measured.discovery <= 10 * n + baseline.discovery,
+                    "{n}: {measured:?}"
+                );
+                assert!(
+                    measured.nodes <= 4 * n + 2 + baseline.nodes,
+                    "{n}: {measured:?}"
+                );
+                assert!(
+                    measured.edges <= 5 * n + baseline.edges,
+                    "{n}: {measured:?}"
+                );
+                assert!(
+                    measured.propagation <= 10 * n + baseline.propagation,
+                    "{n}: {measured:?}"
+                );
                 let Item::Class(last) = &program.items[n - 1] else {
                     panic!("class");
                 };
@@ -2344,7 +2366,9 @@ mod projection_tests {
                 ] {
                     counter.set(0);
                 }
-                let facts = solve(&[("", &p)], &HashMap::new());
+                let mut facts = solve(&[("", &p)], &HashMap::new());
+                // Count source declarations separately from implicit prelude methods.
+                facts.retain(|span, _| span.file_id != crate::diagnostics::FileId(u32::MAX));
                 assert_eq!(facts.len(), helpers);
                 assert!(facts.values().all(|e| !e.unknown && e.write.is_none()));
                 assert_eq!(MEMBER_REQUESTS.get(), 2 * r);

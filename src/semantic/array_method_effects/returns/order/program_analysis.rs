@@ -2217,10 +2217,28 @@ impl Program {
 
     pub(super) fn resolve_edges(&mut self, entry: &[bool], complete: &[bool]) {
         self.schedule_loads();
+        let invoked: HashSet<_> = self
+            .steps
+            .iter()
+            .filter_map(|step| {
+                if let Step::Invoke(_, _, output, _) = step {
+                    Some(*output)
+                } else {
+                    None
+                }
+            })
+            .collect();
         // Retain the edge for unknown or forwarded potentially failing
         // operations. A fully replayed body supplies its own panic points.
         self.steps.retain_mut(|s| {
             if let Step::CallEdge(id) = s {
+                // Ordered callback dispatch supplies the selected body's
+                // exceptional exits; an unresolved target supplies Panic too.
+                // A second unconditional edge would make even a known reader
+                // unwind before it executes.
+                if invoked.contains(id) {
+                    return false;
+                }
                 if let Node::Call(callee, _) = self.nodes[*id]
                     && complete[callee]
                     && !entry[callee]

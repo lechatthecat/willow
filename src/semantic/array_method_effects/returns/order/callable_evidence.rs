@@ -550,6 +550,60 @@ impl Proofs {
             .collect()
     }
 
+    fn named_callback_actuals(
+        &self,
+        bodies: &[&Program],
+        offsets: &[Id],
+        references: &HashMap<Id, Vec<(Id, Id)>>,
+    ) -> HashMap<(Id, usize), Vec<Id>> {
+        // Extraction moves calls and their operands into lexical programs.
+        // Inventory the current locations once; pre-extraction references only
+        // certify that every source call was present before this move.
+        let mut relocated = HashMap::<Id, Vec<(Id, Id)>>::new();
+        for (owner, body) in bodies.iter().enumerate() {
+            for (at, node) in body.nodes.iter().enumerate() {
+                if let Node::Call(callee, _) = node
+                    && self.closed.contains_key(callee)
+                {
+                    relocated.entry(*callee).or_default().push((owner, at));
+                }
+            }
+        }
+        let mut actuals = HashMap::<(Id, usize), Vec<Id>>::new();
+        for (&callee, original_sites) in references {
+            let (span, count, slots) = &self.closed[&callee];
+            let Some(sites) = relocated.get(&callee) else {
+                continue;
+            };
+            if original_sites.len() != *count
+                || sites.len() != *count
+                || self.escaped.contains(span)
+            {
+                continue;
+            }
+            for slot in slots {
+                let CallbackSlot::Direct(slot) = *slot else {
+                    continue;
+                };
+                let mut values = Vec::new();
+                let valid = sites.iter().all(|&(caller, at)| {
+                    let Node::Call(_, args) = &bodies[caller].nodes[at] else {
+                        return false;
+                    };
+                    let Some(&arg) = args.get(slot) else {
+                        return false;
+                    };
+                    values.push(offsets[caller] + arg);
+                    true
+                });
+                if valid && !values.is_empty() {
+                    actuals.insert((callee, slot), values);
+                }
+            }
+        }
+        actuals
+    }
+
     // Prove only the absence of formal rebinding. Value dependencies are
     // conjunctive, so no per-value set of callable targets is materialized.
     pub(super) fn non_rebinding_calls(
@@ -572,30 +626,7 @@ impl Proofs {
         let mut edges = vec![Vec::new(); size];
         let mut good = vec![true; size];
         good[..originals].copy_from_slice(complete);
-        let mut actuals = HashMap::<(Id, usize), Vec<Id>>::new();
-        for (&callee, sites) in references {
-            let (span, count, slots) = &self.closed[&callee];
-            if sites.len() != *count || self.escaped.contains(span) {
-                continue;
-            }
-            for slot in slots {
-                if !matches!(slot, CallbackSlot::Direct(_)) {
-                    continue;
-                }
-                let mut values = Vec::new();
-                let valid = sites.iter().all(|&(caller, at)| {
-                    let Some(ids) = slot.actuals(&self.bodies[caller], &programs[caller], at)
-                    else {
-                        return false;
-                    };
-                    values.extend(ids.iter().map(|id| offsets[caller] + id));
-                    true
-                });
-                if valid && !values.is_empty() {
-                    actuals.insert((callee, slot.index()), values);
-                }
-            }
-        }
+        let mut actuals = self.named_callback_actuals(&bodies, &offsets, references);
         Self::capture_actuals(
             &bodies,
             &offsets,

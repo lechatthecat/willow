@@ -288,6 +288,7 @@ enum TemplateResult {
 #[derive(Clone)]
 struct Template {
     forwarded: Option<Vec<usize>>,
+    independent_result: bool,
     may_panic: bool,
     depth: usize,
     root: usize,
@@ -660,8 +661,8 @@ impl TypeChecker {
                 self.array_expression_effect(expr, &access)
             };
             let ordered_effects = effect.is_some_and(|e| e.order.is_some());
-            // A stable local closure has already replayed its body checks
-            // with the actuals, even when the result is a scalar.
+            // A stable local closure supplies its own body checks, either
+            // immediately or through the shared ordered call dispatcher.
             let local_closure = matches!(&expr.kind,ExprKind::Call{data} if self.symbols.lookup_var(&data.callee).is_some_and(|var|access.lambda_results.contains_key(&var.declaration_span)));
             let summary_reads = ordered_effects
                 || builtin_reader
@@ -1233,13 +1234,30 @@ impl TypeChecker {
                 if let Some(info) = self.symbols.lookup_var(&data.callee) {
                     if let Some(&body) = access.lambda_results.get(&info.declaration_span) {
                         let args: Vec<_> = data.args.iter().map(|a| a.expr.id()).collect();
-                        self.invoke_target(
-                            access,
-                            Callback::Lambda(body, None),
-                            (&args, &[]),
-                            expr.id(),
-                            expr.span(),
-                        );
+                        let canonical = access.forwarded.get(&body).copied().unwrap_or(body);
+                        if access
+                            .templates
+                            .get(&canonical)
+                            .is_some_and(|t| t.forwarded.is_some())
+                        {
+                            self.invoke_target(
+                                access,
+                                Callback::Lambda(body, None),
+                                (&args, &[]),
+                                expr.id(),
+                                expr.span(),
+                            );
+                        } else {
+                            // Keep a call edge until the shared ordered dispatcher
+                            // instantiates this body. Eager expansion duplicates a
+                            // nested writer's whole body at every lexical call.
+                            if self.lambda_non_rebinding(access, body) {
+                                access.non_rebinding_calls.insert(expr.id());
+                            }
+                            let target = ExprId::fresh();
+                            access.read(target, info.declaration_span);
+                            access.schedule(target, args.into_iter(), expr.id(), expr.span());
+                        }
                         return;
                     }
                     if aliases {
@@ -1441,6 +1459,23 @@ impl TypeChecker {
         self.local
             .array_access
             .begin_lambda(forward, !lambda.params.is_empty())
+    }
+    pub(super) fn finish_array_lambda(
+        &mut self,
+        lambda: Expr<&LambdaExpr>,
+        ty: &Type,
+        start: [usize; 8],
+    ) {
+        let mut access = std::mem::take(&mut self.local.array_access);
+        let (parameter_types, independent_result) = match ty {
+            Type::Fn(params, result) | Type::Closure(params, result) => (
+                params.as_slice(),
+                self.storage_independent(result, &mut access.independent),
+            ),
+            _ => (&[][..], false),
+        };
+        access.finish_lambda(lambda, parameter_types, independent_result, start);
+        self.local.array_access = access;
     }
     pub(super) fn bind_array_local(&mut self, s: &LetStmt) {
         // An immutable alias of a closed callable denotes its original

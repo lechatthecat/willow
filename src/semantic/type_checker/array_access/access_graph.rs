@@ -152,6 +152,7 @@ impl Access {
         &mut self,
         lambda: Expr<&LambdaExpr>,
         parameter_types: &[Type],
+        independent_result: bool,
         [n, s, l, c, w, d, r, e]: [usize; 8],
     ) {
         let end = self.events.len();
@@ -210,6 +211,7 @@ impl Access {
         capture_nodes.sort_unstable();
         let mut template = Template {
             forwarded: None,
+            independent_result,
             may_panic: false,
             depth: self.lambda_starts.len() + 1,
             root,
@@ -327,6 +329,17 @@ impl Access {
         {
             return None;
         }
+        // Rebinding a captured local still requires a callable capability,
+        // even when the returned value carries no mutable storage.
+        if self.captures[template.captures.clone()]
+            .iter()
+            .any(|&(depth, _, to)| depth == template.depth && !template.nodes.contains(&to))
+        {
+            return None;
+        }
+        if template.independent_result {
+            return Some(Vec::new());
+        }
         match self.template_aliases(template) {
             TemplateResult::Inputs(inputs) => return Some(inputs),
             TemplateResult::Unknown => return None,
@@ -420,6 +433,13 @@ impl Access {
         args: &[ExprId],
         result: ExprId,
     ) -> bool {
+        // An empty certified result has no captured storage capability to
+        // transfer through the invocation's read-only callable loan.
+        if self.active_callable_loan.is_some()
+            && !template.forwarded.as_ref().is_some_and(Vec::is_empty)
+        {
+            return false;
+        }
         if let Some(inputs) = &template.forwarded {
             let parameters: HashMap<_, _> = template
                 .params
@@ -479,9 +499,7 @@ impl Access {
             return;
         };
         let args: Vec<_> = args.into_iter().collect();
-        if self.active_callable_loan.is_none()
-            && self.invoke_forwarded(&template, parent, &args, result)
-        {
+        if self.invoke_forwarded(&template, parent, &args, result) {
             return;
         }
         #[cfg(test)]

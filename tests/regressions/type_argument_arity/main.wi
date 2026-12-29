@@ -126,7 +126,7 @@ fn main() {
     println(convert(new shapes::Doubler(21)));
 
     // An interface declared before the enum its signature names, with `Self`
-    // resolving to the implementing class.
+    // resolving to that interface.
     let d = new shapes::Doubler(1);
     println(d.me().label(shapes::maybe(3)));
 
