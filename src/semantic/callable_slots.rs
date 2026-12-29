@@ -930,7 +930,7 @@ impl<'a> Index<'a> {
             .map(|(_, c)| {
                 c.base_class
                     .as_ref()
-                    .and_then(|base| class_names.lookup(c.span.file_id, base.name()))
+                    .and_then(|base| class_names.lookup(c.span.file_id, &base.spelling()))
             })
             .collect();
         let fields = classes

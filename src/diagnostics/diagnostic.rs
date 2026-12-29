@@ -85,6 +85,10 @@ pub struct Diagnostic {
     /// Kept in caches (including coordinate remapping), never in public output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) task_loan_origin: Option<Span>,
+    /// A callee write witness in array-evidence coordinates. Other labels
+    /// were produced from the current syntax, including task-loan locations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) array_evidence_witness: Option<Span>,
     pub labels: Vec<Label>,
     pub notes: Vec<String>,
     pub helps: Vec<String>,
@@ -109,6 +113,7 @@ mod observed {
         purity_obligation: &'a bool,
         capture_witness: &'a Option<CaptureWitness>,
         task_loan_origin: &'a Option<Span>,
+        array_evidence_witness: &'a Option<Span>,
         labels: &'a Vec<Label>,
         notes: &'a Vec<String>,
         helps: &'a Vec<String>,
@@ -128,6 +133,7 @@ mod observed {
             purity_obligation,
             capture_witness,
             task_loan_origin,
+            array_evidence_witness,
             labels,
             notes,
             helps,
@@ -144,6 +150,7 @@ mod observed {
             purity_obligation,
             capture_witness,
             task_loan_origin,
+            array_evidence_witness,
             labels,
             notes,
             helps,
@@ -215,11 +222,17 @@ impl Diagnostic {
             purity_obligation: false,
             capture_witness: None,
             task_loan_origin: None,
+            array_evidence_witness: None,
             labels: Vec::new(),
             notes: Vec::new(),
             helps: Vec::new(),
             fix_suggestions: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_array_evidence_witness(mut self, span: Span) -> Self {
+        self.array_evidence_witness = Some(span);
+        self
     }
 
     pub fn with_phase(mut self, phase: DiagnosticPhase) -> Self {

@@ -67,18 +67,21 @@ impl AccessReason {
             // as a direct call; keep the callee's operation as the witness.
             return TypeChecker::error_at(ErrorCode::E0301, "cannot mutate a read-only array argument", span, format!("this call mutates the array with `{method}`"))
                 .with_label(Label::secondary(*write, format!("`{method}` is a mutating array method")))
+                .with_array_evidence_witness(*write)
                 .with_label(Label::secondary(origin, "array parameter is read-only"))
                 .with_help("use an independent array copy, or, if modifying the caller's array is intended, declare the parameter as `&mut` and pass a mutable place with `&mut`");
         }
         if let Self::AggregateWrite(write) = self {
             return TypeChecker::error_at(ErrorCode::E0301, "cannot mutate a read-only array argument", span, "this call mutates the array")
                 .with_label(Label::secondary(*write, "the array is mutated here"))
+                .with_array_evidence_witness(*write)
                 .with_label(Label::secondary(origin, "array parameter is read-only"))
                 .with_help("use an independent array copy, or, if modifying the caller's array is intended, declare the parameter as `&mut` and pass a mutable place with `&mut`");
         }
         if let Self::MethodWrite(field, write) = self {
             return TypeChecker::error_at(ErrorCode::E0301, "cannot mutate an element of a read-only array argument", span, format!("this call writes field `{field}`"))
                 .with_label(Label::secondary(*write, format!("field `{field}` is written here")))
+                .with_array_evidence_witness(*write)
                 .with_label(Label::secondary(origin, "array parameter is read-only"))
                 .with_help("if modifying the caller's data is intended, declare the array parameter as `&mut` and pass `&mut`; for read-only use, copy the affected objects or use FrozenArray with read-only methods");
         }

@@ -225,6 +225,8 @@ struct Request<'a> {
     index: &'a Index,
     scope: &'a Templates,
     edits: HashMap<FunctionId, &'a source::Edit>,
+    forced: HashSet<FunctionId>,
+    shift: Option<source::Shift>,
 }
 
 impl Request<'_> {
@@ -241,12 +243,9 @@ impl Request<'_> {
             let anchor = source.span(id).context("abstract source anchor")?;
             let mut current = anchor;
             if self.db.shifts.is_empty() {
-                self.edits
-                    .values()
-                    .next()
-                    .expect("edited unit")
-                    .shift
-                    .relocate(&mut current);
+                if let Some(shift) = self.shift.filter(|shift| shift.file == current.file_id) {
+                    shift.relocate(&mut current);
+                }
             } else {
                 self.db.shifts.relocate(&mut current);
             }
@@ -295,13 +294,12 @@ impl Request<'_> {
                     self.db.sources[&owner].relocate_proof(&mut contract.span);
                     if !self.db.shifts.is_empty() {
                         self.db.shifts.relocate(&mut contract.span);
-                    } else if self.unit == owner {
-                        self.edits
-                            .values()
-                            .next()
-                            .expect("edited unit")
+                    } else if self.unit == owner
+                        && let Some(shift) = self
                             .shift
-                            .relocate(&mut contract.span);
+                            .filter(|shift| shift.file == contract.span.file_id)
+                    {
+                        shift.relocate(&mut contract.span);
                     }
                 }
                 checker.generics.template_contracts.insert(id, obligations);
@@ -471,7 +469,7 @@ impl Request<'_> {
         let mut patch = Patch::default();
         let mut queue = BTreeMap::new();
         let mut detached = HashSet::new();
-        for &id in self.edits.keys() {
+        for &id in self.edits.keys().chain(&self.forced) {
             if self.index.readers(id).is_some() {
                 self.enqueue(id, &mut queue);
             } else if self.index.facts.summaries.contains_key(&id) {
@@ -479,10 +477,10 @@ impl Request<'_> {
             }
         }
         // Discover edited detached adjacency before a reconnection.
-        if !detached.is_empty() {
-            self.evaluate(&detached, &mut patch)?;
-        }
         let mut errors = Vec::new();
+        if !detached.is_empty() {
+            errors.extend(self.evaluate(&detached, &mut patch)?);
+        }
         let mut solved = HashSet::new();
         while let Some((rank, mut group)) = queue.pop_first() {
             PublicationReads::check()?;
@@ -552,6 +550,11 @@ impl RetainedFrontend {
         &mut self,
         owners: &mut [(UnitId, source::Edit)],
     ) -> Result<Vec<(UnitId, Patch)>> {
+        let shift = self
+            .shifts
+            .is_empty()
+            .then(|| owners.first().map(|(_, edit)| edit.shift))
+            .flatten();
         let mut requests = HashMap::new();
         for (unit, edit) in owners.iter() {
             let source = &self.sources[unit];
@@ -567,16 +570,56 @@ impl RetainedFrontend {
                         index,
                         scope,
                         edits: HashMap::new(),
+                        forced: HashSet::new(),
+                        shift,
                     })
                     .edits
                     .insert(source.source_id(edit), edit);
             }
         }
+        for (unit, forced) in self.pending_source_arrays()? {
+            let scope = self.sources[&unit]
+                .templates
+                .as_deref()
+                .context("array reader template scope")?;
+            let index = scope
+                .evidence
+                .as_deref()
+                .context("array reader template evidence")?;
+            anyhow::ensure!(
+                forced
+                    .iter()
+                    .all(|id| index.facts.summaries.contains_key(id)),
+                "array source reader has no abstract summary"
+            );
+            requests
+                .entry(unit)
+                .or_insert_with(|| Request {
+                    db: self,
+                    unit,
+                    index,
+                    scope,
+                    edits: HashMap::new(),
+                    forced: HashSet::new(),
+                    shift,
+                })
+                .forced
+                .extend(forced);
+        }
+        let mut completed = HashSet::new();
         let mut updates = Vec::new();
         let mut diagnostics = Vec::new();
         let mut rejected = HashSet::new();
         for (unit, request) in requests {
             let (patch, mut items) = request.stage()?;
+            anyhow::ensure!(
+                request
+                    .forced
+                    .iter()
+                    .all(|id| patch.facts.summaries.contains_key(id)),
+                "array source reader was not rechecked"
+            );
+            completed.extend(patch.facts.summaries.keys().map(|&id| (unit, id)));
             crate::query_stats::query_cache(|| {
                 serde_json::json!({"template_dependencies":{
                     "edges":patch.edges,"bodies":patch.bodies,"regions":patch.regions
@@ -604,6 +647,7 @@ impl RetainedFrontend {
                     rejected.contains(&(*unit, self.sources[unit].source_id(edit)));
             }
         }
+        self.acknowledge_source_arrays(&completed)?;
         self.diagnostics.extend(diagnostics);
         Ok(updates)
     }

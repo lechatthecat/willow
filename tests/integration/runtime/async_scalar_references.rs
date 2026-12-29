@@ -259,7 +259,8 @@ fn async_mut_scalar_reference_pending_conflicts() {
             "import std::collections::Array; class Box {{ pub value: i64; }} fn update(x: &mut i64) {{ yield(); x = 2; }} fn main() {{ let mut x = 1; let b = new Box(1); let values: Array<i64> = [1]; let a = spawn update(&mut {place}); let second = spawn update(&mut {place}); a.join(); second.join(); }}"
         );
         let errors = compile_error_stderr(&source);
-        assert!(errors.contains("E1706"), "{source}\n{errors}");
+        let code = if place == "x" { "E1706" } else { "E2408" };
+        assert!(errors.contains(code), "{source}\n{errors}");
     }
 }
 

@@ -626,3 +626,30 @@ fn task_loan_diagnostics_canonical_origin_work_and_cycles() {
     assert_eq!(roots[&span(1)], roots[&span(2)]);
     assert_eq!(roots[&span(3)], span(3));
 }
+
+#[test]
+fn task_loan_unknown_reference_uses_share_only_the_live_boundary() {
+    for uses in [1, 2, 8, 16, 32] {
+        for first_joined in [false, true] {
+            for second_joined in [false, true] {
+                let first_join = if first_joined { "first.join();" } else { "" };
+                let second_join = if second_joined { "second.join();" } else { "" };
+                let reads = "println(a.value);".repeat(uses);
+                let found = errors(&format!(
+                    "class Cell{{pub value:i64;pub fn put(&mut self){{self.value=7;}}}}fn replace(x:&mut Cell,y:Cell){{x=y;}}fn main(){{let mut a=new Cell(1);let b=new Cell(2);let c=new Cell(3);replace(&mut a,b);let first=spawn c.put();let second=spawn b.put();{first_join}{second_join}{reads}}}"
+                ));
+                let count = usize::from(!first_joined || !second_joined);
+                assert_eq!(
+                    found.len(),
+                    count,
+                    "{uses} {first_joined} {second_joined}: {found:?}"
+                );
+                assert_eq!(loans(&found).len(), count);
+                if let Some(diagnostic) = found.first() {
+                    assert!(reason(diagnostic, "identity"));
+                    assert!(diagnostic.labels.len() >= uses);
+                }
+            }
+        }
+    }
+}

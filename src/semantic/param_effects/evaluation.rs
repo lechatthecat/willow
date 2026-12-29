@@ -327,7 +327,9 @@ impl Evaluator<'_> {
             };
             match bound {
                 Some(v) => {
+                    let previous = fx.callback_via.replace(target);
                     self.invoke(pass, fx, v, None, c, span, spawned);
+                    fx.callback_via = previous;
                     if v.unknown {
                         fx.close(h, span);
                     }

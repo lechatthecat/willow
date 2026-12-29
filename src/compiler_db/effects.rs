@@ -66,7 +66,7 @@ impl ParamContract {
     }
 }
 
-pub(crate) type ParamContracts = HashMap<FunctionId, Arc<ParamContract>>;
+pub(crate) type ParamContracts = im::HashMap<FunctionId, Arc<ParamContract>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) enum EffectWitness {
@@ -423,6 +423,9 @@ pub(crate) struct EffectQueries {
     /// Verified contract proofs for this checking session only. Never restored
     /// from persistent runtime summaries or copied across source revisions.
     pub(crate) contract_facts: std::cell::RefCell<HashMap<UnitId, Arc<EffectFacts<EffectWitness>>>>,
+    /// Targets read by every normalized contract level of this capture. A
+    /// missing entry is unavailable evidence, not an empty reader set.
+    pub(crate) contract_reads: std::cell::RefCell<HashMap<UnitId, HashSet<FunctionId>>>,
     /// Parameterized contract summaries of each unit's callables that invoke
     /// their parameters, for the same session as `contract_facts`.
     pub(crate) contract_params: std::cell::RefCell<HashMap<UnitId, Arc<ParamContracts>>>,
@@ -490,6 +493,7 @@ impl Default for EffectQueries {
             purity_defaults: Default::default(),
             loan_retention_facts: Default::default(),
             contract_facts: Default::default(),
+            contract_reads: Default::default(),
             contract_params: Default::default(),
             param_evaluations: Default::default(),
             methods: Default::default(),

@@ -441,7 +441,9 @@ impl RetainedFrontend {
             return self.apply_candidate(unit, edit, None, validate, work, Some(batch));
         }
         if !batch.array_readers.is_empty() {
-            return Err(topology_change("array method effect evidence changed"));
+            return Err(topology_change(
+                "array method readers have no concrete edited body",
+            ));
         }
         batch.finish_declarations(self, validate)
     }

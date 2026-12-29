@@ -364,7 +364,7 @@ impl<'a> Resolver<'a> {
             .map(|c| {
                 c.base_class
                     .as_ref()
-                    .map(|base| self.class(c.span.file_id, base.name()).ok_or(()))
+                    .map(|base| self.class(c.span.file_id, &base.spelling()).ok_or(()))
             })
             .collect();
         let writes: Vec<_> = writes.into_iter().collect();
@@ -915,6 +915,48 @@ mod tests {
             .and_then(|c| c.fields.iter().find(|f| f.name == field))
             .expect("field");
         summary.is_reassigned(&decl.name, decl.span)
+    }
+
+    #[test]
+    fn imported_base_writes_keep_the_declaring_field() {
+        for (import, base) in [
+            ("import provider;", "provider::Base"),
+            ("import provider as model;", "model::Base"),
+            ("import provider::Base;", "Base"),
+            ("import provider::Base as Parent;", "Parent"),
+        ] {
+            let provider = parse("pub open class Base{pub n:i64;}pub class Other{pub n:i64;}");
+            let source = format!(
+                "{import} class Child extends {base}{{pub fn write(self){{self.n=1;}}}}class Other{{pub n:i64;}}"
+            );
+            let (main, errors) = crate::parser::Parser::new(
+                crate::lexer::Lexer::with_file_id(&source, FileId(1))
+                    .tokenize()
+                    .unwrap(),
+            )
+            .parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            let mut writes = HashSet::new();
+            for_each_body(&main, |body, context, params, type_params| {
+                writes.extend(body.collect_with_bindings(context, params, type_params))
+            });
+            let result = FieldWrites::resolve_programs(
+                [("provider", &provider), ("", &main)],
+                None,
+                &writes,
+            );
+            for class in classes(&provider)
+                .chain(classes(&main))
+                .filter(|c| !c.fields.is_empty())
+            {
+                assert_eq!(
+                    result.is_reassigned("n", class.fields[0].span),
+                    class.name == "Base",
+                    "{base}: {}",
+                    class.name
+                );
+            }
+        }
     }
 
     #[test]

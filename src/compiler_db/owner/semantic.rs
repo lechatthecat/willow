@@ -86,8 +86,12 @@ pub fn query(
         stream.set_write_timeout(Some(TRANSPORT_TIMEOUT))?;
         Ok((stream, config))
     })();
-    let Ok((mut stream, config)) = discovery else {
-        return Ok(None);
+    let (mut stream, config) = match discovery {
+        Ok(connection) => connection,
+        Err(error) => {
+            crate::query_stats::query_cache(|| format!("semantic owner unavailable: {error:#}"));
+            return Ok(None);
+        }
     };
     write_frame(&mut stream, &true)?;
     // Once admitted, errors are command failures: replaying locally after output

@@ -1,0 +1,16 @@
+import provider;
+
+interface Reader {
+    @effects(no_io)
+    fn value(self) -> i64;
+}
+
+class Local extends provider::Base implements Reader {}
+
+fn read(reader: Reader) -> i64 {
+    return reader.value();
+}
+
+fn main() {
+    println(read(new Local()));
+}

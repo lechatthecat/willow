@@ -21,6 +21,63 @@ fn edited(span: Span) -> bool {
     span.line >> EDITED != 0
 }
 
+#[cfg(test)]
+mod owner_index_tests {
+    use super::*;
+
+    #[test]
+    fn retiring_copies_preserves_other_owners_and_declarations() {
+        for count in [1, 8, 64, 256] {
+            let source: String = (0..count).map(|i| format!("fn owner{i}(){{}}")).collect();
+            let tokens = crate::lexer::Lexer::new(&source).tokenize().unwrap();
+            let (mut program, errors) = crate::parser::Parser::new(tokens).parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            let key = callable_span(&program.items[0]);
+            for item in &mut program.items {
+                let Item::Function(function) = item else {
+                    unreachable!()
+                };
+                function.span = key;
+            }
+            let mut anchors = Anchors::default();
+            let mut table = Table::new(
+                vec![(String::new(), program)],
+                &HashMap::new(),
+                Rc::new(ArrayEvidence::new(HashMap::new())),
+                &mut anchors,
+            );
+            let keys = HashSet::from([key]);
+            assert_eq!(table.owners(&keys).len(), count);
+            let evens: HashSet<_> = (0..count)
+                .step_by(2)
+                .map(|i| FunctionId::free(format!("owner{i}")))
+                .collect();
+            let gone = table.retire(&HashMap::from([(0, evens)]), &mut anchors);
+            assert_eq!(gone.is_empty(), count > 1);
+            let remaining = table.owners(&keys);
+            assert_eq!(remaining.len(), count / 2);
+            assert_eq!(table.raws.len(), count / 2);
+            assert_eq!(anchors.keys.len(), count / 2);
+            assert_eq!(
+                remaining
+                    .iter()
+                    .map(|(_, _, id)| *id)
+                    .collect::<HashSet<_>>(),
+                (1..count)
+                    .step_by(2)
+                    .map(|i| FunctionId::free(format!("owner{i}")))
+                    .collect(),
+            );
+            let rest = remaining.into_iter().map(|(_, _, id)| id).collect();
+            table.retire(&HashMap::from([(0, rest)]), &mut anchors);
+            assert!(table.owners(&keys).is_empty());
+            assert!(table.bodies.is_empty());
+            assert!(table.raws.is_empty());
+            assert!(anchors.keys.is_empty());
+        }
+    }
+}
+
 /// One executable declaration, with its identity in the solver.
 struct Body<'a> {
     key: Span,
@@ -87,6 +144,7 @@ struct Table {
     raws: HashMap<BodyId, Raw>,
     /// Bodies by declaration: instances and default copies share one.
     bodies: HashMap<Span, Vec<BodyId>>,
+    owners: HashMap<Span, Vec<(usize, FunctionId)>>,
     /// Declarations of this table that are checked abstractly.
     templates: HashSet<Span>,
     evidence: Rc<ArrayEvidence>,
@@ -110,11 +168,13 @@ impl Table {
     ) -> Self {
         let mut raws = HashMap::new();
         let mut bodies = HashMap::<_, Vec<_>>::new();
+        let mut owners = HashMap::<_, Vec<_>>::new();
         let mut templates = HashSet::new();
-        for (_, program) in &programs {
+        for (unit, (_, program)) in programs.iter().enumerate() {
             each_body(&program.items, |body| {
                 let id = body.block.id;
                 bodies.entry(body.key).or_default().push(id);
+                owners.entry(body.key).or_default().push((unit, body.id));
                 anchors.keys.insert(id, body.key);
                 if body.template {
                     templates.insert(body.key);
@@ -127,6 +187,7 @@ impl Table {
             programs,
             raws,
             bodies,
+            owners,
             templates,
             evidence,
         }
@@ -154,6 +215,11 @@ impl Table {
             bodies.pop();
             if bodies.is_empty() {
                 self.bodies.remove(&key);
+            }
+            let owners = self.owners.get_mut(&key).expect("staged array owner");
+            owners.pop();
+            if owners.is_empty() {
+                self.owners.remove(&key);
             }
         }
         for (unit, old) in before.shells.into_iter().rev() {
@@ -235,11 +301,21 @@ impl Table {
             });
         }
         let mut gone = Vec::new();
+        let mut retired = HashMap::<_, HashSet<_>>::new();
         for (key, body) in dropped {
             self.raws.remove(&body);
             anchors.keys.remove(&body);
+            retired.entry(key).or_default().insert(body);
+        }
+        for (key, retired) in retired {
+            if let Some(owners) = self.owners.get_mut(&key) {
+                owners.retain(|(unit, id)| instances.get(unit).is_none_or(|ids| !ids.contains(id)));
+                if owners.is_empty() {
+                    self.owners.remove(&key);
+                }
+            }
             if let Some(bodies) = self.bodies.get_mut(&key) {
-                bodies.retain(|other| *other != body);
+                bodies.retain(|body| !retired.contains(body));
                 if bodies.is_empty() {
                     self.bodies.remove(&key);
                     gone.push(key);
@@ -255,12 +331,10 @@ impl Table {
         if keys.is_empty() {
             return owners;
         }
-        for (unit, (_, program)) in self.programs.iter().enumerate() {
-            each_body(&program.items, |body| {
-                if keys.contains(&body.key) {
-                    owners.push((body.key, unit, body.id));
-                }
-            });
+        for &key in keys {
+            for &(unit, id) in self.owners.get(&key).into_iter().flatten() {
+                owners.push((key, unit, id));
+            }
         }
         owners
     }
@@ -285,15 +359,22 @@ thread_local! {
     pub(super) static SOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[derive(Default)]
+struct PhaseReads {
+    /// Declarations scheduled for this phase; publish only after completion.
+    checked: HashSet<Span>,
+    /// Readers whose current-phase evidence has not been acknowledged.
+    stale: HashSet<Span>,
+}
+
 struct Undo {
     source: Option<Before>,
     concrete: Before,
     anchors: Anchors,
-    /// Declarations the revision checks again.
-    checked: HashSet<Span>,
-    /// Unedited declarations that read a changed answer and are not queued
-    /// for another check yet.
-    stale: HashSet<Span>,
+    source_reads: PhaseReads,
+    concrete_reads: PhaseReads,
+    /// Source templates that must be checked before this revision is usable.
+    pending_source: HashSet<Span>,
     /// Declarations of which the edit does not name every body.
     partial: HashSet<Span>,
     /// Declarations whose input changed, with their former and new bases.
@@ -421,8 +502,8 @@ fn stale(
     for fact in changed {
         for reader in &reads.facts[&fact] {
             // A replayed query has no body that could be checked again.
-            let key =
-                reader.ok_or_else(|| topology_change("array method effect evidence changed"))?;
+            let key = reader
+                .ok_or_else(|| topology_change("array method evidence has no recorded reader"))?;
             if !checked.contains(&key) {
                 stale.insert(key);
             }
@@ -492,15 +573,12 @@ impl Tables {
     fn supersede(
         old: &ArrayEvidence,
         new: &ArrayEvidence,
-        templates: &HashSet<Span>,
-        undo: &mut Undo,
+        moved: &HashMap<Span, (Span, Span)>,
+        phase: &mut PhaseReads,
     ) -> Result<()> {
-        let stale = stale(old, new, &undo.moved, &undo.checked)?;
-        if stale.iter().any(|key| templates.contains(key)) {
-            return Err(topology_change("array evidence of an unedited template"));
-        }
-        undo.checked.extend(&stale);
-        undo.stale.extend(stale);
+        let stale = stale(old, new, moved, &phase.checked)?;
+        phase.checked.extend(&stale);
+        phase.stale.extend(stale);
         Ok(())
     }
 
@@ -539,7 +617,14 @@ impl Tables {
             let source = self.source.as_mut().expect("source evidence");
             let old = source.solve(dependencies);
             let undo = self.undo.as_mut().expect("staged array evidence");
-            Self::supersede(&old, &source.evidence, &source.templates, undo)?;
+            Self::supersede(&old, &source.evidence, &undo.moved, &mut undo.source_reads)?;
+            undo.pending_source.extend(
+                undo.source_reads
+                    .stale
+                    .iter()
+                    .filter(|key| source.templates.contains(key))
+                    .copied(),
+            );
         }
         Ok(())
     }
@@ -605,6 +690,11 @@ impl Tables {
             _ => return Err(topology_change("array evidence of a new receiver")),
         }
         self.concrete.bodies.entry(key).or_default().push(body);
+        self.concrete
+            .owners
+            .entry(key)
+            .or_default()
+            .push((unit, instance_key(item).0));
         undo.bodies.push(key);
         Ok(())
     }
@@ -698,7 +788,12 @@ impl Tables {
             let old = self.concrete.solve(dependencies);
             let undo = self.undo.as_mut().expect("staged array evidence");
             // Every instance is checked again, so no template is excluded.
-            Self::supersede(&old, &self.concrete.evidence, &HashSet::new(), undo)?;
+            Self::supersede(
+                &old,
+                &self.concrete.evidence,
+                &undo.moved,
+                &mut undo.concrete_reads,
+            )?;
         }
         Ok(changed)
     }
@@ -717,7 +812,7 @@ impl Tables {
         for &(fact, reader) in &concrete.reads().recent {
             if prechecked.contains(&reader)
                 || source.templates.contains(&reader)
-                || !undo.checked.contains(&reader) && reads.contains(fact, reader)
+                || !undo.source_reads.checked.contains(&reader) && reads.contains(fact, reader)
             {
                 continue;
             }
@@ -848,8 +943,9 @@ impl RetainedFrontend {
             source: tables.source.as_ref().map(Table::checkpoint),
             concrete: tables.concrete.checkpoint(),
             anchors: tables.anchors.borrow().clone(),
-            checked: HashSet::new(),
-            stale: HashSet::new(),
+            source_reads: PhaseReads::default(),
+            concrete_reads: PhaseReads::default(),
+            pending_source: HashSet::new(),
             partial: HashSet::new(),
             moved: HashMap::new(),
             expanded: HashSet::new(),
@@ -865,11 +961,68 @@ impl RetainedFrontend {
             let key = index
                 .captured(index.source_id(edit))
                 .ok_or_else(|| topology_change("array evidence of an unknown declaration"))?;
-            undo.checked.insert(key);
+            undo.source_reads.checked.insert(key);
+            undo.concrete_reads.checked.insert(key);
             edits.push((key, item));
         }
         tables.undo = Some(undo);
         tables.stage_source(edits, self.frontend.db.dependencies())
+    }
+
+    /// Snapshot source readers whose evidence changed, without consuming their
+    /// obligation. The abstract checker acknowledges only completed owners.
+    pub(super) fn pending_source_arrays(&self) -> Result<HashMap<UnitId, HashSet<FunctionId>>> {
+        let tables = self.arrays.0.borrow();
+        let undo = tables.undo.as_ref().context("staged source evidence")?;
+        let units = self.units();
+        let mut readers: HashMap<UnitId, HashSet<FunctionId>> = HashMap::new();
+        for key in &undo.pending_source {
+            let owners = tables
+                .source
+                .as_ref()
+                .context("source evidence")?
+                .owners
+                .get(key)
+                .context("array source reader identity")?;
+            for &(unit, id) in owners {
+                readers.entry(units[unit]).or_default().insert(id);
+            }
+        }
+        Ok(readers)
+    }
+
+    pub(super) fn acknowledge_source_arrays(
+        &self,
+        checked: &HashSet<(UnitId, FunctionId)>,
+    ) -> Result<()> {
+        let tables = &mut *self.arrays.0.borrow_mut();
+        let units = self.units();
+        let completed: Vec<_> = tables
+            .undo
+            .as_ref()
+            .context("staged source evidence")?
+            .source_reads
+            .stale
+            .iter()
+            .filter(|key| {
+                tables
+                    .source
+                    .as_ref()
+                    .and_then(|table| table.owners.get(key))
+                    .is_some_and(|owners| {
+                        owners
+                            .iter()
+                            .all(|&(unit, id)| checked.contains(&(units[unit], id)))
+                    })
+            })
+            .copied()
+            .collect();
+        let undo = tables.undo.as_mut().expect("staged source evidence");
+        for key in completed {
+            undo.pending_source.remove(&key);
+            undo.source_reads.stale.remove(&key);
+        }
+        Ok(())
     }
 
     /// Replace the inputs of the edited expanded declarations. Returns the
@@ -898,7 +1051,12 @@ impl RetainedFrontend {
             self.frontend.db.field_writes.set_arrays(evidence);
         }
         let undo = tables.undo.as_mut().expect("staged array evidence");
-        let stale = std::mem::take(&mut undo.stale);
+        let stale = undo
+            .source_reads
+            .stale
+            .union(&undo.concrete_reads.stale)
+            .copied()
+            .collect::<HashSet<_>>();
         if stale.is_empty() {
             return Ok(Vec::new());
         }
@@ -909,6 +1067,45 @@ impl RetainedFrontend {
             .into_iter()
             .map(|(_, unit, id)| (units[unit], id))
             .collect())
+    }
+
+    /// A queued reader is complete only after every concrete copy was checked.
+    /// The source obligation also requires agreement with the concrete answers.
+    pub(super) fn acknowledge_concrete_arrays(
+        &self,
+        completed: &HashSet<(UnitId, FunctionId)>,
+    ) -> Result<()> {
+        let tables = &mut *self.arrays.0.borrow_mut();
+        let undo = tables.undo.as_ref().context("staged array evidence")?;
+        let pending: HashSet<_> = undo
+            .source_reads
+            .stale
+            .union(&undo.concrete_reads.stale)
+            .copied()
+            .collect();
+        let units = self.units();
+        let mut checked = HashSet::new();
+        let mut missing = HashSet::new();
+        for (key, unit, id) in tables.concrete.owners(&pending) {
+            if completed.contains(&(units[unit], id)) {
+                checked.insert(key);
+            } else {
+                missing.insert(key);
+            }
+        }
+        checked.retain(|key| !missing.contains(key));
+        tables.settle_source_reads(undo)?;
+        let undo = tables.undo.as_mut().expect("staged array evidence");
+        for key in checked {
+            undo.concrete_reads.checked.insert(key);
+            undo.concrete_reads.stale.remove(&key);
+            // Source templates must run their own abstract checker.
+            if !undo.pending_source.contains(&key) {
+                undo.source_reads.checked.insert(key);
+                undo.source_reads.stale.remove(&key);
+            }
+        }
+        Ok(())
     }
 
     /// Units by their checking order.
@@ -931,8 +1128,13 @@ impl RetainedFrontend {
         if unknown {
             return Err(topology_change("array evidence of an unknown body"));
         }
-        if !undo.stale.is_empty() {
-            return Err(topology_change("array method effect evidence changed"));
+        if !undo.pending_source.is_empty() {
+            return Err(topology_change(
+                "array evidence of an unchecked source template",
+            ));
+        }
+        if !undo.source_reads.stale.is_empty() || !undo.concrete_reads.stale.is_empty() {
+            return Err(topology_change("array method readers were not rechecked"));
         }
         let units = std::cell::OnceCell::new();
         let current = |unit: usize, id: &FunctionId, key: Span| {
@@ -954,17 +1156,17 @@ impl RetainedFrontend {
             .flat_map(|batch| &batch.items)
             .chain(&self.proof_errors);
         for diagnostic in diagnostics {
-            // Evidence of an edited declaration has no source location, and
-            // a moved one is only located by a cold check.
+            // Syntax labels already belong to the checked revision. Only an
+            // explicit callee witness can still carry array-evidence coordinates.
             let mut spans = (diagnostic.labels.iter().map(|label| label.span))
                 .chain(diagnostic.fix_suggestions.iter().map(|fix| fix.span))
                 .chain(diagnostic.cause.iter().map(|cause| cause.span))
-                .chain(diagnostic.task_loan_origin);
-            let located = if ["E0301", "E2408"].contains(&diagnostic.code.as_str()) {
-                spans.all(|span| tables.locates(span, &current))
-            } else {
-                !spans.any(edited)
-            };
+                .chain(diagnostic.task_loan_origin)
+                .chain(diagnostic.array_evidence_witness);
+            let located = !spans.any(edited)
+                && diagnostic
+                    .array_evidence_witness
+                    .is_none_or(|span| tables.locates(span, &current));
             if !located {
                 return Err(topology_change("array diagnostic of a revised program"));
             }
@@ -1000,9 +1202,14 @@ impl RetainedFrontend {
                 anchors.keys.remove(&body);
             }
         }
-        for table in tables.source.iter().chain([&tables.concrete]) {
+        for (table, phase) in tables
+            .source
+            .iter()
+            .map(|table| (table, &undo.source_reads))
+            .chain([(&tables.concrete, &undo.concrete_reads)])
+        {
             let mut reads = table.evidence.reads_mut();
-            for &reader in &undo.checked {
+            for &reader in &phase.checked {
                 let live = anchors.base(reader).line >> EDITED;
                 reads.supersede(reader, |fact| {
                     // Another body of the declaration may still read it, but

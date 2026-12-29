@@ -534,3 +534,50 @@ fn retained_check_recomputes_only_bodies_naming_methods_with_type_parameters() {
         assert!(retained.rejected.is_none(), "{declarations}");
     }
 }
+
+#[test]
+fn array_evidence_witness_replay_preserves_source_coordinate_provenance() {
+    use crate::diagnostics::{ErrorCode, FileId, Label, Severity};
+    for file in [0, 1] {
+        for start in [10, 100, 1000] {
+            for offset in [1, 20] {
+                for replay in [false, true] {
+                    let origin = Span::in_file(FileId(file), start, start + 8, 1, start + 1);
+                    let witness = Span::in_file(FileId(file), start + 2, start + 4, 1, start + 3);
+                    let mut diagnostic =
+                        Diagnostic::new(Severity::Error, ErrorCode::E0301, "write")
+                            .with_label(Label::secondary(witness, "callee writes here"))
+                            .with_array_evidence_witness(witness);
+                    if replay {
+                        diagnostic =
+                            serde_json::from_value(serde_json::to_value(&diagnostic).unwrap())
+                                .unwrap();
+                    }
+                    let current = Span {
+                        start: start + offset,
+                        end: start + offset + 8,
+                        col: start + offset + 1,
+                        ..origin
+                    };
+                    for span in diagnostic_spans(&mut diagnostic) {
+                        rebase(origin, current, span);
+                    }
+                    assert_eq!(
+                        diagnostic.array_evidence_witness,
+                        Some(diagnostic.labels[0].span)
+                    );
+                    assert_eq!(diagnostic.labels[0].span.start, witness.start + offset);
+                    assert!(
+                        serde_json::to_value(diagnostic.public_view())
+                            .unwrap()
+                            .get("array_evidence_witness")
+                            .is_none()
+                    );
+                    let restored: Diagnostic =
+                        serde_json::from_value(serde_json::to_value(&diagnostic).unwrap()).unwrap();
+                    assert_eq!(diagnostic, restored);
+                }
+            }
+        }
+    }
+}

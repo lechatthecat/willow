@@ -1318,9 +1318,11 @@ impl TypeChecker {
     // implementation set belongs to the retained declaration environment.
     fn retained_slot(&self, graph: &CallGraph, id: FunctionId) -> bool {
         graph.get(&id).is_none()
-            && id
-                .owner_type()
-                .is_some_and(|owner| self.symbols.lookup_interface(&owner.to_string()).is_some())
+            && id.owner_type().is_some_and(|owner| {
+                self.symbols
+                    .lookup_interface(&owner.to_string())
+                    .is_some_and(|interface| interface.methods.contains_key(id.name().as_ref()))
+            })
             && self
                 .effect_queries
                 .as_ref()
@@ -1854,6 +1856,22 @@ impl TypeChecker {
         }
     }
 
+    fn contract_callback_via(
+        &self,
+        caller: FunctionId,
+        callee: FunctionId,
+        span: Option<Span>,
+    ) -> Option<String> {
+        let via = self
+            .param_judgment
+            .as_ref()?
+            .callback_paths
+            .get(&(caller, callee, span?))
+            .copied()
+            .flatten()?;
+        Some(self.contract_callee_name(via))
+    }
+
     fn contract_callee_name(&self, callee: FunctionId) -> String {
         if callee.is_lambda()
             && let Some(slot) = self
@@ -1964,6 +1982,20 @@ impl TypeChecker {
     ) {
         let contract_facts = std::sync::Arc::new(solved.exported.clone());
         if !templates && let Some((queries, unit)) = &self.effect_queries {
+            if queries.retains_regions() || queries.is_fragment() {
+                queries.contract_reads.borrow_mut().insert(
+                    *unit,
+                    solved
+                        .levels
+                        .iter()
+                        .flat_map(|(graph, _)| {
+                            graph
+                                .iter()
+                                .flat_map(|(_, sites)| sites.targets.iter().copied())
+                        })
+                        .collect(),
+                );
+            }
             queries
                 .contract_facts
                 .borrow_mut()
@@ -2131,6 +2163,9 @@ impl TypeChecker {
                 } else if !(crate::semantic::param_effects::Judgment::is_judgment_node(&callee)
                     || (cursor == judged && callee == id))
                 {
+                    if let Some(via) = self.contract_callback_via(cursor, callee, span) {
+                        chain.push(via);
+                    }
                     let name = self.contract_callee_name(callee);
                     if let Some(span) = conversion_span.take().or(span) {
                         let message = format!(

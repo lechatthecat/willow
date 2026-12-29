@@ -2484,7 +2484,7 @@ fn retained_callback_forwarding_rechecks_each_proof_before_publication() {
             ),
         ),
         (
-            false,
+            true,
             format!(
                 "class G{{pub static a:Mutex<i64> =Mutex::new(1);}} {apps}{relay} fn risk(x:i64)->i64{{lock G::a as y{{y;}}return x;}} fn main(){{lock G::a as x{{apply(pure);}}relay(BODY);}}"
             ),
@@ -4788,6 +4788,32 @@ fn array_method_effects_retained_edits_match_cold_checks() {
 }
 
 #[test]
+fn array_source_and_concrete_readers_keep_independent_obligations() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    for instantiated in [false, true] {
+        let mut revision = CheckingRevision::default();
+        let call = if instantiated {
+            "generic([new G(1)],1);"
+        } else {
+            ""
+        };
+        for (body, valid) in [
+            ("return self.n;", true),
+            ("self.n=2;return self.n;", false),
+            ("self.n=2;return self.n;", false),
+            ("return 3;", true),
+            ("self.n=4;return self.n;", false),
+            ("return self.n;", true),
+        ] {
+            let source = "import std::collections::Array;class G{pub n:i64;pub fn read(self)->i64{BODY}}fn generic<T>(a:Array<G>,x:T)->i64{return a[0].read();}fn concrete(a:Array<G>)->i64{return a[0].read();}fn main(){CALL}"
+                .replace("BODY", body).replace("CALL", call);
+            compare_edit(&mut revision, &path, &source, valid);
+        }
+    }
+}
+
+#[test]
 fn array_interface_dispatch_retained_edits_match_cold_checks() {
     let project = super::super::tests::Project::new();
     let path = project.0.join("main.wi");
@@ -5537,3 +5563,6 @@ fn relative_io_contract_call_target_edit_results() {
         previous = Some(Rc::clone(&state.frontend.db.effects));
     }
 }
+
+#[path = "tests/foreign_dispatch.rs"]
+mod foreign_dispatch;

@@ -1369,6 +1369,8 @@ impl Summary {
 
 #[derive(Clone, Copy, Debug)]
 struct Edge {
+    /// The actual helper whose callback parameter produced this edge.
+    via: Option<FunctionId>,
     cert: Cert,
     span: Span,
     /// Every occurrence starts the callee as a separate task.
@@ -1377,6 +1379,7 @@ struct Edge {
 
 #[derive(Default)]
 struct Effects {
+    callback_via: Option<FunctionId>,
     locations: BTreeMap<Hole, Span>,
     unknown: Option<Span>,
     edges: BTreeMap<FunctionId, Edge>,
@@ -1386,18 +1389,37 @@ struct Effects {
 
 impl Effects {
     fn edge(&mut self, target: FunctionId, cert: Cert, span: Span, spawned: bool) {
-        self.edges
-            .entry(target)
-            .and_modify(|e| {
-                e.cert = e.cert.max(cert);
-                e.spawned &= spawned;
-            })
-            .or_insert(Edge {
+        self.insert_edge(
+            target,
+            Edge {
                 cert,
                 span,
                 spawned,
-            });
+                via: self.callback_via,
+            },
+        );
     }
+    fn insert_edge(&mut self, target: FunctionId, incoming: Edge) {
+        self.edges
+            .entry(target)
+            .and_modify(|edge| {
+                let spawned = edge.spawned && incoming.spawned;
+                if incoming.cert > edge.cert
+                    || (incoming.cert == edge.cert && incoming.span < edge.span)
+                {
+                    *edge = incoming;
+                } else if incoming.cert == edge.cert
+                    && incoming.span == edge.span
+                    && incoming.via != edge.via
+                {
+                    // The selected source occurrence has no unique helper.
+                    edge.via = None;
+                }
+                edge.spawned = spawned;
+            })
+            .or_insert(incoming);
+    }
+
     fn locate(&mut self, hole: Hole, span: Span) {
         self.locations
             .entry(hole)
@@ -1416,7 +1438,7 @@ impl Effects {
     fn merge(&mut self, other: Effects) {
         self.unknown = self.unknown.or(other.unknown);
         for (target, e) in other.edges {
-            self.edge(target, e.cert, e.span, e.spawned);
+            self.insert_edge(target, e);
         }
         self.closes.extend(other.closes);
         for (hole, span) in &other.locations {
@@ -1676,6 +1698,8 @@ type LockBody = (
 /// The shared judgment graphs of one unit.
 #[derive(Debug, Default)]
 pub(crate) struct Judgment {
+    /// Explicit callback expansion evidence; never inferred from source spans.
+    pub(crate) callback_paths: HashMap<(FunctionId, FunctionId, Span), Option<FunctionId>>,
     pub(crate) proven: CallGraph,
     pub(crate) bound: CallGraph,
     pub(crate) open: CallGraph,
@@ -1696,6 +1720,72 @@ pub(crate) struct Judgment {
 #[cfg(test)]
 mod capture_index_tests {
     use super::*;
+
+    #[test]
+    fn callback_path_evidence_tracks_selected_occurrences_without_guessing() {
+        let caller = FunctionId::free("caller");
+        let target = FunctionId::free("callback");
+        let helper = FunctionId::free("apply");
+        let other = FunctionId::free("other");
+        for count in [1, 8, 32, 128] {
+            for reverse in [false, true] {
+                for alternative in [None, Some(helper), Some(other)] {
+                    let mut graphs = Graphs::default();
+                    let mut spans: Vec<_> =
+                        (0..count).map(|i| Span::new(i, i + 1, 1, i + 1)).collect();
+                    if reverse {
+                        spans.reverse();
+                    }
+                    for span in spans {
+                        graphs.callback_path(caller, target, span, Some(helper));
+                        graphs.callback_path(caller, target, span, alternative);
+                        assert_eq!(
+                            graphs.callback_paths[&(caller, target, span)],
+                            if alternative == Some(helper) {
+                                Some(helper)
+                            } else {
+                                None
+                            }
+                        );
+                        // A later observation cannot make ambiguous evidence unique again.
+                        graphs.callback_path(caller, target, span, Some(helper));
+                        assert_eq!(
+                            graphs.callback_paths[&(caller, target, span)],
+                            if alternative == Some(helper) {
+                                Some(helper)
+                            } else {
+                                None
+                            }
+                        );
+                        let mut effects = Effects::default();
+                        effects.insert_edge(
+                            target,
+                            Edge {
+                                cert: Cert::Bound,
+                                span,
+                                spawned: false,
+                                via: Some(other),
+                            },
+                        );
+                        effects.insert_edge(
+                            target,
+                            Edge {
+                                cert: Cert::Proven,
+                                span,
+                                spawned: true,
+                                via: Some(helper),
+                            },
+                        );
+                        let selected = effects.edges[&target];
+                        assert_eq!(selected.cert, Cert::Proven);
+                        assert_eq!(selected.via, Some(helper));
+                        assert!(!selected.spawned);
+                    }
+                    assert_eq!(graphs.callback_paths.len(), count);
+                }
+            }
+        }
+    }
 
     #[test]
     fn cloned_lambda_origins_preserve_owner_identity_and_linear_capture() {
@@ -1923,6 +2013,7 @@ fn lock_node(span: Span) -> FunctionId {
 /// Graph under construction with the three certainty levels.
 #[derive(Default)]
 struct Graphs {
+    callback_paths: HashMap<(FunctionId, FunctionId, Span), Option<FunctionId>>,
     locations: BTreeMap<Hole, Span>,
     proven: CallGraph,
     bound: CallGraph,
@@ -1931,6 +2022,22 @@ struct Graphs {
 }
 
 impl Graphs {
+    fn callback_path(
+        &mut self,
+        from: FunctionId,
+        to: FunctionId,
+        span: Span,
+        via: Option<FunctionId>,
+    ) {
+        self.callback_paths
+            .entry((from, to, span))
+            .and_modify(|old| {
+                if *old != via {
+                    *old = None;
+                }
+            })
+            .or_insert(via);
+    }
     fn touch(&mut self, id: FunctionId) {
         for graph in [&mut self.proven, &mut self.bound, &mut self.open] {
             graph.merge(id, CallSites::default());
@@ -2091,6 +2198,7 @@ pub(crate) fn judge(
         }
         for (&t, e) in &r.edges {
             g.edge(id, t, e.cert, Some(e.span), e.spawned);
+            g.callback_path(id, t, e.span, e.via);
         }
         for &h in &r.closes {
             g.close(id, h);
@@ -2156,6 +2264,7 @@ pub(crate) fn judge(
             }
             for (&t, e) in edges {
                 g.edge(node, t, e.cert, Some(e.span), e.spawned);
+                g.callback_path(node, t, e.span, e.via);
             }
             for &h in closes.iter().chain(site_holes.keys()) {
                 g.close(node, h);
@@ -2188,6 +2297,7 @@ pub(crate) fn judge(
         cache.as_ref().expect("published evaluation"),
     );
     Some(Judgment {
+        callback_paths: g.callback_paths,
         proven: g.proven,
         bound: g.bound,
         open: g.open,
@@ -2252,6 +2362,9 @@ fn base_edges(
                 base.spawned_only.remove(t);
                 base.call_spans.remove(t);
             }
+        }
+        for (&target, &span) in &base.call_spans {
+            g.callback_path(id, target, span, None);
         }
         g.proven.merge(id, base.clone());
         g.bound.merge(id, base.clone());

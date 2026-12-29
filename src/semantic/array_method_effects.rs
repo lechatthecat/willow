@@ -1341,7 +1341,7 @@ fn add_classes<'a>(
         let base = class
             .base_class
             .as_ref()
-            .and_then(|b| class_names.lookup(class.span.file_id, b.name()))
+            .and_then(|b| class_names.lookup(class.span.file_id, &b.spelling()))
             .map(|id| id.to_string());
         hierarchy.add_class(&id.to_string(), base.as_deref());
         for m in &class.methods {
@@ -1892,6 +1892,68 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn imported_inheritance_keeps_qualified_array_evidence() {
+        use crate::{lexer::Lexer, parser::Parser};
+        let parse = |source: &str, file| {
+            let (program, errors) = Parser::new(
+                Lexer::with_file_id(source, FileId(file))
+                    .tokenize()
+                    .unwrap(),
+            )
+            .parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            program
+        };
+        for (import, base) in [
+            ("import provider;", "provider::Base"),
+            ("import provider as model;", "model::Base"),
+            ("import provider::Base;", "Base"),
+            ("import provider::Base as Parent;", "Parent"),
+        ] {
+            for unrelated in ["", "open class Base {pub fn value(self)->i64{return 0;}}"] {
+                // An explicitly imported bare name shadows a local declaration
+                // only after normal name checking, so omit that invalid collision.
+                if base == "Base" && !unrelated.is_empty() {
+                    continue;
+                }
+                for (body, writes) in [
+                    ("return 7;", false),
+                    ("return self.n;", false),
+                    ("self.n=8;return self.n;", true),
+                ] {
+                    let provider = parse(
+                        &format!(
+                            "pub open class Base{{pub n:i64;pub fn value(self)->i64{{{body}}}}}"
+                        ),
+                        1,
+                    );
+                    let main = parse(
+                        &format!(
+                            "{import}{unrelated} interface Reader{{fn value(self)->i64;}}class Local extends {base} implements Reader{{}}fn read(reader:Reader)->i64{{return reader.value();}}"
+                        ),
+                        0,
+                    );
+                    let facts = solve(&[("provider", &provider), ("", &main)], &HashMap::new());
+                    let method = main
+                        .items
+                        .iter()
+                        .find_map(|item| match item {
+                            Item::Interface(i) if i.name == "Reader" => Some(i.methods[0].span),
+                            _ => None,
+                        })
+                        .unwrap();
+                    assert!(
+                        !facts[&method].unknown,
+                        "{base}: {body}: {:?}",
+                        facts[&method]
+                    );
+                    assert_eq!(facts[&method].write.is_some(), writes, "{base}: {body}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn shared_lexical_closure_verdicts_are_conjunctive_and_serializable() {
         let span = Span::new(0, 1, 1, 1);

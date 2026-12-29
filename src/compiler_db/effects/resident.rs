@@ -1,6 +1,10 @@
 use super::*;
+mod dispatch;
 use crate::compiler_db::captured::PublicationReads;
 use anyhow::{Context, Result};
+pub(crate) use dispatch::DispatchImports;
+#[cfg(test)]
+pub(crate) use dispatch::take_work as take_dispatch_work;
 
 use crate::semantic::indirect_lock::{FunctionValue, IndirectInputs};
 
@@ -915,13 +919,27 @@ impl EffectQueries {
         if joins.is_empty() {
             return Ok(());
         }
+        self.solve_contract_joins(unit, &joins, changed)
+    }
+
+    fn solve_contract_joins(
+        &self,
+        unit: UnitId,
+        joins: &HashSet<FunctionId>,
+        changed: &mut HashSet<FunctionId>,
+    ) -> Result<()> {
+        let mut base = self;
+        while let Some(previous) = &base.fallback {
+            base = previous;
+        }
+        let methods = base.methods.borrow();
         use crate::semantic::effects::{
             EffectProblem, EffectSummary, RuntimeEffects, witnessed_effects,
         };
         let mut graph = crate::semantic::call_graph::CallGraph::default();
         let mut leaves = Vec::new();
         let mut edges = 0;
-        for &id in &joins {
+        for &id in joins {
             let targets = &methods.joins[&(unit, id)];
             graph.merge(
                 id,
@@ -942,7 +960,7 @@ impl EffectQueries {
         }
         let solve = |proven: bool| {
             let mut problem = EffectProblem::new();
-            for &id in &joins {
+            for &id in joins {
                 problem = problem.body(id);
             }
             for (target, summary) in &leaves {
@@ -968,7 +986,13 @@ impl EffectQueries {
                 .get_mut(&unit)
                 .context("missing candidate contracts")?,
         );
-        for id in joins {
+        let mut parameters = self.contract_params.borrow_mut();
+        let parameters = Arc::make_mut(
+            parameters
+                .get_mut(&unit)
+                .context("missing candidate parameters")?,
+        );
+        for &id in joins {
             let summary = solved.get(&id).context("unsolved dispatch contract")?;
             let bounded = proven.as_ref().map_or(RuntimeEffects::NONE, |proven| {
                 let concrete = |summary: Option<&EffectSummary<EffectWitness>>, bit| {
@@ -981,6 +1005,19 @@ impl EffectQueries {
                     .fold(RuntimeEffects::NONE, RuntimeEffects::union)
             });
             let summary = summary.clone().with_bounded(bounded);
+            if let Some(contract) = parameters.get(&id) {
+                // Waiting-only declaration unions also expose their own
+                // contract. Keep its certainty and witnesses in this revision.
+                anyhow::ensure!(
+                    contract.shape.as_ref() == &Default::default() && contract.returned.is_empty(),
+                    "unexpected parameterized dispatch body"
+                );
+                if contract.own != summary {
+                    let contract = parameters.get_mut(&id).expect("checked dispatch parameter");
+                    Arc::make_mut(contract).own = summary.clone();
+                }
+            }
+
             if facts.get(&id) != Some(&summary) {
                 changed.insert(id);
                 facts.replace(id, summary);
@@ -1288,24 +1325,6 @@ impl EffectQueries {
             }
         }
         Ok(forward)
-    }
-
-    /// Implementations that another unit unites in a dispatch node of its own.
-    /// That node has no body to evaluate, so it is not a registered reader.
-    pub(crate) fn foreign_implementations(&self) -> HashSet<Target> {
-        let imported: HashMap<_, _> = self
-            .completed
-            .borrow()
-            .iter()
-            .map(|(&unit, state)| (unit, state.plan.imported_targets()))
-            .collect();
-        self.methods
-            .borrow()
-            .joins
-            .iter()
-            .filter_map(|((unit, _), targets)| Some((imported.get(unit)?, targets)))
-            .flat_map(|(origins, targets)| targets.iter().filter_map(|id| origins.get(id).copied()))
-            .collect()
     }
 
     pub(crate) fn lock_imports(&self, unit: UnitId) -> Option<Arc<HashMap<String, String>>> {

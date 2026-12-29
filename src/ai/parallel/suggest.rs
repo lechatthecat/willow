@@ -311,10 +311,30 @@ pub fn query(
             {
                 cleanup = Some(pair[0].value.location.clone());
             }
-            let (Some(left), Some(right)) = (&pair[0].rewrite, &pair[1].rewrite) else {
+            let ops = [&operations[index], &operations[index + 1]];
+            // Resource-valued calls have no automatic rewrite recipe. They
+            // still need an external-I/O review, including the dependencies
+            // and library causes that explain why no edit can be prepared.
+            let external = ops
+                .iter()
+                .any(|op| op.reasons.iter().any(|r| r.code == "effect.io"));
+            let review_site = |raw: &capture::RawOperation| {
+                (external && raw.value.call).then(|| CallSite {
+                    expression: raw.value.location.clone(),
+                    call: raw.value.location.clone(),
+                    spawn: None,
+                    immediate: false,
+                })
+            };
+            let left_review = review_site(&pair[0]);
+            let right_review = review_site(&pair[1]);
+            let (Some(left), Some(right)) = (
+                pair[0].rewrite.as_ref().or(left_review.as_ref()),
+                pair[1].rewrite.as_ref().or(right_review.as_ref()),
+            ) else {
                 continue;
             };
-            let ops = [&operations[index], &operations[index + 1]];
+            let has_recipe = pair.iter().all(|raw| raw.rewrite.is_some());
             let mut reasons = regions::reasons(
                 &region_footprints[index],
                 &region_footprints[index + 1],
@@ -422,8 +442,12 @@ pub fn query(
                 profitability,
                 spans: ops.iter().map(|op| op.location.clone()).collect(),
                 obligations,
-                edit_available: eligibility == Eligibility::Eligible,
-                sites: vec![left.clone(), right.clone()],
+                edit_available: has_recipe && eligibility == Eligibility::Eligible,
+                sites: if has_recipe {
+                    vec![left.clone(), right.clone()]
+                } else {
+                    Vec::new()
+                },
                 map: None,
                 profile: None,
             });
@@ -451,6 +475,15 @@ pub fn query(
             ));
         }
     }
+    Ok(ranked_suggestions(snapshot, candidates, complete, work))
+}
+
+fn ranked_suggestions(
+    snapshot: &Snapshot,
+    mut candidates: Vec<Candidate>,
+    complete: bool,
+    work: Work,
+) -> Suggestions {
     // Rank only by static work; safety is never affected. Source order breaks ties.
     candidates.sort_by(|left, right| {
         cost_rank(right).cmp(&cost_rank(left)).then_with(|| {
@@ -459,7 +492,7 @@ pub fn query(
         })
     });
     let total = candidates.len();
-    Ok(Suggestions {
+    Suggestions {
         schema: "willow.suggest.parallel.v1",
         candidate_identity: "project-relative-content-v1",
         guidance: SUGGEST_PARALLEL_GUIDANCE,
@@ -480,7 +513,7 @@ pub fn query(
         ],
         candidates,
         work,
-    })
+    }
 }
 
 fn body_identity(

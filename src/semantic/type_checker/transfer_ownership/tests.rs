@@ -1418,3 +1418,52 @@ fn shared_task_loan_cleanup_waits_through_helpers() {
         }
     }
 }
+
+#[test]
+fn lock_escape_use_counts_merge_containment_without_merging_causes() {
+    use crate::diagnostics::FileId;
+    for cause in [false, true] {
+        for copies in [1, 2, 8, 32] {
+            for reverse in [false, true] {
+                let mut spans = Vec::new();
+                for file in [FileId(0), FileId(1)] {
+                    for i in 0..copies {
+                        for (start, end) in [(10, 20), (10, 11), (12, 15), (20, 24)] {
+                            let mut span = Span::new(100 * i + start, 100 * i + end, 1, 1);
+                            span.file_id = file;
+                            spans.push(span);
+                        }
+                    }
+                }
+                if reverse {
+                    spans.reverse();
+                }
+                let mut escapes = LockEscapes::default();
+                let reason = OwnershipReason::LoanUnknownIdentity;
+                if cause {
+                    escapes.add(0, Span::new(0, 1, 1, 1), true, reason);
+                }
+                for span in spans {
+                    escapes.add(0, span, false, reason);
+                }
+                let result = escapes.primaries(&mut HashSet::new());
+                assert_eq!(result.len(), 1);
+                assert_eq!(result[0].2, copies * 4 - usize::from(!cause));
+            }
+        }
+    }
+    let mut escapes = LockEscapes::default();
+    let reason = OwnershipReason::LoanUnknownIdentity;
+    for (root, start, end, cause) in [
+        (0, 0, 2, true),
+        (0, 1, 2, true),
+        (0, 10, 20, false),
+        (0, 15, 25, false),
+        (1, 30, 35, true),
+    ] {
+        escapes.add(root, Span::new(start, end, 1, 1), cause, reason);
+    }
+    let result = escapes.primaries(&mut HashSet::new());
+    assert_eq!(result.len(), 3);
+    assert_eq!(result[0].2, 2);
+}

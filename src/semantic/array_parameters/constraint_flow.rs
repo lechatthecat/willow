@@ -405,11 +405,7 @@ pub(super) fn index_members(program: &Program, names: &mut CollectionNames) {
             Members {
                 params,
                 types,
-                bases: class
-                    .base_class
-                    .iter()
-                    .map(|b| b.name().to_owned())
-                    .collect(),
+                bases: class.base_class.iter().map(|b| b.spelling()).collect(),
             },
         );
     }

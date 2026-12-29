@@ -434,7 +434,13 @@ impl TypeChecker {
                 if matches!(captured.summary.controls[node], Control::Wait)
                     && let Some(operation) = location.and_then(|span| operations.get(&span))
                 {
-                    captured.summary.operations.insert(node, operation.clone());
+                    captured
+                        .summary
+                        .operations
+                        .insert(node, operation.0.clone());
+                    if operation.1 {
+                        captured.summary.blocking_controls.insert(node);
+                    }
                 }
             }
             summaries.insert(storage_owner, captured.summary);
@@ -525,15 +531,26 @@ impl TypeChecker {
         }
     }
 
-    fn scalar_wait_operation(&self, expression: &Expr) -> Option<String> {
+    fn scalar_wait_operation(&self, expression: &Expr) -> Option<(String, bool)> {
+        use crate::semantic::{effects::RuntimeEffects, intrinsics::builtin_target_effects};
         if let Some(intrinsic) = self.builtin_calls.candidate(&expression.id())
             && let Some(name) = intrinsic.wait_name()
         {
-            Some(name.to_owned())
+            Some((
+                name.to_owned(),
+                intrinsic
+                    .runtime_effects()
+                    .intersects(RuntimeEffects::MAY_BLOCK),
+            ))
         } else {
-            self.builtin_calls
-                .free(&expression.id())
-                .map(|builtin| builtin.function_id().to_string())
+            self.builtin_calls.free(&expression.id()).map(|builtin| {
+                let target = builtin.function_id();
+                (
+                    target.to_string(),
+                    builtin_target_effects(&target)
+                        .is_some_and(|effects| effects.intersects(RuntimeEffects::MAY_BLOCK)),
+                )
+            })
         }
     }
 

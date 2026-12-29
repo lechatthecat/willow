@@ -93,7 +93,11 @@ impl ClassHierarchy {
             };
             hierarchy.add_class(
                 &class.name,
-                class.base_class.as_ref().map(|base| base.name()),
+                class
+                    .base_class
+                    .as_ref()
+                    .map(|base| base.spelling())
+                    .as_deref(),
             );
             for method in &class.methods {
                 if method.is_static() {
@@ -508,6 +512,23 @@ mod tests {
         let (program, errors) = crate::parser::Parser::new(tokens).parse();
         assert!(errors.is_empty(), "parse errors: {errors:?}");
         program
+    }
+
+    #[test]
+    fn qualified_base_does_not_bind_an_unrelated_local_class() {
+        let program = parse(
+            "open class Base{pub fn value(self)->i64{return 1;}}class Child extends provider::Base{}",
+        );
+        let mut hierarchy = ClassHierarchy::from_program(&program);
+        assert!(!hierarchy.is_same_or_subclass("Child", "Base"));
+        assert!(hierarchy.declaring_class("Child", "value").is_none());
+        hierarchy.add_class("provider::Base", None);
+        hierarchy.add_method("provider::Base", "value");
+        assert!(hierarchy.is_same_or_subclass("Child", "provider::Base"));
+        assert_eq!(
+            hierarchy.declaring_class("Child", "value"),
+            Some("provider::Base")
+        );
     }
 
     fn graph_of(source: &str) -> (CallGraph, ClassHierarchy) {

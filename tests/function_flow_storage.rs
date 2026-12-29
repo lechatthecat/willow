@@ -295,8 +295,9 @@ fn function_flow_memberwise_imported_base() {
                 "let unused=slow; let base=new lib::Base(safe,1); let child=new Child({target},2,true); let f=child.f; return f(1);"
             ),
             target == "slow",
-            // Another module may assign the field it declares.
-            Some("unresolved-callee"),
+            // The checked memberwise layout identifies the inherited field;
+            // this object never crosses an unresolved storage boundary.
+            None,
         );
     }
 }

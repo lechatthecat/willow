@@ -882,7 +882,8 @@ impl DiagnosticIndex {
                     .map(|label| label.span.file_id)
                     .chain(item.fix_suggestions.iter().map(|fix| fix.span.file_id))
                     .chain(item.cause.iter().map(|cause| cause.span.file_id))
-                    .chain(item.task_loan_origin.iter().map(|span| span.file_id)),
+                    .chain(item.task_loan_origin.iter().map(|span| span.file_id))
+                    .chain(item.array_evidence_witness.iter().map(|span| span.file_id)),
             );
             if item.production.stage == Stage::Imports
                 && let Some(span) = item.primary_span()

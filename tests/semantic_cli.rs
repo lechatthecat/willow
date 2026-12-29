@@ -5140,8 +5140,11 @@ fn generic_closure_value_calls_keep_queries_available() {
     // Known bounds propagate through merged generic identities to callers.
     let relay = f.json(&["effects", "coll::relay"], 1);
     assert_eq!(relay["result"]["status"], "incomplete", "{relay}");
-    let main = f.json(&["effects", "main::main"], 1);
-    assert_eq!(main["result"]["status"], "incomplete", "{main}");
+    // The concrete caller supplies every callback, so the shared contract
+    // judgment closes these calls even though the public declarations stay open.
+    let main = f.json(&["effects", "main::main"], 0);
+    assert_eq!(main["result"]["status"], "ok", "{main}");
+    assert_eq!(main["result"]["bounds"]["judged"]["unknown"], 0, "{main}");
     let binding = f.json(&["type", "main::main::b"], 0);
     assert_eq!(
         binding["result"]["type_display"], "coll::Box<i64>",

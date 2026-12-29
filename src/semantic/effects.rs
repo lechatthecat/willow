@@ -651,6 +651,12 @@ impl<W: Clone> Clone for EffectSolution<W> {
 }
 
 impl<W: Clone + Ord> EffectSolution<W> {
+    pub(crate) fn has_readers(&self, id: FunctionId) -> bool {
+        self.callers
+            .get(&id)
+            .is_some_and(|readers| !readers.is_empty())
+    }
+
     pub(crate) fn equation(&self, id: FunctionId) -> Option<&EffectEquation<W>> {
         self.equations.get(&id).map(Arc::as_ref)
     }

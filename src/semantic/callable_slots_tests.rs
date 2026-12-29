@@ -618,3 +618,45 @@ fn callable_result_captures_local_callees_in_expression_and_block_lambdas() {
         assert!(field(&named, "Stage", "run"), "{named}");
     }
 }
+
+#[test]
+fn imported_inherited_callable_fields_do_not_taint_unrelated_fields() {
+    for (import, base) in [
+        ("import provider;", "provider::Base"),
+        ("import provider as model;", "model::Base"),
+        ("import provider::Base;", "Base"),
+        ("import provider::Base as Parent;", "Parent"),
+    ] {
+        for (value, share) in [("|x:i64| x", true), ("|x:i64| x+xs[0]", false)] {
+            let mut provider = parse(
+                "pub open class Base{pub callback:fn(i64)->i64;}pub class Other{pub callback:fn(i64)->i64;}",
+            );
+            let source = format!(
+                "{import}class Child extends {base}{{}}fn store(c:Child){{let xs=[1];c.callback={value};}}"
+            );
+            let (mut main, errors) = crate::parser::Parser::new(
+                crate::lexer::Lexer::with_file_id(&source, FileId(1))
+                    .tokenize()
+                    .unwrap(),
+            )
+            .parse();
+            assert!(errors.is_empty(), "{errors:?}");
+            let mut stores = program_stores(&provider);
+            stores.extend(program_stores(&main));
+            apply_build(
+                &mut [("provider", &mut provider), ("", &mut main)],
+                None,
+                &stores,
+            );
+            assert_eq!(
+                shareable(&class(&provider, "Base").fields[0].ty),
+                share,
+                "{base}: {value}"
+            );
+            assert!(
+                shareable(&class(&provider, "Other").fields[0].ty),
+                "{base}: {value}"
+            );
+        }
+    }
+}

@@ -588,8 +588,11 @@ pub fn check(
             return Ok(());
         }
         Ok((_, Reply::LocalDriver)) => {}
-        _ => crate::query_stats::query_cache(|| {
-            "compiler owner unavailable; checking locally".into()
+        Err(error) => crate::query_stats::query_cache(|| {
+            format!("compiler owner unavailable; checking locally: {error:#}")
+        }),
+        Ok(_) => crate::query_stats::query_cache(|| {
+            "compiler owner unavailable; checking locally: unexpected terminal response".into()
         }),
     }
     let _bypass = super::persistent::Bypass::enter();

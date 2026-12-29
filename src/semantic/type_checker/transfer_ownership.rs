@@ -1166,7 +1166,13 @@ impl TypeChecker {
             if let Some((_, end_key)) = state.graph.locks[root]
                 && tick > state.graph.lock_ends[&end_key]
             {
-                lock_escapes.add(root, span, false, OwnershipReason::ProtectedUse);
+                let use_span = state
+                    .projected
+                    .use_spans
+                    .get(&span)
+                    .copied()
+                    .unwrap_or(span);
+                lock_escapes.add(root, use_span, false, OwnershipReason::ProtectedUse);
             }
         }
         for (id, declared, span) in std::mem::take(&mut state.graph.stores) {
@@ -1240,6 +1246,16 @@ impl TypeChecker {
             ) {
                 let witness = state.witnesses.get(&span).copied().unwrap_or(span);
                 origins.get(&witness).copied().unwrap_or(witness)
+            } else if reason == OwnershipReason::LoanUnknownIdentity
+                && !state.loan_exprs.contains_key(&span)
+                && let Some(witness) = state.witnesses.get(&span)
+                && state.loan_exprs.contains_key(witness)
+            {
+                // A reference replacement can obscure the receiver identity.
+                // Its later uses still share the actual live loan boundary;
+                // do not report address navigation and the scalar load twice.
+                // New loans and permanent transfers keep independent origins.
+                origins.get(witness).copied().unwrap_or(*witness)
             } else {
                 span
             };
@@ -2653,7 +2669,32 @@ impl LockEscapes {
             let Some(&(span, _, reason)) = found.first() else {
                 continue;
             };
-            out.push((span, reason, found.len() - causes));
+            // Navigation and its projected load can both report one use.
+            // Keep every escape cause, but count an enclosing source use once.
+            let mut uses: Vec<_> = found
+                .iter()
+                .filter(|(_, cause, _)| !cause)
+                .map(|(span, _, _)| *span)
+                .collect();
+            uses.sort_by_key(|span| (span.file_id, span.start, std::cmp::Reverse(span.end)));
+            let mut enclosing: Option<Span> = None;
+            let mut dependent = 0usize;
+            for usage in uses {
+                if enclosing.is_some_and(|outer| {
+                    outer.file_id == usage.file_id
+                        && outer.start <= usage.start
+                        && usage.end <= outer.end
+                }) {
+                    continue;
+                }
+                dependent += 1;
+                enclosing = Some(usage);
+            }
+            // With no explicit cause the first use itself is the primary.
+            if !found[0].1 {
+                dependent = dependent.saturating_sub(1);
+            }
+            out.push((span, reason, dependent));
             out.extend(
                 found[1..causes]
                     .iter()

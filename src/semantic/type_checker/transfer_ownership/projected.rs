@@ -31,6 +31,8 @@ impl Access {
 pub(super) struct Projections {
     fields: HashMap<String, usize>,
     navigation: IdMap<ExprId, Access>,
+    address_starts: IdMap<ExprId, Span>,
+    pub use_spans: HashMap<Span, Span>,
     pub accesses: HashMap<Span, Access>,
     references: IdMap<ExprId, (usize, Access)>,
     pub ranges: Vec<Range>,
@@ -125,20 +127,37 @@ impl TypeChecker {
     }
 
     pub(super) fn exit_projected_access(&self, state: &mut OwnershipState, expr: &Expr) {
-        if !self.scalar_projection(expr) {
-            return;
-        }
         let owner = match &expr.kind {
             ExprKind::FieldAccess { object, .. } => object,
             ExprKind::Index { array, .. } => array,
             _ => return,
         };
+        // Expression spans name the suffix (`.field` or `[index]`). Reuse the
+        // already visited receiver's start to identify the full source use
+        // without rescanning a nested address for each projection.
+        let start = state
+            .projected
+            .address_starts
+            .get(&owner.id())
+            .copied()
+            .unwrap_or(owner.span());
+        state.projected.address_starts.insert(expr.id(), start);
+        if !self.scalar_projection(expr) {
+            return;
+        }
         let Some(&value) = state.graph.values.get(&owner.id()) else {
             return;
         };
         let Some(&access) = state.projected.navigation.get(&expr.id()) else {
             return;
         };
+        state.projected.use_spans.insert(
+            expr.span(),
+            Span {
+                end: start.end.max(expr.span().end),
+                ..start
+            },
+        );
         state
             .graph
             .uses

@@ -79,6 +79,7 @@ struct Info {
     lines: Vec<u64>,
     frames: bool,
     frame_locations: Vec<(String, Vec<(u64, u64)>)>,
+    function_ranges: Vec<(String, Vec<(u64, u64)>)>,
     locations: Vec<(String, Vec<u8>)>,
     scopes: Vec<Vec<(u64, u64)>>,
 }
@@ -131,6 +132,12 @@ fn inspect(bytes: &[u8]) -> Info {
                 .to_string_lossy()
                 .into_owned();
             if entry.tag() == gimli::DW_TAG_subprogram {
+                let mut ranges = dwarf.die_ranges(&unit, entry).unwrap();
+                let mut addresses = Vec::new();
+                while let Some(range) = ranges.next().unwrap() {
+                    addresses.push((range.begin, range.end));
+                }
+                info.function_ranges.push((name.clone(), addresses));
                 if let Some(value) = entry.attr_value(gimli::DW_AT_frame_base)
                     && let Some(mut locations) = dwarf.attr_locations(&unit, value).unwrap()
                 {
@@ -1033,19 +1040,19 @@ fn debugger_frame_locations_exclude_native_return_teardown() {
             .unwrap();
         let start = (symbol.address() - section.address()) as usize;
         let data = section.data().unwrap();
-        // Mach-O symbols need not carry sizes; the next text symbol bounds it.
-        let end = if symbol.size() != 0 {
-            start + symbol.size() as usize
-        } else {
-            object
-                .symbols()
-                .filter(|s| {
-                    s.section_index() == symbol.section_index() && s.address() > symbol.address()
-                })
-                .map(|s| (s.address() - section.address()) as usize)
-                .min()
-                .unwrap_or(data.len())
-        };
+        // Mach-O omits symbol sizes and includes local labels inside functions.
+        // The subprogram range bounds the whole body, including its epilogue.
+        let (_, function_ranges) = info
+            .function_ranges
+            .iter()
+            .find(|(name, _)| name == "choose")
+            .unwrap();
+        let (_, function_end) = function_ranges
+            .iter()
+            .find(|&&(begin, _)| begin == symbol.address())
+            .unwrap();
+        let end = (function_end - section.address()) as usize;
+        assert!(start < end && end <= data.len());
         let bytes = &data[start..end];
         let teardown: &[u8] = if cfg!(target_arch = "x86_64") {
             &[0x5d, 0xc3] // pop rbp; ret

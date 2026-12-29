@@ -2,6 +2,8 @@
 
 use super::*;
 
+type ReaderRegion = (UnitId, FunctionId, BodyRegion, Option<RegionBoundary>);
+
 impl RetainedFrontend {
     pub(super) fn apply_source(
         &mut self,
@@ -1047,6 +1049,25 @@ impl RetainedFrontend {
         let group = self.evaluate_with(unit, program, candidate, None)?;
         Ok((members, group))
     }
+    fn next_batch_region(
+        &mut self,
+        key: ReaderRank,
+        candidate: &Rc<EffectQueries>,
+        proof: &mut EditProof<'_>,
+    ) -> Result<Option<ReaderRegion>> {
+        let (_, _, unit, id) = key;
+        let Some(other) = proof
+            .batch
+            .as_mut()
+            .and_then(|batch| batch.pending.remove(&key))
+        else {
+            return Ok(None);
+        };
+        candidate.inherit_retained_unit(unit)?;
+        let (region, boundary) = self.batch_region(unit, id, other, candidate, proof)?;
+        Ok(Some((unit, id, region, Some(boundary))))
+    }
+
     pub(super) fn update_dependents(
         &mut self,
         id: FunctionId,
@@ -1060,11 +1081,11 @@ impl RetainedFrontend {
         validate: &dyn Fn(&Frontend) -> Result<()>,
     ) -> Result<bool> {
         let unit = proof.unit;
-        let edited_unit = unit;
-        let edited_id = id;
+        let (edited_unit, edited_id) = (unit, id);
         let (boundary, delta) = initial;
         let mut initial_delta = Some(delta);
         let mut solved = std::collections::HashSet::new();
+        let mut array_completed = std::collections::HashSet::new();
         let mut component_proofs = HashMap::new();
         let candidate = Rc::new(EffectQueries::region(&proof.providers.effects));
         candidate.inherit_retained_unit(unit)?;
@@ -1105,6 +1126,12 @@ impl RetainedFrontend {
             // seeding a cycle with its old facts would keep removed effects.
             let owners = region.roots(id);
             let roots = owners.as_slice();
+            self.require_dispatch_order(
+                unit,
+                &region.effects.region_callees(unit, roots)?,
+                &region.effects,
+            )?;
+            array_completed.extend(roots.iter().map(|&id| (unit, id)));
             let mut proof_readers = Vec::new();
             let dirty = boundary.is_some();
             if dirty {
@@ -1211,7 +1238,13 @@ impl RetainedFrontend {
                 queue.remember((unit, id), region, dirty, projection)?;
             }
             replaying = false;
-            if let Some(key @ (_, _, unit, id)) = queue.next() {
+            if let Some(key @ (_, _, unit, id)) = self.next_effect_reader(
+                &mut queue,
+                &candidate,
+                proof.batch.as_deref(),
+                &mut compared,
+                &mut recomputed,
+            )? {
                 // Stop before hydrating, replaying or evaluating another body.
                 // Every change is still in the disposable candidate here.
                 #[cfg(test)]
@@ -1219,15 +1252,8 @@ impl RetainedFrontend {
                     &crate::compiler_db::captured::READER_VISITS,
                 );
                 PublicationReads::check()?;
-                if let Some(other) = proof
-                    .batch
-                    .as_mut()
-                    .and_then(|batch| batch.pending.remove(&key))
-                {
-                    candidate.inherit_retained_unit(unit)?;
-                    let (region, boundary) =
-                        self.batch_region(unit, id, other, &candidate, proof)?;
-                    current = Some((unit, id, region, Some(boundary)));
+                if let Some(next) = self.next_batch_region(key, &candidate, proof)? {
+                    current = Some(next);
                     continue;
                 }
                 if let Some(replay) = queue.staged.remove(&(unit, id)) {
@@ -1262,6 +1288,7 @@ impl RetainedFrontend {
             }
         }
         self.record_region_work(&queue, compared, recomputed);
+        self.acknowledge_concrete_arrays(&array_completed)?;
         PublicationReads::check()?;
         if !self.finish_readers(&queue.completed, &candidate, proof, &mut edit, validate)? {
             return Ok(false);

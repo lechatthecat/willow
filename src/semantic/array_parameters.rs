@@ -1240,3 +1240,24 @@ fn collection_prelude_inference_visibility() {
     assert_eq!(collection("Items", &names), Some(B::Array));
     assert_eq!(collection("Array", &names), Some(B::Array));
 }
+
+#[test]
+fn foreign_base_does_not_infer_from_a_same_named_local_member() {
+    use crate::{lexer::Lexer, parser::Parser};
+    let source = "import std::collections::Array;open class Base{pub fn get(self)->i64{return 1;}}class Child extends provider::Base{}fn take(xs:Array){}fn main(){let c=new Child();take([c.get()]);}";
+    let (program, errors) = Parser::new(Lexer::new(source).tokenize().unwrap()).parse();
+    assert!(errors.is_empty(), "{errors:?}");
+    let take = program
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Function(f) if f.name == "take" => Some(f),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        matches!(&take.params[0].ty,Type::Named(name) if name == "Array"),
+        "{:?}",
+        take.params[0].ty
+    );
+}

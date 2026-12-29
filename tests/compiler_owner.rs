@@ -1193,7 +1193,9 @@ fn owner_effects_inventory_orders_transitive_specialization_witnesses() {
             check_selected_effects(&project, "main", 1);
         } else {
             for (selector, count) in [("main", 5), ("w", 4), ("f", 3)] {
-                compare_effects(&project, selector, count, 1);
+                let output = compare_effects(&project, selector, count, 0);
+                let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(value["result"]["bounds"]["judged"]["unknown"], 0);
             }
         }
     }
@@ -1318,7 +1320,11 @@ fn owner_callback_membership_preserves_other_readers_and_rejection_labels() {
                 );
             }
             if step == 3 {
-                assert!(diagnostic_text(&check).contains("safe -> apply -> <lambda"));
+                assert!(
+                    diagnostic_text(&check).contains("safe -> apply -> <lambda"),
+                    "{}",
+                    diagnostic_text(&check)
+                );
             }
             for name in ["apply", "watch"] {
                 compare_revision(
@@ -1355,7 +1361,7 @@ fn owner_effects_inventory_shares_demand_order_across_lexical_children() {
         )
         .unwrap();
         assert!(project.check("main.wi").status.success());
-        let result = compare_effects(&project, "main", 3 * n + 2, 1);
+        let result = compare_effects(&project, "main", 3 * n + 2, 0);
         let stats = stderr(&result);
         assert_eq!(stats.matches("\"demand_order\"").count(), 1, "{stats}");
         assert!(stats.contains("\"demand_order\":{\"edges\":2,"), "{stats}");
@@ -1461,7 +1467,22 @@ fn owner_effects_inventory_preserves_returned_and_stored_callbacks() {
             } else {
                 records
             };
-            compare_effects(&project, selector, count, status);
+            // A returned callback invoked in this body has a concrete effect;
+            // an unconstrained storage reader retains its callback bound.
+            let output = compare_effects(
+                &project,
+                selector,
+                count,
+                if selector == "main" { 0 } else { status },
+            );
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let io = value["result"]["effects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|effect| effect["effect"] == 2)
+                .unwrap();
+            assert_eq!(io["state"], if arg == "risk" { "may" } else { "none" });
         }
     }
 }
@@ -1511,14 +1532,14 @@ fn owner_effects_inventory_shares_initially_empty_storage() {
     let frame = "fn pure(x:i64)->i64{return x;} fn risk(x:i64)->i64{println(x);return x+1;}
         class Box{pub f:fn(i64)->i64;}
         fn read(box:Box){let g=box.f;g(1);}
-        fn a(b:Box,v:fn(i64)->i64){b.f=v;}
+        fn a(b:&mut Box,v:fn(i64)->i64){b.f=v;}
         fn b(c:&mut Box,v:fn(i64)->i64){c.f=v;}
-        fn main(){let obj=new Box(pure);BODY read(obj);}";
+        fn main(){let mut obj=new Box(pure);BODY read(obj);}";
     for body in [
         "",
-        "a(obj,pure);b(obj,risk);",
+        "a(&mut obj,pure);b(&mut obj,risk);",
         "",
-        "a(obj,risk);b(obj,pure);",
+        "a(&mut obj,risk);b(&mut obj,pure);",
     ] {
         fs::write(project.0.join("main.wi"), frame.replace("BODY", body)).unwrap();
         let checked = project.check("main.wi");
@@ -1552,8 +1573,14 @@ fn owner_effects_inventory_follows_new_forwarding_edges_and_escapes() {
             compare_effects(
                 &project,
                 "apply",
-                if exposed { 4 } else { 3 },
-                i32::from(exposed),
+                if exposed && !frame.contains("pub fn expose") {
+                    4
+                } else {
+                    3
+                },
+                // The entry unit cannot be imported: returning a callback from
+                // an uncalled public function does not supply external arguments.
+                i32::from(exposed && !frame.contains("pub fn expose")),
             );
         }
     }
@@ -2566,6 +2593,8 @@ fn owner_effects_inventory_rechecks_callback_producers_and_retirement() {
 
 #[test]
 fn owner_effects_inventory_rechecks_storage_escape_and_withdrawal() {
+    // Escaping an unrelated Thing cannot replace the callback stored in Box.
+    // The companion first-use test also selects Box(risk) and requires E2610.
     for contract in ["", "@effects(no_panic)"] {
         compare_callback_changes(
             "pub class Thing{} pub fn other()->Thing{return new Thing();}",
@@ -2574,7 +2603,7 @@ fn owner_effects_inventory_rechecks_storage_escape_and_withdrawal() {
             ),
             &["", "prov::other();", ""],
             "read",
-            (!contract.is_empty()).then_some("E2610"),
+            None,
         );
     }
 }
@@ -3024,7 +3053,7 @@ fn owner_verification_nested_width_reuses_structural_slots() {
             .map(|i| format!("pub n{i}:Inner;"))
             .collect::<String>();
         let frame = format!(
-            "class Inner{{pub n:i64;pub fn set(self){{BODY}}}} class Wide{{{fields}}} @pure fn use_wide(x:Wide)->i64{{return 1;}} fn main(){{}}"
+            "class Inner{{pub n:i64;pub fn set(&mut self){{BODY}}}} class Wide{{{fields}}} @pure fn use_wide(x:Wide)->i64{{return 1;}} fn main(){{}}"
         );
         for (step, edit) in ["", "self.n=1;", "self.n=2;", "", "self.n=1;", ""]
             .iter()

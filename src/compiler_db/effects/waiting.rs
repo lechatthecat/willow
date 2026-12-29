@@ -24,6 +24,7 @@ pub(crate) struct ArgumentWait {
     location: Option<Span>,
     pub(crate) certainty: Certainty,
     advice: Option<String>,
+    blocking: bool,
 }
 
 impl ArgumentWait {
@@ -44,20 +45,27 @@ impl ArgumentWait {
                 .unwrap_or_else(|| "unresolved callable".into())
         };
         Some(match evaluator.waiting_at(owner, Vec::new(), node) {
-            Some(cause) => Self {
-                description: match cause.operation {
-                    Some(operation) => format!("{} ({operation})", name(cause.owner)),
-                    None => name(cause.owner),
-                },
-                location: cause.location,
-                certainty: cause.certainty,
-                advice: None,
-            },
+            Some(cause) => {
+                let mut path: Vec<_> = cause.path.into_iter().map(name).collect();
+                path.dedup();
+                let path = path.join(" -> ");
+                Self {
+                    description: match cause.operation {
+                        Some(operation) => format!("{path} ({operation})"),
+                        None => path,
+                    },
+                    location: cause.location,
+                    certainty: cause.certainty,
+                    advice: None,
+                    blocking: cause.blocking,
+                }
+            }
             None => Self {
                 description: name(owner),
                 location: None,
                 certainty: Certainty::Unknown,
                 advice: None,
+                blocking: false,
             },
         })
     }
@@ -81,12 +89,18 @@ impl ArgumentWait {
     }
 
     /// Instances of one call site report the same witness in every revision.
-    fn order(&self) -> (bool, &str, Option<Span>, bool) {
+    fn order(&self) -> (u8, bool, bool, &str, Option<Span>) {
+        let certainty = match self.certainty {
+            Certainty::Proven => 0,
+            Certainty::Bound => 1,
+            Certainty::Unknown => 2,
+        };
         (
+            certainty,
+            !self.blocking,
             self.location.is_none(),
             &self.description,
             self.location,
-            self.certainty != Certainty::Proven,
         )
     }
 }
@@ -198,8 +212,12 @@ pub(crate) fn describe_argument_wait(diagnostic: &mut Diagnostic, wait: &Argumen
     // reconstructs this report after replacing that diagnostic.
     for label in &mut diagnostic.labels {
         if label.kind == LabelKind::Primary {
-            label.message =
-                format!("the argument-selected path through `{owner}` may suspend or block");
+            let effect = if wait.blocking {
+                "may block the scheduler worker"
+            } else {
+                "may suspend or block"
+            };
+            label.message = format!("the argument-selected path through `{owner}` {effect}");
         }
     }
     diagnostic

@@ -12,6 +12,15 @@ mod check;
 fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
     &[
         ("example/callback_relative_effects.wi", "42\n7\n"),
+        ("example/argument_selected_lock_order.wi", "7\n7\n"),
+        ("example/interface_result_forwarding.wi", "3\n3\ncounter\n"),
+        ("example/loop_local_task_loans.wi", ""),
+        ("example/mutable_receiver_identity.wi", "7\n7\n"),
+        (
+            "example/projected_scalar_loans.wi",
+            "projected scalar loans passed\n",
+        ),
+        ("example/typed_callback_storage.wi", "7\ntrue\n"),
         (
             "example/channel_constructor_context.wi",
             "constructor context ok\n",
@@ -1824,6 +1833,18 @@ type ProjectExampleCase = (
 
 fn runnable_project_example_cases() -> &'static [ProjectExampleCase] {
     &[
+        (
+            &["example/foreign_interface_effects"],
+            "example/foreign_interface_effects",
+            "example/foreign_interface_effects/src/main.wi",
+            "7\n",
+        ),
+        (
+            &["example/imported_callback_storage"],
+            "example/imported_callback_storage",
+            "example/imported_callback_storage/src/main.wi",
+            "7\n",
+        ),
         (
             &["example/package_paths"],
             "example/package_paths/app",

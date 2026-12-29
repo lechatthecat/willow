@@ -467,7 +467,7 @@ fn parallel_proof_scopes_same_input_all_formats() {
                         .as_array()
                         .unwrap()
                         .iter()
-                        .zip(["normalize(&mut left);", "normalize(&mut right);"])
+                        .zip(["normalize(&mut left.code);", "normalize(&mut right.code);"])
                     {
                         let start = span["start"].as_u64().unwrap() as usize;
                         let end = span["end"].as_u64().unwrap() as usize;
@@ -516,8 +516,8 @@ fn parallel_proof_scopes_same_input_all_formats() {
 #[test]
 fn parallel_proof_scopes_guidance_never_approves_aliases_or_io() {
     for source in [
-        PROOF_SCOPES.replace("normalize(right);", "normalize(left);"),
-        PROOF_SCOPES.replace("label.code = label.code & 255;", "println(label.code);"),
+        PROOF_SCOPES.replace("normalize(&mut right.code);", "normalize(&mut left.code);"),
+        PROOF_SCOPES.replace("code = code & 255;", "println(code);"),
     ] {
         let f = Fixture::new(&source);
         let output = f.run(&[
@@ -2679,7 +2679,7 @@ fn parallel_readonly_array_verdicts_and_write_witnesses() {
         (
             "nested_mutable",
             "fn rows(xs:Array<Array<i64>>)->i64{return xs.len();} fn subject(xs:Array<Array<i64>>){let a=rows(xs);let b=rows(xs);}",
-            false,
+            true,
         ),
         (
             "returned_alias",
@@ -2808,6 +2808,60 @@ fn validate_readonly_candidate(fixture: &Fixture, report: &Value, candidate: &Va
         String::from_utf8_lossy(&validated.stdout),
         String::from_utf8_lossy(&validated.stderr)
     );
+}
+
+fn validate_blocked_readonly_candidate(
+    fixture: &Fixture,
+    report: &Value,
+    candidate: &Value,
+    name: &str,
+    source: &str,
+    reads: &str,
+) {
+    let prepared = fixture.run(&[
+        "suggest",
+        "parallel",
+        "--source",
+        "main.wi",
+        "--format",
+        "json",
+        "--revision",
+        report["revision"].as_str().unwrap(),
+        "--prepare",
+        candidate["id"].as_str().unwrap(),
+    ]);
+    assert!(
+        !prepared.status.success(),
+        "blocked edit must not prepare: {name}"
+    );
+    // Independently check the overlapping shape rejected by provenance.
+    // This exercises edit/checker agreement without bypassing edit policy.
+    fs::write(
+        fixture.0.join("main.wi"),
+        source.replace(
+            reads,
+            "let ta=spawn read(xs);let tb=spawn read(xs);let a=ta.join();let b=tb.join();",
+        ),
+    )
+    .unwrap();
+    let checked = fixture.run(&["check", "main.wi"]);
+    // Advice requires whole-body private provenance. The checker can
+    // additionally accept an unrelated object read after both joins;
+    // the same read before the loans still invalidates their proof.
+    let accepted_after_join = name == "object_input_after";
+    assert_eq!(
+        checked.status.success(),
+        accepted_after_join,
+        "{name}: {}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    if !accepted_after_join {
+        assert!(
+            String::from_utf8_lossy(&checked.stderr).contains("E2408"),
+            "{name}: {}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+    }
 }
 
 #[test]
@@ -2979,39 +3033,7 @@ fn parallel_readonly_array_whole_body_provenance_matches_edit_validation() {
         if eligible {
             validate_readonly_candidate(&fixture, &report, candidate, name);
         } else {
-            let prepared = fixture.run(&[
-                "suggest",
-                "parallel",
-                "--source",
-                "main.wi",
-                "--format",
-                "json",
-                "--revision",
-                report["revision"].as_str().unwrap(),
-                "--prepare",
-                candidate["id"].as_str().unwrap(),
-            ]);
-            assert!(
-                !prepared.status.success(),
-                "blocked edit must not prepare: {name}"
-            );
-            // Independently check the overlapping shape rejected by provenance.
-            // This exercises edit/checker agreement without bypassing edit policy.
-            fs::write(
-                fixture.0.join("main.wi"),
-                source.replace(
-                    reads,
-                    "let ta=spawn read(xs);let tb=spawn read(xs);let a=ta.join();let b=tb.join();",
-                ),
-            )
-            .unwrap();
-            let checked = fixture.run(&["check", "main.wi"]);
-            assert!(
-                !checked.status.success()
-                    && String::from_utf8_lossy(&checked.stderr).contains("E2408"),
-                "{name}: {}",
-                String::from_utf8_lossy(&checked.stderr)
-            );
+            validate_blocked_readonly_candidate(&fixture, &report, candidate, name, &source, reads);
         }
     }
 }
@@ -3019,7 +3041,7 @@ fn parallel_readonly_array_whole_body_provenance_matches_edit_validation() {
 #[test]
 fn parallel_human_graph_groups_are_analysis_only_and_all_eligible_ids_prepare() {
     for (body, expected_eligible) in [
-        ("let a=id(1);let b=id(2);let c=id(3);", 2),
+        ("let a=id(1);let b=id(2);let c=id(3);", 3),
         ("let a=x&1;let b=y&1;let c=x^y;", 0),
     ] {
         let source = format!(

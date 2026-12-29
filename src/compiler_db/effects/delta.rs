@@ -778,11 +778,9 @@ impl DeltaSolve<'_> {
                 seeds.seeds.insert(target, EffectSummary::default());
                 continue;
             }
-            let mut seed = EffectSummary::new(
-                external(&target).intersection(ANY_PANIC),
-                Some(EffectWitness::External(target)),
-            );
-            if queries.external_capabilities(unit, &target, imports).may_io {
+            let (seed, may_io) =
+                queries.external_equation_seed(unit, target, imports, external(&target));
+            if may_io {
                 seeds.io.insert(target);
             }
             if let Some(origin) = queries.external_target(unit, &target, imports) {
@@ -795,16 +793,6 @@ impl DeltaSolve<'_> {
                     .entry(origin)
                     .or_default()
                     .insert(target);
-            }
-            if let Some((declaring, id)) = queries.external_lock_callable(unit, &target, imports) {
-                let evidence = queries.effect_evidence(declaring, id);
-                let waiting = evidence.as_ref().map_or(LOCK_EFFECT_WAIT, |s| {
-                    s.effects().intersection(LOCK_EFFECT_WAIT)
-                });
-                seed.add_effect(
-                    waiting,
-                    evidence.as_ref().and_then(|s| s.witness(LOCK_EFFECT_WAIT)),
-                );
             }
             seeds.seeds.insert(target, seed);
         }
@@ -1177,5 +1165,36 @@ pub(super) fn forget_removed_root(result: &mut UnitEffects, root: BodyId) {
             result.plan.helpers.remove(&id);
             result.callables.remove(&id);
         }
+    }
+}
+
+impl EffectQueries {
+    /// Shared by source deltas and retained dispatch readers. Runtime evidence
+    /// is deliberately separate from the provider's parameterized contracts.
+    pub(super) fn external_equation_seed(
+        &self,
+        unit: UnitId,
+        target: FunctionId,
+        imports: &HashMap<String, String>,
+        runtime: RuntimeEffects,
+    ) -> (EffectSummary<EffectWitness>, bool) {
+        let mut seed = EffectSummary::new(
+            runtime.intersection(ANY_PANIC),
+            Some(EffectWitness::External(target)),
+        );
+        if let Some((declaring, id)) = self.external_lock_callable(unit, &target, imports) {
+            let evidence = self.effect_evidence(declaring, id);
+            let waiting = evidence.as_ref().map_or(LOCK_EFFECT_WAIT, |s| {
+                s.effects().intersection(LOCK_EFFECT_WAIT)
+            });
+            seed.add_effect(
+                waiting,
+                evidence.as_ref().and_then(|s| s.witness(LOCK_EFFECT_WAIT)),
+            );
+        }
+        (
+            seed,
+            self.external_capabilities(unit, &target, imports).may_io,
+        )
     }
 }

@@ -19,6 +19,7 @@ mod abstract_contracts;
 mod array_evidence;
 mod batch;
 pub(crate) mod check;
+mod dispatch;
 mod eligibility;
 pub(crate) mod fields;
 mod forwarders;
@@ -109,6 +110,7 @@ struct ReaderQueue {
     retype: std::collections::HashSet<(UnitId, FunctionId)>,
     typechecks: usize,
     serialized: u64,
+    dispatch_pending: HashMap<UnitId, HashMap<FunctionId, ReaderRank>>,
 }
 impl ReaderQueue {
     // Unchanged readers can recover their syntax from the accepted pack.
@@ -174,8 +176,20 @@ impl ReaderQueue {
                     .effects
                     .component_rank(consumer, function)
                     .or_else(|| candidate.component_rank(consumer, function))
+                    .or_else(|| {
+                        db.dispatch_readers
+                            .contains(&(consumer, function))
+                            .then_some(usize::MAX)
+                    })
                     .context("missing reader component")?;
-                self.pending.insert((order, component, consumer, function));
+                let rank = (order, component, consumer, function);
+                self.pending.insert(rank);
+                if db.dispatch_readers.contains(&(consumer, function)) {
+                    self.dispatch_pending
+                        .entry(consumer)
+                        .or_default()
+                        .insert(function, rank);
+                }
             }
         }
         Ok(())
@@ -304,7 +318,9 @@ pub(crate) struct RetainedFrontend {
     shifts: source::Shifts,
     packages: HashMap<String, String>,
     callees: HashMap<(UnitId, FunctionId), Vec<(UnitId, FunctionId)>>,
-    foreign_implementations: std::collections::HashSet<(UnitId, FunctionId)>,
+    dispatch_readers: std::collections::HashSet<(UnitId, FunctionId)>,
+    dispatch_imports: super::effects::resident::DispatchImports,
+    dispatch_by_unit: HashMap<UnitId, std::collections::HashSet<FunctionId>>,
     unit_order: HashMap<UnitId, usize>,
     proof_order: Vec<UnitId>,
     work: RegionWork,
@@ -334,6 +350,7 @@ fn diagnostic_spans(
         .chain(diagnostic.fix_suggestions.iter_mut().map(|f| &mut f.span))
         .chain(diagnostic.cause.iter_mut().map(|cause| &mut cause.span))
         .chain(diagnostic.task_loan_origin.iter_mut())
+        .chain(diagnostic.array_evidence_witness.iter_mut())
 }
 
 struct ProviderPatch {
@@ -774,6 +791,37 @@ impl RetainedFrontend {
         }
     }
 
+    fn retain_source_contracts(
+        effects: &EffectQueries,
+        sources: &mut HashMap<UnitId, source::SourceIndex>,
+    ) {
+        {
+            let mut methods = effects.methods.borrow_mut();
+            for (&unit, source) in sources {
+                let contracts = source
+                    .templates
+                    .as_mut()
+                    .map(|scope| std::mem::take(&mut scope.contracts))
+                    .unwrap_or_default();
+                for (id, contracts) in contracts {
+                    if let Some(body) = source.body_identity(id) {
+                        methods.owners.insert(
+                            (unit, id),
+                            super::effects::MethodOwner {
+                                unit,
+                                source: id,
+                                body,
+                            },
+                        );
+                        methods.issued.entry((unit, id)).or_default().contracts = contracts.len();
+                        methods.contracts.insert((unit, id), contracts);
+                        methods.readers.entry((unit, id)).or_default();
+                    }
+                }
+            }
+        }
+    }
+
     fn capture(mut frontend: Frontend, retry: Option<Retry>) -> Result<Self> {
         let mut environments = frontend.db.declarations.take_environments();
         let mut templates = frontend
@@ -850,31 +898,7 @@ impl RetainedFrontend {
             }
             None => (HashMap::new(), None),
         };
-        {
-            let mut methods = effects.methods.borrow_mut();
-            for (&unit, source) in &mut sources {
-                let contracts = source
-                    .templates
-                    .as_mut()
-                    .map(|scope| std::mem::take(&mut scope.contracts))
-                    .unwrap_or_default();
-                for (id, contracts) in contracts {
-                    if let Some(body) = source.body_identity(id) {
-                        methods.owners.insert(
-                            (unit, id),
-                            super::effects::MethodOwner {
-                                unit,
-                                source: id,
-                                body,
-                            },
-                        );
-                        methods.issued.entry((unit, id)).or_default().contracts = contracts.len();
-                        methods.contracts.insert((unit, id), contracts);
-                        methods.readers.entry((unit, id)).or_default();
-                    }
-                }
-            }
-        }
+        Self::retain_source_contracts(effects, &mut sources);
         Self::bind_method_sources(effects, &sources);
         let held = effects
             .lock_orders
@@ -885,8 +909,14 @@ impl RetainedFrontend {
         let contracts = frontend.db.prechecks.source_contracts.take();
         Self::index_positions(effects, &mut sources, global_calls, &contracts);
         let mut obligations = obligations::Index::capture(effects)?;
-        let callees = effects.retained_targets()?;
-        let foreign_implementations = effects.foreign_implementations();
+        let mut callees = effects.retained_targets()?;
+        let (dispatch_edges, dispatch_imports) = effects.retained_dispatch_readers()?;
+        let dispatch_readers = dispatch_edges.keys().copied().collect();
+        let mut dispatch_by_unit: HashMap<_, std::collections::HashSet<_>> = HashMap::new();
+        for &(unit, id) in dispatch_edges.keys() {
+            dispatch_by_unit.entry(unit).or_default().insert(id);
+        }
+        callees.extend(dispatch_edges);
         let mut callers = HashMap::new();
         let mut caller_counts = HashMap::new();
         for (&reader, targets) in &callees {
@@ -906,6 +936,11 @@ impl RetainedFrontend {
             .map(|(index, module)| (module.id, index))
             .collect();
         unit_order.insert(UnitId::ENTRY, unit_order.len());
+        if !dispatch_imports.is_empty() {
+            for (&(unit, _), targets) in &callees {
+                Self::require_provider_order(&unit_order, unit, targets)?;
+            }
+        }
         let proof_order = if global_calls {
             frontend
                 .module_graph
@@ -970,7 +1005,9 @@ impl RetainedFrontend {
             shifts: Default::default(),
             packages,
             callees,
-            foreign_implementations,
+            dispatch_readers,
+            dispatch_imports,
+            dispatch_by_unit,
             proof_order,
             unit_order,
             work: RegionWork::default(),
@@ -1323,11 +1360,6 @@ impl RetainedFrontend {
         for (functions, local) in [(changed, false), (additional, true)] {
             for function in functions {
                 PublicationReads::check()?;
-                if self.foreign_implementations.contains(&(unit, function)) {
-                    return Err(eligibility::unavailable(
-                        "implementation changed under a dispatch node of another unit",
-                    ));
-                }
                 if !local && candidate.has_retained_body(unit, function) {
                     readers.insert((unit, function));
                 }
@@ -1335,6 +1367,11 @@ impl RetainedFrontend {
                 for &reader in self.registered_readers((unit, function))?.chain(gained) {
                     PublicationReads::check()?;
                     validations += 1;
+                    // Local dispatch equations and contracts were already
+                    // refreshed with this unit's body delta.
+                    if reader.0 == unit && self.dispatch_readers.contains(&reader) {
+                        continue;
+                    }
                     if local || reader.0 != unit {
                         readers.insert(reader);
                     }

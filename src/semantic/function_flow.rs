@@ -914,6 +914,7 @@ pub(crate) fn resolve(
         }
     }
     let foreign = b.solver.foreign_nodes();
+    let signatures = signature::TargetSignatures::new(&inputs.values);
     let mut cross_owner = false;
     for call in &mut inputs.calls {
         cross_owner |= [
@@ -951,9 +952,18 @@ pub(crate) fn resolve(
                 .targets
                 .keys()
                 .copied()
+                .filter(|target| signatures.compatible(*target, call.bit, call.key.as_deref()))
                 .collect();
             targets.sort();
-            Some(targets)
+            if targets.is_empty() {
+                // The inclusion graph did not identify a compatible value.
+                // Preserve uncertainty, unlike the forwarding proof above
+                // whose empty target set means its calls are already modeled.
+                call.unknown_reasons = solver::reasons(UNRESOLVED);
+                None
+            } else {
+                Some(targets)
+            }
         } else {
             None
         };

@@ -490,7 +490,7 @@ fn closure_impact_instance_graph_scales_linearly() {
     // edges stay linear and each caller impact visits a constant number of
     // edges independent of n.
     let mut visits = vec![];
-    for n in [4, 16, 64] {
+    for n in [4, 16, 32, 33, 64] {
         let mut main = String::from(
             "class Heap<T> {
     less: fn(T, T) -> bool;
@@ -522,7 +522,8 @@ fn use{i}(k: i64) -> bool {{ let h = new Heap<C{i}>(|a: C{i}, b: C{i}| t{i}(a) &
             .iter()
             .map(|c| c.as_array().unwrap().len())
             .sum();
-        assert!(nodes <= 8 * n + 16, "n={n} nodes={nodes}");
+        // Each instantiation also owns its signature-specific value bucket.
+        assert!(nodes <= 9 * n + 16, "n={n} nodes={nodes}");
         assert!(edges <= 8 * n + 16, "n={n} edges={edges}");
         let impact = impact_with(
             &snapshot,
@@ -545,7 +546,7 @@ fn use{i}(k: i64) -> bool {{ let h = new Heap<C{i}>(|a: C{i}, b: C{i}| t{i}(a) &
         visits.push(impact.edge_visits);
     }
     // main fans out to every use; nothing else grows with n.
-    assert!(visits[2] - visits[1] <= 64, "{visits:?}");
+    assert!(visits[4] - visits[1] <= 64, "{visits:?}");
 }
 
 /// P27: the runnable example (`tests/regressions/closure_impact`) keeps fuzz-only

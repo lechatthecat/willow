@@ -523,9 +523,19 @@ pub(crate) struct Summary {
     pub(crate) parameters: usize,
     pub(crate) locations: Vec<Option<crate::diagnostics::Span>>,
     pub(crate) operations: HashMap<usize, String>,
+    pub(crate) blocking_controls: HashSet<usize>,
 }
 
 impl Summary {
+    pub(crate) fn is_declaration_dispatch(&self, expected: &[FunctionId]) -> bool {
+        let Some(Control::Dispatch { targets, arguments }) = self.controls.get(self.entry) else {
+            return false;
+        };
+        targets == expected && arguments.len() == self.parameters
+            && arguments.iter().enumerate().all(|(slot, argument)|
+                matches!(self.terms.nodes.get(argument.0), Some(Term::Formal(index)) if *index == slot))
+    }
+
     pub(crate) fn has_open_targets(&self) -> bool {
         !self.terms.open_targets.is_empty()
     }
@@ -596,6 +606,7 @@ impl Summary {
             parameters,
             locations: vec![None],
             operations: HashMap::new(),
+            blocking_controls: HashSet::new(),
         }
     }
 
@@ -651,6 +662,13 @@ struct Witness {
     owner: FunctionId,
     node: usize,
     union: bool,
+    path: Option<usize>,
+}
+
+/// Immutable shared prefixes. A tail always names an older entry.
+struct WitnessPath {
+    owner: FunctionId,
+    tail: Option<usize>,
 }
 
 /// A control depending on another one, through a union of callees or not.
@@ -671,10 +689,11 @@ impl Witness {
 }
 
 pub(crate) struct WaitCause<'a> {
-    pub(crate) owner: FunctionId,
     pub(crate) location: Option<crate::diagnostics::Span>,
     pub(crate) operation: Option<&'a str>,
     pub(crate) certainty: Certainty,
+    pub(crate) path: Vec<FunctionId>,
+    pub(crate) blocking: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -711,6 +730,7 @@ pub(crate) struct Evaluator<'a> {
     admitted: HashMap<FunctionId, HashSet<Vec<Scalar>>>,
     environments: Environments,
     advice: HashMap<AdviceKey, Option<(usize, String)>>,
+    witness_paths: Vec<WitnessPath>,
     pub(crate) control_visits: usize,
     pub(crate) term_visits: usize,
     pub(crate) application_requests: usize,
@@ -729,6 +749,7 @@ impl<'a> Evaluator<'a> {
             "argument_visits": self.argument_visits,
             "term_visits": self.term_visits,
             "control_visits": self.control_visits,
+            "witness_path_nodes": self.witness_paths.len(),
             "return_visits": self.return_visits,
             "advice_trials": self.advice_trials,
             "advice_entries": self.advice.len(),
@@ -754,6 +775,7 @@ impl<'a> Evaluator<'a> {
             admitted: HashMap::new(),
             environments: Environments::default(),
             advice: HashMap::new(),
+            witness_paths: Vec::new(),
             control_visits: 0,
             term_visits: 0,
             application_requests: 0,
@@ -805,6 +827,7 @@ impl<'a> Evaluator<'a> {
                     owner,
                     node,
                     union: false,
+                    path: None,
                 })
                 .collect(),
         });
@@ -952,8 +975,17 @@ impl<'a> Evaluator<'a> {
         let &witness = self.contexts[context].witnesses.get(node)?;
         let summary = self.summaries.get(&witness.owner)?;
         let operation = summary.operations.get(&witness.node);
+        let mut path = Vec::new();
+        let mut cursor = witness.path;
+        while let Some(index) = cursor {
+            let node = &self.witness_paths[index];
+            path.push(node.owner);
+            cursor = node.tail;
+        }
+        path.push(witness.owner);
         Some(WaitCause {
-            owner: witness.owner,
+            path,
+            blocking: summary.blocking_controls.contains(&witness.node),
             location: summary.locations.get(witness.node).copied().flatten(),
             operation: operation.map(String::as_str),
             certainty: match operation {
@@ -1101,7 +1133,8 @@ impl<'a> Evaluator<'a> {
                         })
                         .max_by_key(|&witness| self.witness_priority(witness))
                     {
-                        self.contexts[context].witnesses[node] = witness;
+                        self.contexts[context].witnesses[node] =
+                            self.prefix_witness(context, witness);
                         self.propagate_wait_witness(context, node);
                     }
                     self.contexts[context].states[node] =
@@ -1209,13 +1242,37 @@ impl<'a> Evaluator<'a> {
     // A recursive dependency may finish before its waiting leaf is visited.
     // Improve that diagnostic through the evaluated dependency graph when the
     // concrete witness arrives. A proven path outranks a union of callees.
-    // Each control improves at most twice, so propagation is linear in
+    // Certainty, then blocking severity, gives four concrete priorities.
+    // Each control improves at most four times, so propagation is linear in
     // evaluated controls and edges.
     fn witness_priority(&self, witness: Witness) -> u8 {
         self.summaries[&witness.owner]
             .operations
             .get(&witness.node)
-            .map_or(0, |_| 1 + u8::from(!witness.union))
+            .map_or(0, |_| {
+                1 + 2 * u8::from(!witness.union)
+                    + u8::from(
+                        self.summaries[&witness.owner]
+                            .blocking_controls
+                            .contains(&witness.node),
+                    )
+            })
+    }
+
+    fn prefix_witness(&mut self, context: usize, mut witness: Witness) -> Witness {
+        let owner = self.contexts[context].owner;
+        let head = witness
+            .path
+            .map_or(witness.owner, |index| self.witness_paths[index].owner);
+        if owner != head {
+            let index = self.witness_paths.len();
+            self.witness_paths.push(WitnessPath {
+                owner,
+                tail: witness.path,
+            });
+            witness.path = Some(index);
+        }
+        witness
     }
 
     fn propagate_wait_witness(&mut self, context: usize, node: usize) {
@@ -1226,7 +1283,8 @@ impl<'a> Evaluator<'a> {
                 let witness = witness.through(user.union);
                 let previous = self.contexts[user.context].witnesses[user.node];
                 if self.witness_priority(previous) < self.witness_priority(witness) {
-                    self.contexts[user.context].witnesses[user.node] = witness;
+                    self.contexts[user.context].witnesses[user.node] =
+                        self.prefix_witness(user.context, witness);
                     work.push((user.context, user.node));
                 }
             }
@@ -1244,6 +1302,75 @@ impl<'a> Evaluator<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_witness_paths_preserve_priority_and_share_recursive_prefixes() {
+        for depth in [2, 8, 32, 128] {
+            for fanout in [1, 4, 16] {
+                for reverse in [false, true] {
+                    let owners: Vec<_> = (0..depth)
+                        .map(|i| FunctionId::free_from_source_name(&format!("path_owner_{i}")))
+                        .collect();
+                    let suspend = FunctionId::free_from_source_name("suspend_leaf");
+                    let block = FunctionId::free_from_source_name("block_leaf");
+                    let mut summaries = HashMap::new();
+                    for (owner, operation, blocking) in [
+                        (suspend, "Channel.recv", false),
+                        (block, "BlockingCell.get", true),
+                    ] {
+                        let mut summary = Summary::new(0);
+                        let node = summary.control(Control::Wait);
+                        summary.entry = node;
+                        summary.operations.insert(node, operation.into());
+                        if blocking {
+                            summary.blocking_controls.insert(node);
+                        }
+                        summaries.insert(owner, summary);
+                    }
+                    for (index, &owner) in owners.iter().enumerate() {
+                        let mut summary = Summary::new(0);
+                        let mut calls = vec![];
+                        for target in [owners[(index + 1) % depth], suspend, block]
+                            .into_iter()
+                            .cycle()
+                            .take(3 * fanout)
+                        {
+                            calls.push(summary.control(Control::Dispatch {
+                                targets: vec![target],
+                                arguments: vec![],
+                            }));
+                        }
+                        if reverse {
+                            calls.reverse();
+                        }
+                        summary.entry = summary.control(Control::Sequence(calls));
+                        summaries.insert(owner, summary);
+                    }
+                    let mut evaluator = Evaluator::new(&summaries);
+                    for &owner in &owners {
+                        let cause = evaluator
+                            .waiting_at(owner, vec![], summaries[&owner].entry)
+                            .unwrap();
+                        assert_eq!(cause.operation, Some("BlockingCell.get"));
+                        assert!(cause.blocking);
+                        assert_eq!(cause.certainty, Certainty::Proven);
+                        assert_eq!(cause.path.first(), Some(&owner));
+                        assert_eq!(cause.path.last(), Some(&block));
+                    }
+                    let nodes: usize = evaluator.contexts.iter().map(|c| c.states.len()).sum();
+                    assert!(evaluator.witness_paths.len() <= 5 * nodes);
+                    for (index, path) in evaluator.witness_paths.iter().enumerate() {
+                        assert!(path.tail.is_none_or(|tail| tail < index));
+                    }
+                    let retained = evaluator.witness_paths.len();
+                    for &owner in &owners {
+                        assert!(evaluator.may_wait(owner, vec![]));
+                    }
+                    assert_eq!(evaluator.witness_paths.len(), retained);
+                }
+            }
+        }
+    }
 
     #[test]
     fn recursive_wait_witness_reaches_cached_dependents() {
@@ -1760,6 +1887,7 @@ mod tests {
             parameters: 1,
             locations: vec![None; 3],
             operations: HashMap::new(),
+            blocking_controls: HashSet::new(),
         }
     }
 
@@ -1784,6 +1912,7 @@ mod tests {
                     parameters: 2,
                     locations: vec![None],
                     operations: HashMap::new(),
+                    blocking_controls: HashSet::new(),
                 },
             ),
         ]);
@@ -1823,6 +1952,7 @@ mod tests {
                         parameters: 0,
                         locations: vec![None; 3],
                         operations: HashMap::new(),
+                        blocking_controls: HashSet::new(),
                     },
                 ),
             ]);
@@ -1847,6 +1977,7 @@ mod tests {
                 parameters: 1,
                 locations: vec![None],
                 operations: HashMap::new(),
+                blocking_controls: HashSet::new(),
             },
         )]);
         let mut callbacks = Vec::new();
@@ -1866,6 +1997,7 @@ mod tests {
                     parameters: 0,
                     locations: vec![None],
                     operations: HashMap::new(),
+                    blocking_controls: HashSet::new(),
                 },
             );
         }

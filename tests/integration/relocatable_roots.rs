@@ -1192,29 +1192,53 @@ fn inline_poll_roots_share_resume_restoration_and_reserve_once() {
                 let events = compile_and_collect_panic_events_mode(&source, &[], release);
                 let pushes = events.iter().filter(|event| *event == "root_push").count();
                 assert!(pushes >= roots);
+                let capacities: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| event.strip_prefix("root_capacity_")?.parse::<usize>().ok())
+                    .filter(|&capacity| capacity != 0)
+                    .collect();
+                // Only work's poll owns a nonempty reserved root window in
+                // this fixture. Release expands each allocation into a synthetic
+                // GC local plus its source binding; polls keep both root slots.
+                assert_eq!(capacities.len(), 1, "unexpected reserved-root owner");
+                let capacity = capacities[0];
+                assert!(
+                    capacity <= roots * if release { 2 } else { 1 },
+                    "root slots grew beyond allocation and binding locals"
+                );
+                assert!(
+                    pushes <= 2 * capacity + 1,
+                    "root restoration was duplicated: release={release} roots={roots} suspensions={suspensions} capacity={capacity} pushes={pushes}"
+                );
                 if let Some(before) = previous {
                     assert_eq!(
-                        (cold, pushes),
+                        (cold, pushes, capacity),
                         before,
                         "resume sites share root restoration"
                     );
                 }
-                previous = Some((cold, pushes));
+                previous = Some((cold, pushes, capacity));
                 let bytes = compile_and_measure_text_bytes(&source, release);
                 suspension_sizes.push((suspensions, bytes));
                 eprintln!(
-                    "inline-poll-root-scaling release={release} roots={roots} suspensions={suspensions} reserve_calls={cold} root_pushes={pushes} text_bytes={bytes}"
+                    "inline-poll-root-scaling release={release} roots={roots} suspensions={suspensions} reserve_calls={cold} root_pushes={pushes} root_capacity={capacity} text_bytes={bytes}"
                 );
             }
             sizes.push((roots, suspension_sizes));
         }
-        // Calibrate the two independent costs on this native ABI. The joint
-        // bound is additive: restoration duplicated at every suspension would
-        // instead grow with roots * suspensions. Small encoding/alignment
-        // changes may add at most 64 bytes per input item.
+        // Calibrate only the four small (1 or 8) inputs. Native suspension
+        // coefficients differ between these frames; their cause is not assumed.
+        // Keep the existing 64-byte allowance per input on each axis. Every
+        // 64-input case independently checks additive scaling, while the root
+        // events above directly detect duplicated registration/restoration.
+        // This relative bound does not detect uniform native-code inflation.
         let base = sizes[0].1[0].1;
         let root_cost = sizes[1].1[0].1.saturating_sub(base).div_ceil(7);
-        let suspension_cost = sizes[0].1[1].1.saturating_sub(base).div_ceil(7);
+        let suspension_cost = sizes[..2]
+            .iter()
+            .map(|(_, samples)| samples[1].1.saturating_sub(samples[0].1).div_ceil(7))
+            .max()
+            .unwrap();
         for (roots, samples) in &sizes {
             for &(suspensions, bytes) in samples {
                 let bound = base

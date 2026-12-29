@@ -1,0 +1,24 @@
+class IntCallback {
+    pub f: fn(i64) -> i64;
+}
+
+class BoolCallback {
+    pub f: fn(bool) -> bool;
+}
+
+fn increment(value: i64) -> i64 {
+    return value + 1;
+}
+
+fn invert(value: bool) -> bool {
+    return !value;
+}
+
+fn main() {
+    let numbers = new IntCallback(increment);
+    let flags = new BoolCallback(invert);
+    let number_callback = numbers.f;
+    let flag_callback = flags.f;
+    println(number_callback(6));
+    println(flag_callback(false));
+}

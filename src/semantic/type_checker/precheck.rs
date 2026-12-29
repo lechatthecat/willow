@@ -15,6 +15,7 @@ use crate::compiler_db::syntax::{Input, header_input, input};
 #[derive(Default)]
 pub(super) struct Session {
     bodies: HashMap<BodyId, Input>,
+    owners: HashMap<BodyId, Span>,
     context: Value,
     occurrences: HashMap<String, usize>,
 }
@@ -54,6 +55,7 @@ impl Session {
         // retain or repeatedly clear tables sized for an earlier large program.
         self.occurrences = HashMap::new();
         self.bodies = HashMap::new();
+        self.owners = HashMap::new();
         if !bodies {
             return;
         }
@@ -61,13 +63,16 @@ impl Session {
             match item {
                 Item::Function(f) => {
                     self.bodies.insert(f.body.id, input(f));
+                    self.owners.insert(f.body.id, f.span);
                 }
                 Item::Class(c) => {
                     for m in &c.methods {
                         self.bodies.insert(m.body.id, input(&(&c.name, m)));
+                        self.owners.insert(m.body.id, m.span);
                     }
                     for ctor in &c.constructors {
                         self.bodies.insert(ctor.body.id, input(&(&c.name, ctor)));
+                        self.owners.insert(ctor.body.id, ctor.span);
                     }
                 }
                 Item::Interface(i) => {
@@ -75,6 +80,7 @@ impl Session {
                         if let Some(body) = &method.default_body {
                             self.bodies
                                 .insert(body.id, input(&(&i.name, &i.type_params, method)));
+                            self.owners.insert(body.id, method.span);
                         }
                     }
                 }
@@ -661,15 +667,14 @@ impl TypeChecker {
             return crate::semantic::array_method_effects::returns::method_fingerprint(
                 spans
                     .iter()
-                    .map(|&span| self.array_evidence.read(span, None).cloned()),
+                    .map(|&span| self.array_evidence.get(span).cloned()),
             );
         }
         if key.field == "array_method" {
             let span: Span =
                 crate::compiler_db::syntax::decode_artifact(key.key.clone().expect("method key"))
                     .expect("validated method key");
-            return serde_json::to_value(self.array_evidence.read(span, None))
-                .expect("method effect");
+            return serde_json::to_value(self.array_evidence.get(span)).expect("method effect");
         }
         if key.field == "field_write" {
             let (name, span): (String, Span) = crate::compiler_db::syntax::decode_artifact(
@@ -828,6 +833,33 @@ impl TypeChecker {
         }
         true
     }
+    /// Candidate comparisons do not consume semantic facts. An adopted replay
+    /// consumes its recorded array inputs on behalf of the current body.
+    fn record_precheck_array_reads(&self, id: BodyId, record: &Record) {
+        let reader = self
+            .precheck_state
+            .owners
+            .get(&id)
+            .map(|&span| self.array_evidence.reader(id, span).anchor.key);
+        for (key, _) in &record.reads {
+            if key.field == "array_methods" {
+                let spans: Vec<Span> = crate::compiler_db::syntax::decode_artifact(
+                    key.key.clone().expect("validated method keys"),
+                )
+                .expect("validated method keys");
+                for span in spans {
+                    self.array_evidence.read(span, reader);
+                }
+            } else if key.field == "array_method" {
+                let span: Span = crate::compiler_db::syntax::decode_artifact(
+                    key.key.clone().expect("validated method key"),
+                )
+                .expect("validated method key");
+                self.array_evidence.read(span, reader);
+            }
+        }
+    }
+
     pub(super) fn precheck_operation<T: Serialize + DeserializeOwned>(
         &mut self,
         key: String,
@@ -891,6 +923,7 @@ impl TypeChecker {
                         .extend(record.source_symbols.clone());
                     self.absorb_body(body, None)
                         .expect("inline precheck output");
+                    self.record_precheck_array_reads(id, &record);
                     if !stationary {
                         cache
                             .records
@@ -1234,6 +1267,75 @@ impl TypeChecker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn array_precheck_candidates_record_dependencies_only_when_adopted() {
+        use crate::semantic::array_evidence::{ArrayEvidence, Fact};
+        use crate::semantic::array_method_effects::Effect;
+        let tokens = crate::lexer::Lexer::new(
+            "fn f<T>(x:T){} class C<T>{pub init(self){} pub fn m(self){}} interface I{fn m(self){}}",
+        ).tokenize().unwrap();
+        let (program, errors) = crate::parser::Parser::new(tokens).parse();
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut owners = Vec::new();
+        for item in &program.items {
+            match item {
+                Item::Function(f) => owners.push((f.body.id, f.span)),
+                Item::Class(c) => {
+                    owners.extend(c.methods.iter().map(|m| (m.body.id, m.span)));
+                    owners.extend(c.constructors.iter().map(|m| (m.body.id, m.span)));
+                }
+                Item::Interface(i) => owners.extend(
+                    i.methods
+                        .iter()
+                        .map(|m| (m.default_body.as_ref().unwrap().id, m.span)),
+                ),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(owners.len(), 4);
+        for (id, owner) in owners {
+            for count in [1, 8, 32] {
+                let cache = Rc::new(Cache::default());
+                let checks = Cell::new(0);
+                for (unknown, expected_checks) in
+                    [(false, 1), (false, 1), (true, 2), (false, 3), (false, 3)]
+                {
+                    let methods: HashMap<_, _> = (0..count)
+                        .map(|i| {
+                            (
+                                Span::new(10000 + i, 10001 + i, 1, i + 1),
+                                Effect {
+                                    unknown: unknown && i == 0,
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                        .collect();
+                    let evidence = Rc::new(ArrayEvidence::new(methods));
+                    let mut checker = TypeChecker::new();
+                    checker.prechecks = Some(Rc::clone(&cache));
+                    checker.array_evidence = Rc::clone(&evidence);
+                    checker.prepare_precheck(&program);
+                    checker.precheck_operation("array-reader".into(), id, input(&0), |checker| {
+                        checks.set(checks.get() + 1);
+                        for i in 0..count {
+                            let span = Span::new(10000 + i, 10001 + i, 1, i + 1);
+                            let effect = checker.array_evidence.read(span, Some(owner));
+                            checker.symbols.journal.read_method(span, effect);
+                        }
+                    });
+                    assert_eq!(checks.get(), expected_checks);
+                    let reads = evidence.reads();
+                    assert_eq!(reads.facts.len(), count);
+                    for i in 0..count {
+                        let span = Span::new(10000 + i, 10001 + i, 1, i + 1);
+                        assert_eq!(reads.facts[&Fact::Method(span)], [Some(owner)].into());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn bound_obligation_memo_tracks_producers_mutations_and_replay() {
