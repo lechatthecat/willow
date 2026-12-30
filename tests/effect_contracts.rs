@@ -1947,16 +1947,28 @@ fn lock_wait_scalar_existing_pure_callback_paths() {
 
 #[test]
 fn lock_wait_scalar_names_selected_waiting_path() {
-    let fixture = Fixture::new(
-        "fn selected(c:BlockingCell<i64>) { c.get(); } fn other(c:BlockingCell<i64>) { c.get(); }          fn choose(c:BlockingCell<i64>,flag:bool) { if flag { selected(c); } else { other(c); } }          fn outer(c:BlockingCell<i64>) { let m=Mutex::new(0); lock m as x { choose(c,true); } } fn main() {}",
-    );
-    let output = fixture.command("check");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("argument-selected waiting path reaches `selected (BlockingCell.get)`"),
-        "{stderr}"
-    );
+    for (flag, selected, excluded) in [
+        ("true", "selected", "other"),
+        ("false", "other", "selected"),
+    ] {
+        let fixture = Fixture::new(&format!(
+            "fn selected(c:BlockingCell<i64>) {{ c.get(); }} fn other(c:BlockingCell<i64>) {{ c.get(); }}          fn choose(c:BlockingCell<i64>,flag:bool) {{ if flag {{ selected(c); }} else {{ other(c); }} }}          fn outer(c:BlockingCell<i64>) {{ let m=Mutex::new(0); lock m as x {{ choose(c,{flag}); }} }} fn main() {{}}",
+        ));
+        let output = fixture.command("check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains("error[E2604]"), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "argument-selected waiting path reaches `outer -> choose -> {selected} (BlockingCell.get)`"
+            )),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains(&format!("outer -> choose -> {excluded} (BlockingCell.get)")),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]

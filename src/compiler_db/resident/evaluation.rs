@@ -1647,7 +1647,7 @@ impl RetainedFrontend {
             *effects.analysis.borrow_mut() = Some(HashMap::new());
         }
         self.arrays.anchor(&self.sources, &program);
-        let mut checker = environment.body_region(Rc::clone(&effects), unit);
+        let mut checker = Box::new(environment.body_region(Rc::clone(&effects), unit));
         // Frozen declaration environments can originate in the source pass.
         // Concrete readers must use this revision's expanded evidence.
         checker.use_array_evidence(self.frontend.db.field_writes.arrays());

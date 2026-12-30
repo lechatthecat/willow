@@ -873,8 +873,11 @@ fn owner_retargeted_alias_cannot_publish_or_retire_another_domains_checkpoint() 
 }
 
 fn launch_owner(project: &Project) -> std::process::Child {
-    let mut child = project
-        .command()
+    launch_owner_command(project, project.command())
+}
+
+fn launch_owner_command(project: &Project, mut command: Command) -> std::process::Child {
+    let mut child = command
         .arg(willow_compiler::compiler_db::owner::COMMAND)
         .arg(project.directory())
         .stdin(Stdio::null())
@@ -902,6 +905,88 @@ fn launch_owner(project: &Project) -> std::process::Child {
     assert_eq!(ready.unwrap().unwrap(), None);
     reader.join().unwrap();
     child
+}
+
+#[test]
+fn owner_rejected_edits_recover_with_a_small_native_stack() {
+    for count in [16, 256] {
+        let pad: String = (0..count)
+            .map(|i| format!("fn pad{i}()->i64{{return {i};}}\n"))
+            .collect();
+        for (source, invalid, fixed, error) in [
+            (
+                "@pure @verified fn id(x:i64)->i64 ensures result==x{return VALUE;}",
+                "0",
+                "x",
+                "E2630",
+            ),
+            ("fn id()->i64{return VALUE;}", "false", "1", "E0201"),
+            (
+                "class G{pub static a:Mutex<i64> =Mutex::new(1);}fn id(){lock G::a as x{VALUE x;}}",
+                "lock G::a as y{y;}",
+                "",
+                "E2605",
+            ),
+            (
+                "fn id<T>(x:T)->i64{return VALUE;}fn used(){println(id(1));}",
+                "false",
+                "1",
+                "E0201",
+            ),
+        ] {
+            let project = Project::new();
+            project.check("main.wi");
+            willow_compiler::compiler_db::owner::stop(&project.directory()).unwrap();
+            let command = project.command();
+            #[cfg(unix)]
+            let command = {
+                use std::os::unix::process::CommandExt;
+                let mut command = command;
+                // Windows executables already use their native small main
+                // stack. Apply the same bound to the Unix owner process.
+                // SAFETY: the child calls only async-signal-safe resource
+                // limit operations before exec, without allocating.
+                unsafe {
+                    command.pre_exec(|| {
+                        let mut limit = std::mem::zeroed::<libc::rlimit>();
+                        if libc::getrlimit(libc::RLIMIT_STACK, &mut limit) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        limit.rlim_cur = 1024 * 1024;
+                        if libc::setrlimit(libc::RLIMIT_STACK, &limit) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                command
+            };
+            let mut owner = launch_owner_command(&project, command);
+            let endpoint = project.endpoint();
+            for step in 0..4 {
+                let rejected = step < 2;
+                let body = source.replace("VALUE", if rejected { invalid } else { fixed });
+                fs::write(
+                    project.0.join("main.wi"),
+                    format!(
+                        "{pad}{body}fn side()->i64{{return {};}}fn main(){{println(side());}}",
+                        if step == 0 { 1 } else { 2 }
+                    ),
+                )
+                .unwrap();
+                let out = compare_revision(&project, &["check", "main.wi"]);
+                assert_eq!(out.status.success(), !rejected, "{}", stderr(&out));
+                assert_eq!(diagnostic_text(&out).contains(error), rejected);
+                assert_eq!(project.endpoint(), endpoint);
+                assert!(owner.try_wait().unwrap().is_none(), "owner exited");
+                if step > 0 {
+                    assert_bounded_recheck(&out);
+                }
+            }
+            willow_compiler::compiler_db::owner::stop(&project.directory()).unwrap();
+            assert!(owner.wait().unwrap().success());
+        }
+    }
 }
 
 #[test]
@@ -6235,6 +6320,7 @@ fn owner_publication_declines_large_and_simultaneous_changes_and_recovers() {
     let endpoint = project.endpoint();
     for producer in ["build", "run"] {
         for (candidate, large_config) in [
+            (original.to_owned(), false),
             (original.replace("1;", "3;").replace("2;", "4;"), false),
             (
                 original.replace(
@@ -6267,6 +6353,7 @@ fn owner_publication_declines_large_and_simultaneous_changes_and_recovers() {
             );
             assert_eq!(warm.stdout, cold.stdout);
             assert!(!log.contains("records_sent"), "{log}");
+            assert_eq!(log.matches("publication skipped:").count(), 1, "{log}");
             if large_config {
                 assert!(!log.contains("publication_prepare_bytes"), "{log}");
                 fs::remove_file(&lock).unwrap();
@@ -6305,11 +6392,20 @@ fn owner_publication_fanout_serves_shutdown_at_the_exchange_boundary() {
     // Synchronize with the publication outcome, before code generation
     // and linking can conceal an owner still draining its reader queue.
     let mut lines = BufReader::new(producer.stderr.take().unwrap()).lines();
+    let mut recent = std::collections::VecDeque::new();
     let outcome = lines.by_ref().map(Result::unwrap).find(|line| {
+        recent.push_back(line.clone());
+        if recent.len() > 64 {
+            recent.pop_front();
+        }
         line.starts_with("willow-query-cache publication skipped:")
             || line.starts_with("willow-query-cache {\"publication\":")
     });
-    assert!(outcome.is_some(), "no publication result");
+    assert!(
+        outcome.is_some(),
+        "no publication result: status {:?}, diagnostics {recent:?}",
+        producer.try_wait()
+    );
     assert_eq!(endpoint, project.endpoint());
     willow_compiler::compiler_db::owner::stop(&project.directory()).unwrap();
     let rest = lines.collect::<std::io::Result<Vec<_>>>().unwrap();

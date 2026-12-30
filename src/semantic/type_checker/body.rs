@@ -363,11 +363,20 @@ impl TypedBody {
         let new = current.resolved_calls.get_mut(&id)?;
         let previous = std::mem::take(&mut old.call_spans);
         let next = std::mem::take(&mut new.call_spans);
-        let changed = old
+        let mut changed: HashSet<_> = old
             .targets
             .symmetric_difference(&new.targets)
             .copied()
             .collect();
+        if let (Some(old), Some(new)) = (&mut old.projection, &mut new.projection) {
+            // Direct provenance repeats the bindings above, but a virtual
+            // edge can mask a changed direct binding in the aggregate set.
+            // Validate both deltas while retaining every dispatch and spawn
+            // distinction in the structural comparison below.
+            changed.extend(old.direct_targets.symmetric_difference(&new.direct_targets));
+            old.direct_targets.clear();
+            new.direct_targets.clear();
+        }
         let before = std::mem::take(&mut old.targets);
         let after = std::mem::take(&mut new.targets);
         if self.resolved_calls != current.resolved_calls {
@@ -386,7 +395,7 @@ impl TypedBody {
             }
         }
         positions.retain(|from, _| !removed.contains(from));
-        Some((positions, changed))
+        Some((positions, changed.into_iter().collect()))
     }
 
     pub(crate) fn update_waits(
@@ -1106,6 +1115,106 @@ mod tests {
     use crate::compiler_db::{body::BodyQueries, ids::BodyIndex};
     use crate::module::{UnitId, artifacts::UnitArtifacts};
     use std::{fmt::Debug, hash::Hash, rc::Rc};
+
+    #[test]
+    fn contract_site_relocation_preserves_dispatch_and_spawn_changes() {
+        use crate::semantic::call_graph::{
+            CallProjection, CallSites, CheckedDispatch, DispatchKind,
+        };
+
+        let owner = FunctionId::free("owner");
+        let first = FunctionId::free("first");
+        let second = FunctionId::free("second");
+        let witness = FunctionId::free("witness");
+        let span = Span::new(10, 15, 1, 11);
+        let moved = Span::new(20, 25, 1, 21);
+        let body = |calls| {
+            let mut output = BodyOutputs::default();
+            output.resolved_calls.insert(owner, calls);
+            TypedBody::new(BodyId::fresh(), output, HashSet::new(), HashSet::new())
+        };
+        for masked in [false, true] {
+            for (from, to) in [(first, second), (second, first)] {
+                let before = CallSites {
+                    targets: if masked {
+                        [from, to, witness].into()
+                    } else {
+                        [from, witness].into()
+                    },
+                    call_spans: if masked {
+                        [(from, span), (to, span), (witness, span)].into()
+                    } else {
+                        [(from, span), (witness, span)].into()
+                    },
+                    projection: Some(Box::new(CallProjection {
+                        direct_targets: [from, witness].into(),
+                        virtual_targets: if masked {
+                            [from, to].into()
+                        } else {
+                            Default::default()
+                        },
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                for change in [
+                    "retarget",
+                    "spawn",
+                    "dispatch",
+                    "unknown",
+                    "missing_provenance",
+                ] {
+                    let mut after = before.clone();
+                    let projection = after.projection.as_mut().unwrap();
+                    projection.direct_targets = [to, witness].into();
+                    if !masked {
+                        after.targets = [to, witness].into();
+                        after.call_spans.remove(&from);
+                    }
+                    after.call_spans.insert(to, moved);
+                    after.call_spans.insert(witness, moved);
+                    if masked {
+                        after.call_spans.insert(from, moved);
+                    }
+                    match change {
+                        "spawn" => {
+                            projection.direct_spawned_only.insert(to);
+                        }
+                        "dispatch" => {
+                            projection.dispatch.insert(
+                                CheckedDispatch {
+                                    kind: DispatchKind::Static,
+                                    spawned: false,
+                                },
+                                moved,
+                            );
+                        }
+                        "unknown" => {
+                            projection.boundary_unknown_only = true;
+                        }
+                        "missing_provenance" => {
+                            after.projection = None;
+                        }
+                        _ => {}
+                    }
+                    let result = body(before.clone()).moved_contract_calls(body(after), owner);
+                    if change == "retarget" {
+                        let (positions, bindings) =
+                            result.expect("independent witness survives retargeting");
+                        // An unmasked removed call shared this span, so its
+                        // label cannot be unambiguously reused.
+                        assert_eq!(positions.get(&span), masked.then_some(&moved));
+                        assert_eq!(
+                            bindings.into_iter().collect::<HashSet<_>>(),
+                            [from, to].into()
+                        );
+                    } else {
+                        assert!(result.is_none(), "{masked} {change}");
+                    }
+                }
+            }
+        }
+    }
 
     fn parse(source: &str) -> Program {
         let tokens = crate::lexer::Lexer::new(source).tokenize().unwrap();

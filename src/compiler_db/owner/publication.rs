@@ -141,11 +141,12 @@ impl Publication {
             crate::query_stats::query_cache(|| {
                 serde_json::json!({"publication_prepare_bytes":peer.bytes}).to_string()
             });
-            Ok(plan.map(|p| *p))
+            plan.map(|p| *p)
+                .context("owner declined publication preparation")
         };
         // Report a failed prepare like a failed publish, so every attempt
         // against a live owner leaves exactly one outcome in the stats.
-        let plan = start().unwrap_or_else(|error| {
+        let plan = start().map(Some).unwrap_or_else(|error| {
             crate::query_stats::query_cache(|| format!("publication skipped: {error:#}"));
             None
         });

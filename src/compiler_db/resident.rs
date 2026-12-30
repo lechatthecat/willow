@@ -385,7 +385,10 @@ pub(crate) struct BodyRegion {
     pub(crate) body_checks: usize,
     pub(crate) serialized_bytes: u64,
     pub(crate) program: Program,
-    pub(crate) checker: TypeChecker,
+    // Regions move through candidates, queues and fallible return values.
+    // Keep the checker in one allocation instead of reserving its full size
+    // for every intermediate region on the native stack.
+    pub(crate) checker: Box<TypeChecker>,
     pub(crate) bodies: Rc<BodyQueries>,
 }
 

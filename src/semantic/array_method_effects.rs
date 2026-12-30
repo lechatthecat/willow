@@ -1131,6 +1131,15 @@ fn solve_counted<'a>(
     dependencies: Option<&'a crate::compiler_db::dependencies::ModuleDependencies>,
 ) -> (HashMap<Span, Effect>, Measurements) {
     let decls = declarations(programs, dependencies);
+    solve_declared(&decls, stored)
+}
+
+// Declaration indexing and body solving have independent temporary state.
+// Finish indexing before reserving the solver's frame on small native stacks.
+fn solve_declared(
+    decls: &Declarations<'_>,
+    stored: &HashMap<BodyId, Raw>,
+) -> (HashMap<Span, Effect>, Measurements) {
     let mut hierarchy = Dispatch::default();
     let mut methods = HashMap::new();
     let mut entries = Vec::new();
@@ -1182,10 +1191,10 @@ fn solve_counted<'a>(
         })
         .collect();
     for ((span, ..), raw) in entries.iter().zip(&mut raws) {
-        raw.payloads.qualify_module_calls(&decls, span.file_id);
+        raw.payloads.qualify_module_calls(decls, span.file_id);
     }
-    returns.private_inputs(&decls, &raws);
-    let sources = returns::formal_sources(&decls, &raws);
+    returns.private_inputs(decls, &raws);
+    let sources = returns::formal_sources(decls, &raws);
     let self_types: Vec<_> = decls
         .classes
         .iter()
@@ -1217,7 +1226,7 @@ fn solve_counted<'a>(
     for (caller, ((span, class, _, params, result_type), raw)) in
         entries.iter().zip(&mut raws).enumerate()
     {
-        let mut effect = declaration_effect(raw, &decls, caller, params);
+        let mut effect = declaration_effect(raw, decls, caller, params);
         types.scope = caller;
         if !builtin_recover(&decls.function_names, span.file_id)
             || params.iter().any(|p| p.name == "recover")
@@ -1238,7 +1247,7 @@ fn solve_counted<'a>(
             sources: &sources,
             payloads: std::mem::take(&mut raw.payloads),
             file: span.file_id,
-            decls: &decls,
+            decls,
         };
         if let Some(id) = class {
             resolver
