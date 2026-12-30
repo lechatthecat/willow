@@ -518,25 +518,23 @@ fn dispatch_effects_workspace_union_scales_with_sites_and_implementations() {
             .clone();
         let edges: usize = snapshot.functions.iter().map(|f| f.callees.len()).sum();
         let sites: usize = snapshot.semantic.effect_calls.values().map(Vec::len).sum();
+        // The provider contract remains open, while the descriptive query
+        // resolves its checked implementations in the current workspace.
+        let judged = u64::from(crate::semantic::param_effects::Judged::BITS);
+        assert_ne!(
+            u64::from(snapshot.semantic.judged[&function].unknown) & judged,
+            0,
+            "provider contract unexpectedly closed"
+        );
         let revision = snapshot.revision.clone();
         let mut session = QuerySession::new(snapshot).unwrap();
         let value = session.query(QueryRequest::Effects { revision, function });
-        // `api` is checked before the modules that implement `Worker`, so the
-        // contract judgment leaves the dispatch open; effects reports the
-        // same judgment as `check`.
-        let judged = u64::from(crate::semantic::param_effects::Judged::BITS);
         assert!(
             value["result"]["effects"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|e| if e["effect"].as_u64().unwrap() & judged != 0 {
-                    e["state"] == "unknown"
-                        && e["evidence_kind"] == "unknown"
-                        && e["unknown_reasons"][0]["code"] == "unresolved-callee"
-                } else {
-                    e["state"] == "none"
-                }),
+                .all(|e| e["state"] == "none" && e["evidence_kind"] == "compiler-proven"),
             "{value}"
         );
         assert_eq!(edges, n + 1);

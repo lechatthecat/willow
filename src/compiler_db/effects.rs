@@ -427,7 +427,7 @@ pub(crate) struct EffectQueries {
     /// missing entry is unavailable evidence, not an empty reader set.
     pub(crate) contract_reads: std::cell::RefCell<HashMap<UnitId, HashSet<FunctionId>>>,
     /// Descriptive solution over the current checked producer inventory.
-    contract_projection_solution: std::cell::RefCell<Option<Arc<projection::Facts>>>,
+    contract_projection_solution: std::cell::RefCell<projection::Cache>,
     pub(crate) contract_projection:
         std::cell::RefCell<HashMap<UnitId, Arc<crate::semantic::contract_projection::Inputs>>>,
     /// Parameterized contract summaries of each unit's callables that invoke

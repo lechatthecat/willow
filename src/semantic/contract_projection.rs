@@ -8,7 +8,7 @@ use crate::diagnostics::Span;
 use crate::module::UnitId;
 use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Role {
     Own,
     ExportedRoot,
@@ -26,12 +26,13 @@ pub(crate) enum Reference {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Inputs {
+    index: Option<retention::Index>,
     pub(crate) equations: im::OrdMap<FunctionId, std::sync::Arc<EffectEquation<EffectWitness>>>,
-    pub(crate) references: im::HashMap<FunctionId, Reference>,
-    pub(crate) dispatch: im::HashMap<FunctionId, std::sync::Arc<HashMap<CheckedDispatch, Span>>>,
+    pub(crate) references: im::OrdMap<FunctionId, Reference>,
+    pub(crate) dispatch: im::OrdMap<FunctionId, std::sync::Arc<HashMap<CheckedDispatch, Span>>>,
     pub(crate) terminals: im::HashSet<FunctionId>,
-    pub(crate) own: im::HashMap<FunctionId, FunctionId>,
-    pub(crate) roots: im::HashMap<FunctionId, FunctionId>,
+    pub(crate) own: im::OrdMap<FunctionId, FunctionId>,
+    pub(crate) roots: im::OrdMap<FunctionId, FunctionId>,
 }
 
 struct Capture {
@@ -210,7 +211,7 @@ impl Problem {
 }
 
 impl Inputs {
-    pub(crate) fn retire(&mut self, owner: FunctionId) {
+    fn retire_unindexed(&mut self, owner: FunctionId) {
         self.equations.remove(&owner);
         self.references.remove(&owner);
         self.dispatch.remove(&owner);
@@ -226,8 +227,10 @@ impl Inputs {
         owners: &[(FunctionId, FunctionId)],
         replacement: Option<&Self>,
     ) {
+        self.initialize_index();
+        let before = self.clone();
         for &(owner, source) in owners {
-            self.retire(owner);
+            self.retire_unindexed(owner);
             let Some(next) = replacement else {
                 continue;
             };
@@ -274,8 +277,12 @@ impl Inputs {
                 }
             }
         }
+        self.update_retention(&before);
     }
 }
+
+#[path = "contract_projection_retention.rs"]
+mod retention;
 
 /// These shared analysis nodes do not yet have independently replaceable
 /// producer ownership. Missing edges into them are explicit unknowns.
@@ -292,35 +299,13 @@ pub(crate) fn unsupported(id: FunctionId) -> bool {
 }
 
 impl Inputs {
-    /// Once per accepted batch, retire unreferenced imported terminals. This
-    /// does not rescan a unit for each replaced owner or each changed region.
+    pub(crate) fn retire(&mut self, owner: FunctionId) {
+        self.replace_owners(&[(owner, owner)], None);
+    }
+
+    #[cfg(test)]
     pub(crate) fn compact(&mut self) {
-        let mut live = std::collections::HashSet::new();
-        let mut work: Vec<_> = self
-            .roots
-            .values()
-            .chain(self.own.values())
-            .copied()
-            .collect();
-        while let Some(id) = work.pop() {
-            if unsupported(id) || !live.insert(id) {
-                continue;
-            }
-            if let Some(equation) = self.equations.get(&id) {
-                work.extend(equation.edges.iter().map(|e| e.0));
-            }
-        }
-        let retired: Vec<_> = self
-            .equations
-            .keys()
-            .filter(|id| !live.contains(id))
-            .copied()
-            .collect();
-        for id in retired {
-            self.equations.remove(&id);
-        }
-        self.terminals.retain(|id| live.contains(id));
-        self.references.retain(|id, _| live.contains(id));
-        self.dispatch.retain(|id, _| live.contains(id));
+        self.initialize_index();
+        self.collect_terminals(self.equations.keys().copied().collect());
     }
 }

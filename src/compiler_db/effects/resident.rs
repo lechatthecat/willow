@@ -1041,7 +1041,6 @@ impl EffectQueries {
     }
 
     pub(crate) fn publish_candidate(&self, candidate: &Self) {
-        self.invalidate_contract_projection();
         self.flow.replace(candidate.flow.borrow().clone());
         let mut values = candidate.values.borrow().clone();
         if self.fallback.is_none() {
@@ -1077,8 +1076,8 @@ impl EffectQueries {
                 .contract_projection
                 .borrow_mut()
                 .drain()
-                .map(|(unit, mut inputs)| {
-                    Arc::make_mut(&mut inputs).compact();
+                .map(|(unit, inputs)| {
+                    self.touch_contract_projection(unit);
                     (unit, inputs)
                 }),
         );
@@ -1686,7 +1685,7 @@ impl EffectQueries {
     }
 
     pub(crate) fn retire_callable(&self, unit: UnitId, id: FunctionId) {
-        self.invalidate_contract_projection();
+        self.touch_contract_projection(unit);
         if let Some(previous) = self.projection_unit(unit) {
             let mut next = previous.as_ref().clone();
             next.retire(id);

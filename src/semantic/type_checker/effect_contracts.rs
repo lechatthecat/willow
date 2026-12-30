@@ -2048,6 +2048,7 @@ impl TypeChecker {
                         .unwrap_or(id);
                     (!projection.references.contains_key(&root)).then_some((id, root))
                 }));
+            projection.initialize_index();
             if let Some((queries, unit)) = &self.effect_queries {
                 queries
                     .contract_projection

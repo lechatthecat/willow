@@ -19,11 +19,16 @@ pub(crate) enum Counter {
     EffectIoSolve,
     EffectInventory,
     EffectEdges,
+    ProjectionInputs,
+    ProjectionEquations,
+    ProjectionRoots,
+    ProjectionCleanup,
+    ProjectionCold,
 }
 
 #[derive(Default)]
 struct Stats {
-    counts: [usize; 8],
+    counts: [usize; 13],
     source_reads: usize,
     source_bytes: usize,
     artifact_read: u64,
@@ -49,10 +54,15 @@ impl Stats {
             io_solves,
             effect_inventory,
             effect_edges,
+            projection_inputs,
+            projection_equations,
+            projection_roots,
+            projection_cleanup,
+            projection_cold,
         ] = self.counts;
         let [ast, checker, declared, lir] = self.peaks;
         let mut line = format!(
-            "[query-stats] source_reads={} source_bytes={} declaration_records={} analysis_bodies={} hydrates={} type_checkers={checkers} nonpreemptible_helpers={helpers} class_layouts={layouts} class_vslots={vslots} effect_solves={solves} effect_io_solves={io_solves} effect_inventory={effect_inventory} effect_edges={effect_edges} peak_ast={ast} peak_checker={checker} peak_declared={declared} peak_lir={lir} artifact_read={} artifact_written={} hydrates_by_file=",
+            "[query-stats] source_reads={} source_bytes={} declaration_records={} analysis_bodies={} hydrates={} type_checkers={checkers} nonpreemptible_helpers={helpers} class_layouts={layouts} class_vslots={vslots} effect_solves={solves} effect_io_solves={io_solves} effect_inventory={effect_inventory} effect_edges={effect_edges} projection_inputs={projection_inputs} projection_equations={projection_equations} projection_roots={projection_roots} projection_cleanup={projection_cleanup} projection_cold={projection_cold} peak_ast={ast} peak_checker={checker} peak_declared={declared} peak_lir={lir} artifact_read={} artifact_written={} hydrates_by_file=",
             self.source_reads,
             self.source_bytes,
             self.declaration_records,
@@ -455,7 +465,7 @@ mod tests {
         peaks([2, 1, 1, 1]);
         assert_eq!(
             report(),
-            "[query-stats] source_reads=0 source_bytes=0 declaration_records=0 analysis_bodies=0 hydrates=3 type_checkers=3 nonpreemptible_helpers=3 class_layouts=3 class_vslots=3 effect_solves=3 effect_io_solves=3 effect_inventory=0 effect_edges=0 peak_ast=2 peak_checker=2 peak_declared=1 peak_lir=1 artifact_read=0 artifact_written=0 hydrates_by_file=0:1,2:2"
+            "[query-stats] source_reads=0 source_bytes=0 declaration_records=0 analysis_bodies=0 hydrates=3 type_checkers=3 nonpreemptible_helpers=3 class_layouts=3 class_vslots=3 effect_solves=3 effect_io_solves=3 effect_inventory=0 effect_edges=0 projection_inputs=0 projection_equations=0 projection_roots=0 projection_cleanup=0 projection_cold=0 peak_ast=2 peak_checker=2 peak_declared=1 peak_lir=1 artifact_read=0 artifact_written=0 hydrates_by_file=0:1,2:2"
         );
     }
 

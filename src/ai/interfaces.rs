@@ -505,11 +505,12 @@ mod tests {
                 .analysis_with_emitter(&mut crate::diagnostics::HumanEmitter)
                 .unwrap();
                 let visits = KEY_ANCESTOR_VISITS.with(std::cell::Cell::get);
-                // Source checking, concrete checking and AI capture each own
-                // an immutable declaration snapshot. Each index must visit
+                // Source checking, concrete checking, AI capture and the final
+                // checked dispatch inventory each own an immutable declaration
+                // snapshot. Each index must visit
                 // every class once, independent of ancestry/interface width.
                 let indexes = KEY_ANCESTOR_INDEXES.get();
-                assert!((1..=3).contains(&indexes), "{shape} n={n}: {indexes}");
+                assert!((1..=4).contains(&indexes), "{shape} n={n}: {indexes}");
                 assert_eq!(visits, indexes * (n + 1), "{shape} n={n}");
                 let function = snapshot
                     .functions

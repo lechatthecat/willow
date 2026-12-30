@@ -91,8 +91,10 @@ impl VerificationSnapshotState {
         // the current program's bound. These descriptive changes must also
         // replace cached caller records even if their ABI bits are unchanged.
         let current = frontend.db.effects.current_contract_effects();
-        for (key, projected) in current.iter() {
-            let Some(id) = self.keys.get(key) else {
+        for key in
+            crate::compiler_db::effects::projection::changed_keys(&self.current_contracts, &current)
+        {
+            let Some(id) = self.keys.get(&key) else {
                 continue;
             };
             let Some(record) = self.records.get(id) else {
@@ -101,12 +103,15 @@ impl VerificationSnapshotState {
             let Some(&original) = record.semantic.judged.get(id) else {
                 continue;
             };
-            let next = crate::compiler_db::effects::projection::refine(original, projected);
+            let next = current.get(&key).map_or(original, |projected| {
+                crate::compiler_db::effects::projection::refine(original, projected)
+            });
             if record.semantic.descriptive_judged(id) != Some(&next) && affected.insert(id.clone())
             {
                 queue.push_back(id.clone());
             }
         }
+        self.current_contracts = current;
         // Cache projections have a retained SCC solution. Its delta publishes
         // only changed summaries, so unchanged body results do not walk callers.
         // Verification keeps its complete dependency projection behavior.

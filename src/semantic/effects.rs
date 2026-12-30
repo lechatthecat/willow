@@ -501,22 +501,7 @@ impl<W: Clone + Ord> EffectProblem<W> {
         // retained solver below accepts explicit equation deltas; producers can
         // bypass this inventory comparison when they already know dirty owners.
         let compared = equations.len();
-        let mut solution = previous.cloned().unwrap_or_else(|| EffectSolution {
-            facts: EffectFacts {
-                summaries: OrdMap::new(),
-                equations: OrdMap::new(),
-            },
-            equations: OrdMap::new(),
-            callers: OrdMap::new(),
-            recomputed: 0,
-            compared: 0,
-            affected: HashSet::new(),
-            witness_facts: OrdSet::new(),
-            witness_equations: OrdSet::new(),
-            components: Arc::default(),
-            ranks: OrdMap::new(),
-            topology_dirty: false,
-        });
+        let mut solution = previous.cloned().unwrap_or_default();
         let mut changes = Vec::new();
         for &id in solution.equations.keys() {
             if !equations.contains_key(&id) {
@@ -622,6 +607,27 @@ impl EffectComponents {
             &self.cold.members[group]
         } else {
             &self.patch.as_ref().expect("repaired component").members[&group]
+        }
+    }
+}
+
+impl<W> Default for EffectSolution<W> {
+    fn default() -> Self {
+        Self {
+            facts: EffectFacts {
+                summaries: OrdMap::new(),
+                equations: OrdMap::new(),
+            },
+            equations: OrdMap::new(),
+            callers: OrdMap::new(),
+            recomputed: 0,
+            compared: 0,
+            affected: HashSet::new(),
+            witness_facts: OrdSet::new(),
+            witness_equations: OrdSet::new(),
+            components: Arc::default(),
+            ranks: OrdMap::new(),
+            topology_dirty: false,
         }
     }
 }

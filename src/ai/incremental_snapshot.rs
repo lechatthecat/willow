@@ -131,6 +131,8 @@ impl Header {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct VerificationSnapshotState {
+    #[serde(skip)]
+    current_contracts: Arc<crate::compiler_db::effects::projection::Facts>,
     cache_storage: bool,
     metadata: Option<Arc<Snapshot>>,
     header: Option<Header>,
@@ -2052,6 +2054,7 @@ fn full_snapshot(
         cache_storage,
         ..Default::default()
     };
+    state.current_contracts = frontend.db.effects.current_contract_effects();
     state.dispatch = dispatch.into_inner();
     state.indirect = indirect;
     state.replace_instances(instances.into_inner(), &HashSet::new());

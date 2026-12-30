@@ -6310,6 +6310,35 @@ fn owner_configuration_rejects_orphaned_files_and_recovers() {
 }
 
 #[test]
+fn owner_publication_reports_unavailable_discovery_once() {
+    let project = Project::new();
+    fs::write(project.0.join("main.wi"), "fn main(){println(1);}").unwrap();
+    for producer in ["build", "run"] {
+        let missing = project.0.join(format!("missing-{producer}"));
+        let compile = |owner: &str| {
+            project
+                .command()
+                .env("WILLOW_QUERY_CACHE_DIR", &missing)
+                .env("WILLOW_QUERY_CACHE", "1")
+                .env("WILLOW_COMPILER_OWNER", owner)
+                .args([producer, "main.wi"])
+                .output()
+                .unwrap()
+        };
+        let enabled = compile("1");
+        let disabled = compile("0");
+        let log = stderr(&enabled);
+        assert!(enabled.status.success(), "{log}");
+        assert!(disabled.status.success(), "{}", stderr(&disabled));
+        assert_eq!(enabled.stdout, disabled.stdout);
+        assert_eq!(log.matches("publication skipped:").count(), 1, "{log}");
+        assert!(!stderr(&disabled).contains("publication skipped:"));
+        assert!(!log.contains("publication_prepare_bytes"), "{log}");
+        assert!(!missing.join("owner").exists());
+    }
+}
+
+#[test]
 fn owner_publication_declines_large_and_simultaneous_changes_and_recovers() {
     let project = Project::new();
     let source = project.0.join("main.wi");

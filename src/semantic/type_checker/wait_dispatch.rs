@@ -19,6 +19,7 @@ impl TypeChecker {
                 .wait_declarations
                 .borrow_mut()
                 .insert(*unit, std::sync::Arc::new(self.wait_declarations(program)));
+            queries.invalidate_contract_projection();
         }
     }
 

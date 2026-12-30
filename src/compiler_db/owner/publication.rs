@@ -125,10 +125,19 @@ impl Publication {
             .unwrap_or(&inputs.project_root);
         let end = Instant::now() + EXCHANGE;
         let _reads = crate::compiler_db::captured::PublicationReads::enter(end);
-        let (_, endpoint) = existing(root).ok()?;
+        let discovery = (|| -> Result<_> {
+            let (_, endpoint) = existing(root)?;
+            Ok((endpoint, compatibility()?))
+        })();
+        let (endpoint, identity) = match discovery {
+            Ok(discovered) => discovered,
+            Err(error) => {
+                crate::query_stats::query_cache(|| format!("publication skipped: {error:#}"));
+                return None;
+            }
+        };
         // An active cache already has a writer, even on a busy/mismatched
         // connection. Compilation still runs locally without a disk snapshot.
-        let identity = compatibility().ok()?;
         let start = || -> Result<_> {
             let key = completed::Request::new(inputs, map)
                 .context("uncacheable build")?

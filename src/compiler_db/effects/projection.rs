@@ -2,13 +2,17 @@
 use super::*;
 use crate::semantic::call_graph::DispatchKind;
 use crate::semantic::contract_projection::{Inputs, Reference, Role};
-use crate::semantic::effects::{EffectEquation, EffectProblem, EffectSummary};
+use crate::semantic::effects::{EffectEquation, EffectSolution, EffectSummary};
 use crate::semantic::ids::TypeId;
 use crate::semantic::param_effects::Judged;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Target = (UnitId, FunctionId);
-pub(crate) type Facts = HashMap<Target, EffectSummary<EffectWitness>>;
+pub(crate) type Facts = im::OrdMap<Target, EffectSummary<EffectWitness>>;
+
+mod retained;
+pub(super) use retained::Cache;
+pub(crate) use retained::changed_keys;
 type ClassKey = (UnitId, TypeId);
 type ClassQuery = (ClassKey, String);
 type InterfaceQuery = (Target, Option<String>);
@@ -80,82 +84,7 @@ impl EffectQueries {
         self.contract_projection
             .borrow_mut()
             .insert(unit, Arc::new(next));
-        self.invalidate_contract_projection();
-    }
-
-    pub(crate) fn invalidate_contract_projection(&self) {
-        self.contract_projection_solution.borrow_mut().take();
-    }
-
-    pub(crate) fn current_contract_effects(&self) -> Arc<Facts> {
-        if let Some(facts) = self.contract_projection_solution.borrow().as_ref() {
-            return Arc::clone(facts);
-        }
-        let facts = Arc::new(self.solve_current_contract_effects());
-        self.contract_projection_solution
-            .replace(Some(Arc::clone(&facts)));
-        facts
-    }
-
-    fn solve_current_contract_effects(&self) -> Facts {
-        let mut inputs = HashMap::new();
-        self.projection_inputs(&mut inputs);
-        let mut equations = BTreeMap::new();
-        for (&unit, input) in &inputs {
-            for (&id, equation) in &input.equations {
-                if crate::semantic::contract_projection::unsupported(id) {
-                    equations.insert(qualified(unit, id), unknown());
-                    continue;
-                }
-                let mut equation = equation.as_ref().clone();
-                equation
-                    .edges
-                    .iter_mut()
-                    .for_each(|(id, _)| *id = qualified(unit, *id));
-                if let Some(reference) = input.references.get(&id) {
-                    match reference {
-                        Reference::Callable {
-                            unit: provider,
-                            owner,
-                            role,
-                        } => {
-                            let target = inputs
-                                .get(provider)
-                                .and_then(|input| match role {
-                                    Role::Own => input.own.get(owner),
-                                    Role::ExportedRoot => input.roots.get(owner),
-                                })
-                                .filter(|root| inputs[provider].equations.contains_key(root));
-                            if let Some(&target) = target {
-                                equation.edges.push((
-                                    qualified(*provider, target),
-                                    RuntimeEffects::ALL.union(RuntimeEffects::MAY_CHECKED_PANIC),
-                                ));
-                            } else {
-                                equation = unknown();
-                            }
-                        }
-                        Reference::Opaque => equation = unknown(),
-                    }
-                }
-                equations.insert(qualified(unit, id), equation);
-            }
-        }
-        self.project_dispatch(&inputs, &mut equations);
-        let facts = EffectProblem::solve_equations_reachable(equations);
-        let mut result = HashMap::new();
-        for (&unit, input) in &inputs {
-            for (&owner, &root) in &input.roots {
-                result.insert(
-                    (unit, owner),
-                    facts
-                        .get(&qualified(unit, root))
-                        .cloned()
-                        .unwrap_or_else(|| unknown().seed),
-                );
-            }
-        }
-        result
+        self.touch_contract_projection(unit);
     }
 
     fn project_dispatch(
