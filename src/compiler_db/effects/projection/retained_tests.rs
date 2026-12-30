@@ -169,14 +169,22 @@ fn retained_projection_unrelated_units_and_owners_do_not_increase_edit_work() {
                     let id = id(format!("noise{f}"));
                     body(&mut input, id, equation(id, None));
                 }
+                input.dispatch.insert(id("empty_metadata"), Arc::default());
                 input.initialize_index();
                 install(&queries, crate::module::ModuleId(n), input);
             }
             oracle(&queries);
+            assert_eq!(
+                queries.current_projection_state().defined.len(),
+                modules as usize * (functions + 1)
+            );
             let _stats = Session::start(true, false);
             let region = EffectQueries::default();
             let mut edited = Inputs::default();
             body(&mut edited, owner, equation(owner, Some(4)));
+            // Missing and present-but-empty slot inventories are equivalent;
+            // a region can materialize this entry without changing dispatch.
+            edited.dispatch.insert(owner, Arc::default());
             install(&region, UnitId::ENTRY, edited);
             queries.replace_projection_owners(UnitId::ENTRY, &[(owner, owner)], &region);
             let facts = queries.current_contract_effects();

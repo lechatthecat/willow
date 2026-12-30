@@ -139,7 +139,10 @@ impl EffectQueries {
         );
         let mut dispatch = BTreeMap::new();
         for (&unit, input) in &inputs {
-            for &owner in input.dispatch.keys() {
+            for (&owner, slots) in &input.dispatch {
+                if slots.is_empty() {
+                    continue;
+                }
                 dispatch.insert(
                     qualified(unit, owner),
                     EffectEquation {
@@ -185,7 +188,12 @@ impl EffectQueries {
                     state.references.entry(key).or_default().insert((unit, id));
                 }
             }
-            for &id in input.equations.keys().chain(input.dispatch.keys()) {
+            for &id in input.equations.keys().chain(
+                input
+                    .dispatch
+                    .iter()
+                    .filter_map(|(id, slots)| (!slots.is_empty()).then_some(id)),
+            ) {
                 equations.insert(qualified(unit, id), state.assemble(unit, id));
             }
         }
@@ -293,7 +301,8 @@ impl State {
                     (Some(a), Some(b)) => {
                         a.len() != b.len() || a.keys().any(|key| !b.contains_key(key))
                     }
-                    _ => true,
+                    (Some(slots), None) | (None, Some(slots)) => !slots.is_empty(),
+                    (None, None) => false,
                 }
             }) {
                 return None;
@@ -360,7 +369,10 @@ impl State {
         for (unit, id) in changed {
             let qualified = qualified(unit, id);
             let equation = if next.inputs[&unit].equations.contains_key(&id)
-                || next.inputs[&unit].dispatch.contains_key(&id)
+                || next.inputs[&unit]
+                    .dispatch
+                    .get(&id)
+                    .is_some_and(|slots| !slots.is_empty())
             {
                 Some(next.assemble(unit, id))
             } else {
