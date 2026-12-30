@@ -38,7 +38,9 @@ impl Project {
         self.0.join("cache/owner")
     }
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_willow"));
+        self.configure_command(Command::new(env!("CARGO_BIN_EXE_willow")))
+    }
+    fn configure_command(&self, mut command: Command) -> Command {
         command
             .current_dir(&self.0)
             // A fixture owns its registry. Other parallel projects must
@@ -937,30 +939,24 @@ fn owner_rejected_edits_recover_with_a_small_native_stack() {
             let project = Project::new();
             project.check("main.wi");
             willow_compiler::compiler_db::owner::stop(&project.directory()).unwrap();
-            let command = project.command();
             #[cfg(unix)]
             let command = {
-                use std::os::unix::process::CommandExt;
-                let mut command = command;
-                // Windows executables already use their native small main
-                // stack. Apply the same bound to the Unix owner process.
-                // SAFETY: the child calls only async-signal-safe resource
-                // limit operations before exec, without allocating.
-                unsafe {
-                    command.pre_exec(|| {
-                        let mut limit = std::mem::zeroed::<libc::rlimit>();
-                        if libc::getrlimit(libc::RLIMIT_STACK, &mut limit) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        limit.rlim_cur = 1024 * 1024;
-                        if libc::setrlimit(libc::RLIMIT_STACK, &limit) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
-                command
+                // Darwin rejects shrinking RLIMIT_STACK from the test worker's
+                // stack, including after fork in pre_exec. A fresh shell sets
+                // and verifies the same 1 MiB soft limit on its main stack,
+                // then exec preserves the limit, PID and readiness pipes.
+                let mut command = Command::new("/bin/sh");
+                command.args([
+                    "-c",
+                    r#"ulimit -S -s 1024 && [ "$(ulimit -S -s)" = 1024 ] && exec "$@""#,
+                    "willow-owner-small-stack",
+                    env!("CARGO_BIN_EXE_willow"),
+                ]);
+                project.configure_command(command)
             };
+            // Windows executables already use their native small main stack.
+            #[cfg(not(unix))]
+            let command = project.command();
             let mut owner = launch_owner_command(&project, command);
             let endpoint = project.endpoint();
             for step in 0..4 {
