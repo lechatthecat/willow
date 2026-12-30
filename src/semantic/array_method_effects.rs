@@ -1177,19 +1177,135 @@ fn solve_declared(
         &mut methods,
         &mut entries,
     );
+    solve_entries(
+        decls,
+        stored,
+        hierarchy,
+        methods,
+        entries,
+        constructors,
+        interface_outputs,
+    )
+}
+
+// Build the dispatch inventory before reserving body-resolution temporaries.
+fn solve_entries(
+    decls: &Declarations<'_>,
+    stored: &HashMap<BodyId, Raw>,
+    mut hierarchy: Dispatch,
+    methods: HashMap<(String, String), usize>,
+    entries: Vec<Entry<'_>>,
+    constructors: HashMap<usize, usize>,
+    interface_outputs: Vec<(Span, String, String)>,
+) -> (HashMap<Span, Effect>, Measurements) {
     let mut facts = vec![Effect::default(); entries.len()];
     let mut returns = returns::Proofs::new(entries.len(), constructors);
     let mut families = HashMap::new();
     let mut reverse = vec![Vec::new(); entries.len()];
-    let mut raws: Vec<_> = entries
-        .iter()
-        .map(|(_, _, body, _, _)| {
-            stored
-                .get(&body.id)
-                .cloned()
-                .unwrap_or_else(|| Raw::collect(body))
-        })
-        .collect();
+    let mut bindings = CallBindings::default();
+    let raws = collect_bodies(&entries, stored);
+    resolve_bodies(
+        decls,
+        raws,
+        &entries,
+        BodyResolution {
+            hierarchy: &mut hierarchy,
+            methods: &methods,
+            returns: &mut returns,
+            families: &mut families,
+            facts: &mut facts,
+            reverse: &mut reverse,
+            bindings: &mut bindings,
+        },
+    );
+    let mut open = Vec::new();
+    let class_outputs = decls.classes.iter().enumerate().flat_map(|(id, class)| {
+        class
+            .methods
+            .iter()
+            .filter(|m| m.is_open())
+            .map(move |m| (m.span, id.to_string(), m.name.clone()))
+    });
+    for (span, owner, name) in class_outputs.chain(interface_outputs) {
+        let family = family_node(
+            (&owner, &name, false),
+            &mut hierarchy,
+            &methods,
+            &mut families,
+            &mut facts,
+            &mut reverse,
+        );
+        open.push((span, family));
+    }
+    for (index, (_, owner, _, _, _)) in entries.iter().enumerate() {
+        facts[index].implementation = owner.map(|id| {
+            if id < decls.classes.len() {
+                decls.classes[id].name.clone()
+            } else {
+                decls.interfaces[id - decls.classes.len()].name.clone()
+            }
+        });
+    }
+    // Return provenance is joined independently from write effects.
+    returns.dispatch(&reverse, &entries);
+    solve_graph(
+        entries.iter().map(|e| e.0),
+        facts,
+        &reverse,
+        open,
+        hierarchy.discovery,
+        returns,
+        bindings,
+    )
+}
+
+// Initialize large slots before reserving the collector's traversal state.
+fn empty_bodies(count: usize) -> Vec<Raw> {
+    let mut raws = Vec::with_capacity(count);
+    for _ in 0..count {
+        raws.push(Raw::default());
+    }
+    raws
+}
+
+fn collect_bodies(entries: &[Entry<'_>], stored: &HashMap<BodyId, Raw>) -> Vec<Raw> {
+    let mut raws = empty_bodies(entries.len());
+    for ((_, _, body, _, _), raw) in entries.iter().zip(&mut raws) {
+        match stored.get(&body.id) {
+            Some(stored) => raw.clone_from(stored),
+            None => raw.collect_body(body),
+        }
+    }
+    raws
+}
+
+struct BodyResolution<'a> {
+    hierarchy: &'a mut Dispatch,
+    methods: &'a HashMap<(String, String), usize>,
+    returns: &'a mut returns::Proofs,
+    families: &'a mut HashMap<(String, String, bool), usize>,
+    facts: &'a mut Vec<Effect>,
+    reverse: &'a mut Vec<Vec<usize>>,
+    bindings: &'a mut CallBindings,
+}
+
+// Receiver and payload temporaries belong to body resolution, not graph setup
+// or fixed-point propagation. Borrow their shared outputs across this phase.
+fn resolve_bodies(
+    decls: &Declarations<'_>,
+    mut raws: Vec<Raw>,
+    entries: &[Entry<'_>],
+    resolution: BodyResolution<'_>,
+) {
+    let BodyResolution {
+        hierarchy,
+        methods,
+        returns,
+        families,
+        facts,
+        reverse,
+        bindings,
+    } = resolution;
     for ((span, ..), raw) in entries.iter().zip(&mut raws) {
         raw.payloads.qualify_module_calls(decls, span.file_id);
     }
@@ -1222,7 +1338,6 @@ fn solve_declared(
         )
         .collect();
     let mut types = TypeIndex::default();
-    let mut bindings = CallBindings::default();
     for (caller, ((span, class, _, params, result_type), raw)) in
         entries.iter().zip(&mut raws).enumerate()
     {
@@ -1264,12 +1379,12 @@ fn solve_declared(
             || resolver.payloads.has_calls();
         CallGraph {
             constructors: &returns.constructors,
-            hierarchy: &mut hierarchy,
-            methods: &methods,
-            families: &mut families,
-            facts: &mut facts,
-            reverse: &mut reverse,
-            bindings: &mut bindings,
+            hierarchy,
+            methods,
+            families,
+            facts,
+            reverse,
+            bindings,
         }
         .resolve(
             caller,
@@ -1296,45 +1411,6 @@ fn solve_declared(
     }
     #[cfg(test)]
     LIVE_MEMBERS.set(types.members.len());
-    let mut open = Vec::new();
-    let class_outputs = decls.classes.iter().enumerate().flat_map(|(id, class)| {
-        class
-            .methods
-            .iter()
-            .filter(|m| m.is_open())
-            .map(move |m| (m.span, id.to_string(), m.name.clone()))
-    });
-    for (span, owner, name) in class_outputs.chain(interface_outputs) {
-        let family = family_node(
-            (&owner, &name, false),
-            &mut hierarchy,
-            &methods,
-            &mut families,
-            &mut facts,
-            &mut reverse,
-        );
-        open.push((span, family));
-    }
-    for (index, (_, owner, _, _, _)) in entries.iter().enumerate() {
-        facts[index].implementation = owner.map(|id| {
-            if id < decls.classes.len() {
-                decls.classes[id].name.clone()
-            } else {
-                decls.interfaces[id - decls.classes.len()].name.clone()
-            }
-        });
-    }
-    // Return provenance is joined independently from write effects.
-    returns.dispatch(&reverse, &entries);
-    solve_graph(
-        entries.iter().map(|e| e.0),
-        facts,
-        &reverse,
-        open,
-        hierarchy.discovery,
-        returns,
-        bindings,
-    )
 }
 
 type Entry<'a> = (Span, Option<usize>, &'a Block, &'a Vec<Param>, &'a Type);
@@ -1898,6 +1974,9 @@ thread_local! {
     static ORIGIN_VISITS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
     static RECEIVER_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+mod stack_tests;
 
 #[cfg(test)]
 mod tests {

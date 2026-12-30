@@ -212,9 +212,15 @@ impl Proofs {
         n: usize,
         constructors: HashMap<Id, Id>,
     ) -> Self {
+        // Payloads is large even when empty. Initialize each slot directly;
+        // Vec's repeated-element clone path keeps extra copies on the stack.
+        let mut bodies = Vec::with_capacity(n);
+        for _ in 0..n {
+            bodies.push(Payloads::default());
+        }
         Self {
             constructors,
-            bodies: vec![Payloads::default(); n],
+            bodies,
             closed: HashMap::new(),
             named: HashMap::new(),
             escaped: HashSet::new(),

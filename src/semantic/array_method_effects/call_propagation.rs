@@ -122,6 +122,13 @@ impl PartialEq for Raw {
 
 impl Eq for Raw {}
 
+// Call discovery and payload flow share only these results, not traversal
+// temporaries. Keep their native frames and scratch allocations disjoint.
+struct CollectedCalls {
+    targets: HashMap<ExprId, String>,
+    static_stores: Vec<Span>,
+}
+
 impl Raw {
     pub(super) fn direct_call(
         &mut self,
@@ -179,8 +186,31 @@ impl Raw {
 
     pub(crate) fn collect(body: &Block) -> Self {
         let mut raw = Self::default();
-        // Reassigned bindings cannot prove a stable receiver across branches or loops.
+        raw.collect_body(body);
+        raw
+    }
+
+    // Fill a fresh slot directly so collection need not return another large
+    // Raw value through every caller's native frame.
+    pub(super) fn collect_body(&mut self, body: &Block) {
         let (assigned, indexed) = reassigned_bindings(body);
+        let receivers = receiver_paths(body, &assigned, self);
+        let calls = self.collect_calls(body, &assigned, &receivers);
+        returns::collect(body, &assigned, indexed, &receivers, calls.targets, self);
+        self.effect.unknown |= calls
+            .static_stores
+            .iter()
+            .any(|span| !self.payloads.writes.contains_key(span));
+    }
+
+    fn collect_calls(
+        &mut self,
+        body: &Block,
+        assigned: &std::collections::HashSet<Span>,
+        receiver_types: &HashMap<ExprId, Arc<Receiver>>,
+    ) -> CollectedCalls {
+        let raw = self;
+        // Reassigned bindings cannot prove a stable receiver across branches or loops.
         let mut aliases = super::super::scopes::Scopes::with_frame([
             ("self".to_owned(), Some(Alias::Receiver("self"))),
             ("super".to_owned(), Some(Alias::Receiver("super"))),
@@ -188,7 +218,6 @@ impl Raw {
         let mut initializers = Vec::new();
         let mut static_stores = Vec::new();
         let mut targets = HashMap::new();
-        let receiver_types = receiver_paths(body, &assigned, &mut raw);
         for event in AstWalk::new(AstEvent::Block(body)) {
             match event {
                 AstEvent::EnterScope => aliases.push(),
@@ -243,7 +272,7 @@ impl Raw {
 
                 AstEvent::Stmt(Stmt::StaticFieldAssign(a)) => static_stores.push(a.span),
                 AstEvent::Stmt(Stmt::SuperInit(init)) => {
-                    raw.direct_call(init.span, "init".to_owned(), &init.args, &receiver_types);
+                    raw.direct_call(init.span, "init".to_owned(), &init.args, receiver_types);
                     raw.calls.last_mut().expect("recorded super constructor").0 =
                         Some(SUPER_CONSTRUCTOR.to_owned());
                 }
@@ -266,7 +295,7 @@ impl Raw {
                                 expr.span(),
                                 data.method.as_str().to_owned(),
                                 &data.args,
-                                &receiver_types,
+                                receiver_types,
                             );
                             raw.calls.last_mut().expect("recorded method call").0 =
                                 Some(receiver.to_owned());
@@ -316,7 +345,7 @@ impl Raw {
                                     expr.span(),
                                     (*target).to_owned(),
                                     &data.args,
-                                    &receiver_types,
+                                    receiver_types,
                                 );
                             }
                             Some(_) => {
@@ -327,7 +356,7 @@ impl Raw {
                                 expr.span(),
                                 data.callee.clone(),
                                 &data.args,
-                                &receiver_types,
+                                receiver_types,
                             ),
                         }
                     }
@@ -337,7 +366,7 @@ impl Raw {
                             expr.span(),
                             format!("{}::{}", data.class, data.method),
                             &data.args,
-                            &receiver_types,
+                            receiver_types,
                         );
                     }
                     ExprKind::New { data } => {
@@ -345,21 +374,20 @@ impl Raw {
                             expr.id(),
                             data.class_name.clone(),
                             &data.args,
-                            &receiver_types,
+                            receiver_types,
                         );
                     }
                     ExprKind::StaticField { .. } => raw.effect.may_external = true,
-                    ExprKind::Select { data } => raw.select_sends(data, &receiver_types),
+                    ExprKind::Select { data } => raw.select_sends(data, receiver_types),
                     _ => {}
                 },
                 _ => {}
             }
         }
-        returns::collect(body, &assigned, indexed, &receiver_types, targets, &mut raw);
-        raw.effect.unknown |= static_stores
-            .iter()
-            .any(|span| !raw.payloads.writes.contains_key(span));
-        raw
+        CollectedCalls {
+            targets,
+            static_stores,
+        }
     }
 }
 
