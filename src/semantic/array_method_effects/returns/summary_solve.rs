@@ -824,7 +824,9 @@ impl Arena {
 
     // Expand producer storage only in bodies that update aliases. A
     // distinct lexical site is created once per reachable callee site.
-    pub(super) fn destinations(&self, g: &mut Payloads, results: &[Id]) -> Vec<Id> {
+    // Expansion and destination propagation have disjoint scratch state.
+    // Complete expansion before reserving the storage solver's native frame.
+    fn expand_destinations(&self, g: &mut Payloads, results: &[Id]) {
         // Only expand a producer when its storage can be a destination.
         // Calls used solely to return alternatives keep their shared binding.
         let mut pending: Vec<_> = g.updates.keys().copied().collect();
@@ -964,6 +966,10 @@ impl Arena {
             }
             g.nodes[id] = Node::Join(vec![ids[root]]);
         }
+    }
+
+    pub(super) fn destinations(&self, g: &mut Payloads, results: &[Id]) -> Vec<Id> {
+        self.expand_destinations(g, results);
         let storage = Self::destination_sites(g);
         let mut escaped = Vec::new();
         let mut additions: HashMap<(Id, Role), Vec<Id>> = HashMap::new();
@@ -1154,6 +1160,18 @@ impl Arena {
             escaped = self.destinations(&mut expanded, results);
             &expanded
         };
+        self.reduce_expanded(g, results, effect, escaped)
+    }
+
+    // Destination expansion completes before the reduction worklists become
+    // live. Keep their fixed native frames independent as well.
+    fn reduce_expanded(
+        &mut self,
+        g: &Payloads,
+        results: &[Id],
+        effect: &mut Effect,
+        escaped: Vec<Id>,
+    ) -> Id {
         // Join arms supply alternatives for one use. A child used by
         // different slots has a single identity too, but must not share
         // that identity with another lexical call. Only the first group
