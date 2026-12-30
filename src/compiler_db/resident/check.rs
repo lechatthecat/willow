@@ -540,7 +540,7 @@ impl CheckingRevision {
         };
         // A generic declaration can have many projected lexical children.
         // Resolve its demand closure once for this selection, after refresh.
-        let snapshot = records.selected_with(
+        let snapshot = records.select_unsealed_with(
             selector,
             &domain.flows,
             &domain.injected,
@@ -618,7 +618,7 @@ impl CheckingRevision {
                 return Ok(None);
             }
         };
-        domain.refine_current_contracts(&mut snapshot, &accepted.frontend.frontend.db.effects);
+        domain.refine_current_contracts(&mut snapshot, &accepted.frontend.frontend.db.effects)?;
         accepted.diagnostics.emit(map, emitter)?;
         Ok(Some((records.revision().to_owned(), snapshot)))
     }

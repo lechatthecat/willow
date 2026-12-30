@@ -2021,17 +2021,38 @@ mod tests {
 
     #[test]
     fn lock_effects_inside_lambda_bodies_match_inline_checking() {
-        assert_lambdas_typed_once(
-            r#"
-            fn recv(ch: Channel<i64>) -> i64 { return ch.recv(); }
-            fn main() {
-                let mutex = Mutex::new(0);
-                let ch: Channel<i64> = Channel::new();
-                let f = |n: i64| { lock mutex as value { let r = recv(ch); } return n; };
-                println(f(1));
+        // Depth, unrelated lexical bodies, and direct/helper call forms must
+        // retain identical source names in cached and inline diagnostics.
+        for depth in [1, 2, 4, 8, 16] {
+            for unrelated in [0, 1, 8, 32] {
+                for call in ["recv(ch)", "ch.recv()"] {
+                    let mut body = format!("lock mutex as value {{ let r = {call}; }} return n;");
+                    for level in 1..depth {
+                        body = format!("let f{level} = |n: i64| {{ {body} }}; return f{level}(n);");
+                    }
+                    let prefix = (0..unrelated)
+                        .map(|slot| format!("let unrelated{slot} = || 1;"))
+                        .collect::<String>();
+                    let source = format!(
+                        "fn recv(ch: Channel<i64>) -> i64 {{ return ch.recv(); }}
+                        fn main() {{
+                            let mutex = Mutex::new(0);
+                            let ch: Channel<i64> = Channel::new();
+                            {prefix}
+                            let f = |n: i64| {{ {body} }};
+                            println(f(1));
+                        }}"
+                    );
+                    let checker = assert_lambdas_typed_once(&source);
+                    assert!(
+                        checker
+                            .errors
+                            .iter()
+                            .any(|error| error.code == ErrorCode::E2604)
+                    );
+                }
             }
-        "#,
-        );
+        }
     }
 
     #[test]

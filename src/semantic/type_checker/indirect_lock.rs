@@ -1002,7 +1002,13 @@ impl TypeChecker {
         } = captured;
         let mut display_owners: HashMap<_, _> = summaries
             .keys()
-            .map(|&owner| (owner, owner.to_string()))
+            .map(|&owner| {
+                let source = anchors.get(&owner).map(|&(origin, _)| origin);
+                (
+                    owner,
+                    crate::compiler_db::effects::waiting::callable_name(owner, source),
+                )
+            })
             .collect();
         if let Some((queries, unit)) = &self.effect_queries {
             use std::sync::Arc;

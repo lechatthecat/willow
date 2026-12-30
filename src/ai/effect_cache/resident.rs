@@ -839,7 +839,7 @@ impl Domain {
         &self,
         snapshot: &mut Snapshot,
         queries: &crate::compiler_db::effects::EffectQueries,
-    ) {
+    ) -> Result<()> {
         let source = queries.current_contract_effects();
         let mut cached = self.current_projection.borrow_mut();
         if cached
@@ -867,6 +867,10 @@ impl Domain {
                 );
             }
         }
+        // Selection leaves the payload unsealed so the checksum covers the
+        // final refinement exactly once, including an empty refinement.
+        snapshot.revision = snapshot.digest()?;
+        Ok(())
     }
 
     fn id(&self, unit: UnitId, function: FunctionId) -> String {

@@ -256,6 +256,16 @@ pub(crate) fn describe_argument_wait(diagnostic: &mut Diagnostic, wait: &Argumen
     diagnostic.notes.extend(wait.advice.clone());
 }
 
+/// Diagnostics name the source owner rather than process-local lambda IDs.
+/// Local and completed programs use the same spelling, including body reuse.
+pub(crate) fn callable_name(owner: FunctionId, source_owner: Option<FunctionId>) -> String {
+    if owner.is_lambda() {
+        source_owner.map_or_else(|| "closure".into(), |origin| format!("closure in {origin}"))
+    } else {
+        source_owner.unwrap_or(owner).to_string()
+    }
+}
+
 pub(crate) fn qualified(unit: UnitId, owner: FunctionId) -> FunctionId {
     FunctionId::free_from_source_name(&format!("$wait_unit{}::{}", unit.0, owner))
 }
@@ -516,12 +526,7 @@ impl EffectQueries {
                     .clone()
             });
             let source_owner = bundle.anchors.get(&owner).map(|(origin, _)| *origin);
-            let name = if owner.is_lambda() {
-                source_owner
-                    .map_or_else(|| "closure".into(), |origin| format!("closure in {origin}"))
-            } else {
-                source_owner.unwrap_or(owner).to_string()
-            };
+            let name = callable_name(owner, source_owner);
             names.insert(qualified(owner_unit, owner), name);
             summaries.insert(qualified(owner_unit, owner), summary);
         }

@@ -833,7 +833,8 @@ pub(crate) fn load(path: &Path, revision: &str, selector: &str) -> Result<direct
             modules.insert(path, module);
         }
     }
-    let snapshot = assemble(header, shards, sources, modules, &Default::default())?;
+    let mut snapshot = assemble_unsealed(header, shards, sources, modules, &Default::default())?;
+    snapshot.revision = snapshot.digest()?;
     let mut session = direct::DirectSession::new(snapshot)?;
     session.session.source_revision = revision.to_owned();
     crate::query_stats::query_cache(|| {
@@ -846,7 +847,7 @@ pub(crate) fn load(path: &Path, revision: &str, selector: &str) -> Result<direct
     Ok(session)
 }
 
-fn assemble(
+fn assemble_unsealed(
     header: Header,
     shards: BTreeMap<String, Shard>,
     sources: BTreeMap<String, String>,
@@ -964,21 +965,22 @@ fn assemble(
         let spawned = semantic::spawn_only_edges(&snapshot);
         graph::propagate(&mut snapshot.functions, &spawned);
     }
-    snapshot.revision = snapshot.digest()?;
     Ok(snapshot)
 }
 
 impl Resident {
     #[cfg(test)]
     pub(crate) fn selected(&self, selector: &str) -> Result<Snapshot> {
-        self.selected_with(
+        let mut snapshot = self.select_unsealed_with(
             selector,
             &Default::default(),
             &Default::default(),
             &Default::default(),
             &|_, _, _| None,
             &|_| {},
-        )
+        )?;
+        snapshot.revision = snapshot.digest()?;
+        Ok(snapshot)
     }
     fn select_constructors(
         &self,
@@ -1012,7 +1014,9 @@ impl Resident {
         }
         Ok(constructor_paths)
     }
-    pub(crate) fn selected_with(
+    /// Assemble current selected records. The caller must finish any live
+    /// refinement and seal the payload before exposing a valid snapshot.
+    pub(crate) fn select_unsealed_with(
         &self,
         selector: &str,
         flows: &FlowOrigins,
@@ -1215,7 +1219,7 @@ impl Resident {
         }
         let mut header = self.header.clone();
         header.prelude.extend(collisions);
-        assemble(header, shards, sources, modules, joins)
+        assemble_unsealed(header, shards, sources, modules, joins)
     }
 }
 

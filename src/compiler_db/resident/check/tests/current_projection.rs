@@ -7,11 +7,21 @@ fn selected(
 ) -> crate::ai::Snapshot {
     let request = revision.accepted.as_ref().unwrap().request.clone();
     let map = SourceMap::new(path.to_str().unwrap(), source);
-    revision
+    let snapshot = revision
         .effects(None, &request, &map, "invoke", &mut Diagnostics::default())
         .unwrap()
         .unwrap()
-        .1
+        .1;
+    snapshot.validate().unwrap();
+    let encoded = serde_json::to_vec(&snapshot).unwrap();
+    let restored: crate::ai::Snapshot = serde_json::from_slice(&encoded).unwrap();
+    restored.validate().unwrap();
+    let mut corrupted = restored;
+    corrupted.semantic.current_judged.clear();
+    if !snapshot.semantic.current_judged.is_empty() {
+        assert!(corrupted.validate().is_err());
+    }
+    snapshot
 }
 
 #[test]

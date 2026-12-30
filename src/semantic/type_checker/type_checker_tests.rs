@@ -5610,11 +5610,8 @@ fn lock_check_52_transitive_effect_witness_is_deterministic() {
             first_witness = Some(witness);
         }
         assert!(
-            diagnostic
-                .notes
-                .iter()
-                .any(|note| note.contains("z_suspend")),
-            "the first executed waiting helper supplies the argument-selected witness: {diagnostic:?}"
+            diagnostic.notes.iter().any(|note| note.contains("a_block")),
+            "a proven blocking helper takes priority over a suspending helper: {diagnostic:?}"
         );
     }
 }
