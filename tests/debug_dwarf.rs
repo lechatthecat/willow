@@ -1011,6 +1011,140 @@ fn native_gdb_visibility_retains_last_used_root_after_gc_and_resume() {
     }
 }
 
+// Apple Silicon uses authenticated returns; scan complete AArch64 instructions
+// so return-like bytes spanning adjacent instructions are not mistaken for one.
+fn native_return_offsets(architecture: object::Architecture, bytes: &[u8]) -> Vec<usize> {
+    match architecture {
+        object::Architecture::X86_64 => bytes
+            .windows(2)
+            .enumerate()
+            .filter_map(|(offset, pair)| (pair == [0x5d, 0xc3]).then_some(offset))
+            .collect(),
+        object::Architecture::Aarch64 => bytes
+            .chunks_exact(4)
+            .enumerate()
+            .filter_map(|(index, instruction)| {
+                let word = u32::from_le_bytes(instruction.try_into().unwrap());
+                // RET Xn, RETAA, RETAB. Cranelift enables the B-key form on macOS.
+                (word & 0xffff_fc1f == 0xd65f_0000 || matches!(word, 0xd65f_0bff | 0xd65f_0fff))
+                    .then_some(index * 4)
+            })
+            .collect(),
+        architecture => panic!("unsupported debug-test architecture {architecture:?}"),
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn aarch64_generated_returns_match_teardown_detection() {
+    use cranelift_codegen::ir::{
+        AbiParam, Function, InstBuilder, StackSlotData, StackSlotKind, types,
+    };
+    use cranelift_codegen::settings::{self, Configurable};
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    for optimization in ["none", "speed"] {
+        for allocator in ["single_pass", "backtracking"] {
+            for signing in [false, true] {
+                for pauth in [false, true] {
+                    for bkey in [false, true] {
+                        let mut flags = settings::builder();
+                        flags.set("opt_level", optimization).unwrap();
+                        flags.set("regalloc_algorithm", allocator).unwrap();
+                        flags.set("preserve_frame_pointers", "true").unwrap();
+                        let mut isa =
+                            cranelift_codegen::isa::lookup("aarch64-apple-darwin".parse().unwrap())
+                                .unwrap();
+                        for (name, enabled) in [
+                            ("sign_return_address", signing),
+                            ("sign_return_address_all", signing),
+                            ("has_pauth", pauth),
+                            ("sign_return_address_with_bkey", bkey),
+                        ] {
+                            isa.set(name, if enabled { "true" } else { "false" })
+                                .unwrap();
+                        }
+                        let isa = isa.finish(settings::Flags::new(flags)).unwrap();
+                        let mut signature =
+                            cranelift_codegen::ir::Signature::new(isa.default_call_conv());
+                        signature.params.push(AbiParam::new(types::I64));
+                        signature.returns.push(AbiParam::new(types::I64));
+                        let mut function = Function::with_name_signature(
+                            cranelift_codegen::ir::UserFuncName::user(0, 0),
+                            signature,
+                        );
+                        let slot = function.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            16,
+                            3,
+                        ));
+                        let mut context = FunctionBuilderContext::new();
+                        let mut builder = FunctionBuilder::new(&mut function, &mut context);
+                        let entry = builder.create_block();
+                        builder.append_block_params_for_function_params(entry);
+                        builder.switch_to_block(entry);
+                        let value = builder.block_params(entry)[0];
+                        builder.ins().stack_store(types::I64, value, slot, 0);
+                        let loaded = builder.ins().stack_load(types::I64, types::I64, slot, 0);
+                        builder.ins().return_(&[loaded]);
+                        builder.seal_all_blocks();
+                        builder.finalize(isa.frontend_config());
+                        let mut context = cranelift_codegen::Context::for_function(function);
+                        let code = context.compile(&*isa, &mut Default::default()).unwrap();
+                        let bytes = code.code_buffer();
+                        let offsets = native_return_offsets(object::Architecture::Aarch64, bytes);
+                        assert_eq!(
+                            offsets.len(),
+                            1,
+                            "{optimization}/{allocator}/{signing}/{pauth}/{bkey}: {bytes:02x?}"
+                        );
+                        let word = u32::from_le_bytes(
+                            bytes[offsets[0]..offsets[0] + 4].try_into().unwrap(),
+                        );
+                        let expected = if signing && pauth {
+                            if bkey { 0xd65f_0fff } else { 0xd65f_0bff }
+                        } else {
+                            0xd65f_03c0
+                        };
+                        assert_eq!(word, expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn aarch64_return_detection_covers_pointer_authentication() {
+    for register in 0..32 {
+        let bytes = (0xd65f_0000_u32 | (register << 5)).to_le_bytes();
+        assert_eq!(
+            native_return_offsets(object::Architecture::Aarch64, &bytes),
+            [0]
+        );
+    }
+    for word in [0xd65f_03c0_u32, 0xd65f_0bff, 0xd65f_0fff] {
+        for padding in [0, 1, 8, 32] {
+            let mut bytes = vec![0; padding * 4];
+            bytes.extend(word.to_le_bytes());
+            bytes.extend([0; 4]);
+            bytes.extend(word.to_le_bytes());
+            assert_eq!(
+                native_return_offsets(object::Architecture::Aarch64, &bytes),
+                [padding * 4, padding * 4 + 8]
+            );
+        }
+        let mut unaligned = vec![0];
+        unaligned.extend(word.to_le_bytes());
+        unaligned.extend([0; 3]);
+        assert!(native_return_offsets(object::Architecture::Aarch64, &unaligned).is_empty());
+    }
+    let unrelated: Vec<_> = [0xd503_201f_u32, 0xd61f_03c0, 0xd63f_03c0, 0xd503_23ff]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert!(native_return_offsets(object::Architecture::Aarch64, &unrelated).is_empty());
+}
+
 #[test]
 #[cfg_attr(
     windows,
@@ -1056,25 +1190,20 @@ fn debugger_frame_locations_exclude_native_return_teardown() {
         let end = (function_end - section.address()) as usize;
         assert!(start < end && end <= data.len());
         let bytes = &data[start..end];
-        let teardown: &[u8] = if cfg!(target_arch = "x86_64") {
-            &[0x5d, 0xc3] // pop rbp; ret
-        } else {
-            &[0xc0, 0x03, 0x5f, 0xd6] // AArch64 ret
-        };
-        let mut found = 0;
-        for (offset, window) in bytes.windows(teardown.len()).enumerate() {
-            if window == teardown {
-                found += 1;
-                let address = symbol.address() + offset as u64;
-                assert!(
-                    ranges
-                        .iter()
-                        .all(|&(begin, end)| !(begin <= address && address < end)),
-                    "{mode:?}: teardown {address:x} inside {ranges:?}"
-                );
-            }
+        let offsets = native_return_offsets(object.architecture(), bytes);
+        assert!(
+            !offsets.is_empty(),
+            "{mode:?}: no native teardown found: {bytes:02x?}"
+        );
+        for offset in offsets {
+            let address = symbol.address() + offset as u64;
+            assert!(
+                ranges
+                    .iter()
+                    .all(|&(begin, end)| !(begin <= address && address < end)),
+                "{mode:?}: teardown {address:x} inside {ranges:?}"
+            );
         }
-        assert!(found >= 1, "{mode:?}: no native teardown found");
     }
 }
 
