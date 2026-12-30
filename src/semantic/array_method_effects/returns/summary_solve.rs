@@ -238,6 +238,20 @@ impl Proofs {
         resolver: &mut ReceiverResolver<'_, '_>,
         effect: &mut Effect,
     ) {
+        let array_results = self.prepare_body(caller, class, resolver, effect);
+        resolver.payloads.resolve_invocations(effect, array_results);
+        std::mem::swap(&mut self.bodies[caller], &mut resolver.payloads);
+    }
+
+    // Finish declaration binding before closure expansion reserves traversal
+    // state. Both phases mutate the same resident payload.
+    fn prepare_body(
+        &mut self,
+        caller: usize,
+        class: Option<usize>,
+        resolver: &mut ReceiverResolver<'_, '_>,
+        effect: &mut Effect,
+    ) -> HashSet<Id> {
         effect.fresh_container = false;
         // Resolve the resident payload in place; moving this large value
         // through the caller would keep another copy on the native stack.
@@ -411,8 +425,7 @@ impl Proofs {
                 }
             }
         }
-        graph.resolve_invocations(effect, array_results);
-        std::mem::swap(&mut self.bodies[caller], &mut resolver.payloads);
+        array_results
     }
 
     // Reuse the dispatch DAG, including all overrides and inherited

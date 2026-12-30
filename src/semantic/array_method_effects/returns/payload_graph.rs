@@ -857,17 +857,18 @@ impl Payloads {
         }
     }
 
-    pub(super) fn resolve_invocations(
-        &mut self,
-        effect: &mut Effect,
-        mut array_results: HashSet<Id>,
-    ) {
+    pub(super) fn resolve_invocations(&mut self, effect: &mut Effect, array_results: HashSet<Id>) {
         for &id in &self.repeated {
             if let Node::Site(repeated, _) = &mut self.nodes[id] {
                 *repeated = true;
             }
         }
         self.expand_closures();
+        self.record_invocations(effect, array_results);
+    }
+
+    // Expansion finishes before the ordered invocation worklists are live.
+    fn record_invocations(&mut self, effect: &mut Effect, mut array_results: HashSet<Id>) {
         // A closure forwarding a callback result preserves its actual
         // capability. Its caller checks uses of that result. Demanding a
         // writable root at the forwarding edge rejects even a pure read.
