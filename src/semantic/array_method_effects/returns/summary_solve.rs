@@ -239,7 +239,9 @@ impl Proofs {
         effect: &mut Effect,
     ) {
         effect.fresh_container = false;
-        let mut graph = std::mem::take(&mut resolver.payloads);
+        // Resolve the resident payload in place; moving this large value
+        // through the caller would keep another copy on the native stack.
+        let graph = &mut resolver.payloads;
         if !self.closed.is_empty() {
             for node in &graph.nodes {
                 if let Node::Named(span) = node {
@@ -410,7 +412,7 @@ impl Proofs {
             }
         }
         graph.resolve_invocations(effect, array_results);
-        self.bodies[caller] = graph;
+        std::mem::swap(&mut self.bodies[caller], &mut resolver.payloads);
     }
 
     // Reuse the dispatch DAG, including all overrides and inherited
@@ -504,7 +506,7 @@ impl Proofs {
             .enumerate()
             .filter_map(|(i, &n)| (n == 0).then_some(i))
             .collect();
-        let mut arena = Arena::default();
+        let mut arena = Box::new(Arena::default());
         arena.intern(Node::Unknown);
         arena.intern(Node::Plain);
         let mut results = vec![UNKNOWN; missing.len()];
@@ -1156,7 +1158,7 @@ impl Arena {
         let g = if g.updates.is_empty() {
             g
         } else {
-            expanded = g.clone();
+            expanded = clone_payloads(g);
             escaped = self.destinations(&mut expanded, results);
             &expanded
         };
@@ -1468,4 +1470,10 @@ impl Arena {
             });
         }
     }
+}
+
+// Finish cloning before entering destination or return propagation. Keep
+// the optional expanded body off their fixed native frames.
+fn clone_payloads(g: &Payloads) -> Box<Payloads> {
+    Box::new(g.clone())
 }

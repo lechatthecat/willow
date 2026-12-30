@@ -1231,6 +1231,19 @@ impl Proofs {
         {
             return;
         }
+        let prepared = self.prepare_order(effects);
+        self.publish_prepared_order(effects, arena, shared, prepared);
+    }
+
+    // Building source programs and publishing their proofs have independent
+    // scratch state. Do not reserve both native frames during preparation.
+    fn publish_prepared_order(
+        &mut self,
+        effects: &mut [Effect],
+        arena: &Arena,
+        shared: &mut HashMap<(Id, Span), Span>,
+        prepared: PreparedOrder,
+    ) {
         let n = effects.len();
         let PreparedOrder {
             write_labels,
@@ -1244,7 +1257,7 @@ impl Proofs {
             mut needs_order,
             users,
             mut missing,
-        } = self.prepare_order(effects);
+        } = prepared;
         let mut forwarded_slots = HashSet::new();
         let mut call_proof = self.non_rebinding_calls(
             &programs,

@@ -1664,8 +1664,10 @@ pub(super) struct Proofs {
     scalar_inputs: HashMap<Id, order::Summary>,
 }
 
+// The solver and its callers share one resident arena. Moving its many
+// indexes by value would reserve duplicate fixed native frames.
 pub(super) struct Solved {
-    pub(super) arena: Arena,
+    pub(super) arena: Box<Arena>,
 }
 
 #[derive(Default, Clone)]

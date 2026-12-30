@@ -1623,6 +1623,12 @@ fn bind_return_origins(
     }
 }
 
+struct GraphProofs {
+    returns: returns::Proofs,
+    solved: returns::Solved,
+    shared: HashMap<(usize, Span), Span>,
+}
+
 fn solve_graph(
     spans: impl Iterator<Item = Span>,
     mut facts: Vec<Effect>,
@@ -1632,228 +1638,23 @@ fn solve_graph(
     mut returns: returns::Proofs,
     mut bindings: CallBindings,
 ) -> (HashMap<Span, Effect>, Measurements) {
-    let mut solved = returns.solve(&mut facts);
+    let solved = returns.solve(&mut facts);
     bind_return_origins(&mut bindings, reverse, &solved.arena);
-
-    let mut groups = InstallationGroups::default();
-    returns.publish_order(&mut facts, &solved.arena, &mut groups.shared);
-    let mut installed: Vec<Installations> = facts
-        .iter()
-        .map(|e| e.installations.iter().map(Installation::key).collect())
-        .collect();
-    let mut pending: Vec<_> = facts.iter().map(Delta::seed).collect();
-    let mut queue: VecDeque<_> = pending
-        .iter()
-        .enumerate()
-        .filter_map(|(i, d)| (!d.empty()).then_some(i))
-        .collect();
-    let mut measurements = Measurements {
+    let mut shared = HashMap::new();
+    returns.publish_order(&mut facts, &solved.arena, &mut shared);
+    call_propagation::propagate_effects(
+        spans,
+        facts,
+        reverse,
+        open,
         discovery,
-        nodes: facts.len(),
-        edges: reverse.iter().map(Vec::len).sum(),
-        propagation: 0,
-    };
-    while let Some(callee) = queue.pop_front() {
-        let delta = std::mem::take(&mut pending[callee]);
-        let mut applied = HashMap::new();
-        for (edge, &caller) in reverse[callee].iter().enumerate() {
-            measurements.propagation += 1;
-            let changes = &mut pending[caller];
-            let idle = changes.empty();
-            let binding = bindings.get(&(callee, edge));
-            // When the installation set is wider than the argument
-            // vector, comparing substitutions avoids binding every store
-            // for every arm. A shared site proves allocation equivalence
-            // only for this callee and delta. Result-producing sites can
-            // have their own output environments and must bind separately.
-            if let Some((args, Some(span))) = binding
-                && delta.installations.len() > args.len()
-                && let Some(&site) = groups.shared.get(&(caller, *span))
-                && !solved.has_output(caller, *span)
-            {
-                let prior = *applied.entry((caller, site)).or_insert(args);
-                if !std::ptr::eq(prior, args)
-                    && prior.len() == args.len()
-                    && prior
-                        .iter()
-                        .zip(args)
-                        .all(|(x, y)| x.0 == y.0 && x.1 == y.1)
-                {
-                    continue;
-                }
-            }
-            // An identity wrapper and its canonical target share the same
-            // symbolic allocations. Rebasing these again here duplicates
-            // the entire installation set at each forwarding diamond.
-            let forwarded = facts[caller]
-                .order
-                .as_ref()
-                .zip(facts[callee].order.as_ref())
-                .is_some_and(|(a, b)| a.root == b.root);
-            changes.receive(
-                &mut facts[caller],
-                &delta,
-                binding.map(|(args, _)| args),
-                &mut installed[caller],
-                |store| {
-                    // Family edges preserve the original environment. A
-                    // returned setter result already has a caller-side site.
-                    if forwarded {
-                        return true;
-                    }
-                    let Some((args, span)) = binding else {
-                        return true;
-                    };
-                    if store.group == 0
-                        && let Some(span) = span
-                        && solved.bind_output(caller, *span, store)
-                    {
-                        return true;
-                    }
-                    store.group = groups.bind(reverse, callee, edge, args, *span, store.group);
-                    true
-                },
-            );
-            if idle && !changes.empty() {
-                if facts[caller].implementation.is_none() {
-                    facts[caller].implementation = facts[callee].implementation.clone();
-                }
-                queue.push_back(caller);
-            }
-        }
-    }
-    // The declaration alone cannot prove a callback safe. Preserve the
-    // distinction for callers that resolve all of the actual targets.
-    for effect in &mut facts {
-        if effect.invokes {
-            effect.callback_only = !effect.unknown;
-            effect.unknown = true;
-        }
-    }
-    solved.finish(&mut facts);
-    returns.invalidate_observers(&mut facts);
-    returns.propagate_external(&mut facts, reverse);
-
-    // Inherited declarations and injected defaults can share a source span.
-    // Their dispatch contexts must be joined, never overwritten by a later one.
-    let entries: Vec<_> = spans
-        .enumerate()
-        .map(|(i, span)| (span, i))
-        .chain(open.iter().map(|&(span, family)| (span, family)))
-        .collect();
-    returns::join_orders(&mut facts, &entries);
-    let mut result: HashMap<Span, Effect> = HashMap::new();
-    let mut merged = HashMap::<Span, Installations>::new();
-    for (span, index) in entries {
-        let effect = &facts[index];
-        let joined = match result.entry(span) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(effect.clone());
-                continue;
-            }
-            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
-        };
-        joined.callable_obligations =
-            match (joined.callable_obligations, effect.callable_obligations) {
-                (Some(a), Some(b)) => Some(a || b),
-                _ => None,
-            };
-        joined.local_capability_demand = match (
-            &joined.local_capability_demand,
-            &effect.local_capability_demand,
-        ) {
-            (Some(a), Some(b)) => {
-                let mut demand = a.clone();
-                demand.extend(b);
-                demand.sort_unstable();
-                demand.dedup();
-                Some(demand)
-            }
-            _ => None,
-        };
-        if joined.callbacks != effect.callbacks {
-            joined.callbacks.clear();
-        }
-        joined.non_rebinding_closures = merge_closure_verdicts(
-            &joined.non_rebinding_closures,
-            &effect.non_rebinding_closures,
-        );
-        joined.obligation_free_closures = merge_closure_verdicts(
-            &joined.obligation_free_closures,
-            &effect.obligation_free_closures,
-        );
-
-        if joined.order != effect.order {
-            joined.order = None;
-        }
-        joined.fresh_container &= effect.fresh_container;
-        if joined.written_inputs != effect.written_inputs {
-            joined.written_inputs = None;
-        }
-        if joined.write_paths != effect.write_paths {
-            joined.write_paths.clear();
-        }
-        if joined.replacements != effect.replacements {
-            joined.unknown = true;
-        }
-        if joined.summary != effect.summary {
-            joined.summary = None;
-        }
-        if joined.payload_parameters != effect.payload_parameters {
-            joined.payload_parameters = None;
-        }
-        if !joined.unknown && joined.write.is_none() && (effect.unknown || effect.write.is_some()) {
-            joined.implementation = effect.implementation.clone();
-        }
-        if joined.path_witnesses != effect.path_witnesses {
-            joined.path_witnesses.clear();
-        }
-        if joined.stored_paths != effect.stored_paths {
-            joined.stored_paths.clear();
-        }
-        if !effect.installations.is_empty() {
-            let seen = merged
-                .entry(span)
-                .or_insert_with(|| joined.installations.iter().map(Installation::key).collect());
-            joined.installations.extend(
-                effect
-                    .installations
-                    .iter()
-                    .filter(|store| seen.insert(store.key()))
-                    .cloned(),
-            );
-        }
-        joined.stored_inputs.extend(&effect.stored_inputs);
-        joined.unbounded_store |= effect.unbounded_store;
-        joined.callback_only &= effect.callback_only;
-        joined.invokes |= effect.invokes;
-        joined.payload_transfers |= effect.payload_transfers;
-        joined.unknown |= effect.unknown;
-        joined.may_external |= effect.may_external;
-        if joined.write.is_none() {
-            joined.write = effect.write.clone();
-        }
-    }
-    // Field stores with fully resolved destinations are checked against
-    // the actual receiver site. A local setter preserves identity, while a
-    // setter called on an external object still requires escape permission.
-    for effect in result.values_mut() {
-        if !effect.unknown && !effect.unbounded_store {
-            if effect.order.is_some() {
-                // Replay checks the actual destination for every field installation,
-                // including a source selected from more than one formal.
-                effect.stored_inputs.clear();
-                continue;
-            }
-            for store in &effect.installations {
-                for (_, i, _) in &store.inputs {
-                    effect.stored_inputs.remove(i);
-                }
-            }
-        }
-    }
-    mark_synchronized_writes(&mut result, &returns);
-    (result, measurements)
+        bindings,
+        GraphProofs {
+            returns,
+            solved,
+            shared,
+        },
+    )
 }
 
 fn mark_synchronized_writes(result: &mut HashMap<Span, Effect>, returns: &returns::Proofs) {
