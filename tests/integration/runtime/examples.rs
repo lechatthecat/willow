@@ -26,6 +26,10 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
             "constructor context ok\n",
         ),
         ("example/debug_register_pressure.wi", "56\n"),
+        (
+            "example/debug_function_addresses.wi",
+            "debug addresses\n13\n1\n2\n7\n-7\n",
+        ),
         ("example/fault_only_no_alloc.wi", "3\n9\n0.0\n"),
         ("example/for_patterns.wi", "Ada\n9\n5\n9\nagain\nagain\n"),
         ("example/io_category_contracts.wi", "true\n"),

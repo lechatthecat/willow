@@ -737,78 +737,143 @@ fn rust_scan_masks(source: &str) -> (String, String) {
     )
 }
 
-fn rust_files(dir: &std::path::Path, files: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            rust_files(&path, files);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            files.push(path);
+#[path = "support/rust_module_graph.rs"]
+mod rust_module_graph;
+
+fn query_diagnostic_violations(root: &std::path::Path) -> Vec<String> {
+    use rust_module_graph::{collect_rs, module_graph, production_files};
+    use std::collections::{HashMap, HashSet};
+    let root = root.canonicalize().unwrap();
+    let mut files = HashSet::new();
+    collect_rs(&root, &mut files);
+    assert!(!files.is_empty(), "no sources under {}", root.display());
+    let roots = HashSet::from([root.join("mod.rs").canonicalize().unwrap()]);
+    let mut candidates = HashMap::new();
+    let graph = module_graph(files, &roots, |file, source| {
+        if file.starts_with(&root) {
+            let code = non_test_code(source);
+            let forbidden: Vec<_> = FORBIDDEN_IN_QUERIES
+                .iter()
+                .filter(|needle| code.contains(**needle))
+                .copied()
+                .collect();
+            if !forbidden.is_empty() {
+                candidates.insert(file.to_path_buf(), forbidden);
+            }
+        }
+    });
+    let production = production_files(&graph, &roots).0;
+    let mut violations = Vec::new();
+    for (file, forbidden) in candidates {
+        if production.contains(&file) {
+            for needle in forbidden {
+                violations.push(format!("{}: {needle}", file.display()));
+            }
         }
     }
+    violations.sort();
+    violations
 }
 
 #[test]
 fn compiler_db_queries_never_emit_diagnostics() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/compiler_db");
-    let mut files = Vec::new();
-    rust_files(&root, &mut files);
-    assert!(!files.is_empty(), "no sources under {}", root.display());
-    // A `#[cfg(test)] #[path = "x_tests.rs"] mod tests;` or out-of-line
-    // `#[cfg(test)] mod tests;` file is test code as a whole, like an inline
-    // `#[cfg(test)] mod tests { ... }`.
-    let sources: Vec<_> = files
-        .into_iter()
-        .map(|file| {
-            let source = std::fs::read_to_string(&file).unwrap();
-            (file, source)
-        })
-        .collect();
-    let mut test_modules = std::collections::HashSet::new();
-    for (file, source) in &sources {
-        // Attributes are found outside comments and strings; the path string
-        // itself is read from the same offset of the comment-free text.
-        let (uncommented, structural) = rust_scan_masks(source);
-        let mut cursor = 0;
-        while let Some(offset) = structural[cursor..].find("#[cfg(test)]") {
-            cursor += offset + "#[cfg(test)]".len();
-            let rest = uncommented[cursor..].trim_start();
-            if let Some((path, _)) = rest
-                .strip_prefix("#[path = \"")
-                .and_then(|tail| tail.split_once('"'))
-            {
-                test_modules.insert(file.parent().unwrap().join(path));
-            } else if let Some(name) = rest
-                .strip_prefix("mod ")
-                .and_then(|tail| tail.split_once(';'))
-                .map(|(name, _)| name.trim())
-                .filter(|name| name.chars().all(|c| c.is_alphanumeric() || c == '_'))
-            {
-                // An out-of-line `mod name;` lives beside `mod.rs`, or in the
-                // directory named after any other file.
-                let dir = if file.file_name().is_some_and(|n| n == "mod.rs") {
-                    file.parent().unwrap().to_path_buf()
-                } else {
-                    file.with_extension("")
-                };
-                test_modules.insert(dir.join(format!("{name}.rs")));
-                test_modules.insert(dir.join(name).join("mod.rs"));
-            }
-        }
-    }
-    let mut violations = Vec::new();
-    for (file, source) in sources {
-        if test_modules.contains(&file) {
-            continue;
-        }
-        let code = non_test_code(&source);
-        for needle in FORBIDDEN_IN_QUERIES {
-            if code.contains(needle) {
-                violations.push(format!("{}: {needle}", file.display()));
-            }
-        }
-    }
+    let violations = query_diagnostic_violations(&root);
     assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
+#[test]
+fn diagnostic_scanner_follows_nested_test_modules_without_exempting_shared_files() {
+    for (predicate, test_only) in [
+        ("test", true),
+        ("all(test, unix)", true),
+        ("any(test, all(test, windows))", true),
+        ("unix", false),
+        ("any(test, unix)", false),
+        ("not(test)", false),
+    ] {
+        for path_first in [false, true] {
+            let project = Project::new();
+            std::fs::create_dir_all(project.0.join("tree/top")).unwrap();
+            let attributes = if path_first {
+                format!("#[path = \"tree/top.rs\"] #[cfg({predicate})]")
+            } else {
+                format!("#[cfg({predicate})] #[path = \"tree/top.rs\"]")
+            };
+            for (name, source) in [
+                ("mod.rs", format!("{attributes} mod branch; mod shared;")),
+                (
+                    "tree/top.rs",
+                    "mod nested; #[path = \"../shared.rs\"] mod shared;".into(),
+                ),
+                (
+                    "tree/top/nested.rs",
+                    "#[path = \"../../leaf.rs\"] mod leaf; #[path = \"../top.rs\"] mod cycle;"
+                        .into(),
+                ),
+                ("leaf.rs", "fn test_helper() { println!(\"test\"); }".into()),
+                (
+                    "shared.rs",
+                    "fn shared() { println!(\"production\"); }".into(),
+                ),
+                (
+                    "orphan.rs",
+                    "fn orphan() { println!(\"production\"); }".into(),
+                ),
+            ] {
+                std::fs::write(project.0.join(name), source).unwrap();
+            }
+            let violations = query_diagnostic_violations(&project.0);
+            let expected = if test_only { 2 } else { 3 };
+            assert_eq!(
+                violations.len(),
+                expected,
+                "{predicate}/{path_first}: {violations:?}"
+            );
+            assert!(
+                violations
+                    .iter()
+                    .any(|v| v.ends_with("shared.rs: println!"))
+            );
+            assert!(
+                violations
+                    .iter()
+                    .any(|v| v.ends_with("orphan.rs: println!"))
+            );
+            assert_eq!(
+                violations.iter().any(|v| v.ends_with("leaf.rs: println!")),
+                !test_only
+            );
+        }
+    }
+}
+
+#[test]
+fn diagnostic_scanner_handles_inline_test_parents_and_fake_module_text() {
+    let project = Project::new();
+    std::fs::create_dir(project.0.join("nested")).unwrap();
+    std::fs::write(
+        project.0.join("mod.rs"),
+        r##"
+        #[cfg(test)] mod nested { mod helper; }
+        // #[cfg(test)] mod orphan;
+        const TEXT: &str = "#[cfg(test)] mod orphan;";
+    "##,
+    )
+    .unwrap();
+    std::fs::write(
+        project.0.join("nested/helper.rs"),
+        "fn test_helper() { println!(\"test\"); }",
+    )
+    .unwrap();
+    std::fs::write(
+        project.0.join("orphan.rs"),
+        "fn orphan() { println!(\"production\"); }",
+    )
+    .unwrap();
+    let violations = query_diagnostic_violations(&project.0);
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(violations[0].ends_with("orphan.rs: println!"));
 }
 
 #[test]
