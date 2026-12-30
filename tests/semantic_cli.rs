@@ -8320,8 +8320,7 @@ fn main() { println(new Leaf().score()); println(via_base(new Sibling())); }
 #[test]
 fn super_dispatch_effects_keep_only_the_selected_chain() {
     let f = super_dispatch_fixture();
-    let query = |name, status| f.json(&["effects", name, "--explain"], status)["result"].clone();
-    let effects = |name| query(name, 0);
+    let effects = |name| f.json(&["effects", name, "--explain"], 0)["result"].clone();
     let base_hit = effects("base::base_hit")["selected"]["id"].clone();
     let base = effects("base::Base::score")["selected"]["id"].clone();
     let middle = effects("main::Middle::score");
@@ -8356,8 +8355,23 @@ fn super_dispatch_effects_keep_only_the_selected_chain() {
         "main::via_shadow",
         "main::Leaf::mixed",
     ] {
-        // Another module may override `score` for the receiver in `base`.
-        let result = query(caller, i32::from(caller == "base::Base::via_self"));
+        // The checked revision includes every override, including callers
+        // declared in the imported base module and shadowed `super` names.
+        let result = effects(caller);
+        assert_eq!(
+            result["bounds"]["judged"]["unknown"], 0,
+            "{caller}: {result}"
+        );
+        assert_eq!(result["unknown_causes"], serde_json::json!([]), "{result}");
+        for effect in result["effects"].as_array().unwrap() {
+            let expected = if matches!(effect["effect"].as_u64(), Some(1 | 8 | 16 | 32)) {
+                "may"
+            } else {
+                "none"
+            };
+            assert_eq!(effect["state"], expected, "{caller}: {result}");
+            assert_eq!(effect["unknown_reasons"], serde_json::json!([]), "{result}");
+        }
         let witnesses = result["witness"].as_array().unwrap();
         for target in [&base, middle_id, leaf_id, &sibling["selected"]["id"]] {
             assert!(
