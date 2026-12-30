@@ -1,0 +1,22 @@
+fn before(value: i64) -> i64 {
+    return value + 10;
+}
+
+fn choose(value: i64) -> i64 {
+    if value < 0 { return 1; }
+    if value == 0 { return 2; }
+    return value + 3;
+}
+
+fn after(value: i64) -> i64 {
+    return value - 10;
+}
+
+fn main() {
+    println("debug addresses");
+    println(before(3));
+    println(choose(-1));
+    println(choose(0));
+    println(choose(4));
+    println(after(3));
+}

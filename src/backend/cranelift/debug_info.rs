@@ -20,6 +20,17 @@ use crate::diagnostics::Span;
 use crate::ir::lowered::{LirFunction, LirLocal};
 use crate::semantic::type_checker::types::type_name;
 
+mod macho;
+
+pub(super) fn emit_object(product: ObjectProduct) -> anyhow::Result<Vec<u8>> {
+    let macho = product.object.format() == object::BinaryFormat::MachO;
+    let mut bytes = product.emit()?;
+    if macho {
+        macho::resolve_code_addresses(&mut bytes)?;
+    }
+    Ok(bytes)
+}
+
 #[derive(Default)]
 pub(super) struct DebugInfo {
     functions: Vec<Option<Function>>,
@@ -885,7 +896,7 @@ mod tests {
             }));
         }
         debug.write(&mut product).unwrap();
-        product.emit().unwrap()
+        emit_object(product).unwrap()
     }
 
     #[test]
@@ -904,6 +915,75 @@ mod tests {
                 .unwrap();
             assert!(!section.data().unwrap().is_empty());
             assert!(section.relocations().count() >= 2);
+        }
+    }
+
+    #[test]
+    fn macho_dwarf_low_pcs_and_locations_match_emitted_symbols() {
+        use ::object::ObjectSymbol as _;
+        for architecture in [object::Architecture::Aarch64, object::Architecture::X86_64] {
+            for count in [1, 2, 8, 32, 128] {
+                let bytes = object(object::BinaryFormat::MachO, architecture, count);
+                let parsed = ::object::File::parse(bytes.as_slice()).unwrap();
+                let symbols: HashMap<_, _> = parsed
+                    .symbols()
+                    .filter_map(|symbol| {
+                        let name = symbol.name().ok()?.trim_start_matches('_');
+                        name.starts_with('f')
+                            .then(|| (name.to_owned(), symbol.address()))
+                    })
+                    .collect();
+                let dwarf = gimli::Dwarf::load(|id| {
+                    let data = parsed
+                        .section_by_name(&id.name().replacen('.', "__", 1))
+                        .map(|section| section.data().unwrap())
+                        .unwrap_or_default();
+                    Ok::<_, gimli::Error>(gimli::EndianSlice::new(data, gimli::LittleEndian))
+                })
+                .unwrap();
+                let mut units = dwarf.units();
+                let mut functions = 0;
+                let mut lines = std::collections::BTreeSet::new();
+                while let Some(header) = units.next().unwrap() {
+                    let unit = dwarf.unit(header).unwrap();
+                    let mut entries = unit.entries();
+                    while let Some(entry) = entries.next_dfs().unwrap() {
+                        if entry.tag() != gimli::DW_TAG_subprogram {
+                            continue;
+                        }
+                        let name = dwarf
+                            .attr_string(&unit, entry.attr_value(gimli::DW_AT_name).unwrap())
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned();
+                        let address = symbols[&name];
+                        let mut ranges = dwarf.die_ranges(&unit, entry).unwrap();
+                        let range = ranges.next().unwrap().unwrap();
+                        assert_eq!((range.begin, range.end), (address, address + 16));
+                        assert!(ranges.next().unwrap().is_none());
+                        let value = entry.attr_value(gimli::DW_AT_frame_base).unwrap();
+                        let mut locations = dwarf.attr_locations(&unit, value).unwrap().unwrap();
+                        let location = locations.next().unwrap().unwrap();
+                        assert_eq!(
+                            (location.range.begin, location.range.end),
+                            (address + 1, address + 15)
+                        );
+                        assert!(locations.next().unwrap().is_none());
+                        functions += 1;
+                    }
+                    let mut rows = unit.line_program.unwrap().rows();
+                    while let Some((_, row)) = rows.next_row().unwrap() {
+                        if !row.end_sequence() {
+                            lines.insert(row.address());
+                        }
+                    }
+                }
+                assert_eq!(functions, count);
+                assert_eq!(lines, symbols.values().copied().collect());
+                eprintln!(
+                    "Mach-O {architecture:?}: {count} subprograms, frame locations, and line addresses agree with native symbols"
+                );
+            }
         }
     }
 

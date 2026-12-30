@@ -544,7 +544,7 @@ impl Codegen {
         self.finish_frame_plans()?;
         self.output.module.finish_optional_functions()?;
         let obj = self.output.module.finish_with_debug()?;
-        Ok(obj.emit()?)
+        debug_info::emit_object(obj)
     }
 }
 

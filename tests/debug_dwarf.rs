@@ -77,6 +77,7 @@ struct Info {
     functions: Vec<String>,
     variables: Vec<(String, bool)>,
     lines: Vec<u64>,
+    line_addresses: Vec<u64>,
     frames: bool,
     frame_locations: Vec<(String, Vec<(u64, u64)>)>,
     function_ranges: Vec<(String, Vec<(u64, u64)>)>,
@@ -171,6 +172,7 @@ fn inspect(bytes: &[u8]) -> Info {
                     && let Some(line) = row.line()
                 {
                     info.lines.push(line.get());
+                    info.line_addresses.push(row.address());
                 }
             }
         }
@@ -1073,5 +1075,84 @@ fn debugger_frame_locations_exclude_native_return_teardown() {
             }
         }
         assert!(found >= 1, "{mode:?}: no native teardown found");
+    }
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "MSVC link.exe discards DWARF sections from the executable"
+)]
+fn debug_function_addresses_match_native_symbols() {
+    let source = include_str!("../example/debug_function_addresses.wi");
+    for mode in [vec!["--debug"], vec!["--release", "--debug-info"]] {
+        let build = Build::new(source, &mode);
+        assert_eq!(build.output(), "debug addresses\n13\n1\n2\n7\n-7\n");
+        let info = inspect(&build.bytes());
+        let native = fs::read(&build.binary).unwrap();
+        let object = object::File::parse(native.as_slice()).unwrap();
+        let symbols: std::collections::HashMap<_, _> = object
+            .symbols()
+            .filter_map(|symbol| {
+                let name = symbol.name().ok()?.trim_start_matches('_');
+                matches!(name, "before" | "choose" | "after").then(|| (name.to_owned(), symbol))
+            })
+            .collect();
+        assert_eq!(symbols.len(), 3, "{mode:?}");
+        let mut native_ranges = Vec::new();
+        for name in ["before", "choose", "after"] {
+            let symbol = &symbols[name];
+            let (_, ranges) = info
+                .function_ranges
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap();
+            assert_eq!(ranges.len(), 1, "{mode:?}: {name}: {ranges:?}");
+            let (begin, end) = ranges[0];
+            assert_eq!(begin, symbol.address(), "{mode:?}: {name}");
+            assert!(end > begin, "{mode:?}: {name}");
+            if symbol.size() != 0 {
+                assert_eq!(end, begin + symbol.size(), "{mode:?}: {name}");
+            }
+            let section = object
+                .section_by_index(symbol.section_index().unwrap())
+                .unwrap();
+            assert!(
+                end <= section.address() + section.size(),
+                "{mode:?}: {name}"
+            );
+            let (_, frames) = info
+                .frame_locations
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap();
+            assert!(!frames.is_empty(), "{mode:?}: {name}");
+            assert!(
+                frames.iter().all(|&(a, b)| begin <= a && a < b && b <= end),
+                "{mode:?}: {name}: {frames:?}"
+            );
+            assert!(
+                info.line_addresses
+                    .iter()
+                    .any(|&address| begin <= address && address < end),
+                "{mode:?}: {name}: no source rows in function"
+            );
+            native_ranges.push((begin, end));
+        }
+        native_ranges.sort_unstable();
+        assert!(
+            native_ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+            "{mode:?}: {native_ranges:?}"
+        );
+        assert!(
+            info.line_addresses
+                .iter()
+                .all(
+                    |address| info.function_ranges.iter().any(|(_, ranges)| ranges
+                        .iter()
+                        .any(|(begin, end)| begin <= address && address < end))
+                ),
+            "{mode:?}: source row outside all functions: {info:?}"
+        );
     }
 }
