@@ -782,6 +782,15 @@ impl EffectQueries {
         self.contract_params
             .borrow_mut()
             .insert(unit, previous.params);
+        if let Some(projection) = self
+            .fallback
+            .as_ref()
+            .and_then(|base| base.projection_unit(unit))
+        {
+            self.contract_projection
+                .borrow_mut()
+                .insert(unit, projection);
+        }
         self.resident_helpers
             .borrow_mut()
             .get_or_insert_with(HashMap::new)
@@ -809,7 +818,9 @@ impl EffectQueries {
                 .flatten()
                 .map(move |&id| (id, source))
         });
-        for (id, source) in roots.iter().map(|&id| (id, id)).chain(copies) {
+        let owners: Vec<_> = roots.iter().map(|&id| (id, id)).chain(copies).collect();
+        self.replace_projection_owners(unit, &owners, region);
+        for (id, source) in owners {
             // Purity deliberately excludes allocation. Explicit initializers
             // still have effects, contracts and reference-loan contributions.
             let purity = region.purity(unit, source);
@@ -1030,6 +1041,7 @@ impl EffectQueries {
     }
 
     pub(crate) fn publish_candidate(&self, candidate: &Self) {
+        self.invalidate_contract_projection();
         self.flow.replace(candidate.flow.borrow().clone());
         let mut values = candidate.values.borrow().clone();
         if self.fallback.is_none() {
@@ -1060,6 +1072,16 @@ impl EffectQueries {
         self.contract_params
             .borrow_mut()
             .extend(candidate.contract_params.borrow_mut().drain());
+        self.contract_projection.borrow_mut().extend(
+            candidate
+                .contract_projection
+                .borrow_mut()
+                .drain()
+                .map(|(unit, mut inputs)| {
+                    Arc::make_mut(&mut inputs).compact();
+                    (unit, inputs)
+                }),
+        );
         self.affected
             .borrow_mut()
             .extend(candidate.affected.borrow_mut().drain());
@@ -1664,6 +1686,14 @@ impl EffectQueries {
     }
 
     pub(crate) fn retire_callable(&self, unit: UnitId, id: FunctionId) {
+        self.invalidate_contract_projection();
+        if let Some(previous) = self.projection_unit(unit) {
+            let mut next = previous.as_ref().clone();
+            next.retire(id);
+            self.contract_projection
+                .borrow_mut()
+                .insert(unit, Arc::new(next));
+        }
         if let Some(facts) = self.purity_defaults.borrow_mut().get_mut(&unit) {
             facts.remove(&id);
         }

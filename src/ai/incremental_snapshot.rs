@@ -1451,6 +1451,7 @@ fn merge_semantic(target: &mut SemanticFacts, mut source: SemanticFacts) {
     target.effect_calls.extend(source.effect_calls);
     target.io_operations.extend(source.io_operations);
     target.judged.extend(source.judged);
+    target.current_judged.extend(source.current_judged);
     target.async_functions.extend(source.async_functions);
     target.unresolved_calls.extend(source.unresolved_calls);
 }
@@ -1633,6 +1634,9 @@ fn split(snapshot: &Snapshot) -> (Snapshot, HashMap<String, Projection>) {
         }
         if let Some(value) = metadata.semantic.effect_calls.remove(id) {
             record.semantic.effect_calls.insert(id.clone(), value);
+        }
+        if let Some(value) = metadata.semantic.current_judged.remove(id) {
+            record.semantic.current_judged.insert(id.clone(), value);
         }
         if let Some(value) = metadata.semantic.judged.remove(id) {
             record.semantic.judged.insert(id.clone(), value);
@@ -2166,6 +2170,21 @@ fn delta_snapshot(
     state.elide_unchanged_reference_types(&mut patch);
     let removed_symbols = state.removed_symbols(&patch, &changed_ids, &removed_ids);
     state.merge_effect_only_projections(frontend, &mut patch, &changed_ids);
+    let current_contracts = frontend.db.effects.current_contract_effects();
+    for function in &patch.functions {
+        patch.semantic.current_judged.remove(&function.id);
+        if let Some(key) = function
+            .body_id
+            .and_then(|body| callable_owner(frontend.db.bodies(), body))
+            && let Some(projected) = current_contracts.get(&key)
+            && let Some(&original) = patch.semantic.judged.get(&function.id)
+        {
+            patch.semantic.current_judged.insert(
+                function.id.clone(),
+                crate::compiler_db::effects::projection::refine(original, projected),
+            );
+        }
+    }
     // A projected owner may have no source body (for example a forwarding
     // selector), but its judged contract summary still depends on callees.
     // Never replace authoritative evidence with the ABI-only graph bound.

@@ -24,6 +24,30 @@ pub(crate) struct Selection {
     pub(crate) complete: bool,
 }
 
+impl Selection {
+    /// Merge independent declaration producers. An unavailable membership is
+    /// a wildcard even when another producer knows some concrete instances.
+    pub(crate) fn record<K: Eq + std::hash::Hash>(
+        &self,
+        members: &mut HashMap<K, Option<BTreeSet<String>>>,
+        target: K,
+    ) {
+        use std::collections::hash_map::Entry;
+        match members.entry(target) {
+            Entry::Vacant(entry) => {
+                entry.insert(self.complete.then(|| self.keys.clone()));
+            }
+            Entry::Occupied(mut entry) => {
+                if !self.complete {
+                    *entry.get_mut() = None;
+                } else if let Some(keys) = entry.get_mut() {
+                    keys.extend(self.keys.iter().cloned());
+                }
+            }
+        }
+    }
+}
+
 /// One dispatch method's candidates, indexed for all receiver instantiations.
 pub(crate) struct ImplementationIndex {
     all: Vec<FunctionId>,

@@ -231,7 +231,7 @@ impl Evaluator<'_> {
                             fx.unknown.get_or_insert(span);
                         }
                         if mask.proven | mask.bound != 0 {
-                            fx.edge(target, c.min(Self::stage_cert(mask)), span, spawned);
+                            fx.edge(target, c.min(Self::stage_cert(mask)), span, spawned, false);
                         }
                     }
                     for (hole, mask) in answer.holes {
@@ -305,7 +305,13 @@ impl Evaluator<'_> {
         span: Span,
         spawned: bool,
     ) {
-        fx.edge(target, cert, span, spawned);
+        fx.edge(
+            target,
+            cert,
+            span,
+            spawned,
+            fx.projection_virtual && fx.callback_via.is_none(),
+        );
         // A callee of another unit invokes its own parameters; a closure it
         // returned invokes parameters of that returning call.
         let local = self.index.get(&target).copied();
@@ -562,6 +568,7 @@ impl Evaluator<'_> {
             .map(|op| self.value(pass, op, rets))
             .collect();
         let mut callbacks = true;
+        fx.projection_virtual = site.projection_virtual;
         let result = match &site.callee {
             Callee::Value(op) => {
                 let v = self.value(pass, op, rets);
@@ -639,6 +646,7 @@ impl Evaluator<'_> {
             }
             Callee::Opaque { .. } => Values::unknown(),
         };
+        fx.projection_virtual = false;
         // Callbacks handed to a callee without a Willow body run at its call.
         for (arg, span) in args.iter().zip(&site.arg_spans) {
             if callbacks && self.indirect.contains(span) {

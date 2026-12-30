@@ -308,7 +308,7 @@ impl Analysis {
             judged: snapshot
                 .functions
                 .iter()
-                .map(|f| snapshot.semantic.judged.get(&f.id).copied())
+                .map(|f| snapshot.semantic.descriptive_judged(&f.id).copied())
                 .collect(),
             closed_bounds: Vec::new(),
             judged_unknown: UnknownReason {

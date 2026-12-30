@@ -426,6 +426,10 @@ pub(crate) struct EffectQueries {
     /// Targets read by every normalized contract level of this capture. A
     /// missing entry is unavailable evidence, not an empty reader set.
     pub(crate) contract_reads: std::cell::RefCell<HashMap<UnitId, HashSet<FunctionId>>>,
+    /// Descriptive solution over the current checked producer inventory.
+    contract_projection_solution: std::cell::RefCell<Option<Arc<projection::Facts>>>,
+    pub(crate) contract_projection:
+        std::cell::RefCell<HashMap<UnitId, Arc<crate::semantic::contract_projection::Inputs>>>,
     /// Parameterized contract summaries of each unit's callables that invoke
     /// their parameters, for the same session as `contract_facts`.
     pub(crate) contract_params: std::cell::RefCell<HashMap<UnitId, Arc<ParamContracts>>>,
@@ -498,6 +502,8 @@ impl Default for EffectQueries {
             contract_facts: Default::default(),
             contract_reads: Default::default(),
             contract_params: Default::default(),
+            contract_projection: Default::default(),
+            contract_projection_solution: Default::default(),
             wait_declarations: Default::default(),
             param_evaluations: Default::default(),
             methods: Default::default(),
@@ -2689,3 +2695,5 @@ fn quantified_runtime_effect_inventory() {
 }
 
 mod cold_solve;
+
+pub(crate) mod projection;

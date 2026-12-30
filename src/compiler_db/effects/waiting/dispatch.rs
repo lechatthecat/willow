@@ -63,7 +63,7 @@ impl EffectQueries {
         Ok(())
     }
 
-    fn wait_target(
+    pub(crate) fn wait_target(
         &self,
         unit: UnitId,
         target: FunctionId,
@@ -81,7 +81,7 @@ impl EffectQueries {
             .or_else(|| target.namespace().is_none().then_some((unit, target)))
     }
 
-    fn wait_class(
+    pub(crate) fn wait_class(
         &self,
         unit: UnitId,
         class: TypeId,
@@ -150,11 +150,7 @@ impl EffectQueries {
                         incomplete_interfaces.insert(key);
                         continue;
                     };
-                    let keys = union.entry(target).or_default();
-                    if selection.complete {
-                        keys.get_or_insert_default()
-                            .extend(selection.keys.iter().cloned());
-                    }
+                    selection.record(union, target);
                 }
             }
         }

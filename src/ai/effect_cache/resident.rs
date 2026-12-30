@@ -8,7 +8,16 @@ struct Inventory {
     roots: Vec<(UnitId, FunctionId)>,
     lexical: Vec<(FunctionId, String, (UnitId, FunctionId), usize)>,
 }
+struct CurrentProjection {
+    source: Arc<crate::compiler_db::effects::projection::Facts>,
+    by_id: HashMap<
+        String,
+        crate::semantic::effects::EffectSummary<crate::compiler_db::effects::EffectWitness>,
+    >,
+}
+
 pub(crate) struct Domain {
+    current_projection: std::cell::RefCell<Option<CurrentProjection>>,
     // Keep the implementation key. Its imported target is named in
     // consumer scope, but the location belongs to the declaration unit.
     pub(crate) injected: HashMap<String, (UnitId, FunctionId)>,
@@ -212,6 +221,7 @@ impl Snapshot {
             .map(|(&(unit, id), _)| node_id(&paths[&unit], &id.to_string()))
             .collect();
         Ok(Domain {
+            current_projection: Default::default(),
             injected,
             joins,
             flows,
@@ -475,6 +485,8 @@ impl Domain {
             shard.function.unresolved = vec![generics::UNINSTANTIATED.into()];
             shard.requires_context = false;
             shard.judged = None;
+            shard.current_judged = None;
+            shard.current_revision = None;
             shard.complete = None;
             shard.witnesses = None;
             shard.compiler = None;
@@ -820,6 +832,43 @@ impl Domain {
         }
         Ok(())
     }
+    /// A selection closes retained caller edges against this revision. Its
+    /// descriptive proof must use those same current producers, even when the
+    /// caller's own provider contract and source record did not change.
+    pub(crate) fn refine_current_contracts(
+        &self,
+        snapshot: &mut Snapshot,
+        queries: &crate::compiler_db::effects::EffectQueries,
+    ) {
+        let source = queries.current_contract_effects();
+        let mut cached = self.current_projection.borrow_mut();
+        if cached
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(&old.source, &source))
+        {
+            let mut by_id: HashMap<_, crate::semantic::effects::EffectSummary<_>> = HashMap::new();
+            for (&(unit, owner), summary) in source.iter() {
+                let projected = by_id.entry(self.id(unit, owner)).or_default();
+                for bit in crate::semantic::effects::witnessed_effects() {
+                    if summary.intersects(bit) {
+                        projected.add_effect(bit, summary.witness(bit));
+                    }
+                }
+            }
+            *cached = Some(CurrentProjection { source, by_id });
+        }
+        let current = &cached.as_ref().expect("current projection installed").by_id;
+        snapshot.semantic.current_judged.clear();
+        for (id, &original) in &snapshot.semantic.judged {
+            if let Some(projected) = current.get(id) {
+                snapshot.semantic.current_judged.insert(
+                    id.clone(),
+                    crate::compiler_db::effects::projection::refine(original, projected),
+                );
+            }
+        }
+    }
+
     fn id(&self, unit: UnitId, function: FunctionId) -> String {
         if function.is_lambda()
             && let Some(key) = self.lexical.get(&function)

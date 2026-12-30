@@ -224,6 +224,7 @@ enum Callee {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Site {
+    projection_virtual: bool,
     span: Span,
     callee: Callee,
     args: Vec<Operand>,
@@ -256,6 +257,7 @@ impl Body {
             && self.sites.len() == other.sites.len()
             && self.sites.iter().zip(&other.sites).all(|(a, b)| {
                 a.callee == b.callee
+                    && a.projection_virtual == b.projection_virtual
                     && a.args == b.args
                     && a.spawned == b.spawned
                     && a.arg_spans.len() == b.arg_spans.len()
@@ -823,6 +825,11 @@ fn call_value<'p>(
     };
     let index = frame.body.sites.len();
     frame.body.sites.push(Site {
+        projection_virtual: tables
+            .declared
+            .get(&frame.body.id)
+            .and_then(|sites| sites.projection.as_ref())
+            .is_some_and(|p| p.virtual_expressions.contains(&e.id())),
         span: e.span(),
         callee,
         args: args
@@ -1032,6 +1039,7 @@ fn capture_root<'p>(
                         .map(|a| argument(inputs, &frame.values, &a.expr))
                         .collect();
                     frame.body.sites.push(Site {
+                        projection_virtual: false,
                         span: s.span,
                         callee: Callee::Target((inputs.local_target)(target)),
                         args,
@@ -1369,6 +1377,8 @@ impl Summary {
 
 #[derive(Clone, Copy, Debug)]
 struct Edge {
+    /// Direct occurrences retain their own spawn mask independently of virtual calls.
+    direct: Option<bool>,
     /// The actual helper whose callback parameter produced this edge.
     via: Option<FunctionId>,
     cert: Cert,
@@ -1379,6 +1389,7 @@ struct Edge {
 
 #[derive(Default)]
 struct Effects {
+    projection_virtual: bool,
     callback_via: Option<FunctionId>,
     locations: BTreeMap<Hole, Span>,
     unknown: Option<Span>,
@@ -1388,10 +1399,18 @@ struct Effects {
 }
 
 impl Effects {
-    fn edge(&mut self, target: FunctionId, cert: Cert, span: Span, spawned: bool) {
+    fn edge(
+        &mut self,
+        target: FunctionId,
+        cert: Cert,
+        span: Span,
+        spawned: bool,
+        virtual_call: bool,
+    ) {
         self.insert_edge(
             target,
             Edge {
+                direct: (!virtual_call).then_some(spawned),
                 cert,
                 span,
                 spawned,
@@ -1404,6 +1423,10 @@ impl Effects {
             .entry(target)
             .and_modify(|edge| {
                 let spawned = edge.spawned && incoming.spawned;
+                let direct = match (edge.direct, incoming.direct) {
+                    (Some(a), Some(b)) => Some(a && b),
+                    (a, b) => a.or(b),
+                };
                 if incoming.cert > edge.cert
                     || (incoming.cert == edge.cert && incoming.span < edge.span)
                 {
@@ -1416,6 +1439,7 @@ impl Effects {
                     edge.via = None;
                 }
                 edge.spawned = spawned;
+                edge.direct = direct;
             })
             .or_insert(incoming);
     }
@@ -1722,6 +1746,47 @@ mod capture_index_tests {
     use super::*;
 
     #[test]
+    fn evaluated_edges_keep_direct_masks_after_virtual_aggregation() {
+        let target = FunctionId::free("target");
+        for reverse in [false, true] {
+            for direct_spawned in [false, true] {
+                for virtual_spawned in [false, true] {
+                    for cert in [Cert::Bound, Cert::Proven] {
+                        let mut edges = [
+                            Edge {
+                                direct: Some(direct_spawned),
+                                cert,
+                                span: Span::new(2, 3, 1, 2),
+                                spawned: direct_spawned,
+                                via: None,
+                            },
+                            Edge {
+                                direct: None,
+                                cert: Cert::Proven,
+                                span: Span::new(0, 1, 1, 0),
+                                spawned: virtual_spawned,
+                                via: None,
+                            },
+                        ];
+                        if reverse {
+                            edges.reverse();
+                        }
+                        let mut effects = Effects::default();
+                        for edge in edges {
+                            effects.insert_edge(target, edge);
+                        }
+                        assert_eq!(effects.edges[&target].direct, Some(direct_spawned));
+                        assert_eq!(
+                            effects.edges[&target].spawned,
+                            direct_spawned && virtual_spawned
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn callback_path_evidence_tracks_selected_occurrences_without_guessing() {
         let caller = FunctionId::free("caller");
         let target = FunctionId::free("callback");
@@ -1761,6 +1826,7 @@ mod capture_index_tests {
                         effects.insert_edge(
                             target,
                             Edge {
+                                direct: Some(false),
                                 cert: Cert::Bound,
                                 span,
                                 spawned: false,
@@ -1770,6 +1836,7 @@ mod capture_index_tests {
                         effects.insert_edge(
                             target,
                             Edge {
+                                direct: Some(false),
                                 cert: Cert::Proven,
                                 span,
                                 spawned: true,
@@ -1868,6 +1935,7 @@ mod capture_index_tests {
             scope: vec![owner],
             returns: vec![],
             sites: vec![Site {
+                projection_virtual: false,
                 span: before,
                 callee: Callee::Opaque { method: None },
                 args: vec![Operand::Hole((owner, 0))],
@@ -1880,6 +1948,9 @@ mod capture_index_tests {
         moved.sites[0].arg_spans[0] = after;
         assert!(body.same_evaluation(&moved, &HashSet::from([before]), &HashSet::from([after])));
         assert!(!body.same_evaluation(&moved, &HashSet::from([before]), &HashSet::new()));
+        moved.sites[0].projection_virtual = true;
+        assert!(!body.same_evaluation(&moved, &HashSet::from([before]), &HashSet::from([after])));
+        moved.sites[0].projection_virtual = false;
         moved.sites[0].spawned = true;
         assert!(!body.same_evaluation(&moved, &HashSet::from([before]), &HashSet::from([after])));
     }
@@ -2013,6 +2084,7 @@ fn lock_node(span: Span) -> FunctionId {
 /// Graph under construction with the three certainty levels.
 #[derive(Default)]
 struct Graphs {
+    capture_projection: bool,
     callback_paths: HashMap<(FunctionId, FunctionId, Span), Option<FunctionId>>,
     locations: BTreeMap<Hole, Span>,
     proven: CallGraph,
@@ -2056,11 +2128,32 @@ impl Graphs {
         if let Some(span) = span {
             sites.call_spans.insert(to, span);
         }
+        self.emit(from, sites, cert);
+    }
+    fn emit(&mut self, from: FunctionId, sites: CallSites, cert: Cert) {
         if cert == Cert::Proven {
             self.proven.merge(from, sites.clone());
         }
         self.bound.merge(from, sites.clone());
         self.open.merge(from, sites);
+    }
+    fn evaluated_edge(&mut self, from: FunctionId, to: FunctionId, edge: Edge) {
+        let mut sites = CallSites::default();
+        sites.record_target(to, edge.spawned);
+        sites.call_spans.insert(to, edge.span);
+        if self.capture_projection {
+            let mut projection = crate::semantic::call_graph::CallProjection::default();
+            if let Some(spawned) = edge.direct {
+                projection.direct_targets.insert(to);
+                if spawned {
+                    projection.direct_spawned_only.insert(to);
+                }
+            } else {
+                projection.virtual_targets.insert(to);
+            }
+            sites.projection = Some(Box::new(projection));
+        }
+        self.emit(from, sites, edge.cert);
     }
     fn close(&mut self, from: FunctionId, h: Hole) {
         self.closes.insert(h);
@@ -2166,7 +2259,10 @@ pub(crate) fn judge(
         .values()
         .flat_map(|r| r.covered.iter().copied())
         .collect();
-    let mut g = Graphs::default();
+    let mut g = Graphs {
+        capture_projection: declared.iter().any(|(_, sites)| sites.projection.is_some()),
+        ..Default::default()
+    };
     // Prefer the invocation in the parameter's declaring body. Otherwise
     // retain a real forwarding call site, with deterministic tie-breaking.
     for result in results.values() {
@@ -2197,7 +2293,7 @@ pub(crate) fn judge(
             );
         }
         for (&t, e) in &r.edges {
-            g.edge(id, t, e.cert, Some(e.span), e.spawned);
+            g.evaluated_edge(id, t, *e);
             g.callback_path(id, t, e.span, e.via);
         }
         for &h in &r.closes {
@@ -2360,6 +2456,11 @@ fn base_edges(
             if superseded(t) {
                 base.targets.remove(t);
                 base.spawned_only.remove(t);
+                if let Some(projection) = &mut base.projection {
+                    projection.direct_targets.remove(t);
+                    projection.virtual_targets.remove(t);
+                    projection.direct_spawned_only.remove(t);
+                }
                 base.call_spans.remove(t);
             }
         }
@@ -2377,6 +2478,13 @@ fn base_edges(
             .remove(&UnsupportedInitialization::IndirectCall);
         open.has_unknown =
             open.unknown_span.is_some() || !open.unsupported_initialization.is_empty();
+        if let Some(projection) = &mut open.projection {
+            projection.boundary_unknown_only &= open.unknown_span.is_none()
+                && open
+                    .unsupported_initialization
+                    .iter()
+                    .all(|reason| *reason == UnsupportedInitialization::UnresolvedVirtualCall);
+        }
         g.open.merge(id, open);
         for t in &sites.targets {
             if superseded(t) {

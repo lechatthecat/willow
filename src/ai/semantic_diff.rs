@@ -686,7 +686,7 @@ pub(super) fn summary_bits(
             .union(RuntimeEffects::MAY_CHECKED_PANIC)
             .bits();
     }
-    match semantic.judged.get(&f.id) {
+    match semantic.descriptive_judged(&f.id) {
         Some(judged) => ((bits & !Judged::BITS) | judged.may(), Judged::BITS),
         None => (bits, 0),
     }
@@ -1688,3 +1688,7 @@ fn check_target(report: &mut SemanticDiff, root: &Path, digest: &str) -> Result<
 #[cfg(test)]
 #[path = "semantic_diff_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "semantic_diff_projection_tests.rs"]
+mod projection_tests;

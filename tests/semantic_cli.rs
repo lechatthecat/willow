@@ -8900,29 +8900,24 @@ fn type_parameter_project_selectors_and_positions_share_identity() {
     }
 }
 
-/// Another module may add an implementation to a public interface or open
-/// class, so a contract cannot close a call dispatched through an imported
-/// one. Only an effect with a cause in the program (`witnessed`) is `may`.
-fn assert_open_dispatch(value: &serde_json::Value, witnessed: u64) {
+/// The descriptive query closes checked consumer dispatch. Provider contracts
+/// remain open; newly witnessed effects are bounds rather than new proofs.
+fn assert_current_dispatch(value: &serde_json::Value, witnessed: u64, bounded: u64) {
     let result = &value["result"];
-    assert_eq!(result["status"], "unknown", "{value}");
+    assert_eq!(result["status"], "ok", "{value}");
     for effect in result["effects"].as_array().unwrap() {
         let bit = effect["effect"].as_u64().unwrap();
-        let (state, kind) = match bit {
-            // No contract judges preemption; the program's own calls decide it.
-            8 | 16 => ("none", "compiler-proven"),
-            _ if bit & witnessed != 0 => ("may", "compiler-proven"),
-            _ => ("unknown", "unknown"),
+        let (state, kind) = if bit & witnessed == 0 {
+            ("none", "compiler-proven")
+        } else if bit & bounded != 0 {
+            ("may", "conservative-bound")
+        } else {
+            ("may", "compiler-proven")
         };
         assert_eq!(effect["state"], state, "{value}");
         assert_eq!(effect["evidence_kind"], kind, "{value}");
         assert_eq!(effect["witness"].is_null(), state != "may", "{value}");
-        if state == "unknown" {
-            assert_eq!(
-                effect["unknown_reasons"][0]["code"], "unresolved-callee",
-                "{value}"
-            );
-        }
+        assert_eq!(effect["unknown_reasons"], serde_json::json!([]), "{value}");
     }
 }
 
@@ -8931,8 +8926,8 @@ fn dispatch_effects_imported_union_removes_unit_external_bounds() {
     let f = Fixture::new();
     fs::write(f.0.join("src/contract.wi"), "module contract; pub interface Worker extends Sync { fn work(self) -> void; }\npub fn invoke(w: Worker) -> void { w.work(); }\n").unwrap();
     fs::write(f.0.join("src/main.wi"), "import contract; class Pure implements contract::Worker { pub fn work(self) {} } class Other implements contract::Worker { pub fn work(self) {} } fn main() {}\n").unwrap();
-    let value = f.json(&["effects", "contract::invoke", "--explain"], 1);
-    assert_open_dispatch(&value, 0);
+    let value = f.json(&["effects", "contract::invoke", "--explain"], 0);
+    assert_current_dispatch(&value, 0, 0);
     // The implementations in the program add nothing of their own.
     assert_eq!(value["result"]["bounds"]["runtime"], 0, "{value}");
     assert_eq!(value["result"]["effect_evidence"], serde_json::json!([]));
@@ -9052,24 +9047,27 @@ fn dispatch_effects_closed_unions_twenty_perspectives() {
             for suspends in [false, true] {
                 let (f, selector, implementation) =
                     closed_dispatch_fixture(kind, imported, suspends);
-                let value = f.json(&["effects", &selector, "--explain"], i32::from(imported));
+                let value = f.json(&["effects", &selector, "--explain"], 0);
                 let effects = value["result"]["effects"].as_array().unwrap();
                 assert!(
-                    imported
-                        || effects
-                            .iter()
-                            .all(|e| e["unknown_reasons"] == serde_json::json!([])),
+                    effects
+                        .iter()
+                        .all(|e| e["unknown_reasons"] == serde_json::json!([])),
                     "{kind}/{imported}/{suspends}: {value}"
                 );
                 let implementation = f.json(&["effects", &implementation], 0);
                 let id = &implementation["result"]["selected"]["id"];
                 if imported {
-                    assert_open_dispatch(&value, if suspends { 4 } else { 0 });
+                    assert_current_dispatch(
+                        &value,
+                        if suspends { 4 } else { 0 },
+                        if suspends { 4 } else { 0 },
+                    );
                 }
                 // The other reachable bodies are pure: a union closed over the
                 // program is exactly this implementation, across every effect,
                 // not just waiting.
-                for effect in effects.iter().filter(|_| !imported) {
+                for effect in effects {
                     let expected = implementation["result"]["effects"]
                         .as_array()
                         .unwrap()
@@ -9087,11 +9085,7 @@ fn dispatch_effects_closed_unions_twenty_perspectives() {
                 let suspension = effects.iter().find(|e| e["effect"] == 4).unwrap();
                 assert_eq!(
                     suspension["state"],
-                    match (suspends, imported) {
-                        (true, _) => "may",
-                        (false, true) => "unknown",
-                        (false, false) => "none",
-                    },
+                    if suspends { "may" } else { "none" },
                     "{value}"
                 );
                 if suspends {
@@ -9152,9 +9146,9 @@ fn dispatch_effects_keep_local_panics_and_unresolved_calls() {
     fs::write(f.0.join("src/api.wi"), "module api; pub interface Worker { fn work(self) -> i64; } pub fn invoke(w: Worker, n: i64) -> i64 { w.work(); return 10 / n; } pub fn relay(w: Worker, n: i64) -> i64 { return invoke(w, n); }\n").unwrap();
     fs::write(f.0.join("src/main.wi"), "import api; class Pure implements api::Worker { pub fn work(self) -> i64 { return 0; } } fn mixed(w: api::Worker, f: fn() -> i64) -> i64 { w.work(); return f(); } fn main() {}\n").unwrap();
     for selector in ["api::invoke", "api::relay"] {
-        let value = f.json(&["effects", selector, "--explain"], 1);
-        // Only the division panics on its own; the rest is the open dispatch.
-        assert_open_dispatch(&value, 32);
+        let value = f.json(&["effects", selector, "--explain"], 0);
+        // Closing dispatch preserves the division's existing concrete proof.
+        assert_current_dispatch(&value, 32, 0);
     }
     let value = f.json(&["effects", "main::mixed"], 1);
     for effect in value["result"]["effects"].as_array().unwrap() {
@@ -9186,8 +9180,8 @@ fn dispatch_effects_generic_imports_keep_distinct_interface_keys() {
     }
     fs::write(f.0.join("src/main.wi"), "import api; import alternate; class Both implements api::Worker<i64>, alternate::Worker<bool> { pub fn work(self) {} } class Wrong implements alternate::Worker<i64> { pub fn work(self) { sleep(0); } } class Other implements api::Worker<bool> { pub fn work(self) { sleep(0); } } fn main() {}\n").unwrap();
     for selector in ["api::invoke", "alternate::invoke"] {
-        let value = f.json(&["effects", selector, "--explain"], 1);
-        assert_open_dispatch(&value, 0);
+        let value = f.json(&["effects", selector, "--explain"], 0);
+        assert_current_dispatch(&value, 0, 0);
         // The suspending classes implement the other instantiations.
         assert_eq!(value["result"]["bounds"]["runtime"], 0, "{value}");
     }

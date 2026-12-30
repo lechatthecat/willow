@@ -234,6 +234,11 @@ struct Shard {
     requires_context: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     judged: Option<crate::semantic::param_effects::Judged>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_judged: Option<crate::semantic::param_effects::Judged>,
+    /// This proof closes the whole declaration inventory, not just this body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_revision: Option<String>,
     function: Function,
     symbol: Option<symbols::Symbol>,
     // Source spelling and the receiver form are live selector metadata.
@@ -461,6 +466,7 @@ impl Resident {
                 })
                 .collect(),
             judged: std::mem::take(&mut old.judged),
+            current_judged: std::mem::take(&mut old.current_judged),
             flows: std::mem::take(&mut old.flows),
             witnesses: std::mem::take(&mut old.witnesses),
             compiler_effects: std::mem::take(&mut old.compiler_effects),
@@ -625,22 +631,18 @@ impl Resident {
             function.rename_calls = Vec::new();
             function.rename_imports = Vec::new();
             let id = function.id.clone();
+            let (current_judged, current_revision) =
+                take_current_judgment(&mut snapshot.semantic, &id, &header.revision);
             let shard = Shard {
                 requires_context: contextual.contains(&id)
-                    || (!symbols.contains_key(&id)
-                        // Abstract dispatch slots carry equations but no
-                        // independent implementation or callable selector.
-                        && !function.locations.is_empty()
-                        && !constructors.contains_key(&id)
-                        && !QualifiedName::new(&function.name).has_item("init")
-                        && bundled_source(&function.module).is_none()
-                        && !matches!(
-                            function.synthetic_kind,
-                            crate::qualified_name::SyntheticKind::Dispatch
-                                | crate::qualified_name::SyntheticKind::Lambda
-                                | crate::qualified_name::SyntheticKind::Indirect { .. }
-                        )),
+                    || needs_body_context(
+                        &function,
+                        symbols.contains_key(&id),
+                        constructors.contains_key(&id),
+                    ),
                 judged: snapshot.semantic.judged.remove(&id),
+                current_judged,
+                current_revision,
                 method: symbols
                     .get(&id)
                     .filter(|s| s.kind == SymbolKind::Method)
@@ -733,6 +735,37 @@ impl Resident {
     }
 }
 
+fn take_current_judgment(
+    semantic: &mut SemanticFacts,
+    id: &str,
+    revision: &str,
+) -> (
+    Option<crate::semantic::param_effects::Judged>,
+    Option<String>,
+) {
+    let judged = semantic
+        .current_judged
+        .remove(id)
+        .filter(|current| semantic.judged.get(id) != Some(current));
+    (judged, judged.map(|_| revision.to_owned()))
+}
+
+/// Abstract dispatch slots carry equations but no independent implementation.
+/// Concrete unindexed source bodies need their full declaration context.
+fn needs_body_context(function: &Function, has_symbol: bool, constructor: bool) -> bool {
+    !has_symbol
+        && !function.locations.is_empty()
+        && !constructor
+        && !QualifiedName::new(&function.name).has_item("init")
+        && bundled_source(&function.module).is_none()
+        && !matches!(
+            function.synthetic_kind,
+            crate::qualified_name::SyntheticKind::Dispatch
+                | crate::qualified_name::SyntheticKind::Lambda
+                | crate::qualified_name::SyntheticKind::Indirect { .. }
+        )
+}
+
 pub(crate) fn load(path: &Path, revision: &str, selector: &str) -> Result<direct::DirectSession> {
     let mut store = Store::open(path)?;
     let header: Header = store.read("header")?;
@@ -765,6 +798,10 @@ pub(crate) fn load(path: &Path, revision: &str, selector: &str) -> Result<direct
             "contextual effect evidence for {} ({:?})",
             shard.function.name,
             shard.function.synthetic_kind
+        );
+        ensure!(
+            shard.current_judged.is_none() || shard.current_revision.as_deref() == Some(revision),
+            "current effect projection requires its checked whole revision"
         );
         ensure!(shard.function.id == id, "effect summary identity mismatch");
         shard.dependencies(&mut pending);
@@ -855,6 +892,11 @@ fn assemble(
             dispatch = true;
             shard.function.runtime_effects = 0;
             shard.function.unknown = false;
+        }
+        if shard.current_revision.as_deref() == Some(header.revision.as_str())
+            && let Some(judged) = shard.current_judged
+        {
+            snapshot.semantic.current_judged.insert(id.clone(), judged);
         }
         if let Some(judged) = shard.judged {
             snapshot.semantic.judged.insert(id.clone(), judged);
@@ -1306,6 +1348,64 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn current_projection_cache_requires_the_same_whole_revision() {
+        let root = std::env::temp_dir().join(format!(
+            "willow-current-projection-cache-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let entry = root.join("main.wi");
+        std::fs::write(
+            root.join("api.wi"),
+            "pub interface Reader{fn read(self);}pub fn invoke(value:Reader){value.read();}",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            "import api;class C implements api::Reader{pub fn read(self){}}fn main(){}",
+        )
+        .unwrap();
+        let snapshot = crate::CompilerSession::new(
+            entry.to_str().unwrap(),
+            "",
+            &crate::CompilerOptions::debug(),
+            None,
+        )
+        .analysis_with_emitter(&mut Quiet)
+        .unwrap();
+        let mut records = Resident::new(Prepared {
+            snapshot,
+            state: None,
+            graph: EffectProblem::<()>::new()
+                .solve_incremental(&crate::semantic::call_graph::CallGraph::default(), None)
+                .store(),
+        })
+        .unwrap()
+        .unwrap();
+        let cold = records.selected("invoke").unwrap();
+        assert!(!cold.semantic.current_judged.is_empty());
+        let revision = records.header.revision.clone();
+        let file = root.join("effect.cache");
+        records.save(&file).unwrap();
+        assert!(load(&file, &revision, "invoke").is_ok());
+        records.header.revision = "changed whole revision".into();
+        let changed = records.selected("invoke").unwrap();
+        assert!(changed.semantic.current_judged.is_empty());
+        assert!(changed.semantic.judged.values().any(|j| j.unknown != 0));
+        records.save(&file).unwrap();
+        assert!(load(&file, &records.header.revision, "invoke").is_err());
+        records.header.revision = revision.clone();
+        for record in records.shards.iter_mut().flatten() {
+            let mut shard: Shard = record.payload.decode().unwrap();
+            shard.current_revision = None;
+            *record = Record::new(shard).unwrap();
+        }
+        records.save(&file).unwrap();
+        assert!(load(&file, &revision, "invoke").is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn snapshot_graph_summaries_cut_off_unchanged_and_masked_edits() {
         for size in [32, 256, 2000] {

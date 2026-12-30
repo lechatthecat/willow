@@ -3,19 +3,7 @@ use super::{FunctionId, HashMap, TypeId};
 use crate::semantic::interface_instances::Selection;
 use std::sync::Arc;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    Class {
-        receiver: TypeId,
-        method: String,
-        open: bool,
-    },
-    Interface {
-        method: FunctionId,
-        key: Option<String>,
-    },
-    Static,
-}
+pub(crate) use crate::semantic::call_graph::DispatchKind as Kind;
 
 pub(crate) type Controls = HashMap<FunctionId, HashMap<usize, Kind>>;
 

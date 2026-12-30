@@ -606,7 +606,7 @@ impl CheckingRevision {
                 }
             },
         );
-        let snapshot = match snapshot {
+        let mut snapshot = match snapshot {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 crate::query_stats::query_cache(|| {
@@ -618,6 +618,7 @@ impl CheckingRevision {
                 return Ok(None);
             }
         };
+        domain.refine_current_contracts(&mut snapshot, &accepted.frontend.frontend.db.effects);
         accepted.diagnostics.emit(map, emitter)?;
         Ok(Some((records.revision().to_owned(), snapshot)))
     }

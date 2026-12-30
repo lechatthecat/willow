@@ -1,0 +1,7 @@
+pub interface Reader<T> {
+    fn read(self) -> i64;
+}
+
+pub fn measure(value: Reader<i64>) -> i64 {
+    return value.read();
+}

@@ -34,3 +34,5 @@ pub(crate) mod wait_summary;
 
 pub(crate) mod array_evidence;
 pub(crate) mod array_method_effects;
+
+pub(crate) mod contract_projection;

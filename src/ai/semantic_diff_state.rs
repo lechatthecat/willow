@@ -224,7 +224,7 @@ impl ReportState {
             }
             match members
                 .iter()
-                .filter_map(|f| patch.semantic.judged.get(&f.id).copied())
+                .filter_map(|f| patch.semantic.descriptive_judged(&f.id).copied())
                 .reduce(Judged::join)
             {
                 Some(judged) => {

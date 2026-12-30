@@ -854,11 +854,13 @@ pub(super) fn aggregate(
         a.extend(b);
         a
     });
-    fold_keys(
-        &mut semantic.judged,
-        &remap,
-        crate::semantic::param_effects::Judged::join,
-    );
+    for judgments in [&mut semantic.judged, &mut semantic.current_judged] {
+        fold_keys(
+            judgments,
+            &remap,
+            crate::semantic::param_effects::Judged::join,
+        );
+    }
     let mut panic_evidence = BTreeMap::new();
     for (mut id, evidence) in std::mem::take(&mut semantic.panic_evidence) {
         remap(&mut id);

@@ -666,17 +666,23 @@ impl TypeChecker {
         }
     }
 
-    /// Spawned invocation effects are attached by `record_resolved_call` with
-    /// an edge mask. Do not add an unmasked duplicate or a lock-held call site.
-    /// Argument expressions have their own ordinary call records.
+    /// Explicit typed calls get their graph edge and provenance from
+    /// `record_resolved_call`. Record only the synchronous lock obligation here;
+    /// a second unclassified edge would erase typed dispatch precision.
+    /// Implicit calls still use `record_lock_effect_call`.
     pub(in crate::semantic::type_checker) fn record_spawnable_lock_effect_call(
         &mut self,
         callee: FunctionId,
         span: Span,
         spawned: bool,
     ) {
-        if !spawned {
-            self.record_lock_effect_call(callee, span);
+        if !spawned && self.local.lock_depth > 0 {
+            let callee = self.effect_index.local_target(callee);
+            if self.lock_callee_known(&callee) {
+                self.effect_inputs
+                    .sites
+                    .push(LockEffectCallsite { callee, span });
+            }
         }
     }
 
@@ -875,6 +881,7 @@ impl TypeChecker {
                                 unknown_span: None,
                                 virtual_spans: Default::default(),
                                 virtual_calls: Default::default(),
+                                projection: None,
                                 targets: Default::default(),
                                 spawned_only: Default::default(),
                                 has_unknown: self.effect_inputs.edges.get(&id).is_none_or(|targets| targets.is_empty()),
@@ -895,6 +902,7 @@ impl TypeChecker {
                     unknown_span: None,
                     virtual_spans: Default::default(),
                     virtual_calls: Default::default(),
+                    projection: None,
                     targets: targets.iter().copied().collect(),
                     spawned_only: Default::default(),
                     has_unknown: false,

@@ -1305,7 +1305,25 @@ impl TypeChecker {
         for target in &mut targets {
             *target = self.effect_index.local_target(*target);
         }
+        let capture = self
+            .effect_queries
+            .as_ref()
+            .is_some_and(|(queries, _)| queries.analysis.borrow().is_some());
+        let checked_dispatch = capture.then(|| {
+            virtual_call
+                .and_then(|_| self.wait_dispatch_kind(expr, false))
+                .filter(|kind| !matches!(kind, crate::semantic::call_graph::DispatchKind::Static))
+        });
         let sites = self.resolved_calls.entry(caller).or_default();
+        if let Some(dispatch) = checked_dispatch {
+            sites.classify_call(
+                &targets,
+                dispatch,
+                expr.id(),
+                expr.span(),
+                expr.spawn_keyword().is_some(),
+            );
+        }
         if targets.is_empty()
             && virtual_call.is_none()
             && !matches!(

@@ -1165,6 +1165,12 @@ impl TypeChecker {
                     .remove(&crate::semantic::call_graph::UnsupportedInitialization::IndirectCall);
                 sites.has_unknown =
                     sites.unknown_span.is_some() || !sites.unsupported_initialization.is_empty();
+                if let Some(projection) = &mut sites.projection {
+                    projection.boundary_unknown_only &= sites.unknown_span.is_none()
+                        && sites.unsupported_initialization.iter().all(|reason| {
+                            *reason == crate::semantic::call_graph::UnsupportedInitialization::UnresolvedVirtualCall
+                        });
+                }
             }
             refined.merge(id, sites);
         }

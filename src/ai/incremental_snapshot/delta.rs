@@ -87,6 +87,26 @@ impl VerificationSnapshotState {
                 queue.push_back(id.clone());
             }
         }
+        // Provider summaries can remain open while a new consumer changes
+        // the current program's bound. These descriptive changes must also
+        // replace cached caller records even if their ABI bits are unchanged.
+        let current = frontend.db.effects.current_contract_effects();
+        for (key, projected) in current.iter() {
+            let Some(id) = self.keys.get(key) else {
+                continue;
+            };
+            let Some(record) = self.records.get(id) else {
+                continue;
+            };
+            let Some(&original) = record.semantic.judged.get(id) else {
+                continue;
+            };
+            let next = crate::compiler_db::effects::projection::refine(original, projected);
+            if record.semantic.descriptive_judged(id) != Some(&next) && affected.insert(id.clone())
+            {
+                queue.push_back(id.clone());
+            }
+        }
         // Cache projections have a retained SCC solution. Its delta publishes
         // only changed summaries, so unchanged body results do not walk callers.
         // Verification keeps its complete dependency projection behavior.
@@ -470,6 +490,7 @@ impl VerificationSnapshotState {
             // Its closed summary reads its callees' summaries: the current
             // check supplied the fresh one for this caller too.
             cached.semantic.judged.clear();
+            cached.semantic.current_judged.clear();
             let body = function
                 .body_id
                 .expect("functions without a body were skipped above");

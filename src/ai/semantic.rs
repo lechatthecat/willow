@@ -46,6 +46,10 @@ pub struct SemanticFacts {
     /// bits and certainties `effects` and `verify-edit` display.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub judged: BTreeMap<String, crate::semantic::param_effects::Judged>,
+    /// Descriptive refinement against complete current-revision producers.
+    /// Provider contracts and edit safety continue to use their own proofs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub current_judged: BTreeMap<String, crate::semantic::param_effects::Judged>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effect_calls: BTreeMap<String, Vec<EffectCall>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -56,6 +60,14 @@ pub struct SemanticFacts {
     pub unresolved_calls: BTreeMap<String, Vec<UnresolvedCall>>,
     #[serde(default, skip_serializing_if = "graph::Instances::is_empty")]
     pub instances: graph::Instances,
+}
+impl SemanticFacts {
+    pub(crate) fn descriptive_judged(
+        &self,
+        id: &str,
+    ) -> Option<&crate::semantic::param_effects::Judged> {
+        self.current_judged.get(id).or_else(|| self.judged.get(id))
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2050,7 +2062,7 @@ impl QuerySession {
         evidence.extend(child_suspension_sites);
         evidence.extend(builtin_sites);
         deduplicate_evidence(&mut evidence);
-        let judged = self.snapshot.semantic.judged.get(&f.id).copied();
+        let judged = self.snapshot.semantic.descriptive_judged(&f.id).copied();
         if judged.is_some() {
             evidence.retain(|item| item.describes(absent));
         }

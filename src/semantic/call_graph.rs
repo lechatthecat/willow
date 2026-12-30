@@ -329,7 +329,7 @@ pub(crate) fn resolve_dispatch_targets(
 /// Kept separate from panic/effect unknowns: runtime callback effects already
 /// have their own summaries, but their Willow callback reads are not bounded here.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum UnsupportedInitialization {
     IndirectCall,
@@ -352,6 +352,45 @@ impl UnsupportedInitialization {
     }
 }
 
+/// Checked dispatch obligation before local expansion, shared by final consumers.
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum DispatchKind {
+    Class {
+        receiver: TypeId,
+        method: String,
+        open: bool,
+    },
+    Interface {
+        method: FunctionId,
+        key: Option<String>,
+    },
+    Static,
+}
+
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct CheckedDispatch {
+    pub kind: DispatchKind,
+    pub spawned: bool,
+}
+
+/// Optional current-revision provenance. Ordinary contract checks retain no
+/// additional target sets when analysis capture is disabled.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CallProjection {
+    #[serde(default, with = "crate::compiler_db::map_entries")]
+    pub dispatch: HashMap<CheckedDispatch, crate::diagnostics::Span>,
+    pub direct_targets: BTreeSet<FunctionId>,
+    pub virtual_targets: BTreeSet<FunctionId>,
+    #[serde(default)]
+    pub virtual_expressions: BTreeSet<crate::parser::ast::ExprId>,
+    pub direct_spawned_only: BTreeSet<FunctionId>,
+    pub boundary_unknown_only: bool,
+}
+
 /// What one body can reach.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallSites {
@@ -363,6 +402,8 @@ pub struct CallSites {
     pub spawned_only: BTreeSet<FunctionId>,
     /// Receiver type and method before unit-local virtual expansion.
     pub virtual_calls: BTreeSet<FunctionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<Box<CallProjection>>,
     /// Source evidence keyed by the receiver/method dispatch obligation.
     #[serde(default, with = "crate::compiler_db::map_entries")]
     pub virtual_spans: HashMap<FunctionId, crate::diagnostics::Span>,
@@ -381,7 +422,59 @@ pub struct CallSites {
     pub has_unknown: bool,
 }
 
+impl CallProjection {
+    fn record_direct(&mut self, target: FunctionId, spawned: bool) {
+        let new = self.direct_targets.insert(target);
+        if !spawned {
+            self.direct_spawned_only.remove(&target);
+        } else if new {
+            self.direct_spawned_only.insert(target);
+        }
+    }
+}
+
 impl CallSites {
+    /// Establish provenance before aggregating a typed source call. Existing
+    /// unclassified edges are conservative direct contributions.
+    pub(crate) fn classify_call(
+        &mut self,
+        targets: &[FunctionId],
+        dispatch: Option<DispatchKind>,
+        expression: crate::parser::ast::ExprId,
+        span: crate::diagnostics::Span,
+        spawned: bool,
+    ) {
+        let had_unknown = self.has_unknown;
+        let projection = self.classify_existing();
+        if targets.is_empty() {
+            projection.boundary_unknown_only =
+                dispatch.is_some() && (!had_unknown || projection.boundary_unknown_only);
+        }
+        if let Some(kind) = dispatch {
+            projection.virtual_expressions.insert(expression);
+            projection.virtual_targets.extend(targets.iter().copied());
+            projection
+                .dispatch
+                .entry(CheckedDispatch { kind, spawned })
+                .and_modify(|old| *old = (*old).min(span))
+                .or_insert(span);
+        } else {
+            for &target in targets {
+                projection.record_direct(target, spawned);
+            }
+        }
+    }
+
+    fn classify_existing(&mut self) -> &mut CallProjection {
+        self.projection.get_or_insert_with(|| {
+            Box::new(CallProjection {
+                direct_targets: self.targets.clone(),
+                direct_spawned_only: self.spawned_only.clone(),
+                ..Default::default()
+            })
+        })
+    }
+
     /// Record one call without losing a direct edge when another occurrence
     /// starts the same callable as a separate task.
     pub fn record_target(&mut self, target: FunctionId, spawned: bool) {
@@ -396,6 +489,39 @@ impl CallSites {
     /// Union body observations. A target inserted without execution metadata
     /// is an ordinary call, including targets restored from older artifacts.
     pub fn merge(&mut self, sites: Self) {
+        if self.projection.is_some() || sites.projection.is_some() {
+            let had_unknown = self.has_unknown;
+            let projection = self.classify_existing();
+            projection.boundary_unknown_only = (had_unknown || sites.has_unknown)
+                && (!had_unknown || projection.boundary_unknown_only)
+                && (!sites.has_unknown
+                    || sites
+                        .projection
+                        .as_ref()
+                        .is_some_and(|p| p.boundary_unknown_only));
+            let (direct, spawned) = sites
+                .projection
+                .as_ref()
+                .map_or((&sites.targets, &sites.spawned_only), |p| {
+                    (&p.direct_targets, &p.direct_spawned_only)
+                });
+            for &target in direct {
+                projection.record_direct(target, spawned.contains(&target));
+            }
+            if let Some(incoming) = sites.projection {
+                projection.virtual_targets.extend(incoming.virtual_targets);
+                projection
+                    .virtual_expressions
+                    .extend(incoming.virtual_expressions);
+                for (dispatch, span) in incoming.dispatch {
+                    projection
+                        .dispatch
+                        .entry(dispatch)
+                        .and_modify(|old| *old = (*old).min(span))
+                        .or_insert(span);
+                }
+            }
+        }
         for (target, span) in sites.call_spans {
             if !sites.spawned_only.contains(&target) || self.spawned_only.contains(&target) {
                 self.call_spans.insert(target, span);
@@ -1021,6 +1147,7 @@ mod tests {
                 unknown_span: None,
                 virtual_spans: Default::default(),
                 virtual_calls: Default::default(),
+                projection: None,
                 targets: [FunctionId::free("first")].into_iter().collect(),
                 spawned_only: Default::default(),
                 has_unknown: false,
@@ -1035,6 +1162,7 @@ mod tests {
                 unknown_span: None,
                 virtual_spans: Default::default(),
                 virtual_calls: Default::default(),
+                projection: None,
                 targets: [FunctionId::free("second")].into_iter().collect(),
                 spawned_only: Default::default(),
                 has_unknown: true,
@@ -1233,3 +1361,7 @@ mod tests {
         assert!(has_unknown(source, "caller"));
     }
 }
+
+#[cfg(test)]
+#[path = "call_graph/projection_tests.rs"]
+mod projection_tests;

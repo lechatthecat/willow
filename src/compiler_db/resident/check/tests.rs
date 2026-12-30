@@ -5568,3 +5568,6 @@ fn relative_io_contract_call_target_edit_results() {
 mod foreign_dispatch;
 #[path = "tests/wait_dispatch.rs"]
 mod wait_dispatch;
+
+#[path = "tests/current_projection.rs"]
+mod current_projection;

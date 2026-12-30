@@ -439,6 +439,9 @@ pub(crate) fn capture(
                             initializer_calls.targets.insert(*target);
                         } else {
                             initializer_calls.has_unknown = true;
+                            if let Some(projection) = &mut initializer_calls.projection {
+                                projection.boundary_unknown_only = false;
+                            }
                         }
                     }
                     if let Some(Some(target)) = calls.get(&e.id()) {
@@ -1134,6 +1137,18 @@ fn snapshot_with_boundary(
             indirect: &indirect_sites,
         },
     )?;
+    let current_contracts = frontend.db.effects.current_contract_effects();
+    for (&target, function) in &nodes {
+        if let (Some(original), Some(projected)) = (
+            semantic.judged.get(&function.id),
+            current_contracts.get(&target),
+        ) {
+            semantic.current_judged.insert(
+                function.id.clone(),
+                crate::compiler_db::effects::projection::refine(*original, projected),
+            );
+        }
+    }
     attach_dispatch_targets(&mut semantic, &dispatch_sites);
     let spawn_sites: HashMap<_, _> = captured
         .values()

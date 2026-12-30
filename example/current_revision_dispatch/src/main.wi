@@ -1,0 +1,19 @@
+import reader;
+
+class Count implements reader::Reader<i64> {
+    pub fn read(self) -> i64 {
+        let mut values = [1, 2];
+        return values.freeze().len();
+    }
+}
+
+class Paused implements reader::Reader<bool> {
+    pub fn read(self) -> i64 {
+        yield();
+        return 99;
+    }
+}
+
+fn main() {
+    println(reader::measure(new Count()));
+}

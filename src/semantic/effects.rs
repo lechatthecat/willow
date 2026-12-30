@@ -367,37 +367,27 @@ impl<W: Clone + Ord> EffectProblem<W> {
     /// With a fixed number of bits this costs O((V + E) log V) time and O(V + E)
     /// space, rather than repeatedly scanning callers after decreasing witnesses.
     pub(crate) fn solve_reachable(self, graph: &CallGraph) -> EffectFacts<W> {
-        let mut universe = self.bodies.clone();
-        universe.extend(self.seeds.keys().copied());
-        universe.extend(graph.ids().copied());
-        let nodes: Vec<_> = universe.into_iter().collect();
+        Self::solve_equations_reachable(self.equations(graph))
+    }
+
+    pub(crate) fn solve_equations_reachable(
+        equations: BTreeMap<FunctionId, EffectEquation<W>>,
+    ) -> EffectFacts<W> {
+        let nodes: Vec<_> = equations.keys().copied().collect();
         let index: HashMap<_, _> = nodes.iter().enumerate().map(|(i, id)| (*id, i)).collect();
-        let mut summaries = vec![EffectSummary::default(); nodes.len()];
+        let mut summaries: Vec<_> = equations.values().map(|e| e.seed.clone()).collect();
         let mut callers = vec![Vec::new(); nodes.len()];
-        for (i, id) in nodes.iter().enumerate() {
-            if let Some(seed) = self.seeds.get(id) {
-                summaries[i] = seed.clone();
-            }
-            let Some(sites) = graph.get(id) else {
-                if self.bodies.contains(id) {
-                    summaries[i].add(self.missing_body, None);
-                }
-                continue;
-            };
-            if sites.has_unknown {
-                summaries[i].add(self.unknown_callee, None);
-            }
-            for target in &sites.targets {
-                let mask = self
-                    .transmit
-                    .get(target)
-                    .copied()
-                    .unwrap_or(self.default_transmit)
-                    .intersection(sites.transmission_mask(target));
+        for (i, equation) in equations.values().enumerate() {
+            for (target, mask) in &equation.edges {
                 if let Some(&callee) = index.get(target) {
-                    callers[callee].push((i, mask));
+                    callers[callee].push((i, *mask));
                 } else {
-                    summaries[i].add(self.external_callee.intersection(mask), None);
+                    summaries[i].add(
+                        RuntimeEffects::ALL
+                            .union(RuntimeEffects::MAY_CHECKED_PANIC)
+                            .intersection(*mask),
+                        None,
+                    );
                 }
             }
         }
@@ -457,25 +447,12 @@ impl<W: Clone + Ord> EffectProblem<W> {
         }
     }
 
-    pub(crate) fn solve_incremental(
-        self,
-        graph: &CallGraph,
-        previous: Option<&EffectSolution<W>>,
-    ) -> EffectSolution<W> {
-        self.solve_incremental_by(graph, previous, |a, b| a == b)
-    }
-
-    pub(crate) fn solve_incremental_by(
-        self,
-        graph: &CallGraph,
-        previous: Option<&EffectSolution<W>>,
-        same_seed: impl Fn(&EffectSummary<W>, &EffectSummary<W>) -> bool,
-    ) -> EffectSolution<W> {
+    pub(crate) fn equations(&self, graph: &CallGraph) -> BTreeMap<FunctionId, EffectEquation<W>> {
         let mut universe = self.bodies.clone();
         universe.extend(graph.ids().cloned());
         universe.extend(self.seeds.keys().cloned());
         let known: HashSet<_> = universe.iter().copied().collect();
-        let equations: BTreeMap<_, _> = universe
+        universe
             .iter()
             .map(|&id| {
                 let mut seed = self.seeds.get(&id).cloned().unwrap_or_default();
@@ -502,7 +479,24 @@ impl<W: Clone + Ord> EffectProblem<W> {
                 }
                 (id, EffectEquation { seed, edges })
             })
-            .collect();
+            .collect()
+    }
+
+    pub(crate) fn solve_incremental(
+        self,
+        graph: &CallGraph,
+        previous: Option<&EffectSolution<W>>,
+    ) -> EffectSolution<W> {
+        self.solve_incremental_by(graph, previous, |a, b| a == b)
+    }
+
+    pub(crate) fn solve_incremental_by(
+        self,
+        graph: &CallGraph,
+        previous: Option<&EffectSolution<W>>,
+        same_seed: impl Fn(&EffectSummary<W>, &EffectSummary<W>) -> bool,
+    ) -> EffectSolution<W> {
+        let equations = self.equations(graph);
         // This compatibility adapter still receives a complete problem. The
         // retained solver below accepts explicit equation deltas; producers can
         // bypass this inventory comparison when they already know dirty owners.
@@ -1754,6 +1748,7 @@ mod tests {
                 unknown_span: None,
                 virtual_spans: Default::default(),
                 virtual_calls: Default::default(),
+                projection: None,
                 targets: targets.iter().map(|name| id(name)).collect(),
                 spawned_only: Default::default(),
                 has_unknown: false,
@@ -1771,6 +1766,7 @@ mod tests {
                 unknown_span: None,
                 virtual_spans: Default::default(),
                 virtual_calls: Default::default(),
+                projection: None,
                 targets: BTreeSet::new(),
                 spawned_only: Default::default(),
                 has_unknown: true,

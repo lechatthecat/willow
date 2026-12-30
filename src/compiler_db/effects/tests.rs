@@ -587,6 +587,7 @@ fn lock_acquisition_seeds_suspend_and_preserves_its_witness() {
                     unknown_span: None,
                     virtual_spans: Default::default(),
                     virtual_calls: Default::default(),
+                    projection: None,
                     targets: [acquire].into(),
                     spawned_only: Default::default(),
                     has_unknown: false,

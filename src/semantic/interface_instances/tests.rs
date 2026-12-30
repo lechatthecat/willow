@@ -75,3 +75,36 @@ fn interface_selection_index_matches_linear_queries_with_output_bounded_work() {
         }
     }
 }
+
+#[test]
+fn mixed_membership_producers_preserve_wildcards_in_every_order() {
+    for reverse in [false, true] {
+        for incomplete in [false, true] {
+            let mut selections = [
+                Selection {
+                    keys: ["i64".into()].into(),
+                    complete: true,
+                },
+                Selection {
+                    keys: ["bool".into()].into(),
+                    complete: !incomplete,
+                },
+            ];
+            if reverse {
+                selections.reverse();
+            }
+            let mut members = HashMap::new();
+            for selection in &selections {
+                selection.record(&mut members, 1);
+            }
+            assert_eq!(
+                members[&1],
+                if incomplete {
+                    None
+                } else {
+                    Some(["i64".into(), "bool".into()].into())
+                }
+            );
+        }
+    }
+}
