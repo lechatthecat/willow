@@ -54,6 +54,7 @@ pub(crate) mod precheck;
 pub(crate) mod precheck_journal;
 mod signature;
 mod verification;
+mod wait_dispatch;
 pub use check_lambda_match::LambdaCapture;
 #[cfg(test)]
 mod api_naming_tests;

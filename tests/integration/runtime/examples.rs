@@ -1834,6 +1834,12 @@ type ProjectExampleCase = (
 fn runnable_project_example_cases() -> &'static [ProjectExampleCase] {
     &[
         (
+            &["example/recursive_dispatch"],
+            "example/recursive_dispatch",
+            "example/recursive_dispatch/src/main.wi",
+            "4\n",
+        ),
+        (
             &["example/foreign_interface_effects"],
             "example/foreign_interface_effects",
             "example/foreign_interface_effects/src/main.wi",

@@ -8,12 +8,15 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+mod dispatch;
 
 pub(crate) struct WaitProgram {
     pub(crate) summaries: HashMap<FunctionId, Summary>,
     pub(crate) names: HashMap<FunctionId, String>,
     pub(crate) sites: Vec<LockSite>,
     open_owners: HashMap<FunctionId, u64>,
+    opaque_owners: HashSet<FunctionId>,
+    dispatch_unions: HashSet<FunctionId>,
 }
 
 /// The waiting path the arguments of one lock-held call select.
@@ -269,15 +272,21 @@ impl EffectQueries {
         relocate: impl FnMut(UnitId, FunctionId, Span, &mut Span),
     ) -> WaitJudgments {
         let program = self.completed_wait_program(relocate);
-        let mut evaluator = crate::semantic::wait_summary::Evaluator::new(&program.summaries);
+        let nonwaiting = crate::semantic::wait_summary::nonwaiting::Certificate::new(
+            &program.summaries,
+            &program.opaque_owners,
+        );
+        let mut evaluator = crate::semantic::wait_summary::Evaluator::new(&program.summaries)
+            .with_dispatch_unions(&program.dispatch_unions);
         let mut judgments = WaitJudgments::default();
         let mut site_counts = HashMap::new();
         for site in &program.sites {
             *site_counts.entry(site.span).or_insert(0usize) += 1;
         }
         for site in &program.sites {
-            let independent =
-                site.independently_safe && !program.open_owners.contains_key(&site.owner);
+            let independent = (site.independently_safe
+                && !program.open_owners.contains_key(&site.owner))
+                || nonwaiting.proves_safe(site.owner, site.node);
             let wait = (!independent)
                 .then(|| ArgumentWait::judge(&mut evaluator, site.owner, site.node, &program.names))
                 .flatten();
@@ -323,6 +332,7 @@ impl EffectQueries {
             "sites": program.sites.len(),
             "matching_pairs": self.indirect_lock.borrow().value_sites.values().map(HashSet::len).sum::<usize>(),
             "evaluation": evaluator.statistics(),
+            "nonwaiting": nonwaiting.statistics(),
         }}).to_string()
         });
         judgments
@@ -369,6 +379,10 @@ impl EffectQueries {
         let mut names = HashMap::new();
         let mut bounds = HashMap::new();
         let mut independent = HashMap::new();
+        let mut opaque_owners = HashSet::new();
+        let final_program = local.is_none();
+        let mut dispatch_controls = dispatch::Controls::new();
+        let mut unclassified = HashSet::new();
         while let Some((owner_unit, owner, bundle)) = pending.pop() {
             if !visited.insert((owner_unit, owner)) {
                 continue;
@@ -376,6 +390,18 @@ impl EffectQueries {
             let Some(source) = bundle.summaries.get(&owner) else {
                 continue;
             };
+            // Only captured bodies and checked declaration dispatches supply
+            // complete equations. An empty placeholder may be a provisional
+            // coarse proof; it cannot justify a new recursive absence proof.
+            let declaration = match source.controls.get(source.entry) {
+                Some(crate::semantic::wait_summary::Control::Dispatch { targets, .. }) => {
+                    !targets.is_empty() && source.is_declaration_dispatch(targets)
+                }
+                _ => false,
+            };
+            if !bundle.anchors.contains_key(&owner) && !declaration {
+                opaque_owners.insert(qualified(owner_unit, owner));
+            }
             for site in bundle.sites.get(&owner).into_iter().flatten() {
                 let mut site = site.clone();
                 // A retained call site may have been safe before a callee was
@@ -401,6 +427,29 @@ impl EffectQueries {
                 sites.push(site);
             }
             let mut summary = source.clone();
+            if final_program {
+                for (node, control) in summary.controls.iter_mut().enumerate() {
+                    if !matches!(
+                        control,
+                        crate::semantic::wait_summary::Control::Dispatch { .. }
+                    ) {
+                        continue;
+                    }
+                    if let Some(kind) = bundle
+                        .dispatch
+                        .get(&owner)
+                        .and_then(|controls| controls.get(&node))
+                    {
+                        dispatch_controls.insert(
+                            (qualified(owner_unit, owner), node),
+                            (owner_unit, kind.clone(), Arc::clone(&bundle.imports)),
+                        );
+                    } else {
+                        unclassified.insert(qualified(owner_unit, owner));
+                        *control = crate::semantic::wait_summary::Control::Wait;
+                    }
+                }
+            }
             if let Some(&(origin, anchor)) = bundle.anchors.get(&owner) {
                 for span in summary.locations.iter_mut().flatten() {
                     relocate(owner_unit, origin, anchor, span);
@@ -476,6 +525,17 @@ impl EffectQueries {
             names.insert(qualified(owner_unit, owner), name);
             summaries.insert(qualified(owner_unit, owner), summary);
         }
+        let (changed, dispatch_unions) = if final_program {
+            let (complete, mut changed, dispatch_unions) =
+                self.complete_wait_dispatch(&mut summaries, &mut names, &dispatch_controls);
+            if !complete {
+                opaque_owners.extend(summaries.keys().copied());
+            }
+            changed.extend(unclassified);
+            (changed, dispatch_unions)
+        } else {
+            (HashSet::new(), HashSet::new())
+        };
         // An empty or still-open candidate bucket cannot establish an
         // independent no-wait proof. Propagate that dependency once across the
         // assembled graph, including transitive imported helpers.
@@ -490,7 +550,20 @@ impl EffectQueries {
                 .into_iter()
                 .map(move |target| (owner, target))
         });
-        let open_owners = crate::semantic::indirect_lock::close_reach(seeds, edges);
+        let mut open_owners = crate::semantic::indirect_lock::close_reach(seeds, edges);
+        opaque_owners.extend(open_owners.keys().copied());
+        // A unit-local independent flag did not see consumer overrides. Only
+        // the completed controls or their certificate can discharge it now.
+        let changed = crate::semantic::indirect_lock::close_reach(
+            changed.into_iter().map(|owner| (owner, 1)).collect(),
+            summaries.iter().flat_map(|(&owner, summary)| {
+                summary
+                    .callable_dependencies()
+                    .into_iter()
+                    .map(move |target| (owner, target))
+            }),
+        );
+        open_owners.extend(changed);
         // Stable admission order keeps bounded specialization independent of
         // hash-map traversal and module inventory insertion order.
         sites.sort_by_key(|site| {
@@ -507,6 +580,8 @@ impl EffectQueries {
             names,
             sites,
             open_owners,
+            opaque_owners,
+            dispatch_unions,
         }
     }
 }

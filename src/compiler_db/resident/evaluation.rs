@@ -1385,6 +1385,7 @@ impl RetainedFrontend {
         // source obligations only memoize identical fallback inputs. Rebuild
         // judgments with one fresh evaluator, including sites that were safe
         // before this edit and therefore had no retained diagnostic.
+        candidate.require_wait_declarations()?;
         let judgments = candidate.finish_wait_judgments_relocated(|unit, owner, anchor, span| {
             if let Some(mut current) = self
                 .sources

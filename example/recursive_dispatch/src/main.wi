@@ -1,0 +1,17 @@
+import worker;
+
+class Counter extends worker::Counter {
+    pub override fn count(self, n: i64) -> i64 {
+        if n <= 0 {
+            return 0;
+        }
+        return worker::count(self, n - 1) + 1;
+    }
+}
+
+fn main() {
+    let gate = Mutex::new(0);
+    lock gate as value {
+        println(worker::count(new Counter(), 4));
+    }
+}

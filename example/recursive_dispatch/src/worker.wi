@@ -1,0 +1,9 @@
+pub open class Counter {
+    pub open fn count(self, n: i64) -> i64 {
+        return n;
+    }
+}
+
+pub fn count(counter: Counter, n: i64) -> i64 {
+    return counter.count(n);
+}

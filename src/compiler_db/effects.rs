@@ -429,6 +429,9 @@ pub(crate) struct EffectQueries {
     /// Parameterized contract summaries of each unit's callables that invoke
     /// their parameters, for the same session as `contract_facts`.
     pub(crate) contract_params: std::cell::RefCell<HashMap<UnitId, Arc<ParamContracts>>>,
+    pub(crate) wait_declarations: std::cell::RefCell<
+        HashMap<UnitId, Arc<crate::semantic::wait_summary::dispatch::Inventory>>,
+    >,
     pub(crate) static_initializers: super::static_init::StaticInitQueries,
     lock_globals:
         std::cell::RefCell<HashMap<UnitId, crate::semantic::type_checker::lock_order::Globals>>,
@@ -495,6 +498,7 @@ impl Default for EffectQueries {
             contract_facts: Default::default(),
             contract_reads: Default::default(),
             contract_params: Default::default(),
+            wait_declarations: Default::default(),
             param_evaluations: Default::default(),
             methods: Default::default(),
             static_initializers: Default::default(),

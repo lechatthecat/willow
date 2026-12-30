@@ -8,9 +8,12 @@ use crate::semantic::param_effects::Certainty;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) mod capture;
+pub(crate) mod dispatch;
+pub(crate) mod nonwaiting;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Bundle {
+    pub(crate) dispatch: dispatch::Controls,
     pub(crate) anchors: HashMap<FunctionId, (FunctionId, crate::diagnostics::Span)>,
     pub(crate) summaries: HashMap<FunctionId, Summary>,
     pub(crate) imports: std::sync::Arc<HashMap<String, String>>,
@@ -23,6 +26,12 @@ impl Bundle {
     pub(crate) fn export(&self, owner: FunctionId) -> Export {
         Export {
             bundle: std::sync::Arc::new(Self {
+                dispatch: self
+                    .dispatch
+                    .get(&owner)
+                    .map(|controls| (owner, controls.clone()))
+                    .into_iter()
+                    .collect(),
                 anchors: self
                     .anchors
                     .get(&owner)
@@ -725,6 +734,7 @@ struct AdviceKey {
 /// that inventory or any candidate-target generation changes.
 pub(crate) struct Evaluator<'a> {
     summaries: &'a HashMap<FunctionId, Summary>,
+    dispatch_unions: Option<&'a HashSet<FunctionId>>,
     cache: HashMap<Application, usize>,
     contexts: Vec<Context>,
     admitted: HashMap<FunctionId, HashSet<Vec<Scalar>>>,
@@ -770,6 +780,7 @@ impl<'a> Evaluator<'a> {
     pub(crate) fn new(summaries: &'a HashMap<FunctionId, Summary>) -> Self {
         Self {
             summaries,
+            dispatch_unions: None,
             cache: HashMap::new(),
             contexts: Vec::new(),
             admitted: HashMap::new(),
@@ -783,6 +794,11 @@ impl<'a> Evaluator<'a> {
             return_visits: 0,
             advice_trials: 0,
         }
+    }
+
+    pub(crate) fn with_dispatch_unions(mut self, owners: &'a HashSet<FunctionId>) -> Self {
+        self.dispatch_unions = Some(owners);
+        self
     }
 
     fn key(&mut self, owner: FunctionId, mut arguments: Vec<Scalar>) -> Application {
@@ -1154,7 +1170,10 @@ impl<'a> Evaluator<'a> {
                     let mut dependencies = Vec::new();
                     // A dispatched call can select each of its targets; an
                     // unnarrowed function value only bounds what it runs.
-                    let value_call = matches!(control, Control::Call { .. });
+                    let value_call = matches!(control, Control::Call { .. })
+                        || self
+                            .dispatch_unions
+                            .is_some_and(|owners| owners.contains(&owner));
                     match control {
                         Control::Safe | Control::Return(_) => {}
                         Control::Wait => {
@@ -1224,6 +1243,10 @@ impl<'a> Evaluator<'a> {
                                 continue;
                             }
                         }
+                    }
+                    if value_call {
+                        dependencies.sort_unstable();
+                        dependencies.dedup();
                     }
                     let union = value_call && dependencies.len() > 1;
                     work.push(Work::Finish(context, node, dependencies.clone(), union));
@@ -1426,6 +1449,7 @@ mod tests {
                 .map(|n| FunctionId::free_from_source_name(&format!("retained_owner_{n}")))
                 .collect();
             let mut bundle = Bundle {
+                dispatch: Default::default(),
                 anchors: HashMap::new(),
                 summaries: owners
                     .iter()

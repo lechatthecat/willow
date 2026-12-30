@@ -26,6 +26,7 @@ pub(crate) mod generic_inference;
 
 pub mod verification;
 
+pub(crate) mod dispatch_forest;
 pub(crate) mod function_flow;
 pub(crate) mod param_effects;
 pub(crate) mod permanent_wait;

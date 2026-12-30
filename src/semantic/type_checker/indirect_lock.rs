@@ -13,7 +13,7 @@ use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::parser::ast::{CallArg, Expr, Type};
 use crate::semantic::call_graph::CallGraph;
 use crate::semantic::effects::EffectFacts;
-use crate::semantic::ids::FunctionId;
+use crate::semantic::ids::{FunctionId, TypeId};
 use crate::semantic::indirect_lock::{
     FunctionValue, IndirectCall, ValueMasks, arity_bit, close_reach,
 };
@@ -21,6 +21,15 @@ use crate::semantic::indirect_lock::{
 use super::TypeChecker;
 use crate::semantic::wait_summary::{Control, Evaluator, Scalar, Summary, Term};
 type WaitAdviceDomains = HashMap<Span, Vec<Vec<(Scalar, String)>>>;
+
+#[derive(Default)]
+struct CapturedWaitSites {
+    sites: Vec<(FunctionId, Span, usize)>,
+    advice_domains: WaitAdviceDomains,
+    anchors: HashMap<FunctionId, (FunctionId, Span)>,
+    independently_safe: HashMap<Span, Vec<FunctionId>>,
+    dispatch: crate::semantic::wait_summary::dispatch::Controls,
+}
 
 type WaitBody<'a> = (
     FunctionId,
@@ -31,6 +40,29 @@ type WaitBody<'a> = (
     (FunctionId, Span),
     std::sync::Arc<crate::semantic::param_effects::ScalarWrites<'a>>,
 );
+
+fn annotate_wait_operations(
+    summary: &mut Summary,
+    constructors: &HashMap<Span, FunctionId>,
+    operations: &HashMap<Span, (String, bool)>,
+    dispatch: &mut HashMap<usize, crate::semantic::wait_summary::dispatch::Kind>,
+) {
+    for (node, location) in summary.locations.iter().enumerate() {
+        if matches!(summary.controls[node], Control::Dispatch { .. })
+            && location.is_some_and(|span| constructors.contains_key(&span))
+        {
+            dispatch.insert(node, crate::semantic::wait_summary::dispatch::Kind::Static);
+        }
+        if matches!(summary.controls[node], Control::Wait)
+            && let Some(operation) = location.and_then(|span| operations.get(&span))
+        {
+            summary.operations.insert(node, operation.0.clone());
+            if operation.1 {
+                summary.blocking_controls.insert(node);
+            }
+        }
+    }
+}
 
 /// Bridges have no Willow body, and a contract adds checks around the body.
 fn has_captured_wait_body(function: &crate::parser::ast::FunctionDecl) -> bool {
@@ -124,6 +156,7 @@ fn scalar_wait_bodies<'a>(program: &'a crate::parser::ast::Program) -> Vec<WaitB
 }
 
 struct WaitCaptureIndex<'a> {
+    super_methods: std::collections::HashSet<Span>,
     std_aliases: HashMap<String, String>,
     memberwise: HashMap<Span, std::sync::Arc<Vec<String>>>,
     capture_slots: HashMap<crate::parser::ast::ExprId, Vec<(&'a str, bool)>>,
@@ -203,6 +236,12 @@ impl<'a> WaitCaptureIndex<'a> {
             .map(|(alias, module)| (alias.clone(), module.module.clone()))
             .collect();
         Self {
+            super_methods: checker
+                .analysis_symbols
+                .super_calls
+                .iter()
+                .copied()
+                .collect(),
             std_aliases,
             memberwise,
             capture_slots,
@@ -272,14 +311,13 @@ impl TypeChecker {
         use crate::parser::ast::LambdaBody;
         use crate::parser::iter::{AstEvent, AstWalk};
         let mut summaries = HashMap::new();
-        let mut captured_bodies = 0usize;
-        let mut sites = Vec::new();
-        let mut independently_safe = HashMap::new();
-        let mut advice_domains = HashMap::new();
+        let mut captured_sites = CapturedWaitSites::default();
+        if retain {
+            self.capture_wait_declarations(program);
+        }
         let index = WaitCaptureIndex::new(self);
         let constructors: HashMap<_, _> = self.indirect_lock.super_calls.iter().copied().collect();
         let mut bodies = scalar_wait_bodies(program);
-        let mut anchors = HashMap::new();
         // Several lexical bodies can share one checked callable identity (for
         // example constructors). Capture each once, then union through a shared
         // dispatch summary instead of replacing an earlier body.
@@ -301,8 +339,7 @@ impl TypeChecker {
             } else {
                 owner
             };
-            anchors.insert(storage_owner, anchor);
-            captured_bodies += 1;
+            captured_sites.anchors.insert(storage_owner, anchor);
             let mut nested = AstWalk::new(root);
             while let Some(event) = nested.next() {
                 if let AstEvent::Lambda(lambda) = event {
@@ -383,6 +420,22 @@ impl TypeChecker {
                 if let Some(operation) = self.scalar_wait_operation(expression) {
                     operations.insert(expression.span(), operation);
                 }
+                if let Some(&(_, operation)) = captured.expression_effects.get(&expression.id())
+                    && matches!(
+                        captured.summary.controls[operation],
+                        Control::Dispatch { .. }
+                    )
+                    && let Some(kind) = self.wait_dispatch_kind(
+                        expression,
+                        index.super_methods.contains(&expression.span()),
+                    )
+                {
+                    captured_sites
+                        .dispatch
+                        .entry(storage_owner)
+                        .or_default()
+                        .insert(operation, kind);
+                }
                 if index.lock_spans.contains(&expression.span())
                     && matches!(
                         expression.kind,
@@ -394,7 +447,9 @@ impl TypeChecker {
                     && let Some(&(node, operation)) =
                         captured.expression_effects.get(&expression.id())
                 {
-                    sites.push((storage_owner, expression.span(), node));
+                    captured_sites
+                        .sites
+                        .push((storage_owner, expression.span(), node));
                     let targets = if let Control::Dispatch { targets, .. } =
                         &captured.summary.controls[operation]
                     {
@@ -409,7 +464,9 @@ impl TypeChecker {
                     if let Some(targets) = targets.filter(|targets| {
                         self.independent_lock_targets(expression.span(), targets, coarse)
                     }) {
-                        independently_safe.insert(expression.span(), targets);
+                        captured_sites
+                            .independently_safe
+                            .insert(expression.span(), targets);
                     }
                     let args = match &expression.kind {
                         ExprKind::Call { data } => &data.args,
@@ -427,54 +484,65 @@ impl TypeChecker {
                     } else {
                         Vec::new()
                     };
-                    advice_domains.insert(expression.span(), domains);
+                    captured_sites
+                        .advice_domains
+                        .insert(expression.span(), domains);
                 }
             }
-            for (node, location) in captured.summary.locations.iter().enumerate() {
-                if matches!(captured.summary.controls[node], Control::Wait)
-                    && let Some(operation) = location.and_then(|span| operations.get(&span))
-                {
-                    captured
-                        .summary
-                        .operations
-                        .insert(node, operation.0.clone());
-                    if operation.1 {
-                        captured.summary.blocking_controls.insert(node);
-                    }
-                }
-            }
+            annotate_wait_operations(
+                &mut captured.summary,
+                &constructors,
+                &operations,
+                captured_sites.dispatch.entry(storage_owner).or_default(),
+            );
             summaries.insert(storage_owner, captured.summary);
         }
+        self.finish_scalar_lock_capture(
+            program,
+            coarse,
+            summaries,
+            captured_sites,
+            alternatives,
+            retain,
+        );
+    }
+
+    fn finish_scalar_lock_capture(
+        &mut self,
+        program: &crate::parser::ast::Program,
+        coarse: &EffectFacts<EffectWitness>,
+        mut summaries: HashMap<FunctionId, Summary>,
+        mut captured_sites: CapturedWaitSites,
+        alternatives: HashMap<FunctionId, (usize, Vec<FunctionId>)>,
+        retain: bool,
+    ) {
         for (owner, (width, targets)) in alternatives {
             let mut summary = Summary::new(width);
             let arguments = (0..width)
                 .map(|slot| summary.terms.push(Term::Formal(slot)))
                 .collect();
             summary.entry = summary.control(Control::Dispatch { targets, arguments });
+            captured_sites.dispatch.entry(owner).or_default().insert(
+                summary.entry,
+                crate::semantic::wait_summary::dispatch::Kind::Static,
+            );
             summaries.insert(owner, summary);
         }
-        self.add_declaration_wait_unions(program, &mut summaries);
+        self.add_declaration_wait_unions(program, &mut summaries, &mut captured_sites.dispatch);
         self.add_uncaptured_wait_proofs(program, coarse, &mut summaries);
         crate::query_stats::query_cache(|| {
             serde_json::json!({"argument_wait_capture": {
-                "bodies": captured_bodies,
+                "bodies": captured_sites.anchors.len(),
                 "nodes": summaries.values().map(Summary::node_count).sum::<usize>(),
             }})
             .to_string()
         });
         // Keep captured summaries intact for cross-unit dependency tracking.
         // Final assembly invalidates independent proofs with open callees.
-        for &span in independently_safe.keys() {
+        for &span in captured_sites.independently_safe.keys() {
             self.judged_locks.insert(span, None);
         }
-        self.judge_scalar_lock_sites(
-            summaries,
-            sites,
-            advice_domains,
-            anchors,
-            independently_safe,
-            retain,
-        );
+        self.judge_scalar_lock_sites(summaries, captured_sites, retain);
     }
 
     fn independent_lock_targets(
@@ -558,11 +626,12 @@ impl TypeChecker {
         &self,
         program: &crate::parser::ast::Program,
         summaries: &mut HashMap<FunctionId, Summary>,
+        dispatch: &mut crate::semantic::wait_summary::dispatch::Controls,
     ) {
         // Declaration-built unions share one dispatch summary across all
         // call sites. This covers injected defaults and interface dispatch
         // without copying every implementation edge into every call.
-        let mut add_union = |owner, width| {
+        let mut add_union = |owner, width, kind| {
             if let Some(targets) = self
                 .effect_inputs
                 .edges
@@ -576,6 +645,10 @@ impl TypeChecker {
                 let mut targets: Vec<_> = targets.iter().copied().collect();
                 targets.sort_unstable();
                 summary.entry = summary.control(Control::Dispatch { targets, arguments });
+                dispatch
+                    .entry(owner)
+                    .or_default()
+                    .insert(summary.entry, kind);
                 summaries.insert(owner, summary);
             }
         };
@@ -592,6 +665,7 @@ impl TypeChecker {
                             &method.name,
                         ),
                         method.params.len(),
+                        crate::semantic::wait_summary::dispatch::Kind::Static,
                     );
                 }
             }
@@ -604,6 +678,10 @@ impl TypeChecker {
                         name,
                     ),
                     method.params.len(),
+                    crate::semantic::wait_summary::dispatch::Kind::Interface {
+                        method: FunctionId::method(TypeId::from_source_name(&interface.name), name),
+                        key: None,
+                    },
                 );
             }
         }
@@ -669,6 +747,16 @@ impl TypeChecker {
             index.indirect_targets.get(&(owner, expression.span())),
             &index.std_aliases,
         );
+        if index.super_methods.contains(&expression.span())
+            && let Control::Dispatch { targets, .. } = &mut operation
+        {
+            *targets = self
+                .analysis_calls
+                .get(&expression.id())
+                .and_then(|target| *target)
+                .map(|target| vec![self.effect_index.local_target(target)])
+                .unwrap_or_default();
+        }
         if let Control::Call { target, .. } = &mut operation
             && let Some((bit, key)) = index.open_targets.get(&(owner, expression.span()))
         {
@@ -902,12 +990,16 @@ impl TypeChecker {
     fn judge_scalar_lock_sites(
         &mut self,
         mut summaries: HashMap<FunctionId, Summary>,
-        mut sites: Vec<(FunctionId, Span, usize)>,
-        advice_domains: WaitAdviceDomains,
-        anchors: HashMap<FunctionId, (FunctionId, Span)>,
-        independently_safe: HashMap<Span, Vec<FunctionId>>,
+        captured: CapturedWaitSites,
         retain: bool,
     ) {
+        let CapturedWaitSites {
+            mut sites,
+            advice_domains,
+            anchors,
+            independently_safe,
+            dispatch,
+        } = captured;
         let mut display_owners: HashMap<_, _> = summaries
             .keys()
             .map(|&owner| (owner, owner.to_string()))
@@ -915,6 +1007,7 @@ impl TypeChecker {
         if let Some((queries, unit)) = &self.effect_queries {
             use std::sync::Arc;
             let bundle = Arc::new(crate::semantic::wait_summary::Bundle {
+                dispatch,
                 anchors,
                 summaries: summaries.clone(),
                 imports: self.effect_index.imports.clone(),
