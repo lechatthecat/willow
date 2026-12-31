@@ -1,4 +1,4 @@
-fn producer(out: &mut Channel<i64>) -> i64 {
+fn producer(out: Channel<i64>) -> i64 {
     let mut sent = 0;
     while true {
         out.send(1);
@@ -22,10 +22,10 @@ fn main() {
     let c1 = Channel<i64>::with_capacity(1);
     let c2 = Channel<i64>::with_capacity(1);
     let c3 = Channel<i64>::with_capacity(1);
-    let p0 = spawn (|| { let mut output=c0; producer(&mut output) })();
-    let p1 = spawn (|| { let mut output=c1; producer(&mut output) })();
-    let p2 = spawn (|| { let mut output=c2; producer(&mut output) })();
-    let p3 = spawn (|| { let mut output=c3; producer(&mut output) })();
+    let p0 = spawn producer(c0);
+    let p1 = spawn producer(c1);
+    let p2 = spawn producer(c2);
+    let p3 = spawn producer(c3);
 
     println("START");
     let mut received = 0;

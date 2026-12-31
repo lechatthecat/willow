@@ -1,4 +1,4 @@
-fn idle_worker(gate: &mut Channel<i64>) {
+fn idle_worker(gate: Channel<i64>) {
     gate.recv();
 }
 
@@ -21,7 +21,7 @@ fn main() {
     println("SPAWN_START");
     let mut i = 0;
     while i < count {
-        spawn (|| { let mut channel0=gate; idle_worker(&mut channel0); })();
+        spawn idle_worker(gate);
         i = i + 1;
     }
     println("SPAWN_DONE");

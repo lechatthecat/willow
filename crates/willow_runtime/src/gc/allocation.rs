@@ -183,7 +183,21 @@ pub(super) fn minor_allocation_due(state: &GcState) -> bool {
         state.memory_limit_bytes.is_some()
             || state.young_allocation_clock >= state.minor_retry_bytes
     } else {
-        state.young_allocated_bytes >= state.nursery_threshold_bytes
+        state.young_allocated_bytes
+            >= state.nursery_threshold_bytes - nursery_tail_allowance(state.nursery_threshold_bytes)
+    }
+}
+
+/// Nursery budget too small to justify another chunk. A full chunk retires with
+/// an unusable tail shorter than one object, so its bytes stay just below a
+/// budget of a whole number of chunks. Without this allowance the smallest
+/// nursery (one chunk) always grew to two, doubling the survivors of a stop.
+/// Budgets below one chunk are exact.
+fn nursery_tail_allowance(threshold: usize) -> usize {
+    if threshold < GC_TLAB_CHUNK_SIZE {
+        0
+    } else {
+        runtime_tlab::RUNTIME_TLAB_MAX_OBJECT_SIZE
     }
 }
 

@@ -4,7 +4,7 @@ class Payload {
     pub value: i64;
 }
 
-fn allocating_worker(rounds: i64, done: &mut Channel<i64>) {
+fn allocating_worker(rounds: i64, done: Channel<i64>) {
     let values: Array<Payload> = [];
     let mut i = 0;
     while i < rounds {
@@ -41,7 +41,7 @@ fn main() {
     let allocated_before = gc_total_allocated_bytes();
     let mut i = 0;
     while i < count {
-        spawn (|| { let mut channel1=done; allocating_worker(rounds, &mut channel1); })();
+        spawn allocating_worker(rounds, done);
         i = i + 1;
     }
     let mut kept = 0;
