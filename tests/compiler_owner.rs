@@ -1116,6 +1116,33 @@ fn owner_stop_scopes_current_project_and_all_within_private_home() {
     run(&home, &["daemon", "stop", "--all"]);
 }
 
+fn observe_publication_outcome(mut produce: impl FnMut(usize) -> Output, expected: &str) -> Output {
+    // Publication is optional and has a short exchange deadline. Probe fresh
+    // revisions without sleeps, but still require the requested outcome within
+    // the same bounded number of attempts for acceptance and refusal checks.
+    let mut last = String::new();
+    for attempt in 0..5 {
+        let output = produce(attempt);
+        let log = stderr(&output);
+        assert!(output.status.success(), "{log}");
+        let skipped = log
+            .matches("willow-query-cache publication skipped:")
+            .count();
+        let published = log.matches("willow-query-cache {\"publication\":").count();
+        assert_eq!(
+            skipped + published,
+            1,
+            "publication outcome missing or repeated: {log}"
+        );
+        if log.contains(expected) {
+            return output;
+        }
+        assert_eq!(skipped, 1, "unexpected publication outcome: {log}");
+        last = log;
+    }
+    panic!("publication outcome {expected:?} not observed after bounded probes: {last}");
+}
+
 #[test]
 fn owner_receives_build_and_run_before_either_consumer() {
     let project = Project::new();
@@ -1134,30 +1161,21 @@ fn owner_receives_build_and_run_before_either_consumer() {
     project.check("main.wi");
     let owner = project.endpoint();
     for (producer, expr) in [("build", "x + 1"), ("run", "x / 2")] {
-        // Publication is optional and bounded by a short exchange deadline,
-        // which a loaded runner can miss. Every attempt must report its
-        // outcome; at least one of a bounded number of fresh revisions must
-        // reach the owner.
-        let mut log = String::new();
-        for attempt in 0..5 {
-            write(&format!("{expr} + {attempt} - {attempt}"));
-            let result = compile(producer);
-            if producer == "run" {
-                assert_eq!(
-                    String::from_utf8(result.stdout.clone()).unwrap().trim(),
-                    "6"
-                );
-            }
-            log = stderr(&result);
-            let skipped = log.contains("willow-query-cache publication skipped:");
-            assert!(
-                skipped || log.contains("{\"publication\":"),
-                "publication outcome missing: {log}"
-            );
-            if !skipped {
-                break;
-            }
-        }
+        let result = observe_publication_outcome(
+            |attempt| {
+                write(&format!("{expr} + {attempt} - {attempt}"));
+                let result = compile(producer);
+                if producer == "run" {
+                    assert_eq!(
+                        String::from_utf8(result.stdout.clone()).unwrap().trim(),
+                        "6"
+                    );
+                }
+                result
+            },
+            "\"accepted\":true",
+        );
+        let log = stderr(&result);
         assert!(
             log.contains("\"accepted\":true") && log.contains("\"records_sent\":1"),
             "{log}"
@@ -6097,7 +6115,7 @@ fn owner_publication_declines_streaming_artifacts_without_affecting_compilation(
     for producer in ["build", "run"] {
         let project = Project::new();
         let main = project.0.join("main.wi");
-        let source = |n| {
+        let source = |n: &str| {
             format!(
                 "fn leaf()->i64{{{}return {n};}}fn main(){{println(leaf());}}",
                 (0..512)
@@ -6105,16 +6123,25 @@ fn owner_publication_declines_streaming_artifacts_without_affecting_compilation(
                     .collect::<String>()
             )
         };
-        fs::write(&main, source(1)).unwrap();
+        fs::write(&main, source("1")).unwrap();
         project.check("main.wi");
         let endpoint = project.endpoint();
-        fs::write(&main, source(42)).unwrap();
         let invoke = || {
             let mut cmd = project.command();
             cmd.args([producer, "main.wi"]);
             cmd
         };
-        let out = invoke().output().unwrap();
+        let out = observe_publication_outcome(
+            |attempt| {
+                fs::write(&main, source(&format!("42 + {attempt} - {attempt}"))).unwrap();
+                let out = invoke().output().unwrap();
+                if producer == "run" {
+                    assert_eq!(out.stdout, b"42\n");
+                }
+                out
+            },
+            "artifact requires streaming decode",
+        );
         assert!(out.status.success(), "{}", stderr(&out));
         assert!(
             stderr(&out).contains("artifact requires streaming decode"),
