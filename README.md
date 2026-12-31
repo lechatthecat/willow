@@ -14,18 +14,37 @@ be declared, and the build fails when an edit breaks them.
 
 Underneath, Willow is a statically typed, garbage-collected language with
 Go-style lightweight tasks, compiled to native code through
-[Cranelift](https://cranelift.dev/). It is experimental and not ready for
-production use.
+[Cranelift](https://cranelift.dev/). You write it much like Go or Java, and
+you don't need to know about effects to start. It is experimental and not
+ready for production use.
 
 ## Why Willow exists
 
 Code written by a coding agent often looks clean and passes its tests. Some
 bugs still reach production, because nobody asked the right question in
-review. For example: what if the payment succeeds, but the acknowledgement
-times out?
+review. In [one story](https://medium.com/@webdeveloper45/my-best-engineer-refused-to-use-ai-six-months-later-i-took-him-off-our-most-important-project-8076c20faf1f)
+([Japanese version](https://capsaicin.site/blog/2026-09-21/)), such a change
+could run the same operation twice. An engineer found it by asking: what if it
+succeeds, but the ack times out?
 
-In Willow you write down what must stay true, and the compiler looks for a
-case that breaks it:
+I have seen this at work too. A cache for request logs passed its tests and
+its review, then kept growing in production. Nobody had asked what happens
+when requests come in for paths that don't exist.
+
+I think people should make the judgment calls, but catching a bug shouldn't
+depend on who reviews the change that day. So I made Willow, a language for
+reviewing code that agents write. The compiler reports what a change affects
+and checks the rules you wrote down, which leaves people free to judge the
+change itself.
+
+A rule says what must never happen, not what the code does today. You write
+it only on the functions you want to protect, and an
+[effect rule](#effect-contracts) also covers everything they call. If an
+agent deletes or weakens a rule to make the build pass, `verify-edit` can
+report that too.
+
+Take a payment. The rule is that an order is never charged twice, and the
+compiler looks for a case that breaks it:
 
 ![A Willow function charge that checks order.paid before charging, with the contract "ensures order.charges <= 1". The compiler rejects it with error E2630 and the counterexample order = new Order(false, 1).](guide/images/double-charge.png)
 
