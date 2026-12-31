@@ -17,6 +17,27 @@ Go-style lightweight tasks, compiled to native code through
 [Cranelift](https://cranelift.dev/). It is experimental and not ready for
 production use.
 
+## Why Willow exists
+
+Code written by a coding agent often looks clean and passes its tests. Some
+bugs still reach production, because nobody asked the right question in
+review. For example: what if the payment succeeds, but the acknowledgement
+times out?
+
+In Willow you write down what must stay true, and the compiler looks for a
+case that breaks it:
+
+![A Willow function charge that checks order.paid before charging, with the contract "ensures order.charges <= 1". The compiler rejects it with error E2630 and the counterexample order = new Order(false, 1).](guide/images/double-charge.png)
+
+The function checks `paid` first, so it looks correct. The compiler still
+finds `new Order(false, 1)`: the customer was charged once, but our record
+says unpaid. Calling `charge` again would charge them twice. The code says
+nothing about timeouts, only that a double charge must not happen.
+
+Contracts like this are optional, and this kind is
+[proved with Z3](#prove-contracts-with-z3). The next example needs no
+annotations at all.
+
 ## One line in the diff, three functions changed
 
 ```willow
