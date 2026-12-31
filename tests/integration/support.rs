@@ -877,9 +877,6 @@ pub(super) fn compile_and_measure_text_bytes_with_overflow(
     release: bool,
     overflow_checks: Option<bool>,
 ) -> u64 {
-    use object::SectionKind;
-    use object::read::{Object, ObjectSection};
-
     let id = unique_test_id();
     let src_path = temp_path(format!("willow_text_test_{id}.wi"));
     let bin_path = temp_path(format!("willow_text_test_{id}"));
@@ -904,18 +901,26 @@ pub(super) fn compile_and_measure_text_bytes_with_overflow(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let bytes = fs::read(&obj_path)
+    let total = measure_object_text_bytes(&obj_path);
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&obj_path);
+    remove_output_artifacts(&bin_path);
+    total
+}
+
+fn measure_object_text_bytes(obj_path: &str) -> u64 {
+    use object::read::{Object, ObjectSection};
+
+    let bytes = fs::read(obj_path)
         .unwrap_or_else(|err| panic!("intermediate object {obj_path} unreadable: {err}"));
     let object = object::File::parse(&*bytes)
         .unwrap_or_else(|err| panic!("intermediate object {obj_path} unparseable: {err}"));
     let total = object
         .sections()
-        .filter(|section| section.kind() == SectionKind::Text)
+        .filter(|section| section.kind() == object::SectionKind::Text)
         .map(|section| section.size())
         .sum();
-    let _ = fs::remove_file(&src_path);
-    let _ = fs::remove_file(&obj_path);
-    remove_output_artifacts(&bin_path);
+    assert!(total > 0, "no generated text in {obj_path}");
     total
 }
 
@@ -1370,11 +1375,8 @@ impl TestProject {
         command.test_output().expect("failed to run binary")
     }
 
-    /// Size in bytes of the executable the last compile produced.
-    ///
-    /// Used by the dispatch-chain code-size test, which compares
-    /// two near-identical programs built by the same compiler: the interesting
-    /// quantity is the DIFFERENCE, so linker and runtime overhead cancel out.
+    /// Size of the linked executable, for diagnostics only. Linker segment
+    /// padding and signatures do not cancel when comparing code-size growth.
     /// Windows names the output with an `.exe` suffix, so both spellings are
     /// tried before giving up.
     pub(super) fn binary_size(&self) -> u64 {
@@ -1384,11 +1386,18 @@ impl TestProject {
             .unwrap_or_else(|e| panic!("no compiled binary at {:?}: {e}", self.bin_path))
             .len()
     }
+
+    /// Generated executable-section bytes from the last compile, which must
+    /// retain its intermediate object with `WILLOW_KEEP_OBJECT=1`.
+    pub(super) fn object_text_bytes(&self) -> u64 {
+        measure_object_text_bytes(&object_path(path_str(&self.bin_path)))
+    }
 }
 
 impl Drop for TestProject {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_file(object_path(path_str(&self.bin_path)));
         remove_output_artifacts(path_str(&self.bin_path));
     }
 }

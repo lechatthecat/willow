@@ -490,24 +490,24 @@ fn main() {
 /// test: 32 unrelated classes that merely SHARE the method name, against 256
 /// monomorphic call sites.
 ///
-/// Both programs are built by the same compiler and differ only by those 32
-/// class declarations, so their size difference is the cost the extra classes
-/// impose. Unfiltered, each call site emitted a 33-way `type_id` chain and the
-/// difference measured ~200 KB; filtered, each is a direct call and the
-/// difference is the 32 method bodies themselves, ~10 KB. The bound sits well
-/// clear of both, so it fails on a regression without tracking codegen noise.
+/// Each pair is built by the same compiler and differs only by those 32
+/// class declarations. Subtract their cost at one call site from their cost
+/// at 256 sites: unrelated method bodies have a fixed cost, but an unfiltered
+/// 33-way `type_id` chain used to add ~200 KB across the call sites. Bound that
+/// amplification without making assumptions about the method bodies' size.
 ///
 /// The 33-way chain this bound was written against lived in the AST emitter
 /// the lowered-IR cutover retired. The LIR walker emits a direct call for a class shape
 /// like this one, so the bound is slack today and stands as a plain code-size
 /// regression guard rather than as a test of the filter itself.
+/// Measure executable sections of the generated object: final executable
+/// sizes include linker page padding and signatures that need not cancel
+/// between the one-site and many-site programs, especially on Mach-O.
 #[test]
 fn dispatch_27_unrelated_same_named_classes_cost_little_code() {
     const CALL_SITES: usize = 256;
     const COLD_CLASSES: usize = 32;
-    /// Between the ~10 KB the 32 method bodies legitimately cost and the
-    /// ~200 KB an unfiltered chain costs.
-    // Allow native section alignment and a small fixed per-site metadata delta.
+    // Allow function alignment and a small fixed per-site code delta.
     const MAX_AMPLIFICATION_BYTES: u64 = 8 * 1024 + (CALL_SITES as u64 - 1) * 16;
 
     fn program(cold_classes: usize, calls: usize) -> String {
@@ -529,7 +529,7 @@ fn dispatch_27_unrelated_same_named_classes_cost_little_code() {
 
     fn build(label: &str, source: &str, calls: usize) -> u64 {
         let project = TestProject::new(label, &[("main.wi", source)]);
-        let compiled = project.compile_with_env("main.wi", &[]);
+        let compiled = project.compile_with_env("main.wi", &[("WILLOW_KEEP_OBJECT", "1")]);
         assert!(
             compiled.status.success(),
             "compile failed: {}",
@@ -541,10 +541,15 @@ fn dispatch_27_unrelated_same_named_classes_cost_little_code() {
             String::from_utf8_lossy(&run.stdout),
             format!("{}\n", calls * 2)
         );
-        project.binary_size()
+        let text_bytes = project.object_text_bytes();
+        eprintln!(
+            "{label}: text_bytes={text_bytes}, executable_bytes={}",
+            project.binary_size()
+        );
+        text_bytes
     }
 
-    // Class bodies and debug metadata have a cost even when no dispatch site
+    // Class bodies have a cost even when no dispatch site
     // refers to them. Subtract that cost at one call site, then measure whether
     // unrelated classes amplify the growth across the remaining call sites.
     let one_base = build("dispatch_size_one_base", &program(0, 1), 1);
@@ -554,6 +559,10 @@ fn dispatch_27_unrelated_same_named_classes_cost_little_code() {
         "dispatch_size_many",
         &program(COLD_CLASSES, CALL_SITES),
         CALL_SITES,
+    );
+    assert!(
+        baseline > one_base && with_cold > one_cold,
+        "additional call sites must increase measured generated code"
     );
     let overhead = with_cold.saturating_sub(baseline);
     let amplification = overhead.saturating_sub(one_cold.saturating_sub(one_base));

@@ -822,7 +822,9 @@ fn vtable_24_a_deep_hierarchy_costs_constant_code_per_call_site() {
 
     fn build(label: &str, source: &str) -> u64 {
         let project = TestProject::new(label, &[("main.wi", source)]);
-        let compiled = project.compile_with_env("main.wi", &PLAIN);
+        let mut env = PLAIN.to_vec();
+        env.push(("WILLOW_KEEP_OBJECT", "1"));
+        let compiled = project.compile_with_env("main.wi", &env);
         assert!(
             compiled.status.success(),
             "compile failed: {}",
@@ -832,7 +834,7 @@ fn vtable_24_a_deep_hierarchy_costs_constant_code_per_call_site() {
         assert!(run.status.success(), "binary failed");
         assert_eq!(String::from_utf8_lossy(&run.stdout), "512\n");
         // Count generated instructions, excluding debug and unwind metadata.
-        super::support::compile_and_measure_text_bytes(source, false)
+        project.object_text_bytes()
     }
 
     let baseline = build("vtable_size_base", &program(0));
