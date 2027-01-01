@@ -61,6 +61,7 @@ annotations at all.
 
 ## One line in the diff, three functions changed
 
+<!-- readme:score-source -->
 ```willow
 fn score(x: i64) -> i64 {
     x * x + 1
@@ -79,32 +80,47 @@ fn main() {
 
 A debug print goes into `score`:
 
+<!-- readme:score-edit -->
 ```diff
+--- a/main.wi
++++ b/main.wi
+@@ -1,3 +1,4 @@
  fn score(x: i64) -> i64 {
 +    println("score", x);
      x * x + 1
  }
 ```
 
-`willow verify-edit` compares the program before and after the edit:
+Try it from the repository root with Python 3, Git and `willow` on `PATH`
+(on Windows, use `python` in place of `python3`):
 
+<!-- readme:score-command -->
+```sh
+python3 example/verify_edit_demos/run.py score
+```
+
+The [runner](example/verify_edit_demos/run.py) copies the [source and patch](example/verify_edit_demos/score/)
+into a temporary Git repository, commits the baseline, applies the patch and
+runs the command below. It prints and returns the command's exit status;
+status 1 is expected here. Use `--willow target/debug/willow` for a local build.
+
+<!-- readme:score-output -->
 ```text
 $ willow verify-edit --base HEAD --entry main.wi --fail-on effect-growth
 Semantic verification: complete
-main.wi::function::main: exact
-  Effects added: may-allocate; removed: none
-main.wi::function::score: exact
-  Effects added: may-allocate, may-io; removed: none
-main.wi::function::total: exact
-  Effects added: may-allocate, may-io; removed: none
+score now may: write to the console (println) (target main.wi:2:5-12), allocate (target main.wi:2:13-20), block (target main.wi:2:5-12)
+  Result change: not checked
+  also reaches: main, total
+3 functions broke --fail-on effect-growth: main, score, total
+Not checked: static field initializer expressions
 Contract violations: 0; policy violations: 3
-$ echo $?
-1
+Details: --explain; structured report: --format json.
+Exit status: 1
 ```
 
-`score` now prints, so it does I/O and allocates. `total` calls it, so it
-does too. `main` already printed, so it only gains the allocation. The diff
-does not mention `total` or `main`.
+`score` now prints, so it does I/O, allocates and may block. `total` calls it,
+so it does too. `main` already printed, but now also reaches the new allocation.
+The diff does not mention `total` or `main`.
 
 Exit codes:
 
@@ -120,91 +136,71 @@ check itself and fix the edit before a person reads it.
 
 ## A larger program
 
-In a parallel chess search, the evaluation function runs on every node of
-every search task. A debug print goes into it:
+The [chess-search example](example/verify_edit_demos/chess/main.wi) searches a
+small, fixed tree of chess material positions in parallel. It uses material-only
+evaluation and omits legal-move generation; it is not a complete chess engine.
+A debug print goes into the leaf evaluator:
 
+<!-- readme:chess-edit -->
 ```diff
+--- a/main.wi
++++ b/main.wi
+@@ -13,6 +13,7 @@
      pub fn eval(self) -> i64 {
-         ...
+         let mut score = 0;
+         for i in 0..self.pieces.len() { score = score + piece_value(self.pieces[i]); }
 +        println("eval", score);
-         score * self.side
+         return score * self.side;
      }
+ }
 ```
 
-`willow verify-edit` compares the program before and after the edit:
+Run the second example from the repository root:
 
+<!-- readme:chess-command -->
+```sh
+python3 example/verify_edit_demos/run.py chess
+```
+
+The runner applies the [stored edit](example/verify_edit_demos/chess/edit.patch)
+and runs the same `verify-edit` command:
+
+<!-- readme:chess-output -->
 ```text
 $ willow verify-edit --base HEAD --entry main.wi --fail-on effect-growth
 Semantic verification: complete
-main.wi::method::Pos::eval: exact
-  Effects added: may-allocate, may-io; removed: none
-main.wi::function::negamax: exact
-  Effects added: may-io; removed: none
-main.wi::function::search_parallel: exact
-  Effects added: may-io; removed: none
-...
-Contract violations: 0; policy violations: 8
-$ echo $?
-1
+eval now may: write to the console (println) (target main.wi:16:9-16), allocate (target main.wi:16:17-23), block (target main.wi:16:9-16)
+  Result change: not checked
+  also reaches: main, negamax (recursive), search_branch, search_parallel
+5 functions broke --fail-on effect-growth: eval, main, negamax, search_branch, search_parallel
+Not checked: static field initializer expressions
+Contract violations: 0; policy violations: 5
+Details: --explain; structured report: --format json.
+Exit status: 1
 ```
 
-`eval` now does I/O and allocates, and so do its callers, including the
-spawned search tasks. The diff shows one function; eight changed.
+`eval` now does I/O, allocates and may block. The report follows this change
+through the recursive search and the spawned branches. The diff changes one
+function; the effect-growth policy flags five, including `main`, whose search
+call now does I/O.
 
 ## Effect contracts
 
-When a property must not change, declare it. The chess evaluation function
-must not wait, do I/O or allocate:
+When a property must not change, declare it. For example, add
+`@effects(no_block, no_io, no_alloc)` immediately above `Pos.eval` in the
+[chess source](example/verify_edit_demos/chess/main.wi). The baseline passes
+`willow check main.wi`; after the debug print, it fails with E2610 for all
+three contracts. The checks also cover callees: adding an allocation inside
+`piece_value` violates `eval`'s `no_alloc` contract.
 
-```willow
-@effects(no_block, no_io, no_alloc)
-fn piece_value(p: i64) -> i64 { ... }
-
-class Pos {
-    @effects(no_block, no_io, no_alloc)
-    pub fn eval(self) -> i64 {
-        ...
-        let mut v = piece_value(p);
-        ...
-        score * self.side
-    }
-}
-```
-
-With the contract, the same debug print doesn't compile:
-
-```text
-error[E2610]: effect contract `no_io` violated by `Pos::eval`
- --> main.wi:213:9
-    |
-191 |     @effects(no_block, no_io, no_alloc)
-    |     ------------------------ effect contract declared here
-...
-213 |         println("eval", score);
-    |         ^^^^^^^ root operation `$output::println`
-    |
-note: certainty: compiler-proven; call chain: Pos::eval -> $output::println
-```
-
-`no_alloc` and `no_block` fail too. The contract holds through calls: an
-allocation added two levels down, inside `piece_value`, is reported against
-`eval` as well, with the call that reaches it:
-
-```text
-error[E2610]: effect contract `no_alloc` violated by `Pos::eval`
- --> main.wi:19:37
-    |
- 19 |     if a == 6 { let t: Array<i64> = [20000]; return t[0]; }
-    |                                     ^ root operation `allocation`
-...
-191 |     @effects(no_block, no_io, no_alloc)
-    |     ---------------------------------- effect contract declared here
-...
-200 |             let mut v = piece_value(p);
-    |                         ----------- `Pos::eval` calls `piece_value`
-    |
-note: certainty: compiler-proven; call chain: Pos::eval -> piece_value -> allocation
-```
+Effect checking has precedents: [Koka](https://koka-lang.github.io/koka/doc/book.html#sec-effect-types)
+infers effects in function types; [Clang](https://clang.llvm.org/docs/FunctionEffectAnalysis.html)
+checks `nonblocking` and `nonallocating` constraints with `-Wfunction-effects`;
+[D's `@nogc`](https://dlang.org/spec/function.html#nogc-functions) prohibits GC-heap
+allocation, rather than all allocation; and [Nim](https://nim-lang.org/docs/manual.html#effect-system)
+tracks exceptions and user-defined effect tags. Willow's focus here is comparing
+effects before and after an edit and reporting the impact per function,
+including callers absent from the textual diff.
 
 Removing a contract is a one-line change, and
 `verify-edit --schema v4 --protected-base COMMIT` reports it as a lost
@@ -353,7 +349,7 @@ None of these need annotations.
 |---|---|
 | [E2604](guide/concurrency.md#e2604-a-lock-body-never-waits) | A `lock` body never waits, including in functions it calls directly, through function pointers or through interface methods. |
 | [E2605](guide/concurrency.md#e2605-nested-locks-follow-one-acyclic-order) | Locks that could be taken in opposite orders, or taken again while held. |
-| [E2402](guide/concurrency.md#e2402-async-calls-capture-only-shareable-or-exclusively-lent-values) | A non-`Sync` value can't be lent to a spawned task, including through a field of another object. |
+| [E2402](guide/concurrency.md#e2402-async-calls-capture-only-shareable-or-exclusively-lent-values) | A task can't share unprotected non-`Sync` state. Checked transfers and scoped loans are allowed. |
 | [E2408](guide/concurrency.md#concurrency-rules) | A value protected by a `Mutex` can't be stored outside its lock scope. |
 | E1706 | A local can't be lent mutably to a task while another task still borrows it. |
 | E1708 | A task holding a borrow must be joined in the block that lent it. |
@@ -404,6 +400,7 @@ source location.
 A spawned task can borrow a local variable. A `TaskScope` joins its tasks
 before the block ends, so the borrow can't outlive the variable:
 
+<!-- readme:task-borrow-source -->
 ```willow
 fn add_all(total: &mut i64, n: i64) {
     for i in 0..n { total = total + i; }
@@ -422,21 +419,48 @@ fn main() {
 
 Lend `a` to both tasks instead and the program doesn't compile:
 
+<!-- readme:task-borrow-error -->
 ```text
 error[E1706]: cannot pass `a` while it aliases a mutable reference
- --> main.wi:9:29
-  |
-8 |     scope.add(spawn add_all(&mut a, 1000));
-  |                             ------ task borrowing this place has not been joined
-9 |     scope.add(spawn add_all(&mut a, 2000));
-  |                             ^^^^^^ same place aliases an outstanding task borrow
-  |
+ --> main.wi:10:29
+   |
+ 9 |     scope.add(spawn add_all(&mut a, 1000));
+   |                             ------ task borrowing this place has not been joined
+10 |     scope.add(spawn add_all(&mut a, 2000));
+   |                             ^^^^^^ same place aliases an outstanding task borrow
+   |
 help: join the earlier task before borrowing this place again
+Error: aborting due to 1 error(s)
 ```
 
 Returning a borrowing task from the function that lent the value fails
 with E1708. See the
 [runnable example](example/async_scoped_borrow.wi).
+
+`&mut` grants write permission; it does **not** guarantee that an object has
+only one reference. For example, this synchronous call accepts two distinct
+local variables that refer to the same object:
+
+<!-- readme:object-alias-source -->
+```willow
+class Cell { pub value: i64; }
+fn update(a: &mut Cell, b: &mut Cell) {
+    a.value = 1;
+    b.value = b.value + 1;
+}
+fn main() {
+    let mut a = new Cell(0);
+    let mut b = a;
+    update(&mut a, &mut b);
+    println(a.value); // 2
+}
+```
+
+The task-borrow check above tracks borrowed local places and their joins;
+it is not a general proof of unique heap references. Separate
+[Send/Sync and object-loan checks](guide/concurrency.md#concurrency-rules)
+restrict sharing mutable objects across tasks. Use locks or atomics for shared
+mutation. See [reference permissions](guide/language.md#reference-arguments-and-storage-permissions).
 
 ## Prove contracts with Z3
 
@@ -633,21 +657,24 @@ See [installation and toolchain requirements](RELEASE_README.md).
 
 ## One frontend for the build and the tools
 
-In Rust and Go, the language server has its own analysis next to the compiler:
+Rust's rust-analyzer has a frontend separate from rustc. Go is different:
+[gopls uses `go/types`](https://github.com/golang/tools/blob/master/gopls/internal/cache/check.go), while the
+Go compiler uses `types2`. The two Go checkers
+[share much of their implementation](https://go.dev/src/cmd/compile/internal/types2/README):
+many `go/types` files are generated from `types2`. They use different syntax
+trees and APIs; gopls is not an independently implemented type system.
 
 ```mermaid
-%%{init: {'flowchart': {'subGraphTitleMargin': {'top': 4, 'bottom': 28}}}}%%
-flowchart TD
-    src[Source] --> cfe
-    src --> lfe
-    subgraph cfe["Compiler<br/>rustc / types2"]
-        ctc["Type checking<br/>and borrow checks"]
-    end
-    subgraph lfe["Language server<br/>rust-analyzer / gopls"]
-        ltc["Own parsing,<br/>name resolution<br/>and type inference"]
-    end
-    cfe --> cg[Code generation] --> bin[Native binary]
-    lfe --> ide[Editor or coding agent]
+flowchart LR
+    rs[Rust source] --> rustc[rustc frontend] --> rb[Native binary]
+    rs --> ra[rust-analyzer frontend] --> re[Editor]
+```
+
+```mermaid
+flowchart LR
+    gs[Go source] --> gc[Compiler: types2] --> gb[Native binary]
+    gs --> gt[gopls: go/types] --> ge[Editor]
+    gc -. shared checker implementation .-> gt
 ```
 
 In Willow, one frontend serves both the build and the semantic CLI:
@@ -746,8 +773,9 @@ own GC pauses with `gc_pause_count()`, `gc_pause_total_ns()` and
 Every guarantee falls in one of three groups.
 
 **Rejected at compile time.** Waiting inside a lock body, directly or
-through calls; lock orders that could cycle; lending non-`Sync` values to
-tasks; two tasks borrowing the same local mutably, or a borrowing task
+through calls; lock orders that could cycle; sharing unprotected non-`Sync`
+state between tasks outside checked transfers and scoped loans; two tasks
+borrowing the same local mutably, or a borrowing task
 outliving its block; letting a `Mutex`'s contents escape its lock; and, under
 `@verified` or `@effects`, a contract or effect the compiler can't prove.
 

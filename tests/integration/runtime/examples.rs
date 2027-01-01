@@ -50,6 +50,9 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ),
         ("example/verified_result_comparison.wi", "10\n"),
         ("example/verify_edit_body.wi", "295\n"),
+        ("example/verify_edit_demos/score/main.wi", "295\n"),
+        ("example/verify_edit_demos/chess/main.wi", "100\n"),
+        ("example/shared_default_bodies.wi", "42\n42\n42\n42\n"),
         (
             "example/verify_edit_io.wi",
             "verify-edit checks save without executing its file write\n",

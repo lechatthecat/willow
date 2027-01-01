@@ -1,0 +1,53 @@
+// A fixed tree of chess positions, not a legal-move generator or a chess engine.
+// Pieces: pawn=1, knight=2, bishop=3, rook=4, queen=5, king=6; Black is negative.
+fn piece_value(p: i64) -> i64 {
+    let a = if p < 0 { -p } else { p };
+    let v = match a { 1 => 100, 2 => 320, 3 => 330, 4 => 500, 5 => 900, _ => 0 };
+    return if p < 0 { -v } else { v };
+}
+
+class Pos {
+    pub pieces: FrozenArray<i64>;
+    pub side: i64;
+
+    pub fn eval(self) -> i64 {
+        let mut score = 0;
+        for i in 0..self.pieces.len() { score = score + piece_value(self.pieces[i]); }
+        return score * self.side;
+    }
+}
+
+// Each node has zero or two children. Node 0 is after 1.d4 d5 2.c4.
+// The two branches are 2...dxc4 and 2...e6, with two White replies each.
+fn negamax(positions: FrozenArray<Pos>, node: i64) -> i64 {
+    let first = node * 2 + 1;
+    if first >= positions.len() { return positions[node].eval(); }
+    let left = -negamax(positions, first);
+    let right = -negamax(positions, first + 1);
+    return if left > right { left } else { right };
+}
+
+fn search_branch(positions: FrozenArray<Pos>, node: i64) -> i64 {
+    return -negamax(positions, node);
+}
+
+fn search_parallel(positions: FrozenArray<Pos>) -> i64 {
+    let left = spawn search_branch(positions, 1);
+    let right = spawn search_branch(positions, 2);
+    let a = left.join();
+    let b = right.join();
+    return if a > b { a } else { b };
+}
+
+fn main() {
+    // Only material and side-to-move are needed by this evaluator.
+    let equal = [4, 2, 3, 5, 6, 3, 2, 4, 1, 1, 1, 1, 1, 1, 1, 1,
+                 -4, -2, -3, -5, -6, -3, -2, -4, -1, -1, -1, -1, -1, -1, -1, -1].freeze();
+    let pawn_down = [4, 2, 3, 5, 6, 3, 2, 4, 1, 1, 1, 1, 1, 1, 1,
+                     -4, -2, -3, -5, -6, -3, -2, -4, -1, -1, -1, -1, -1, -1, -1, -1].freeze();
+    let positions = [new Pos(equal, -1),
+                     new Pos(pawn_down, 1), new Pos(equal, 1),
+                     new Pos(pawn_down, -1), new Pos(pawn_down, -1),
+                     new Pos(equal, -1), new Pos(equal, -1)].freeze();
+    println(search_parallel(positions));
+}

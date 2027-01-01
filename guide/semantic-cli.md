@@ -4,21 +4,24 @@
 
 ## Compiler-owned semantic evidence
 
-Rust and Go: the language server has its own analysis next to the compiler.
+Rust's rust-analyzer has a frontend separate from rustc. Go is different:
+[gopls uses `go/types`](https://github.com/golang/tools/blob/master/gopls/internal/cache/check.go), while the
+Go compiler uses `types2`. The two Go checkers
+[share much of their implementation](https://go.dev/src/cmd/compile/internal/types2/README):
+many `go/types` files are generated from `types2`. They use different syntax
+trees and APIs; gopls is not an independently implemented type system.
 
 ```mermaid
-%%{init: {'flowchart': {'subGraphTitleMargin': {'top': 4, 'bottom': 28}}}}%%
-flowchart TD
-    src[Source] --> cfe
-    src --> lfe
-    subgraph cfe["Compiler<br/>rustc / types2"]
-        ctc["Type checking<br/>and borrow checks"]
-    end
-    subgraph lfe["Language server<br/>rust-analyzer / gopls"]
-        ltc["Own parsing,<br/>name resolution<br/>and type inference"]
-    end
-    cfe --> cg[Code generation] --> bin[Native binary]
-    lfe --> ide[Editor or coding agent]
+flowchart LR
+    rs[Rust source] --> rustc[rustc frontend] --> rb[Native binary]
+    rs --> ra[rust-analyzer frontend] --> re[Editor]
+```
+
+```mermaid
+flowchart LR
+    gs[Go source] --> gc[Compiler: types2] --> gb[Native binary]
+    gs --> gt[gopls: go/types] --> ge[Editor]
+    gc -. shared checker implementation .-> gt
 ```
 
 Willow: one frontend serves both the build and the semantic CLI.
@@ -38,11 +41,8 @@ flowchart TD
 ```
 
 The semantic CLI runs on the same compiler frontend and query database as
-`willow check` and `willow build`. Language servers usually keep their own
-analysis next to the compiler: rust-analyzer has a frontend separate from
-rustc, and gopls uses `go/types` while the Go compiler uses `types2`. In
-Willow a query answer and a compile result come from the same code, so a
-tool or coding agent doesn't have to guess the rules from source text.
+`willow check` and `willow build`. A query answer and a compile result come
+from the same code, including effect and concurrency checks.
 
 Besides symbols, types and references, the CLI reports what the compiler
 decided about safety:
@@ -111,19 +111,24 @@ willow check . --format ndjson
 willow verify-edit --base HEAD --format json
 ```
 
-An agent adds `println(x);` to `score`, called by `total` and then `main`.
-The default report names the changed behavior once and groups its callers:
+An agent adds `println("score", x);` to `score`, called by `total` and then
+`main`. Run `python3 example/verify_edit_demos/run.py score` from the repository root
+(`python` on Windows); see the [README](../README.md#one-line-in-the-diff-three-functions-changed)
+for the source, edit and prerequisites. The default report names the changed
+behavior once and groups its callers:
 
+<!-- readme:score-output -->
 ```text
 $ willow verify-edit --base HEAD --entry main.wi --fail-on effect-growth
 Semantic verification: complete
-score (main.wi:1:24-31) now may: write to the console (println), block
+score now may: write to the console (println) (target main.wi:2:5-12), allocate (target main.wi:2:13-20), block (target main.wi:2:5-12)
   Result change: not checked
   also reaches: main, total
 3 functions broke --fail-on effect-growth: main, score, total
 Not checked: static field initializer expressions
 Contract violations: 0; policy violations: 3
 Details: --explain; structured report: --format json.
+Exit status: 1
 ```
 
 An I/O call-only change names the newly called or removed I/O function without

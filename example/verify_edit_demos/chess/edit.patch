@@ -1,0 +1,10 @@
+--- a/main.wi
++++ b/main.wi
+@@ -13,6 +13,7 @@
+     pub fn eval(self) -> i64 {
+         let mut score = 0;
+         for i in 0..self.pieces.len() { score = score + piece_value(self.pieces[i]); }
++        println("eval", score);
+         return score * self.side;
+     }
+ }

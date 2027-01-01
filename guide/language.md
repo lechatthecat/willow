@@ -210,6 +210,13 @@ table is needed.
 
 ## Reference arguments and storage permissions
 
+`&mut` is permission to write, not a guarantee of an exclusive reference to
+an object. Distinct local bindings may alias the same object and be passed as
+separate `&mut` arguments; see the [checked example](../README.md#lend-locals-to-tasks).
+Task borrows additionally check outstanding loans of local places and require
+joins before the lending block ends. Separate Send/Sync and object-loan rules
+restrict sharing between tasks; ordinary write permission does not replace them.
+
 By-value parameters grant read-only access to everything reachable from them.
 This applies to maps, sets, arrays, objects, enum payloads and nested fields,
 including scalar fields of an object. Writes to caller-visible storage require

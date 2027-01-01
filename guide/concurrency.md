@@ -17,6 +17,14 @@ aliases have stricter rules. Tasks can't reach non-`Sync` statics, even through
 helpers. See [loans](../example/owned_task_loans.wi) and
 [ownership transfer](../example/ownership_transfer.wi).
 
+**Reference arguments.** `&mut` grants write permission, not uniqueness of
+all references to an object. E1706 checks overlapping borrows of local places
+while a borrowing task is outstanding; E1708 requires the task to be joined
+in the lending block. These checks complement the Send/Sync and object-loan
+rules above. Distinct local bindings can still alias one object in a synchronous
+call; see [reference permissions](language.md#reference-arguments-and-storage-permissions)
+and the [README examples](../README.md#lend-locals-to-tasks).
+
 **Shared array readers.** A read-only `Array<T>` parameter, or an unescaped
 local array with `Sync` elements, can be lent to several known reader functions
 using `let task = spawn reader(array)`. Join every reader before using the array
