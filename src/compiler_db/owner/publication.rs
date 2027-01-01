@@ -347,6 +347,84 @@ mod tests {
     }
 
     #[test]
+    fn publication_encoding_declines_streaming_artifacts_without_a_transport_race() {
+        // Exercise the real producer encoder with an authentic owner plan,
+        // without making admission depend on the optional 150ms handshake.
+        // The small positive control must encode; the large one must refuse.
+        for locals in [0, 512] {
+            let root = std::env::temp_dir().join(format!(
+                "willow-publication-artifact-{}-{locals}",
+                std::process::id()
+            ));
+            fs::create_dir(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let owner = initialize(&root.join("owner")).unwrap();
+            let source = root.join("main.wi");
+            let declarations: String = (0..locals).map(|i| format!("let local{i}={i};")).collect();
+            let text = |value| {
+                format!(
+                    "fn leaf()->i64{{{declarations}return {value};}}fn main(){{println(leaf());}}"
+                )
+            };
+            let options = CompilerOptions::debug();
+            let session = || CompilerSession::new(source.to_str().unwrap(), "", &options, None);
+            let mut revision = CheckingRevision::default();
+            let mut sink = crate::diagnostics::HumanEmitter;
+            fs::write(&source, text(1)).unwrap();
+            revision.check_owner(&owner, session(), &mut sink).unwrap();
+            fs::write(&source, text(42)).unwrap();
+            let (text, base, map, inputs) = session().frontend_inputs(&mut sink, false).unwrap();
+            let key = completed::Request::new(&inputs, &map)
+                .unwrap()
+                .compile_key()
+                .unwrap();
+            let plan = revision
+                .prepare(&key, 1, owner.generation())
+                .unwrap()
+                .unwrap();
+            {
+                let symbols = crate::semantic::ids::SymbolInterner::new();
+                let _symbols = symbols.enter();
+                let _ids = crate::parser::ast::NodeIdSession::enter();
+                let trace = completed::Trace::enter(&map);
+                let frontend =
+                    crate::run_frontend_revision(&text, &base, &map, inputs, &mut sink, None, None)
+                        .unwrap();
+                let observed = trace.finish();
+                let result = transfer::encode(&frontend, &observed, &plan, transfer::LIMIT);
+                if locals == 0 {
+                    assert!(!result.unwrap().is_empty());
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "artifact requires streaming decode"
+                    );
+                }
+                // Refusal leaves the completed frontend's artifacts available
+                // to the authoritative compilation path, including streaming.
+                let function = frontend
+                    .program
+                    .items
+                    .iter()
+                    .find_map(|item| match item {
+                        crate::parser::ast::Item::Function(function)
+                            if function.name == plan.name =>
+                        {
+                            Some(function)
+                        }
+                        _ => None,
+                    })
+                    .expect("planned function missing");
+                let typed = frontend.db.typed_bodies.read(function.body.id).unwrap();
+                drop(typed);
+            }
+            revision.check_owner(&owner, session(), &mut sink).unwrap();
+            drop((owner, revision));
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn publication_expires_inside_reader_and_discovery_queues() {
         use crate::compiler_db::captured::{DISCOVERY_VISITS, PublicationReads, READER_VISITS};
         use crate::compiler_db::resident::check::PublicationPhase;

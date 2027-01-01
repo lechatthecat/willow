@@ -894,6 +894,35 @@ impl<'a> ReceiverResolver<'a, '_> {
         bindings.substitute(&f.return_type, &indices, f.span.file_id)
     }
 
+    fn field_type(&mut self, receiver: &Arc<Receiver>, field: &str) -> Option<View<'a>> {
+        use super::super::builtin_types;
+        let ty = self.cached(receiver)?;
+        let (Type::Named(name) | Type::Generic(name, _)) = &*ty else {
+            return None;
+        };
+        let Some(owner) = self.decls.class_names.lookup(ty.file(), name) else {
+            // PanicInfo is the runtime-only nominal surface registered
+            // by the checker, not a source declaration. Reuse its
+            // authoritative field catalog after declaration lookup.
+            return (name == "PanicInfo" && !self.user_declared(&ty))
+                .then(builtin_types::panic_info_fields)
+                .into_iter()
+                .flatten()
+                .find(|(member, _)| *member == field)
+                .map(|(_, ty)| View::catalog(ty, self.file));
+        };
+        let id = self
+            .types
+            .declaring_member(self.decls, owner, field, false)?;
+        self.types.project(
+            &ty,
+            &self.decls.fields[&(id, field)].ty,
+            &self.decls.class_parameters[id],
+            self.decls.classes[id].span.file_id,
+            self.decls,
+        )
+    }
+
     pub(super) fn resolve_path(&mut self, receiver: &'a Receiver) -> Option<View<'a>> {
         use super::super::builtin_types::{self, BuiltinTypeId as B};
         static NEVER: Type = Type::Never;
@@ -947,7 +976,9 @@ impl<'a> ReceiverResolver<'a, '_> {
                     return Some(View::Source(&NEVER, self.file));
                 }
                 let ty = FreeBuiltin::from_name(name)?.result();
-                scalar(&ty).then(|| View::built(ty, Vec::new(), self.file))
+                // Void also represents argument-dependent free builtins such
+                // as join; only fixed, value-producing results ground a type.
+                (!matches!(ty, Type::Void)).then(|| View::catalog(ty, self.file))
             }
             Receiver::Choice(arms) => self.choice_type(arms),
             Receiver::Literal(witness) => {
@@ -1036,7 +1067,9 @@ impl<'a> ReceiverResolver<'a, '_> {
             Receiver::Element(p) => {
                 let ty = self.cached(p)?;
                 match builtin_types::resolve(&ty).map(|r| r.id) {
-                    Some(B::Array | B::FrozenArray | B::Option | B::Result) => ty.child(0),
+                    Some(B::Array | B::FrozenArray | B::Option | B::Result | B::Range) => {
+                        ty.child(0)
+                    }
                     Some(B::Map) => Some(View::generic(
                         "$Tuple2",
                         vec![ty.child(0)?, ty.child(1)?],
@@ -1047,23 +1080,7 @@ impl<'a> ReceiverResolver<'a, '_> {
                     _ => None,
                 }
             }
-            Receiver::Field(p, field) => {
-                let ty = self.cached(p)?;
-                let (Type::Named(name) | Type::Generic(name, _)) = &*ty else {
-                    return None;
-                };
-                let owner = self.decls.class_names.lookup(ty.file(), name)?;
-                let id = self
-                    .types
-                    .declaring_member(self.decls, owner, field, false)?;
-                self.types.project(
-                    &ty,
-                    &self.decls.fields[&(id, field.as_str())].ty,
-                    &self.decls.class_parameters[id],
-                    self.decls.classes[id].span.file_id,
-                    self.decls,
-                )
-            }
+            Receiver::Field(p, field) => self.field_type(p, field),
             Receiver::Payload(p, variant, index) => {
                 let ty = self.cached(p)?;
                 let (Type::Named(name) | Type::Generic(name, _)) = &*ty else {

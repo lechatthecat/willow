@@ -6,6 +6,10 @@ fn fresh_and_stored_bodies_agree_on_a_small_stack() {
     for padding in [0, 32] {
         for source in [
             "fn f() {}",
+            "fn f(){let c=Channel<Array<i64>>::new();select{c.send([1])=>{}}}",
+            "fn f(){let c=Channel<Array<i64>>::new();let v=c.recv();v.push(1);}",
+            "fn f(){let m=Map<i64,Array<i64>>::new();m.insert(0,[1]);}",
+            "fn f(){let a=AtomicBool::new(false);a.store(true);}",
             "fn f()->i64 { return 1; }",
             "fn f(xs:Array<i64>) { xs.push(1); }",
             "fn f(xs:Array<i64>)->i64 { return xs.len(); }",
@@ -37,6 +41,7 @@ fn fresh_and_stored_bodies_agree_on_a_small_stack() {
                 // Return owned inputs too: their destruction is independent
                 // from the analysis whose native stack this test bounds.
                 let ((actual, actual_work), _program, _stored) = std::thread::Builder::new()
+                    .name(format!("effect-summary cached={cached} padding={padding}"))
                     .stack_size(64 * 1024)
                     .spawn(move || {
                         let result = solve_counted(&[("", &program)], &stored, None);

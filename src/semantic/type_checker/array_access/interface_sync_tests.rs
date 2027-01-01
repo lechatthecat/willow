@@ -633,12 +633,14 @@ fn interface_sync_publication_diagnostic_priorities() {
     }
 }
 
-const SELECT_SEND_CONTEXTS: [(&str, &str); 5] = [
+const SELECT_SEND_CONTEXTS: [(&str, &str); 7] = [
     ("", ""),
     ("let t=new Item(0);t.n=1;", ""),
     ("", "let t=new Item(0);t.n=1;"),
     ("let extra=Channel<Array<i64>>::new();extra.send([0]);", ""),
     ("", "let extra=Channel<Array<i64>>::new();extra.send([0]);"),
+    ("for n in 0..1 {defer println(n);}", ""),
+    ("", "for n in 0..1 {defer println(n);}"),
 ];
 
 #[test]

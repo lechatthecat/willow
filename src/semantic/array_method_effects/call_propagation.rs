@@ -415,6 +415,23 @@ impl<'a> View<'a> {
         Self::Built(std::rc::Rc::new((head, args, file)))
     }
 
+    // Catalog results have a fixed, bounded shape. Keep their nominal children
+    // in the same shared representation used for source-backed types.
+    pub(super) fn catalog(mut ty: Type, file: FileId) -> Self {
+        let children = match &mut ty {
+            Type::Generic(_, args) => std::mem::take(args),
+            Type::Array(child) | Type::FixedArray(child, _) => {
+                vec![std::mem::replace(child.as_mut(), Type::Void)]
+            }
+            _ => Vec::new(),
+        };
+        let children = children
+            .into_iter()
+            .map(|ty| Self::catalog(ty, file))
+            .collect();
+        Self::built(ty, children, file)
+    }
+
     pub(super) fn generic(name: &str, args: Vec<Self>, file: FileId) -> Self {
         Self::built(Type::Generic(name.into(), Vec::new()), args, file)
     }

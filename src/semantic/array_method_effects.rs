@@ -307,6 +307,9 @@ fn receiver_path(
             Arc::new(Receiver::Declared(Type::Named(data.class.clone()))),
             data.field.clone(),
         ))),
+        ExprKind::Range { .. } => Some(Arc::new(Receiver::Declared(
+            super::builtin_types::BuiltinTypeId::Range.apply(vec![Type::I64]),
+        ))),
         ExprKind::Integer { .. } => Some(Arc::new(Receiver::Declared(Type::I64))),
         ExprKind::String { .. } => Some(Arc::new(Receiver::Declared(Type::String))),
         ExprKind::Bool { .. } => Some(Arc::new(Receiver::Declared(Type::Bool))),

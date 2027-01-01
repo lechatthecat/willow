@@ -1729,10 +1729,16 @@ fn intrinsic_contract<N: builtin_types::TypeName, S>(
     use ResultPattern as P;
     macro_rules! methods {
         ($($name:pat => $id:ident $(if $guard:tt)? : ($arity:literal, $ty:expr)),+ $(,)?) => {{
-            match name {
-                $($name $(if $guard)? => Some(select($id, $arity, SignatureReturn::Fixed($ty))),)+
-                _ => None,
-            }
+            // Each family owns its pattern temporaries. Without this phase
+            // boundary, unoptimized builds reserve every family's temporaries
+            // in one large native frame, even for identity-only lookups.
+            #[allow(clippy::redundant_closure_call, reason = "Separate signature-family native frames in unoptimized builds")]
+            (|| {
+                match name {
+                    $($name $(if $guard)? => Some(select($id, $arity, SignatureReturn::Fixed($ty))),)+
+                    _ => None,
+                }
+            })()
         }};
     }
 

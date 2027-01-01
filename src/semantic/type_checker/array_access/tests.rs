@@ -9875,8 +9875,18 @@ fn call_storage_loop_inputs_include_enclosing_back_edges() {
             let src = format!(
                 "{FIELD_PAIR}fn set(w:&mut W,b:&mut W){{w.x=b.x;}}fn act(w:&mut W,b:&mut W,c:&mut W,i:i64){{if i==0{{for k in 0..i{{for l in 0..k{{set(&mut w,&mut c);}}}}}}else{{for k in 0..i{{for l in 0..k{{defer println(l);set(&mut w,&mut c);}}{tail}}}}}}}fn test(a:Array<i64>){{{FIELD_ARGS}b.x.row={row};act(&mut w,&mut b,&mut c,2);w.x.row[0]=42;}}"
             );
+            // Preserve the original source's semantics, including callers
+            // whose capabilities can now be pruned after resolving loop types.
+            let expected = (borrowed && row == "a").then_some(ErrorCode::E0301);
+            check_capabilities(&src, expected);
+            // As in the other replay-count tests, keep the caller's graph live
+            // with an explicit observation before measuring ordered writes.
+            let src = src.replace(
+                "fn test(a:Array<i64>){",
+                "fn test(a:Array<i64>){let observe=||a.len();observe();",
+            );
             REPLAY_WRITES.set(0);
-            check_capabilities(&src, (borrowed && row == "a").then_some(ErrorCode::E0301));
+            check_capabilities(&src, expected);
             assert_eq!(REPLAY_WRITES.get(), writes, "{tail}");
         }
     }

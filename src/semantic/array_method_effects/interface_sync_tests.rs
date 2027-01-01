@@ -228,3 +228,73 @@ fn interface_sync_select_send_unresolved_channel_is_opaque() {
         assert!(facts[&f.span].order.is_none());
     }
 }
+
+#[test]
+fn interface_sync_range_iteration_keeps_scalar_evidence() {
+    for (setup, iterable) in [
+        ("", "0..2"),
+        ("", "(0..2)"),
+        ("let r=0..2;", "r"),
+        ("let r=range();", "r"),
+        ("", "r"),
+    ] {
+        for body in ["println(i);", "for j in 0..i {defer println(j);}"] {
+            let source = format!(
+                "fn range()->Range<i64>{{return 0..2;}}fn work(r:Range<i64>){{{setup}for i in {iterable}{{{body}}}}}"
+            );
+            let (program, ds) =
+                crate::parser::Parser::new(crate::lexer::Lexer::new(&source).tokenize().unwrap())
+                    .parse();
+            assert!(ds.is_empty(), "{ds:?}");
+            let Item::Function(f) = &program.items[1] else {
+                panic!("work")
+            };
+            for cached in [false, true] {
+                let stored = if cached {
+                    program
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            Item::Function(f) => Some((f.body.id, Raw::collect(&f.body))),
+                            _ => None,
+                        })
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
+                let facts = solve(&[("", &program)], &stored);
+                assert!(!facts[&f.span].unknown, "cached={cached}: {source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn interface_sync_recovery_fields_use_the_builtin_catalog() {
+    for field in ["message", "file", "line", "column"] {
+        for body in [
+            format!("defer match recover(){{Some(info)=>println(info.{field}),None=>{{}}}}"),
+            format!(
+                "defer {{let result=recover();match result{{Some(info)=>println(info.{field}),None=>{{}}}}}}"
+            ),
+        ] {
+            let source = format!("fn work(){{{body}}}");
+            let (program, ds) =
+                crate::parser::Parser::new(crate::lexer::Lexer::new(&source).tokenize().unwrap())
+                    .parse();
+            assert!(ds.is_empty(), "{ds:?}");
+            let Item::Function(f) = &program.items[0] else {
+                panic!("work")
+            };
+            for cached in [false, true] {
+                let stored = if cached {
+                    HashMap::from([(f.body.id, Raw::collect(&f.body))])
+                } else {
+                    HashMap::new()
+                };
+                let facts = solve(&[("", &program)], &stored);
+                assert!(!facts[&f.span].unknown, "cached={cached}: {source}");
+            }
+        }
+    }
+}
