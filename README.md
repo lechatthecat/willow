@@ -18,6 +18,8 @@ Go-style lightweight tasks, compiled to native code through
 you don't need to know about effects to start. It is experimental and not
 ready for production use.
 
+![Animation: an agent adds a log line to discount_percent and the tests still pass, but verify-edit reports that two callers changed too. With @effects(no_io) on discounted_price, the build stops with error E2610. Then: functions can wait without async/await, memory is garbage-collected, and message passing is compared with Blood and Koka.](guide/images/willow-intro.gif)
+
 ## Why Willow exists
 
 Code written by a coding agent often looks clean and passes its tests. Some
@@ -731,6 +733,9 @@ them, and slower on channel-heavy work. A few cases from the
 | yield_switch: 100,000 tasks × 100 yields | **412.4** | 1,523.2 | 555.2 |
 | ping_pong: 1,000,000 channel round trips | 411.7 | **169.0** | 808.9 |
 | server_sim_c1000: 1,000 conns × 1,000 requests | 138.5 | **80.4** | 327.3 |
+
+The animation at the top compares message passing with Blood and Koka only. Go
+is faster than Willow there, as `ping_pong` and `server_sim_c1000` show.
 
 A parked task uses 1,391 bytes (Go 2,743, Java 1,322). Programs can read their
 own GC pauses with `gc_pause_count()`, `gc_pause_total_ns()` and
