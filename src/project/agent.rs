@@ -196,7 +196,7 @@ fn startup_instructions(agent: Agent, caps: AgentCapabilities) -> String {
         ));
     }
     if caps.machine_check.is_some() {
-        text.push_str("Choose a Git base before editing. After edits, check, run `willow verify-edit --base BASE`, focused tests, and review the diff. Exit codes: 0 complete/clean, 1 violation, 2 command failure, 3 incomplete; incomplete is never success. Use --explain for evidence or --format json for structured reports.\n");
+        text.push_str("Choose a Git base before editing. After edits, check, run `willow verify-edit --base BASE`, focused tests, and review the diff. Exit codes: 0 complete/clean, 1 violation, 2 command failure, 3 incomplete; incomplete is never success. Default text groups new or removed behavior with reached callers and names the functions that break each requested --fail-on policy; caller-only effects, lost guarantees, unchecked scope and incomplete evidence remain visible. Use --explain for full evidence or --format json for unchanged structured reports.\n");
     }
     text.push_str("Never weaken contracts to obtain a proof; contract changes need independent review. PROVEN does not approve intended behavior. Unknown/blocked parallel analysis never authorizes a rewrite; safety and benefit differ. Before contract or parallel edits, read the verification or parallel topic. Re-query after changes; never bypass stale checks. Do not edit project.lock by hand.\n");
     text.push_str(&format!("\nDetail: `willow agent instructions {} --topic TOPIC`. Topics: navigation, effects, verification, parallel, protocol; all includes every detail. Commands also accept --help. `willow agent sync --yes` refreshes only managed startup blocks, preserving user text.\n", agent.name()));

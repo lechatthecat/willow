@@ -794,3 +794,52 @@ fn c40_a_capture_two_frames_up_rides_both_environments() {
 fn c41_a_capture_free_lambda_reports_no_slots() {
     ok("fn main() { let f = |x: i64| x; println(f(1)); }");
 }
+
+#[test]
+fn shared_unindexed_lambda_syntax_preserves_callable_owners() {
+    use super::*;
+    for count in [1, 4, 16] {
+        for depth in [1, 4, 16] {
+            for reverse in [false, true] {
+                let mut body = "println(1);".to_string();
+                for i in 0..depth {
+                    body = format!("let f{i}=|x:i64| {{ {body} }}; f{i}(1);");
+                }
+                let tokens = crate::lexer::Lexer::new(&format!("fn template() {{ {body} }}"))
+                    .tokenize()
+                    .unwrap();
+                let (mut program, errors) = crate::parser::Parser::new(tokens).parse();
+                assert!(errors.is_empty(), "{errors:?}");
+                let Item::Function(template) = &program.items[0] else {
+                    panic!()
+                };
+                let template = template.clone();
+                program.items.clear();
+                for i in 0..count {
+                    let mut f = template.clone();
+                    f.name = format!("owner{i}");
+                    program.items.push(Item::Function(f));
+                }
+                if reverse {
+                    program.items.reverse();
+                }
+                let mut checker = TypeChecker::new();
+                crate::register_prelude(&mut checker).unwrap();
+                checker.check_program(&program);
+                assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+                let targets: std::collections::HashSet<_> =
+                    checker.unindexed_lambdas.copies.values().copied().collect();
+                assert_eq!(targets.len(), count * depth);
+                assert_eq!(checker.unindexed_lambdas.sources.len(), depth);
+                assert_eq!(checker.unindexed_lambdas.copies.len(), count * depth);
+                assert!(checker.unindexed_lambdas.requests <= 4 * count * depth);
+                eprintln!(
+                    "unindexed-owners roots={count} depth={depth} reverse={reverse} requests={} sources={} contextual={}",
+                    checker.unindexed_lambdas.requests,
+                    checker.unindexed_lambdas.sources.len(),
+                    checker.unindexed_lambdas.copies.len()
+                );
+            }
+        }
+    }
+}

@@ -346,7 +346,7 @@ static VOID: Type = Type::Void;
 /// Every source body the contract checker scans: functions with their
 /// requires/ensures, constructors, methods and interface defaults.
 pub(super) struct ContractBodyRoot<'a> {
-    function: FunctionId,
+    pub(super) function: FunctionId,
     pub(super) body_id: crate::parser::ast::BodyId,
     return_type: &'a Type,
     pub(super) root: crate::parser::iter::AstEvent<'a>,

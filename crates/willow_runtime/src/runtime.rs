@@ -298,16 +298,7 @@ pub(crate) fn isolated_runtime() -> IsolatedRuntime {
             // Serving a runtime it was bound to by its spawner.
             return current();
         }
-        let runtime = isolated::POOL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pop()
-            .unwrap_or_else(|| {
-                let runtime = Runtime::new(crate::scheduler::environment_worker_config);
-                // Tests assert per-variant barrier telemetry.
-                runtime.diagnostics.barrier_counting.set(true).unwrap();
-                Box::leak(Box::new(runtime))
-            });
+        let runtime = isolated::acquire(&isolated::POOL);
         runtime.select_for_thread();
         *lease = Some(isolated::Lease(runtime));
         runtime
@@ -373,6 +364,83 @@ mod isolated {
 
     pub(super) static POOL: std::sync::Mutex<Vec<&'static Runtime>> =
         std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn acquire(pool: &std::sync::Mutex<Vec<&'static Runtime>>) -> &'static Runtime {
+        let runtime = pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop()
+            .unwrap_or_else(|| {
+                let runtime = Runtime::new(crate::scheduler::environment_worker_config);
+                runtime.diagnostics.barrier_counting.set(true).unwrap();
+                Box::leak(Box::new(runtime))
+            });
+        // A new test lease starts with the same policy as a fresh runtime.
+        // Do not reset on nested fixture access or on threads serving its owner.
+        if let Some(gc) = std::sync::LazyLock::get(&runtime.gc) {
+            gc.test_allocation_policy()
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        runtime
+    }
+
+    #[test]
+    fn recycled_fixture_allocation_policy_matches_fresh_runtime() {
+        use std::sync::atomic::Ordering;
+        let pool = std::sync::Mutex::new(Vec::new());
+        let runtime = acquire(&pool);
+        assert!(std::sync::LazyLock::get(&runtime.gc).is_none());
+        assert!(!runtime.gc.test_allocation_policy().load(Ordering::Acquire));
+        for buffered in [true, false, true] {
+            runtime
+                .gc
+                .test_allocation_policy()
+                .store(buffered, Ordering::Release);
+            pool.lock().unwrap().push(runtime);
+            let reused = acquire(&pool);
+            assert!(std::ptr::eq(runtime, reused));
+            assert!(!reused.gc.test_allocation_policy().load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn active_fixture_preserves_policy_for_nested_and_serving_access() {
+        use std::sync::atomic::Ordering;
+        let fixture = super::isolated_runtime();
+        for buffered in [true, false] {
+            fixture
+                .runtime
+                .gc
+                .test_allocation_policy()
+                .store(buffered, Ordering::Release);
+            let nested = super::isolated_runtime();
+            assert!(std::ptr::eq(fixture.runtime, nested.runtime));
+            assert_eq!(
+                nested
+                    .runtime
+                    .gc
+                    .test_allocation_policy()
+                    .load(Ordering::Acquire),
+                buffered
+            );
+            let owner = fixture.runtime;
+            super::spawn_serving(std::thread::Builder::new(), move || {
+                let served = super::isolated_runtime();
+                assert!(std::ptr::eq(owner, served.runtime));
+                assert_eq!(
+                    served
+                        .runtime
+                        .gc
+                        .test_allocation_policy()
+                        .load(Ordering::Acquire),
+                    buffered
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        }
+    }
 
     pub(super) struct Lease(pub(super) &'static Runtime);
 

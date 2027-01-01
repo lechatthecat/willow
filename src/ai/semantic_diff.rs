@@ -16,6 +16,8 @@ mod locations;
 mod matching;
 #[path = "semantic_diff_state.rs"]
 mod state;
+#[path = "semantic_diff_text.rs"]
+mod text;
 
 #[derive(Debug)]
 pub struct Options {
@@ -131,6 +133,19 @@ pub struct TargetDifference {
     pub change: TargetChange,
     pub target: Option<Vec<String>>,
 }
+impl TargetDifference {
+    fn new(base: Option<Vec<String>>, target: Option<Vec<String>>, changed: bool) -> Self {
+        Self {
+            base,
+            target,
+            change: if changed {
+                TargetChange::Changed
+            } else {
+                TargetChange::Unchanged
+            },
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize)]
 pub struct Cause {
     pub certainty: CauseCertainty,
@@ -186,6 +201,7 @@ impl SymbolChange {
             impacted_callers: vec![],
             recursive: false,
             forwarding: false,
+
             contract: None,
             public_api: PublicApiChange::Unknown,
             targets: None,
@@ -193,7 +209,7 @@ impl SymbolChange {
             signature: None,
         }
     }
-    fn human_body(&self, text: &mut String, display_names: &DisplayNames, explain: bool) {
+    fn human_body(&self, text: &mut String) {
         if self.body_changed {
             text.push_str(&format!(
                 "  body changed\n  Result change: {}\n",
@@ -217,24 +233,6 @@ impl SymbolChange {
             {
                 text.push_str("  Effects: unchanged\n");
             }
-            if !explain {
-                let callers = self
-                    .impacted_callers
-                    .iter()
-                    .take(8)
-                    .map(|name| matching::human_name(name, display_names))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                text.push_str(&format!(
-                    "  Impacted callers: {}{}\n",
-                    if callers.is_empty() { "none" } else { &callers },
-                    if self.impacted_callers.len() > 8 {
-                        format!(" (+{}; --explain for all)", self.impacted_callers.len() - 8)
-                    } else {
-                        String::new()
-                    }
-                ));
-            }
         }
     }
 }
@@ -243,6 +241,14 @@ type AssumptionEvidence = BTreeMap<String, BTreeMap<String, super::super::assump
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct ReportSummary {
+    /// Presentation evidence recorded where each existing policy is decided.
+    #[serde(skip)]
+    human_policy: BTreeMap<&'static str, Vec<String>>,
+    /// Source declaration context also disambiguates unchanged names.
+    #[serde(skip)]
+    human_names: std::sync::Arc<Vec<String>>,
+    #[serde(skip)]
+    human_graph: std::sync::Arc<text::SourceGraph>,
     /// Source expressions not represented by callable body fingerprints.
     pub unchecked: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -378,6 +384,9 @@ impl SemanticDiff {
     }
 
     pub fn human(&self, explain: bool) -> String {
+        if !explain {
+            return text::render(self);
+        }
         fn list<'a>(
             items: impl IntoIterator<Item = &'a String>,
             display_names: &DisplayNames,
@@ -393,21 +402,7 @@ impl SemanticDiff {
         for scope in &self.summary.unchecked {
             text.push_str(&format!("Not checked: {scope}\n"));
         }
-        if explain {
-            self.human_evidence(&mut text);
-        } else if let Some(functions) = &self.summary.assumptions {
-            let count: usize = functions
-                .base
-                .values()
-                .chain(functions.target.values())
-                .map(BTreeMap::len)
-                .sum();
-            if count > 0 {
-                text.push_str(&format!(
-                    "Assumptions: {count} (base + target; --explain for locations)\n"
-                ));
-            }
-        }
+        self.human_evidence(&mut text);
         for change in &self.changes {
             text.push_str(&format!(
                 "{}{}: {}\n",
@@ -419,76 +414,60 @@ impl SemanticDiff {
                 },
                 change.matching
             ));
-            change.human_body(&mut text, &self.display_names, explain);
+            change.human_body(&mut text);
             if let Some(Some(target)) = &change.renamed_to {
                 text.push_str(&format!(
                     "  Renamed to: {}\n",
                     matching::human_name(target, &self.display_names)
                 ));
             }
-            if explain
-                || change
-                    .effects
-                    .as_ref()
-                    .is_none_or(|effects| !effects.added.is_empty() || !effects.removed.is_empty())
-            {
-                text.push_str(&format!(
-                    "  Effects added: {}; removed: {}\n",
-                    list(
-                        change.effects.iter().flat_map(|effects| &effects.added),
-                        &self.display_names
-                    ),
-                    list(
-                        change.effects.iter().flat_map(|effects| &effects.removed),
-                        &self.display_names
-                    ),
-                ));
-            }
-            if explain
-                || change
-                    .contract
-                    .as_ref()
-                    .is_none_or(|contract| contract.change != ContractChange::Unchanged)
-            {
-                let contract_change = change
-                    .contract
-                    .as_ref()
-                    .map_or_else(|| "unknown".into(), |contract| contract.change.to_string());
-                text.push_str(&format!(
-                    "  Contract {contract_change}: {} -> {}\n",
-                    list(
-                        change.contract.iter().flat_map(|contract| &contract.base),
-                        &self.display_names
-                    ),
-                    list(
-                        change.contract.iter().flat_map(|contract| &contract.target),
-                        &self.display_names
-                    ),
-                ));
-            }
-            if explain
-                || change.contract.as_ref().is_some_and(|contract| {
-                    !contract.base_violations.is_empty() || !contract.target_violations.is_empty()
-                })
-            {
-                text.push_str(&format!(
-                    "  Contract violations: base {}; target {}\n",
-                    list(
-                        change
-                            .contract
-                            .iter()
-                            .flat_map(|contract| &contract.base_violations),
-                        &self.display_names,
-                    ),
-                    list(
-                        change
-                            .contract
-                            .iter()
-                            .flat_map(|contract| &contract.target_violations),
-                        &self.display_names,
-                    ),
-                ));
-            }
+
+            text.push_str(&format!(
+                "  Effects added: {}; removed: {}\n",
+                list(
+                    change.effects.iter().flat_map(|effects| &effects.added),
+                    &self.display_names
+                ),
+                list(
+                    change.effects.iter().flat_map(|effects| &effects.removed),
+                    &self.display_names
+                ),
+            ));
+
+            let contract_change = change
+                .contract
+                .as_ref()
+                .map_or_else(|| "unknown".into(), |contract| contract.change.to_string());
+            text.push_str(&format!(
+                "  Contract {contract_change}: {} -> {}\n",
+                list(
+                    change.contract.iter().flat_map(|contract| &contract.base),
+                    &self.display_names
+                ),
+                list(
+                    change.contract.iter().flat_map(|contract| &contract.target),
+                    &self.display_names
+                ),
+            ));
+
+            text.push_str(&format!(
+                "  Contract violations: base {}; target {}\n",
+                list(
+                    change
+                        .contract
+                        .iter()
+                        .flat_map(|contract| &contract.base_violations),
+                    &self.display_names,
+                ),
+                list(
+                    change
+                        .contract
+                        .iter()
+                        .flat_map(|contract| &contract.target_violations),
+                    &self.display_names,
+                ),
+            ));
+
             if change.public_api != PublicApiChange::Unchanged {
                 text.push_str(&format!("  Public API: {}\n", change.public_api));
             }
@@ -501,52 +480,51 @@ impl SemanticDiff {
                     list(targets.target.iter().flatten(), &self.display_names),
                 ));
             }
-            if explain {
-                for cause in &change.cause {
-                    let chain = cause
-                        .chain
-                        .iter()
-                        .map(|name| matching::human_name(name, &self.display_names))
-                        .collect::<Vec<_>>()
-                        .join(" -> ");
-                    let side = cause
-                        .side
-                        .map_or_else(|| "?".into(), |side| side.to_string());
-                    text.push_str(&format!(
-                        "  cause: {side} {} via {chain} ({})\n",
-                        list(&cause.effect, &self.display_names),
-                        cause.certainty
-                    ));
-                    if let Some(location) = &cause.location {
-                        text.push_str(&format!(
-                            "    {}\n",
-                            self.human_locations.format(
-                                cause.side,
-                                Some((&location.path, location.start, location.end)),
-                            )
-                        ));
-                    }
-                }
-                let callers: Vec<_> = change
-                    .impacted_callers
+
+            for cause in &change.cause {
+                let chain = cause
+                    .chain
                     .iter()
-                    .map(|name| {
-                        let mut display = matching::human_name(name, &self.display_names);
-                        if change.recursive && name == &change.symbol {
-                            display.push_str(" (recursive)");
-                        }
-                        display
-                    })
-                    .collect();
+                    .map(|name| matching::human_name(name, &self.display_names))
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                let side = cause
+                    .side
+                    .map_or_else(|| "?".into(), |side| side.to_string());
                 text.push_str(&format!(
-                    "  Impacted callers: {}\n",
-                    if callers.is_empty() {
-                        "none".into()
-                    } else {
-                        callers.join(", ")
-                    }
+                    "  cause: {side} {} via {chain} ({})\n",
+                    list(&cause.effect, &self.display_names),
+                    cause.certainty
                 ));
+                if let Some(location) = &cause.location {
+                    text.push_str(&format!(
+                        "    {}\n",
+                        self.human_locations.format(
+                            cause.side,
+                            Some((&location.path, location.start, location.end)),
+                        )
+                    ));
+                }
             }
+            let callers: Vec<_> = change
+                .impacted_callers
+                .iter()
+                .map(|name| {
+                    let mut display = matching::human_name(name, &self.display_names);
+                    if change.recursive && name == &change.symbol {
+                        display.push_str(" (recursive)");
+                    }
+                    display
+                })
+                .collect();
+            text.push_str(&format!(
+                "  Impacted callers: {}\n",
+                if callers.is_empty() {
+                    "none".into()
+                } else {
+                    callers.join(", ")
+                }
+            ));
         }
         text.push_str(&format!(
             "Contract violations: {}; policy violations: {}\n",
@@ -558,9 +536,6 @@ impl SemanticDiff {
                 "Incomplete: {}\n",
                 matching::human_name(reason, &self.display_names)
             ));
-        }
-        if !explain {
-            text.push_str("Details: --explain; structured report: --format json.\n");
         }
         text
     }
@@ -730,6 +705,10 @@ fn effect_names(bits: u16) -> Vec<String> {
         .collect()
 }
 fn lost_effect_contracts(report: &SemanticDiff) -> usize {
+    lost_effect_contract_symbols(report).count()
+}
+
+fn lost_effect_contract_symbols(report: &SemanticDiff) -> impl Iterator<Item = &String> {
     report
         .changes
         .iter()
@@ -738,7 +717,7 @@ fn lost_effect_contracts(report: &SemanticDiff) -> usize {
                 contract_guarantees(&contract.base) & !contract_guarantees(&contract.target) != 0
             })
         })
-        .count()
+        .map(|change| &change.symbol)
 }
 
 // Relative guarantees are not runtime masks: callback effects remain observable.
@@ -1364,6 +1343,7 @@ fn compare_keys(
     let mut old_panic = BTreeMap::new();
     let mut new_panic = BTreeMap::new();
     let mut growth = 0;
+    let mut growth_symbols = Vec::new();
     let mut emitted_hops = 0usize;
     let mut uncertainty = Vec::new();
     for stem in before.ambiguous.clone().union(after.ambiguous.clone()) {
@@ -1433,6 +1413,9 @@ fn compare_keys(
             continue;
         }
         growth += usize::from(added != 0 || !io.added.is_empty());
+        if fail_on_growth && (added != 0 || !io.added.is_empty()) {
+            growth_symbols.push(key.clone());
+        }
         let targets_b = b.map(|f| &f.callees);
         let targets_changed = if renames.is_empty() {
             raw_targets_changed
@@ -1488,17 +1471,14 @@ fn compare_keys(
             impacted_callers: vec![],
             recursive: false,
             forwarding: false,
+
             contract: Some(contract),
             public_api,
-            targets: Some(TargetDifference {
-                base: a.map(|f| f.callees.clone()),
-                target: targets_b.cloned(),
-                change: if targets_changed {
-                    TargetChange::Changed
-                } else {
-                    TargetChange::Unchanged
-                },
-            }),
+            targets: Some(TargetDifference::new(
+                a.map(|f| f.callees.clone()),
+                targets_b.cloned(),
+                targets_changed,
+            )),
         });
     }
     impact::assign(&mut changes, before, after)?;
@@ -1524,6 +1504,9 @@ fn compare_keys(
         target: None,
         changes,
         summary: ReportSummary {
+            human_policy: [("effect-growth", growth_symbols)].into(),
+            human_names: text::source_names(old, new),
+            human_graph: std::sync::Arc::new(text::SourceGraph::capture(before, after)),
             unchecked: vec!["static field initializer expressions".into()],
             contract_violations: Some(violations),
             policy_violations: Some(if fail_on_growth { growth } else { 0 }),
@@ -1666,8 +1649,9 @@ fn verify_effects_in(
         digest: target_digest.clone(),
     });
     if options.fail_on_contract_removal {
-        report.summary.policy_violations =
-            Some(report.summary.policy_violations() + lost_effect_contracts(&report));
+        let lost: Vec<_> = lost_effect_contract_symbols(&report).cloned().collect();
+        report.summary.policy_violations = Some(report.summary.policy_violations() + lost.len());
+        report.summary.human_policy.insert("contract-removal", lost);
     }
     report.human_locations = locations::HumanLocations::new(&report, before, target);
 

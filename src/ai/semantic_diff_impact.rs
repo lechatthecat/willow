@@ -12,7 +12,7 @@ pub(super) fn count(changes: &[SymbolChange]) -> usize {
 // Function-only entries with no source declaration are compiler forwarding
 // nodes: class/interface dispatch and injected default-method forwarding.
 // Lambdas and other executable synthetic bodies remain source boundaries.
-fn is_forwarder(capture: &Capture, name: &str) -> bool {
+pub(super) fn is_forwarder(capture: &Capture, name: &str) -> bool {
     capture.kinds.get(name).is_some_and(|kind| {
         kind.symbol == SymbolKind::Function
             && matches!(

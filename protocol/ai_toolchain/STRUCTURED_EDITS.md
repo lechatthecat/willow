@@ -190,9 +190,12 @@ functions is planned separately. Whitespace and comments do not count as edits.
 In v3 changes (and v4 effect changes), additive `body_changed` and, when true,
 `result_change: "not checked"` fields expose this evidence. Consumers must not
 interpret a nonempty `changes` list as a violation: use status and violation
-counts. Body-only changes do not trigger `--fail-on effect-growth`.
-Short text lists at most eight impacted callers per body edit; `--explain` and
-JSON include all callers. Output grows with the number of changed declarations.
+counts. A matched function with no added effects does not itself trigger
+`--fail-on effect-growth`. An edited nested lambda can instead produce structurally
+unmatched removed/added records; added records can trigger that policy without
+new capabilities in the enclosing function.
+Default text groups callers under each contributing source edit without an
+eight-caller limit. `--explain` and JSON retain all per-record caller evidence.
 Constants and constant static arrays use declaration-signature change reporting.
 Other static initializer expressions are not covered by function body fingerprints;
 reports explicitly list this limitation in `summary.unchecked` (v4: the semantic
@@ -221,7 +224,7 @@ and a `(recursive)` marker in explanatory text. Other changes have
 declaration itself. Direct self-calls can pass through class/interface dispatch
 and injected default-method forwarding, but not through another source body.
 Forwarding change records retain their effects and call-target evidence with
-`forwarding: true` and a `(forwarding summary)` text heading. Their callers
+`forwarding: true` and a `(forwarding summary)` heading in `--explain`. Their callers
 exclude the source bodies they represent, so a method cannot reappear as its
 own caller through a forwarding representation. Source-body changes have
 `forwarding: false`. Traversal still reaches callers through dispatch and cycles.

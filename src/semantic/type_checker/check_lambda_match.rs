@@ -22,6 +22,32 @@ thread_local! {
     pub(super) static INVALID_PATTERN_BINDINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Unindexed checks may visit several owners of the same source syntax. Keep
+/// the original block identity for its first owner and a contextual identity
+/// for each additional owner, just as BodyIndex does for indexed checks.
+#[derive(Default)]
+pub(super) struct UnindexedLambdas {
+    #[cfg(test)]
+    requests: usize,
+    sources: std::collections::HashSet<BodyId>,
+    copies: std::collections::HashMap<(Option<FunctionId>, BodyId), BodyId>,
+}
+impl UnindexedLambdas {
+    fn body(&mut self, owner: Option<FunctionId>, source: BodyId) -> BodyId {
+        #[cfg(test)]
+        {
+            self.requests += 1;
+        }
+        *self.copies.entry((owner, source)).or_insert_with(|| {
+            if self.sources.insert(source) {
+                source
+            } else {
+                BodyId::fresh()
+            }
+        })
+    }
+}
+
 #[willow_continuations::checker]
 impl TypeChecker {
     pub(super) fn check_try_propagate(&mut self, inner: &Expr, span: Span) -> Type {
@@ -380,6 +406,10 @@ impl TypeChecker {
                 LambdaBody::Expr(_) => None,
             };
             if self.body_queries.is_none() {
+                let block = block.map(|source| {
+                    self.unindexed_lambdas
+                        .body(self.local.current_effect_callable, source)
+                });
                 Some(FunctionId::unindexed_lambda(block))
             } else {
                 block.map(FunctionId::lambda)

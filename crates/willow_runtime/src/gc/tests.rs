@@ -5732,36 +5732,66 @@ fn inline_slot_enumeration_preserves_payload_bounds_and_existing_slots() {
     reset_gc();
 }
 
+// Exercise both index publication paths independently of a pooled runtime's policy.
+fn with_verifier_allocation_policies(mut check: impl FnMut(bool)) {
+    struct RestorePolicy(bool);
+    impl Drop for RestorePolicy {
+        fn drop(&mut self) {
+            runtime().old_lab_policy.store(self.0, Ordering::Release);
+        }
+    }
+    let _restore = RestorePolicy(runtime().old_lab_policy.load(Ordering::Acquire));
+    for buffered in [false, true] {
+        reset_gc();
+        runtime().old_lab_policy.store(buffered, Ordering::Release);
+        check(buffered);
+    }
+    reset_gc();
+}
+
 #[test]
 fn barrier_verifier_preserves_both_membership_flag_implications() {
     let _guard = isolated_runtime();
-    for remembered in [false, true] {
-        for flagged in [false, true] {
-            for carded in [false, true] {
-                reset_gc();
-                // SAFETY: The requested layout describes the initialized words of this object
-                // and its type’s tracing or finalization contract.
-                let owner = unsafe { willow_gc_alloc_layout(52, 0, 8, 0) };
-                let object = HeapObject::from_raw(payload_to_header(owner)).unwrap();
-                let mut state = runtime().heap.lock().unwrap();
-                if remembered {
-                    if carded {
-                        state.remembered_set.insert_card(owner as usize, 0);
-                    } else {
-                        state.remembered_set.insert(owner as usize);
+    with_verifier_allocation_policies(|buffered| {
+        for remembered in [false, true] {
+            for flagged in [false, true] {
+                for carded in [false, true] {
+                    reset_gc();
+                    // SAFETY: The requested layout describes the initialized words of this object
+                    // and its type’s tracing or finalization contract.
+                    let owner = unsafe { willow_gc_alloc_layout(52, 0, 8, 0) };
+                    let object = HeapObject::from_raw(payload_to_header(owner)).unwrap();
+                    let mut state = runtime().heap.lock().unwrap();
+                    // The stopped verifier consumes indexed old objects. Publish the
+                    // buffered owner as the minor collector does before verification.
+                    old_lab::flush_all(&mut state);
+                    assert_eq!(object.generation(), GC_GENERATION_OLD);
+                    assert_eq!(
+                        state
+                            .old_regions
+                            .iter()
+                            .map(|r| r.allocations.len())
+                            .sum::<usize>(),
+                        1
+                    );
+                    if remembered {
+                        if carded {
+                            state.remembered_set.insert_card(owner as usize, 0);
+                        } else {
+                            state.remembered_set.insert(owner as usize);
+                        }
                     }
+                    object.set_remembered(flagged);
+                    let result = verify_remembered_set(&state, &HashMap::new());
+                    assert_eq!(
+                        result.is_ok(),
+                        flagged == (remembered && !carded),
+                        "buffered={buffered} remembered={remembered} flagged={flagged} carded={carded}"
+                    );
                 }
-                object.set_remembered(flagged);
-                let result = verify_remembered_set(&state, &HashMap::new());
-                assert_eq!(
-                    result.is_ok(),
-                    flagged == (remembered && !carded),
-                    "remembered={remembered} flagged={flagged} carded={carded}"
-                );
             }
         }
-    }
-    reset_gc();
+    });
 }
 
 #[test]
@@ -5881,34 +5911,53 @@ fn barrier_verifier_visits_dense_sparse_and_fragmented_objects_once() {
 #[test]
 fn barrier_verifier_checks_active_and_retired_zero_payload_boundaries() {
     let _guard = isolated_runtime();
-    for bytes in [0, 8, 128] {
-        for retired in [false, true] {
-            reset_gc();
-            let tls = new_tlab_state();
-            // SAFETY: The fixture owns the stable TLAB through unregistration. The requested
-            // size and tracing metadata describe the object initialized here.
-            let child = unsafe { willow_gc_alloc_slow(tls.as_ptr(), 51, 0, bytes, 0) };
-            // SAFETY: The requested layout describes the initialized words of this object and
-            // its type’s tracing or finalization contract.
-            let owner = unsafe { willow_gc_alloc_layout(52, 0, 8, 1) };
-            // SAFETY: The GC allocator word-aligns this payload and the fixture reserves the
-            // accessed words.
-            unsafe { owner.cast::<*mut u8>().write(child) };
-            let mut state = runtime().heap.lock().unwrap();
-            if retired {
-                retire_all_tlabs_locked(&mut state);
+    with_verifier_allocation_policies(|buffered| {
+        for bytes in [0, 8, 128] {
+            for retired in [false, true] {
+                reset_gc();
+                let tls = new_tlab_state();
+                // SAFETY: The fixture owns the stable TLAB through unregistration. The requested
+                // size and tracing metadata describe the object initialized here.
+                let child = unsafe { willow_gc_alloc_slow(tls.as_ptr(), 51, 0, bytes, 0) };
+                // SAFETY: The requested layout describes the initialized words of this object and
+                // its type’s tracing or finalization contract.
+                let owner = unsafe { willow_gc_alloc_layout(52, 0, 8, 1) };
+                // SAFETY: The GC allocator word-aligns this payload and the fixture reserves the
+                // accessed words.
+                unsafe { owner.cast::<*mut u8>().write(child) };
+                let mut state = runtime().heap.lock().unwrap();
+                // Publish only old objects here: the active-young branch must
+                // still exercise the live TLAB cursor, including a zero-size payload.
+                old_lab::flush_all(&mut state);
+                assert_eq!(
+                    state
+                        .old_regions
+                        .iter()
+                        .map(|r| r.allocations.len())
+                        .sum::<usize>(),
+                    1
+                );
+                if retired {
+                    retire_all_tlabs_locked(&mut state);
+                }
+                assert_eq!(
+                    tlab_payload_generation(&state, child as usize),
+                    Some(GC_GENERATION_YOUNG),
+                    "buffered={buffered} bytes={bytes} retired={retired}"
+                );
+                assert!(
+                    verify_remembered_set(&state, &HashMap::new())
+                        .expect_err(&format!(
+                            "buffered={buffered} bytes={bytes} retired={retired}"
+                        ))
+                        .contains("without a remembered-set entry"),
+                    "buffered={buffered} bytes={bytes} retired={retired}"
+                );
+                remember_owner(&mut state, owner as usize);
+                assert!(verify_remembered_set(&state, &HashMap::new()).is_ok());
             }
-            assert!(
-                verify_remembered_set(&state, &HashMap::new())
-                    .unwrap_err()
-                    .contains("without a remembered-set entry"),
-                "bytes={bytes} retired={retired}"
-            );
-            remember_owner(&mut state, owner as usize);
-            assert!(verify_remembered_set(&state, &HashMap::new()).is_ok());
         }
-    }
-    reset_gc();
+    });
 }
 
 #[test]

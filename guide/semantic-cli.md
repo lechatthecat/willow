@@ -111,35 +111,49 @@ willow check . --format ndjson
 willow verify-edit --base HEAD --format json
 ```
 
-An agent adds `println("eval", score);` to `Pos::eval` in a parallel chess
-search. The diff is one line; the report shows where it reaches:
+An agent adds `println(x);` to `score`, called by `total` and then `main`.
+The default report names the changed behavior once and groups its callers:
 
 ```text
-$ willow verify-edit --base HEAD --entry main.wi --fail-on effect-growth --explain
+$ willow verify-edit --base HEAD --entry main.wi --fail-on effect-growth
 Semantic verification: complete
-...
-main.wi::function::Pos::eval (forwarding summary): exact
-  Effects added: may-allocate, may-block, may-io; removed: none
-  ...
-main.wi::function::negamax: exact
-  Effects added: may-io; removed: none
-  Contract unchanged: none -> none
-  Contract violations: base none; target none
-  cause: target may-io via main.wi::function::negamax -> main.wi::function::quiesce -> main.wi::method::Pos::eval (conservative-bound)
-    main.wi:210:9-16
-  Impacted callers: main.wi::function::main, main.wi::function::negamax (recursive), main.wi::function::search_child, main.wi::function::search_parallel, main.wi::function::search_sequential, main.wi::function::think
-...
-main.wi::method::Pos::eval: exact
-  Effects added: may-allocate, may-io; removed: none
-  Contract unchanged: none -> none
-  Contract violations: base none; target none
-  cause: target may-allocate via main.wi::method::Pos::eval (conservative-bound)
-    main.wi:210:17-23
-  cause: target may-io via main.wi::method::Pos::eval (conservative-bound)
-    main.wi:210:9-16
-  ...
-Contract violations: 0; policy violations: 8
+score (main.wi:1:24-31) now may: write to the console (println), block
+  Result change: not checked
+  also reaches: main, total
+3 functions broke --fail-on effect-growth: main, score, total
+Not checked: static field initializer expressions
+Contract violations: 0; policy violations: 3
+Details: --explain; structured report: --format json.
 ```
+
+An I/O call-only change names the newly called or removed I/O function without
+internal edge markers. A call through multiple implementations keeps the public
+method name rather than selecting one implementation. Operation ranges use category evidence only when that
+category changes and identifies one operation; otherwise the range is omitted.
+
+Source ranges refer to the captured revision (the base for removed effects,
+the target for added effects). Allocation and other effects appear when the
+analysis reports them. A caller that gains additional effects gets its own
+indented line. Names expand to a class or file when needed to distinguish them.
+Forwarding records share their source declaration's summary. Default policy
+counts use source identities, including distinct lambdas (labelled with source byte
+offsets). Shifted old/new keys share their matched identity. JSON retains its
+analysis-record counts. Dispatch records representing multiple implementations
+are combined with those implementations; residual call-analysis facts appear
+beneath the responsible source function. Creating or removing a compiler dispatch
+record does not mean a source declaration was added or removed. First and last
+method calls are attributed to the calling source function. Function-value
+candidate sets also contribute to their source callers rather than adding a
+synthetic function to policy counts. A candidate-only policy failure is explained
+under the violation summary, labelled with the same source function, as
+`Policy … includes compiler candidate-set changes; this does not establish an
+effect change in this function.` This can occur when a method-name query adds
+unrelated same-name candidates or a class inherits a default-method body. The
+explanation remains present when the named function has no edit or effect change.
+Closures copied with an inherited default body share that body's source attribution;
+ordinary source lambdas remain distinct.
+Residual `call analysis` details exclude effects already shown or already present in the source function, and never list that
+function as its own reachability target.
 
 The full v3 JSON report retains the following for each changed declaration:
 
@@ -152,34 +166,42 @@ The full v3 JSON report retains the following for each changed declaration:
 - **Contracts:** declared contracts on each side, and violations.
 - **Public API** and **call targets**, when they change.
 
-Default v3 text is a short summary: declaration matches/renames, added or removed
-effects, changed contracts, nonempty contract violations, public API/call-target
-changes, total violations and incomplete evidence. Assumptions are counted.
-It omits base/target digests, successful `no_panic` proof inventories, individual
-assumption locations, unchanged effect/contract lines, empty violation lines,
-causes and impacted callers. `--explain` restores those details: digests, proof
-and assumption inventories, unchanged/empty lines, witness chains with source
-ranges, and impacted callers. `--format json` always retains the full v3 report,
-including effect sets on both sides, whether or not `--explain` is supplied.
+Default text shows edited functions first, the most specific effect descriptions,
+and callers reached by the edit. It omits internal call-edge markers and matching
+labels. Effect reductions, changed contracts, contract violations, lost guarantees,
+result comparisons, public API changes, unchecked scope and incomplete evidence
+remain visible. Each requested `--fail-on` violation names its functions and
+policy. Assumptions are counted. Call edges, body-comparison reasons and all
+other detailed evidence remain in `--explain`.
 
-With `--schema v4`, default text summarizes comparison/effect counts, approval
-and specification provenance, per-comparison preservation/verification status,
+The v3 `--explain` output retains matching labels, renames, base/target digests,
+proof and assumption inventories, unchanged/empty lines, raw added/removed
+effects, call targets, witness chains with source ranges, and all impacted
+callers. `--format json` always retains the full v3 report, including effect sets
+on both sides, whether or not `--explain` is supplied.
+
+With `--schema v4`, default text uses the same effect and caller summary, plus
+comparison/effect counts, approval and specification provenance, per-comparison preservation/verification status,
 violation counts and uncertainty. `--explain` restores the complete pretty-printed
 v4 JSON report, including bindings, digests, proof/comparison evidence and nested
 effect reports. `--format json` emits the full compact v4 JSON report. These
 presentation choices do not change verification policy or exit codes.
 
-Body edits are reported as `body changed`. Matching, proven `@pure @verified`
+Body-only edits are reported as `body changed`. Matching, proven `@pure @verified`
 functions also receive a result comparison; other edits remain `Result change:
-not checked` with a reason. This does not establish that a specification is
+not checked`, with the reason in `--explain` and JSON. This does not establish that a specification is
 correct. Whitespace and comments do not count as edits.
 In v3 changes (and v4 effect changes), `body_changed`, `result_change`,
 `behavior_equivalent` and `behavior` expose this evidence; see
 [Comparing verified results](#comparing-verified-results). Consumers must not
 interpret a nonempty `changes` list as a violation: use status and violation
-counts. Body-only changes do not trigger `--fail-on effect-growth`.
-Short text lists at most eight impacted callers per body edit; `--explain` and
-JSON include all callers. Output grows with the number of changed declarations.
+counts. A matched function with no added effects does not itself trigger
+`--fail-on effect-growth`. Editing a nested lambda can change its structural
+correspondence and produce removed/added analysis records; the added records can
+trigger that policy even when the enclosing function gains no capabilities.
+Default text lists each reached caller under every edited function that
+contributes to it; `--explain` and JSON retain every per-function caller relationship.
+Output grows with changed declarations and displayed caller memberships.
 Constants and constant static arrays use declaration-signature change reporting.
 Other static initializer expressions are not covered by function body fingerprints;
 reports explicitly list this limitation in `summary.unchecked` (v4: the semantic
@@ -228,8 +250,9 @@ even when the change list is empty.
 - Calls through a class method go through a forwarding summary as well as the
   method itself, so one edited method can produce two entries. The summary has
   `"forwarding": true` in JSON (its `symbol` contains `$dispatch$`) and prints
-  as `function::Class::method (forwarding summary)` in text, next to the
-  method's own `method::Class::method` entry. Both are counted.
+  as `function::Class::method (forwarding summary)` in `--explain`, next to the
+  method's own `method::Class::method` entry. JSON counts both records; default
+  text combines them as one source function.
 - `"recursive": true` marks a declaration that calls itself. In
   `impacted_callers` text, a declaration that reaches itself is printed with
   `(recursive)`.
@@ -338,8 +361,9 @@ existing names, while the join retains the original binding, such as
 
 `willow verify-edit --base BASE` compares edited function results when both
 revisions are `@pure @verified` and their implementation proofs succeeded.
-Text, `--explain` and JSON report proven equivalence, a concrete difference with
-inputs and both results, or an explicit reason why the result was not checked.
+Default text reports proven equivalence, a concrete difference with inputs and
+results, or `not checked`. `--explain` and JSON also retain the explicit reason
+why a result was not checked.
 The comparison uses the intersection of the old and new `requires` domains;
 an empty intersection is vacuously equivalent. Checked arithmetic, including
 possible overflow, must verify before a result claim is made.

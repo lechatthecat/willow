@@ -1362,6 +1362,11 @@ impl Default for GcRuntime {
 }
 
 impl GcRuntime {
+    #[cfg(test)]
+    pub(crate) fn test_allocation_policy(&self) -> &std::sync::atomic::AtomicBool {
+        &self.old_lab_policy
+    }
+
     fn with_phase(mark_phase: MarkPhase) -> Self {
         // The default runtime keeps both exported ABI gates; every other
         // runtime owns both, so its collections affect only its own caches.

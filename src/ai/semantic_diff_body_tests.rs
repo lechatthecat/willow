@@ -73,7 +73,11 @@ fn semantic_diff_body_matrix() {
         for c in r.changes.iter().filter(|c| c.body_changed) {
             assert_eq!(wire(c)["result_change"], "not checked");
         }
-        assert!(r.human(false).contains("Result change: not checked"));
+        assert!(
+            r.human(false).contains("Result change: not checked"),
+            "{source}: {}",
+            r.human(false)
+        );
         assert!(r.human(true).contains("body changed"));
         assert!(
             !r.changes
@@ -92,8 +96,8 @@ fn semantic_diff_body_matrix() {
                 ["main.wi::function::main#0", "main.wi::function::total#0"]
             );
             for text in [r.human(false), r.human(true)] {
-                assert!(text.contains("function::total"));
-                assert!(text.contains("function::main"));
+                assert!(text.contains("total"));
+                assert!(text.contains("main"));
             }
         }
     }

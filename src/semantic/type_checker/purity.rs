@@ -1302,10 +1302,19 @@ impl TypeChecker {
     ) -> Vec<(FunctionId, Span, Node)> {
         let mut pending: Vec<_> = super::effect_contracts::contract_body_roots(program)
             .into_iter()
-            .map(|root| (root.body_id, root.root))
+            .map(|root| (root.body_id, root.function, root.root))
             .collect();
+        let origins: HashMap<_, _> = if self.body_queries.is_none() {
+            self.indirect_lock
+                .values
+                .iter()
+                .filter_map(|value| Some(((value.creator, value.span), value.target?)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let mut found = Vec::new();
-        while let Some((parent, root)) = pending.pop() {
+        while let Some((parent, creator, root)) = pending.pop() {
             let mut walk = AstWalk::new(root);
             while let Some(event) = walk.next() {
                 let AstEvent::Lambda(lambda) = event else {
@@ -1327,7 +1336,15 @@ impl TypeChecker {
                     LambdaBody::Block(body) => AstEvent::Block(body),
                     LambdaBody::Expr(expr) => AstEvent::Expr(expr),
                 };
-                self.local.current_effect_callable = Some(FunctionId::lambda(id));
+                let callable = if self.body_queries.is_none() {
+                    origins
+                        .get(&(Some(creator), lambda.span))
+                        .copied()
+                        .unwrap_or_else(|| FunctionId::lambda(id))
+                } else {
+                    FunctionId::lambda(id)
+                };
+                self.local.current_effect_callable = Some(callable);
                 let mut node = self.purity_root(
                     root,
                     lambda.params.iter().map(|p| (p.name.clone(), false)),
@@ -1346,8 +1363,8 @@ impl TypeChecker {
                 {
                     node.seed(PuritySummary::UNKNOWN, lambda.span);
                 }
-                found.push((FunctionId::lambda(id), lambda.span, node));
-                pending.push((id, root));
+                found.push((callable, lambda.span, node));
+                pending.push((id, callable, root));
             }
         }
         found

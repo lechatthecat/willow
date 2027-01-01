@@ -1,0 +1,32 @@
+// Shared default bodies keep nested callable identities for each implementor.
+// Expected output: four lines containing 42.
+interface Answer {
+    fn value(self) -> i64 {
+        let outer = |x:i64| {
+            let inner = |y:i64| y + 1;
+            return inner(x);
+        };
+        return outer(41);
+    }
+}
+class First implements Answer {}
+class Second implements Answer {}
+fn show(value: Answer) { println(value.value()); }
+interface GenericAnswer<T> {
+    fn value(self) -> i64 {
+        let outer = |x:i64| {
+            let inner = |y:i64| y + 1;
+            return inner(x);
+        };
+        return outer(41);
+    }
+}
+class GenericFirst implements GenericAnswer<i64> {}
+class GenericSecond implements GenericAnswer<i64> {}
+fn show_generic(value: GenericAnswer<i64>) { println(value.value()); }
+fn main() {
+    show(new First());
+    show(new Second());
+    show_generic(new GenericFirst());
+    show_generic(new GenericSecond());
+}

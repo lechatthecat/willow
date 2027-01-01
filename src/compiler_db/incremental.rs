@@ -866,9 +866,6 @@ impl SyntaxQueries {
         Some(self.bodies.get(&body)?.owner.clone())
     }
 
-    pub(crate) fn has_typed_body(&self, body: BodyId) -> bool {
-        self.table.peek(&QueryNode::TypedBody(body)).is_some()
-    }
     pub(crate) fn publish_body(
         &mut self,
         unit: UnitId,

@@ -82,6 +82,81 @@ mod tests {
     }
 
     #[test]
+    fn shared_syntax_roots_index_each_nested_owner_once() {
+        for count in [1, 4, 16] {
+            for depth in [1, 4, 16] {
+                let mut body = "println(1);".to_string();
+                for n in 0..depth {
+                    body = format!("let f{n}=|x:i64| {{ {body} }}; f{n}(1);");
+                }
+                let template = parse(&format!("fn source() {{ {body} }}"));
+                let Item::Function(template) = &template.items[0] else {
+                    panic!()
+                };
+                let mut program = parse("");
+                for n in 0..count {
+                    let mut f = template.clone();
+                    f.name = format!("owner{n}");
+                    f.body.id = BodyId::fresh();
+                    program.items.push(Item::Function(f));
+                }
+                let mut index = BodyIndex::default();
+                index.register_program(&program);
+                let expected = count * (depth + 1);
+                assert_eq!(index.len(), expected);
+                assert_eq!(index.lambdas.len(), depth);
+                let visits = index.visits;
+                assert!(visits <= count * (40 * depth + 20), "{visits}");
+                let mut nested = std::collections::HashSet::new();
+                for item in &program.items {
+                    let Item::Function(f) = item else { panic!() };
+                    let mut parent = f.body.id;
+                    for event in AstWalk::new(AstEvent::Block(&f.body)) {
+                        if let AstEvent::Lambda(lambda) = event {
+                            parent = index.lambda_in(parent, lambda.id).unwrap();
+                            assert!(nested.insert(parent));
+                        }
+                    }
+                }
+                assert_eq!(nested.len(), count * depth);
+                let previous = std::rc::Rc::new(index);
+                let mut retained = BodyIndex::default();
+                retained.begin_revision(previous.clone());
+                program.items.reverse();
+                retained.register_program(&program);
+                for (&id, &(unit, owner)) in &previous.owners {
+                    assert_eq!(retained.body(unit, owner), Some(id));
+                }
+                let retained_visits = retained.visits;
+                retained.register_program(&program);
+                assert_eq!(retained.visits, retained_visits);
+                // Replacement syntax has fresh ExprIds shared by the copies.
+                // Each parent's lexical slots must survive independently.
+                let fresh = parse(&format!("fn source() {{ {body} }}"));
+                let Item::Function(fresh) = &fresh.items[0] else {
+                    panic!()
+                };
+                for item in &mut program.items {
+                    let Item::Function(f) = item else { panic!() };
+                    let root = f.body.id;
+                    f.body = fresh.body.clone();
+                    f.body.id = root;
+                }
+                let mut replacement = BodyIndex::default();
+                replacement.replace_tree(previous.clone());
+                replacement.register_program(&program);
+                for (&parent, children) in &previous.children {
+                    assert_eq!(replacement.children.get(&parent), Some(children));
+                }
+                assert_eq!(replacement.len(), expected);
+                eprintln!(
+                    "indexed-owners roots={count} depth={depth} visits={visits} retained={expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn instantiated_defaults_and_nested_lambdas_keep_contextual_identity() {
         let mut program = parse(
             "interface I { fn get(self) -> i64 { let outer = |x: i64| { let inner = |y: i64| y + x; return inner(x); }; return outer(1); } } class A { pub fn get(self) -> i64 { return 0; } } class B { pub fn get(self) -> i64 { return 0; } }",
@@ -681,16 +756,32 @@ impl BodyIndex {
                         .lambdas
                         .entry(_lambda_id.to_owned())
                         .or_insert_with(|| previous.unwrap_or_else(BodyId::fresh));
-                    self.register(
-                        id,
-                        unit,
-                        BodyOwner::Lambda {
-                            parent: *parents
-                                .last()
-                                .expect("AST traversal retains the enclosing callable identity"),
-                            expr: _lambda_id.to_owned(),
-                        },
-                    );
+                    // Reconciled copies may share ExprIds while their root
+                    // BodyIds differ. Keep the source lookup, but register each
+                    // enclosing callable's lambda instead of dropping its edge.
+                    let source = id;
+                    let owner = BodyOwner::Lambda {
+                        parent,
+                        expr: *_lambda_id,
+                    };
+                    let retained = if self.lexical_slots {
+                        previous
+                    } else {
+                        self.previous
+                            .as_ref()
+                            .and_then(|p| p.lambda_in(parent, *_lambda_id))
+                    };
+                    let id = self.body(unit, owner).or(retained).unwrap_or_else(|| {
+                        if self.owner(source).is_none() {
+                            source
+                        } else {
+                            BodyId::fresh()
+                        }
+                    });
+                    self.register(id, unit, owner);
+                    if id != source {
+                        self.origins.insert(id, self.source_body(source));
+                    }
                     parents.push(id);
                 }
                 AstEvent::ExitExpr(Expr {

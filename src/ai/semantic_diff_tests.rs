@@ -683,6 +683,7 @@ fn semantic_diff_shared_caller_work_on_dense_graphs() {
                 impacted_callers: vec![],
                 recursive: false,
                 forwarding: false,
+
                 matching: MatchKind::Exact,
                 public_api: PublicApiChange::Unchanged,
                 renamed_to: Some(None),
@@ -787,6 +788,110 @@ fn main() {}";
             serde_json::to_value(compare(&old, &retained, false).unwrap()).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
+    }
+}
+
+#[test]
+fn default_method_added_copies_preserve_declared_semantics() {
+    for generic in [false, true] {
+        for reverse in [false, true] {
+            for nested in [false, true] {
+                let (decl, ty) = if generic {
+                    ("I<T>", "I<i64>")
+                } else {
+                    ("I", "I")
+                };
+                let body = if nested {
+                    "let f = |x:i64| { let g = |y:i64| y+1; println(g(x)); }; f(1);"
+                } else {
+                    "println(1);"
+                };
+                let declarations = format!(
+                    "interface {decl} {{ fn f(self) {{ {body} }} }} class C implements {ty} {{}}"
+                );
+                let calls = format!("fn call(c:{ty}) {{ c.f(); }} fn main() {{ call(new C()); }}");
+                let base = format!("{declarations} {calls}");
+                let extra = format!("class E implements {ty} {{}}");
+                let added = if reverse {
+                    format!("{extra} {base}")
+                } else {
+                    format!("{base} {extra}")
+                };
+                let edited = added
+                    .replace("println(1)", "println(2)")
+                    .replace("y+1", "y+2");
+                eprintln!(
+                    "inherited cold oracle generic={generic} reverse={reverse} nested={nested}"
+                );
+                inherited_semantic_oracle(&[&base, &added, &edited, &base, &base]);
+            }
+        }
+    }
+}
+
+// Reporting provenance for injected copies depends on retained ownership; the
+// reference CLI's working reports must keep those bytes. Compare compiler facts
+// to a cold capture, and independently compare sparse and exhaustive reporting
+// over the same retained capture. The CLI matrix checks reference wire equality.
+fn inherited_semantic_oracle(sources: &[&str]) {
+    let scratch = tree::Scratch::new().unwrap();
+    let opts = Options {
+        root: scratch.0.clone(),
+        entry: Some("main.wi".into()),
+        project: false,
+        base: String::new(),
+        fail_on_growth: false,
+        fail_on_contract_removal: false,
+        fail_on_result_change: false,
+    };
+    let mut revision = crate::compiler_db::revision::AnalysisRevision::default();
+    let mut previous: Option<Capture> = None;
+    for source in sources {
+        fs::write(scratch.0.join("main.wi"), source).unwrap();
+        let warm = analyze(&opts, &scratch, &mut revision, Path::new("main.wi")).unwrap();
+        let cold = analyze(
+            &opts,
+            &scratch,
+            &mut crate::compiler_db::revision::AnalysisRevision::default(),
+            Path::new("main.wi"),
+        )
+        .unwrap();
+        let declared = |capture: &Capture| {
+            capture
+                .baseline
+                .facts
+                .iter()
+                .filter(|(_, fact)| fact.signature.is_some())
+                .map(|(key, fact)| (key.clone(), fact.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(declared(&warm), declared(&cold), "{source}");
+        for key in declared(&cold).keys() {
+            assert_eq!(
+                warm.io_categories.get(key),
+                cold.io_categories.get(key),
+                "{key}: {source}"
+            );
+        }
+        assert_eq!(warm.contracts, cold.contracts, "{source}");
+        assert_eq!(warm.violations, cold.violations, "{source}");
+        if let Some(base) = &previous {
+            let keys: BTreeSet<String> = base
+                .baseline
+                .facts
+                .keys()
+                .chain(warm.baseline.facts.keys())
+                .cloned()
+                .collect();
+            for policy in [false, true] {
+                assert_eq!(
+                    wire(&compare(base, &warm, policy).unwrap()),
+                    wire(&compare_keys(base, &warm, policy, keys.clone()).unwrap()),
+                    "{source}"
+                );
+            }
+        }
+        previous = Some(warm);
     }
 }
 
@@ -3142,7 +3247,7 @@ fn semantic_diff_short_output_budget_and_linear_change_counts() {
     let original_json = wire(&changed);
     let one = changed.human(false);
     assert!(
-        one.contains("Effects added:") && one.contains("may-io"),
+        one.contains("now may:") && one.contains("write to the console"),
         "{one}"
     );
     assert!(!one.contains("Contract unchanged"), "{one}");
@@ -3154,7 +3259,7 @@ fn semantic_diff_short_output_budget_and_linear_change_counts() {
     for count in [1, 16, 64, 256] {
         changed.changes = vec![template.clone(); count];
         let text = changed.human(false);
-        assert_eq!(text.matches("Effects added:").count(), count);
+        assert_eq!(text.matches("now may:").count(), count);
         let per_change = (text.len() - short.len()) / count;
         if let Some(previous) = previous {
             assert_eq!(per_change, previous);

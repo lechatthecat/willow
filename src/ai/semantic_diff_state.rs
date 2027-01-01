@@ -151,6 +151,12 @@ fn report_function(
 }
 
 impl ReportState {
+    pub(super) fn presentation_functions(&self) -> impl Iterator<Item = (&String, &Function)> {
+        self.functions
+            .iter()
+            .filter_map(|(id, function)| self.ids.get(id).map(|key| (key, function.as_ref())))
+    }
+
     pub(super) fn new(
         snapshot: &Snapshot,
         ids: im::OrdMap<String, String>,

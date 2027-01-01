@@ -131,31 +131,25 @@ impl Report {
     /// Human summary does not serialize proof trees or duplicate effect evidence.
     /// --explain retains the complete pretty-printed v4 report in the CLI.
     pub fn human_summary(&self) -> String {
+        let changes = self
+            .summary
+            .effects
+            .as_ref()
+            .map_or(&[][..], |effects| effects.changes.as_slice());
+        let mut names = text::Names::new(
+            changes,
+            self.changes.iter().map(|c| c.symbol.as_str()),
+            &self.display_names,
+            &self.summary.semantic.human_names,
+        );
+        names.resolve(changes, &self.summary.semantic, &self.display_names);
         let mut text = format!(
-            "Semantic verification: {}\nContract comparisons: {}; effect changes: {}\nContract violations: {}; policy violations: {}\n",
+            "Semantic verification: {}\nContract comparisons: {}; effect changes: {}\n",
             self.status,
             self.changes.len(),
-            self.summary
-                .effects
-                .as_ref()
-                .map_or(0, |effects| effects.changes.len()),
-            self.summary.contract_violations(),
-            self.summary.policy_violations()
+            changes.len()
         );
-        for scope in &self.summary.semantic.unchecked {
-            text.push_str(&format!("Not checked: {scope}\n"));
-        }
-        if let Some(effects) = &self.summary.effects {
-            for change in &effects.changes {
-                if change.body_changed {
-                    text.push_str(&format!(
-                        "{}:\n",
-                        matching::human_name(&change.symbol, &self.display_names)
-                    ));
-                    change.human_body(&mut text, &self.display_names, false);
-                }
-            }
-        }
+        text.push_str(&text::changes(changes, &names, &self.human_locations));
         if let Some(approval) = &self.summary.approval {
             text.push_str(&format!(
                 "Approval: {}; specification provenance: {}\n",
@@ -166,7 +160,7 @@ impl Report {
         for change in &self.changes {
             text.push_str(&format!(
                 "{}: contract {}; implementation verified={}\n",
-                matching::human_name(&change.symbol, &self.display_names),
+                names.get(&change.symbol),
                 change.contract_preserved.as_str(),
                 change.implementation_verified
             ));
@@ -174,13 +168,12 @@ impl Report {
                 text.push_str(&format!("  Unknown: {reason}\n"));
             }
         }
-        for reason in &self.summary.semantic.uncertainty {
-            text.push_str(&format!(
-                "Incomplete: {}\n",
-                matching::human_name(reason, &self.display_names)
-            ));
-        }
-        text.push_str("Details: --explain; structured report: --format json.\n");
+        text::summary(
+            &mut text,
+            &self.summary.semantic,
+            &names,
+            &self.display_names,
+        );
         text
     }
 }
@@ -534,9 +527,10 @@ fn transaction(
     summary.policy_violations = Some(policy_violations);
     summary.uncertainty = uncertainty;
     summary.contract_diagnostic_positions.clear();
+    comparison_display_names(&mut report.display_names, &a, &b, &compared.changes);
     let report = SemanticDiff {
         display_names: report.display_names,
-        human_locations: Default::default(),
+        human_locations: report.human_locations,
         schema: "willow.semantic-diff.v4",
         status,
         base: Some(RevisionDescription {
@@ -605,6 +599,24 @@ fn transaction(
             && tree::target_inputs(&root, true)? == target)
     };
     finalize(&root, report, format, lock, request.scope.receipt(), stable)
+}
+
+// Reuse the captured source-to-comparison mapping. Module proof names are not
+// display names; guessing their namespace loses collisions with the entry file.
+fn comparison_display_names(
+    names: &mut DisplayNames,
+    before: &comparison::Snapshot,
+    after: &comparison::Snapshot,
+    changes: &[comparison::ComparisonChange],
+) {
+    let wanted: std::collections::HashSet<_> = changes.iter().map(|c| c.symbol.as_str()).collect();
+    for (names, snapshot) in [(&mut names.0, before), (&mut names.1, after)] {
+        for (source, symbol) in &snapshot.source_symbols {
+            if wanted.contains(symbol.as_str()) {
+                names.insert(symbol.clone(), source.clone());
+            }
+        }
+    }
 }
 
 fn finalize(

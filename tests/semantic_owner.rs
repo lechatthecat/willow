@@ -243,6 +243,35 @@ fn cache_hits(output: &Output) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn run_admitted_query(project: &Project, args: &[&str]) -> Output {
+    assert!(args[0] != "rename" || args.contains(&"--dry-run"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut fallback: Option<Output> = None;
+    loop {
+        let output = run_with_stats(project, args);
+        if let Some(previous) = &fallback {
+            assert_eq!(previous.status.code(), output.status.code(), "{args:?}");
+            assert_eq!(previous.stdout, output.stdout, "{args:?}");
+        }
+        // Discovery deliberately falls back when its short admission budget is
+        // exhausted. That local query cannot warm the owner's cache. Wait for
+        // admission, not a cache hit: an admitted rebuild must still fail the
+        // reuse assertions below. The deadline is only a hang guard.
+        let unavailable = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line.starts_with("willow-query-cache semantic owner unavailable: "));
+        if !unavailable {
+            return output;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "owner never admitted {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fallback = Some(output);
+    }
+}
+
 fn run_with_stats(project: &Project, args: &[&str]) -> Output {
     project
         .command(true)
@@ -251,6 +280,81 @@ fn run_with_stats(project: &Project, args: &[&str]) -> Output {
         .args(args)
         .output()
         .unwrap()
+}
+
+fn read_owner_frame(stream: &mut std::net::TcpStream) -> serde_json::Value {
+    use std::io::Read;
+    let mut length = [0u8; 8];
+    stream.read_exact(&mut length).unwrap();
+    ciborium::from_reader(stream.take(u64::from_be_bytes(length))).unwrap()
+}
+
+fn write_owner_frame(stream: &mut std::net::TcpStream, value: &serde_json::Value) {
+    use std::io::Write;
+    let mut bytes = Vec::new();
+    ciborium::into_writer(value, &mut bytes).unwrap();
+    stream
+        .write_all(&(bytes.len() as u64).to_be_bytes())
+        .unwrap();
+    stream.write_all(&bytes).unwrap();
+}
+
+#[test]
+fn semantic_owner_warmup_recovers_after_unavailable_discovery() {
+    let project = Project::new();
+    start_with_stats(&project);
+    let endpoint = project.0.join("cache/owner/endpoint.json");
+    let original = fs::read(&endpoint).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    fs::write(
+        &endpoint,
+        serde_json::to_vec(&serde_json::json!({
+            "address": listener.local_addr().unwrap(),
+            "token": "test-only",
+            "pid": std::process::id(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(read_owner_frame(&mut peer)["token"], "test-only");
+        // Restore discovery before rejecting the first query. Its local
+        // fallback leaves the real owner cold; the helper must admit another
+        // query before the test can require subsequent cache hits.
+        fs::write(endpoint, original).unwrap();
+        write_owner_frame(
+            &mut peer,
+            &serde_json::json!({"Hello": {"compatible": false}}),
+        );
+    });
+    let args = ["refs", "worker::leaf", "--format", "json"];
+    let first = run_admitted_query(&project, &args);
+    server.join().unwrap();
+    assert!(
+        cache_hits(&first).is_empty(),
+        "first admitted query is cold"
+    );
+    let warm = run_admitted_query(&project, &args);
+    assert_eq!(first.stdout, warm.stdout);
+    assert!(
+        !cache_hits(&warm).is_empty(),
+        "second admitted query is warm"
+    );
+    project.write(
+        "src/worker.wi",
+        "pub fn leaf(x: i64) -> i64 { return x + 2; }",
+    );
+    let changed = run_admitted_query(&project, &args);
+    assert!(
+        cache_hits(&changed).is_empty(),
+        "an admitted rebuild must not be retried into a cache hit"
+    );
+    let updated = run_admitted_query(&project, &args);
+    assert_eq!(changed.stdout, updated.stdout);
+    assert!(!cache_hits(&updated).is_empty());
 }
 
 fn start_with_stats(project: &Project) {
@@ -284,14 +388,14 @@ fn semantic_owner_warm_queries_reuse_resident_indexes_on_increasing_projects() {
         for command in commands() {
             let mut args = command;
             args.extend(["--format", "json"]);
-            let first = run_with_stats(&project, &args);
+            let first = run_admitted_query(&project, &args);
             assert!(
                 first.status.success(),
                 "{args:?}: {}",
                 String::from_utf8_lossy(&first.stderr)
             );
             for _ in 0..2 {
-                let repeated = run_with_stats(&project, &args);
+                let repeated = run_admitted_query(&project, &args);
                 assert_eq!(first.status.code(), repeated.status.code());
                 assert_eq!(first.stdout, repeated.stdout, "{args:?}");
                 let hits = cache_hits(&repeated);
@@ -491,25 +595,7 @@ fn semantic_owner_standalone_symlink_retarget_observes_new_source() {
 
 #[test]
 fn semantic_owner_unavailable_busy_and_incompatible_fall_back_without_waiting_for_work() {
-    use std::{
-        io::{Read, Write},
-        net::TcpListener,
-        sync::mpsc,
-        time::Duration,
-    };
-    fn read_frame(stream: &mut std::net::TcpStream) -> serde_json::Value {
-        let mut length = [0u8; 8];
-        stream.read_exact(&mut length).unwrap();
-        ciborium::from_reader(stream.take(u64::from_be_bytes(length))).unwrap()
-    }
-    fn frame(stream: &mut std::net::TcpStream, value: &serde_json::Value) {
-        let mut bytes = Vec::new();
-        ciborium::into_writer(value, &mut bytes).unwrap();
-        stream
-            .write_all(&(bytes.len() as u64).to_be_bytes())
-            .unwrap();
-        stream.write_all(&bytes).unwrap();
-    }
+    use std::{net::TcpListener, sync::mpsc, time::Duration};
     let project = Project::new();
     let endpoint = project.0.join("cache/owner/endpoint.json");
     let original = fs::read(&endpoint).unwrap();
@@ -529,14 +615,14 @@ fn semantic_owner_unavailable_busy_and_incompatible_fall_back_without_waiting_fo
             let (mut peer, _) = listener.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            let hello = read_frame(&mut peer);
+            let hello = read_owner_frame(&mut peer);
             assert_eq!(hello["token"], "test-only");
-            frame(
+            write_owner_frame(
                 &mut peer,
                 &serde_json::json!({"Hello":{"compatible":compatible}}),
             );
             if compatible {
-                let request = read_frame(&mut peer);
+                let request = read_owner_frame(&mut peer);
                 assert!(request.get("Semantic").is_some());
                 // Explicitly keep the owner occupied until the client has
                 // completed its in-process fallback; no timer releases work.

@@ -1238,3 +1238,948 @@ fn verify_edit_concise_text_budgets_preserve_status_and_full_reports() {
         }
     }
 }
+
+/// Set WILLOW_VERIFY_EDIT_REFERENCE to a binary built before presentation edits
+/// to compare wire bytes, detailed evidence and exit codes on identical trees.
+#[test]
+fn verify_edit_summary_wire_and_exit_compatibility() {
+    let root = std::env::temp_dir().join(format!("willow-summary-compat-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.name", "Fixture"]);
+    git(&root, &["config", "user.email", "fixture@example.invalid"]);
+    let (mut cases, named) = verify_edit_summary_cases();
+    cases.sort_by_key(|(label, ..)| !label.contains("inherited-class"));
+    let reference = std::env::var_os("WILLOW_VERIFY_EDIT_REFERENCE");
+    let mut byte_mismatches = Vec::new();
+    for (label, base, target, flags) in cases {
+        fs::write(root.join("main.wi"), base).unwrap();
+        fs::write(
+            root.join("project.toml"),
+            "[project]\nname=\"fixture\"\nversion=\"0.1.0\"\nentry=\"main.wi\"\n",
+        )
+        .unwrap();
+        if matches!(
+            label,
+            "names" | "imported-only" | "inherited-nested-body-edited"
+        ) {
+            fs::write(root.join("helper.wi"), &named).unwrap();
+            git(&root, &["add", "helper.wi"]);
+        }
+        git(&root, &["add", "main.wi", "project.toml"]);
+        git(&root, &["commit", "--allow-empty", "-qm", "Fixture"]);
+        let protected = git(&root, &["rev-parse", "HEAD"]);
+        fs::write(root.join("main.wi"), target).unwrap();
+        if matches!(
+            label,
+            "names" | "imported-only" | "inherited-nested-body-edited"
+        ) {
+            fs::write(root.join("helper.wi"), named.replace("{ x }", "{ x+1 }")).unwrap();
+        }
+        if label == "protected" {
+            git(&root, &["add", "main.wi"]);
+            git(&root, &["commit", "-qm", "Unapproved contract edit"]);
+        }
+        let commit = git(&root, &["rev-parse", "HEAD"]);
+        for schema in ["v3", "v4"] {
+            let mismatches_before = byte_mismatches.len();
+            let run = |binary: &std::ffi::OsStr, format: &[&str]| {
+                let mut cmd = Command::new(binary);
+                cmd.current_dir(&root).args([
+                    "verify-edit",
+                    "--base",
+                    commit.trim(),
+                    "--entry",
+                    "main.wi",
+                    "--schema",
+                    schema,
+                ]);
+                if schema == "v4" {
+                    cmd.args(["--protected-base", protected.trim()]);
+                }
+                cmd.args(&flags).args(format).output().unwrap()
+            };
+            let binary = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_willow"));
+            let json = run(binary, &["--format", "json"]);
+            let full = run(binary, &["--explain"]);
+            let short = run(binary, &[]);
+            assert_eq!(short.status.code(), json.status.code(), "{label}/{schema}");
+            assert_eq!(full.status.code(), json.status.code(), "{label}/{schema}");
+            let parsed: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+            assert_eq!(parsed["schema"], format!("willow.semantic-diff.{schema}"));
+            let text = String::from_utf8(short.stdout.clone()).unwrap();
+            assert_verify_edit_summary_text(label, schema, &text);
+            assert_inherited_summary_json(label, schema, &parsed, json.status.code());
+            if let Some(reference) = &reference {
+                let old_json = run(reference, &["--format", "json"]);
+                let old_full = run(reference, &["--explain"]);
+                let old_short = run(reference, &[]);
+                if matches!(
+                    label,
+                    "inherited-class-added"
+                        | "inherited-class-removed-reordered"
+                        | "nested-inherited-class-added"
+                        | "nested-inherited-class-removed"
+                        | "inherited-nested-body-edited"
+                ) {
+                    for old in [&old_json, &old_full, &old_short] {
+                        assert_eq!(old.status.code(), Some(101), "{label}/{schema}");
+                        assert!(old.stdout.is_empty(), "{label}/{schema}");
+                        assert!(String::from_utf8_lossy(&old.stderr).contains(
+                            if label.starts_with("nested-") {
+                                "unsolved body"
+                            } else {
+                                "deferred compiler query: TypedBody"
+                            }
+                        ));
+                    }
+                    eprintln!(
+                        "summary repaired {label}/{schema}: reference exit=101 stdout=0; repaired exit={} complete JSON with inherited effect regression assertions",
+                        json.status.code().unwrap()
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    json.status.code(),
+                    old_json.status.code(),
+                    "{label}/{schema}"
+                );
+                record_wire_mismatch(
+                    &mut byte_mismatches,
+                    &format!("{label}/{schema} JSON"),
+                    &json.stdout,
+                    &old_json.stdout,
+                );
+                assert_eq!(
+                    full.status.code(),
+                    old_full.status.code(),
+                    "{label}/{schema}"
+                );
+                record_wire_mismatch(
+                    &mut byte_mismatches,
+                    &format!("{label}/{schema} explain"),
+                    &full.stdout,
+                    &old_full.stdout,
+                );
+                assert_eq!(
+                    short.status.code(),
+                    old_short.status.code(),
+                    "{label}/{schema}"
+                );
+            }
+            eprintln!(
+                "summary compatibility {label}/{schema}: exit={}{}",
+                json.status.code().unwrap(),
+                if byte_mismatches.len() != mismatches_before {
+                    "; byte mismatch (reported at end)"
+                } else if reference.is_some() {
+                    "; strict JSON/explain comparison passed (approved release fields reported separately)"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    for binary in
+        std::iter::once(std::ffi::OsString::from(env!("CARGO_BIN_EXE_willow"))).chain(reference)
+    {
+        let invalid = Command::new(binary)
+            .args(["verify-edit", "--schema", "invalid"])
+            .output()
+            .unwrap();
+        assert_eq!(invalid.status.code(), Some(2));
+    }
+    assert!(byte_mismatches.is_empty(), "{}", byte_mismatches.join("\n"));
+}
+
+// Retain strict byte equality while reporting every fixture affected by a
+// mismatch. A diagnostic must not prevent the rest of the matrix from running.
+fn record_wire_mismatch(errors: &mut Vec<String>, label: &str, actual: &[u8], reference: &[u8]) {
+    if actual == reference {
+        return;
+    }
+    if release_metadata_compatible(actual, reference) {
+        eprintln!("approved release metadata {label}: compiler_version 0.1.18 -> 0.1.19 only");
+        return;
+    }
+    let offset = actual
+        .iter()
+        .zip(reference)
+        .position(|(a, b)| a != b)
+        .unwrap_or(actual.len().min(reference.len()));
+    let context = |bytes: &[u8]| {
+        String::from_utf8_lossy(&bytes[offset.saturating_sub(40)..(offset + 80).min(bytes.len())])
+            .into_owned()
+    };
+    errors.push(format!(
+        "{label}: bytes differ at {offset}; actual={:?}; reference={:?}",
+        context(actual),
+        context(reference)
+    ));
+}
+
+// Compare original bytes, changing only the explicitly approved JSON field value.
+// Tokenize strings so quoted source text cannot masquerade as a metadata key.
+fn release_metadata_compatible(actual: &[u8], reference: &[u8]) -> bool {
+    if serde_json::from_slice::<serde_json::Value>(actual).is_err() {
+        return false;
+    }
+    let mut compared = actual.to_vec();
+    let mut i = 0;
+    let mut changed = false;
+    while i < actual.len() {
+        if actual[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < actual.len() && actual[i] != b'"' {
+            if actual[i] == b'\\' {
+                i += 1;
+            }
+            i += 1;
+        }
+        i += 1;
+        if &actual[start..i] != b"\"compiler_version\"" {
+            continue;
+        }
+        let mut value = i;
+        while actual.get(value).is_some_and(u8::is_ascii_whitespace) {
+            value += 1;
+        }
+        if actual.get(value) != Some(&b':') {
+            continue;
+        }
+        value += 1;
+        while actual.get(value).is_some_and(u8::is_ascii_whitespace) {
+            value += 1;
+        }
+        if actual.get(value..value + 8) == Some(b"\"0.1.19\"") {
+            compared[value + 6] = b'8';
+            changed = true;
+        }
+    }
+    changed && compared == reference
+}
+
+#[test]
+fn summary_reference_release_allowance_is_field_and_version_specific() {
+    for separator in [":", ": ", ":\n  "] {
+        let old = format!(
+            "{{\"nested\":[{{\"compiler_version\"{separator}\"0.1.18\",\"status\":1}}]}}\n"
+        );
+        let new = old.replace("0.1.18", "0.1.19");
+        assert!(release_metadata_compatible(new.as_bytes(), old.as_bytes()));
+        assert!(!release_metadata_compatible(old.as_bytes(), new.as_bytes()));
+        for other in ["0.1.17", "0.1.20", "0.2.19", "0.1.190"] {
+            assert!(!release_metadata_compatible(
+                new.replace("0.1.19", other).as_bytes(),
+                old.as_bytes()
+            ));
+            assert!(!release_metadata_compatible(
+                new.as_bytes(),
+                old.replace("0.1.18", other).as_bytes()
+            ));
+        }
+        for wrong in [
+            new.replace("status\":1", "status\":2"),
+            new.replace("nested", "other"),
+            format!(" {new}"),
+            new.replace("compiler_version", "tool_version"),
+        ] {
+            assert!(!release_metadata_compatible(
+                wrong.as_bytes(),
+                old.as_bytes()
+            ));
+        }
+    }
+    let quoted = br#"{"source":"\"compiler_version\":\"0.1.19\""}"#;
+    let old = String::from_utf8_lossy(quoted).replace("0.1.19", "0.1.18");
+    assert!(!release_metadata_compatible(quoted, old.as_bytes()));
+    assert!(!release_metadata_compatible(
+        b"compiler_version: 0.1.19",
+        b"compiler_version: 0.1.18"
+    ));
+}
+
+#[track_caller]
+fn assert_inherited_summary_json(
+    label: &str,
+    schema: &str,
+    report: &serde_json::Value,
+    exit: Option<i32>,
+) {
+    let changes = if schema == "v4" {
+        &report["summary"]["effects"]["changes"]
+    } else {
+        &report["changes"]
+    };
+    if label == "inherited-nested-body-edited" {
+        // Structural lambda correspondence includes the body shape. Editing
+        // that shape conservatively removes/adds records, as for ordinary
+        // lambdas on the reference, even without new source capabilities.
+        assert_eq!(exit, Some(1), "{report}");
+        assert_eq!(report["status"], "complete");
+        assert_eq!(report["summary"]["effect_growth"], 5);
+        let contract_violations = u64::from(schema == "v4");
+        assert_eq!(
+            report["summary"]["contract_violations"],
+            contract_violations
+        );
+        assert_eq!(
+            report["summary"]["policy_violations"],
+            5 + contract_violations
+        );
+        if schema == "v4" {
+            // The unrelated verified helper remains a separate protected-contract
+            // comparison when the interface's immutable definition changes.
+            assert!(
+                report["changes"].as_array().unwrap().iter().any(|change| {
+                    change["symbol"] == "$local::helper::score"
+                        && change["contract_preserved"] == "NOT_PRESERVED"
+                        && change["implementation_verified"] == true
+                        && change["unknown_reasons"]
+                            == serde_json::json!(["data declarations or immutable domains changed"])
+                }),
+                "{report}"
+            );
+        }
+        assert!(
+            changes
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| change["symbol"]
+                    .as_str()
+                    .is_some_and(|key| key.contains("I::f"))
+                    && change["body_changed"] == true
+                    && change["effects"]["added"] == serde_json::json!([])
+                    && change["effects"]["removed"] == serde_json::json!([])),
+            "{report}"
+        );
+        return;
+    }
+    let added = matches!(
+        label,
+        "inherited-class-added"
+            | "inherited-class-added-reordered"
+            | "nested-inherited-class-added"
+    );
+    let removed = matches!(
+        label,
+        "inherited-class-removed"
+            | "inherited-class-removed-reordered"
+            | "nested-inherited-class-removed"
+    );
+    if !added && !removed {
+        return;
+    }
+    let retained_operation = label == "inherited-class-removed-reordered";
+    assert_eq!(
+        exit,
+        Some(i32::from(added || retained_operation)),
+        "{label}/{schema}"
+    );
+    assert_eq!(report["status"], "complete");
+    let growth = report["summary"]["effect_growth"].as_u64().unwrap();
+    assert_eq!(growth > 0, added || retained_operation, "{report}");
+    if retained_operation {
+        assert_eq!(growth, 1, "{report}");
+        assert!(
+            changes
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| change["symbol"]
+                    .as_str()
+                    .is_some_and(|key| key.contains("C::f"))
+                    && change["effects"]["added"]
+                        .as_array()
+                        .is_some_and(|effects| effects
+                            .iter()
+                            .any(|effect| effect == "io-operation:console:println"))),
+            "{report}"
+        );
+    }
+    assert_eq!(report["summary"]["policy_violations"], growth);
+    let delta = if added { "added" } else { "removed" };
+    assert!(
+        changes
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["symbol"]
+                .as_str()
+                .is_some_and(|symbol| symbol.contains("E::f"))
+                && change["effects"][delta]
+                    .as_array()
+                    .is_some_and(|effects| effects
+                        .iter()
+                        .any(|effect| effect == "may-io:console"))),
+        "{report}"
+    );
+}
+
+#[track_caller]
+fn assert_nested_body_summary_text(schema: &str, text: &str) {
+    assert!(!text.contains("$default$"), "{text}");
+    let mut heading = "";
+    for line in text.lines() {
+        if !line.starts_with(' ') {
+            heading = line;
+        }
+        if let Some(callers) = line.strip_prefix("  also reaches: ") {
+            for caller in callers.split(", ") {
+                assert!(
+                    heading != caller
+                        && !heading
+                            .strip_prefix(caller)
+                            .is_some_and(|suffix| suffix.starts_with(' ')),
+                    "{text}"
+                );
+            }
+        }
+    }
+    let contract_violations = usize::from(schema == "v4");
+    let totals = format!(
+        "Contract violations: {contract_violations}; policy violations: {}",
+        3 + contract_violations
+    );
+    assert_eq!(
+        text.lines().filter(|line| *line == totals).count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.lines()
+            .filter(|line| *line == "score body changed")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("3 functions broke --fail-on effect-growth:")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("compiler candidate-set changes").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains("call: Policy effect-growth includes compiler candidate-set changes;"),
+        "{text}"
+    );
+}
+
+#[track_caller]
+fn assert_verify_edit_summary_text(label: &str, schema: &str, text: &str) {
+    if label == "inherited-nested-body-edited" {
+        assert_nested_body_summary_text(schema, text);
+    }
+    for internal in ["io-operation:", "io-callee:", "::function::", "exact"] {
+        assert!(!text.contains(internal), "{label}/{schema}: {text}");
+    }
+    if matches!(label, "multi-class" | "multi-interface") {
+        assert!(
+            !text.contains("C::f now") && !text.contains("I::f now"),
+            "{text}"
+        );
+        assert_eq!(text.matches("write to the console").count(), 2, "{text}");
+    }
+    if label == "lambda-shift" {
+        assert!(!text.contains("Renamed to:"), "{text}");
+    }
+    if label == "io-call-added" {
+        assert!(text.contains("now calls I/O function: log"), "{text}");
+    }
+    if matches!(label, "interface-callee-added" | "interface-callee-removed") {
+        let line = text
+            .lines()
+            .find(|line| line.contains("calls I/O function:"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            matches!(
+                line.trim(),
+                "now calls I/O function: I::f" | "no longer calls I/O function: I::f"
+            ),
+            "{text}"
+        );
+        assert!(!line.contains("D::f") && !line.contains("E::f"), "{text}");
+    }
+    if label == "already-console" {
+        assert!(
+            !text.contains("use the console") && !text.contains("write to the console"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("call analysis now may")
+                && !text.contains("call analysis no longer may"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("(function)") && !text.contains("(method)"),
+            "{text}"
+        );
+    }
+    if matches!(
+        label,
+        "inherited-class-added"
+            | "inherited-class-added-reordered"
+            | "nested-inherited-class-added"
+            | "inherited-class-removed-reordered"
+    ) {
+        let line = text
+            .lines()
+            .find(|l| l.contains("broke --fail-on effect-growth:"))
+            .unwrap_or_else(|| panic!("{label}/{schema}: {text}"));
+        assert!(line.starts_with("1 function broke"), "{text}");
+        let name = line.split_once(": ").unwrap().1;
+        assert_eq!(
+            text.matches("compiler candidate-set changes").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "  {name}: Policy effect-growth includes compiler candidate-set changes;"
+            )),
+            "{text}"
+        );
+    }
+    if label.starts_with("nested-inherited-class-") {
+        assert!(
+            !text.contains("<lambda in E::f>") && !text.contains("<lambda in C::f>"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("now may:") && !text.contains("no longer may:"),
+            "{text}"
+        );
+    }
+    if label == "lambda-two" {
+        assert!(
+            text.contains("3 functions broke --fail-on effect-growth"),
+            "{text}"
+        );
+        assert!(text.contains("source offset"), "{text}");
+    }
+    if matches!(
+        label,
+        "first-method-call"
+            | "last-method-call"
+            | "edited-first-call"
+            | "unchanged-represented-source"
+    ) {
+        assert!(
+            !text.contains("declaration added") && !text.contains("declaration removed"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("0 functions broke") && !text.contains("D::f"),
+            "{text}"
+        );
+    }
+    if matches!(
+        label,
+        "first-method-call" | "last-method-call" | "unchanged-represented-source"
+    ) {
+        assert!(
+            !text.contains("call analysis now may")
+                && !text.contains("call analysis no longer may"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("(function)") && !text.contains("(method)"),
+            "{text}"
+        );
+    }
+    if label == "unchanged-represented-source" {
+        assert!(
+            !text.contains("now calls I/O function: main\n")
+                && !text.contains("now calls I/O function: call\n"),
+            "{text}"
+        );
+        assert_eq!(text.matches("now calls I/O function:").count(), 1, "{text}");
+    }
+    if label == "method-propagation" {
+        assert!(
+            text.contains("3 functions broke --fail-on effect-growth: f, log, main"),
+            "{text}"
+        );
+        assert_eq!(text.matches("write to the console").count(), 1, "{text}");
+    }
+    if label == "inherited-method" {
+        assert_eq!(text.matches("write to the console").count(), 1, "{text}");
+        assert!(
+            !text.contains("declarations") && !text.contains("function records"),
+            "{text}"
+        );
+    }
+    if label == "growth" || label == "project" {
+        assert_eq!(text.matches("write to the console").count(), 1, "{text}");
+        assert!(text.contains("also reaches: main, total"), "{text}");
+        assert!(
+            text.contains("3 functions broke --fail-on effect-growth: main, score, total"),
+            "{text}"
+        );
+        assert!(text.contains("score (main.wi:1:"), "{text}");
+    }
+    if label == "removed" || label == "weakened" {
+        assert!(
+            text.contains("1 function broke --fail-on contract-removal: f"),
+            "{text}"
+        );
+    }
+    if label == "result" {
+        assert!(
+            text.contains("1 function broke --fail-on result-change: f"),
+            "{text}"
+        );
+    }
+
+    if matches!(label, "names" | "imported-only") {
+        assert!(text.contains("helper.wi: score body changed"), "{text}");
+    }
+    if matches!(label, "names" | "imported-only") && schema == "v4" {
+        assert!(text.contains("main.wi: score: contract PROVEN"), "{text}");
+        assert!(text.contains("helper.wi: score: contract PROVEN"), "{text}");
+        assert!(!text.contains("$local") && !text.contains("\n: "), "{text}");
+    }
+}
+
+type SummaryCase = (&'static str, String, String, Vec<&'static str>);
+
+fn verify_edit_summary_cases() -> (Vec<SummaryCase>, String) {
+    let chain = "fn score(x:i64)->i64 { x*x+1 }\nfn total(n:i64)->i64 { score(n) }\nfn main() { total(10); }";
+    let output = chain.replace("x*x+1", "println(x); x*x+1");
+    let pure = "@pure @verified fn f(x:i64)->i64 requires x>=0 && x<100 ensures result>=0 { x } fn main() {}";
+    let named = pure
+        .split(" fn main")
+        .next()
+        .unwrap()
+        .replace("fn f", "pub fn score");
+    let names_base = format!("import helper; {named} fn main() {{ score(1); helper::score(1); }}");
+    let method =
+        "fn log() {} class C { pub fn f(self) { log(); } } fn main() { let c=new C(); c.f(); }";
+    let inherited =
+        "interface I { fn f(self) {} } class C implements I {} fn main() { let c=new C(); c.f(); }";
+    let mut cases = vec![
+        (
+            "method-propagation",
+            method.into(),
+            method.replace("fn log() {}", "fn log() { println(1); }"),
+            vec!["--fail-on", "effect-growth"],
+        ),
+        (
+            "inherited-method",
+            inherited.into(),
+            inherited.replace("f(self) {}", "f(self) { println(1); }"),
+            vec!["--fail-on", "effect-growth"],
+        ),
+        ("unchanged", chain.to_owned(), chain.to_owned(), vec![]),
+        (
+            "growth",
+            chain.to_owned(),
+            output.clone(),
+            vec!["--fail-on", "effect-growth"],
+        ),
+        ("decrease", output, chain.to_owned(), vec![]),
+        (
+            "recursive",
+            "fn f(n:i64) { if n>0 { f(n-1); } } fn main() { f(2); }".into(),
+            "fn f(n:i64) { println(n); if n>0 { f(n-1); } } fn main() { f(2); }".into(),
+            vec!["--fail-on", "effect-growth"],
+        ),
+        (
+            "removed",
+            "@effects(no_io) fn f() {} fn main() {}".into(),
+            "fn f() {} fn main() {}".into(),
+            vec!["--fail-on", "contract-removal"],
+        ),
+        (
+            "weakened",
+            "@effects(no_wait) fn f() {} fn main() {}".into(),
+            "@effects(no_block) fn f() {} fn main() {}".into(),
+            vec!["--fail-on", "contract-removal"],
+        ),
+        (
+            "violation",
+            "@effects(no_io) fn f() {} fn main() {}".into(),
+            "@effects(no_io) fn f() { println(1); } fn main() {}".into(),
+            vec![],
+        ),
+        (
+            "result",
+            pure.into(),
+            pure.replace("{ x }", "{ x+1 }"),
+            vec!["--fail-on", "result-change"],
+        ),
+        (
+            "contract",
+            pure.into(),
+            pure.replace("requires x>=0", "requires x>=10"),
+            vec![],
+        ),
+        (
+            "protected",
+            pure.into(),
+            pure.replace("requires x>=0", "requires x>=10"),
+            vec![],
+        ),
+        (
+            "incomplete",
+            chain.into(),
+            "fn main() { missing(); }".into(),
+            vec![],
+        ),
+        (
+            "project",
+            chain.into(),
+            chain.replace("x*x+1", "println(x); x*x+1"),
+            vec!["--project", "--fail-on", "effect-growth"],
+        ),
+        (
+            "names",
+            names_base.clone(),
+            names_base.replace("{ x }", "{ x+1 }"),
+            vec![],
+        ),
+        ("imported-only", names_base.clone(), names_base, vec![]),
+    ];
+    cases.extend([
+        ("multi-class", "open class C { pub open fn f(self) {} } class D extends C { pub override fn f(self) { } } class E extends C { pub override fn f(self) { } } fn call(c:C) { c.f(); } fn main() { call(new D()); call(new E()); }"),
+        ("multi-interface", "interface I { fn f(self); } class D implements I { pub fn f(self) { } } class E implements I { pub fn f(self) { } } fn call(c:I) { c.f(); } fn main() { call(new D()); call(new E()); }"),
+        ("lambda-two", "fn main() { let f=|| { }; let g=|| { }; f(); g(); }"),
+    ].map(|(label,base)| (label,base.to_owned(),base.replace("{ }","{ println(1); }"),vec!["--fail-on","effect-growth"])));
+    let io = "fn log() { println(1); } fn f() { println(2); } fn main() {}";
+    cases.push((
+        "io-call-added",
+        io.into(),
+        io.replace("println(2);", "println(2); log();"),
+        vec!["--fail-on", "effect-growth"],
+    ));
+    let lambda =
+        "fn score(x:i64)->i64 { x*x+1 } fn main() { let f=|x:i64| score(x); println(f(2)); }";
+    cases.push((
+        "lambda-shift",
+        lambda.into(),
+        lambda.replace("x*x+1", "println(x); x*x+1"),
+        vec![],
+    ));
+    cases.push((
+        "real-rename",
+        "fn old()->i64 { 1 } fn main() { old(); }".into(),
+        "fn new_name()->i64 { 1 } fn main() { new_name(); }".into(),
+        vec![],
+    ));
+    let nested = "fn main() { let f = |x:i64| { let g = |y:i64| y+1; println(g(x)); }; f(1); }";
+    cases.push((
+        "ordinary-nested-edit",
+        nested.into(),
+        nested.replace("y+1", "y+2"),
+        vec!["--fail-on", "effect-growth"],
+    ));
+    cases.extend(dispatch_activation_cases());
+    (cases, named)
+}
+
+fn dispatch_activation_cases() -> Vec<SummaryCase> {
+    let mut cases = Vec::new();
+    for (header, ty) in [
+        ("class C", "C"),
+        ("interface I { fn f(self); } class C implements I", "I"),
+    ] {
+        for effect in ["", "println(1);"] {
+            let base = format!(
+                "{header} {{ pub fn f(self) {{ {effect} }} }} class D {{ pub fn f(self) {{ println(9); }} }} fn call(c:{ty}) {{ }} fn main() {{ call(new C()); }}"
+            );
+            let target = base.replace(
+                &format!("call(c:{ty}) {{ }}"),
+                &format!("call(c:{ty}) {{ c.f(); }}"),
+            );
+            for (label, a, b) in [
+                ("first-method-call", base.clone(), target.clone()),
+                ("last-method-call", target.clone(), base.clone()),
+                (
+                    "edited-first-call",
+                    base,
+                    target.replace(
+                        &format!("f(self) {{ {effect} }}"),
+                        "f(self) { println(2); }",
+                    ),
+                ),
+            ] {
+                cases.push((label, a, b, vec!["--fail-on", "effect-growth"]));
+            }
+        }
+    }
+    let base = "class C {} fn main() { let c=new C(); }";
+    let target = "class C { pub fn f(self) { println(1); } } fn main() { let c=new C(); c.f(); }";
+    cases.push((
+        "added-method-call",
+        base.into(),
+        target.into(),
+        vec!["--fail-on", "effect-growth"],
+    ));
+    cases.push((
+        "removed-method-call",
+        target.into(),
+        base.into(),
+        vec!["--fail-on", "effect-growth"],
+    ));
+    let base = "fn log() { println(1); } class C { pub fn f(self) { log(); } } fn main() { let c=new C(); println(0); }";
+    cases.push((
+        "unchanged-represented-source",
+        base.into(),
+        base.replace("println(1)", "println(2)")
+            .replace("println(0);", "println(0); c.f();"),
+        vec!["--fail-on", "effect-growth"],
+    ));
+    let base =
+        "interface I {} class C implements I {} fn call(c:I) {} fn main() { call(new C()); }";
+    let target = "interface I { fn f(self); } class C implements I { pub fn f(self) { println(1); } } fn call(c:I) { c.f(); } fn main() { call(new C()); }";
+    cases.push((
+        "added-interface-method",
+        base.into(),
+        target.into(),
+        vec!["--fail-on", "effect-growth"],
+    ));
+    cases.push((
+        "removed-interface-method",
+        target.into(),
+        base.into(),
+        vec!["--fail-on", "effect-growth"],
+    ));
+    let base = "fn log() { println(1); } interface I { fn f(self); } class C implements I { pub fn f(self) { log(); } } fn call(c:I) { println(0); } fn main() { call(new C()); }";
+    cases.push((
+        "unchanged-represented-source",
+        base.into(),
+        base.replace("println(1)", "println(2)")
+            .replace("println(0);", "println(0); c.f();"),
+        vec!["--fail-on", "effect-growth"],
+    ));
+    let base = "interface I { fn f(self); } class D implements I { pub fn f(self) { println(1); } } class E implements I { pub fn f(self) { println(2); } } fn call(c:I) { println(0); } fn main() { call(new E()); }";
+    let target = base.replace("println(0);", "println(0); c.f();");
+    cases.push((
+        "interface-callee-added",
+        base.into(),
+        target.clone(),
+        vec!["--fail-on", "effect-growth"],
+    ));
+    cases.push((
+        "interface-callee-removed",
+        target,
+        base.into(),
+        vec!["--fail-on", "effect-growth"],
+    ));
+    for (header, ty) in [
+        ("class C", "C"),
+        ("interface I { fn f(self); } class C implements I", "I"),
+    ] {
+        for effect in ["", "println(1);"] {
+            let base = format!(
+                "{header} {{ pub fn f(self) {{ {effect} }} }} class D {{ pub fn f(self) {{ println(9); }} }} fn call(c:{ty}) {{ println(0); }} fn main() {{ call(new C()); }}"
+            );
+            let target = base.replace("println(0);", "println(0); c.f();");
+            cases.push((
+                "already-console",
+                base.clone(),
+                target.clone(),
+                vec!["--fail-on", "effect-growth"],
+            ));
+            cases.push((
+                "already-console",
+                target,
+                base,
+                vec!["--fail-on", "effect-growth"],
+            ));
+        }
+    }
+    let edited_base = "class E implements I {} interface I { fn f(self) { let f = |x:i64| { let g = |y:i64| y+1; println(g(x)); }; f(1); } } class C implements I {} fn call(c:I) { c.f(); } fn main() { call(new C()); }";
+    cases.push((
+        "inherited-nested-body-edited",
+        edited_base.into(),
+        edited_base.replace("y+1", "y+2"),
+        vec!["--fail-on", "effect-growth"],
+    ));
+    let nested_base = "interface I<T> { fn f(self) { let f = |x:i64| { let g = |y:i64| y+1; println(g(x)); }; f(1); } } class C implements I<i64> {} fn call(c:I<i64>) { c.f(); } fn main() { call(new C()); }";
+    let nested_target = format!("{nested_base} class E implements I<i64> {{}}");
+    cases.push((
+        "nested-inherited-class-added",
+        nested_base.into(),
+        nested_target.clone(),
+        vec!["--fail-on", "effect-growth"],
+    ));
+    cases.push((
+        "nested-inherited-class-removed",
+        nested_target,
+        nested_base.into(),
+        vec!["--fail-on", "effect-growth"],
+    ));
+    for (decl, ty) in [("I", "I"), ("I<T>", "I<i64>")] {
+        for calls in [false, true] {
+            let base = format!(
+                "interface {decl} {{ fn f(self) {{ println(1); }} }} class C implements {ty} {{}} {}",
+                if calls {
+                    format!("fn call(c:{ty}) {{ c.f(); }} fn main() {{ call(new C()); }}")
+                } else {
+                    "fn main() {}".into()
+                }
+            );
+            let target = format!("{base} class E implements {ty} {{}}");
+            let reordered = format!("class E implements {ty} {{}} {base}");
+            cases.push((
+                if decl == "I" {
+                    "inherited-class-added-reordered"
+                } else {
+                    "generic-inherited-class-added-reordered"
+                },
+                base.clone(),
+                reordered.clone(),
+                vec!["--fail-on", "effect-growth"],
+            ));
+            cases.push((
+                if decl == "I" {
+                    "inherited-class-removed-reordered"
+                } else {
+                    "generic-inherited-class-removed-reordered"
+                },
+                reordered,
+                base.clone(),
+                vec!["--fail-on", "effect-growth"],
+            ));
+            cases.push((
+                if decl == "I" {
+                    "inherited-class-added"
+                } else {
+                    "generic-inherited-class-added"
+                },
+                base.clone(),
+                target.clone(),
+                vec!["--fail-on", "effect-growth"],
+            ));
+            cases.push((
+                if decl == "I" {
+                    "inherited-class-removed"
+                } else {
+                    "generic-inherited-class-removed"
+                },
+                target,
+                base,
+                vec!["--fail-on", "effect-growth"],
+            ));
+        }
+    }
+    cases
+}

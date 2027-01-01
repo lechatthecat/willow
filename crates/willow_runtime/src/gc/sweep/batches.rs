@@ -1347,6 +1347,9 @@ mod tests {
             );
             assert!(!owner.gc.active_sweep.flag.load(Ordering::Acquire));
         }
+        // The fixture runtime is pooled after this test. Keep the injected
+        // poison through the recovery checks, then remove it before reuse.
+        owner.gc.active_sweep.cursor.clear_poison();
     }
 
     #[test]
@@ -1398,6 +1401,9 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
+        // These locks outlive this test in the pooled fixture runtime.
+        owner.gc.active_sweep.cursor.clear_poison();
+        owner.gc.drop_registry.clear_poison();
     }
 
     #[test]

@@ -324,6 +324,7 @@ pub struct TypeChecker {
     effect_inputs: crate::compiler_db::effects::EffectInputs,
     /// Function values and indirect calls for E2604.
     indirect_lock: crate::semantic::indirect_lock::IndirectInputs,
+    unindexed_lambdas: check_lambda_match::UnindexedLambdas,
     effect_graph_only: Option<crate::semantic::call_graph::CallGraph>,
     /// Shared parameterized-effect judgment of the current effect region.
     param_judgment: Option<crate::semantic::param_effects::Judgment>,

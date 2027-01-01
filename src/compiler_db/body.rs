@@ -163,6 +163,8 @@ pub(crate) struct BodyQueries {
     index: Rc<BodyIndex>,
     typed: QueryTable<BodyId, usize>,
     tracking: std::cell::RefCell<Option<BodyTracking>>,
+    /// Completed contextual checks, indexed by shared source syntax.
+    typed_sources: std::cell::RefCell<HashMap<(std::path::PathBuf, String), BodyId>>,
     dispatch: std::cell::RefCell<
         HashMap<crate::module::UnitId, std::sync::Arc<crate::semantic::call_graph::ClassHierarchy>>,
     >,
@@ -194,6 +196,7 @@ impl BodyQueries {
         *self.signatures.borrow_mut() = HashMap::new();
         *self.dependencies.borrow_mut() = HashMap::new();
         self.tracking.borrow_mut().take();
+        self.typed_sources.borrow_mut().clear();
         self.normalized.release_completed();
         self.assignment.release_completed();
         self.borrows.release_completed();
@@ -842,6 +845,9 @@ impl BodyQueries {
             let Some(record) = self.typed.ready(&body) else {
                 continue;
             };
+            self.typed_sources
+                .borrow_mut()
+                .insert((path.clone(), owner.clone()), body);
             let reads = self.tracked_reads(body, symbols);
             if tracking
                 .syntax
@@ -960,6 +966,7 @@ impl BodyQueries {
                 index,
                 typed: QueryTable::in_context("typed_body", &context),
                 tracking: Default::default(),
+                typed_sources: Default::default(),
                 dispatch: Default::default(),
                 correspondence: Default::default(),
                 candidates: Default::default(),
@@ -1003,18 +1010,24 @@ impl BodyQueries {
             tracking
                 .owners
                 .get(&id)
-                .map(|(path, _)| (Rc::clone(&tracking.syntax), path.clone()))
+                .map(|(path, owner)| (Rc::clone(&tracking.syntax), path.clone(), owner.clone()))
         });
-        let Some((syntax, path)) = tracking else {
+        let Some((syntax, path, owner)) = tracking else {
             return compute();
         };
         // A default injected from another unit reuses that unit's check, so
         // only its source body has a typed memo in the syntax queries.
         let deps = extra.unwrap_or_else(|| {
-            let typed = if syntax.borrow().has_typed_body(id) {
+            let typed = if self.typed.is_ready(&id) {
                 id
             } else {
-                self.index.source_body(id)
+                // Reconciliation can split shared syntax identities. The
+                // declaring syntax owner still identifies the completed check.
+                self.typed_sources
+                    .borrow()
+                    .get(&(path.clone(), owner))
+                    .copied()
+                    .unwrap_or_else(|| self.index.source_body(id))
             };
             let mut deps = vec![QueryNode::TypedBody(typed)];
             // Direct effects and borrow reports inspect checked body syntax,

@@ -416,8 +416,9 @@ The explicit [extended policy](PARALLEL_EXTENDED.md) adds `parallel --extended`,
 
 `willow verify-edit --base BASE` compares edited function results when both
 revisions are `@pure @verified` and their implementation proofs succeeded.
-Text, `--explain` and JSON report proven equivalence, a concrete difference with
-inputs and both results, or an explicit reason why the result was not checked.
+Default text reports proven equivalence, a concrete difference with inputs and
+results, or `not checked`. `--explain` and JSON also retain the explicit reason
+why a result was not checked.
 The comparison uses the intersection of the old and new `requires` domains;
 an empty intersection is vacuously equivalent. Checked arithmetic, including
 possible overflow, must verify before a result claim is made.

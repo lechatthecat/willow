@@ -84,6 +84,12 @@ pub(super) fn apply(
         });
         if result.status == BehaviorEquivalence::Different && options.fail_on_result_change {
             *report.summary.policy_violations.get_or_insert(0) += 1;
+            report
+                .summary
+                .human_policy
+                .entry("result-change")
+                .or_default()
+                .push(change.symbol.clone());
         }
         if result.status == BehaviorEquivalence::Proven
             && result.contracts_unchanged

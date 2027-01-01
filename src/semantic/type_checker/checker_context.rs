@@ -183,6 +183,7 @@ impl TypeChecker {
             loan_retention: HashMap::new(),
             effect_inputs: Default::default(),
             indirect_lock: Default::default(),
+            unindexed_lambdas: Default::default(),
             effect_graph_only: None,
             param_judgment: None,
             unanswered_dispatch: false,

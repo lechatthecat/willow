@@ -106,7 +106,11 @@ pub(crate) struct UnitArtifacts {
     pub(crate) revision_enabled: bool,
     pub(crate) parsed: ParsedRecords,
     pub(crate) expanded: HashMap<FileId, usize>,
-    reconciled_bodies: HashMap<BodyId, BodyId>,
+    // Reconciliation can split a shared expanded root into several retained
+    // identities. Every alias must retain the declaring syntax owner.
+    reconciled_bodies: HashMap<BodyId, Vec<BodyId>>,
+    #[cfg(test)]
+    owner_mapping_visits: std::cell::Cell<usize>,
     reconciled_initializers: IdMap<crate::parser::ast::ExprId, crate::parser::ast::ExprId>,
     pub(crate) previous_expanded: Option<(Rc<ArtifactStore>, HashMap<FileId, usize>)>,
     pub(crate) previous_parsed: Option<(Rc<ArtifactStore>, ParsedRecords)>,
@@ -442,6 +446,8 @@ impl UnitArtifacts {
                         parsed: HashMap::new(),
                         expanded: HashMap::new(),
                         reconciled_bodies: HashMap::new(),
+                        #[cfg(test)]
+                        owner_mapping_visits: std::cell::Cell::new(0),
                         reconciled_initializers: Default::default(),
                         previous_expanded: None,
                         previous_parsed: None,
@@ -559,8 +565,18 @@ impl UnitArtifacts {
             let before = expanded_roots(program);
             self.correspondence.reconcile(&old, program);
             let after = expanded_roots(program);
-            self.reconciled_bodies
-                .extend(before.0.into_iter().zip(after.0));
+            let mut seen = HashSet::new();
+            for (source, target) in before.0.into_iter().zip(after.0) {
+                #[cfg(test)]
+                self.owner_mapping_visits
+                    .set(self.owner_mapping_visits.get() + 1);
+                if seen.insert((source, target)) {
+                    self.reconciled_bodies
+                        .entry(source)
+                        .or_default()
+                        .push(target);
+                }
+            }
             self.reconciled_initializers
                 .extend(before.1.into_iter().zip(after.1));
         }
@@ -658,12 +674,25 @@ impl UnitArtifacts {
             .iter()
             .chain(generated)
             .filter_map(|(source, fresh)| {
+                #[cfg(test)]
+                self.owner_mapping_visits
+                    .set(self.owner_mapping_visits.get() + 1);
                 // Expansion renumbers an instance once more after creation.
                 let fresh = renumbered.get(fresh).unwrap_or(fresh);
                 Some((
-                    *self.reconciled_bodies.get(fresh).unwrap_or(fresh),
-                    self.syntax_owners.get(source)?.clone(),
+                    self.reconciled_bodies
+                        .get(fresh)
+                        .map_or(std::slice::from_ref(fresh), Vec::as_slice),
+                    self.syntax_owners.get(source)?,
                 ))
+            })
+            .flat_map(|(bodies, owner)| {
+                bodies.iter().map(|body| {
+                    #[cfg(test)]
+                    self.owner_mapping_visits
+                        .set(self.owner_mapping_visits.get() + 1);
+                    (*body, owner.clone())
+                })
             })
             .collect();
         self.syntax_owners.extend(bodies);
@@ -1224,6 +1253,95 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn expanded_aliases_keep_declaring_owners_with_linear_work() {
+        for count in [1, 8, 64] {
+            for depth in [0, 1, 8] {
+                for reverse in [false, true] {
+                    let mut body = "println(1);".to_string();
+                    for _ in 0..depth {
+                        body = format!("let f=|x:i64| {{ {body} }}; f(1);");
+                    }
+                    let mut old = parse(
+                        &format!(
+                            "interface I {{ fn f(self) {{ {body} }} }} class C {{ pub fn f(self) {{}} }} fn unrelated() {{}}"
+                        ),
+                        FileId::ENTRY,
+                    );
+                    let Item::Interface(i) = &old.items[0] else {
+                        panic!()
+                    };
+                    let defining = i.methods[0].default_body.as_ref().unwrap().clone();
+                    let Item::Class(template) = old.items.remove(1) else {
+                        panic!()
+                    };
+                    for n in 0..count {
+                        let mut c = template.clone();
+                        c.name = format!("C{n}");
+                        c.methods[0].body = defining.clone();
+                        c.methods[0].body.id = BodyId::fresh();
+                        c.methods[0].is_default_injected = true;
+                        old.items.push(Item::Class(c));
+                    }
+                    let mut new = old.clone();
+                    let fresh = crate::semantic::type_checker::generics::substitute_item(
+                        &mut new.items[0],
+                        &HashMap::new(),
+                    );
+                    let Item::Interface(i) = &new.items[0] else {
+                        panic!()
+                    };
+                    let expanded = i.methods[0].default_body.as_ref().unwrap().clone();
+                    for item in &mut new.items {
+                        if let Item::Class(c) = item {
+                            c.methods[0].body = expanded.clone();
+                        }
+                    }
+                    let mut extra = template.clone();
+                    extra.name = "E".into();
+                    extra.methods[0].body = expanded;
+                    extra.methods[0].is_default_injected = true;
+                    new.items.push(Item::Class(extra));
+                    if reverse {
+                        old.items.reverse();
+                        new.items.reverse();
+                    }
+                    let before = crate::compiler_db::syntax::semantic(&new);
+                    let previous = UnitArtifacts::new().unwrap();
+                    let record = previous.write(&old).unwrap();
+                    let mut artifacts = UnitArtifacts::new().unwrap();
+                    artifacts.revision_enabled = true;
+                    artifacts.previous_expanded = Some((
+                        previous.store.clone(),
+                        HashMap::from([(FileId::ENTRY, record)]),
+                    ));
+                    let owner = (FileId::ENTRY, "Interface:I/methods:f".to_string());
+                    artifacts.syntax_owners.insert(defining.id, owner.clone());
+                    artifacts.retain_expanded(FileId::ENTRY, &mut new).unwrap();
+                    artifacts.inherit_generated_owners(&fresh, &Default::default());
+                    assert_eq!(crate::compiler_db::syntax::semantic(&new), before);
+                    for item in &new.items {
+                        let body = match item {
+                            Item::Class(c) => Some(&c.methods[0].body),
+                            Item::Interface(i) => i.methods[0].default_body.as_ref(),
+                            _ => None,
+                        };
+                        if let Some(body) = body {
+                            assert_eq!(artifacts.syntax_owners.get(&body.id), Some(&owner));
+                        }
+                    }
+                    let retained: usize = artifacts.reconciled_bodies.values().map(Vec::len).sum();
+                    assert_eq!(retained, count + 3);
+                    let visits = artifacts.owner_mapping_visits.get();
+                    assert!(visits <= 3 * (count + depth + 3), "{visits}");
+                    eprintln!(
+                        "owner-mapping copies={count} depth={depth} reverse={reverse} visits={visits} retained={retained}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

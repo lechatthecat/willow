@@ -314,7 +314,12 @@ unsafe fn allocation_retry_slice(
     _: usize,
     children: &mut Vec<*mut u8>,
 ) -> TraceSliceProgress {
-    if !ALLOCATION_RELEASED_TRACE.load(Ordering::Acquire) {
+    // Allocation may return before the collector first visits this object.
+    // Exercise Retry at least once regardless of that scheduling order, and
+    // keep refusing completion until allocation has returned.
+    if !ALLOCATION_RELEASED_TRACE.load(Ordering::Acquire)
+        || ALLOCATION_TRACE_RETRIES.load(Ordering::Relaxed) == 0
+    {
         ALLOCATION_TRACE_RETRIES.fetch_add(1, Ordering::Relaxed);
         return TraceSliceProgress::Retry;
     }
@@ -343,11 +348,12 @@ fn hold_election_until_allocation_joins() {
     runtime().wait_observation.set_initial_hook(None);
 }
 
-fn allocation_retry_before_initial_handshake(elected: bool) {
+fn allocation_retry_before_initial_handshake(elected: bool, buffered: bool) {
     let _guard = isolated_runtime();
     // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
     // or subsequent access relies on the discarded heap.
     unsafe { reset_internal_for_test() };
+    let previous_policy = runtime().old_lab_policy.swap(buffered, Ordering::AcqRel);
     ALLOCATION_RELEASED_TRACE.store(false, Ordering::Relaxed);
     ALLOCATION_TRACE_RETRIES.store(0, Ordering::Relaxed);
     ELECTED_BEFORE_HANDSHAKE.store(false, Ordering::Relaxed);
@@ -412,11 +418,12 @@ fn allocation_retry_before_initial_handshake(elected: bool) {
     assert!(runtime().heap.lock().unwrap().concurrent_cycle.is_none());
     // This would self-elect or join whole-cycle completion in the buggy
     // implementation. Trace progress is impossible until it returns.
+    // Force the allocation slow path with both allocation policies: a warm
+    // buffer may legitimately serve smaller objects without joining a cycle.
     // SAFETY: This fixture selects the payload size and tracing layout for its object and
     // initializes any native fields before collection.
-    let object = unsafe { allocate_old(0, 0, 65536, 0) };
+    let object = unsafe { allocate_old(0, 0, old_lab::OLD_LAB_BYTES as i64, 0) };
     assert!(!object.is_null());
-    assert!(ALLOCATION_TRACE_RETRIES.load(Ordering::Acquire) > 0);
     assert!(!ALLOCATION_RELEASED_TRACE.swap(true, Ordering::AcqRel));
     if let Some(collector) = collector {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -429,12 +436,13 @@ fn allocation_retry_before_initial_handshake(elected: bool) {
     } else {
         coordinator::shutdown();
     }
+    assert!(ALLOCATION_TRACE_RETRIES.load(Ordering::Acquire) > 0);
     assert!(runtime().heap.lock().unwrap().major_collections > 0);
     // SAFETY: The GC allocator word-aligns this payload and the fixture reserves the accessed
     // words.
     assert_eq!(unsafe { **(parent as *mut *mut u8) }, 42);
     println!(
-        "initial_retry elected={elected} retries={} allocation_returned_before_release=true",
+        "initial_retry elected={elected} buffered={buffered} retries={} allocation_returned_before_release=true",
         ALLOCATION_TRACE_RETRIES.load(Ordering::Relaxed)
     );
     // SAFETY: The removed shadow-stack entries belong to this operation and their slot
@@ -446,16 +454,23 @@ fn allocation_retry_before_initial_handshake(elected: bool) {
     // SAFETY: The test controls its isolated runtime at this reset boundary; no other mutator
     // or subsequent access relies on the discarded heap.
     unsafe { reset_internal_for_test() };
+    runtime()
+        .old_lab_policy
+        .store(previous_policy, Ordering::Release);
 }
 
 #[test]
 fn large_allocation_retry_progress_without_an_elected_collector() {
-    allocation_retry_before_initial_handshake(false);
+    for buffered in [false, true] {
+        allocation_retry_before_initial_handshake(false, buffered);
+    }
 }
 
 #[test]
 fn large_allocation_retry_progress_joining_elected_before_initial_handshake() {
-    allocation_retry_before_initial_handshake(true);
+    for buffered in [false, true] {
+        allocation_retry_before_initial_handshake(true, buffered);
+    }
 }
 
 #[test]
