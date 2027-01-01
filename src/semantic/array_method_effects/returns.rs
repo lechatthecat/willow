@@ -83,6 +83,8 @@ pub(crate) fn some() -> Role {
 pub(crate) enum Node {
     Unknown,
     External,
+    /// Deep ownership transferred into this body, rather than static storage.
+    Acquired,
     Diverge,
     Plain,
     Named(Span),
@@ -774,7 +776,7 @@ fn plan_operands<'a>(
     walk: &mut AstWalk<'a>,
     display_sites: &HashSet<Span>,
     display_args: &mut HashMap<ExprId, (Span, usize)>,
-    joins: &mut HashMap<*const u8, (ExprId, bool)>,
+    joins: &mut HashMap<*const u8, (Option<ExprId>, bool)>,
 ) {
     if display_sites.contains(&e.span()) {
         let args: &[CallArg] = match &e.kind {
@@ -799,10 +801,17 @@ fn plan_operands<'a>(
                     binding,
                     cancel_aware,
                 } => {
-                    joins.insert(binding.as_ptr(), (task.id(), *cancel_aware));
+                    joins.insert(binding.as_ptr(), (Some(task.id()), *cancel_aware));
                     walk.push(AstEvent::Bind(binding));
                 }
-                SelectCaseKind::Recv { binding, .. } => walk.push(AstEvent::Bind(binding)),
+                SelectCaseKind::Recv {
+                    binding,
+                    closed_aware,
+                    ..
+                } => {
+                    joins.insert(binding.as_ptr(), (None, *closed_aware));
+                    walk.push(AstEvent::Bind(binding));
+                }
                 _ => {}
             }
             walk.push(AstEvent::EnterScope);
@@ -873,6 +882,61 @@ fn exits_in_arms(expr: &Expr) -> bool {
             if matches!(b.stmts.last(), Some(Stmt::Return(_))))))
 }
 
+fn record_select_sends<'a>(
+    event: &AstEvent<'a>,
+    sends: &mut HashMap<BodyId, (&'a Expr, &'a Expr, Span)>,
+    flow: &mut Origins,
+    paths: &HashMap<ExprId, Arc<Receiver>>,
+    raw: &mut Raw,
+) {
+    match *event {
+        AstEvent::Expr(e) => {
+            if let ExprKind::Select { data } = &e.kind {
+                for case in &data.cases {
+                    if let SelectCaseKind::Send { channel, value } = &case.kind {
+                        sends.insert(
+                            case.body.id,
+                            (channel, value, channel.span().to(value.span())),
+                        );
+                    }
+                }
+            }
+        }
+        AstEvent::Block(block) => {
+            if let Some((channel, value, span)) = sends.remove(&block.id) {
+                // Readiness operands have all been evaluated. Controls has
+                // entered this arm, so only its selected transfer is replayed.
+                let id = raw.payloads.add(Node::Unknown);
+                raw.payloads.call_sites.insert(id, span);
+                raw.payloads.steps.push(Step::Eval(id));
+                flow.field_version += 1;
+                if let Some(path) = paths.get(&channel.id()) {
+                    raw.receivers.push((
+                        path.clone(),
+                        Invocation::Method(
+                            MethodSpelling::fixed(crate::semantic::intrinsics::MethodName::Send),
+                            span,
+                        ),
+                    ));
+                    raw.receivers.push((
+                        path.clone(),
+                        Invocation::Producer {
+                            method: "send".into(),
+                            kind: Some(crate::semantic::intrinsics::MethodName::Send),
+                            node: id,
+                            args: vec![flow.value(value), flow.value(channel)],
+                            direct: false,
+                        },
+                    ));
+                } else {
+                    raw.payloads.opaque = true;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn collect(
     body: &Block,
     assigned: &HashSet<Span>,
@@ -896,11 +960,13 @@ pub(super) fn collect(
     use storage::Boundary as B;
     let mut display_args = HashMap::new();
     let mut joins = HashMap::new();
+    let mut sends = HashMap::new();
     let mut walk = AstWalk::new(AstEvent::Block(body));
     while let Some(event) = walk.next() {
         #[cfg(test)]
         FRESH_RETURN_EVENTS.set(FRESH_RETURN_EVENTS.get() + 1);
         controls.record(&event, &mut flow, raw);
+        record_select_sends(&event, &mut sends, &mut flow, paths, raw);
         controls.direct_recover(&event, flow.starts.len(), || {
             scopes.get("recover").is_none()
         });
@@ -932,15 +998,8 @@ pub(super) fn collect(
             }
             AstEvent::Bind(name) => {
                 let value = if let Some((task, wrapped)) = joins.remove(&name.as_ptr()) {
-                    let base = flow.values.get(&task).copied().unwrap_or(UNKNOWN);
-                    if wrapped {
-                        raw.payloads.add(Node::Site(
-                            false,
-                            vec![(Role::Payload("Ok".into(), 0), base)],
-                        ))
-                    } else {
-                        base
-                    }
+                    let task = task.map(|id| flow.values.get(&id).copied().unwrap_or(UNKNOWN));
+                    raw.payloads.readiness_result(task, wrapped)
                 } else {
                     bindings.remove(name).unwrap_or(UNKNOWN)
                 };
@@ -1256,6 +1315,7 @@ fn expression(
                 Arc::new(Receiver::Declared(Type::Named(data.class.clone()))),
                 Invocation::Producer {
                     method: data.method.clone(),
+                    kind: None,
                     node: id,
                     args: data.args.iter().map(|a| flow.value(&a.expr)).collect(),
                     direct: true,
@@ -1275,6 +1335,7 @@ fn expression(
                 Arc::new(Receiver::Declared(Type::Named(data.class.clone()))),
                 Invocation::Producer {
                     method: data.method.clone(),
+                    kind: None,
                     node: id,
                     args: data.args.iter().map(|a| flow.value(&a.expr)).collect(),
                     direct: true,
@@ -1317,6 +1378,7 @@ fn expression(
                 path.clone(),
                 Invocation::Producer {
                     method: "?".into(),
+                    kind: None,
                     node: id,
                     args: vec![flow.value(expr)],
                     direct: false,
@@ -1454,6 +1516,7 @@ fn method_value(
             p.clone(),
             Invocation::Producer {
                 method: method.into(),
+                kind: Some(data.method.kind()),
                 node: id,
                 args,
                 direct: false,

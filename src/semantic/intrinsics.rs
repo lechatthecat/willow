@@ -686,6 +686,18 @@ impl Intrinsic {
         }
     }
 
+    /// Synchronized reads that retain aliases to storage inside the handle.
+    /// Ownership-transferring channel receives deliberately have no projection.
+    pub(crate) fn synchronized_projection(
+        self,
+    ) -> Option<crate::semantic::array_method_effects::returns::Role> {
+        use crate::semantic::array_method_effects::returns::Role;
+        match self {
+            Self::CellGet | Self::RwCellRead => Some(Role::cell()),
+            _ => None,
+        }
+    }
+
     /// Writes to existing storage and whether the returned aggregate has private
     /// outer storage. Snapshot elements can still alias their source elements.
     pub(crate) fn storage_effect(self) -> (IntrinsicWrite, bool) {
@@ -1207,7 +1219,7 @@ macro_rules! method_names {
                 match name { $($spelling => Some(Self::$adt),)+ _ => None }
             }
         }
-        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(crate) enum MethodName { Adt(AdtMethod), $($other,)+ Parse(ScalarTarget), CheckedConvert(ScalarTarget), WrappingConvert(ScalarTarget), Convert(ScalarTarget), Unknown }
         impl MethodName {
             pub(crate) const SUGGESTION_NAMES: &'static [&'static str] = &[
@@ -1583,6 +1595,20 @@ impl MethodName {
         recv: &Type<N>,
     ) -> Option<Intrinsic> {
         intrinsic_contract(recv, self, |intrinsic, _, _| intrinsic)
+    }
+
+    /// Early effect discovery needs only synchronized result provenance.
+    pub(crate) fn synchronized_result(self, recv: &Type) -> Option<(Type, Intrinsic)> {
+        intrinsic_contract(recv, self, |id, _, result| {
+            if !id.synchronized_access() {
+                return None;
+            }
+            match result {
+                SignatureReturn::Fixed(pattern) => Some((pattern.materialize(), id)),
+                SignatureReturn::SameAsArg(_) => None,
+            }
+        })
+        .flatten()
     }
 
     pub(crate) fn has_method_on<N: builtin_types::TypeName>(self, recv: &Type<N>) -> bool {

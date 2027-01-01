@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn named_callable_identity_preserves_value_metadata() {
     // Each attribute is varied independently and in both encounter orders.
-    for variant in 0..12 {
+    for variant in 0..13 {
         for reversed in [false, true] {
             let mut access = Access::default();
             let name = Span::new(1, 2, 1, 1);
@@ -30,6 +30,7 @@ fn named_callable_identity_preserves_value_metadata() {
                 10 => {
                     access.symbolic_invocations.insert(usize::from(reversed));
                 }
+                11 => a.static_storage = true,
                 _ => a.target = Some(Callback::Named(origin)),
             }
             access.nodes = if reversed { vec![b, a] } else { vec![a, b] };

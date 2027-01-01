@@ -261,15 +261,16 @@ impl<'a> ReceiverResolver<'a, '_> {
         method: super::super::intrinsics::MethodName,
     ) -> bool {
         !self.user_declared(ty)
-            && method
-                .intrinsic_identity(&**ty)
+            && ty
+                .intrinsic_identity(method)
                 .is_some_and(|id| id.synchronized_access())
     }
 
     pub(super) fn record_storage_intrinsic(
         &mut self,
-        ty: &View<'_>,
+        ty: &View<'a>,
         method: &str,
+        kind: Option<super::super::intrinsics::MethodName>,
         node: usize,
         args: &[usize],
     ) -> bool {
@@ -284,7 +285,61 @@ impl<'a> ReceiverResolver<'a, '_> {
                 .synchronized_storage(node, args, operand, role);
             return true;
         }
+        if let Some((result, intrinsic)) = kind.and_then(|kind| self.synchronized_result(ty, kind))
+        {
+            let plain = scalar(&result) || *result == Type::Void;
+            let projection = intrinsic
+                .synchronized_projection()
+                .zip(args.last().copied());
+            self.payloads.synchronized_result(node, plain, projection);
+            return true;
+        }
         false
+    }
+
+    fn synchronized_result(
+        &self,
+        ty: &View<'a>,
+        kind: super::super::intrinsics::MethodName,
+    ) -> Option<(View<'a>, super::super::intrinsics::Intrinsic)> {
+        if self.user_declared(ty) {
+            return None;
+        }
+
+        if !ty.intrinsic_identity(kind)?.synchronized_access() {
+            return None;
+        }
+        // Instantiate the catalog with symbolic children, then substitute the
+        // shared views. Only the bounded signature shape is materialized;
+        // nested user payloads are never copied or traversed.
+        let head = match &**ty {
+            Type::Named(name) => Type::Named(name.clone()),
+            Type::Generic(name, _) => Type::Generic(
+                name.clone(),
+                (0..)
+                    .map_while(|i| ty.child(i).map(|_| Type::Named(format!("$receiver{i}"))))
+                    .collect(),
+            ),
+            _ => return None,
+        };
+        let (result, intrinsic) = kind.synchronized_result(&head)?;
+        fn substitute<'a>(mut result: Type, receiver: &View<'a>) -> Option<View<'a>> {
+            match &mut result {
+                Type::Named(name) if name.starts_with("$receiver") => {
+                    receiver.child(name.strip_prefix("$receiver")?.parse::<usize>().ok()?)
+                }
+                Type::Generic(name, args) => Some(View::generic(
+                    name,
+                    std::mem::take(args)
+                        .into_iter()
+                        .map(|arg| substitute(arg, receiver))
+                        .collect::<Option<_>>()?,
+                    receiver.file(),
+                )),
+                _ => Some(View::built(result, Vec::new(), receiver.file())),
+            }
+        }
+        Some((substitute(result, ty)?, intrinsic))
     }
 
     pub(super) fn synchronized_storage(
@@ -304,7 +359,7 @@ impl<'a> ReceiverResolver<'a, '_> {
         if self.user_declared(ty) {
             return None;
         }
-        kind.intrinsic_identity(&**ty)?.synchronized_storage()
+        ty.intrinsic_identity(kind)?.synchronized_storage()
     }
 
     pub(super) fn builtin_reader(&self, ty: &View<'_>, method: &str) -> bool {
@@ -361,7 +416,6 @@ impl<'a> ReceiverResolver<'a, '_> {
                     | Receiver::Spawn(p)
                     | Receiver::Literal(p)
                     | Receiver::Protected(_, p)
-                    | Receiver::Lock(_, p)
                     | Receiver::SomeValue(p)
                     | Receiver::Element(p)
                     | Receiver::Field(p, _)
@@ -726,6 +780,29 @@ impl<'a> ReceiverResolver<'a, '_> {
             };
             return Some(View::generic(kind, args, self.file));
         }
+        // Compiler-owned constructors have no source method declaration. Use
+        // the same catalog as static-call checking, retaining argument views
+        // rather than cloning nested payload types. This establishes only the
+        // receiver type; storage provenance remains in the payload graph.
+        if let Some(constructor) = self.decls.builtin_constructor(self.file, n, variant) {
+            use super::super::builtin_constructors::ConstructorParam;
+            if constructor.type_arity() == 0 || matches!(ty, Type::Generic(..)) {
+                return Some(View::Source(ty, self.file));
+            }
+            let args = if constructor.param() == ConstructorParam::Element {
+                vec![self.cached(actuals.first()?)?]
+            } else {
+                // Contextual element inference is owned by the checker. A
+                // placeholder classifies the handle, never its payload aliases.
+                static UNKNOWN_ELEMENT: Type = Type::Void;
+                vec![View::Source(&UNKNOWN_ELEMENT, self.file); constructor.type_arity()]
+            };
+            return Some(View::built(
+                constructor.placeholder_result(),
+                args,
+                self.file,
+            ));
+        }
         let Some(id) = self.decls.enum_names.lookup(self.file, n) else {
             // A path that names no type is a module: the call is the same
             // direct call the effect graph links by its qualified name.
@@ -835,9 +912,6 @@ impl<'a> ReceiverResolver<'a, '_> {
             Receiver::Spawn(inner) => {
                 Some(View::generic("Task", vec![self.cached(inner)?], self.file))
             }
-            Receiver::Lock(name, inner) => {
-                Some(View::generic(name, vec![self.cached(inner)?], self.file))
-            }
             Receiver::Protected(mode, target) => {
                 let ty = self.cached(target)?;
                 let class = builtin_types::lock_class(*mode)?;
@@ -906,6 +980,9 @@ impl<'a> ReceiverResolver<'a, '_> {
             }
             Receiver::MethodResult(p, method, _) | Receiver::Transform(p, method, _) => {
                 let ty = self.cached(p)?;
+                if let Some((result, _)) = self.synchronized_result(&ty, method.kind()) {
+                    return Some(result);
+                }
                 if self.builtin_mutator(&ty, method) {
                     return match method.as_str() {
                         "increment" => {

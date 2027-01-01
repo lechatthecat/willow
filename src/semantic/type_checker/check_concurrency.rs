@@ -84,7 +84,7 @@ impl TypeChecker {
                     self.local.array_access.require_deep_access(
                         value.id(),
                         value.span(),
-                        super::array_access::AccessReason::Transfer,
+                        super::array_access::AccessReason::Transfer(None),
                     );
                 }
                 SelectCaseKind::Timeout { millis } => {

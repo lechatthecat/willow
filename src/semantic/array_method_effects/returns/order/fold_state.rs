@@ -138,7 +138,7 @@ impl<'a> Projection<'a> {
         match nodes[local] {
             Node::Parameter(slot) => args.get(slot).copied().unwrap_or(UNKNOWN),
             Node::Plain | Node::Diverge => PLAIN,
-            Node::Unknown | Node::External | Node::Named(_) => UNKNOWN,
+            Node::Unknown | Node::Acquired | Node::External | Node::Named(_) => UNKNOWN,
             _ => *self.ids.entry((env, local)).or_insert_with(|| {
                 let id = self.body.nodes.len() + self.imported.len();
                 self.imported.push((env, local));
@@ -456,7 +456,9 @@ impl FoldState {
         let mut aliases = None;
         for (id, node) in graph.body.nodes.iter().enumerate() {
             match node {
-                Node::Parameter(_) | Node::External | Node::Unknown => external[id] = true,
+                Node::Parameter(_) | Node::Acquired | Node::External | Node::Unknown => {
+                    external[id] = true
+                }
                 Node::Select(base, _) => external[id] = external[*base],
                 Node::Join(arms) => external[id] = arms.iter().any(|&v| external[v]),
                 Node::Call(f, args) => {
@@ -542,9 +544,11 @@ impl FoldState {
             node.each(|v| edges[id].push(v));
             match node {
                 Node::Unknown if indices.is_some_and(|k| k.readers.contains_key(&id)) => {}
-                Node::Unknown | Node::External | Node::Parameter(_) | Node::Named(_) => {
-                    visible.push(id)
-                }
+                Node::Unknown
+                | Node::Acquired
+                | Node::External
+                | Node::Parameter(_)
+                | Node::Named(_) => visible.push(id),
                 Node::Call(f, _)
                     if !callees.frames[*f].reads_only && !self.private_calls.contains(&id) =>
                 {

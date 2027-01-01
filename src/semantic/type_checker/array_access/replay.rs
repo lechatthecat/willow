@@ -888,6 +888,15 @@ struct Snapshot<'a> {
 impl Snapshot<'_> {
     fn value(&mut self, access: &mut Access, value: usize) -> ExprId {
         let out = *self.values.entry(value).or_insert_with(ExprId::fresh);
+        if self
+            .source
+            .nodes
+            .get(value)
+            .is_some_and(|node| node.static_storage)
+        {
+            let node = access.node(Key::Value(out));
+            access.nodes[node].static_storage = true;
+        }
         let publication_origin = self.publication_origin.or_else(|| {
             self.source
                 .nodes
@@ -941,6 +950,7 @@ impl Snapshot<'_> {
                 // Preserve a formal hole's provenance just as value() does;
                 // otherwise its site contributes a spurious opaque origin.
                 access.nodes[target].symbolic = self.source.symbolic_invocations.contains(&site);
+                access.nodes[target].static_storage = node.static_storage;
                 if node.target.is_none() && self.origin.is_some() {
                     access.note_producer(target);
                     access.nodes[target].origin = self.origin;
@@ -1191,10 +1201,11 @@ impl Access {
                         self.alias(values[v], id);
                     }
                 }
-                Term::External | Term::Unknown => {
+                Term::Acquired | Term::External | Term::Unknown => {
                     let v = self.node(Key::Value(id));
                     self.note_producer(v);
                     self.nodes[v].external = true;
+                    self.nodes[v].static_storage = matches!(node, Term::External);
                 }
                 _ => {}
             }
@@ -1239,8 +1250,11 @@ impl Access {
         labels: &HashMap<Span, WriteWitness>,
     ) {
         let witness = at.and_then(|at| labels.get(&at));
+        if let Some(at) = at {
+            self.store_witnesses.insert(self.stores.len(), *at);
+        }
         if witness.is_some_and(WriteWitness::transfers_payload) {
-            self.require_deep_access(value, span, AccessReason::Transfer);
+            self.require_deep_access(value, span, AccessReason::Transfer(*at));
             self.synchronized_stores.insert(self.stores.len());
             if witness == Some(&WriteWitness::Synchronized) {
                 self.checked_store(value, base, span, role.clone());

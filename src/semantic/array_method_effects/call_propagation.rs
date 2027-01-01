@@ -84,7 +84,6 @@ impl PartialEq for Raw {
                 | (Receiver::Literal(a), Receiver::Literal(b))
                 | (Receiver::SomeValue(a), Receiver::SomeValue(b))
                 | (Receiver::Element(a), Receiver::Element(b)) => pending.push((a, b)),
-                (Receiver::Lock(m, a), Receiver::Lock(n, b)) if m == n => pending.push((a, b)),
                 (Receiver::Protected(m, a), Receiver::Protected(n, b)) if m == n => {
                     pending.push((a, b))
                 }
@@ -166,22 +165,6 @@ impl Raw {
         }
         self.receivers
             .push((paths[&id].clone(), Invocation::Construct(name)));
-    }
-
-    pub(super) fn select_sends(
-        &mut self,
-        data: &SelectExpr,
-        receiver_types: &HashMap<ExprId, Arc<Receiver>>,
-    ) {
-        for case in &data.cases {
-            if let SelectCaseKind::Send { value, .. } = &case.kind {
-                if let Some(path) = receiver_types.get(&value.id()) {
-                    self.receivers.push((path.clone(), Invocation::Send));
-                } else {
-                    self.effect.unknown = true;
-                }
-            }
-        }
     }
 
     pub(crate) fn collect(body: &Block) -> Self {
@@ -378,7 +361,6 @@ impl Raw {
                         );
                     }
                     ExprKind::StaticField { .. } => raw.effect.may_external = true,
-                    ExprKind::Select { data } => raw.select_sends(data, receiver_types),
                     _ => {}
                 },
                 _ => {}
@@ -402,6 +384,22 @@ impl std::ops::Deref for View<'_> {
 }
 
 impl<'a> View<'a> {
+    pub(super) fn intrinsic_identity(
+        &self,
+        method: super::super::intrinsics::MethodName,
+    ) -> Option<super::super::intrinsics::Intrinsic> {
+        // Built views keep children separately to share nested types. The
+        // operation catalog needs the shallow arity, not cloned payload types.
+        if let Self::Built(node) = self
+            && let Type::Generic(name, args) = &node.0
+            && args.len() != node.1.len()
+        {
+            return method
+                .intrinsic_identity(&Type::Generic(name.clone(), vec![Type::Void; node.1.len()]));
+        }
+        method.intrinsic_identity(self)
+    }
+
     pub(super) fn file(&self) -> FileId {
         match self {
             Self::Source(_, file) => *file,
@@ -470,25 +468,22 @@ impl<'a> View<'a> {
 }
 
 impl Declarations<'_> {
-    pub(super) fn lock_constructor(&self, file: FileId, owner: &str, method: &str) -> bool {
-        use super::super::builtin_constructors::BuiltinConstructor as C;
-        self.class_names.lookup(file, owner).is_none()
-            && C::lookup(
-                super::super::builtin_types::BuiltinTypeId::from_name(owner),
-                method,
-            )
-            .is_some_and(C::scheduler_lock)
-    }
-    pub(super) fn channel_constructor(&self, file: FileId, owner: &str, method: &str) -> bool {
-        use super::super::builtin_constructors::BuiltinConstructor as C;
-        self.class_names.lookup(file, owner).is_none()
-            && matches!(
-                C::lookup(
-                    super::super::builtin_types::BuiltinTypeId::from_name(owner),
-                    method
-                ),
-                Some(C::Channel | C::BoundedChannel)
-            )
+    pub(super) fn builtin_constructor(
+        &self,
+        file: FileId,
+        owner: &str,
+        method: &str,
+    ) -> Option<super::super::builtin_constructors::BuiltinConstructor> {
+        use super::super::builtin_constructors::BuiltinConstructor;
+        if self.class_names.lookup(file, owner).is_some()
+            || self.enum_names.lookup(file, owner).is_some()
+        {
+            return None;
+        }
+        BuiltinConstructor::lookup(
+            super::super::builtin_types::BuiltinTypeId::from_name(owner),
+            method,
+        )
     }
     pub(super) fn builtin_variant(&self, file: FileId, owner: &str, variant: &str) -> bool {
         matches!(
@@ -664,8 +659,9 @@ impl CallGraph<'_> {
             {
                 // Formatting and wrapping an Option do not mutate arguments.
             } else if let Some((owner, method)) = name.rsplit_once("::") {
-                if decls.channel_constructor(resolver.file, owner, method)
-                    || decls.lock_constructor(resolver.file, owner, method)
+                if decls
+                    .builtin_constructor(resolver.file, owner, method)
+                    .is_some()
                     || decls.collection(resolver.file, owner).is_some_and(|owner| {
                         crate::stdlib_schema::collection_allocation(owner, method).is_some()
                     })
@@ -809,21 +805,13 @@ impl CallGraph<'_> {
                     continue;
                 }
                 Invocation::Update(_) => continue,
-                Invocation::Send => {
-                    // A scalar send cannot transfer its producer's arguments.
-                    // The producer call itself still participates in replay.
-                    effect.unknown |= !resolver.resolve(receiver).is_some_and(|ty| scalar(&ty));
-                    continue;
-                }
                 Invocation::Producer {
                     method,
+                    kind,
                     node,
                     args,
                     direct,
                 } => {
-                    if !carries_storage {
-                        continue;
-                    }
                     let ty = resolver.resolve(receiver);
                     if *direct
                         && let Some(ty) = &ty
@@ -833,8 +821,11 @@ impl CallGraph<'_> {
                         continue;
                     }
                     if ty.as_ref().is_some_and(|ty| {
-                        resolver.record_storage_intrinsic(ty, method, *node, args)
+                        resolver.record_storage_intrinsic(ty, method, *kind, *node, args)
                     }) {
+                        continue;
+                    }
+                    if !carries_storage {
                         continue;
                     }
                     let reader = ty
@@ -969,6 +960,9 @@ impl CallGraph<'_> {
                 self.link(family, caller, span, inputs);
             } else {
                 effect.unknown = true;
+                // Unresolved operations cannot be omitted by a complete
+                // ordered proof requested by an unrelated operation.
+                resolver.payloads.opaque = true;
             }
         }
         effect.finish_writes(written);
@@ -1051,6 +1045,7 @@ impl Delta {
         Self {
             // The caller must conservatively model an indirect replacement.
             // Merely passing a mutable reference to a reader is not one.
+            external_write: f.external_write,
             unknown: f.unknown || !f.replacements.is_empty(),
             invokes: f.invokes,
             payload_transfers: f.payload_transfers,
@@ -1069,13 +1064,20 @@ impl Delta {
             stores: f
                 .stored_inputs
                 .iter()
-                .map(|&i| (i, f.stored_paths.get(&i).cloned()))
+                .map(|&i| {
+                    (
+                        i,
+                        f.stored_paths.get(&i).cloned(),
+                        f.stored_witnesses.get(&i).copied(),
+                    )
+                })
                 .collect(),
             installations: f.installations.clone(),
         }
     }
     pub(super) fn empty(&self) -> bool {
-        !self.unknown
+        !self.external_write
+            && !self.unknown
             && !self.payload_transfers
             && !self.invokes
             && !self.unbounded_store
@@ -1102,6 +1104,13 @@ impl Delta {
         mut rebase: impl FnMut(&mut Installation) -> bool,
     ) {
         let mut unknown = from.unknown;
+        if from.external_write && !e.external_write {
+            e.external_write = true;
+            e.write = from.unlocalized.clone().or_else(|| e.write.clone());
+            e.written_inputs = None;
+            self.unlocalized = e.write.clone();
+            self.external_write = true;
+        }
         if from.payload_transfers && !e.payload_transfers {
             self.payload_transfers = true;
             e.payload_transfers = true;
@@ -1147,7 +1156,7 @@ impl Delta {
                 }
             }
         }
-        for (index, paths) in &from.stores {
+        for (index, paths, witness) in &from.stores {
             if let Some(targets) = actuals(args, index) {
                 let selected = bind_paths(args, *index, paths);
                 for &target in targets {
@@ -1155,11 +1164,15 @@ impl Delta {
                         if let Some(paths) = &selected {
                             e.stored_paths.insert(target, paths.clone());
                         }
-                        self.stores.push((target, selected.clone()));
+                        if let Some(witness) = witness {
+                            e.stored_witnesses.insert(target, *witness);
+                        }
+                        self.stores.push((target, selected.clone(), *witness));
                     } else if e.stored_paths.get(&target) != selected.as_ref()
                         && e.stored_paths.remove(&target).is_some()
                     {
-                        self.stores.push((target, None));
+                        self.stores
+                            .push((target, None, e.stored_witnesses.get(&target).copied()));
                     }
                 }
             } else {
@@ -1525,11 +1538,19 @@ fn merge_effects(
             );
         }
         joined.stored_inputs.extend(&effect.stored_inputs);
+        for (&input, &at) in &effect.stored_witnesses {
+            joined.stored_witnesses.entry(input).or_insert(at);
+        }
         joined.unbounded_store |= effect.unbounded_store;
         joined.callback_only &= effect.callback_only;
         joined.invokes |= effect.invokes;
         joined.payload_transfers |= effect.payload_transfers;
         joined.unknown |= effect.unknown;
+        if effect.external_write && !joined.external_write {
+            joined.write = effect.write.clone();
+            joined.written_inputs = None;
+        }
+        joined.external_write |= effect.external_write;
         joined.may_external |= effect.may_external;
         if joined.write.is_none() {
             joined.write = effect.write.clone();

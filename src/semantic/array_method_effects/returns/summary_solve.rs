@@ -239,6 +239,7 @@ impl Proofs {
         effect: &mut Effect,
     ) {
         let array_results = self.prepare_body(caller, class, resolver, effect);
+        effect.payload_transfers |= resolver.payloads.has_payload_transfers();
         resolver.payloads.resolve_invocations(effect, array_results);
         std::mem::swap(&mut self.bodies[caller], &mut resolver.payloads);
     }
@@ -302,24 +303,6 @@ impl Proofs {
                 {
                     self.users[*init].push(caller);
                     self.missing[caller] += 1;
-                }
-            }
-        }
-        if !graph.callbacks.is_empty() {
-            for stream in std::iter::once(&mut graph.steps)
-                .chain(graph.lambda_steps.values_mut().map(|(_, steps)| steps))
-            {
-                for step in std::mem::take(stream) {
-                    if let Step::Eval(id) = step
-                        && let Some(actions) = graph
-                            .call_sites
-                            .get(&id)
-                            .and_then(|s| graph.callbacks.remove(s))
-                    {
-                        stream.extend(actions);
-                    } else {
-                        stream.push(step);
-                    }
                 }
             }
         }
@@ -421,6 +404,24 @@ impl Proofs {
                         graph.panic_only.insert(id);
                     } else {
                         graph.opaque = true;
+                    }
+                }
+            }
+        }
+        if !graph.callbacks.is_empty() {
+            for stream in std::iter::once(&mut graph.steps)
+                .chain(graph.lambda_steps.values_mut().map(|(_, steps)| steps))
+            {
+                for step in std::mem::take(stream) {
+                    if let Step::Eval(id) = step
+                        && let Some(actions) = graph
+                            .call_sites
+                            .get(&id)
+                            .and_then(|s| graph.callbacks.remove(s))
+                    {
+                        stream.extend(actions);
+                    } else {
+                        stream.push(step);
                     }
                 }
             }
@@ -662,7 +663,9 @@ impl Arena {
                 summary.fresh = false;
                 summary.complete = false;
             }
-            Node::Named(_) | Node::External | Node::Plain | Node::Diverge => summary.fresh = false,
+            Node::Named(_) | Node::Acquired | Node::External | Node::Plain | Node::Diverge => {
+                summary.fresh = false
+            }
             Node::Join(_) | Node::Select(..) | Node::Site(..) => {
                 node.each(|v| {
                     let child = &self.summaries[v];
@@ -745,9 +748,21 @@ impl Arena {
                 continue;
             }
             let value = match &self.nodes[base] {
-                // This variant contributes no value to the other variant's projection.
-                Node::Site(..) if matches!(role, Role::Payload(..)) => PLAIN,
-                Node::External => base,
+                // Concrete guarded reads use the cell's physical slot. Keep
+                // GuardedCell on symbolic parameters for capability checking.
+                Node::Site(..) => self
+                    .selections
+                    .get(&(base, role.clone().storage()))
+                    .copied()
+                    .unwrap_or({
+                        // Other variants contribute no value to this projection.
+                        if matches!(role, Role::Payload(..)) {
+                            PLAIN
+                        } else {
+                            UNKNOWN
+                        }
+                    }),
+                Node::Acquired | Node::External => base,
                 Node::Parameter(_) | Node::Select(..) => {
                     self.intern(Node::Select(base, role.clone()))
                 }
@@ -1030,16 +1045,27 @@ impl Arena {
         // a matching slot or a wildcard, never all the other installed
         // fields. In particular, a scalar store still needs its receiver
         // substitution, but no aliases from unselected sibling fields.
+        let cell = Role::cell();
         let roles: HashSet<_> = g
             .nodes
             .iter()
             .filter_map(|v| match v {
-                Node::Select(_, role) => Some(role),
+                Node::Select(_, role) => Some(if *role == Role::GuardedCell {
+                    &cell
+                } else {
+                    role
+                }),
                 _ => None,
             })
             .collect();
-        let selected =
-            |role: &Role| *role == Role::Any || roles.contains(role) || roles.contains(&Role::Any);
+        let selected = |role: &Role| {
+            let role = if *role == Role::GuardedCell {
+                &cell
+            } else {
+                role
+            };
+            *role == Role::Any || roles.contains(role) || roles.contains(&Role::Any)
+        };
         let mut storage = storage::Storage::new(g.nodes.len());
         for (id, node) in g.nodes.iter().enumerate() {
             match node {
@@ -1419,6 +1445,7 @@ impl Arena {
                                 target: i,
                                 path: path.clone(),
                                 role: role.clone(),
+                                witness: Some(span),
                                 value: Summary {
                                     root: value,
                                     ..Default::default()
@@ -1442,9 +1469,22 @@ impl Arena {
                         *witness = (field.to_owned(), span);
                     }
                 }
+                Node::Acquired => {
+                    e.unbounded_store = true;
+                }
                 Node::External => {
-                    // A scalar static assignment is still an observable
-                    // side effect of a display implementation.
+                    // Formal publication keeps its conditional storage
+                    // contract below. An independent write instead needs an
+                    // unconditional external-operation witness.
+                    if self.summaries[value].parameters.is_empty()
+                        && !matches!(role, Role::Field(_))
+                    {
+                        if !e.external_write {
+                            e.write = Some((field.to_owned(), span));
+                        }
+                        e.external_write = true;
+                        e.written_inputs = None;
+                    }
                     e.unknown |= self.summaries[value].parameters.is_empty();
                     e.unbounded_store = true;
                 }
@@ -1468,6 +1508,9 @@ impl Arena {
                 }
             }
             e.stored_inputs.extend(&desc.parameters);
+            for &input in &desc.parameters {
+                e.stored_witnesses.entry(input).or_insert(span);
+            }
             e.unknown |= !desc.complete;
         }
     }

@@ -1,0 +1,44 @@
+import std::collections::Array;
+
+interface Counter {
+    fn value(self) -> i64;
+}
+
+class LocalCounter implements Counter {
+    pub fn value(self) -> i64 {
+        let total = AtomicI64::new(40);
+        total.add(2);
+        let ready = AtomicBool::new(false);
+        ready.store(true);
+        let queue = Channel<i64>::new();
+        queue.send(total.load());
+        let result = queue.recv();
+        let guarded = Mutex::new(result);
+        lock guarded as mut n { n = n + 1; }
+        let mut copied = 0;
+        lock guarded as n { copied = n; }
+        let payloads = Channel<Array<i64>>::new();
+        select { payloads.send([copied]) => {} }
+        let values = payloads.recv();
+        values.push(0);
+        values.pop();
+        values[0] = values[0] + 0;
+        let shared = RwLock::new(0);
+        if ready.load() {
+            lock write shared as mut out { out = values[0]; }
+        }
+        lock read shared as out { return out; }
+    }
+}
+
+fn observe(counter: Counter) -> i64 { counter.value() }
+fn observe_ref(counter: &Counter) -> i64 { counter.value() }
+fn observe_first(counters: Array<Counter>) -> i64 { counters[0].value() }
+
+fn main() {
+    let counter: Counter = new LocalCounter();
+    println(observe(counter));
+    println(observe_ref(&counter));
+    let counters: Array<Counter> = [counter];
+    println(observe_first(counters));
+}

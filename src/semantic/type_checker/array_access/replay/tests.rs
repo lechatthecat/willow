@@ -210,7 +210,8 @@ fn conditional_storage_mixed_write_preserves_both_obligations() {
         let ds = access.solve();
         if borrowed_payload {
             assert!(
-                ds.iter().any(|(_, _, r)| *r == AccessReason::Transfer),
+                ds.iter()
+                    .any(|(_, _, r)| *r == AccessReason::Transfer(Some(at))),
                 "{ds:?}"
             );
         } else if borrowed_receiver {

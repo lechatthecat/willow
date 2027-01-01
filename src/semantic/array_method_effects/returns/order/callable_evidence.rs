@@ -1112,7 +1112,7 @@ impl Proofs {
             // Coarse result summaries retain their separate opaque flag.
 
             for (id, node) in g.nodes.iter().enumerate() {
-                g.unstable |= matches!(node, Node::External);
+                g.unstable |= matches!(node, Node::Acquired | Node::External);
                 if let Node::Call(callee, _) = node {
                     if self.closed.contains_key(callee) {
                         references.entry(*callee).or_default().push((i, id));

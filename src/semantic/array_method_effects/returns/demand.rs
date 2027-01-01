@@ -40,10 +40,13 @@ impl Local {
         let private = private_destinations(g);
         for step in g.steps.iter().chain(g.callbacks.values().flatten()) {
             match step {
-                Step::Write(target, _, source, _) => {
+                Step::Write(target, _, source, at) => {
                     value.obligations.push((*target, Mode::Outer));
-                    // Whole-body non-escape implies privacy at this operation.
-                    if !private.contains(target) {
+                    // Synchronization transfers payload ownership even when
+                    // the freshly allocated destination stays in this body.
+                    if at.is_some_and(|at| g.synchronized_writes.contains(&at))
+                        || !private.contains(target)
+                    {
                         value.obligations.push((*source, Mode::Deep));
                     }
                 }
@@ -60,9 +63,9 @@ impl Local {
             }
         }
         // Resolved builtin writes can be recorded separately from ordered steps.
-        for write in g.writes.values() {
+        for (at, write) in &g.writes {
             value.obligations.push((write.target, Mode::Outer));
-            if !private.contains(&write.target) {
+            if g.synchronized_writes.contains(at) || !private.contains(&write.target) {
                 value
                     .obligations
                     .extend(write.slots.iter().map(|(_, id)| (*id, Mode::Deep)));
@@ -343,7 +346,12 @@ impl Arena {
                 Node::Site(_, slots) if mode == Mode::Deep => {
                     pending.extend(slots.iter().map(|(_, id)| (*id, mode)))
                 }
-                Node::Site(..) | Node::Plain | Node::External | Node::Diverge | Node::Named(_) => {}
+                Node::Site(..)
+                | Node::Plain
+                | Node::Acquired
+                | Node::External
+                | Node::Diverge
+                | Node::Named(_) => {}
             }
         }
         Some(

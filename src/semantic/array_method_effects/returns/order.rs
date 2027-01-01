@@ -475,10 +475,11 @@ fn method_shape(methods: impl Iterator<Item = Option<Effect>>) -> impl serde::Se
                              target,
                              path,
                              role,
+                             witness,
                              value,
                              inputs,
                          }| {
-                            (group, target, path, role, link(value), inputs)
+                            (group, target, path, role, witness, link(value), inputs)
                         },
                     )
                     .collect();

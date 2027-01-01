@@ -1,6 +1,19 @@
 use super::*;
 
 impl Payloads {
+    pub(super) fn readiness_result(&mut self, task: Option<Id>, wrapped: bool) -> Id {
+        let base = task.unwrap_or_else(|| self.add(Node::Acquired));
+        if wrapped {
+            let variant = if task.is_some() { "Ok" } else { "Some" };
+            self.add(Node::Site(
+                false,
+                vec![(Role::Payload(variant.into(), 0), base)],
+            ))
+        } else {
+            base
+        }
+    }
+
     pub(in crate::semantic::array_method_effects) fn require_receiver(&mut self, receiver: Id) {
         self.capability_arguments.push(receiver);
     }
@@ -40,6 +53,34 @@ impl Payloads {
         self.panic_only.insert(id);
     }
 
+    fn resolve_constructor(
+        &mut self,
+        decls: &Declarations<'_>,
+        file: FileId,
+        owner: &str,
+        method: &str,
+        id: Id,
+        args: &[Id],
+    ) -> bool {
+        let Some(constructor) = decls.builtin_constructor(file, owner, method) else {
+            return false;
+        };
+        if args.len() != constructor.arity() {
+            return false;
+        }
+        let slots = if constructor.transfers() {
+            // A fresh private cell still acquires its payload's ownership.
+            // Record the same transfer operation used by synchronized stores.
+            self.synchronized_storage(id, &[args[0], id], 0, Role::cell());
+            vec![(Role::cell(), args[0])]
+        } else {
+            Vec::new()
+        };
+        self.nodes[id] = Node::Site(false, slots);
+        self.panic_only.insert(id);
+        true
+    }
+
     pub(super) fn resolve_allocation(
         &mut self,
         decls: &Declarations<'_>,
@@ -53,10 +94,6 @@ impl Payloads {
         if matches!(self.nodes[id], Node::Call(..)) {
             return;
         }
-        if decls.channel_constructor(file, owner, method) {
-            self.nodes[id] = Node::Site(false, Vec::new());
-            return;
-        }
         use crate::stdlib_schema::{CollectionAllocation, collection_allocation};
         let kind = match decls
             .collection(file, owner)
@@ -66,6 +103,9 @@ impl Payloads {
             Some(CollectionAllocation::RepeatedArray) => Initializer::Repeat,
             Some(CollectionAllocation::EmptyMap) => Initializer::Map,
             _ => {
+                if self.resolve_constructor(decls, file, owner, method, id, args) {
+                    return;
+                }
                 self.nodes[id] = Node::Unknown;
                 self.opaque = true;
                 return;
@@ -93,10 +133,7 @@ impl Payloads {
         if matches!(self.nodes[id], Node::Call(..)) {
             return;
         }
-        if decls.lock_constructor(file, &owner, &name)
-            && let [initial] = args.as_slice()
-        {
-            self.nodes[id] = Node::Site(false, vec![(Role::cell(), *initial)]);
+        if self.resolve_constructor(decls, file, &owner, &name, id, &args) {
             return;
         }
         if args.len() == 1 && decls.builtin_variant(file, &owner, &name) {
@@ -327,6 +364,23 @@ impl Payloads {
         );
         true
     }
+    pub(in crate::semantic::array_method_effects) fn synchronized_result(
+        &mut self,
+        id: Id,
+        plain: bool,
+        projection: Option<(Role, Id)>,
+    ) {
+        self.nodes[id] = if plain {
+            Node::Plain
+        } else if let Some((role, base)) = projection {
+            Node::Select(base, role)
+        } else {
+            Node::Acquired
+        };
+        self.panic_only.insert(id);
+        self.reference_calls.remove(&id);
+    }
+
     pub(in crate::semantic::array_method_effects) fn synchronized_storage(
         &mut self,
         id: Id,
@@ -357,7 +411,7 @@ impl Payloads {
                 slots: vec![(role, value)],
             },
         );
-        self.nodes[id] = Node::Plain;
+        self.synchronized_result(id, true, None);
     }
 
     pub(super) fn record_call(
@@ -536,13 +590,7 @@ impl Payloads {
         let slot = self.add(Node::Join(values));
         self.add(Node::Site(false, vec![(role, slot)]))
     }
-    pub(super) fn static_assignment(
-        &mut self,
-        span: Span,
-        field: &str,
-        value: Id,
-        site: Option<Span>,
-    ) {
+    pub(super) fn static_assignment(&mut self, span: Span, field: &str, value: Id) {
         let target = self.add(Node::External);
         let role = Role::Field(field.into());
         self.writes.insert(
@@ -553,7 +601,8 @@ impl Payloads {
                 slots: vec![(role.clone(), value)],
             },
         );
-        self.steps.push(Step::Write(target, role, value, site));
+        self.steps
+            .push(Step::Write(target, role, value, Some(span)));
     }
     pub(super) fn assignment(&mut self, span: Span, target: Id, value: Id, role: Role, name: &str) {
         self.writes.insert(
@@ -1151,8 +1200,9 @@ impl Origins {
             }
             Stmt::StaticFieldAssign(a) => {
                 self.store_inputs(scopes, &mut graph.subscripts, a.span, None, &a.value);
-                let site = self.local_site(graph, a.span);
-                graph.static_assignment(a.span, &a.field, self.value(&a.value), site);
+                // Static storage is observable outside this body. Unlike a
+                // lexical binding, its publication witness survives folding.
+                graph.static_assignment(a.span, &a.field, self.value(&a.value));
             }
             _ => unreachable!("member store"),
         }

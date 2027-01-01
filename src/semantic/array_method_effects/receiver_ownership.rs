@@ -26,7 +26,6 @@ impl Receiver {
             | Self::Local(_, _, child)
             | Self::Literal(child)
             | Self::SomeValue(child)
-            | Self::Lock(_, child)
             | Self::Protected(_, child)
             | Self::Field(child, _)
             | Self::Element(child)
@@ -102,7 +101,12 @@ mod tests {
                                 3 => Receiver::Local(Span::dummy(), None, path),
                                 4 => Receiver::Literal(path),
                                 5 => Receiver::SomeValue(path),
-                                6 => Receiver::Lock("Mutex", path),
+                                6 => Receiver::Variant(
+                                    Type::Named("Mutex".into()),
+                                    "new".into(),
+                                    None,
+                                    vec![path],
+                                ),
                                 7 => Receiver::Protected(LockMode::Read, path),
                                 8 => Receiver::Field(path, "value".into()),
                                 9 => Receiver::Element(path),

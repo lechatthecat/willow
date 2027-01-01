@@ -254,7 +254,7 @@ fn private_execution_body(
             Term::Site(_, fields) => pending.extend(fields.iter().map(|(_, v)| v)),
             Term::Parameter(_) | Term::Plain | Term::Named(_) => (),
             Term::Diverge => panic = true,
-            Term::Unknown | Term::External => return None,
+            Term::Unknown | Term::Acquired | Term::External => return None,
         }
     }
     Some(panic)

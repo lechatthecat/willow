@@ -301,10 +301,18 @@ fn array_argument_access_reason_diagnostics_and_output() {
             "new Sink(&mut h)",
             AccessReason::UnprovenCall,
         ),
-        ("opaque(|| a);", "opaque(|| a)", AccessReason::Store),
-        ("let h = external; h.a = a;", "a;", AccessReason::Store),
-        ("Globals::a = a;", "Globals::a = a", AccessReason::Store),
-        ("let m = Mutex::new(a);", "a", AccessReason::Transfer),
+        ("opaque(|| a);", "opaque(|| a)", AccessReason::Store(None)),
+        (
+            "let h = external; h.a = a;",
+            "a;",
+            AccessReason::Store(None),
+        ),
+        (
+            "Globals::a = a;",
+            "Globals::a = a",
+            AccessReason::Store(None),
+        ),
+        ("let m = Mutex::new(a);", "a", AccessReason::Transfer(None)),
     ];
     cases.extend([
         (
@@ -351,7 +359,7 @@ fn array_argument_access_reason_diagnostics_and_output() {
             );
             let source = format!("import std::collections::Array; {program}");
             let errors = errors(&program);
-            let reason = if mode.is_empty() && *reason == AccessReason::Store {
+            let reason = if mode.is_empty() && *reason == AccessReason::Store(None) {
                 // Known storage exports a caller-side precondition, and a
                 // function value receives its by-value arguments read-only.
                 // The explicit shared-reference row below must still reject.
@@ -363,9 +371,9 @@ fn array_argument_access_reason_diagnostics_and_output() {
             assert_eq!(errors.len(), 1, "{program}: {errors:?}");
             let diagnostic = &errors[0];
             let expected_code = match reason {
-                AccessReason::Store | AccessReason::Transfer | AccessReason::UnprovenCall => {
-                    ErrorCode::E2408
-                }
+                AccessReason::Store(None)
+                | AccessReason::Transfer(None)
+                | AccessReason::UnprovenCall => ErrorCode::E2408,
                 _ => ErrorCode::E0301,
             };
             assert_eq!(diagnostic.code, expected_code, "{program}: {diagnostic:?}");
@@ -908,13 +916,12 @@ fn array_interface_dispatch_returned_storage_keeps_readonly_provenance() {
 
 #[test]
 fn array_interface_dispatch_inherited_span_keeps_unsafe_sibling() {
-    let diagnostics = interface_errors(
-        "interface R {fn read(&mut self)->i64;} interface S extends R {} class Bad implements R {pub n:i64;pub fn read(&mut self)->i64{self.n=1;1}} class Good implements S {pub fn read(&mut self)->i64{2}} fn total(a:Array<R>)->i64{a[0].read()}",
-    );
+    let source = "interface R {fn read(&mut self)->i64;} interface S extends R {} class Bad implements R {pub n:i64;pub fn read(&mut self)->i64{self.n=1;1}} class Good implements S {pub fn read(&mut self)->i64{2}} fn total(a:Array<R>)->i64{a[0].read()}";
+    let diagnostics = interface_errors(source);
+    let write = "import std::collections::Array; ".len() + source.find("self.n=1").unwrap();
     assert!(
-        diagnostics
-            .iter()
-            .any(|e| e.message.contains("interface dispatch") && format!("{e:?}").contains("Bad")),
+        diagnostics.iter().any(|e| e.code == ErrorCode::E0301
+            && e.array_evidence_witness.is_some_and(|at| at.start == write)),
         "{diagnostics:?}"
     );
 }
@@ -3019,7 +3026,7 @@ fn shared_storage_graphs_retain_linear_sites_and_edges() {
             assert!(access.instantiate(summary, &[arg], result));
             let slots = access.slots.len();
             assert_eq!(slots, 1 + depth * (1 + usize::from(binary)));
-            access.require_deep_access(result, f.span, AccessReason::Store);
+            access.require_deep_access(result, f.span, AccessReason::Store(None));
             SITE_VISITS.set(0);
             EDGE_VISITS.set(0);
             assert_eq!(access.solve().len(), 1);
@@ -6356,7 +6363,23 @@ fn lock_binding_resolution_scales_with_members() {
         let errors = check_imports(&src);
         assert!(errors.is_empty(), "{errors:?}");
         let peak = ACCESS_PEAK.get();
-        println!("lock bindings {bindings} graph {peak}");
+        println!("lock bindings {bindings} pruned graph {peak}");
+        // Independent lock payloads have no declaration-side obligations.
+        assert_eq!(peak, 1);
+        // Keep a separately measured workload whose borrowed input really is
+        // written, so the graph must retain all member operations.
+        let mut borrowed = src.clone();
+        for i in 0..n {
+            borrowed = borrowed.replace(&format!("x{i}=[a[0]];"), &format!("a[0]=x{i}[0];"));
+        }
+        ACCESS_PEAK.set(0);
+        let found = check_imports(&borrowed);
+        assert_eq!(
+            found.iter().filter(|d| d.code == ErrorCode::E0301).count(),
+            n
+        );
+        let peak = ACCESS_PEAK.get();
+        println!("lock bindings {bindings} borrowed graph {peak}");
         assert!((n..=64 * n).contains(&peak));
     }
 }
@@ -17777,6 +17800,7 @@ fn conditional_storage_synchronized_fallback_preserves_transfer() {
                 target: 0,
                 path: Default::default(),
                 role: Role::Element,
+                witness: Some(at),
                 value: Summary {
                     root: 0,
                     nodes: std::sync::Arc::new(vec![Term::Parameter(1)]),
@@ -17799,7 +17823,7 @@ fn conditional_storage_synchronized_fallback_preserves_transfer() {
         assert_eq!(
             diagnostics
                 .iter()
-                .any(|(_, _, reason)| *reason == AccessReason::Transfer),
+                .any(|(_, _, reason)| *reason == AccessReason::Transfer(Some(at))),
             synchronized,
             "{diagnostics:?}"
         );
@@ -18272,3 +18296,6 @@ fn interface_result_types_preserve_readonly_forwarding() {
         }
     }
 }
+
+#[path = "interface_sync_tests.rs"]
+mod interface_sync_tests;

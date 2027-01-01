@@ -28,6 +28,7 @@ enum Key {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum AccessReason {
     MethodWrite(String, Span),
+    StaticWrite(Span),
     ElementWrite,
     CellWrite,
     FieldWrite,
@@ -39,11 +40,35 @@ pub(super) enum AccessReason {
     UnprovenCall,
     InterfaceDispatch(String),
     MutatingInterface(String),
-    Store,
-    Transfer,
+    Store(Option<Span>),
+    CollectionStore(Option<Span>),
+    Transfer(Option<Span>),
 }
 
 impl AccessReason {
+    fn prioritize_mutations(diagnostics: &mut Vec<(Span, Span, Self)>, shared: &HashSet<Span>) {
+        let mutated: HashSet<_> = diagnostics
+            .iter()
+            .filter_map(|(_, origin, reason)| {
+                matches!(
+                    reason,
+                    Self::MethodWrite(..)
+                        | Self::ElementWrite
+                        | Self::CellWrite
+                        | Self::FieldWrite
+                        | Self::MutatingMethod(_)
+                        | Self::AggregateWrite(_)
+                )
+                .then_some(*origin)
+            })
+            .collect();
+        diagnostics.retain(|(_, origin, reason)| {
+            !matches!(reason, Self::CollectionStore(_))
+                || shared.contains(origin)
+                || !mutated.contains(origin)
+        });
+    }
+
     fn evidence_rank(&self) -> u8 {
         match self {
             Self::MethodWrite(..)
@@ -52,14 +77,32 @@ impl AccessReason {
             | Self::FieldWrite
             | Self::MutatingMethod(..)
             | Self::AggregateWrite(..)
-            | Self::MutatingInterface(_) => 3,
-            Self::MutableReference => 2,
-            Self::Store | Self::Transfer => 1,
-            Self::UnprovenCall | Self::InterfaceDispatch(_) => 0,
+            | Self::MutatingInterface(_) => 4,
+            Self::MutableReference => 3,
+            Self::Store(Some(_)) | Self::CollectionStore(Some(_)) | Self::Transfer(Some(_)) => 2,
+            Self::Store(None) | Self::CollectionStore(None) | Self::Transfer(None) => 1,
+            Self::UnprovenCall | Self::InterfaceDispatch(_) | Self::StaticWrite(_) => 0,
         }
     }
 
     fn diagnostic(&self, span: Span, origin: Span) -> Diagnostic {
+        if let Self::StaticWrite(write) = self {
+            return TypeChecker::error_at(
+                ErrorCode::E2408,
+                "cannot establish independence of static storage from a read-only parameter",
+                span,
+                "this call may write static storage that aliases the parameter",
+            )
+            .with_label(Label::secondary(
+                *write,
+                "the implementation writes static storage here",
+            ))
+            .with_array_evidence_witness(*write)
+            .with_label(Label::secondary(origin, "parameter is read-only"))
+            .with_help(
+                "use storage whose independence from the read-only parameter can be established",
+            );
+        }
         if let Self::MethodWrite(field, write) = self
             && let Some(method) = field.strip_prefix("Array::")
         {
@@ -86,7 +129,9 @@ impl AccessReason {
                 .with_help("if modifying the caller's data is intended, declare the array parameter as `&mut` and pass `&mut`; for read-only use, copy the affected objects or use FrozenArray with read-only methods");
         }
         let (message, label, help) = match self {
-            Self::MethodWrite(..) | Self::AggregateWrite(_) => unreachable!(),
+            Self::MethodWrite(..) | Self::AggregateWrite(_) | Self::StaticWrite(_) => {
+                unreachable!()
+            }
             Self::CellWrite => (
                 "cannot modify binding state reached through a read-only parameter",
                 "this call writes a captured binding or protected slot".to_owned(),
@@ -129,27 +174,40 @@ impl AccessReason {
                     .to_owned(),
                 "for a copy-only operation, keep the input read-only and copy elements into fresh storage using indexed reads; otherwise pass data independent of the input, including any referenced elements",
             ),
-            Self::Store => (
+            Self::Store(_) | Self::CollectionStore(_) => (
                 "cannot expose a read-only array argument through writable storage",
                 "this operation makes array data available through writable storage".to_owned(),
                 "copy data at the storing call (for scalar arrays, use `slice(0, len)`); referenced mutable elements also require independent copies",
             ),
-            Self::Transfer => (
+            Self::Transfer(_) => (
                 "cannot transfer a read-only array argument into writable ownership",
                 "this operation transfers array data to an owner that may write".to_owned(),
                 "transfer data independent of the input, including any referenced elements; a read-only alias does not grant writable ownership",
             ),
         };
         let code = match self {
-            Self::Store | Self::Transfer | Self::UnprovenCall | Self::InterfaceDispatch(_) => {
-                ErrorCode::E2408
-            }
+            Self::Store(_)
+            | Self::CollectionStore(_)
+            | Self::Transfer(_)
+            | Self::UnprovenCall
+            | Self::InterfaceDispatch(_) => ErrorCode::E2408,
             _ => ErrorCode::E0301,
         };
-        TypeChecker::error_at(code, message, span, label)
+        let mut diagnostic = TypeChecker::error_at(code, message, span, label)
             .with_label(Label::secondary(origin, "array parameter is read-only"))
             .with_help(help)
-            .with_undetermined(*self == Self::UnprovenCall)
+            .with_undetermined(*self == Self::UnprovenCall);
+        if let Self::Store(Some(at)) | Self::CollectionStore(Some(at)) | Self::Transfer(Some(at)) =
+            self
+        {
+            diagnostic = diagnostic
+                .with_label(Label::secondary(
+                    *at,
+                    "the implementation exposes the borrowed data here",
+                ))
+                .with_array_evidence_witness(*at);
+        }
+        diagnostic
     }
 }
 
@@ -166,6 +224,7 @@ struct Node {
     repeated: bool,
     origin: Option<Span>,
     external: bool,
+    static_storage: bool,
     // Concrete shared loans cannot discharge a conditional publication contract.
     publication_origin: Option<Span>,
 }
@@ -239,6 +298,8 @@ pub(super) struct Access {
     active_callable_loan: Option<Span>,
     callable_loans_dirty: bool,
     synchronized_stores: HashSet<usize>,
+    // Original callee operations for replayed/fallback publication evidence.
+    store_witnesses: HashMap<usize, Span>,
     slots: Vec<(usize, Role, usize)>,
     deep: Vec<(usize, usize)>,
     callbacks: HashMap<Span, Callback>,
@@ -937,7 +998,7 @@ impl TypeChecker {
                 access.require_store(arg.expr.id(), span, e, i);
             }
             if self.local.sending_args.contains(&arg.expr.id()) {
-                access.require_deep_access(arg.expr.id(), arg.span, AccessReason::Transfer);
+                access.require_deep_access(arg.expr.id(), arg.span, AccessReason::Transfer(None));
             }
             if self.expr_types.get(&arg.expr.id()).is_some_and(|ty| {
                 let abstract_parameter = super::generics::mentions(ty, |name| {
@@ -1312,7 +1373,11 @@ impl TypeChecker {
                 let constructor = BuiltinConstructor::lookup(builtin, &data.method);
                 if constructor.is_some_and(BuiltinConstructor::transfers) {
                     for arg in &data.args {
-                        access.require_deep_access(arg.expr.id(), arg.span, AccessReason::Transfer);
+                        access.require_deep_access(
+                            arg.expr.id(),
+                            arg.span,
+                            AccessReason::Transfer(None),
+                        );
                     }
                 }
                 if constructor.is_some_and(BuiltinConstructor::scheduler_lock)
@@ -1644,16 +1709,17 @@ impl TypeChecker {
         data: &MethodCallExpr,
         aliases: bool,
     ) -> bool {
-        use crate::semantic::intrinsics::Intrinsic;
-        match self.builtin_calls.candidate(&expr.id()) {
-            Some(Intrinsic::CellGet | Intrinsic::RwCellRead) => {
-                if aliases {
-                    access.select(data.object.id(), expr.id(), Role::cell());
-                }
-                true
-            }
-            _ => false,
+        let Some(role) = self
+            .builtin_calls
+            .candidate(&expr.id())
+            .and_then(|id| id.synchronized_projection())
+        else {
+            return false;
+        };
+        if aliases {
+            access.select(data.object.id(), expr.id(), role);
         }
+        true
     }
 
     fn record_fallback_access(
@@ -1824,7 +1890,11 @@ impl TypeChecker {
                 .and_then(|i| i.synchronized_storage())
                 && let Some(arg) = data.args.get(operand)
             {
-                access.require_deep_access(arg.expr.id(), expr.span(), AccessReason::Transfer);
+                access.require_deep_access(
+                    arg.expr.id(),
+                    expr.span(),
+                    AccessReason::Transfer(None),
+                );
                 access.synchronized_stores.insert(access.stores.len());
                 access.checked_store(arg.expr.id(), data.object.id(), expr.span(), role);
             }
@@ -1893,7 +1963,14 @@ impl TypeChecker {
                 access.require_write(
                     data.object.id(),
                     expr.span(),
-                    if receiver.is_some_and(|ty| {
+                    if let Some((field, at)) = method_effect.and_then(|e| {
+                        e.written_inputs
+                            .as_ref()
+                            .and_then(|w| w.get(&data.args.len()))
+                            .or(e.write.as_ref())
+                    }) {
+                        AccessReason::MethodWrite(field.clone(), *at)
+                    } else if receiver.is_some_and(|ty| {
                         matches!(ty, Type::Named(n) | Type::Generic(n, _)
                             if self.symbols.lookup_interface(n).is_some())
                     }) {
@@ -1903,16 +1980,7 @@ impl TypeChecker {
                                 .unwrap_or_else(|| "unresolved implementation".to_owned()),
                         )
                     } else {
-                        method_effect
-                            .and_then(|e| {
-                                e.written_inputs
-                                    .as_ref()
-                                    .and_then(|w| w.get(&data.args.len()))
-                                    .or(e.write.as_ref())
-                            })
-                            .map_or(AccessReason::UnprovenCall, |(field, span)| {
-                                AccessReason::MethodWrite(field.clone(), *span)
-                            })
+                        AccessReason::UnprovenCall
                     },
                     method_effect,
                     data.args.len(),
@@ -1984,15 +2052,18 @@ impl TypeChecker {
         let transferred = std::mem::take(&mut access.reported_transfers);
         let non_array_origins = std::mem::take(&mut access.non_array_origins);
         for (span, origin, reason) in access.solve() {
-            if !matches!(reason, AccessReason::Transfer) || !transferred.contains(&span) {
+            if !matches!(reason, AccessReason::Transfer(_)) || !transferred.contains(&span) {
                 let mut diagnostic = reason.diagnostic(span, origin);
-                if non_array_origins.contains(&origin) {
+                if non_array_origins.contains(&origin)
+                    && !matches!(reason, AccessReason::StaticWrite(_))
+                {
                     diagnostic.message = diagnostic.message.replace("array argument", "parameter");
                     for label in &mut diagnostic.labels {
                         label.message = label
                             .message
                             .replace("array parameter", "parameter")
-                            .replace("through the array", "through the parameter");
+                            .replace("through the array", "through the parameter")
+                            .replace("array data", "data");
                     }
                     diagnostic.helps = vec!["if modifying the caller's data is intended, declare the parameter as `&mut` (or the receiver as `&mut self`) and pass a mutable place with `&mut`; otherwise make an independent copy of the affected data".into()];
                 }

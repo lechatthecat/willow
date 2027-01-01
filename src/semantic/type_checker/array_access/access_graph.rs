@@ -576,6 +576,7 @@ impl Access {
                 closed_targets: node.closed_targets,
                 repeated: node.repeated || self.repeats > 0,
                 external: node.external,
+                static_storage: node.static_storage,
                 origin: node.origin,
                 publication_origin: node.publication_origin,
                 users: node
@@ -663,9 +664,7 @@ impl Access {
             self.deep.push((map(from), map(to)));
         }
         for i in template.stores {
-            if self.synchronized_stores.contains(&i) {
-                self.synchronized_stores.insert(self.stores.len());
-            }
+            self.copy_store_evidence(i, self.stores.len());
             let (v, t, span, role) = self.stores[i].clone();
 
             self.stores.push((map(v), map(t), span, role));
@@ -706,6 +705,15 @@ impl Access {
         }
         id
     }
+    fn copy_store_evidence(&mut self, source: usize, target: usize) {
+        if let Some(&at) = self.store_witnesses.get(&source) {
+            self.store_witnesses.insert(target, at);
+        }
+        if self.synchronized_stores.contains(&source) {
+            self.synchronized_stores.insert(target);
+        }
+    }
+
     // Direct calls, constructors and resolved callable values must
     // instantiate the return and every installation in one namespace.
     pub(super) fn apply_result(
@@ -791,8 +799,11 @@ impl Access {
             self.note_producer(id);
             self.nodes[id].external = true;
         }
+        if let Some(at) = store.witness {
+            self.store_witnesses.insert(self.stores.len(), at);
+        }
         if transfer {
-            self.require_deep_access(source, span, AccessReason::Transfer);
+            self.require_deep_access(source, span, AccessReason::Transfer(store.witness));
             self.synchronized_stores.insert(self.stores.len());
         }
         self.checked_store(source, target, span, store.role.clone());
@@ -989,13 +1000,19 @@ impl Access {
         if e.order.is_some() || !e.stored_inputs.contains(&i) {
             return;
         }
+        let publish = |this: &mut Self, value| {
+            if let Some(&at) = e.stored_witnesses.get(&i) {
+                this.store_witnesses.insert(this.stores.len(), at);
+            }
+            this.publish(value, span);
+        };
         if let Some(paths) = e.stored_paths.get(&i) {
             for path in paths {
                 let selected = self.selected(value, path);
-                self.publish(selected, span);
+                publish(self, selected);
             }
         } else {
-            self.publish(value, span);
+            publish(self, value);
         }
     }
     pub(super) fn require_write(
@@ -1009,6 +1026,7 @@ impl Access {
         if let AccessReason::MethodWrite(_, at) = &reason
             && effect.is_some_and(|e| {
                 !e.unknown
+                    && !e.external_write
                     && e.written_inputs.is_some()
                     && e.synchronized_writes.contains(at)
                     && e.path_witnesses.get(&index).is_none_or(|witnesses| {
@@ -1025,6 +1043,10 @@ impl Access {
         if effect.is_some_and(|e| e.order.is_some()) {
             return;
         }
+        let reason = effect
+            .filter(|e| e.external_write)
+            .and_then(|e| e.write.as_ref())
+            .map_or(reason, |(_, at)| AccessReason::StaticWrite(*at));
         if let Some(e) = effect
             && !e.unknown
             && e.written_inputs.is_some()
@@ -1122,10 +1144,11 @@ impl Access {
                     }
                 }
                 Term::Select(base, role) => self.select(actuals[&(group, *base)], id, role.clone()),
-                Term::External => {
+                Term::Acquired | Term::External => {
                     let v = self.node(Key::Value(id));
                     self.note_producer(v);
                     self.nodes[v].external = true;
+                    self.nodes[v].static_storage = matches!(term, Term::External);
                 }
                 Term::Named(span) => self.target(id, Callback::Named(*span)),
                 Term::Plain | Term::Diverge => {}
@@ -1187,6 +1210,7 @@ impl Access {
             let value = self.node(Key::Value(initial));
             self.note_producer(value);
             self.nodes[value].external = true;
+            self.nodes[value].static_storage = true;
             self.store_role(initial, slot, Role::cell());
         }
         slot
@@ -1231,7 +1255,7 @@ impl Access {
         let from = self.node(Key::Value(value));
         if let Some(&cell) = self.cells.get(&binding) {
             if self.protected_cells.contains(&binding) {
-                self.require_deep_access(value, at, AccessReason::Transfer);
+                self.require_deep_access(value, at, AccessReason::Transfer(None));
                 self.synchronized_stores.insert(self.stores.len());
             }
             self.checked_store(value, cell, at, Role::cell());
@@ -1488,9 +1512,14 @@ impl Access {
                 // A synchronized destination grants access to another owner,
                 // independently of the caller's ordinary storage contract.
                 let reason = if self.synchronized_stores.contains(&i) {
-                    AccessReason::Transfer
+                    AccessReason::Transfer(self.store_witnesses.get(&i).copied())
+                } else if !hypothetical
+                    && self.nodes[target].static_storage
+                    && matches!(stores[i].3, Role::Element | Role::Key | Role::Value)
+                {
+                    AccessReason::CollectionStore(self.store_witnesses.get(&i).copied())
                 } else {
-                    AccessReason::Store
+                    AccessReason::Store(self.store_witnesses.get(&i).copied())
                 };
                 transfers.push((value, span, at, reason));
             }
@@ -1566,6 +1595,7 @@ impl Access {
                         && !node.site
                         && !node.produced
                         && !node.external
+                        && !node.static_storage
                         && !node.symbolic
                         && node.origin.is_none()
                         && node.publication_origin.is_none()
@@ -1674,7 +1704,9 @@ impl Access {
             EXTERNAL_EDGE_VISITS.set(EXTERNAL_EDGE_VISITS.get() + self.nodes[i].users.len());
             for j in 0..self.nodes[i].users.len() {
                 let next = self.nodes[i].users[j];
-                if !std::mem::replace(&mut self.nodes[next].external, true) {
+                let newly_static = self.nodes[i].static_storage && !self.nodes[next].static_storage;
+                self.nodes[next].static_storage |= self.nodes[i].static_storage;
+                if !std::mem::replace(&mut self.nodes[next].external, true) || newly_static {
                     pending.push(next);
                 }
             }
@@ -1753,7 +1785,7 @@ impl Access {
         let mut reported = HashMap::<Span, usize>::new();
         let mut diagnostics: Vec<(Span, Span, AccessReason)> = Vec::new();
         for (id, span, reason, point) in self.required {
-            let publication = reason == AccessReason::Store && self.publication_contract;
+            let publication = matches!(reason, AccessReason::Store(_)) && self.publication_contract;
             // Abstract implementations have no executable storage summary, and
             // a callable's captures belong to the caller that supplied it. Both
             // are checked there; an explicit shared reference still cannot be
@@ -1763,7 +1795,7 @@ impl Access {
                 AccessReason::UnprovenCall => {
                     self.abstract_origins.contains(at) || self.callable_origins.contains(at)
                 }
-                AccessReason::Store => {
+                AccessReason::Store(_) => {
                     self.abstract_origins.contains(at) && !self.shared_parameters.contains(at)
                 }
                 _ => false,
@@ -1804,6 +1836,7 @@ impl Access {
                 diagnostics.push((span, origin, reason));
             }
         }
+        AccessReason::prioritize_mutations(&mut diagnostics, &self.shared_parameters);
         diagnostics
     }
 }

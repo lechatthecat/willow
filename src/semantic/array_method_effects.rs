@@ -40,6 +40,8 @@ pub(crate) struct Effect {
     #[serde(default)]
     pub obligation_free_closures: Vec<(Span, bool)>,
     pub unknown: bool,
+    #[serde(default)]
+    pub external_write: bool,
     /// An opaque return can expose static storage reachable from the body.
     #[serde(default)]
     pub may_external: bool,
@@ -87,6 +89,10 @@ pub(crate) struct Effect {
     pub stored_paths: std::collections::BTreeMap<usize, Paths>,
     #[serde(default)]
     pub stored_inputs: std::collections::BTreeSet<usize>,
+    /// Original publication operation for each retained formal, independent of
+    /// the dispatch family's display name or its receiver-write witness.
+    #[serde(default)]
+    pub stored_witnesses: std::collections::BTreeMap<usize, Span>,
     // A store to an external or unselected destination must be checked
     // even if the same source is also assigned to a known local field.
     #[serde(default)]
@@ -114,7 +120,6 @@ pub(crate) struct Raw {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Invocation {
     MethodArgument,
-    Send,
     IndexWrite(Span),
     Construct(String),
     Method(MethodSpelling, Span),
@@ -134,6 +139,7 @@ enum Invocation {
     Write(String, Span),
     Producer {
         method: String,
+        kind: Option<super::intrinsics::MethodName>,
         node: usize,
         args: Vec<usize>,
         direct: bool,
@@ -170,7 +176,6 @@ enum Receiver {
     Function(String, Vec<Arc<Receiver>>),
     Literal(Arc<Receiver>),
     SomeValue(Arc<Receiver>),
-    Lock(&'static str, Arc<Receiver>),
     Protected(LockMode, Arc<Receiver>),
     Choice(Vec<Arc<Receiver>>),
     // A static call. The actuals type a module function reached by path.
@@ -178,11 +183,15 @@ enum Receiver {
     Declared(Type),
     Field(Arc<Receiver>, String),
     Element(Arc<Receiver>),
-    MethodResult(Arc<Receiver>, String, Vec<Arc<Receiver>>),
+    MethodResult(Arc<Receiver>, MethodSpelling, Vec<Arc<Receiver>>),
     // Receiver paths may be requested before the visitor enters a
     // callback. Complete this edge at the method exit, after resolving
     // the lexical bindings of the closure body.
-    Transform(Arc<Receiver>, String, std::sync::OnceLock<Arc<Receiver>>),
+    Transform(
+        Arc<Receiver>,
+        MethodSpelling,
+        std::sync::OnceLock<Arc<Receiver>>,
+    ),
     CallbackInput(Arc<Receiver>, String),
     Payload(Arc<Receiver>, String, usize),
 }
@@ -294,25 +303,15 @@ fn receiver_path(
                 .unwrap_or_else(|| Arc::new(Receiver::Unknown));
             Some(Arc::new(Receiver::Literal(witness)))
         }
+        ExprKind::StaticField { data } => Some(Arc::new(Receiver::Field(
+            Arc::new(Receiver::Declared(Type::Named(data.class.clone()))),
+            data.field.clone(),
+        ))),
         ExprKind::Integer { .. } => Some(Arc::new(Receiver::Declared(Type::I64))),
         ExprKind::String { .. } => Some(Arc::new(Receiver::Declared(Type::String))),
         ExprKind::Bool { .. } => Some(Arc::new(Receiver::Declared(Type::Bool))),
         ExprKind::Float { .. } => Some(Arc::new(Receiver::Declared(Type::F64))),
         ExprKind::Char { .. } => Some(Arc::new(Receiver::Declared(Type::Char))),
-        ExprKind::StaticCall { data }
-            if let Some(c) = super::builtin_constructors::BuiltinConstructor::resolve(
-                &data.class,
-                &data.method,
-            ) && c.scheduler_lock()
-                && let [arg] = data.args.as_slice() =>
-        {
-            let child = if let [ty] = data.type_args.as_slice() {
-                Arc::new(Receiver::Declared(ty.clone()))
-            } else {
-                receiver_path(&arg.expr, scopes, values)?
-            };
-            Some(Arc::new(Receiver::Lock(c.class().source_name(), child)))
-        }
         ExprKind::StaticCall { data }
             if data.class == "Option" && data.method == "Some" && data.args.len() == 1 =>
         {
@@ -377,13 +376,13 @@ fn receiver_path(
         {
             Some(Arc::new(Receiver::Transform(
                 receiver_path(&data.object, scopes, values)?,
-                data.method.to_string(),
+                data.method.clone(),
                 Default::default(),
             )))
         }
         ExprKind::MethodCall { data } => Some(Arc::new(Receiver::MethodResult(
             receiver_path(&data.object, scopes, values)?,
-            data.method.as_str().to_owned(),
+            data.method.clone(),
             data.args
                 .iter()
                 .map(|arg| {
@@ -430,19 +429,32 @@ fn receiver_inputs(
     }
     if let ExprKind::Select { data } = &e.kind {
         for case in &data.cases {
-            if let SelectCaseKind::Join {
-                binding,
-                task,
-                cancel_aware,
-            } = &case.kind
-                && let Some(v) = receiver_path(task, scopes, values)
-            {
-                let value = Arc::new(Receiver::MethodResult(
-                    v,
-                    if *cancel_aware { "join_result" } else { "join" }.into(),
-                    Vec::new(),
-                ));
-                bindings.insert(binding.clone(), value);
+            let (binding, operand, method) = match &case.kind {
+                SelectCaseKind::Join {
+                    binding,
+                    task,
+                    cancel_aware,
+                } => (
+                    binding,
+                    task,
+                    if *cancel_aware { "join_result" } else { "join" },
+                ),
+                SelectCaseKind::Recv {
+                    binding,
+                    channel,
+                    closed_aware,
+                } => (
+                    binding,
+                    channel,
+                    if *closed_aware { "recv_opt" } else { "recv" },
+                ),
+                _ => continue,
+            };
+            if let Some(value) = receiver_path(operand, scopes, values) {
+                bindings.insert(
+                    binding.clone(),
+                    Arc::new(Receiver::MethodResult(value, method.into(), Vec::new())),
+                );
             }
         }
     }
@@ -1395,7 +1407,7 @@ fn resolve_bodies(
             carries_storage.then_some(*result_type),
         );
         effect.payload_transfers |= resolver.payloads.has_payload_transfers();
-        if carries_storage {
+        if carries_storage || resolver.payloads.has_actions() {
             resolver.payloads.mark_checked_writes(params);
             if class.is_some() && borrowed_receivers.contains(span) {
                 resolver
@@ -1520,6 +1532,8 @@ pub(crate) struct Installation {
     pub target: usize,
     pub path: Path,
     pub role: returns::Role,
+    #[serde(default)]
+    pub witness: Option<Span>,
     pub value: returns::Summary,
     pub inputs: Vec<(usize, usize, Path)>,
 }
@@ -1572,13 +1586,14 @@ fn record_write(
 }
 #[derive(Default)]
 struct Delta {
+    external_write: bool,
     unknown: bool,
     payload_transfers: bool,
     invokes: bool,
     unbounded_store: bool,
     unlocalized: Option<(String, Span)>,
     writes: Vec<(usize, (String, Span), Option<Paths>)>,
-    stores: Vec<(usize, Option<Paths>)>,
+    stores: Vec<(usize, Option<Paths>, Option<Span>)>,
     installations: Vec<Installation>,
 }
 
@@ -1778,6 +1793,10 @@ thread_local! {
 
 #[cfg(test)]
 mod stack_tests;
+
+#[cfg(test)]
+#[path = "array_method_effects/interface_sync_tests.rs"]
+mod interface_sync_tests;
 
 #[cfg(test)]
 mod tests {

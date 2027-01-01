@@ -11,6 +11,7 @@ mod check;
 )]
 fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
     &[
+        ("example/interface_synchronization.wi", "43\n43\n43\n"),
         ("example/callback_relative_effects.wi", "42\n7\n"),
         ("example/argument_selected_lock_order.wi", "7\n7\n"),
         ("example/interface_result_forwarding.wi", "3\n3\ncounter\n"),
@@ -2314,6 +2315,18 @@ fn recent_runnable_examples_preserve_output() {
         assert!(ok, "{path}: {out}");
         assert_eq!(out, *expected, "{path}");
     }
+}
+
+#[test]
+fn interface_sync_example_preserves_output() {
+    let path = "example/interface_synchronization.wi";
+    let (_, expected) = runnable_example_cases()
+        .iter()
+        .find(|(name, _)| *name == path)
+        .unwrap();
+    let (out, ok) = compile_file_and_run(path);
+    assert!(ok, "{path}: {out}");
+    assert_eq!(out, *expected, "{path}");
 }
 
 #[test]

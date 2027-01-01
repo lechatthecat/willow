@@ -2029,7 +2029,7 @@ impl Program {
         let private = self.private_sites(true, |_| false);
         self.nodes
             .iter()
-            .all(|node| !matches!(node, Node::Unknown | Node::External))
+            .all(|node| !matches!(node, Node::Unknown | Node::Acquired | Node::External))
             && self.steps.iter().all(|step| {
                 !matches!(step, Step::Writable(_))
                     && !matches!(step, Step::Write(base, role, _, _)
@@ -2656,7 +2656,7 @@ impl Program {
                 continue;
             }
             let node = &self.nodes[id];
-            if matches!(node, Node::Unknown | Node::External) {
+            if matches!(node, Node::Unknown | Node::Acquired | Node::External) {
                 return false;
             }
             node.each(|child| pending.push(child));
