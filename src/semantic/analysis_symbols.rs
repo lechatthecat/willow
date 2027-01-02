@@ -132,6 +132,7 @@ impl<'a> TypeParameterScopes<'a> {
             .iter()
             .filter_map(|item| {
                 let (span, params) = match item {
+                    Item::Effect(_) => return None,
                     Item::Function(f) => (f.span, &f.type_params),
                     Item::Class(c) => (c.span, &c.type_params),
                     Item::Enum(e) => (e.span, &e.type_params),

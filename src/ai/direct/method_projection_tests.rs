@@ -151,6 +151,7 @@ fn mixed_method_projection_preserves_bytes_and_skips_ordinary_deduplication() {
                         !ordinary_only || !session.source_methods.contains_key(&function.id)
                     })
                     .map(|(i, function)| super::super::graph::ImpactNode {
+                        interactions: None,
                         identity: function.identity.clone(),
                         id: function.id.clone(),
                         level: 3,
@@ -213,6 +214,7 @@ fn impact_borrowed_sort_preserves_cached_key_order_and_ties() {
                     );
                 }
                 nodes.push(super::super::graph::ImpactNode {
+                    interactions: None,
                     identity: None,
                     id,
                     level: 3,
@@ -256,6 +258,7 @@ fn ordinary_impact_projection_retains_its_vector_without_deduplication() {
             .iter()
             .enumerate()
             .map(|(i, function)| super::super::graph::ImpactNode {
+                interactions: None,
                 identity: None,
                 id: function.id.clone(),
                 level: 3,

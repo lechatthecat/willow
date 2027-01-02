@@ -581,6 +581,8 @@ fn lock_acquisition_seeds_suspend_and_preserves_its_witness() {
             graph.merge(
                 relay,
                 CallSites {
+                    effect_masks: Default::default(),
+                    unknown_effect_mask: None,
                     unsupported_initialization: Default::default(),
                     call_spans: Default::default(),
                     indirect_spans: Default::default(),

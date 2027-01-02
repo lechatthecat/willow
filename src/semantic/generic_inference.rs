@@ -51,8 +51,8 @@ pub(crate) fn merge_enum_holes(left: &Type, right: &Type) -> Option<Type> {
             }
             (Type::Array(a), Type::Array(b)) => pending.push((a, b)),
             (Type::FixedArray(a, n), Type::FixedArray(b, m)) if n == m => pending.push((a, b)),
-            (Type::Fn(aa, ar), Type::Fn(ba, br))
-            | (Type::Closure(aa, ar), Type::Closure(ba, br)) => {
+            (Type::Fn(aa, ar, _), Type::Fn(ba, br, _))
+            | (Type::Closure(aa, ar, _), Type::Closure(ba, br, _)) => {
                 pending.push((ar, br));
                 pending.extend(aa.iter_mut().zip(ba));
             }
@@ -84,8 +84,8 @@ enum Shape<'a> {
     FixedArray(u64),
     Reference(bool),
     Generic(&'a str, usize),
-    Function(usize),
-    Closure(usize),
+    Function(usize, Option<&'a crate::parser::ast::EffectClause>),
+    Closure(usize, Option<&'a crate::parser::ast::EffectClause>),
 }
 
 /// `Param` is only produced for a bound named leaf, never a nominal type head.
@@ -114,8 +114,8 @@ fn shape(ty: &Type) -> Shape<'_> {
         Type::Reference(_, mutable) => Shape::Reference(*mutable),
         Type::FixedArray(_, n) => Shape::FixedArray(*n),
         Type::Generic(name, args) => Shape::Generic(name, args.len()),
-        Type::Fn(args, _) => Shape::Function(args.len()),
-        Type::Closure(args, _) => Shape::Closure(args.len()),
+        Type::Fn(args, _, bound) => Shape::Function(args.len(), bound.as_deref()),
+        Type::Closure(args, _, bound) => Shape::Closure(args.len(), bound.as_deref()),
     }
 }
 
@@ -125,7 +125,7 @@ fn push_children<'a>(ty: &'a Type, pending: &mut Vec<&'a Type>) {
             pending.push(element)
         }
         Type::Generic(_, args) => pending.extend(args.iter().rev()),
-        Type::Fn(args, result) | Type::Closure(args, result) => {
+        Type::Fn(args, result, _) | Type::Closure(args, result, _) => {
             pending.push(result);
             pending.extend(args.iter().rev());
         }
@@ -296,7 +296,7 @@ fn push_children_with<'a>(
             pending.push((element, Variance::Inv))
         }
         Type::Generic(_, args) => pending.extend(args.iter().rev().map(|arg| (arg, Variance::Inv))),
-        Type::Fn(args, result) | Type::Closure(args, result) => {
+        Type::Fn(args, result, _) | Type::Closure(args, result, _) => {
             pending.push((result, variance));
             pending.extend(args.iter().rev().map(|arg| (arg, variance.flip())));
         }
@@ -307,10 +307,47 @@ fn push_children_with<'a>(
 /// The callable kind of a shape, when it is one, with its arity.
 fn callable_shape(shape: &Shape<'_>) -> Option<(usize, bool)> {
     match shape {
-        Shape::Function(n) => Some((*n, false)),
-        Shape::Closure(n) => Some((*n, true)),
+        Shape::Function(n, _) => Some((*n, false)),
+        Shape::Closure(n, _) => Some((*n, true)),
         _ => None,
     }
+}
+
+fn shape_bound<'a>(shape: &Shape<'a>) -> Option<&'a crate::parser::ast::EffectClause> {
+    match shape {
+        Shape::Function(_, bound) | Shape::Closure(_, bound) => *bound,
+        _ => None,
+    }
+}
+fn bound_fits(formal: &Shape<'_>, actual: &Shape<'_>, variance: Variance) -> bool {
+    let (mut expected, mut found) = (shape_bound(formal), shape_bound(actual));
+    if variance == Variance::Inv {
+        return expected == found;
+    }
+    if variance == Variance::Contra {
+        std::mem::swap(&mut expected, &mut found);
+    }
+    let Some(expected) = expected else {
+        return true;
+    };
+    if expected.inferred.is_some() {
+        return true;
+    }
+    let Some(found) = found else {
+        return false;
+    };
+    if found.inferred.is_some() {
+        return found.resolved.as_ref().is_none_or(|row| {
+            expected
+                .resolved
+                .as_ref()
+                .is_some_and(|expected| row.is_subset(expected))
+        });
+    } // The checked value transfer retains this obligation.
+    if found == expected {
+        return true;
+    }
+    matches!((&found.resolved, &expected.resolved), (Some(a), Some(e)) if a.is_subset(e))
 }
 
 /// Reconcile a parameter's binding with another occurrence's type that may
@@ -334,6 +371,16 @@ fn reconcile_callable_kinds(
             if ln != rn {
                 return None;
             }
+            if left.effect_bound() != right.effect_bound() {
+                let merged = crate::parser::ast::EffectClause::reconcile_value_bounds(
+                    &left.effect_bound().cloned(),
+                    &right.effect_bound().cloned(),
+                )?;
+                let (Type::Fn(_, _, bound) | Type::Closure(_, _, bound)) = left else {
+                    unreachable!("callable shape");
+                };
+                *bound = merged;
+            }
             let kind = if widen {
                 variance.bound_kind(lc, rc)?
             } else if variance.kind_fits(lc, rc) {
@@ -342,17 +389,19 @@ fn reconcile_callable_kinds(
                 return None;
             };
             if kind != lc {
-                let (Type::Fn(args, result) | Type::Closure(args, result)) = left else {
+                let (Type::Fn(args, result, bound) | Type::Closure(args, result, bound)) = left
+                else {
                     unreachable!("callable shape")
                 };
                 let (args, result) = (
                     std::mem::take(args),
                     std::mem::replace(result, Box::new(Type::Void)),
                 );
+                let bound = bound.take();
                 *left = if kind {
-                    Type::Closure(args, result)
+                    Type::Closure(args, result, bound)
                 } else {
-                    Type::Fn(args, result)
+                    Type::Fn(args, result, bound)
                 };
             }
         } else if left_shape != right_shape {
@@ -366,8 +415,8 @@ fn reconcile_callable_kinds(
                 pending.push((a, b, Variance::Inv))
             }
             (
-                Type::Fn(aa, ar) | Type::Closure(aa, ar),
-                Type::Fn(ba, br) | Type::Closure(ba, br),
+                Type::Fn(aa, ar, _) | Type::Closure(aa, ar, _),
+                Type::Fn(ba, br, _) | Type::Closure(ba, br, _),
             ) => {
                 pending.push((ar, br, variance));
                 pending.extend(aa.iter_mut().zip(ba).map(|(a, b)| (a, b, variance.flip())));
@@ -445,7 +494,7 @@ impl<'a> Inference<'a> {
                 let children = |node: &Shape<'_>| match node {
                     Shape::Array => 1,
                     Shape::Generic(_, n) => *n,
-                    Shape::Function(n) | Shape::Closure(n) => n + 1,
+                    Shape::Function(n, _) | Shape::Closure(n, _) => n + 1,
                     _ => 0,
                 };
                 let mut remaining = children(&node);
@@ -483,7 +532,9 @@ impl<'a> Inference<'a> {
                 let found = shape(ty);
                 let fits = match (callable_shape(&node), callable_shape(&found)) {
                     (Some((formal, formal_closure)), Some((actual, actual_closure))) => {
-                        formal == actual && variance.kind_fits(formal_closure, actual_closure)
+                        formal == actual
+                            && variance.kind_fits(formal_closure, actual_closure)
+                            && bound_fits(&node, &found, variance)
                     }
                     _ => node == found,
                 };
@@ -519,19 +570,19 @@ impl<'a> Inference<'a> {
 /// wording, because the concrete shapes alone do not say which side is wrong.
 fn mismatch_message(expected: &Shape<'_>, found: &Shape<'_>, variance: Variance) -> String {
     match (expected, found) {
-        (Shape::Function(n), Shape::Closure(m)) if n == m && variance != Variance::Contra => {
+        (Shape::Function(n, _), Shape::Closure(m, _)) if n == m && variance != Variance::Contra => {
             "a function value capturing task-local state \
              cannot be passed where a shareable `fn` value is expected"
                 .into()
         }
-        (Shape::Closure(n), Shape::Function(m)) if n == m && variance == Variance::Contra => {
+        (Shape::Closure(n, _), Shape::Function(m, _)) if n == m && variance == Variance::Contra => {
             "a callable that only accepts shareable `fn` values cannot receive the \
              task-local function values this parameter passes it"
                 .into()
         }
         (
-            Shape::Function(expected) | Shape::Closure(expected),
-            Shape::Function(found) | Shape::Closure(found),
+            Shape::Function(expected, _) | Shape::Closure(expected, _),
+            Shape::Function(found, _) | Shape::Closure(found, _),
         ) if expected != found => {
             format!("expected a callable taking {expected} argument(s), found one taking {found}")
         }
@@ -570,10 +621,10 @@ mod tests {
     }
 
     fn shareable(params: Vec<Type>, result: Type) -> Type {
-        Type::Fn(params, Box::new(result))
+        Type::Fn(params, Box::new(result), None)
     }
     fn local(params: Vec<Type>, result: Type) -> Type {
-        Type::Closure(params, Box::new(result))
+        Type::Closure(params, Box::new(result), None)
     }
 
     #[test]
@@ -755,8 +806,8 @@ mod tests {
         assert!(
             inference
                 .constrain_partial(
-                    &generic("Option", vec![Type::Fn(vec![], Box::new(Type::I64))]),
-                    &generic("Option", vec![Type::Fn(vec![], Box::new(Type::Void))]),
+                    &generic("Option", vec![Type::Fn(vec![], Box::new(Type::I64), None)]),
+                    &generic("Option", vec![Type::Fn(vec![], Box::new(Type::Void), None)]),
                 )
                 .is_err()
         );
@@ -854,8 +905,8 @@ mod tests {
     fn p08_function_argument_and_result() {
         let b = run(
             &["T", "U"],
-            &[Type::Fn(vec![named("T")], Box::new(named("U")))],
-            &[Type::Fn(vec![Type::Bool], Box::new(Type::String))],
+            &[Type::Fn(vec![named("T")], Box::new(named("U")), None)],
+            &[Type::Fn(vec![Type::Bool], Box::new(Type::String), None)],
             &[],
         )
         .unwrap();
@@ -867,8 +918,8 @@ mod tests {
         assert!(
             run(
                 &["T"],
-                &[Type::Closure(vec![named("T")], Box::new(named("T")))],
-                &[Type::Closure(vec![Type::I64], Box::new(Type::I64))],
+                &[Type::Closure(vec![named("T")], Box::new(named("T")), None)],
+                &[Type::Closure(vec![Type::I64], Box::new(Type::I64), None)],
                 &[]
             )
             .is_ok()
@@ -879,8 +930,8 @@ mod tests {
         assert!(
             run(
                 &["T"],
-                &[Type::Fn(vec![named("T")], Box::new(Type::Void))],
-                &[Type::Closure(vec![Type::I64], Box::new(Type::Void))],
+                &[Type::Fn(vec![named("T")], Box::new(Type::Void), None)],
+                &[Type::Closure(vec![Type::I64], Box::new(Type::Void), None)],
                 &[]
             )
             .is_err()
@@ -959,8 +1010,8 @@ mod tests {
         assert!(
             run(
                 &["T"],
-                &[Type::Fn(vec![named("T")], Box::new(Type::Void))],
-                &[Type::Fn(vec![], Box::new(Type::Void))],
+                &[Type::Fn(vec![named("T")], Box::new(Type::Void), None)],
+                &[Type::Fn(vec![], Box::new(Type::Void), None)],
                 &[]
             )
             .is_err()
@@ -992,8 +1043,11 @@ mod tests {
     fn p25_substitution_preserves_unbound_names() {
         let b = HashMap::from([("T".into(), Type::Bool)]);
         assert_eq!(
-            substitute(&Type::Fn(vec![named("T")], Box::new(named("Concrete"))), &b),
-            Type::Fn(vec![Type::Bool], Box::new(named("Concrete")))
+            substitute(
+                &Type::Fn(vec![named("T")], Box::new(named("Concrete")), None),
+                &b
+            ),
+            Type::Fn(vec![Type::Bool], Box::new(named("Concrete")), None)
         );
     }
     #[test]
@@ -1018,8 +1072,8 @@ mod tests {
         assert!(
             run(
                 &["T"],
-                &[Type::Fn(vec![named("T")], Box::new(Type::Void))],
-                &[Type::Fn(vec![Type::String], Box::new(Type::Void))],
+                &[Type::Fn(vec![named("T")], Box::new(Type::Void), None)],
+                &[Type::Fn(vec![Type::String], Box::new(Type::Void), None)],
                 &[]
             )
             .is_ok()

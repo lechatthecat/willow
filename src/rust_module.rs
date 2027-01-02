@@ -981,6 +981,7 @@ impl<'ast> Visit<'ast> for HandleUses<'_> {
 /// Function bodies are parsed by syn, but never compiled or type-checked here.
 pub(crate) fn parse(path: &Path, source: &str, file: FileId) -> (Program, Vec<Diagnostic>) {
     let mut program = Program {
+        interaction_syntax: false,
         instantiation_types: vec![],
         type_uses: vec![],
         module: None,

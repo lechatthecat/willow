@@ -578,6 +578,7 @@ impl RetainedFrontend {
         witnesses: Option<&crate::semantic::verification::modular::World>,
     ) -> Option<Program> {
         let mut group = Program {
+            interaction_syntax: false,
             items: vec![],
             imports: vec![],
             module: None,

@@ -1505,7 +1505,8 @@ fn decode_tokens(bytes: &Bytes) -> Result<Rc<TokenInventory>> {
 // Exit ordinals associate returned receivers with reaching field definitions.
 // Callable loans, mixed write witnesses and payload-transfer flags are contracts.
 // Executable LIR stores explicit local, capture and ABI-environment identities.
-const DERIVED_WIRE_VERSION: u8 = 26;
+// Typed bodies retain interaction value versions and capture write projections.
+const DERIVED_WIRE_VERSION: u8 = 28;
 
 #[cfg(test)]
 thread_local! {
@@ -1792,6 +1793,14 @@ fn index_declarations(items: &[crate::parser::ast::Item], index: &mut Declaratio
     }
     for item in items {
         match item {
+            Item::Effect(e) => insert(
+                index,
+                format!("Effect:{}", e.name),
+                SourceOwnerKind::Other,
+                e,
+                &(),
+                e.span,
+            ),
             Item::Function(f) => insert(
                 index,
                 format!("Function:{}", f.name),
@@ -1932,6 +1941,7 @@ impl QueryProvider for SyntaxProvider<'_> {
                         }
                         Err(diagnostics) => (
                             Program {
+                                interaction_syntax: false,
                                 instantiation_types: Vec::new(),
                                 type_uses: vec![],
                                 module: None,

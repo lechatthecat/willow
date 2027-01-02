@@ -606,6 +606,7 @@ impl UnitArtifacts {
         let fingerprint = format!("{:x}", crate::hex::Hex(&Sha256::digest(source.as_bytes())));
         for item in &program.items {
             match item {
+                Item::Effect(_) => {}
                 Item::Function(f) => {
                     self.syntax_owners
                         .insert(f.body.id, (file, format!("Function:{}", f.name)));
@@ -778,6 +779,7 @@ impl UnitArtifacts {
         );
         for item in &mut program.items {
             match item {
+                Item::Effect(_) => {}
                 Item::Function(function) => self.offload_block(
                     &mut function.body,
                     WriteContext::Free,
@@ -947,6 +949,7 @@ impl UnitArtifacts {
         };
         for item in &mut program.items {
             match item {
+                Item::Effect(_) => {}
                 Item::Function(function) => hydrate_block(&mut function.body)?,
                 Item::Class(class) => {
                     for method in &mut class.methods {
@@ -998,6 +1001,7 @@ fn expanded_roots(program: &Program) -> (Vec<BodyId>, Vec<crate::parser::ast::Ex
     let mut initializers = Vec::new();
     for item in &program.items {
         match item {
+            Item::Effect(_) => {}
             Item::Function(f) => bodies.push(f.body.id),
             Item::Class(c) => {
                 bodies.extend(c.methods.iter().map(|m| m.body.id));

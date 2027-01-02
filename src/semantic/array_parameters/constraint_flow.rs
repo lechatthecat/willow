@@ -2185,7 +2185,7 @@ pub(super) fn declared_callable(
     generics: &HashSet<&str>,
     names: &CollectionNames,
 ) -> Option<Rc<ClosureSignature>> {
-    let (Type::Fn(params, result) | Type::Closure(params, result)) = ty else {
+    let (Type::Fn(params, result, _) | Type::Closure(params, result, _)) = ty else {
         return None;
     };
     Some(Rc::new(ClosureSignature {
@@ -2355,7 +2355,7 @@ pub(super) fn collect_constraints(
                     }
                 }
                 AstEvent::Stmt(Stmt::Let(b)) => {
-                    if let Some(t @ (Type::Fn(params, _) | Type::Closure(params, _))) = &b.ty
+                    if let Some(t @ (Type::Fn(params, _, _) | Type::Closure(params, _, _))) = &b.ty
                         && !matches!(&b.init.kind,ExprKind::Lambda{data} if data.params.len()!=params.len())
                         && let Some(sig) = declared_callable(t, generics, names)
                     {

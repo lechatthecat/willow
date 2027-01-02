@@ -52,6 +52,7 @@ impl TypeChecker {
             self.symbols.define_func(
                 builtin.name().to_string(),
                 FuncInfo {
+                    effect_contracts: Vec::new(),
                     pure: false,
                     native: None,
                     foreign: false,
@@ -106,6 +107,7 @@ impl TypeChecker {
                 Some((
                     item.name.to_string(),
                     FuncInfo {
+                        effect_contracts: Vec::new(),
                         pure: false,
                         native: None,
                         foreign: false,
@@ -241,6 +243,7 @@ impl TypeChecker {
     /// Freeze every target before any source spelling shadows a declaration.
     pub(crate) fn alias_module_spellings(&mut self, bindings: &[ModuleAlias<'_>]) {
         enum TypeTarget {
+            Effect(EffectInfo),
             Class(ClassInfo),
             Enum(EnumInfo),
             Interface(InterfaceInfo),
@@ -269,6 +272,7 @@ impl TypeChecker {
                     let mut classes = Vec::new();
                     for item in &program.items {
                         let declared = match item {
+                            Item::Effect(e) => &e.name,
                             Item::Class(c) => &c.name,
                             Item::Interface(i) => &i.name,
                             Item::Enum(e) => &e.name,
@@ -285,7 +289,9 @@ impl TypeChecker {
                             }
                             Item::Function(_) => {}
                             _ => {
-                                if let Some(info) = self.symbols.lookup_class(&from) {
+                                if let Some(info) = self.symbols.lookup_effect(&from) {
+                                    types.push((to.clone(), TypeTarget::Effect(info.clone())));
+                                } else if let Some(info) = self.symbols.lookup_class(&from) {
                                     types.push((to.clone(), TypeTarget::Class(info.clone())));
                                 } else if let Some(info) = self.symbols.lookup_interface(&from) {
                                     types.push((to.clone(), TypeTarget::Interface(info.clone())));
@@ -316,6 +322,7 @@ impl TypeChecker {
         for target in targets {
             for (name, info) in target.types {
                 match info {
+                    TypeTarget::Effect(info) => self.symbols.define_effect(name, info),
                     TypeTarget::Class(info) => self.symbols.define_class(name, info),
                     TypeTarget::Enum(info) => self.symbols.define_enum(name, info),
                     TypeTarget::Interface(info) => self.symbols.define_interface(name, info),
@@ -410,6 +417,38 @@ impl TypeChecker {
         // value uses. A directly-imported alias still matches because the local
         // binding carries the same registered class identity. Builtin generics
         // are left untouched.
+        self.symbols.interactions_enabled |= program.interaction_syntax;
+        let local_effects: HashMap<_, _> = if program.interaction_syntax {
+            program
+                .items
+                .iter()
+                .filter_map(|item| {
+                    let Item::Effect(e) = item else {
+                        return None;
+                    };
+                    Some((e.name.clone(), QualifiedName::join(canonical, &e.name)))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        for item in program
+            .interaction_syntax
+            .then_some(&program.items)
+            .into_iter()
+            .flatten()
+        {
+            if let Item::Effect(e) = item {
+                let info = EffectInfo {
+                    canonical: QualifiedName::join(canonical, &e.name),
+                    public: e.public,
+                    declaration_span: e.span,
+                };
+                self.symbols
+                    .define_effect(QualifiedName::join(name, &e.name), info.clone());
+                self.symbols.define_effect(info.canonical.clone(), info);
+            }
+        }
         let local_interfaces: HashSet<String> = program
             .items
             .iter()
@@ -471,6 +510,9 @@ impl TypeChecker {
                     .map(String::as_str)
                     .unwrap_or(module_path);
                 let registered = QualifiedName::join(access, item);
+                if let Some(info) = self.symbols.lookup_effect(&registered) {
+                    return Some((local, info.canonical.clone()));
+                }
                 if let Some(info) = self.symbols.lookup_enum(&registered) {
                     return Some((local, info.name.clone()));
                 }
@@ -511,6 +553,37 @@ impl TypeChecker {
                 Item::Class(c) if !c.type_params.is_empty() => Some(c.span.file_id),
                 _ => None,
             }));
+        let effect_symbols = self.symbols.effects.clone();
+        let qualify_effect = |effect: &str| {
+            if let Some(name) = local_effects
+                .get(effect)
+                .or_else(|| imported_types.get(effect))
+            {
+                return Some(name.clone());
+            }
+            let rewritten = QualifiedName::new(effect)
+                .split_first()
+                .and_then(|(head, tail)| {
+                    own_module_prefixes
+                        .get(head)
+                        .map(|module| QualifiedName::join(module, tail))
+                });
+            effect_symbols
+                .get(rewritten.as_deref().unwrap_or(effect))
+                .map(|info| info.canonical.clone())
+        };
+        let qualify_contracts = |contracts: &[EffectContract], params: &[Param]| {
+            contracts
+                .iter()
+                .map(|contract| {
+                    let mut result = contract.clone();
+                    result.interaction = contract.interaction.as_ref().map(|clause| {
+                        interaction_bounds::qualify_clause(clause, params, &qualify_effect)
+                    });
+                    result
+                })
+                .collect::<Vec<_>>()
+        };
         let mut functions = crate::semantic::ids::FunctionMap::default();
         for item in &program.items {
             let qualify = |ty: &Type| {
@@ -535,10 +608,18 @@ impl TypeChecker {
                             .map_or_else(|| name.clone(), |info| info.name.clone())
                     }
                 });
-                super::bundled_storage_spelling(&storage_templates, &ty)
+                let ty = super::bundled_storage_spelling(&storage_templates, &ty);
+                if program.interaction_syntax {
+                    ty.map_effect_clauses(|clause| {
+                        interaction_bounds::qualify_clause(clause, &[], &qualify_effect)
+                    })
+                } else {
+                    ty
+                }
             };
 
             match item {
+                Item::Effect(_) => {}
                 Item::Function(f) => {
                     if !f.type_params.is_empty() {
                         let key = QualifiedName::join(name, &f.name);
@@ -559,6 +640,7 @@ impl TypeChecker {
                     functions.insert(
                         f.name.clone(),
                         FuncInfo {
+                            effect_contracts: qualify_contracts(&f.effect_contracts, &f.params),
                             pure: f
                                 .effect_contracts
                                 .iter()
@@ -601,9 +683,16 @@ impl TypeChecker {
                     }
                     let class_name = QualifiedName::join(name, &c.name);
                     let storage = c.abi_storage.as_ref().map(&qualify);
-                    let info = imported_class_info_from_decl(c, &class_name, &qualify, &|field| {
-                        self.field_reassigned(field)
-                    });
+                    let mut info =
+                        imported_class_info_from_decl(c, &class_name, &qualify, &|field| {
+                            self.field_reassigned(field)
+                        });
+                    for method in &c.methods {
+                        if let Some(info) = info.methods.get_mut(&method.name) {
+                            info.effect_contracts =
+                                qualify_contracts(&method.effect_contracts, &method.params);
+                        }
+                    }
                     if let Some(storage) = storage {
                         let key = self.declaration_type_key(&storage);
                         self.array_classes.insert(key, class_name.clone());
@@ -647,7 +736,14 @@ impl TypeChecker {
                             };
                             result.clone()
                         });
-                        super::bundled_storage_spelling(&storage_templates, &ty)
+                        let ty = super::bundled_storage_spelling(&storage_templates, &ty);
+                        if program.interaction_syntax {
+                            ty.map_effect_clauses(|clause| {
+                                interaction_bounds::qualify_clause(clause, &[], &qualify_effect)
+                            })
+                        } else {
+                            ty
+                        }
                     };
                     for bound in &mut declaration.bounds {
                         for ty in &mut bound.interfaces {
@@ -655,6 +751,8 @@ impl TypeChecker {
                         }
                     }
                     for method in &mut declaration.methods {
+                        method.effect_contracts =
+                            qualify_contracts(&method.effect_contracts, &method.params);
                         let own = &method.type_params;
                         method.return_type = qualify_bound(&method.return_type, own);
                         for param in &mut method.params {
@@ -698,6 +796,20 @@ impl TypeChecker {
     /// `local` resolves to the public function `item` of module `module`.
     pub fn register_item_import(&mut self, local: &str, module: &str, item: &str, span: Span) {
         self.imported_names.insert(local.to_string(), Some(span));
+        let effect_key = QualifiedName::join(module, item);
+        if let Some(info) = self.symbols.lookup_effect(&effect_key).cloned() {
+            if info.public {
+                self.symbols.define_effect(local.to_string(), info);
+            } else {
+                self.push_error(
+                    ErrorCode::E0402,
+                    format!("effect `{item}` is private in module `{module}`"),
+                    span,
+                    "mark the effect declaration `pub` to import it",
+                );
+            }
+            return;
+        }
         let key = QualifiedName::join(module, item);
         if let Some(template) = self.generics.functions.get(&key).cloned() {
             let origin = self
@@ -1132,7 +1244,8 @@ impl TypeChecker {
                 m.name.clone(),
                 InterfaceMethodInfo {
                     receiver_mutable: m.receiver_mutable,
-                    effect_contracts: m.effect_contracts.clone(),
+                    effect_contracts: self
+                        .resolve_interaction_contracts(&m.effect_contracts, &m.params),
                     name: m.name.clone(),
                     type_params: m.type_params.clone(),
                     bounds: method_bounds,

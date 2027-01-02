@@ -209,7 +209,11 @@ impl TypeChecker {
         let name = if let Some(name) = self.generics.instances.get(&key) {
             name.clone()
         } else {
-            let name = symbol(call.method, &identity_args);
+            let name = interaction_symbol(
+                call.method,
+                &identity_args,
+                self.symbols.interactions_enabled,
+            );
             if let Some(template) = info.methods.get(call.method) {
                 let copy = Self::generic_method_copy_info(template, &bindings);
                 // Equal method arguments give equal copy names on every

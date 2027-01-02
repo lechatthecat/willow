@@ -16,6 +16,7 @@ impl TypeChecker {
         let capture_errors_start = self.errors.len();
         self.local.lexical_block_depth += u32::from(lexical);
         self.symbols.push_scope();
+        self.flow_scope();
         let cleanup = self.local.array_access.cleanup_scope();
         for stmt in &block.stmts {
             self.check_stmt(stmt);
@@ -23,6 +24,7 @@ impl TypeChecker {
         if lexical {
             self.local.array_access.leave_scope(cleanup);
         }
+        self.flow_leave_scope();
         self.finish_empty_array_bindings(block);
         for stmt in &block.stmts {
             if let Stmt::Let(binding) = stmt
@@ -38,6 +40,7 @@ impl TypeChecker {
             }
         }
         self.symbols.pop_scope();
+        self.flow_drop_locals();
         self.local.lexical_block_depth -= u32::from(lexical);
         if self.local.lexical_block_depth == 0 {
             self.check_local_task_uses(crate::parser::iter::AstEvent::Block(block));
@@ -121,6 +124,8 @@ impl TypeChecker {
             );
         }
         self.check_loop_contracts(&s.invariants, None);
+        self.flow_panic();
+        self.flow_scope();
         self.local.lock_depth += 1;
         self.local.lexical_block_depth += 1;
         let cleanup = self.local.array_access.cleanup_scope();
@@ -130,8 +135,10 @@ impl TypeChecker {
         self.local.array_access.leave_scope(cleanup);
         self.local.lexical_block_depth -= 1;
         self.local.lock_depth -= 1;
+        self.flow_leave_scope();
         self.finish_empty_array_bindings(&s.body);
         self.symbols.pop_scope();
+        self.flow_drop_locals();
 
         // Direct waits were recorded while checking the body. They are
         // diagnosed with transitive effects after all callable bodies exist.
@@ -206,9 +213,30 @@ impl TypeChecker {
             Stmt::Return(s) => self.check_return_stmt(s),
             Stmt::Expr(s) => self.check_expr_stmt(s),
         }
+        match stmt {
+            Stmt::Let(s) if s.ty.is_some() => self.flow_expose_value(&s.init),
+            Stmt::Assign(s)
+                if self
+                    .symbols
+                    .lookup_var(&s.name)
+                    .is_some_and(|v| !Self::has_inferred_interactions(&v.ty)) =>
+            {
+                self.flow_expose_value(&s.value)
+            }
+            Stmt::FieldAssign(s) => self.flow_expose_value(&s.value),
+            Stmt::StaticFieldAssign(s) => self.flow_expose_value(&s.value),
+            Stmt::IndexAssign(s) => self.flow_expose_value(&s.value),
+            _ => {}
+        }
+        if matches!(stmt, Stmt::IndexAssign(_) | Stmt::SuperInit(_))
+            || matches!(stmt, Stmt::FieldAssign(s) if !matches!(&s.object.kind, ExprKind::Var { name } if name == "self"))
+        {
+            self.flow_panic();
+        }
     }
 
     pub(super) fn check_loop_exit(&mut self, kw: &str, span: Span) {
+        self.flow_jump(kw == "break", span);
         self.local.array_access.loop_jump(kw == "break");
         if self.local.loop_depth == 0 {
             self.push_error(
@@ -407,7 +435,7 @@ impl TypeChecker {
             if !self.require_array_value(&s.value, &value) {
                 return;
             }
-            let ty = Type::Array(Box::new(Self::array_element_storage_type(value.clone())));
+            let ty = Type::Array(Box::new(self.array_element_storage_type(value.clone())));
             self.resolve_empty_array_expressions(&[&s.array], &ty);
             arr_ty = self.expr_types[&s.array.id()].clone();
             if !self.require_array_element(&s.array) {
@@ -559,6 +587,8 @@ impl TypeChecker {
                 self.bind_capture_cause(s.value.span(), info.declaration_span, &info.ty);
                 if !self.types_compatible(&info.ty, &got) {
                     self.push_value_type_mismatch(&info.ty, &got, s.span, &s.value);
+                } else {
+                    self.flow_assignment(&s.name, &info.ty, &got, s.span);
                 }
             }
         }
@@ -617,24 +647,41 @@ impl TypeChecker {
         let local = matches!(&s.cond.kind, ExprKind::Call { data } if data.callee == "$local_executor_enter");
         self.local.local_executor_depth += u32::from(local);
         self.local.array_access.fork();
+        self.flow_fork();
+        if matches!(s.cond.kind, ExprKind::Bool { value: false }) {
+            self.flow_unreachable();
+        }
         self.check_block(&s.then_block);
         self.local.local_executor_depth -= u32::from(local);
         if let Some(else_b) = &s.else_block {
+            self.flow_arm();
+            if matches!(s.cond.kind, ExprKind::Bool { value: true }) {
+                self.flow_unreachable();
+            }
             self.local.array_access.arm();
             self.check_block(else_b);
         }
         self.local.array_access.join();
+        self.flow_join_branch(
+            s.else_block.is_none() && !matches!(s.cond.kind, ExprKind::Bool { value: true }),
+        );
     }
 
     pub(super) fn check_while_stmt(&mut self, s: &WhileStmt) {
         self.check_loop_contracts(&s.invariants, s.variant.as_ref());
         let errors_before = self.error_generation;
+        self.flow_loop(s.span);
         self.local.array_access.while_head();
         let cond_ty = self.check_expr(&s.cond);
         self.local.array_access.while_condition();
+        self.flow_loop_condition(matches!(s.cond.kind, ExprKind::Bool { value: true }));
+        if matches!(s.cond.kind, ExprKind::Bool { value: false }) {
+            self.flow_unreachable();
+        }
         self.check_condition_is_bool(&s.cond, &cond_ty, errors_before);
         self.local.loop_depth += 1;
         self.check_block(&s.body);
+        self.flow_end_loop(s.span);
         self.local.array_access.done();
         self.local.loop_depth -= 1;
     }
@@ -698,6 +745,8 @@ impl TypeChecker {
             }
         };
 
+        self.flow_loop(s.span);
+        self.flow_scope();
         self.symbols.push_scope();
         if s.name != "_" {
             self.local.array_access.extract(
@@ -735,6 +784,7 @@ impl TypeChecker {
         }
         self.check_loop_contracts(&s.invariants, s.variant.as_ref());
         self.symbols.pop_scope();
+        self.flow_drop_locals();
         self.local.array_access.repeat();
         self.local.loop_depth += 1;
         self.local.lexical_block_depth += 1;
@@ -743,11 +793,14 @@ impl TypeChecker {
             self.check_stmt(stmt);
         }
         self.local.array_access.leave_scope(cleanup);
+        self.flow_leave_scope();
+        self.flow_end_loop(s.span);
         self.local.lexical_block_depth -= 1;
         self.local.array_access.done();
         self.local.loop_depth -= 1;
         self.finish_empty_array_bindings(&s.body);
         self.symbols.pop_scope();
+        self.flow_drop_locals();
         self.end_capture_scope(&s.body);
     }
 
@@ -762,12 +815,30 @@ impl TypeChecker {
                 })
         )
         .then(|| self.local.capture_bindings.clone());
+        let deferred_flow = super::super::recovery_loans::captured_call(&d.body)
+            .is_none()
+            .then(|| self.flow_begin_defer())
+            .flatten();
+        let saved_frozen_defer = std::mem::replace(
+            &mut self.local.interaction_flow.frozen_defer,
+            super::super::recovery_loans::captured_call(&d.body),
+        );
         let mark = self.local.array_access.start_defer(&d.body);
         match &d.body {
             DeferBody::Expr(expr) => {
                 self.check_expr(expr);
             }
             DeferBody::Block(block) => self.check_block(block),
+        }
+        self.local.interaction_flow.frozen_defer = saved_frozen_defer;
+        self.flow_end_defer(
+            deferred_flow,
+            super::super::recovery_loans::defer_recovers(&d.body, &self.builtin_calls),
+        );
+        if super::super::recovery_loans::captured_call(&d.body).is_some()
+            && let DeferBody::Expr(expr) = &d.body
+        {
+            self.flow_frozen_cleanup(expr);
         }
         self.local.array_access.finish_defer(
             mark,
@@ -916,6 +987,7 @@ impl TypeChecker {
                     .with_help("a constructor implicitly returns the new object"),
                 );
             }
+            self.flow_return();
             self.local.array_access.lambda_exit();
             return;
         }
@@ -946,6 +1018,7 @@ impl TypeChecker {
                     _sc_id.to_owned(),
                     crate::semantic::ids::TypeId::from_source_name(&sc.class),
                 );
+                self.flow_return();
                 self.local.array_access.lambda_exit();
                 return;
             }
@@ -964,6 +1037,7 @@ impl TypeChecker {
         if let Some(value) = &s.value {
             self.local.array_access.return_value(value.id());
         }
+        self.flow_return();
         self.local.array_access.lambda_exit();
         if self.local.lambda_exits.is_some() {
             let merged = self.merge_lambda_exit(ret_ty, s.span, s.value.as_ref());
@@ -1007,6 +1081,9 @@ impl TypeChecker {
     pub(super) fn check_expr_stmt(&mut self, s: &ExprStmt) {
         let errors_before = self.error_generation;
         let ty = self.check_expr(&s.expr);
+        if ty == Type::Never {
+            self.flow_unreachable();
+        }
         // Inspect the already computed outer type, without traversing or
         // cloning its result type. Value-consuming contexts never enter
         // this statement branch.

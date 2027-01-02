@@ -394,6 +394,7 @@ impl TypeChecker {
                         .map(|p| p.ty.clone().with_parameter_mode(&p.mode))
                         .collect(),
                     Box::new(result.clone()),
+                    None,
                 ));
             }
         }
@@ -454,7 +455,7 @@ impl TypeChecker {
             .references
             .last_mut()
             .expect("reference recording appended the reference being annotated")
-            .ty = params.map(|params| Type::Fn(params, Box::new(result.clone())));
+            .ty = params.map(|params| Type::Fn(params, Box::new(result.clone()), None));
         self.mark_last_member_use_call();
     }
     /// Builtin static calls have an exact parser token and no source declaration.
@@ -487,7 +488,7 @@ impl TypeChecker {
             .references
             .last_mut()
             .expect("reference recording appended the reference being annotated")
-            .ty = params.map(|params| Type::Fn(params, Box::new(result.clone())));
+            .ty = params.map(|params| Type::Fn(params, Box::new(result.clone()), None));
     }
 
     /// Contextual constructor inference can replace placeholder return types
@@ -507,7 +508,7 @@ impl TypeChecker {
             && let Some(reference) = self.analysis_symbols.references.get_mut(index)
             && reference.span == call.method_span
             && reference.target.kind == "builtin-function"
-            && let Some(Type::Fn(_, return_type)) = &mut reference.ty
+            && let Some(Type::Fn(_, return_type, _)) = &mut reference.ty
             && return_type.as_ref() != result
         {
             **return_type = result.clone();
@@ -624,7 +625,7 @@ impl TypeChecker {
                     .references
                     .last_mut()
                     .expect("reference recording appended the reference being annotated")
-                    .ty = Some(Type::Fn(vec![ty.clone()], Box::new(Type::Void)));
+                    .ty = Some(Type::Fn(vec![ty.clone()], Box::new(Type::Void), None));
             }
             return;
         }
@@ -645,7 +646,11 @@ impl TypeChecker {
                             Some(if info.constant.is_some() {
                                 info.return_type.clone()
                             } else {
-                                Type::Fn(info.params.clone(), Box::new(info.return_type.clone()))
+                                Type::Fn(
+                                    info.params.clone(),
+                                    Box::new(info.return_type.clone()),
+                                    None,
+                                )
                             }),
                         );
                         self.analysis_symbols
@@ -682,6 +687,7 @@ impl TypeChecker {
                                 .ty = Some(Type::Fn(
                                 info.params.clone(),
                                 Box::new(info.return_type.clone()),
+                                None,
                             ));
                         }
                     }
@@ -738,7 +744,7 @@ impl TypeChecker {
                         .references
                         .last_mut()
                         .expect("reference recording appended the reference being annotated")
-                        .ty = Some(Type::Fn(vec![ty.clone()], Box::new(Type::Void)));
+                        .ty = Some(Type::Fn(vec![ty.clone()], Box::new(Type::Void), None));
                 }
             }
             Expr {

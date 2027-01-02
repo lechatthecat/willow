@@ -123,6 +123,8 @@ pub struct EffectDifference {
 pub struct ContractDifference {
     pub base: BTreeSet<String>,
     pub base_violations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interaction_bounds: Option<Sides<Option<crate::parser::ast::InteractionRow>>>,
     pub change: ContractChange,
     pub target: BTreeSet<String>,
     pub target_violations: Vec<String>,
@@ -559,6 +561,8 @@ impl From<SymbolKind> for NameKind {
 pub(crate) struct Capture {
     baseline: Baseline,
     io_direct: im::OrdMap<String, BTreeSet<super::super::io_effects::IoOperation>>,
+    interactions: im::OrdMap<String, super::super::effect_states::InteractionFacts>,
+    interaction_declarations: im::OrdMap<String, crate::parser::ast::InteractionRow>,
     io_categories: im::OrdMap<String, u16>,
     io_facts: im::OrdMap<String, BTreeSet<String>>,
     io_index: Option<Node>,
@@ -715,9 +719,32 @@ fn lost_effect_contract_symbols(report: &SemanticDiff) -> impl Iterator<Item = &
         .filter(|change| {
             change.contract.as_ref().is_some_and(|contract| {
                 contract_guarantees(&contract.base) & !contract_guarantees(&contract.target) != 0
+                    || named_guarantees(&contract.base)
+                        .difference(&named_guarantees(&contract.target))
+                        .next()
+                        .is_some()
+                    || contract.interaction_bounds.as_ref().is_some_and(|bounds| {
+                        bound_grows(bounds.base.as_ref(), bounds.target.as_ref())
+                    })
             })
         })
         .map(|change| &change.symbol)
+}
+
+fn named_guarantees(contracts: &BTreeSet<String>) -> BTreeSet<&str> {
+    contracts
+        .iter()
+        .filter(|name| {
+            name.starts_with("no_") && contract_guarantees(&BTreeSet::from([(*name).clone()])) == 0
+        })
+        .map(String::as_str)
+        .collect()
+}
+fn bound_grows(
+    base: Option<&crate::parser::ast::InteractionRow>,
+    target: Option<&crate::parser::ast::InteractionRow>,
+) -> bool {
+    base.is_some_and(|base| target.is_none_or(|target| !target.is_subset(base)))
 }
 
 // Relative guarantees are not runtime masks: callback effects remain observable.
@@ -901,6 +928,26 @@ impl Capture {
         let mut lambda_owners = im::OrdMap::new();
         matching::update_shapes(&mut shapes, &mut lambda_owners, snapshot, &retained.ids)?;
         let mut capture = Self {
+            interaction_declarations: snapshot
+                .semantic
+                .interactions
+                .iter()
+                .filter_map(|(id, facts)| {
+                    Some((retained.ids.get(id)?.clone(), facts.declared.clone()?))
+                })
+                .chain(snapshot.semantic.symbols.iter().filter_map(|symbol| {
+                    Some((
+                        retained.ids.get(&symbol.id)?.clone(),
+                        symbol.details.interaction_bound.clone()?,
+                    ))
+                }))
+                .collect(),
+            interactions: snapshot
+                .semantic
+                .interactions
+                .iter()
+                .map(|(id, facts)| (id.clone(), facts.clone()))
+                .collect(),
             io_direct: snapshot
                 .semantic
                 .io_operations
@@ -1149,17 +1196,20 @@ fn contract_difference(
     } else {
         let base_bits = contract_guarantees(base);
         let target_bits = contract_guarantees(target);
-        if base_bits == target_bits {
+        let base_names = named_guarantees(base);
+        let target_names = named_guarantees(target);
+        if base_bits == target_bits && base_names == target_names {
             ContractChange::Equivalent
-        } else if base_bits & !target_bits == 0 {
+        } else if base_bits & !target_bits == 0 && base_names.is_subset(&target_names) {
             ContractChange::Strengthened
-        } else if target_bits & !base_bits == 0 {
+        } else if target_bits & !base_bits == 0 && target_names.is_subset(&base_names) {
             ContractChange::Weakened
         } else {
             ContractChange::Changed
         }
     };
     ContractDifference {
+        interaction_bounds: None,
         change,
         base: base.clone(),
         target: target.clone(),
@@ -1328,23 +1378,41 @@ fn io_difference(
     }
 }
 
-fn compare_keys(
-    before: &Capture,
-    after: &Capture,
-    fail_on_growth: bool,
-    keys: BTreeSet<String>,
-) -> Result<SemanticDiff> {
-    let old = &before.baseline;
-    let new = &after.baseline;
-    let legacy = old.compare(new)?;
-    let (renames, keys) = matching::pairs(before, after, &keys)?;
-    let empty = BTreeSet::new();
+fn compare_interaction_contracts(
+    mut contract: ContractDifference,
+    bound_a: Option<&crate::parser::ast::InteractionRow>,
+    bound_b: Option<&crate::parser::ast::InteractionRow>,
+    bound_growth: bool,
+) -> ContractDifference {
+    if bound_a.is_some() || bound_b.is_some() {
+        contract.interaction_bounds = Some(Sides {
+            base: bound_a.cloned(),
+            target: bound_b.cloned(),
+        });
+        if bound_a != bound_b {
+            let weakened = bound_growth
+                || matches!(
+                    contract.change,
+                    ContractChange::Removed | ContractChange::Weakened | ContractChange::Changed
+                );
+            let strengthened = bound_grows(bound_b, bound_a)
+                || matches!(
+                    contract.change,
+                    ContractChange::Added | ContractChange::Strengthened | ContractChange::Changed
+                );
+            contract.change = match (weakened, strengthened) {
+                (true, false) => ContractChange::Weakened,
+                (false, true) => ContractChange::Strengthened,
+                (true, true) => ContractChange::Changed,
+                _ => ContractChange::Equivalent,
+            };
+        }
+    }
+    contract
+}
+
+fn comparison_uncertainty(before: &Capture, after: &Capture) -> (Vec<SymbolChange>, Vec<String>) {
     let mut changes = Vec::new();
-    let mut old_panic = BTreeMap::new();
-    let mut new_panic = BTreeMap::new();
-    let mut growth = 0;
-    let mut growth_symbols = Vec::new();
-    let mut emitted_hops = 0usize;
     let mut uncertainty = Vec::new();
     for stem in before.ambiguous.clone().union(after.ambiguous.clone()) {
         uncertainty.push(format!("ambiguous symbol: {stem}"));
@@ -1358,6 +1426,26 @@ fn compare_keys(
     {
         uncertainty.push(format!("missing-source: {key}"));
     }
+    (changes, uncertainty)
+}
+
+fn compare_keys(
+    before: &Capture,
+    after: &Capture,
+    fail_on_growth: bool,
+    keys: BTreeSet<String>,
+) -> Result<SemanticDiff> {
+    let old = &before.baseline;
+    let new = &after.baseline;
+    let legacy = old.compare(new)?;
+    let (renames, keys) = matching::pairs(before, after, &keys)?;
+    let empty = BTreeSet::new();
+    let (mut changes, mut uncertainty) = comparison_uncertainty(before, after);
+    let mut old_panic = BTreeMap::new();
+    let mut new_panic = BTreeMap::new();
+    let mut growth = 0;
+    let mut growth_symbols = Vec::new();
+    let mut emitted_hops = 0usize;
     let comparisons = symbol_pairs(old, new, &keys, &renames);
     for (base_key, new_key) in comparisons {
         let key = base_key.or(new_key).expect("comparison identity");
@@ -1386,10 +1474,14 @@ fn compare_keys(
         let effects_changed =
             a.and_then(|f| f.effects.as_ref()) != b.and_then(|f| f.effects.as_ref());
         let io = io_difference(before, after, base_key, new_key, &renames);
+        let bound_a = base_key.and_then(|key| before.interaction_declarations.get(key));
+        let bound_b = new_key.and_then(|key| after.interaction_declarations.get(key));
+        let bound_growth = bound_grows(bound_a, bound_b);
         let summary_changed = !io.added.is_empty()
             || !io.removed.is_empty()
             || signature_a != signature_b
             || effects_changed
+            || bound_a != bound_b
             || ca != cb
             || av != 0
             || bv != 0;
@@ -1412,8 +1504,8 @@ fn compare_keys(
         if before.ambiguous.contains(stem) || after.ambiguous.contains(stem) {
             continue;
         }
-        growth += usize::from(added != 0 || !io.added.is_empty());
-        if fail_on_growth && (added != 0 || !io.added.is_empty()) {
+        growth += usize::from(added != 0 || !io.added.is_empty() || bound_growth);
+        if fail_on_growth && (added != 0 || !io.added.is_empty() || bound_growth) {
             growth_symbols.push(key.clone());
         }
         let targets_b = b.map(|f| &f.callees);
@@ -1436,7 +1528,12 @@ fn compare_keys(
         } else {
             MatchKind::Exact
         };
-        let contract = contract_difference(ca, cb, av, bv);
+        let contract = compare_interaction_contracts(
+            contract_difference(ca, cb, av, bv),
+            bound_a,
+            bound_b,
+            bound_growth,
+        );
         let causes = comparison_causes(
             [
                 ComparisonSide::base(before, key, removed | av),

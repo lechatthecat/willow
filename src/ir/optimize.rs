@@ -2206,7 +2206,7 @@ fn calling(n: i64) -> i64 { let mut i = 0; while i < n { i = effect(i); } return
         use super::super::lowered::{BlockId, LirLocal, LirOperand, LirRvalue, LirStorageKind};
         use crate::semantic::ids::FunctionId;
         let target = FunctionId::free("identity");
-        let callable = Type::Fn(vec![Type::I64], Box::new(Type::I64));
+        let callable = Type::Fn(vec![Type::I64], Box::new(Type::I64), None);
         let mut function = lowered("fn main() {}").functions.remove(0);
         for width in [8u32, 64, 512, 2048] {
             for spawn in [false, true] {

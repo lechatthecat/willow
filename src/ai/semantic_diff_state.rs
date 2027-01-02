@@ -460,9 +460,13 @@ impl Capture {
             .chain(patch.functions.iter().map(|f| &f.id))
         {
             next.io_direct.remove(id);
+            next.interactions.remove(id);
         }
         for (id, operations) in &patch.semantic.io_operations {
             next.io_direct.insert(id.clone(), operations.clone());
+        }
+        for (id, interactions) in &patch.semantic.interactions {
+            next.interactions.insert(id.clone(), interactions.clone());
         }
         next.retained.replace_leaves(patch, &mut next.causes);
         next.graph_edges += next.merge_shared_keys(&shared)?;
@@ -564,6 +568,7 @@ impl Capture {
                 self.io_facts.remove(key);
                 Node::remove(&mut self.io_index, &hash(key), key);
                 self.contracts.remove(key);
+                self.interaction_declarations.remove(key);
                 self.violations.remove(key);
                 Node::remove(&mut self.contract_index, &hash(key), key);
                 for bit in 0..RuntimeEffects::BIT_COUNT {
@@ -580,7 +585,8 @@ impl Capture {
         for symbol in &patch.semantic.symbols {
             if !matches!(
                 symbol.kind,
-                SymbolKind::Function
+                SymbolKind::Effect
+                    | SymbolKind::Function
                     | SymbolKind::Method
                     | SymbolKind::Constructor
                     | SymbolKind::Class
@@ -632,6 +638,12 @@ impl Capture {
             self.baseline.public_count += usize::from(public_signature(fact.signature.as_ref()));
             self.baseline.facts.insert(key.clone(), Arc::new(fact));
             self.baseline.refresh_effect_fact_index(&key)?;
+            if let Some(bound) = &symbol.details.interaction_bound {
+                self.interaction_declarations
+                    .insert(key.clone(), bound.clone());
+            } else {
+                self.interaction_declarations.remove(&key);
+            }
             if symbol.details.effect_contracts.is_empty() {
                 self.contracts.remove(&key);
                 self.violations.remove(&key);
@@ -790,6 +802,22 @@ impl Capture {
     ) -> Result<usize> {
         let mut graph_edges = 0;
         self.fact_updates = removed_count;
+        for function in &patch.functions {
+            if let Some(key) = self.retained.ids.get(&function.id) {
+                if let Some(row) = patch
+                    .semantic
+                    .interactions
+                    .get(&function.id)
+                    .and_then(|facts| facts.declared.as_ref())
+                {
+                    self.interaction_declarations
+                        .insert(key.clone(), row.clone());
+                } else {
+                    self.interaction_declarations.remove(key);
+                }
+            }
+        }
+
         for f in &patch.functions {
             let key = &self.retained.ids[&f.id];
             let old = self
@@ -1111,6 +1139,17 @@ impl Capture {
             };
             let mut facts = BTreeSet::new();
             for id in members {
+                if let Some(interactions) = self.interactions.get(&id) {
+                    facts.extend(
+                        interactions
+                            .names
+                            .iter()
+                            .map(|name| format!("effect:{name}")),
+                    );
+                    if interactions.unknown {
+                        facts.insert("effect:unknown".into());
+                    }
+                }
                 if !self.has_io(&id) {
                     continue;
                 }

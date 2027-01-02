@@ -139,10 +139,12 @@ fn a_mutable_container_of_shareable_values_does_not_widen_in_place() {
     let shared = super::Type::Array(Box::new(super::Type::Fn(
         vec![super::Type::I64],
         Box::new(super::Type::I64),
+        None,
     )));
     let local = super::Type::Array(Box::new(super::Type::Closure(
         vec![super::Type::I64],
         Box::new(super::Type::I64),
+        None,
     )));
     let checker = crate::semantic::TypeChecker::new();
     assert!(!checker.types_compatible(&local, &shared));
@@ -211,18 +213,18 @@ fn callable_interface_contracts_preserve_direction_and_components() {
     use crate::parser::ast::Type;
     let checker = super::TypeChecker::new();
     for arity in [0, 1, 8, 64, 256] {
-        let shared = Type::Fn(vec![Type::I64; arity], Box::new(Type::String));
-        let local = Type::Closure(vec![Type::I64; arity], Box::new(Type::String));
+        let shared = Type::Fn(vec![Type::I64; arity], Box::new(Type::String), None);
+        let local = Type::Closure(vec![Type::I64; arity], Box::new(Type::String), None);
         assert!(checker.same_return_contract(&local, &shared));
         assert!(!checker.same_return_contract(&shared, &local));
         assert!(checker.same_param_contract(&shared, &local));
         assert!(!checker.same_param_contract(&local, &shared));
-        let wrong = Type::Fn(vec![Type::I64; arity], Box::new(Type::Bool));
+        let wrong = Type::Fn(vec![Type::I64; arity], Box::new(Type::Bool), None);
         assert!(!checker.same_return_contract(&local, &wrong));
         if arity > 0 {
             let mut parameters = vec![Type::I64; arity];
             parameters[arity - 1] = Type::String;
-            let wrong = Type::Fn(parameters, Box::new(Type::String));
+            let wrong = Type::Fn(parameters, Box::new(Type::String), None);
             assert!(!checker.same_return_contract(&local, &wrong));
         }
     }

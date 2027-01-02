@@ -34,7 +34,11 @@ pub(super) struct State {
 }
 /// Resolved targets, or `None` with the reasons flow gave (empty for a call
 /// flow never resolved, which keeps the typed bound).
-type Shape = (Option<Vec<FunctionId>>, Vec<FunctionFlowReason>);
+type Shape = (
+    Option<Vec<FunctionId>>,
+    Vec<FunctionFlowReason>,
+    Option<crate::parser::ast::InteractionRow>,
+);
 /// What a caller's projection to one bucket depends on: spawned-only and the
 /// sorted distinct shapes.
 type Mode = (bool, Vec<Shape>);
@@ -47,11 +51,20 @@ type CallIdentity<'a> = (
     bool,
     &'a Option<Vec<FunctionId>>,
     &'a [FunctionFlowReason],
+    &'a Option<Arc<crate::parser::ast::EffectClause>>,
 );
 fn shape(call: &IndirectCall) -> Shape {
     match &call.targets {
-        Some(targets) => (Some(targets.clone()), Vec::new()),
-        None => (None, call.unknown_reasons.clone()),
+        Some(targets) => (
+            Some(targets.clone()),
+            Vec::new(),
+            call.interaction.as_ref().and_then(|c| c.resolved.clone()),
+        ),
+        None => (
+            None,
+            call.unknown_reasons.clone(),
+            call.interaction.as_ref().and_then(|c| c.resolved.clone()),
+        ),
     }
 }
 fn adjust<K: Eq + std::hash::Hash + Clone>(counts: &mut Counts<K>, key: K, add: bool) {
@@ -107,7 +120,9 @@ impl FlowIndex {
             let ordinal = next.entry(call.caller).or_default();
             let source = &index[&call.caller][*ordinal];
             *ordinal += 1;
-            if (source.bit, &source.key, source.spawned) != (call.bit, &call.key, call.spawned) {
+            if (source.bit, &source.key, source.spawned, &source.interaction)
+                != (call.bit, &call.key, call.spawned, &call.interaction)
+            {
                 return None;
             }
             call.targets.clone_from(&source.targets);
@@ -325,6 +340,7 @@ impl State {
             call.spawned,
             &call.targets,
             &call.unknown_reasons,
+            &call.interaction,
         )
     }
     fn mode(&self, caller: Caller, bucket: &Bucket) -> Option<Mode> {
@@ -365,12 +381,21 @@ impl State {
                 let (bit, key) = bucket;
                 // One call per distinct shape: a caller can reach the same
                 // signature through resolved, unresolved and unflowed calls.
-                for (targets, unknown_reasons) in shapes {
+                for (targets, unknown_reasons, interaction) in shapes {
                     if targets.is_none() {
                         requested.insert((*bit, key.clone()));
                     }
                     result.entry(caller.0).or_default().calls.push(
                         crate::semantic::indirect_lock::IndirectCall {
+                            interaction: interaction.map(|row| {
+                                Arc::new(crate::parser::ast::EffectClause {
+                                    inferred: None,
+                                    names: Vec::new(),
+                                    callbacks: Vec::new(),
+                                    span: Span::dummy(),
+                                    resolved: Some(row),
+                                })
+                            }),
                             caller: caller.1,
                             spawned,
                             bit: *bit,
@@ -405,6 +430,7 @@ mod tests {
         let caller = FunctionId::free("caller");
         let target = FunctionId::free("target");
         let call = |bit: u64, spawned: bool| IndirectCall {
+            interaction: None,
             caller,
             spawned,
             bit,
@@ -469,6 +495,7 @@ mod tests {
             calls: modes
                 .iter()
                 .map(|&spawned| IndirectCall {
+                    interaction: None,
                     caller,
                     spawned,
                     bit: 1,
@@ -546,6 +573,7 @@ mod tests {
         };
         let calls = IndirectInputs {
             calls: vec![crate::semantic::indirect_lock::IndirectCall {
+                interaction: None,
                 caller,
                 spawned: false,
                 bit: 1,
@@ -613,6 +641,7 @@ mod tests {
                     BodyId::fresh(),
                     Some(IndirectInputs {
                         calls: vec![crate::semantic::indirect_lock::IndirectCall {
+                            interaction: None,
                             caller: FunctionId::free(format!("caller_{i}")),
                             spawned: false,
                             bit: 1,

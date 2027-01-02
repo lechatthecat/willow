@@ -105,8 +105,8 @@ pub(crate) fn is_gc_managed(ty: &Type, named: impl FnOnce(TypeId) -> bool) -> bo
         Type::FixedArray(_, _)
         | Type::Array(_)
         | Type::String
-        | Type::Fn(_, _)
-        | Type::Closure(_, _) => true,
+        | Type::Fn(_, _, _)
+        | Type::Closure(_, _, _) => true,
         Type::Generic(name, _) => Builtin::from_name(name.name().as_ref()) != Some(Builtin::Future),
         Type::I8
         | Type::I16

@@ -129,7 +129,7 @@ impl UnitCodegenContext<'_> {
             let mut lir = crate::ir::lowered::lower_program(&program)
                 .functions
                 .remove(0);
-            if self.cooperative_leaves.contains(&target) {
+            if self.cooperative_leaves.contains(&target.executable()) {
                 self.prepare_suspension_lir(&mut lir);
                 self.compile_cooperative_leaf(&name, &f, lir)?;
             } else {

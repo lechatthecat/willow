@@ -70,6 +70,10 @@ pub(crate) type ParamContracts = im::HashMap<FunctionId, Arc<ParamContract>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) enum EffectWitness {
+    Declaration {
+        owner: FunctionId,
+        source: (u32, usize, usize),
+    },
     /// An explicit panic remains a violation when an unrelated proof blocker
     /// is repaired. Prefer it to guard witnesses during the shared min-join.
     ExplicitPanic {
@@ -95,6 +99,7 @@ pub(crate) enum EffectWitness {
 impl EffectWitness {
     pub(crate) fn contract_owner(&self) -> Option<FunctionId> {
         match self {
+            Self::Declaration { owner, .. } => Some(*owner),
             Self::Lock(w) => Some(w.owner),
             Self::External(owner)
             | Self::ExplicitPanic { owner, .. }
@@ -108,6 +113,7 @@ impl EffectWitness {
     /// behavior is unknown.
     pub(crate) fn is_concrete(&self) -> bool {
         match self {
+            Self::Declaration { .. } => true,
             Self::Lock(w) => !w.cause.is_conservative,
             Self::ExplicitPanic { .. } | Self::Panic { .. } | Self::Allocation { .. } => true,
             Self::External(_) | Self::Helper { .. } => false,
@@ -371,6 +377,12 @@ impl MethodDeclarations {
     }
 }
 pub(crate) struct EffectQueries {
+    /// Semantic reads from bounded-value transfers; these are not runtime calls.
+    pub(crate) interaction_reads: std::cell::RefCell<resident::InteractionReads>,
+    executable_unknown: std::cell::RefCell<HashSet<(UnitId, FunctionId)>>,
+    executable_capabilities:
+        std::cell::RefCell<HashMap<(UnitId, FunctionId), Arc<EffectCapabilities>>>,
+    executable_lambdas: std::cell::RefCell<HashMap<(UnitId, FunctionId), FunctionId>>,
     pub(crate) param_evaluations:
         std::cell::RefCell<HashMap<UnitId, Arc<crate::semantic::param_effects::EvaluationCache>>>,
     pub(crate) methods: std::cell::RefCell<MethodDeclarations>,
@@ -483,6 +495,10 @@ pub(crate) struct EffectQueries {
 impl Default for EffectQueries {
     fn default() -> Self {
         Self {
+            interaction_reads: Default::default(),
+            executable_unknown: Default::default(),
+            executable_capabilities: Default::default(),
+            executable_lambdas: Default::default(),
             unavailable: Default::default(),
             flow: Default::default(),
             values: Default::default(),
@@ -760,6 +776,7 @@ impl EffectQueries {
     }
     pub(crate) fn region(previous: &std::rc::Rc<Self>) -> Self {
         Self {
+            interaction_reads: previous.interaction_reads.clone(),
             proofs: std::cell::RefCell::new(previous.proofs.borrow().fork()),
             flow: previous.flow.clone(),
             values: previous.values.clone(),
@@ -866,6 +883,9 @@ impl EffectQueries {
             .clone_from(&previous.io_solutions.borrow());
     }
     pub(crate) fn retain_units(&self, units: &HashSet<UnitId>) {
+        self.interaction_reads
+            .borrow_mut()
+            .retain(|(unit, _), _| units.contains(unit));
         self.param_evaluations
             .borrow_mut()
             .retain(|unit, _| units.contains(unit));
@@ -937,7 +957,8 @@ impl EffectQueries {
                             target.target = *span;
                         }
                     }
-                    EffectWitness::ExplicitPanic { source, .. }
+                    EffectWitness::Declaration { source, .. }
+                    | EffectWitness::ExplicitPanic { source, .. }
                     | EffectWitness::Helper { source, .. }
                     | EffectWitness::Panic { source, .. }
                     | EffectWitness::Allocation { source, .. } => {
@@ -1051,6 +1072,7 @@ impl EffectQueries {
         result
     }
     pub(crate) fn reuse_from(&self, previous: &Self) {
+        *self.interaction_reads.borrow_mut() = previous.interaction_reads.borrow().clone();
         let completed = previous.completed.borrow();
         *self.param_evaluations.borrow_mut() = previous
             .param_evaluations
@@ -1286,17 +1308,141 @@ impl EffectQueries {
         }
         let mut native = (**original).clone();
         native.apply_delta(changes);
-        Some(
-            native
-                .facts
-                .iter()
-                .map(|(&id, fact)| (id, fact.contains(PANIC)))
-                .collect(),
-        )
+        let mut result: HashMap<_, _> = native
+            .facts
+            .iter()
+            .map(|(&id, fact)| (id, fact.contains(PANIC)))
+            .collect();
+        if crate::semantic::ids::has_executable_aliases() {
+            let lambdas = self.executable_lambdas.borrow();
+            let key = |id: FunctionId| {
+                lambdas
+                    .get(&(unit, id))
+                    .copied()
+                    .unwrap_or_else(|| id.executable())
+            };
+            let mut groups = HashMap::new();
+            for (&id, &may_panic) in &result {
+                *groups.entry(key(id)).or_insert(false) |= may_panic;
+            }
+            for (&id, value) in &mut result {
+                *value =
+                    groups[&key(id)] || self.executable_unknown.borrow().contains(&(unit, key(id)));
+            }
+        }
+        Some(result)
     }
     pub(crate) fn has_fact(&self, unit: UnitId, id: FunctionId) -> bool {
         self.effect_capabilities(unit, id).is_some()
     }
+    /// Freeze the erased-family capability union before any native declaration.
+    /// Semantic queries continue to read each full instance independently.
+    pub(crate) fn prepare_executable_capabilities(&self, index: &super::ids::BodyIndex) {
+        if !crate::semantic::ids::has_executable_aliases() {
+            return;
+        }
+        use super::ids::BodyOwner;
+        let mut lambda_groups: HashMap<(UnitId, FunctionId, BodyId), FunctionId> = HashMap::new();
+        let mut lambdas = self.executable_lambdas.borrow_mut();
+        lambdas.clear();
+        for (body, unit) in index.entries() {
+            if !matches!(index.owner(body), Some((_, BodyOwner::Lambda { .. }))) {
+                continue;
+            }
+            let root = index.root_body(body);
+            let root_id = match index.owner(root) {
+                Some((_, BodyOwner::Function(id) | BodyOwner::InterfaceDefault(id))) => id,
+                Some((_, BodyOwner::Constructor { owner, .. })) => {
+                    FunctionId::method(owner, "init")
+                }
+                Some((_, BodyOwner::StaticInitializer(id))) => {
+                    FunctionId::method(id.owner, format!("$static_initializer_index.{}", id.index))
+                }
+                _ => continue,
+            };
+            if root_id.executable() == root_id {
+                continue;
+            }
+            let id = FunctionId::lambda(body);
+            let group = *lambda_groups
+                .entry((unit, root_id.executable(), index.source_body(body)))
+                .or_insert(id);
+            lambdas.insert((unit, id), group);
+        }
+        let completed = self.completed.borrow();
+        let mut groups: HashMap<(UnitId, FunctionId), EffectCapabilities> = HashMap::new();
+        for (&unit, result) in &*completed {
+            for (&id, fact) in result.facts.iter() {
+                let key = (
+                    unit,
+                    lambdas
+                        .get(&(unit, id))
+                        .copied()
+                        .unwrap_or_else(|| id.executable()),
+                );
+                let value = groups.entry(key).or_insert(EffectCapabilities {
+                    runtime: RuntimeEffects::NONE,
+                    may_io: false,
+                });
+                value.runtime = value.runtime.union(fact.effects());
+                value.may_io |= result.may_io.contains(&id);
+            }
+        }
+        let mut unknown = self.executable_unknown.borrow_mut();
+        unknown.clear();
+        for (body, unit) in index.entries() {
+            let id = match index.owner(body) {
+                Some((_, BodyOwner::Function(id) | BodyOwner::InterfaceDefault(id))) => id,
+                Some((_, BodyOwner::Constructor { owner, .. })) => {
+                    FunctionId::method(owner, "init")
+                }
+                Some((_, BodyOwner::Lambda { .. })) => FunctionId::lambda(body),
+                _ => continue,
+            };
+            let key = (
+                unit,
+                lambdas
+                    .get(&(unit, id))
+                    .copied()
+                    .unwrap_or_else(|| id.executable()),
+            );
+            if key.1 == id && !lambdas.contains_key(&(unit, id)) {
+                continue;
+            }
+            if let Some(value) = groups.get_mut(&key)
+                && completed
+                    .get(&unit)
+                    .is_none_or(|result| result.facts.get(&id).is_none())
+            {
+                unknown.insert(key);
+                value.runtime = RuntimeEffects::ALL.union(RuntimeEffects::MAY_CHECKED_PANIC);
+                value.may_io = true;
+            }
+        }
+        *self.executable_capabilities.borrow_mut() = groups
+            .into_iter()
+            .map(|(key, value)| (key, Arc::new(value)))
+            .collect();
+    }
+
+    pub(crate) fn executable_capabilities(
+        &self,
+        unit: UnitId,
+        id: FunctionId,
+    ) -> Option<Arc<EffectCapabilities>> {
+        let key = self
+            .executable_lambdas
+            .borrow()
+            .get(&(unit, id))
+            .copied()
+            .unwrap_or_else(|| id.executable());
+        self.executable_capabilities
+            .borrow()
+            .get(&(unit, key))
+            .cloned()
+            .or_else(|| self.effect_capabilities(unit, id))
+    }
+
     /// Frozen callable projection used by backend and cross-unit analysis.
     pub(crate) fn effect_capabilities(
         &self,
@@ -1991,6 +2137,7 @@ impl<'a> UnitInventory<'a> {
         };
         for item in &program.items {
             match item {
+                Item::Effect(_) => {}
                 Item::Function(f) => {
                     let id = FunctionId::free(&f.name);
                     if let Some(contract) = contract_runtime_effects(f) {
@@ -2237,6 +2384,7 @@ fn scan_direct_effects<N: std::fmt::Display>(
 
 fn same_seed(a: &EffectSummary<EffectWitness>, b: &EffectSummary<EffectWitness>) -> bool {
     a.effects() == b.effects()
+        && a.interaction_atoms().eq(b.interaction_atoms())
         && crate::semantic::effects::witnessed_effects().all(|bit| {
             match (a.witness(bit), b.witness(bit)) {
                 (Some(EffectWitness::Lock(a)), Some(EffectWitness::Lock(b))) => {
@@ -2580,7 +2728,7 @@ fn witness_type_bytes(ty: &Type) -> usize {
                 + args.capacity() * std::mem::size_of::<Type>()
                 + args.iter().map(witness_type_bytes).sum::<usize>()
         }
-        Type::Fn(args, result) | Type::Closure(args, result) => {
+        Type::Fn(args, result, _) | Type::Closure(args, result, _) => {
             args.capacity() * std::mem::size_of::<Type>()
                 + args.iter().map(witness_type_bytes).sum::<usize>()
                 + std::mem::size_of::<Type>()

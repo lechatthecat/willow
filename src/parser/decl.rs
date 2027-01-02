@@ -4,7 +4,7 @@ use crate::diagnostics::{Diagnostic, ErrorCode, Label, Severity, Span};
 use crate::lexer::token::TokenKind;
 use crate::parser::ast::ExprKind;
 
-const EFFECT_CONTRACT_NAMES: [&str; 14] = [
+pub(crate) const EFFECT_CONTRACT_NAMES: [&str; 14] = [
     "no_wait",
     "no_block",
     "no_suspend",
@@ -23,7 +23,7 @@ const EFFECT_CONTRACT_NAMES: [&str; 14] = [
 
 // Candidates are fixed ASCII names, so the DP row is bounded independently of
 // the invalid identifier's length. Ties follow the documented candidate order.
-fn closest_effect_contract(name: &str) -> &'static str {
+pub(crate) fn closest_effect_contract(name: &str) -> &'static str {
     EFFECT_CONTRACT_NAMES
         .into_iter()
         .min_by_key(|candidate| {
@@ -169,12 +169,26 @@ impl Parser<'_> {
         let mut contracts = Vec::<EffectContract>::new();
         // Contracts form a set. The closed vocabulary bounds this scan,
         // including under arbitrarily repeated attributes.
+        let mut custom_seen = std::collections::HashSet::new();
         let mut push = |contract: EffectContract| {
-            if !contracts.iter().any(|c| {
-                #[cfg(test)]
-                effect_contract_diagnostic_tests::CONTRACT_COMPARISONS.with(|n| n.set(n.get() + 1));
-                c.kind == contract.kind
-            }) {
+            if contract.kind == EffectContractKind::NoNamed {
+                if let Some(clause) = &contract.interaction
+                    && custom_seen.insert(clause.names[0].name.clone())
+                {
+                    contracts.push(contract);
+                }
+                return;
+            }
+            if !contracts
+                .iter()
+                .filter(|c| c.kind != EffectContractKind::NoNamed)
+                .any(|c| {
+                    #[cfg(test)]
+                    effect_contract_diagnostic_tests::CONTRACT_COMPARISONS
+                        .with(|n| n.set(n.get() + 1));
+                    c.kind == contract.kind
+                })
+            {
                 contracts.push(contract);
             }
         };
@@ -194,11 +208,13 @@ impl Parser<'_> {
                     }
                     self.expect(TokenKind::RParen)?;
                     push(EffectContract {
+                        interaction: None,
                         kind: EffectContractKind::VerificationHeap,
                         span: start.to(self.previous_span()),
                     });
                 }
                 push(EffectContract {
+                    interaction: None,
                     kind,
                     span: start.to(self.previous_span()),
                 });
@@ -229,6 +245,7 @@ impl Parser<'_> {
                     "no_io_except_callbacks" => EffectContractKind::NoIoExceptCallbacks,
                     "no_panic" => EffectContractKind::NoPanic,
                     "no_alloc" => EffectContractKind::NoAlloc,
+                    name if name.starts_with("no_") => EffectContractKind::NoNamed,
                     _ => {
                         return Err(Self::err_at(
                             ErrorCode::E0102,
@@ -242,7 +259,21 @@ impl Parser<'_> {
                         )));
                     }
                 };
+                self.interaction_syntax |= kind == EffectContractKind::NoNamed;
+                let interaction = (kind == EffectContractKind::NoNamed).then(|| {
+                    std::sync::Arc::new(EffectClause {
+                        names: vec![EffectName {
+                            name: name[3..].to_string(),
+                            span: self.previous_span(),
+                        }],
+                        callbacks: Vec::new(),
+                        span: self.previous_span(),
+                        resolved: None,
+                        inferred: None,
+                    })
+                });
                 push(EffectContract {
+                    interaction,
                     kind,
                     span: start.to(self.previous_span()),
                 });
@@ -268,6 +299,7 @@ impl Parser<'_> {
             contracts.insert(
                 index,
                 EffectContract {
+                    interaction: None,
                     kind: EffectContractKind::Pure,
                     span: contracts[index].span,
                 },
@@ -314,12 +346,15 @@ impl Parser<'_> {
             return Err(self.err_structural("effect contracts require a function or method"));
         }
         match self.peek_kind() {
+            TokenKind::Ident(name) if name == "effect" => {
+                Ok(Some(Item::Effect(self.parse_effect_decl(public)?)))
+            }
             TokenKind::Fn => {
                 let mut function = self.parse_fn(modifiers & Modifiers::PUBLIC)?;
                 if !function.type_params.is_empty() {
                     Self::reject_sending(&contracts, &function.params, "generic functions")?;
                 }
-                function.effect_contracts = contracts;
+                function.effect_contracts.splice(0..0, contracts);
                 Ok(Some(Item::Function(function)))
             }
             TokenKind::Class => Ok(Some(Item::Class(
@@ -597,7 +632,7 @@ impl Parser<'_> {
                     self.in_self_signature = false;
                     let mut method = result?;
                     Self::reject_sending(&contracts, &method.params, "methods")?;
-                    method.effect_contracts = contracts;
+                    method.effect_contracts.splice(0..0, contracts);
                     methods.push(method);
                 }
                 MemberHead::Constructor(modifiers) => {
@@ -736,7 +771,7 @@ impl Parser<'_> {
             self.in_self_signature = false;
             let mut method = result?;
             Self::reject_sending(&contracts, &method.params, "interface methods")?;
-            method.effect_contracts = contracts;
+            method.effect_contracts.splice(0..0, contracts);
             methods.push(method);
         }
 
@@ -832,12 +867,14 @@ impl Parser<'_> {
         self.in_self_signature = true;
         let (receiver_mutable, params) = self.parse_method_params(false)?;
 
-        let return_type = if self.eat(TokenKind::Arrow) {
+        let has_return_type = self.eat(TokenKind::Arrow);
+        let return_type = if has_return_type {
             self.parse_type()?
         } else {
             Type::Void
         };
         self.in_self_signature = false;
+        let effect_contracts = self.parse_positive_contracts(has_return_type)?;
         self.parse_method_where_clause(&type_params, enclosing, true, &mut bounds)?;
 
         // A method with a body (`{ ... }`) is a DEFAULT method;
@@ -861,7 +898,7 @@ impl Parser<'_> {
 
         Ok(InterfaceMethodDecl {
             receiver_mutable,
-            effect_contracts: Vec::new(),
+            effect_contracts,
             name,
             type_params,
             bounds,
@@ -1052,12 +1089,14 @@ impl Parser<'_> {
         self.in_self_signature = true;
         let (receiver_mutable, params) =
             self.parse_method_params(modifiers.contains(Modifiers::STATIC))?;
-        let return_type = if self.eat(TokenKind::Arrow) {
+        let has_return_type = self.eat(TokenKind::Arrow);
+        let return_type = if has_return_type {
             self.parse_type()?
         } else {
             Type::Void
         };
         self.in_self_signature = false;
+        let effect_contracts = self.parse_positive_contracts(has_return_type)?;
         let constraint =
             self.parse_method_where_clause(&type_params, enclosing, false, &mut bounds)?;
         let body = self.parse_callable_block()?;
@@ -1065,7 +1104,7 @@ impl Parser<'_> {
 
         Ok(MethodDecl {
             receiver_mutable,
-            effect_contracts: Vec::new(),
+            effect_contracts,
             array_body_optimization: crate::parser::ast::ArrayBodyOptimization::None,
             constraint,
             type_params,
@@ -1162,6 +1201,7 @@ impl Parser<'_> {
             (Type::Void, None)
         };
 
+        let effect_contracts = self.parse_positive_contracts(return_type_span.is_some())?;
         self.parse_where_clause(&type_params, &mut bounds)?;
         let mut requires = Vec::new();
         let mut ensures = Vec::new();
@@ -1188,7 +1228,7 @@ impl Parser<'_> {
         Ok(FunctionDecl {
             requires,
             ensures,
-            effect_contracts: Vec::new(),
+            effect_contracts,
             type_params,
             bounds,
             name,
@@ -1613,6 +1653,7 @@ mod const_diagnostic_tests {
             .items
             .iter()
             .map(|item| match item {
+                Item::Effect(e) => e.name.as_str(),
                 Item::Function(f) => f.name.as_str(),
                 Item::Class(c) => c.name.as_str(),
                 Item::Enum(e) => e.name.as_str(),
@@ -1874,20 +1915,23 @@ mod effect_contract_diagnostic_tests {
                 format!("// offset\n@effects(  {name}  ) fn f() {{}}"),
             ] {
                 let tokens = Lexer::with_file_id(&source, FileId(7)).tokenize().unwrap();
-                let (_, errors) = Parser::new(tokens).parse();
-                let error = errors
-                    .iter()
-                    .find(|e| e.message.contains("unknown effect contract"))
-                    .unwrap();
+                let (program, mut errors) = Parser::new(tokens).parse();
+                if errors.is_empty() {
+                    let mut checker = crate::semantic::type_checker::TypeChecker::new();
+                    checker.check_program(&program);
+                    errors = checker.errors;
+                }
+                let error = errors.iter().find(|e| e.code == ErrorCode::E0102).unwrap();
                 assert_eq!(error.code, ErrorCode::E0102);
                 let span = error.labels[0].span;
                 assert_eq!(span.file_id, FileId(7));
                 assert_eq!(&source[span.start..span.end], name, "{source}");
-                assert_eq!(
-                    error.helps,
-                    [format!(
-                        "valid effect contracts: no_wait, no_block, no_suspend, no_io, no_fs_write, no_fs_read, no_console, no_net, no_process, no_other_io, no_io_except_callbacks, no_panic, no_alloc, pure; did you mean `{closest}`?"
-                    )]
+                assert!(
+                    error
+                        .helps
+                        .iter()
+                        .any(|help| help.contains(&format!("did you mean `{closest}`?"))),
+                    "{source}: {error:?}"
                 );
             }
         }

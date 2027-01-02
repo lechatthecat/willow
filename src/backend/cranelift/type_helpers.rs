@@ -61,8 +61,8 @@ pub(crate) fn clif_type<N: builtin_types::TypeName>(
         | crate::parser::ast::Type::FixedArray(_, _)
         | crate::parser::ast::Type::Array(_)
         | crate::parser::ast::Type::Generic(_, _)
-        | crate::parser::ast::Type::Fn(_, _)
-        | crate::parser::ast::Type::Closure(_, _)
+        | crate::parser::ast::Type::Fn(_, _, _)
+        | crate::parser::ast::Type::Closure(_, _, _)
         | crate::parser::ast::Type::Reference(_, _)
         | crate::parser::ast::Type::Named(_) => reference_type,
     }
@@ -102,8 +102,8 @@ pub(crate) fn debug_type_name<N: std::fmt::Display>(ty: &crate::parser::ast::Typ
                 .join(",");
             format!("{name}<{args}>")
         }
-        crate::parser::ast::Type::Fn(params, ret)
-        | crate::parser::ast::Type::Closure(params, ret) => {
+        crate::parser::ast::Type::Fn(params, ret, _)
+        | crate::parser::ast::Type::Closure(params, ret, _) => {
             let param_str = params
                 .iter()
                 .map(debug_type_name)
@@ -201,8 +201,8 @@ mod tests {
             Type::Generic("JoinHandle".to_string().into(), vec![Type::I64]),
             Type::Generic("TaskResult".to_string().into(), vec![Type::I64]),
             Type::Generic("Future".to_string().into(), vec![Type::Void]),
-            Type::Fn(vec![Type::I64], Box::new(Type::I64)),
-            Type::Closure(vec![Type::String], Box::new(Type::Bool)),
+            Type::Fn(vec![Type::I64], Box::new(Type::I64), None),
+            Type::Closure(vec![Type::String], Box::new(Type::Bool), None),
         ];
         for pointer in [types::I32, types::I64] {
             for ty in &references {

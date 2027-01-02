@@ -228,6 +228,8 @@ struct Header {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Shard {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interactions: Option<super::effect_states::InteractionFacts>,
     // Boundary facts are still useful to independent edits. A query that
     // actually reaches this record needs the full resolver.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -465,6 +467,7 @@ impl Resident {
                     }
                 })
                 .collect(),
+            interactions: std::mem::take(&mut old.interactions),
             judged: std::mem::take(&mut old.judged),
             current_judged: std::mem::take(&mut old.current_judged),
             flows: std::mem::take(&mut old.flows),
@@ -640,6 +643,7 @@ impl Resident {
                         symbols.contains_key(&id),
                         constructors.contains_key(&id),
                     ),
+                interactions: snapshot.semantic.interactions.remove(&id),
                 judged: snapshot.semantic.judged.remove(&id),
                 current_judged,
                 current_revision,
@@ -898,6 +902,12 @@ fn assemble_unsealed(
             && let Some(judged) = shard.current_judged
         {
             snapshot.semantic.current_judged.insert(id.clone(), judged);
+        }
+        if let Some(interactions) = shard.interactions {
+            snapshot
+                .semantic
+                .interactions
+                .insert(id.clone(), interactions);
         }
         if let Some(judged) = shard.judged {
             snapshot.semantic.judged.insert(id.clone(), judged);

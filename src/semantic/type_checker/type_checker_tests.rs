@@ -7,6 +7,7 @@ fn constructor_closure_diagnostic_formatting_scales() {
         let ty = Type::Closure(
             vec![Type::Named(alias.clone()); width],
             Box::new(Type::Bool),
+            None,
         );
         let replacement = "Item".to_owned();
         let mut visits = 0;

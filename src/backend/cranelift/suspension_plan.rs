@@ -318,7 +318,7 @@ impl UnitCodegenContext<'_> {
         };
         symbol.is_some_and(|name| {
             self.cooperative_leaves
-                .contains(&self.func_ids.scope().lookup_id(&name))
+                .contains(&self.func_ids.scope().lookup_id(&name).executable())
         })
     }
 
@@ -339,7 +339,7 @@ impl UnitCodegenContext<'_> {
                 .resolve_class_method_symbol(&class.to_string(), "init")
                 .is_some_and(|symbol| {
                     self.cooperative_leaves
-                        .contains(&self.func_ids.scope().lookup_id(&symbol))
+                        .contains(&self.func_ids.scope().lookup_id(&symbol).executable())
                 }) =>
             {
                 // Constructor operands are already evaluated, matching
@@ -395,7 +395,7 @@ impl UnitCodegenContext<'_> {
                         result,
                     } if self
                         .cooperative_leaves
-                        .contains(&self.func_ids.scope().resolve(&callee)) =>
+                        .contains(&self.func_ids.scope().resolve(&callee).executable()) =>
                     {
                         let task = continuation_slot(function, result.clone());
                         let drive = scratch(function, Type::I64);

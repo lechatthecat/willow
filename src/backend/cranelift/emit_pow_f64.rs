@@ -112,7 +112,7 @@ impl UnitCodegenContext<'_> {
 
         self.define_pow_f64(pow_id, pow_sig)?;
 
-        let fn_ty = Type::Fn(vec![Type::F64, Type::F64], Box::new(Type::F64));
+        let fn_ty = Type::Fn(vec![Type::F64, Type::F64], Box::new(Type::F64), None);
         use crate::semantic::intrinsics::FreeBuiltin;
         let names = [
             FreeBuiltin::Pow.function_id(),

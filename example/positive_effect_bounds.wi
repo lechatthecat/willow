@@ -1,0 +1,32 @@
+// Expected output: 42, then 7 (one value per line).
+effect db;
+
+fn increment(value: i64) -> i64 { return value + 1; }
+fn lookup(value: i64) -> i64 uses { db } { return value; }
+fn apply(f: fn(i64) -> i64, value: i64) -> i64 uses { | f } {
+    return f(value);
+}
+
+class Hook {
+    pub f: fn(i64) -> i64 uses {};
+    pub fn fire(self, value: i64) -> i64 uses {} {
+        return (self.f)(value);
+    }
+}
+
+fn main() -> void uses { console, db } {
+    let mut callback = increment;
+    for _ in 0..2 {
+        let checked = new Hook(callback);
+        callback = increment;
+    }
+    // A failed guard still keeps the callback value written while evaluating it.
+    let refresh = || { callback = increment; return false; };
+    match 0 {
+        _ if refresh() => {},
+        _ => { let checked = new Hook(callback); }
+    }
+    let hook = new Hook(callback);
+    println(hook.fire(41));
+    println(apply(lookup, 7));
+}

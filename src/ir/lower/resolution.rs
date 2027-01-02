@@ -121,6 +121,7 @@ fn lower_source_declarations(
     });
     for item in prelude.items.iter().chain(&program.items) {
         match item {
+            Item::Effect(_) => {}
             Item::Enum(e) => {
                 let bound = bound_names(&e.type_params);
                 out.enums.insert(
@@ -243,7 +244,7 @@ fn lower_checked_declarations(tables: &PartialCheckerTables<'_>, out: &mut HirRe
             insert_declared(
                 &mut out.enums,
                 key,
-                TypeId::from_source_name(&info.name),
+                TypeId::from_source_name(&info.name).executable(),
                 HirEnumInfo {
                     type_params: info
                         .type_params
@@ -361,7 +362,7 @@ fn lower_checked_symbols(tables: &PartialCheckerTables<'_>, out: &mut HirResolut
             insert_declared(
                 &mut out.interfaces,
                 key,
-                TypeId::from_source_name(&interface.name),
+                canonical(&interface.name),
                 HirInterfaceInfo {
                     type_params: interface
                         .type_params
@@ -401,7 +402,7 @@ fn lower_checked_symbols(tables: &PartialCheckerTables<'_>, out: &mut HirResolut
             insert_declared(
                 &mut out.classes,
                 key,
-                TypeId::from_source_name(&class.name),
+                canonical(&class.name),
                 HirClassInfo {
                     base: class.base_class.as_ref().map(|name| canonical(name)),
                     implements: class

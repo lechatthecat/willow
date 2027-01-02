@@ -466,7 +466,7 @@ impl Payloads {
         call: Id,
         callee: &Type,
     ) {
-        if let Type::Fn(inputs, _) | Type::Closure(inputs, _) = callee
+        if let Type::Fn(inputs, _, _) | Type::Closure(inputs, _, _) = callee
             && let Some((_, args)) = self.indirect.get_mut(&call)
         {
             for (arg, input) in args.iter_mut().zip(inputs) {

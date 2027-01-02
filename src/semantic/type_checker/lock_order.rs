@@ -763,6 +763,7 @@ pub(crate) fn collect(
     let mut bodies = Vec::new();
     for item in &program.items {
         match item {
+            Item::Effect(_) => {}
             Item::Function(function) => bodies.push(LockBody {
                 id: FunctionId::free(&function.name),
                 body: &function.body,

@@ -14,7 +14,7 @@ pub(super) fn contains_local_task(ty: &Type) -> bool {
             Type::Array(item) | Type::FixedArray(item, _) | Type::Reference(item, _) => {
                 pending.push(item)
             }
-            Type::Fn(params, output) | Type::Closure(params, output) => {
+            Type::Fn(params, output, _) | Type::Closure(params, output, _) => {
                 pending.extend(params);
                 pending.push(output);
             }

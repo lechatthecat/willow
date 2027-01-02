@@ -37,6 +37,10 @@ enum NodeMut<'a> {
     Expr(&'a mut HirExpr),
     Stmt(&'a mut HirStmt),
 }
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The iterative ownership walk moves expressions inline without allocating a box per expression"
+)]
 enum Owned {
     Expr(HirExpr),
     Stmt(Box<HirStmt>),

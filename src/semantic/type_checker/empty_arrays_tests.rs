@@ -924,9 +924,12 @@ fn empty_arrays_origins_callable_and_graph_work() {
     for n in [8, 32, 128, 512] {
         let params = vec![Type::I64; n];
         let before = params.as_ptr();
-        let normalized =
-            TypeChecker::array_element_storage_type(Type::Fn(params, Box::new(Type::I64)));
-        let Type::Closure(params, _) = &normalized else {
+        let normalized = TypeChecker::new().array_element_storage_type(Type::Fn(
+            params,
+            Box::new(Type::I64),
+            None,
+        ));
+        let Type::Closure(params, _, _) = &normalized else {
             panic!("callable storage must admit local closures")
         };
         assert_eq!(params.as_ptr(), before, "parameter signature was copied");

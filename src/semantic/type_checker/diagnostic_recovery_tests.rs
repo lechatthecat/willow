@@ -345,10 +345,10 @@ fn sentinel_diagnostics_compound_type_shapes_and_work() {
         Type::Generic("Pair".into(), vec![Type::I64, error.clone()]),
         Type::Generic("Pair".into(), vec![error.clone(), Type::I64]),
         Type::Generic("Box".into(), vec![Type::Array(Box::new(error.clone()))]),
-        Type::Fn(vec![error.clone()], Box::new(Type::I64)),
-        Type::Fn(vec![Type::I64], Box::new(error.clone())),
-        Type::Closure(vec![error.clone()], Box::new(Type::I64)),
-        Type::Closure(vec![Type::I64], Box::new(error.clone())),
+        Type::Fn(vec![error.clone()], Box::new(Type::I64), None),
+        Type::Fn(vec![Type::I64], Box::new(error.clone()), None),
+        Type::Closure(vec![error.clone()], Box::new(Type::I64), None),
+        Type::Closure(vec![Type::I64], Box::new(error.clone()), None),
     ] {
         assert!(TypeChecker::contains_error_type(&ty), "{ty:?}");
     }
@@ -398,8 +398,12 @@ fn sentinel_diagnostics_partial_mismatch_display_and_compatibility() {
     assert_eq!(display, "Pair<Array<<error>>, bool>");
     assert!(!display.contains('\0') && !display.contains("diagnostic-error"));
     for ty in [
-        Type::Fn(vec![actual.clone()], Box::new(TypeChecker::error_type())),
-        Type::Closure(vec![TypeChecker::error_type()], Box::new(actual)),
+        Type::Fn(
+            vec![actual.clone()],
+            Box::new(TypeChecker::error_type()),
+            None,
+        ),
+        Type::Closure(vec![TypeChecker::error_type()], Box::new(actual), None),
     ] {
         let display = type_name(&ty);
         assert!(!display.contains('\0') && !display.contains("diagnostic-error"));

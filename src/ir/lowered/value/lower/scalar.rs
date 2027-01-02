@@ -234,7 +234,7 @@ fn push_typed_arguments<'e, 'p>(
 }
 
 fn callable_params(ty: &Type) -> &[Type] {
-    let (Type::Fn(params, _) | Type::Closure(params, _)) = ty else {
+    let (Type::Fn(params, _, _) | Type::Closure(params, _, _)) = ty else {
         unreachable!("a validated indirect call has a function or closure signature")
     };
     params

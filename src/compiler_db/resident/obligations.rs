@@ -883,7 +883,13 @@ impl Refresh<'_> {
             demands,
             &mut self.work.edges,
             |id, kind| {
-                if kind == EffectContractKind::NoIoExceptCallbacks || dirty.contains(&id) {
+                if matches!(
+                    kind,
+                    EffectContractKind::NoIoExceptCallbacks
+                        | EffectContractKind::Uses
+                        | EffectContractKind::NoNamed
+                ) || dirty.contains(&id)
+                {
                     return false;
                 }
                 let Some(summary) = paths.and_then(|p| p.summaries.get(&id)) else {
@@ -891,12 +897,13 @@ impl Refresh<'_> {
                 };
                 // An opaque bound with no witness cannot add a step to a
                 // runtime diagnostic. A changed purity path needs its cause.
-                if (kind == EffectContractKind::Pure && summary.purity != Default::default())
+                if (kind == EffectContractKind::Pure
+                    && (summary.purity != Default::default() || summary.interactions.is_some()))
                     || summary.witnessed.intersects(kind.forbidden())
                 {
                     return false;
                 }
-                boundary.insert(id, *summary);
+                boundary.insert(id, summary.clone());
                 true
             },
         )?;
@@ -1000,7 +1007,7 @@ impl Refresh<'_> {
                     else {
                         return false;
                     };
-                    boundary.insert(id, *summary);
+                    boundary.insert(id, summary.clone());
                     true
                 },
             )?;
@@ -1032,7 +1039,13 @@ impl Refresh<'_> {
                 let old = &paths.summaries[&id];
                 if self.db.sources[&unit].contracts(id).iter().any(|contract| {
                     if contract.kind == EffectContractKind::Pure {
-                        return purity;
+                        return purity || old.interactions != next.interactions;
+                    }
+                    if matches!(
+                        contract.kind,
+                        EffectContractKind::Uses | EffectContractKind::NoNamed
+                    ) {
+                        return old.interactions != next.interactions;
                     }
                     let bits = contract.kind.forbidden();
                     old.contract.intersection(bits) != next.contract.intersection(bits)

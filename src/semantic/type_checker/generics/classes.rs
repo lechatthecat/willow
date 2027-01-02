@@ -14,6 +14,55 @@ struct ClassInstantiation<'a> {
 
 #[willow_continuations::checker]
 impl TypeChecker {
+    fn check_executable_static_view(&mut self, info: &ClassInfo, span: Span) -> bool {
+        if !self.symbols.interactions_enabled
+            || info.static_props.is_empty()
+            || self.generics.abstract_check
+        {
+            return true;
+        }
+        let key = (
+            info.declaration_span.file_id,
+            crate::semantic::ids::executable_name(&self.generic_type_identity(&info.name)),
+        );
+        let mut spellings = HashMap::new();
+        let mut fields: Vec<_> = info
+            .static_props
+            .iter()
+            .map(|(name, field)| {
+                (
+                    name.clone(),
+                    self.canonical_generic_type(&field.ty, &mut spellings),
+                )
+            })
+            .collect();
+        fields.sort_by(|a, b| a.0.cmp(&b.0));
+        let previous = self
+            .generics
+            .registry
+            .borrow()
+            .static_views
+            .get(&key)
+            .cloned();
+        if let Some((previous, location)) = previous {
+            if previous != fields {
+                self.push(Diagnostic::new(Severity::Error, ErrorCode::E2611,
+                    "effect-erased generic instances expose incompatible views of shared static storage")
+                    .with_label(Label::primary(span, "static cell types must remain invariant across effect-only instances"))
+                    .with_label(Label::secondary(location, "another view of the same static storage"))
+                    .with_help("use one common static cell type, or move type-dependent mutable storage into instance fields"));
+                return false;
+            }
+        } else {
+            self.generics
+                .registry
+                .borrow_mut()
+                .static_views
+                .insert(key, (fields, span));
+        }
+        true
+    }
+
     /// Queue one concrete body. The class signature is already available, so
     /// recursion and calls discovered in other units share the same request.
     pub(in crate::semantic::type_checker) fn request_class_method(
@@ -151,6 +200,23 @@ impl TypeChecker {
         args: &[Type],
         span: Span,
     ) -> Option<Type> {
+        self.instantiate_class_storage(name, args, span, false)
+    }
+    pub(in crate::semantic::type_checker) fn instantiate_class_prepared(
+        &mut self,
+        name: &str,
+        args: &[Type],
+        span: Span,
+    ) -> Option<Type> {
+        self.instantiate_class_storage(name, args, span, true)
+    }
+    fn instantiate_class_storage(
+        &mut self,
+        name: &str,
+        args: &[Type],
+        span: Span,
+        prepared: bool,
+    ) -> Option<Type> {
         let template = self.generics.classes.get(name)?.clone();
         #[cfg(test)]
         {
@@ -194,7 +260,17 @@ impl TypeChecker {
             self.push(diagnostic);
             return Some(Self::error_type());
         }
-        let args: Vec<_> = args.iter().map(|t| self.normalize_type(t, span)).collect();
+        let args: Vec<_> = args
+            .iter()
+            .map(|t| {
+                if prepared {
+                    self.normalize_type_prepared(t, span)
+                } else {
+                    let ty = self.normalize_type(t, span);
+                    self.interaction_storage_type(ty, template.abi_storage.is_none(), span)
+                }
+            })
+            .collect();
         // ABI source receivers are inferred from already checked values. Import
         // access is checked at written type sites, not at literal method calls.
         if template.abi_storage.is_none() {
@@ -266,7 +342,8 @@ impl TypeChecker {
             .zip(args.iter().cloned())
             .collect();
         let template_access = name.to_string();
-        let local_name = symbol(&template.name, &key.2);
+        let local_name =
+            interaction_symbol(&template.name, &key.2, self.symbols.interactions_enabled);
         self.record_runtime_instance_name(&local_name, &template.name, &args);
         let name = self
             .generics
@@ -298,6 +375,7 @@ impl TypeChecker {
             self.register_shared_instantiation_types(&cached.types);
             let mut info = cached.info.clone();
             info.name = name.clone();
+            self.check_executable_static_view(&info, span);
             self.symbols.define_class(name.clone(), info);
             self.generics.active_class_depth -= 1;
             return Some(Type::Named(name));
@@ -503,6 +581,9 @@ impl TypeChecker {
             .lookup_class(&name)
             .expect("registered generic class")
             .clone();
+        if !self.check_executable_static_view(&info, span) {
+            return Some(Self::error_type());
+        }
         self.generics
             .registry
             .borrow_mut()
@@ -680,7 +761,7 @@ impl TypeChecker {
         // instance. Clone only the methods that substitution already needs.
         let instance = InterfaceDecl {
             default_import_uses: Vec::new(),
-            name: symbol(&template.name, &key.2),
+            name: interaction_symbol(&template.name, &key.2, self.symbols.interactions_enabled),
             public: template.public,
             type_params: Vec::new(),
             bounds: Vec::new(),
@@ -827,7 +908,8 @@ fn collect_spellings(written: &Type, qualified: &Type, renames: &mut HashMap<Str
             (Type::Array(a), Type::Array(b)) | (Type::FixedArray(a, _), Type::FixedArray(b, _)) => {
                 pending.push((a, b));
             }
-            (Type::Fn(xs, a), Type::Fn(ys, b)) | (Type::Closure(xs, a), Type::Closure(ys, b))
+            (Type::Fn(xs, a, _), Type::Fn(ys, b, _))
+            | (Type::Closure(xs, a, _), Type::Closure(ys, b, _))
                 if xs.len() == ys.len() =>
             {
                 pending.extend(xs.iter().zip(ys));

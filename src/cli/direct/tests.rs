@@ -66,6 +66,7 @@ fn fixture_fact(value: &Value) -> ExplainedEffect {
 }
 fn fixture_effects(value: &Value) -> EffectResult {
     EffectResult {
+        interactions: None,
         schema: "willow.effects.v4",
         effects: Vec::new(),
         reason: None,
@@ -236,6 +237,7 @@ fn fixture_command(command: DirectCommand) -> CommandOutput {
                 nodes: ["α猫", "β犬"]
                     .into_iter()
                     .map(|name| ai::ImpactNode {
+                        interactions: None,
                         identity: None,
                         id: name.into(),
                         level: 0,
@@ -286,6 +288,7 @@ fn borrowed_record_stream_writes_one_bounded_row_per_record() {
         }
     }
     let node = ai::ImpactNode {
+        interactions: None,
         identity: None,
         id: "function:é猫".into(),
         level: 1,
@@ -332,6 +335,7 @@ fn literal_impact_encoding_preserves_dynamic_escaping_and_package_sources() {
             }))
             .unwrap();
             let mut node = ai::ImpactNode {
+                interactions: None,
                 identity: Some(identity),
                 id: dynamic.into(),
                 level: usize::MAX,
@@ -535,8 +539,9 @@ fn borrowed_impact_and_reference_json_match_canonical_rich_records() {
             }),
         })
         .collect::<Vec<_>>();
-    for flags in 0..8 {
+    for flags in 0..16 {
         let mut node = ai::ImpactNode {
+            interactions: (flags & 8 != 0).then(|| serde_json::from_value(json!({"names":["store::db"],"unknown":false,"declaration":"uses { store::db }","declared":{"builtins":0,"markers":["store::db"],"parameters":[],"unknown_builtin":false,"unknown_custom":false}})).unwrap()),
             identity: (flags & 1 != 0).then(|| identity.clone()),
             id: "function:sample".into(),
             level: 2,

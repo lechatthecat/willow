@@ -731,7 +731,7 @@ mod tests {
                     start: i * 10,
                     end: i * 10 + 1,
                 }),
-                ty: Some(Type::Fn(vec![], Box::new(Type::Void))),
+                ty: Some(Type::Fn(vec![], Box::new(Type::Void), None)),
             });
         }
         snapshot.revision = snapshot.digest().unwrap();

@@ -462,6 +462,7 @@ impl BodyPlanner {
         }
         for item in &unit.program.items {
             match item {
+                Item::Effect(_) => {}
                 Item::Function(f) if f.rust_bridge.is_some() => {}
                 Item::Function(f) => plan.push(UnitBody {
                     body: self.semantic_body(f.body.id),
@@ -612,6 +613,8 @@ impl UnitCodegenContext<'_> {
             Some(queries) => queries.normalized_program(program)?,
             None => normalize_std_collection_program(program),
         };
+        let normalized_program =
+            crate::compiler_db::executable::project_program(normalized_program);
         let program = &normalized_program;
         self.source_file = source_file.to_string();
         let module_prefix = module_symbol_prefix(canonical_path);
@@ -713,6 +716,7 @@ impl UnitCodegenContext<'_> {
         // declaring `Get`).
         let declared_here: std::collections::HashSet<_> = (program.items.iter())
             .filter_map(|item| match item {
+                Item::Effect(_) => None,
                 Item::Class(c) => Some(c.span),
                 Item::Enum(e) => Some(e.span),
                 Item::Interface(i) => Some(i.span),
@@ -823,6 +827,7 @@ impl UnitCodegenContext<'_> {
         // is compiled later from the original `f` under local-name aliases.
         for item in &program.items {
             match item {
+                Item::Effect(_) => {}
                 Item::Function(f) => {
                     let mangled = module_item_symbol(&module_prefix, &f.name);
                     let qualified =
@@ -983,7 +988,7 @@ impl UnitCodegenContext<'_> {
             }
             let id = FunctionId::method(TypeId::from_source_name(&class.name), &method.name);
             // A resumable method's native entry is an adapter, not this LIR.
-            if self.cooperative_leaves.contains(&id) {
+            if self.cooperative_leaves.contains(&id.executable()) {
                 continue;
             }
             let owned;
@@ -996,7 +1001,7 @@ impl UnitCodegenContext<'_> {
                 continue;
             };
             if super::root_effect::is_safepoint_free_leaf(function, self.overflow_checks) {
-                self.output.interface_leaf_methods.insert(id);
+                self.output.interface_leaf_methods.insert(id.executable());
                 if self.build_mode == BuildMode::Release
                     && let Some(target) = self.func_ids.get_id(&id).copied()
                     && let Some(leaf) = super::indirect_leaf::Leaf::analyze(
@@ -1319,6 +1324,8 @@ impl UnitCodegenContext<'_> {
             Some(queries) => queries.normalized_program(program)?,
             None => normalize_std_collection_program(program),
         };
+        let normalized_program =
+            crate::compiler_db::executable::project_program(normalized_program);
         let program = &normalized_program;
         self.source_file = source_file.to_string();
         self.declare_runtime()?;
@@ -1372,6 +1379,7 @@ impl UnitCodegenContext<'_> {
         // Forward-declare all user functions first
         for item in &program.items {
             match item {
+                Item::Effect(_) => {}
                 Item::Function(f) => self.declare_user_function(f)?,
                 Item::Class(_) | Item::Enum(_) | Item::Interface(_) => {}
             }
@@ -1539,6 +1547,7 @@ impl UnitCodegenContext<'_> {
         let ty = Type::Fn(
             function.params.iter().map(|p| p.ty.clone()).collect(),
             Box::new(function.return_type.clone()),
+            None,
         );
         let lambda = Expr {
             id,
@@ -1801,7 +1810,7 @@ impl UnitCodegenContext<'_> {
         }
         self.effect_queries.as_ref().is_none_or(|(effects, unit)| {
             effects
-                .effect_capabilities(*unit, target)
+                .executable_capabilities(*unit, target)
                 .is_none_or(|facts| {
                     facts
                         .runtime
@@ -1856,7 +1865,7 @@ impl UnitCodegenContext<'_> {
             && f.constant.is_none()
             && self.callable_may_suspend(effect_identity);
         if cooperative {
-            self.cooperative_leaves.insert(identity);
+            self.cooperative_leaves.insert(identity.executable());
         }
         let call_return_type = self.canonical_enum_type(&function_call_return_type(f));
         // A `Result<void, E>` main lowers to a VOID `willow_user_main` (it
@@ -2007,7 +2016,7 @@ impl UnitCodegenContext<'_> {
             .collect();
         self.fn_types.insert(
             lookup_name,
-            Type::Fn(param_types, Box::new(call_return_type.clone())),
+            Type::Fn(param_types, Box::new(call_return_type.clone()), None),
         );
         if (f.rust_bridge.is_some() || f.constant.is_some())
             && !self.output.frame_plans.contains_key(&id)
@@ -2140,7 +2149,7 @@ impl UnitCodegenContext<'_> {
 
         let cooperative = self
             .cooperative_leaves
-            .contains(&self.func_ids.scope().lookup_id(name));
+            .contains(&self.func_ids.scope().lookup_id(name).executable());
         if cooperative {
             self.prepare_suspension_lir(&mut lir_fn);
         }
@@ -2420,7 +2429,7 @@ impl UnitCodegenContext<'_> {
             let identity = self.func_ids.scope().lookup_id(&mangled);
             let cooperative = self.effect_queries.as_ref().is_none_or(|(effects, unit)| {
                 effects
-                    .effect_capabilities(*unit, FunctionId::method(effect_owner, &m.name))
+                    .executable_capabilities(*unit, FunctionId::method(effect_owner, &m.name))
                     .is_none_or(|facts| {
                         facts
                             .runtime
@@ -2428,8 +2437,8 @@ impl UnitCodegenContext<'_> {
                     })
             });
             if cooperative {
-                self.cooperative_leaves.insert(identity);
-                self.async_methods.insert(identity);
+                self.cooperative_leaves.insert(identity.executable());
+                self.async_methods.insert(identity.executable());
             }
             let mut frame_signature = sig.clone();
             frame_signature.returns = vec![AbiParam::new(ptr_ty)];
@@ -2479,8 +2488,10 @@ impl UnitCodegenContext<'_> {
             let mut param_types = vec![Type::Named(c.name.clone().into())]; // self
             param_types.extend(param_debug.iter().map(|param| param.ty.clone()));
             self.func_param_debug.insert(mangled.clone(), param_debug);
-            self.fn_types
-                .insert(mangled, Type::Fn(param_types, Box::new(call_return_type)));
+            self.fn_types.insert(
+                mangled,
+                Type::Fn(param_types, Box::new(call_return_type), None),
+            );
         }
         Ok(())
     }
@@ -2495,6 +2506,8 @@ impl UnitCodegenContext<'_> {
         owner: InitUnitId,
         effect_owner: TypeId,
     ) -> Result<()> {
+        let erased_class = crate::semantic::ids::executable_name(class_key);
+        let class_key = erased_class.as_str();
         for field in &c.fields {
             if !field.is_static() {
                 continue;
@@ -2509,13 +2522,14 @@ impl UnitCodegenContext<'_> {
             {
                 continue;
             }
+            let field_ty = self.canonical_declared_type(&field.ty);
             if let Some(value) = field.static_array_value() {
                 if let Some(id) = self
                     .body_queries
                     .as_ref()
                     .and_then(|queries| queries.index().static_id(init.id()))
                 {
-                    self.output.initialized_static_data.insert(id);
+                    self.output.initialized_static_data.insert(id.executable());
                 }
                 let target = super::static_data::emit(
                     &mut self.output.module,
@@ -2545,7 +2559,7 @@ impl UnitCodegenContext<'_> {
                                 }
                                 _ => None,
                             },
-                            ty: field.ty.clone().into(),
+                            ty: field_ty.clone(),
                         },
                     );
                 continue;
@@ -2581,7 +2595,7 @@ impl UnitCodegenContext<'_> {
                     StaticStorageInfo {
                         data_id,
                         array_length: None,
-                        ty: field.ty.clone().into(),
+                        ty: field_ty.clone(),
                     },
                 );
             let initializer_name =
@@ -2596,7 +2610,7 @@ impl UnitCodegenContext<'_> {
                 name: initializer_name.clone(),
                 modifiers: Default::default(),
                 params: Vec::new(),
-                return_type: field.ty.clone(),
+                return_type: field_ty.to_source(),
                 body: Block {
                     id: crate::parser::ast::BodyId::fresh(),
                     stmts: Vec::new(),
@@ -2637,7 +2651,7 @@ impl UnitCodegenContext<'_> {
                         .and_then(|queries| queries.index().static_id(init.id())),
                     initializer,
                     body: static_body,
-                    ty: field.ty.clone().into(),
+                    ty: field_ty.clone(),
                 });
         }
         Ok(())
@@ -2672,14 +2686,23 @@ impl UnitCodegenContext<'_> {
         if let Some(order) = queried_order {
             let mut indexed: HashMap<_, _> = items
                 .into_iter()
-                .map(|item| (item.id.expect("checked initializer identity"), item))
+                .map(|item| {
+                    (
+                        item.id.expect("checked initializer identity").executable(),
+                        item,
+                    )
+                })
                 .collect();
+            let mut emitted = HashSet::new();
             items = order
                 .iter()
-                .filter(|id| !self.output.initialized_static_data.contains(id))
+                .map(|id| id.executable())
+                .filter(|id| {
+                    !self.output.initialized_static_data.contains(id) && emitted.insert(*id)
+                })
                 .map(|id| {
                     indexed
-                        .remove(id)
+                        .remove(&id)
                         .expect("planned initializer was declared")
                 })
                 .collect();
@@ -2823,7 +2846,7 @@ impl UnitCodegenContext<'_> {
         let mut lir_fn = self.take_lir_body(body, lir_name)?;
         let cooperative = self
             .cooperative_leaves
-            .contains(&self.func_ids.scope().lookup_id(&mangled));
+            .contains(&self.func_ids.scope().lookup_id(&mangled).executable());
         if cooperative {
             self.prepare_suspension_lir(&mut lir_fn);
         }

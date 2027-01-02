@@ -200,7 +200,8 @@ impl<'a, 'b> FuncGen<'a, 'b> {
         f_ty: &Type,
         args: &[cranelift_codegen::ir::Value],
     ) -> cranelift_codegen::ir::Value {
-        let (Type::Fn(param_types, ret_type) | Type::Closure(param_types, ret_type)) = f_ty else {
+        let (Type::Fn(param_types, ret_type, _) | Type::Closure(param_types, ret_type, _)) = f_ty
+        else {
             panic!(
                 "compiler invariant violated: indirect call target typed `{}` instead of a function",
                 debug_type_name(f_ty)
@@ -578,7 +579,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
 /// The return type of a combinator's callback.
 fn callback_return_type(f_ty: &Type) -> &Type {
     match f_ty {
-        Type::Fn(_, ret) | Type::Closure(_, ret) => ret,
+        Type::Fn(_, ret, _) | Type::Closure(_, ret, _) => ret,
         _ => unreachable!("combinator callback must be a function"),
     }
 }

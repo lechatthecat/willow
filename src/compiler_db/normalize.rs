@@ -256,6 +256,7 @@ pub(crate) fn builtin_module_aliases(program: &Program) -> HashMap<String, Strin
 )]
 pub(crate) fn normalize_std_collection_item(item: &mut Item, imports: &StdCollectionImports) {
     match item {
+        Item::Effect(_) => {}
         Item::Function(function) => normalize_std_collection_function(function, imports),
         Item::Class(class) => {
             for field in &mut class.fields {
@@ -692,7 +693,7 @@ pub(crate) fn normalize_std_collection_type(ty: &mut Type, imports: &StdCollecti
                 _ => {}
             }
         }
-        Type::Fn(params, ret) | Type::Closure(params, ret) => {
+        Type::Fn(params, ret, _) | Type::Closure(params, ret, _) => {
             for param in params {
                 normalize_std_collection_type(param, imports);
             }

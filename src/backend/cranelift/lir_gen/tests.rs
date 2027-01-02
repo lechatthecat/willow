@@ -158,6 +158,7 @@ impl TestTables {
                 Type::Fn(
                     l.function.params.iter().map(|p| p.ty.clone()).collect(),
                     Box::new(l.function.return_type.clone()),
+                    None,
                 ),
             );
             t.param_modes.insert(
@@ -174,7 +175,7 @@ impl TestTables {
                 ps.push(Type::I64);
             }
             ps.extend(params.iter().map(|p| Type::from(&p.ty)));
-            Type::Fn(ps, Box::new(ret.into()))
+            Type::Fn(ps, Box::new(ret.into()), None)
         };
         let modes = |params: &[crate::parser::ast::Param], with_self: bool| {
             let mut ms: Vec<ParamMode> = Vec::new();
@@ -197,6 +198,7 @@ impl TestTables {
         assert!(prelude_errs.is_empty(), "{prelude_errs:?}");
         for item in prelude.items.iter().chain(program.items.iter()) {
             match item {
+                Item::Effect(_) => {}
                 // A free function's SIGNATURE is always recorded, but its
                 // name is a known symbol only when the test lists it: that
                 // is how a test models a callee the backend cannot link.
@@ -515,6 +517,7 @@ fn normalize_test_signatures(
     };
     for item in &mut program.items {
         match item {
+            Item::Effect(_) => {}
             Item::Function(function) => {
                 normalize_params(&mut function.params);
                 function.return_type = facts.normalize(&function.return_type);
@@ -1285,9 +1288,9 @@ fn may_allocate_preserves_twenty_wrapper_perspectives() {
             }],
         });
         lambda.ty = if closure {
-            Type::Closure(vec![], Box::new(Type::I64))
+            Type::Closure(vec![], Box::new(Type::I64), None)
         } else {
-            Type::Fn(vec![], Box::new(Type::I64))
+            Type::Fn(vec![], Box::new(Type::I64), None)
         };
         // Either kind is a managed function object.
         assert!(may_allocate(&lambda));
@@ -1788,6 +1791,7 @@ fn eligibility_deep_scoped_match_and_select_use_one_megabyte() {
 #[test]
 fn eligibility_operator_positions_preserve_leaf_validation() {
     let program = crate::parser::ast::Program {
+        interaction_syntax: false,
         instantiation_types: Vec::new(),
         type_uses: Vec::new(),
         module: None,
@@ -1881,6 +1885,7 @@ fn eligibility_operator_positions_preserve_leaf_validation() {
 #[test]
 fn operator_rejection_preserves_first_child_and_parent_fallback() {
     let program = crate::parser::ast::Program {
+        interaction_syntax: false,
         instantiation_types: Vec::new(),
         type_uses: Vec::new(),
         module: None,
@@ -1929,6 +1934,7 @@ fn eligibility_operator_chains_use_a_one_megabyte_stack() {
         .stack_size(1024 * 1024)
         .spawn(|| {
             let program = crate::parser::ast::Program {
+                interaction_syntax: false,
                 instantiation_types: Vec::new(),
                 type_uses: Vec::new(),
                 module: None,
@@ -4337,9 +4343,9 @@ fn c06_map_to_string_unrenderable_value_ineligible() {
         span,
     };
     let int_map = map_ty(Type::String, Type::I64);
-    let array_map = map_ty(Type::String, Type::Fn(vec![], Box::new(Type::I64)));
+    let array_map = map_ty(Type::String, Type::Fn(vec![], Box::new(Type::I64), None));
     let renderable = to_string(Type::I64);
-    let unrenderable = to_string(Type::Fn(vec![], Box::new(Type::I64)));
+    let unrenderable = to_string(Type::Fn(vec![], Box::new(Type::I64), None));
     tables.with_ctx(|ctx| {
         let names: HashMap<LocalId, Cow<'_, Type>> =
             HashMap::from([(LocalId(0), Cow::Borrowed(&int_map))]);
@@ -6503,18 +6509,19 @@ fn f09_by_reference_parameters_are_not_function_values() {
 fn f10_function_type_is_vetted_structurally() {
     let (_, tables) = checked_lowering("fn f() {}", &["f"]);
     tables.with_ctx(|ctx| {
-        let ok = Type::Fn(vec![Type::I64, Type::String], Box::new(Type::Bool));
+        let ok = Type::Fn(vec![Type::I64, Type::String], Box::new(Type::Bool), None);
         assert!(ctx.supported_type(&ok));
         // `void` in a parameter position has no slot to pass.
-        let void_param = Type::Fn(vec![Type::Void], Box::new(Type::I64));
+        let void_param = Type::Fn(vec![Type::Void], Box::new(Type::I64), None);
         assert!(!ctx.supported_type(&void_param));
         // a `void` RETURN is fine — that is an ordinary statement call.
-        let void_ret = Type::Fn(vec![Type::I64], Box::new(Type::Void));
+        let void_ret = Type::Fn(vec![Type::I64], Box::new(Type::Void), None);
         assert!(ctx.supported_type(&void_ret));
         // an unsupported component sinks the whole type.
         let bad = Type::Fn(
             vec![Type::Named("Missing".to_string().into())],
             Box::new(Type::I64),
+            None,
         );
         assert!(!ctx.supported_type(&bad));
     });
@@ -6530,9 +6537,10 @@ fn f11_function_value_type_must_match_the_registration() {
                    fn caller() -> i64 { return apply(double, 10); }";
     let fns = &["double", "apply", "caller"];
     let (f, mut tables) = lir_fn_and_tables(src, "caller", fns);
-    tables
-        .fn_types
-        .insert("double", Type::Fn(vec![Type::String], Box::new(Type::I64)));
+    tables.fn_types.insert(
+        "double",
+        Type::Fn(vec![Type::String], Box::new(Type::I64), None),
+    );
     assert!(tables.with_ctx(|ctx| !lir_supported_function(&f, ctx)));
 }
 
@@ -6729,7 +6737,7 @@ fn backend_adt_method_validation_borrows_nested_payloads() {
         assert_eq!(REBUILT_TYPE_NODES.get(), depth + 1);
         let recv = B::Result.apply(vec![arg.clone(), Type::Bool]);
         let opt = B::Option.apply(vec![arg.clone()]);
-        let callback = |output| Type::Fn(vec![arg.clone()], Box::new(output));
+        let callback = |output| Type::Fn(vec![arg.clone()], Box::new(output), None);
         let cases = [
             (
                 AdtMethod::AndThen,
@@ -6806,19 +6814,19 @@ fn backend_adt_method_validation_borrows_nested_payloads() {
 #[test]
 fn f19_option_map_result_type_follows_the_callable() {
     let opt_i64 = Type::Generic("Option".to_string().into(), vec![Type::I64]);
-    let to_string = Type::Fn(vec![Type::I64], Box::new(Type::String));
+    let to_string = Type::Fn(vec![Type::I64], Box::new(Type::String), None);
     assert_eq!(
         option_result_method(&opt_i64, AdtMethod::Map, &[to_string]),
         Some(EnumMethodResult::Option(&Type::String))
     );
     // a `void`-returning callable would build a `Some` with no payload slot
-    let to_void = Type::Fn(vec![Type::I64], Box::new(Type::Void));
+    let to_void = Type::Fn(vec![Type::I64], Box::new(Type::Void), None);
     assert_eq!(
         option_result_method(&opt_i64, AdtMethod::Map, &[to_void]),
         None
     );
     // the callable's parameter must be the payload type
-    let wrong = Type::Fn(vec![Type::String], Box::new(Type::I64));
+    let wrong = Type::Fn(vec![Type::String], Box::new(Type::I64), None);
     assert_eq!(
         option_result_method(&opt_i64, AdtMethod::Map, &[wrong]),
         None
@@ -6834,18 +6842,18 @@ fn f19_option_map_result_type_follows_the_callable() {
 fn f20_and_then_and_or_else_merge_rules() {
     let opt_i64 = Type::Generic("Option".to_string().into(), vec![Type::I64]);
     let opt_str = Type::Generic("Option".to_string().into(), vec![Type::String]);
-    let to_opt_str = Type::Fn(vec![Type::I64], Box::new(opt_str.clone()));
+    let to_opt_str = Type::Fn(vec![Type::I64], Box::new(opt_str.clone()), None);
     assert_eq!(
         option_result_method(&opt_i64, AdtMethod::AndThen, &[to_opt_str]),
         Some(EnumMethodResult::Value(&opt_str))
     );
     // `or_else` takes NO argument and must produce the receiver's payload
-    let same = Type::Fn(vec![], Box::new(opt_i64.clone()));
+    let same = Type::Fn(vec![], Box::new(opt_i64.clone()), None);
     assert_eq!(
         option_result_method(&opt_i64, AdtMethod::OrElse, &[same]),
         Some(EnumMethodResult::Value(&opt_i64))
     );
-    let other = Type::Fn(vec![], Box::new(opt_str));
+    let other = Type::Fn(vec![], Box::new(opt_str), None);
     assert_eq!(
         option_result_method(&opt_i64, AdtMethod::OrElse, &[other]),
         None
@@ -6853,7 +6861,7 @@ fn f20_and_then_and_or_else_merge_rules() {
 
     let res = Type::Generic("Result".to_string().into(), vec![Type::I64, Type::String]);
     let unresolved_err = Type::Generic("Result".to_string().into(), vec![Type::I64, Type::Void]);
-    let recover = Type::Fn(vec![Type::String], Box::new(unresolved_err.clone()));
+    let recover = Type::Fn(vec![Type::String], Box::new(unresolved_err.clone()), None);
     assert_eq!(
         option_result_method(&res, AdtMethod::OrElse, &[recover]),
         Some(EnumMethodResult::Value(&unresolved_err))
@@ -6865,6 +6873,7 @@ fn f20_and_then_and_or_else_merge_rules() {
             "Result".to_string().into(),
             vec![Type::String, Type::String],
         )),
+        None,
     );
     assert_eq!(
         option_result_method(&res, AdtMethod::OrElse, &[mismatched]),
@@ -6877,7 +6886,7 @@ fn f20_and_then_and_or_else_merge_rules() {
 #[test]
 fn f21_map_err_is_result_only() {
     let res = Type::Generic("Result".to_string().into(), vec![Type::I64, Type::String]);
-    let wrap = Type::Fn(vec![Type::String], Box::new(Type::String));
+    let wrap = Type::Fn(vec![Type::String], Box::new(Type::String), None);
     assert_eq!(
         option_result_method(&res, AdtMethod::MapErr, std::slice::from_ref(&wrap)),
         Some(EnumMethodResult::Result(&Type::I64, &Type::String))
@@ -6892,7 +6901,7 @@ fn f21_map_err_is_result_only() {
 #[test]
 fn f22_void_payloads_are_excluded_from_combinators() {
     let res_void = Type::Generic("Result".to_string().into(), vec![Type::Void, Type::String]);
-    let f = Type::Fn(vec![Type::Void], Box::new(Type::I64));
+    let f = Type::Fn(vec![Type::Void], Box::new(Type::I64), None);
     for method in [AdtMethod::Map, AdtMethod::AndThen] {
         assert_eq!(
             option_result_method(&res_void, method, std::slice::from_ref(&f)),
@@ -7167,7 +7176,7 @@ fn d15_a_local_named_panic_is_not_the_builtin() {
         span,
     };
     let tables = empty_tables();
-    let local = Type::Fn(Vec::new(), Box::new(Type::Never));
+    let local = Type::Fn(Vec::new(), Box::new(Type::Never), None);
     tables.with_ctx(|ctx| {
         assert!(supported_panic(
             &call(HirCallBinding::Function),

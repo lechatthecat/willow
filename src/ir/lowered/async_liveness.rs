@@ -413,7 +413,7 @@ mod use_def_tests {
                     span: Span::dummy(),
                 })],
             },
-            ty: Type::Fn(vec![], Box::new(Type::Void)),
+            ty: Type::Fn(vec![], Box::new(Type::Void), None),
             span: Span::dummy(),
         };
         let mut uses = HashSet::new();

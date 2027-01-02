@@ -918,7 +918,7 @@ impl TypeChecker {
             let mut arity = 0;
             for arg in args {
                 if (indirect_spans.contains(&arg.span) || indirect_spans.contains(&arg.expr.span()))
-                    && let Some(Type::Fn(parameters, _) | Type::Closure(parameters, _)) =
+                    && let Some(Type::Fn(parameters, _, _) | Type::Closure(parameters, _, _)) =
                         self.expr_types.get(&arg.expr.id())
                 {
                     callbacks.push(
@@ -1390,6 +1390,10 @@ impl TypeChecker {
         if let Some(caller) = self.local.current_effect_callable {
             let key = ty.and_then(|ty| self.symbols.function_type_key(ty));
             self.indirect_lock.calls.push(IndirectCall {
+                interaction: ty
+                    .and_then(Type::effect_bound)
+                    .filter(|bound| bound.inferred.is_none())
+                    .cloned(),
                 caller,
                 spawned,
                 bit,
@@ -1476,7 +1480,7 @@ impl TypeChecker {
             return;
         }
         for arg in args {
-            if let Some(ty @ (Type::Fn(params, _) | Type::Closure(params, _))) =
+            if let Some(ty @ (Type::Fn(params, _, _) | Type::Closure(params, _, _))) =
                 self.expr_types.get(&arg.expr.id())
             {
                 let (arity, ty) = (params.len(), ty.clone());

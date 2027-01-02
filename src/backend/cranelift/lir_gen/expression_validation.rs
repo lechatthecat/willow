@@ -356,7 +356,7 @@ pub(super) fn option_result_method<'a>(
     let one_string = |t: &'a Type| matches!(args, [Type::String]).then_some(Value(t));
     let one_of = |t: &'a Type| matches!(args, [a] if assignable_repr(t, a)).then_some(Value(t));
     let one_fn = |params: &[Type]| match args {
-        [Type::Fn(ps, ret)] if ps.as_slice() == params => Some(ret.as_ref()),
+        [Type::Fn(ps, ret, _)] if ps.as_slice() == params => Some(ret.as_ref()),
         _ => None,
     };
     let unary_fn = |i| one_fn(std::slice::from_ref(payload(i)?));

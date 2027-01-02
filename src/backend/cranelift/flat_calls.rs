@@ -111,7 +111,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
             && virtual_slot.is_none()
             && self
                 .interface_leaf_methods
-                .contains(&self.func_ids.scope().lookup_id(mangled));
+                .contains(&self.func_ids.scope().lookup_id(mangled).executable());
         let receiver_roots = usize::from(!receiver_rooted && !direct_leaf);
         if receiver_roots != 0 {
             self.emit_push_call_root(self_ptr);

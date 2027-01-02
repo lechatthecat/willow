@@ -615,7 +615,7 @@ fn type_str<N: std::fmt::Display>(ty: &Type<N>) -> String {
                     }
                 }
             }
-            Type::Fn(params, ret) | Type::Closure(params, ret) => {
+            Type::Fn(params, ret, _) | Type::Closure(params, ret, _) => {
                 // One user-facing function type: the shareable/task-local
                 // kind is a checker fact, not part of the spelling.
                 out.push_str("fn(");

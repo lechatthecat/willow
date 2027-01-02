@@ -261,6 +261,7 @@ impl ConcurrencyAnalyzer {
         }
         for item in &program.items {
             match item {
+                Item::Effect(_) => {}
                 Item::Function(function) => {
                     let Some(queries) = queries else {
                         self.check_function(function, calls);

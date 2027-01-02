@@ -394,13 +394,15 @@ fn demand_equations<W: Clone + Ord>(
 
 type Target = (UnitId, FunctionId);
 type Edges = HashMap<Target, Vec<Target>>;
+pub(crate) type InteractionReads = im::HashMap<Target, Arc<Vec<Target>>>;
 
-/// The resolved equation is the single forward contribution for validation,
-/// initial reader registration and replacement (including empty edge lists).
+/// Equations and non-call transfer reads share one forward contribution for
+/// validation, reader registration and replacement (including empty edge lists).
 struct Dependencies<'a> {
     unit: UnitId,
     imported: HashMap<FunctionId, Target>,
     solution: Option<&'a crate::semantic::effects::EffectSolution<EffectWitness>>,
+    interactions: &'a InteractionReads,
 }
 impl Dependencies<'_> {
     fn read(&self, owner: FunctionId) -> Result<impl Iterator<Item = Target> + '_> {
@@ -411,7 +413,13 @@ impl Dependencies<'_> {
         Ok(equation
             .edges
             .iter()
-            .map(|&(id, _)| self.imported.get(&id).copied().unwrap_or((self.unit, id))))
+            .map(|&(id, _)| self.imported.get(&id).copied().unwrap_or((self.unit, id)))
+            .chain(
+                self.interactions
+                    .get(&(self.unit, owner))
+                    .into_iter()
+                    .flat_map(|targets| targets.iter().copied()),
+            ))
     }
     fn contribution(&self, owner: FunctionId) -> Result<Vec<Target>> {
         let mut edges: Vec<_> = self.read(owner)?.collect();
@@ -609,6 +617,7 @@ impl EffectQueries {
             unit,
             imported,
             solution: solutions.get(&unit).map(Arc::as_ref),
+            interactions: &self.interaction_reads.borrow(),
         };
         let mut checked = HashSet::new();
         let mut edges = 0;
@@ -821,6 +830,16 @@ impl EffectQueries {
         let owners: Vec<_> = roots.iter().map(|&id| (id, id)).chain(copies).collect();
         self.replace_projection_owners(unit, &owners, region);
         for (id, source) in owners {
+            match region.interaction_reads.borrow().get(&(unit, id)).cloned() {
+                Some(reads) => {
+                    self.interaction_reads
+                        .borrow_mut()
+                        .insert((unit, id), reads);
+                }
+                None => {
+                    self.interaction_reads.borrow_mut().remove(&(unit, id));
+                }
+            }
             // Purity deliberately excludes allocation. Explicit initializers
             // still have effects, contracts and reference-loan contributions.
             let purity = region.purity(unit, source);
@@ -1041,6 +1060,7 @@ impl EffectQueries {
     }
 
     pub(crate) fn publish_candidate(&self, candidate: &Self) {
+        *self.interaction_reads.borrow_mut() = candidate.interaction_reads.borrow().clone();
         self.flow.replace(candidate.flow.borrow().clone());
         let mut values = candidate.values.borrow().clone();
         if self.fallback.is_none() {
@@ -1247,6 +1267,7 @@ impl EffectQueries {
             unit,
             imported,
             solution: solutions.get(&unit).map(Arc::as_ref),
+            interactions: &self.interaction_reads.borrow(),
         };
         let mut edges = 0;
         let targets = roots
@@ -1337,6 +1358,7 @@ impl EffectQueries {
                 unit,
                 imported: state.plan.imported_targets(),
                 solution: solutions.get(&unit).map(Arc::as_ref),
+                interactions: &self.interaction_reads.borrow(),
             };
             for &caller in state.plan.bodies.keys() {
                 let edges = dependencies.contribution(caller)?;
@@ -1685,6 +1707,7 @@ impl EffectQueries {
     }
 
     pub(crate) fn retire_callable(&self, unit: UnitId, id: FunctionId) {
+        self.interaction_reads.borrow_mut().remove(&(unit, id));
         self.touch_contract_projection(unit);
         if let Some(previous) = self.projection_unit(unit) {
             let mut next = previous.as_ref().clone();

@@ -147,6 +147,7 @@ impl Callable {
                 let mut class = (**c).clone();
                 class.methods.push(m.clone());
                 Program {
+                    interaction_syntax: false,
                     items: vec![Item::Class(class)],
                     module: None,
                     imports: vec![],

@@ -975,6 +975,10 @@ pub struct HirSelectCase {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep select operands inline; boxing adds allocations to every send arm for a small size difference"
+)]
 pub enum HirSelectCaseKind {
     /// `closed_aware`: `ch.recv_opt()` binds `Option<T>`.
     Recv {

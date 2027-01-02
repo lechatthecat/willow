@@ -1802,7 +1802,9 @@ fn main() {}
             Box::new(Type::Closure(
                 vec![Type::Named("Alias".into()), Type::Named("Self".into())],
                 Box::new(Type::Named("View".into())),
+                None,
             )),
+            None,
         );
         interface.methods[0].params[0].ty = nested.clone();
         interface.methods[0].return_type = nested;
@@ -1824,7 +1826,9 @@ fn main() {}
                     Type::Named("Self".into()),
                 ],
                 Box::new(Type::Named("$local::provider::View".into())),
+                None,
             )),
+            None,
         );
         assert_eq!(method.params[0].ty, expected);
         assert_eq!(method.return_type, expected);

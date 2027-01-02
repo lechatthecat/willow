@@ -21,6 +21,7 @@ pub(super) type DeclaredTypeParams = indexmap::IndexSet<String, crate::counted_h
 /// keeps this same lexical/inference state until independent lambda inputs exist.
 /// Immutable declarations and unit orchestration are deliberately absent.
 pub(super) struct BodyState {
+    pub(super) interaction_flow: super::interaction_flow::State,
     pub(super) array_access: super::array_access::Access,
     pub(super) native_captures: IdMap<ExprId, Vec<String>>,
     /// Direct child capture inputs for the enclosing ownership walk. Child
@@ -149,6 +150,7 @@ pub(super) struct BodyState {
 impl Default for BodyState {
     fn default() -> Self {
         Self {
+            interaction_flow: Default::default(),
             array_access: Default::default(),
             callable_causes: HashMap::new(),
             capture_bindings: Default::default(),
@@ -247,6 +249,8 @@ pub(super) struct BodyOutputs {
     resolved_calls: HashMap<FunctionId, crate::semantic::call_graph::CallSites>,
     static_reads: HashMap<FunctionId, HashSet<FunctionId>>,
     unsafe_static_accesses: Vec<(FunctionId, Diagnostic)>,
+    interaction_transfers: Vec<super::interaction_bounds::BoundTransfer>,
+    interaction_flow_nodes: HashMap<FunctionId, super::interaction_flow::Node>,
     analysis_calls: IdMap<ExprId, Option<FunctionId>>,
     output_conversions: IdMap<ExprId, ExprId>,
     analysis_symbols: crate::semantic::analysis_symbols::Facts,
@@ -319,6 +323,9 @@ pub(crate) struct TypedBody {
     #[serde(with = "crate::compiler_db::map_entries")]
     static_reads: HashMap<FunctionId, HashSet<FunctionId>>,
     unsafe_static_accesses: Vec<(FunctionId, Diagnostic)>,
+    interaction_transfers: Vec<super::interaction_bounds::BoundTransfer>,
+    #[serde(default, with = "crate::compiler_db::map_entries")]
+    interaction_flow_nodes: HashMap<FunctionId, super::interaction_flow::Node>,
     pub(in crate::semantic) analysis_calls: IdMap<ExprId, Option<FunctionId>>,
     output_conversions: IdMap<ExprId, ExprId>,
     analysis_symbols: crate::semantic::analysis_symbols::Facts,
@@ -436,6 +443,8 @@ impl TypedBody {
             resolved_calls: outputs.resolved_calls,
             static_reads: outputs.static_reads,
             unsafe_static_accesses: outputs.unsafe_static_accesses,
+            interaction_transfers: outputs.interaction_transfers,
+            interaction_flow_nodes: outputs.interaction_flow_nodes,
             analysis_calls: outputs.analysis_calls,
             output_conversions: outputs.output_conversions,
             analysis_symbols: outputs.analysis_symbols,
@@ -723,6 +732,7 @@ impl TypeChecker {
         syntax: &impl serde::Serialize,
         check: impl FnOnce(&mut TypeChecker),
     ) {
+        let parent_flow = self.flow_enter_callable();
         let parent_access = std::mem::take(&mut self.local.array_access);
         let parent_reader = self.local.array_reader.take();
         self.query_body_with_array_access(id, syntax, |checker| {
@@ -731,6 +741,7 @@ impl TypeChecker {
         });
         self.local.array_access = parent_access;
         self.local.array_reader = parent_reader;
+        self.flow_exit_callable(parent_flow);
     }
 
     fn query_body_with_array_access(
@@ -817,6 +828,9 @@ impl TypeChecker {
     ) -> anyhow::Result<()> {
         self.unsafe_static_accesses
             .extend(body.unsafe_static_accesses);
+        self.interaction_transfers
+            .extend(body.interaction_transfers);
+        self.merge_flow_nodes(body.interaction_flow_nodes);
         self.loan_retention.extend(body.loan_retention);
         for (caller, reads) in body.static_reads {
             self.static_reads.entry(caller).or_default().extend(reads);
@@ -929,6 +943,14 @@ impl TypeChecker {
         swap(&mut self.static_sync, &mut outputs.static_sync);
         swap(&mut self.static_markers, &mut outputs.static_markers);
         swap(
+            &mut self.interaction_flow_nodes,
+            &mut outputs.interaction_flow_nodes,
+        );
+        swap(
+            &mut self.interaction_transfers,
+            &mut outputs.interaction_transfers,
+        );
+        swap(
             &mut self.unsafe_static_accesses,
             &mut outputs.unsafe_static_accesses,
         );
@@ -980,7 +1002,7 @@ impl TypeChecker {
         let queries = self.body_queries.clone();
         let query = body
             .zip(queries.as_ref())
-            .filter(|(id, queries)| !queries.is_typed(*id));
+            .filter(|(id, queries)| !queries.is_typed(*id) && !self.flow_is_template());
         let Some((id, queries)) = query else {
             #[cfg(test)]
             if body.zip(queries.as_ref()).is_some() {
@@ -1296,7 +1318,7 @@ mod tests {
                 Item::Function(f) => (f.span.file_id, f.name.clone(), 0u8),
                 Item::Class(c) => (c.span.file_id, c.name.clone(), 1u8),
                 Item::Interface(i) => (i.span.file_id, i.name.clone(), 2u8),
-                Item::Enum(_) => unreachable!(),
+                Item::Enum(_) | Item::Effect(_) => unreachable!(),
             };
             if seen.insert((file, name, kind)) {
                 checker.check_generic_instance(instance);

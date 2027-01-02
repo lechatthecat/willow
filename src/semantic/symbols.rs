@@ -13,6 +13,7 @@ use std::{collections::HashMap, rc::Rc};
 /// Spellings retain namespace distinctions and import aliases.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) enum SymbolRead {
+    Effect(String),
     Function(String),
     Class(String),
     MethodOwner(String, String),
@@ -195,6 +196,8 @@ impl NativeFunction {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FuncInfo {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effect_contracts: Vec<crate::parser::ast::EffectContract>,
     /// Declared purity; implementations are checked before proof use.
     #[serde(default)]
     pub pure: bool,
@@ -465,6 +468,10 @@ impl ModuleInfo {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DeclarationSymbols {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interactions_enabled: bool,
+    #[serde(default, with = "shared::entries")]
+    pub effects: SharedMap<String, EffectInfo>,
     #[serde(with = "shared::entries")]
     pub functions: SharedMap<FunctionId, FuncInfo>,
     #[serde(with = "shared::entries")]
@@ -484,6 +491,8 @@ impl DeclarationSymbols {
     // orders entries by encoded key even across independent hash seeds.
     pub(crate) fn scope_key(&self) -> impl serde::Serialize + '_ {
         (
+            self.interactions_enabled,
+            &self.effects,
             &self.functions,
             &self.classes,
             &self.modules,
@@ -495,9 +504,18 @@ impl DeclarationSymbols {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EffectInfo {
+    pub canonical: String,
+    pub public: bool,
+    pub declaration_span: Span,
+}
+
 impl Default for DeclarationSymbols {
     fn default() -> Self {
         Self {
+            interactions_enabled: false,
+            effects: Default::default(),
             functions: Default::default(),
             classes: Default::default(),
             modules: Default::default(),
@@ -654,7 +672,7 @@ impl SymbolTable {
                 self.type_key_into(element, key)?;
                 key.push(']');
             }
-            Type::Fn(params, ret) | Type::Closure(params, ret) => {
+            Type::Fn(params, ret, _) | Type::Closure(params, ret, _) => {
                 key.push('(');
                 for param in params {
                     self.type_key_into(param, key)?;
@@ -691,6 +709,9 @@ impl SymbolTable {
     pub(crate) fn symbol_value(&self, read: &SymbolRead) -> serde_json::Value {
         match read {
             SymbolRead::Dispatch(..) => unreachable!("dispatch is evaluated by BodyQueries"),
+            SymbolRead::Effect(name) => {
+                crate::compiler_db::syntax::semantic(&self.lookup_effect(name))
+            }
             SymbolRead::Function(name) => {
                 crate::compiler_db::syntax::semantic(&self.lookup_func(name))
             }
@@ -775,6 +796,8 @@ impl SymbolTable {
             bare_enum_names: Default::default(),
             method_owners: Default::default(),
             declarations: Rc::new(DeclarationSymbols {
+                interactions_enabled: self.interactions_enabled,
+                effects: self.effects.clone(),
                 modules: self
                     .modules
                     .iter()
@@ -822,6 +845,8 @@ impl SymbolTable {
         (
             &self.scopes,
             (
+                self.interactions_enabled,
+                &self.effects,
                 functions,
                 classes,
                 modules,
@@ -863,6 +888,18 @@ impl SymbolTable {
         self.scopes.get_mut(name)
     }
 
+    pub(crate) fn visible_locals(&self) -> impl Iterator<Item = (&str, usize, &VarInfo)> {
+        self.scopes.visible()
+    }
+
+    pub(crate) fn local_depth(&self, name: &str) -> Option<usize> {
+        self.scopes.owner(name)
+    }
+
+    pub(crate) fn local_at(&self, depth: usize, name: &str) -> Option<&VarInfo> {
+        self.scopes.get_at(depth, name)
+    }
+
     pub(crate) fn local_scope_depth(&self) -> usize {
         self.scopes.len()
     }
@@ -879,6 +916,21 @@ impl SymbolTable {
         {
             info.ty = ty.clone();
         }
+    }
+
+    pub fn define_effect(&mut self, name: String, info: EffectInfo) {
+        let read = SymbolRead::Effect(name.clone());
+        self.precheck_symbol_write(&read);
+        let mut fingerprints = Rc::clone(&self.precheck_values);
+        self.effects.insert(name, info);
+        Rc::make_mut(&mut fingerprints).get_mut().remove(&read);
+        self.precheck_values = fingerprints;
+    }
+    pub fn lookup_effect(&self, name: &str) -> Option<&EffectInfo> {
+        self.reads.record(|| SymbolRead::Effect(name.to_owned()));
+        let result = self.effects.get(name);
+        self.precheck_symbol_read(SymbolRead::Effect(name.to_owned()), result);
+        result
     }
 
     pub fn define_func(&mut self, name: String, info: FuncInfo) {
@@ -1179,7 +1231,8 @@ impl SymbolTable {
         use sha2::{Digest, Sha256};
         let cached = matches!(
             read,
-            SymbolRead::Function(_)
+            SymbolRead::Effect(_)
+                | SymbolRead::Function(_)
                 | SymbolRead::Class(_)
                 | SymbolRead::Enum(_)
                 | SymbolRead::Interface(_)
@@ -1233,6 +1286,9 @@ impl SymbolTable {
     }
     pub(crate) fn precheck_output(&self, read: &SymbolRead) -> serde_json::Value {
         match read {
+            SymbolRead::Effect(name) => {
+                crate::compiler_db::syntax::artifact(self.lookup_effect(name))
+            }
             SymbolRead::Function(name) => {
                 crate::compiler_db::syntax::artifact(self.lookup_func(name))
             }
@@ -1253,6 +1309,9 @@ impl SymbolTable {
         value: serde_json::Value,
     ) -> anyhow::Result<()> {
         match read {
+            SymbolRead::Effect(name) => {
+                self.define_effect(name, crate::compiler_db::syntax::decode_artifact(value)?)
+            }
             SymbolRead::Function(name) => {
                 self.define_func(name, crate::compiler_db::syntax::decode_artifact(value)?)
             }
@@ -1358,6 +1417,7 @@ mod tests {
     }
     fn function_info(ty: Type) -> FuncInfo {
         FuncInfo {
+            effect_contracts: Vec::new(),
             bounds: Vec::new(),
             pure: false,
             native: None,

@@ -1445,6 +1445,7 @@ impl TypeChecker {
                 arg_ty
             }
         };
+        let elem = self.interaction_storage_type(elem, true, span);
         constructor.result_type(vec![elem])
     }
 
@@ -2306,6 +2307,15 @@ impl TypeChecker {
                     .lookup_id(field);
                 self.analysis_calls.insert(id, Some(target));
             }
+            let target = self
+                .symbols
+                .lookup_module(class_name)
+                .expect("resolved module function")
+                .functions
+                .scope()
+                .lookup_id(field);
+            let bound = interaction_bounds::clause(&info.effect_contracts)
+                .or_else(|| self.inferred_interaction(target, span));
             let result = info.return_type;
             let arity = info.params.len();
             let params = info
@@ -2313,7 +2323,7 @@ impl TypeChecker {
                 .iter()
                 .map(|param| param.ty.clone().with_parameter_mode(&param.mode))
                 .collect();
-            let ty = Type::Fn(params, Box::new(result));
+            let ty = Type::Fn(params, Box::new(result), bound);
             self.record_function_value(
                 Some(
                     self.symbols

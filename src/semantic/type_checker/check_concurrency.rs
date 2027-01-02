@@ -45,8 +45,10 @@ impl TypeChecker {
             }
             readiness.push(ty);
         }
+        self.flow_fork();
         for (index, case) in s.cases.iter().enumerate() {
             if index > 0 {
+                self.flow_arm();
                 self.local.array_access.arm();
             }
             if index + 1 < s.cases.len() {
@@ -178,7 +180,9 @@ impl TypeChecker {
             }
             self.check_block(&case.body);
             self.symbols.pop_scope();
+            self.flow_drop_locals();
         }
+        self.flow_join_branch(false);
         for _ in 1..s.cases.len() {
             self.local.array_access.join();
         }
@@ -259,8 +263,8 @@ impl TypeChecker {
                 let mut f_ty =
                     self.check_fn_arg_with_param_context(&call.args[0].expr, params, false);
                 match f_ty {
-                    Type::Fn(ref parameters, ref mut ret)
-                    | Type::Closure(ref parameters, ref mut ret)
+                    Type::Fn(ref parameters, ref mut ret, _)
+                    | Type::Closure(ref parameters, ref mut ret, _)
                         if parameters.len() == params.len() =>
                     {
                         if !no_input {

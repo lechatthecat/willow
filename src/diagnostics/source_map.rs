@@ -220,6 +220,7 @@ impl DebugSourceMap {
         let mut functions = Vec::new();
         for item in &program.items {
             match item {
+                Item::Effect(_) => {}
                 Item::Function(function) => {
                     functions.push(DebugFunction::from_function(
                         function,
@@ -398,6 +399,7 @@ fn build_reference_signature_map(program: &Program) -> ReferenceSignatureMap {
 
     for item in &program.items {
         match item {
+            Item::Effect(_) => {}
             Item::Function(function) => {
                 signatures.insert(function.name.clone(), param_signatures(&function.params));
             }
@@ -672,7 +674,7 @@ pub(crate) fn type_name(ty: &Type) -> String {
             let args = args.iter().map(type_name).collect::<Vec<_>>().join(",");
             format!("{name}<{args}>")
         }
-        Type::Fn(params, ret) | Type::Closure(params, ret) => {
+        Type::Fn(params, ret, _) | Type::Closure(params, ret, _) => {
             let param_str = params.iter().map(type_name).collect::<Vec<_>>().join(",");
             format!("fn({}) -> {}", param_str, type_name(ret))
         }

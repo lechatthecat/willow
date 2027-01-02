@@ -252,7 +252,7 @@ impl TypeNames {
                     work.push(Work::Text(">"));
                     list(&mut work, args);
                 }
-                Type::Fn(args, result) | Type::Closure(args, result) => {
+                Type::Fn(args, result, _) | Type::Closure(args, result, _) => {
                     out.push_str("fn(");
                     work.extend([Work::Type(result), Work::Text(") -> ")]);
                     list(&mut work, args);
@@ -371,9 +371,9 @@ mod tests {
                 Type::Generic("$Tuple2".into(), vec![Type::I64, Type::Void]),
                 "(i64, void)",
             ),
-            (Type::Fn(vec![], Box::new(Type::Void)), "fn() -> void"),
+            (Type::Fn(vec![], Box::new(Type::Void), None), "fn() -> void"),
             (
-                Type::Closure(vec![Type::Void], Box::new(Type::Void)),
+                Type::Closure(vec![Type::Void], Box::new(Type::Void), None),
                 "fn(void) -> void",
             ),
         ];
@@ -552,6 +552,7 @@ mod tests {
             let ty = Type::Fn(
                 params.iter().cloned().map(Type::Named).collect(),
                 Box::new(Type::I64),
+                None,
             );
             let symbol = symbols::Symbol {
                 origin: Default::default(),
@@ -620,11 +621,11 @@ mod tests {
                 "Box<(i64, bool)>",
             ),
             (
-                Type::Fn(vec![pair.clone()], Box::new(pair.clone())),
+                Type::Fn(vec![pair.clone()], Box::new(pair.clone()), None),
                 "fn((i64, bool)) -> (i64, bool)",
             ),
             (
-                Type::Closure(vec![pair.clone()], Box::new(pair)),
+                Type::Closure(vec![pair.clone()], Box::new(pair), None),
                 "fn((i64, bool)) -> (i64, bool)",
             ),
             (

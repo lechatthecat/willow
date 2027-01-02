@@ -1404,6 +1404,7 @@ impl BodyQueries {
         let mut items = Vec::with_capacity(program.items.len());
         for item in &program.items {
             items.push(match item {
+                Item::Effect(e) => Item::Effect(e.clone()),
                 Item::Function(function) => {
                     let body =
                         self.normalized_body(function.body.id, &imports, &walk_only, || {
@@ -1480,6 +1481,7 @@ impl BodyQueries {
             });
         }
         Ok(Program {
+            interaction_syntax: program.interaction_syntax,
             instantiation_types: program.instantiation_types.clone(),
             type_uses: program.type_uses.clone(),
             module: program.module.clone(),
@@ -1658,6 +1660,7 @@ mod tests {
         let mut roots = Vec::new();
         for item in &program.items {
             match item {
+                Item::Effect(_) => {}
                 Item::Function(function) => roots.push(AstEvent::Block(&function.body)),
                 Item::Class(class) => {
                     roots.extend(

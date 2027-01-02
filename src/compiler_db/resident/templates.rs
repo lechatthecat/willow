@@ -49,6 +49,9 @@ pub(crate) struct Templates {
     pub(super) methods: HashMap<FunctionId, std::collections::BTreeMap<FunctionId, ClassDecl>>,
     pub(super) local_classes: HashMap<String, Rc<ClassDecl>>,
     classes: HashMap<String, Binding<ClassDecl>>,
+    // Lowering removes generic declarations from the concrete environment.
+    // Source rechecking still needs their qualified constructor/field types.
+    class_infos: HashMap<String, Rc<crate::semantic::symbols::ClassInfo>>,
     pub(super) storage: Option<Rc<StorageTemplate>>,
     functions: HashMap<String, Binding<FunctionDecl>>,
     instances: HashMap<String, HashMap<String, Type>>,
@@ -104,7 +107,15 @@ impl Templates {
             ..Self::default()
         };
         let mut registry = checker.generics.registry.borrow_mut();
+        let mut class_infos = HashMap::new();
         for (name, template) in checker.generics.classes.raw() {
+            if let Some(info) = checker.symbols.lookup_class(name) {
+                let info = class_infos
+                    .entry(info.name.clone())
+                    .or_insert_with(|| Rc::new(info.clone()))
+                    .clone();
+                scope.class_infos.insert(name.clone(), info);
+            }
             let key = (template.span.file_id, template.name.clone());
             let signature = registry
                 .retained_classes
@@ -376,6 +387,18 @@ impl Templates {
             if let Some((class, origin)) = self.classes.get(name) {
                 classes += 1;
                 checker.generics.bind_class(name, class, origin.as_ref());
+                if let Some(info) = self.class_infos.get(name) {
+                    if checker.symbols.lookup_class(&info.name).is_none() {
+                        checker
+                            .symbols
+                            .define_class(info.name.clone(), info.as_ref().clone());
+                    }
+                    if name != &info.name && checker.symbols.lookup_class(name).is_none() {
+                        checker
+                            .symbols
+                            .define_class(name.clone(), info.as_ref().clone());
+                    }
+                }
             }
         }
         if !names.is_empty() {

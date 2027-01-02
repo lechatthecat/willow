@@ -58,6 +58,7 @@ pub(super) fn capture(
         .as_ref()
         .context("source artifacts")?;
     let mut program = Program {
+        interaction_syntax: false,
         items: Vec::new(),
         imports: Vec::new(),
         type_uses: Vec::new(),

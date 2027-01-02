@@ -73,7 +73,7 @@ impl<'r> Builder<'r> {
         if !matches!(resolved.id, B::Option | B::Result) {
             return None;
         }
-        let (Type::Fn(params, result) | Type::Closure(params, result)) = &callback.ty else {
+        let (Type::Fn(params, result, _) | Type::Closure(params, result, _)) = &callback.ty else {
             return None;
         };
         let params = params.clone();

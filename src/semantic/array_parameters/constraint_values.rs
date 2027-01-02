@@ -116,6 +116,7 @@ impl Shape {
                 return Type::Closure(
                     inputs.iter().map(|s| s.signature(name)).collect(),
                     Box::new(result.signature(name)),
+                    None,
                 );
             }
             return Type::Generic(
@@ -919,7 +920,11 @@ impl Calls<'_> {
                         let mut cache = self.signatures.builtin_values.borrow_mut();
                         let value = cache.entry(f).or_insert_with(|| {
                             let params = f.fixed_parameters().expect("addressable builtin");
-                            Value::known(Type::Fn(params.to_vec(), Box::new(f.result())), 0, names)
+                            Value::known(
+                                Type::Fn(params.to_vec(), Box::new(f.result()), None),
+                                0,
+                                names,
+                            )
                         });
                         values.insert(expr.id(), value.clone());
                         return;

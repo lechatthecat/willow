@@ -155,8 +155,8 @@ pub(super) fn assignable_repr(target: &Type, value: &Type) -> bool {
             Type::String
             | Type::FixedArray(_, _)
             | Type::Array(_)
-            | Type::Fn(_, _)
-            | Type::Closure(_, _) => true,
+            | Type::Fn(_, _, _)
+            | Type::Closure(_, _, _) => true,
             Type::I8
             | Type::I16
             | Type::I32
@@ -699,7 +699,7 @@ impl LirTypeCtx<'_> {
             // exactly this type: every type in the signature must be one it can
             // pass and receive. The closure's hidden environment parameter adds
             // nothing to vet — it is the object itself.
-            Type::Fn(params, ret) | Type::Closure(params, ret) => {
+            Type::Fn(params, ret, _) | Type::Closure(params, ret, _) => {
                 params.iter().all(|p| {
                     !matches!(p, Type::Void)
                         && self.supported_type_inner(p.parameter_value_type(), open)
@@ -929,8 +929,8 @@ impl LirTypeCtx<'_> {
     pub(super) fn same_callable(&self, known: &Type, ty: &Type) -> bool {
         match (known, ty) {
             (
-                Type::Fn(a, a_out) | Type::Closure(a, a_out),
-                Type::Fn(b, b_out) | Type::Closure(b, b_out),
+                Type::Fn(a, a_out, _) | Type::Closure(a, a_out, _),
+                Type::Fn(b, b_out, _) | Type::Closure(b, b_out, _),
             ) => {
                 a.len() == b.len()
                     && a.iter().zip(b).all(|(a, b)| self.same_repr(a, b))
@@ -1002,8 +1002,8 @@ impl LirTypeCtx<'_> {
             // A signature can name one class under two spellings, like any
             // other position.
             (
-                Type::Fn(pa, ra) | Type::Closure(pa, ra),
-                Type::Fn(pb, rb) | Type::Closure(pb, rb),
+                Type::Fn(pa, ra, _) | Type::Closure(pa, ra, _),
+                Type::Fn(pb, rb, _) | Type::Closure(pb, rb, _),
             ) => {
                 pa.len() == pb.len()
                     && pa
@@ -1183,7 +1183,7 @@ impl LirTypeCtx<'_> {
         if !(self.known_fn_id)(mangled) {
             return None;
         }
-        let ty @ (Type::Fn(params, _) | Type::Closure(params, _)) =
+        let ty @ (Type::Fn(params, _, _) | Type::Closure(params, _, _)) =
             self.fn_types.get_id(mangled)?
         else {
             return None;
@@ -1220,7 +1220,7 @@ impl LirTypeCtx<'_> {
             return false;
         }
         let modes = self.func_param_modes.get(mangled);
-        let Some(Type::Fn(params, _)) = self.fn_types.get(mangled) else {
+        let Some(Type::Fn(params, _, _)) = self.fn_types.get(mangled) else {
             // No recorded signature (a runtime symbol, or a shape the front end
             // did not register): only argument types whose representation the
             // walker cannot get wrong may reach it.

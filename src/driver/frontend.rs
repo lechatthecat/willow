@@ -216,6 +216,17 @@ pub(crate) fn run_frontend_attempt(
         &inputs.check_modules,
     );
     let mut graph = resolution.graph;
+    // Interaction promises can appear in a consumer whose providers contain
+    // no interaction syntax. Enable the shared summary domain across this
+    // compilation graph so opaque foreign boundaries remain unknown there.
+    // Legacy graphs never allocate or propagate the sparse domain.
+    if program.interaction_syntax || graph.files.iter().any(|m| m.program.interaction_syntax) {
+        program.interaction_syntax = true;
+        for module in &mut graph.files {
+            module.program.interaction_syntax = true;
+        }
+    }
+
     let diagnostic_modules = DiagnosticModuleIndex::new(&graph);
     emit_frontend_diagnostics(
         &resolution.diagnostics,
@@ -797,6 +808,7 @@ fn expand_templates(
         let mut budget = crate::semantic::type_checker::generics::InstanceBudget::default();
         while let Some(item) = pending.pop_front() {
             let (file, name, kind) = match &item.item {
+                parser::ast::Item::Effect(_) => unreachable!("markers are never generic instances"),
                 parser::ast::Item::Function(f) => (f.span.file_id, f.name.clone(), 0u8),
                 parser::ast::Item::Class(c) => (
                     c.span.file_id,
@@ -2029,6 +2041,7 @@ mod diagnostic_emission_tests {
                     path: format!("m{i}.wi").into(),
                     source: "é".into(),
                     program: parser::ast::Program {
+                        interaction_syntax: false,
                         instantiation_types: Vec::new(),
                         type_uses: Vec::new(),
                         module: None,
@@ -2109,6 +2122,7 @@ mod diagnostic_emission_tests {
             path: "helper.wi".into(),
             source: "é".into(),
             program: parser::ast::Program {
+                interaction_syntax: false,
                 instantiation_types: Vec::new(),
                 type_uses: Vec::new(),
                 module: None,

@@ -335,6 +335,7 @@ impl Correspondence {
         self.metadata(&old.imports, &new.imports);
         self.metadata(&old.type_uses, &new.type_uses);
         let name = |item: &Item| match item {
+            Item::Effect(e) => format!("effect:{}", e.name),
             Item::Function(f) => format!("function:{}", f.name),
             Item::Class(c) => format!("class:{}", c.name),
             Item::Enum(e) => format!("enum:{}", e.name),
@@ -409,6 +410,12 @@ impl Correspondence {
                             }
                         },
                     );
+                }
+                (Item::Effect(a), Item::Effect(b)) => {
+                    self.spans.insert(a.span, b.span);
+                    if semantic(a) == semantic(b) {
+                        self.metadata(a, b);
+                    }
                 }
                 (Item::Enum(a), Item::Enum(b)) => {
                     self.spans.insert(a.span, b.span);

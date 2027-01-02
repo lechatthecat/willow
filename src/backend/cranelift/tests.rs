@@ -253,8 +253,8 @@ fn closure_type_canonicalization_perspectives() {
     codegen.bind_canonical_type_alias("Record", "origin::Record");
 
     let named = |name: &str| Type::Named(name.into());
-    let closure = |params, ret| Type::Closure(params, Box::new(ret));
-    let function = |params, ret| Type::Fn(params, Box::new(ret));
+    let closure = |params, ret| Type::Closure(params, Box::new(ret), None);
+    let function = |params, ret| Type::Fn(params, Box::new(ret), None);
     let array = |ty| Type::Array(Box::new(ty));
     let generic = |ty| Type::Generic("Container".into(), vec![ty]);
     let alias = named("Alias");

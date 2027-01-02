@@ -91,6 +91,7 @@ struct Body<'a> {
 fn each_body(items: &[Item], mut visit: impl FnMut(Body<'_>)) {
     for item in items {
         match item {
+            Item::Effect(_) => {}
             Item::Function(f) => visit(Body {
                 key: f.span,
                 id: FunctionId::free(&f.name),
@@ -284,6 +285,7 @@ impl Table {
                 keep
             };
             items.retain_mut(|item| match item {
+                Item::Effect(_) => true,
                 Item::Function(f) => keep(FunctionId::free(&f.name), f.span, f.body.id),
                 Item::Class(c) => {
                     let class = crate::semantic::ids::TypeId::local(&c.name);
@@ -888,6 +890,7 @@ impl Index {
         let recorded = artifacts.take_array_methods();
         let source = artifacts.source_arrays.take();
         let declarations = |program: &mut Program| Program {
+            interaction_syntax: false,
             items: std::mem::take(&mut program.items),
             imports: std::mem::take(&mut program.imports),
             module: program.module.clone(),

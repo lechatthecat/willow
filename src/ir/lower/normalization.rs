@@ -62,7 +62,7 @@ enum Step<'a> {
     Array,
     FixedArray(u64),
     Reference(bool),
-    Callable(bool),
+    Callable(bool, Option<&'a crate::parser::ast::EffectClause>),
     Child(usize, usize),
 }
 
@@ -74,8 +74,8 @@ impl<'a> Step<'a> {
             Type::Array(_) => Self::Array,
             Type::FixedArray(_, n) => Self::FixedArray(*n),
             Type::Reference(_, mutable) => Self::Reference(*mutable),
-            Type::Fn(..) => Self::Callable(true),
-            Type::Closure(..) => Self::Callable(false),
+            Type::Fn(_, _, bound) => Self::Callable(true, bound.as_deref()),
+            Type::Closure(_, _, bound) => Self::Callable(false, bound.as_deref()),
             _ => Self::Atom(discriminant(ty)),
         }
     }
@@ -188,7 +188,11 @@ enum Output<'a> {
     Array,
     Reference(bool),
     Generic(&'a str, usize),
-    Callable { shared: bool, arity: usize },
+    Callable {
+        shared: bool,
+        arity: usize,
+        bound: Option<&'a crate::parser::ast::EffectClause>,
+    },
 }
 
 impl<'a> Output<'a> {
@@ -226,9 +230,10 @@ impl<'a> Output<'a> {
                     .unwrap_or(name),
                 args.len(),
             ),
-            Type::Fn(params, _) | Type::Closure(params, _) => Self::Callable {
+            Type::Fn(params, _, _) | Type::Closure(params, _, _) => Self::Callable {
                 shared: matches!(ty, Type::Fn(..)),
                 arity: params.len(),
+                bound: ty.effect_bound().map(|bound| &**bound),
             },
             _ => Self::Copy(ty),
         }
@@ -241,22 +246,20 @@ impl<'a> Output<'a> {
             Self::Array => Step::Array,
             Self::Reference(mutable) => Step::Reference(*mutable),
             Self::Generic(name, _) => Step::Generic(name),
-            Self::Callable { shared, .. } => Step::Callable(*shared),
+            Self::Callable { shared, bound, .. } => Step::Callable(*shared, *bound),
         }
     }
 
     fn build(self, values: &mut Vec<Type>, receiver: Option<&Type>) -> Type {
         match self {
             // Whole-type rewrites can introduce Self anywhere in their output.
-            Self::Copy(ty) => match receiver {
-                Some(receiver) => {
-                    ty.substitute_names(|name| (is_self_type_name(name)).then(|| receiver.clone()))
-                }
-                None => ty.clone(),
-            },
+            Self::Copy(ty) => ty.executable_type_with(
+                |name| crate::semantic::ids::executable_name(name),
+                |name| receiver.filter(|_| is_self_type_name(name)).cloned(),
+            ),
             Self::Named(name) => match receiver {
                 Some(receiver) if is_self_type_name(&name) => receiver.clone(),
-                _ => Type::Named(name.into_owned()),
+                _ => Type::Named(crate::semantic::ids::executable_name(&name)),
             },
             Self::Array => Type::Array(Box::new(values.pop().expect("element"))),
             Self::Reference(mutable) => {
@@ -265,13 +268,13 @@ impl<'a> Output<'a> {
             Self::Generic(name, arity) => {
                 Type::Generic(name.into(), values.split_off(values.len() - arity))
             }
-            Self::Callable { shared, arity } => {
+            Self::Callable { shared, arity, .. } => {
                 let ret = Box::new(values.pop().expect("return type"));
                 let params = values.split_off(values.len() - arity);
                 if shared {
-                    Type::Fn(params, ret)
+                    Type::Fn(params, ret, None)
                 } else {
-                    Type::Closure(params, ret)
+                    Type::Closure(params, ret, None)
                 }
             }
         }

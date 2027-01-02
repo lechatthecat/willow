@@ -696,6 +696,7 @@ pub(crate) fn for_each_body<'a>(
 ) {
     for item in &program.items {
         match item {
+            Item::Effect(_) => {}
             Item::Function(function) => f(
                 BodyRef::Block(&function.body),
                 StoreContext {
@@ -1449,11 +1450,11 @@ enum FieldNode {
 fn set_top_kind(ty: &Type, shareable: bool) -> Type {
     let ty = ty.with_parsed_callable_kinds();
     match &ty {
-        Type::Fn(params, ret) | Type::Closure(params, ret) if shareable => {
-            Type::Fn(params.clone(), ret.clone())
+        Type::Fn(params, ret, bound) | Type::Closure(params, ret, bound) if shareable => {
+            Type::Fn(params.clone(), ret.clone(), bound.clone())
         }
-        Type::Fn(params, ret) | Type::Closure(params, ret) => {
-            Type::Closure(params.clone(), ret.clone())
+        Type::Fn(params, ret, bound) | Type::Closure(params, ret, bound) => {
+            Type::Closure(params.clone(), ret.clone(), bound.clone())
         }
         _ => ty,
     }

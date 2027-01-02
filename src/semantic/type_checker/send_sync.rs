@@ -585,7 +585,7 @@ impl TypeChecker {
         }
         // A signature describes calls, not stored captures. Do not clone or walk
         // arbitrarily large parameter/return types for a proven shareable value.
-        if matches!(ty, Type::Fn(_, _)) {
+        if matches!(ty, Type::Fn(_, _, _)) {
             // Even a shareable callable needs its target at invocation.
             // Preserve the path through Option and frozen collections for
             // storage analysis without changing either marker contract.
@@ -642,8 +642,8 @@ impl TypeChecker {
             | Type::String
             | Type::Void
             | Type::Never
-            | Type::Fn(_, _) => true,
-            Type::Closure(_, _) | Type::Reference(_, _) => false,
+            | Type::Fn(_, _, _) => true,
+            Type::Closure(_, _, _) | Type::Reference(_, _) => false,
 
             Type::Generic(name, args) => match Builtin::from_name(name) {
                 // Every operation on these handles is available through a
@@ -750,7 +750,7 @@ impl TypeChecker {
                         "interface values need a declared `extends Sync` contract if every implementation satisfies it"
                     })
                 }
-                Type::Closure(_, _) => Some(
+                Type::Closure(_, _, _) => Some(
                     "this function value may capture task-local state; a value written `fn(...)` is shareable when passed to a spawned task, and a field, constructor parameter or enum payload of type `fn(...)` is shareable when every value the program stores into it is shareable (a named function, a joined task result, or a lambda capturing only immutable Send + Sync bindings), or when its class promises Send/Sync",
                 ),
                 _ => None,
@@ -1856,10 +1856,11 @@ mod tests {
     fn fn_values_are_send_sync_without_walking_signatures() {
         let c = checker("fn main() {}");
         for size in [1, 16, 256] {
-            let signature = vec![Type::Closure(vec![], Box::new(Type::Void)); size];
+            let signature = vec![Type::Closure(vec![], Box::new(Type::Void), None); size];
             let f = Type::Fn(
                 signature.clone(),
                 Box::new(Type::Array(Box::new(Type::I64))),
+                None,
             );
             assert!(c.is_send(&f) && c.is_sync(&f));
             for marker in [Marker::Send, Marker::Sync] {
@@ -1872,7 +1873,7 @@ mod tests {
                 ));
                 assert_eq!(REASON_VISITS.with(|n| n.get()), 1);
             }
-            let closure = Type::Closure(signature, Box::new(Type::I64));
+            let closure = Type::Closure(signature, Box::new(Type::I64), None);
             assert!(!c.is_send(&closure) && !c.is_sync(&closure));
         }
     }

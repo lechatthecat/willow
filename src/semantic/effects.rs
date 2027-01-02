@@ -31,7 +31,9 @@
 //! per-edge (a spawn drops suspension in one direction). The local component
 //! solver preserves those masks instead of assigning one union to every member.
 
+mod interactions;
 mod maps;
+pub(crate) use interactions::InteractionAtom;
 pub(crate) use maps::{Map as FactMap, Set as FactSet};
 use maps::{Map as OrdMap, Set as OrdSet};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -61,6 +63,11 @@ thread_local! {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectSummary<W> {
     effects: RuntimeEffects,
+    #[expect(
+        clippy::box_collection,
+        reason = "Keep the absent sparse domain to one word in every legacy summary"
+    )]
+    interactions: Option<Box<BTreeMap<InteractionAtom, Option<W>>>>,
     /// Keyed by effect bit index, never by the bit mask, so one entry is one
     /// effect. Only bits present in `effects` appear.
     witnesses: BTreeMap<u32, W>,
@@ -73,13 +80,35 @@ pub struct EffectSummary<W> {
 
 impl<W: serde::Serialize> serde::Serialize for EffectSummary<W> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serde::Serialize::serialize(&(self.effects.bits(), &self.witnesses), serializer)
+        if let Some(atoms) = &self.interactions {
+            serde::Serialize::serialize(
+                &(
+                    self.effects.bits(),
+                    &self.witnesses,
+                    atoms.iter().collect::<Vec<_>>(),
+                ),
+                serializer,
+            )
+        } else {
+            serde::Serialize::serialize(&(self.effects.bits(), &self.witnesses), serializer)
+        }
     }
 }
 impl<'de, W: serde::Deserialize<'de>> serde::Deserialize<'de> for EffectSummary<W> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (bits, witnesses): (u16, BTreeMap<u32, W>) =
-            serde::Deserialize::deserialize(deserializer)?;
+        type Extended<W> = (u16, BTreeMap<u32, W>, Vec<(InteractionAtom, Option<W>)>);
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Wire<W> {
+            Extended(Extended<W>),
+            Legacy((u16, BTreeMap<u32, W>)),
+        }
+        let (bits, witnesses, interactions) = match Wire::deserialize(deserializer)? {
+            Wire::Legacy((bits, witnesses)) => (bits, witnesses, None),
+            Wire::Extended((bits, witnesses, atoms)) => {
+                (bits, witnesses, Some(Box::new(atoms.into_iter().collect())))
+            }
+        };
         let effects = stored_effect_bits(bits).map_err(serde::de::Error::custom)?;
         if !witnesses
             .keys()
@@ -89,6 +118,7 @@ impl<'de, W: serde::Deserialize<'de>> serde::Deserialize<'de> for EffectSummary<
         }
         Ok(Self {
             effects,
+            interactions,
             witnesses,
             bounded: RuntimeEffects::NONE,
         })
@@ -127,6 +157,7 @@ impl<W> Default for EffectSummary<W> {
     fn default() -> Self {
         Self {
             effects: RuntimeEffects::NONE,
+            interactions: None,
             witnesses: BTreeMap::new(),
             bounded: RuntimeEffects::NONE,
         }
@@ -139,6 +170,48 @@ impl<W: Clone + Ord> EffectSummary<W> {
         let mut summary = Self::default();
         summary.add(effects, witness.as_ref());
         summary
+    }
+
+    pub(crate) fn interaction_atoms(&self) -> impl Iterator<Item = (&InteractionAtom, &Option<W>)> {
+        self.interactions.iter().flat_map(|atoms| atoms.iter())
+    }
+
+    pub(crate) fn interaction_witness(&self, atom: &InteractionAtom) -> Option<&W> {
+        self.interactions.as_ref()?.get(atom)?.as_ref()
+    }
+
+    pub(crate) fn add_interaction(&mut self, atom: InteractionAtom, witness: Option<&W>) -> bool {
+        use std::collections::btree_map::Entry;
+        let atoms = self.interactions.get_or_insert_with(Default::default);
+        match atoms.entry(atom) {
+            Entry::Vacant(entry) => {
+                entry.insert(witness.cloned());
+                true
+            }
+            Entry::Occupied(mut entry) => {
+                if let Some(witness) = witness
+                    && entry.get().as_ref().is_none_or(|old| witness < old)
+                {
+                    entry.insert(Some(witness.clone()));
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub(crate) fn replace_interactions(&mut self, public: &Self) {
+        let domain = RuntimeEffects::MAY_IO.union(RuntimeEffects::IO_CATEGORIES);
+        self.effects = self.effects.difference(domain);
+        self.witnesses
+            .retain(|&bit, _| !domain.intersects(effect_bit(bit)));
+        self.interactions = None;
+        self.join(public, domain);
+    }
+
+    fn has_witnesses(&self) -> bool {
+        !self.witnesses.is_empty() || self.interaction_atoms().any(|(_, w)| w.is_some())
     }
 
     pub fn effects(&self) -> RuntimeEffects {
@@ -167,7 +240,7 @@ impl<W: Clone + Ord> EffectSummary<W> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.effects.is_empty()
+        self.effects.is_empty() && self.interactions.is_none()
     }
 
     /// The witness for the lowest-numbered effect this summary has in common
@@ -209,12 +282,18 @@ impl<W: Clone + Ord> EffectSummary<W> {
     }
 
     /// Union in a callee's summary through an edge that transmits `mask`.
-    fn join(&mut self, other: &Self, mask: RuntimeEffects) -> bool {
+    pub(crate) fn join(&mut self, other: &Self, mask: RuntimeEffects) -> bool {
         let effects = other.effects.intersection(mask);
-        if effects.is_empty() {
-            return false;
+        let mut changed = false;
+        if mask.intersects(RuntimeEffects::MAY_IO.union(RuntimeEffects::IO_CATEGORIES)) {
+            for (atom, witness) in other.interaction_atoms() {
+                changed |= self.add_interaction(atom.clone(), witness.as_ref());
+            }
         }
-        let mut changed = !self.effects.contains(effects);
+        if effects.is_empty() {
+            return changed;
+        }
+        changed |= !self.effects.contains(effects);
         self.effects = self.effects.union(effects);
         for (bit, witness) in &other.witnesses {
             if !effects.contains(effect_bit(*bit)) {
@@ -264,6 +343,8 @@ pub(crate) fn witnessed_effects() -> impl Iterator<Item = RuntimeEffects> {
 /// only the knobs the consumer can actually prove.
 #[derive(Debug, Clone)]
 pub struct EffectProblem<W> {
+    interactions_enabled: bool,
+    published: BTreeMap<FunctionId, EffectSummary<W>>,
     bodies: BTreeSet<FunctionId>,
     seeds: BTreeMap<FunctionId, EffectSummary<W>>,
     transmit: BTreeMap<FunctionId, RuntimeEffects>,
@@ -283,6 +364,8 @@ impl<W: Clone + Ord> EffectProblem<W> {
     /// A problem whose every unknown is worth every effect.
     pub fn new() -> Self {
         Self {
+            interactions_enabled: false,
+            published: BTreeMap::new(),
             bodies: BTreeSet::new(),
             seeds: BTreeMap::new(),
             transmit: BTreeMap::new(),
@@ -296,6 +379,31 @@ impl<W: Clone + Ord> EffectProblem<W> {
     /// Declare that `id` is a body this consumer walked. A declared body with
     /// no node in the call graph was not actually walked, and picks up
     /// [`EffectProblem::missing_body`].
+    pub(crate) fn publish(mut self, id: FunctionId, summary: EffectSummary<W>) -> Self {
+        self.interactions_enabled = true;
+        self.published.insert(id, summary);
+        self
+    }
+
+    pub(crate) fn with_interactions(mut self) -> Self {
+        self.interactions_enabled = true;
+        self
+    }
+
+    pub(crate) fn seed_interaction(
+        mut self,
+        id: FunctionId,
+        atom: InteractionAtom,
+        witness: Option<W>,
+    ) -> Self {
+        self.interactions_enabled = true;
+        self.seeds
+            .entry(id)
+            .or_default()
+            .add_interaction(atom, witness.as_ref());
+        self
+    }
+
     pub fn body(mut self, id: FunctionId) -> Self {
         self.bodies.insert(id);
         self
@@ -375,7 +483,15 @@ impl<W: Clone + Ord> EffectProblem<W> {
     ) -> EffectFacts<W> {
         let nodes: Vec<_> = equations.keys().copied().collect();
         let index: HashMap<_, _> = nodes.iter().enumerate().map(|(i, id)| (*id, i)).collect();
-        let mut summaries: Vec<_> = equations.values().map(|e| e.seed.clone()).collect();
+        let mut roots = BTreeMap::new();
+        let mut summaries: Vec<_> = equations
+            .values()
+            .enumerate()
+            .map(|(i, e)| {
+                interactions::index_roots(&mut roots, i, &e.seed);
+                e.seed.clone()
+            })
+            .collect();
         let mut callers = vec![Vec::new(); nodes.len()];
         for (i, equation) in equations.values().enumerate() {
             for (target, mask) in &equation.edges {
@@ -391,53 +507,10 @@ impl<W: Clone + Ord> EffectProblem<W> {
                 }
             }
         }
-        for (bit_index, bit) in propagated_bits() {
-            let mut roots: Vec<_> = summaries
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| s.witness(bit).map(|w| (w.clone(), i)))
-                .collect();
-            roots.sort();
-            let mut work: Vec<_> = summaries
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| s.intersects(bit).then_some(i))
-                .collect();
-            let mut seen = vec![false; nodes.len()];
-            for &i in &work {
-                seen[i] = true;
-            }
-            while let Some(callee) = work.pop() {
-                for &(caller, mask) in &callers[callee] {
-                    #[cfg(test)]
-                    REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
-                    if mask.intersects(bit) && !seen[caller] {
-                        seen[caller] = true;
-                        summaries[caller].add(bit, None);
-                        work.push(caller);
-                    }
-                }
-            }
-            seen.fill(false);
-            for (witness, root) in roots {
-                if seen[root] {
-                    continue;
-                }
-                seen[root] = true;
-                work.push(root);
-                while let Some(callee) = work.pop() {
-                    summaries[callee].record_witness(bit_index, &witness);
-                    for &(caller, mask) in &callers[callee] {
-                        #[cfg(test)]
-                        REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
-                        if mask.intersects(bit) && !seen[caller] {
-                            seen[caller] = true;
-                            work.push(caller);
-                        }
-                    }
-                }
-            }
-        }
+        interactions::propagate(&mut summaries, &callers, roots, &mut 0, false, || {
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .expect("infallible reachability");
         EffectFacts {
             summaries: nodes
                 .into_iter()
@@ -459,23 +532,47 @@ impl<W: Clone + Ord> EffectProblem<W> {
                 let mut edges = Vec::new();
                 if let Some(sites) = graph.get(&id) {
                     if sites.has_unknown {
-                        seed.add(self.unknown_callee, None);
+                        let mask = sites.unknown_mask();
+                        seed.add(self.unknown_callee.intersection(mask), None);
+                        if self.interactions_enabled
+                            && mask.intersects(
+                                RuntimeEffects::MAY_IO.union(RuntimeEffects::IO_CATEGORIES),
+                            )
+                        {
+                            seed.add_interaction(InteractionAtom::Unknown, None);
+                        }
                     }
                     for target in &sites.targets {
-                        let mask = self
+                        let mut mask = self
                             .transmit
                             .get(target)
                             .copied()
                             .unwrap_or(self.default_transmit)
                             .intersection(sites.transmission_mask(target));
+                        if let Some(public) = self.published.get(target) {
+                            seed.join(public, mask);
+                            mask = mask.difference(
+                                RuntimeEffects::MAY_IO.union(RuntimeEffects::IO_CATEGORIES),
+                            );
+                        }
                         if known.contains(target) {
                             edges.push((*target, mask));
                         } else {
                             seed.add(self.external_callee.intersection(mask), None);
+                            if self.interactions_enabled
+                                && mask.intersects(
+                                    RuntimeEffects::MAY_IO.union(RuntimeEffects::IO_CATEGORIES),
+                                )
+                            {
+                                seed.add_interaction(InteractionAtom::Unknown, None);
+                            }
                         }
                     }
                 } else if self.bodies.contains(&id) {
                     seed.add(self.missing_body, None);
+                    if self.interactions_enabled {
+                        seed.add_interaction(InteractionAtom::Unknown, None);
+                    }
                 }
                 (id, EffectEquation { seed, edges })
             })
@@ -760,7 +857,7 @@ impl<W: Clone + Ord> EffectSolution<W> {
         };
         self.equations.insert(id, Arc::clone(eq));
         self.facts.summaries.insert(id, Arc::new(eq.seed.clone()));
-        if !eq.seed.witnesses.is_empty() {
+        if eq.seed.has_witnesses() {
             self.witness_equations.insert(id);
             self.witness_facts.insert(id);
         }
@@ -1035,7 +1132,7 @@ impl<W: Clone + Ord> EffectSolution<W> {
                 && self.equations.contains_key(&id)
             {
                 self.facts.summaries.insert(id, Arc::new(next.seed.clone()));
-                if next.seed.witnesses.is_empty() {
+                if !next.seed.has_witnesses() {
                     self.witness_facts.remove(&id);
                 } else {
                     self.witness_facts.insert(id);
@@ -1083,7 +1180,7 @@ impl<W: Clone + Ord> EffectSolution<W> {
                 }
             }
             if let Some(equation) = equation {
-                if equation.seed.witnesses.is_empty() {
+                if !equation.seed.has_witnesses() {
                     self.witness_equations.remove(&id);
                 } else {
                     self.witness_equations.insert(id);
@@ -1144,7 +1241,7 @@ impl<W: Clone + Ord> EffectSolution<W> {
                     continue;
                 }
                 self.affected.insert(id);
-                if summary.witnesses.is_empty() {
+                if !summary.has_witnesses() {
                     self.witness_facts.remove(&id);
                 } else {
                     self.witness_facts.insert(id);
@@ -1266,61 +1363,11 @@ impl<W: Clone + Ord> EffectSolution<W> {
                 }
             }
         }
-        for (bit_index, bit) in propagated_bits() {
-            let mut roots: Vec<_> = summaries
-                .iter()
-                .enumerate()
-                .filter_map(|(i, summary)| summary.witness(bit).map(|w| (w.clone(), i)))
-                .collect();
-            roots.sort();
-            let mut work: Vec<_> = summaries
-                .iter()
-                .enumerate()
-                .filter_map(|(i, summary)| summary.intersects(bit).then_some(i))
-                .collect();
-            let mut seen = vec![false; nodes.len()];
-            for &root in &work {
-                seen[root] = true;
-            }
-            while let Some(callee) = work.pop() {
-                check()?;
-                #[cfg(test)]
-                DELTA_QUEUE_POPS.with(|v| v.set(v.get() + 1));
-                for &(caller, mask) in &callers[callee] {
-                    *edge_visits += 1;
-                    #[cfg(test)]
-                    REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
-                    if mask.intersects(bit) && !seen[caller] {
-                        seen[caller] = true;
-                        summaries[caller].add(bit, None);
-                        work.push(caller);
-                    }
-                }
-            }
-            seen.fill(false);
-            for (witness, root) in roots {
-                if seen[root] {
-                    continue;
-                }
-                seen[root] = true;
-                work.push(root);
-                while let Some(callee) = work.pop() {
-                    check()?;
-                    #[cfg(test)]
-                    DELTA_QUEUE_POPS.with(|v| v.set(v.get() + 1));
-                    summaries[callee].record_witness(bit_index, &witness);
-                    for &(caller, mask) in &callers[callee] {
-                        *edge_visits += 1;
-                        #[cfg(test)]
-                        REACHABLE_EDGE_VISITS.with(|v| v.set(v.get() + 1));
-                        if mask.intersects(bit) && !seen[caller] {
-                            seen[caller] = true;
-                            work.push(caller);
-                        }
-                    }
-                }
-            }
+        let mut roots = BTreeMap::new();
+        for (i, summary) in summaries.iter().enumerate() {
+            interactions::index_roots(&mut roots, i, summary);
         }
+        interactions::propagate(&mut summaries, &callers, roots, edge_visits, true, check)?;
         Ok(summaries)
     }
 }
@@ -1340,8 +1387,11 @@ struct StoredEffectEquation {
     edges: Vec<(FunctionId, u16)>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(bound(deserialize = "W: serde::Deserialize<'de>"))]
 struct StoredEffectSummary<W> {
     effects: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    interactions: Vec<(InteractionAtom, Option<W>)>,
     witnesses: BTreeMap<u32, W>,
 }
 impl<W: Clone> EffectSolution<W> {
@@ -1354,7 +1404,13 @@ impl<W: Clone> EffectSolution<W> {
         for &id in &self.witness_facts {
             let mut summary = (*self.facts.summaries[&id]).clone();
             let mut changed = false;
-            for witness in summary.witnesses.values_mut() {
+            for witness in summary.witnesses.values_mut().chain(
+                summary
+                    .interactions
+                    .iter_mut()
+                    .flat_map(|atoms| atoms.values_mut())
+                    .filter_map(Option::as_mut),
+            ) {
                 changed |= map(witness);
             }
             if changed {
@@ -1365,7 +1421,12 @@ impl<W: Clone> EffectSolution<W> {
         for &id in &self.witness_equations {
             let mut seed = self.equations[&id].seed.clone();
             let mut changed = false;
-            for witness in seed.witnesses.values_mut() {
+            for witness in seed.witnesses.values_mut().chain(
+                seed.interactions
+                    .iter_mut()
+                    .flat_map(|atoms| atoms.values_mut())
+                    .filter_map(Option::as_mut),
+            ) {
                 changed |= map(witness);
             }
             if changed {
@@ -1384,15 +1445,26 @@ impl<W: Clone> EffectSolution<W> {
         let mut summaries = Vec::new();
         let mut slots = BTreeMap::new();
         let mut intern = |s: &EffectSummary<W>| {
-            let key = (s.effects.bits(), s.witnesses.clone());
+            let key = (
+                s.effects.bits(),
+                s.witnesses.clone(),
+                s.interactions.clone(),
+            );
             let next = summaries.len();
-            *slots.entry(key).or_insert_with_key(|(effects, witnesses)| {
-                summaries.push(StoredEffectSummary {
-                    effects: *effects,
-                    witnesses: witnesses.clone(),
-                });
-                next
-            })
+            *slots
+                .entry(key)
+                .or_insert_with_key(|(effects, witnesses, interactions)| {
+                    summaries.push(StoredEffectSummary {
+                        effects: *effects,
+                        interactions: interactions
+                            .iter()
+                            .flat_map(|atoms| atoms.iter())
+                            .map(|(a, w)| (a.clone(), w.clone()))
+                            .collect(),
+                        witnesses: witnesses.clone(),
+                    });
+                    next
+                })
         };
         let facts = self
             .facts
@@ -1432,6 +1504,8 @@ impl<W: Clone + Ord> StoredEffectSolution<W> {
             );
             Ok(EffectSummary {
                 effects: value,
+                interactions: (!s.interactions.is_empty())
+                    .then(|| Box::new(s.interactions.into_iter().collect())),
                 witnesses: s.witnesses,
                 bounded: RuntimeEffects::NONE,
             })
@@ -1442,7 +1516,11 @@ impl<W: Clone + Ord> StoredEffectSolution<W> {
             .into_iter()
             .map(|value| {
                 let value = summary(value)?;
-                let key = (value.effects.bits(), value.witnesses.clone());
+                let key = (
+                    value.effects.bits(),
+                    value.witnesses.clone(),
+                    value.interactions.clone(),
+                );
                 Ok(Arc::clone(
                     shared.entry(key).or_insert_with(|| Arc::new(value)),
                 ))
@@ -1493,11 +1571,11 @@ impl<W: Clone + Ord> StoredEffectSolution<W> {
         }
         let witness_facts = facts
             .iter()
-            .filter_map(|(&id, s)| (!s.witnesses.is_empty()).then_some(id))
+            .filter_map(|(&id, s)| (s.has_witnesses()).then_some(id))
             .collect();
         let witness_equations = equations
             .iter()
-            .filter_map(|(&id, e)| (!e.seed.witnesses.is_empty()).then_some(id))
+            .filter_map(|(&id, e)| (e.seed.has_witnesses()).then_some(id))
             .collect();
         let components = Arc::new(EffectComponents::new(&equations));
         Ok(EffectSolution {
@@ -1748,6 +1826,8 @@ mod tests {
         graph.merge(
             id(caller),
             CallSites {
+                effect_masks: Default::default(),
+                unknown_effect_mask: None,
                 unsupported_initialization: Default::default(),
                 call_spans: Default::default(),
                 indirect_spans: Default::default(),
@@ -1766,6 +1846,8 @@ mod tests {
         graph.merge(
             id(caller),
             CallSites {
+                effect_masks: Default::default(),
+                unknown_effect_mask: None,
                 unsupported_initialization: Default::default(),
                 call_spans: Default::default(),
                 indirect_spans: Default::default(),

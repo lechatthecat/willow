@@ -10,7 +10,7 @@ fn deep_module_signature_resolution_includes_closures() {
                 ty = if i % 2 == 0 {
                     Type::Array(Box::new(ty))
                 } else {
-                    Type::Closure(vec![], Box::new(ty))
+                    Type::Closure(vec![], Box::new(ty), None)
                 };
             }
             let qualified = qualify_local_type(&ty, "local", &HashSet::from(["Item".into()]));

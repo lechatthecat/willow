@@ -940,7 +940,7 @@ impl UnitCodegenContext<'_> {
         &self,
         ty: &crate::parser::ast::Type<N>,
     ) -> Type {
-        ty.map_names(|name| self.canonical_declared_id(&name.type_id()))
+        ty.map_executable_names(|name| self.canonical_declared_id(&name.type_id()))
     }
 
     fn canonical_declared_id(&self, id: &TypeId) -> TypeId {
@@ -1202,7 +1202,7 @@ impl UnitCodegenContext<'_> {
             // reads it with its own aliases installed.
             .map(|f| (f.name.clone(), self.canonical_declared_type(&f.ty)))
             .collect();
-        let class_id = TypeId::from_source_name(&c.name);
+        let class_id = TypeId::from_source_name(&c.name).executable();
         let base = self.layout_queries.class_base(class_id, || {
             c.base_class.as_ref().map(|path| {
                 // `TypePath::name()` deliberately returns only the final segment,
@@ -2315,7 +2315,7 @@ impl<'a, 'b> FuncGen<'a, 'b> {
     /// Declared explicit method parameter types, excluding the receiver.
     fn method_param_types(&self, mangled: &str) -> Option<Vec<Type>> {
         match self.fn_types.get(mangled) {
-            Some(Type::Fn(params, _)) if !params.is_empty() => Some(params[1..].to_vec()),
+            Some(Type::Fn(params, _, _)) if !params.is_empty() => Some(params[1..].to_vec()),
             _ => None,
         }
     }

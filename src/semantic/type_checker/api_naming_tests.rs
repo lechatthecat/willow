@@ -316,6 +316,11 @@ fn bundled_public_names(source: &str) -> Vec<(String, bool)> {
     let mut names = Vec::new();
     for item in &program.items {
         match item {
+            Item::Effect(e) => {
+                if e.public {
+                    names.push((e.name.clone(), false));
+                }
+            }
             Item::Function(f) if f.public() => names.push((f.name.clone(), false)),
             Item::Function(_) => {}
             Item::Class(c) => {

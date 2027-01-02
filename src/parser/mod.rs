@@ -1,5 +1,6 @@
 pub mod ast;
 pub(crate) mod decl;
+mod effect_bounds;
 mod expr;
 mod flat_syntax;
 #[cfg(test)]
@@ -21,6 +22,7 @@ use crate::lexer::token::{Token, TokenKind};
 use ast::*;
 
 pub struct Parser<'source> {
+    interaction_syntax: bool,
     source: Option<&'source str>,
     default_import_usage: import_usage::DefaultImportUsage,
     tuple_arities: std::collections::HashSet<usize>,
@@ -128,6 +130,7 @@ impl<'source> Parser<'source> {
             pattern_depth: 0,
             tail_expressions: None,
             in_let_chain: false,
+            interaction_syntax: false,
             type_uses: Vec::new(),
             signature_self: None,
             in_self_signature: false,
@@ -257,6 +260,7 @@ impl<'source> Parser<'source> {
         arities.sort_unstable();
         items.extend(arities.into_iter().map(tuples::declaration));
         let mut program = Program {
+            interaction_syntax: self.interaction_syntax,
             instantiation_types: Vec::new(),
             type_uses: std::mem::take(&mut self.type_uses),
             module,

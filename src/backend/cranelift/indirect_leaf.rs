@@ -38,7 +38,7 @@ pub(super) struct Candidates {
 
 impl Candidates {
     pub(super) fn insert(&mut self, leaf: Leaf) {
-        let signature = Type::Fn(leaf.params.clone(), Box::new(leaf.result_ty.clone()));
+        let signature = Type::Fn(leaf.params.clone(), Box::new(leaf.result_ty.clone()), None);
         // More than one candidate retains the existing dispatch. This caps
         // generated guards and avoids guessing a hot target without a profile.
         self.signatures
@@ -67,7 +67,7 @@ impl Candidates {
             return None;
         }
         self.signatures
-            .get(&Type::Fn(params.clone(), Box::new(result.clone())))
+            .get(&Type::Fn(params.clone(), Box::new(result.clone()), None))
             .and_then(Option::as_ref)
             .map(|_| local)
     }
@@ -99,6 +99,7 @@ impl Candidates {
         let key = Type::Fn(
             function.params.iter().map(|p| p.ty.clone()).collect(),
             Box::new(function.return_type.clone()),
+            None,
         );
         let candidates = self.prefixes.entry(key).or_default();
         let mut pending = vec![(0usize, Vec::new(), Vec::new(), 0u32)];
@@ -329,7 +330,7 @@ impl FuncGen<'_, '_> {
         if self.module.debug.is_some() || self.reuse.indirect_leaf_promoted {
             return;
         }
-        let key = Type::Fn(params.clone(), Box::new(result.clone()));
+        let key = Type::Fn(params.clone(), Box::new(result.clone()), None);
         let Some(prefixes) = self
             .indirect_leaves
             .prefixes
@@ -476,7 +477,7 @@ impl FuncGen<'_, '_> {
         {
             return self.emit_lir_indirect_call(signature, word, args, (name, span), None);
         }
-        let key = Type::Fn(params.to_vec(), Box::new(result.clone()));
+        let key = Type::Fn(params.to_vec(), Box::new(result.clone()), None);
         let leaf = self
             .indirect_leaves
             .signatures

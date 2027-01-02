@@ -866,7 +866,7 @@ fn collect_lambda<'r>(
         // The callable type the checker gave the lambda expression is the only
         // place the return type lives: the HIR params carry their own types,
         // but a lambda has no declared return type node of its own.
-        let (Type::Fn(_, ret) | Type::Closure(_, ret)) = &expr.ty else {
+        let (Type::Fn(_, ret, _) | Type::Closure(_, ret, _)) = &expr.ty else {
             return;
         };
         let mut b = Builder::new_lambda(

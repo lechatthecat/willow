@@ -33,6 +33,42 @@ use std::sync::Arc;
 
 /// Parameter `index` of callable `owner`.
 pub(crate) type Hole = (FunctionId, u32);
+pub(crate) const INTERACTION_MASK: u16 = crate::semantic::effects::RuntimeEffects::MAY_IO
+    .union(crate::semantic::effects::RuntimeEffects::IO_CATEGORIES)
+    .bits();
+pub(crate) const HAZARD_MASK: u16 = Judged::BITS & !INTERACTION_MASK;
+
+fn union_mask(a: Option<u16>, b: Option<u16>) -> Option<u16> {
+    a.zip(b).map(|(a, b)| a | b)
+}
+fn intersect_mask(a: Option<u16>, b: u16) -> Option<u16> {
+    if b == Judged::BITS {
+        return a;
+    }
+    Some(a.map_or(b, |a| a & b))
+}
+fn join_mask<K: Ord + Copy>(
+    masks: &mut BTreeMap<K, u16>,
+    key: K,
+    exists: bool,
+    incoming: Option<u16>,
+) -> bool {
+    let prior = masks.get(&key).copied();
+    let next = if exists {
+        union_mask(prior, incoming)
+    } else {
+        incoming
+    };
+    if prior == next {
+        return false;
+    }
+    if let Some(mask) = next {
+        masks.insert(key, mask);
+    } else {
+        masks.remove(&key);
+    }
+    true
+}
 /// Closed-world values of each callable parameter, and whether values from
 /// outside this unit (or unmodelled storage) can also reach it.
 pub(crate) type ParamBuckets = HashMap<Hole, (Vec<FunctionId>, bool)>;
@@ -224,6 +260,7 @@ enum Callee {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Site {
+    interaction_bound: bool,
     projection_virtual: bool,
     span: Span,
     callee: Callee,
@@ -234,6 +271,7 @@ struct Site {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Body {
+    declared_interactions: Option<BTreeSet<u32>>,
     id: FunctionId,
     /// This body and its lexically enclosing callables, innermost first.
     scope: Vec<FunctionId>,
@@ -253,10 +291,12 @@ impl Body {
     ) -> bool {
         self.id == other.id
             && self.scope == other.scope
+            && self.declared_interactions == other.declared_interactions
             && self.returns == other.returns
             && self.sites.len() == other.sites.len()
             && self.sites.iter().zip(&other.sites).all(|(a, b)| {
-                a.callee == b.callee
+                a.interaction_bound == b.interaction_bound
+                    && a.callee == b.callee
                     && a.projection_virtual == b.projection_virtual
                     && a.args == b.args
                     && a.spawned == b.spawned
@@ -335,6 +375,8 @@ struct Tables<'a> {
     /// Callables with a captured body.
     bodies: HashSet<FunctionId>,
     declared: &'a CallGraph,
+    interaction_bounds: HashSet<Span>,
+    declared_interactions: HashMap<FunctionId, BTreeSet<u32>>,
 }
 
 impl Tables<'_> {
@@ -825,6 +867,7 @@ fn call_value<'p>(
     };
     let index = frame.body.sites.len();
     frame.body.sites.push(Site {
+        interaction_bound: tables.interaction_bounds.contains(&e.span()),
         projection_virtual: tables
             .declared
             .get(&frame.body.id)
@@ -887,6 +930,7 @@ fn capture_root<'p>(
     let mut scopes: Vec<Vec<&str>> = vec![Vec::new()];
     let mut frames = vec![Frame {
         body: Body {
+            declared_interactions: tables.declared_interactions.get(&id).cloned(),
             id,
             scope: vec![id],
             sites: Vec::new(),
@@ -951,6 +995,7 @@ fn capture_root<'p>(
                 scope.extend(frames.last().expect("frame").body.scope.iter().copied());
                 frames.push(Frame {
                     body: Body {
+                        declared_interactions: None,
                         id: lambda,
                         scope,
                         sites: Vec::new(),
@@ -1039,6 +1084,7 @@ fn capture_root<'p>(
                         .map(|a| argument(inputs, &frame.values, &a.expr))
                         .collect();
                     frame.body.sites.push(Site {
+                        interaction_bound: false,
                         projection_virtual: false,
                         span: s.span,
                         callee: Callee::Target((inputs.local_target)(target)),
@@ -1056,12 +1102,87 @@ fn capture_root<'p>(
 }
 
 /// Capture every body of the unit.
-fn capture(inputs: &Inputs<'_>, declared: &CallGraph) -> Vec<Body> {
+fn declared_interactions(program: &Program) -> HashMap<FunctionId, BTreeSet<u32>> {
+    if !program.interaction_syntax {
+        return HashMap::new();
+    }
+    let mut declarations = HashMap::new();
+    let mut add = |id, contracts: &[crate::parser::ast::EffectContract], params: &[Param]| {
+        if let Some(clause) = contracts
+            .iter()
+            .find(|c| c.kind == crate::parser::ast::EffectContractKind::Uses)
+            .and_then(|c| c.interaction.as_ref())
+        {
+            let parameters = clause
+                .resolved
+                .as_ref()
+                .map(|r| r.parameters.clone())
+                .unwrap_or_else(|| {
+                    let names: HashSet<_> =
+                        clause.callbacks.iter().map(|n| n.name.as_str()).collect();
+                    params
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, p)| names.contains(p.name.as_str()).then_some(i as u32))
+                        .collect()
+                });
+            declarations.insert(id, parameters);
+        }
+    };
+    for item in &program.items {
+        match item {
+            Item::Function(f) => add(
+                FunctionId::free_from_source_name(&f.name),
+                &f.effect_contracts,
+                &f.params,
+            ),
+            Item::Class(c) => {
+                for m in &c.methods {
+                    add(
+                        FunctionId::method(TypeId::local(&c.name), &m.name),
+                        &m.effect_contracts,
+                        &m.params,
+                    );
+                }
+            }
+            Item::Interface(i) => {
+                for m in &i.methods {
+                    add(
+                        FunctionId::method(TypeId::local(&i.name), &m.name),
+                        &m.effect_contracts,
+                        &m.params,
+                    );
+                    if m.default_body.is_some() {
+                        add(
+                            super::type_checker::interface_default_effect_id(&i.name, &m.name),
+                            &m.effect_contracts,
+                            &m.params,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    declarations
+}
+
+fn capture(
+    inputs: &Inputs<'_>,
+    declared: &CallGraph,
+    indirect_calls: &[IndirectCall],
+) -> Vec<Body> {
     let mut out = Vec::new();
     let mut tables = Tables {
         interfaces: HashSet::new(),
         bodies: HashSet::new(),
         declared,
+        interaction_bounds: indirect_calls
+            .iter()
+            .filter(|c| c.interaction.is_some())
+            .map(|c| c.span)
+            .collect(),
+        declared_interactions: declared_interactions(inputs.program),
     };
     for item in &inputs.program.items {
         match item {
@@ -1339,6 +1460,7 @@ struct Summary {
     /// Shared results read by closures capturing a local call result.
     site_rets: Vec<Values>,
     calls: BTreeMap<Hole, Cert>,
+    call_masks: BTreeMap<Hole, u16>,
     rets: Values,
     /// Parameters of enclosing callables this body invokes or returns
     /// inside a value: what a closure of it must capture.
@@ -1346,6 +1468,48 @@ struct Summary {
 }
 
 impl Summary {
+    fn public_call(
+        &self,
+        body: &Body,
+        coordinate: impl Fn(Hole) -> owner_stages::Hole,
+    ) -> owner_stages::Expr {
+        let mut call = owner_stages::Expr::default();
+        call.calls.insert(
+            body.id,
+            Judged {
+                proven: Judged::BITS,
+                ..Default::default()
+            },
+        );
+        for (&hole, &cert) in &self.calls {
+            let mut bits = self.call_masks.get(&hole).copied().unwrap_or(Judged::BITS);
+            if body.declared_interactions.is_some() {
+                bits &= HAZARD_MASK;
+            }
+            if bits != 0 {
+                let mut mask = Judged::default();
+                mask.insert(
+                    bits,
+                    if cert == Cert::Proven {
+                        Certainty::Proven
+                    } else {
+                        Certainty::Bound
+                    },
+                );
+                call.holes.insert(coordinate(hole), mask);
+            }
+        }
+        if let Some(parameters) = &body.declared_interactions {
+            for &index in parameters {
+                call.holes
+                    .entry(coordinate((body.id, index)))
+                    .or_default()
+                    .insert(INTERACTION_MASK, Certainty::Proven);
+            }
+        }
+        call
+    }
+
     fn join(&mut self, other: &Self) -> bool {
         let mut changed = false;
         self.site_rets.resize_with(
@@ -1356,6 +1520,14 @@ impl Summary {
             changed |= value.join(incoming, Cert::Proven);
         }
         for (&hole, &cert) in &other.calls {
+            if !self.call_masks.is_empty() || !other.call_masks.is_empty() {
+                changed |= join_mask(
+                    &mut self.call_masks,
+                    hole,
+                    self.calls.contains_key(&hole),
+                    other.call_masks.get(&hole).copied(),
+                );
+            }
             match self.calls.get_mut(&hole) {
                 Some(old) if *old >= cert => {}
                 Some(old) => {
@@ -1377,6 +1549,7 @@ impl Summary {
 
 #[derive(Clone, Copy, Debug)]
 struct Edge {
+    mask: Option<u16>,
     /// Direct occurrences retain their own spawn mask independently of virtual calls.
     direct: Option<bool>,
     /// The actual helper whose callback parameter produced this edge.
@@ -1387,14 +1560,18 @@ struct Edge {
     spawned: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Effects {
+    active_mask: Option<u16>,
+    hole_masks: BTreeMap<Hole, u16>,
     projection_virtual: bool,
     callback_via: Option<FunctionId>,
     locations: BTreeMap<Hole, Span>,
     unknown: Option<Span>,
+    unknown_mask: Option<u16>,
     edges: BTreeMap<FunctionId, Edge>,
     closes: BTreeSet<Hole>,
+    close_masks: BTreeMap<Hole, u16>,
     holes: BTreeMap<Hole, Cert>,
 }
 
@@ -1410,6 +1587,7 @@ impl Effects {
         self.insert_edge(
             target,
             Edge {
+                mask: self.active_mask,
                 direct: (!virtual_call).then_some(spawned),
                 cert,
                 span,
@@ -1422,6 +1600,7 @@ impl Effects {
         self.edges
             .entry(target)
             .and_modify(|edge| {
+                let mask = union_mask(edge.mask, incoming.mask);
                 let spawned = edge.spawned && incoming.spawned;
                 let direct = match (edge.direct, incoming.direct) {
                     (Some(a), Some(b)) => Some(a && b),
@@ -1438,6 +1617,7 @@ impl Effects {
                     // The selected source occurrence has no unique helper.
                     edge.via = None;
                 }
+                edge.mask = mask;
                 edge.spawned = spawned;
                 edge.direct = direct;
             })
@@ -1452,25 +1632,64 @@ impl Effects {
     }
     fn hole(&mut self, hole: Hole, cert: Cert, span: Span) {
         self.locate(hole, span);
+        join_mask(
+            &mut self.hole_masks,
+            hole,
+            self.holes.contains_key(&hole),
+            self.active_mask,
+        );
         let old = self.holes.entry(hole).or_insert(cert);
         *old = (*old).max(cert);
     }
     fn close(&mut self, hole: Hole, span: Span) {
         self.locate(hole, span);
+        join_mask(
+            &mut self.close_masks,
+            hole,
+            self.closes.contains(&hole),
+            self.active_mask,
+        );
         self.closes.insert(hole);
     }
+    fn unknown(&mut self, span: Span, mask: u16) {
+        let incoming = intersect_mask(self.active_mask, mask);
+        self.unknown_mask = if self.unknown.is_some() {
+            union_mask(self.unknown_mask, incoming)
+        } else {
+            incoming
+        };
+        self.unknown.get_or_insert(span);
+    }
     fn merge(&mut self, other: Effects) {
-        self.unknown = self.unknown.or(other.unknown);
+        if other.unknown.is_some() {
+            self.unknown_mask = if self.unknown.is_some() {
+                union_mask(self.unknown_mask, other.unknown_mask)
+            } else {
+                other.unknown_mask
+            };
+            self.unknown = self.unknown.or(other.unknown);
+        }
         for (target, e) in other.edges {
             self.insert_edge(target, e);
+        }
+        for &hole in &other.closes {
+            join_mask(
+                &mut self.close_masks,
+                hole,
+                self.closes.contains(&hole),
+                other.close_masks.get(&hole).copied(),
+            );
         }
         self.closes.extend(other.closes);
         for (hole, span) in &other.locations {
             self.locate(*hole, *span);
         }
+        let active = self.active_mask;
         for (hole, cert) in other.holes {
+            self.active_mask = other.hole_masks.get(&hole).copied();
             self.hole(hole, cert, other.locations[&hole]);
         }
+        self.active_mask = active;
     }
 }
 
@@ -1697,8 +1916,10 @@ struct Pass<'b> {
 struct BodyResult {
     locations: BTreeMap<Hole, Span>,
     unknown: Option<Span>,
+    unknown_mask: Option<u16>,
     edges: BTreeMap<FunctionId, Edge>,
     closes: BTreeSet<Hole>,
+    close_masks: BTreeMap<Hole, u16>,
     covered: Vec<Span>,
     /// Targets of single-target call sites, all instantiated with arguments.
     targets: HashSet<FunctionId>,
@@ -1712,16 +1933,12 @@ struct BodyResult {
 /// A bound name's resolved value and the local function name it aliases.
 type Binding<'p> = (Operand, Option<&'p str>);
 /// The calls, holes and hole certainties of one lock body.
-type LockBody = (
-    BTreeMap<FunctionId, Edge>,
-    BTreeSet<Hole>,
-    BTreeMap<Hole, Cert>,
-    Option<Span>,
-);
+type LockBody = Effects;
 
 /// The shared judgment graphs of one unit.
 #[derive(Debug, Default)]
 pub(crate) struct Judgment {
+    pub(crate) parameter_interactions: HashMap<FunctionId, BTreeSet<Hole>>,
     /// Explicit callback expansion evidence; never inferred from source spans.
     pub(crate) callback_paths: HashMap<(FunctionId, FunctionId, Span), Option<FunctionId>>,
     pub(crate) proven: CallGraph,
@@ -1754,6 +1971,7 @@ mod capture_index_tests {
                     for cert in [Cert::Bound, Cert::Proven] {
                         let mut edges = [
                             Edge {
+                                mask: None,
                                 direct: Some(direct_spawned),
                                 cert,
                                 span: Span::new(2, 3, 1, 2),
@@ -1761,6 +1979,7 @@ mod capture_index_tests {
                                 via: None,
                             },
                             Edge {
+                                mask: None,
                                 direct: None,
                                 cert: Cert::Proven,
                                 span: Span::new(0, 1, 1, 0),
@@ -1826,6 +2045,7 @@ mod capture_index_tests {
                         effects.insert_edge(
                             target,
                             Edge {
+                                mask: None,
                                 direct: Some(false),
                                 cert: Cert::Bound,
                                 span,
@@ -1836,6 +2056,7 @@ mod capture_index_tests {
                         effects.insert_edge(
                             target,
                             Edge {
+                                mask: None,
                                 direct: Some(false),
                                 cert: Cert::Proven,
                                 span,
@@ -1911,7 +2132,7 @@ mod capture_index_tests {
                     partial: None,
                     instance: &|_, _| None,
                 };
-                let bodies = capture(&inputs, &CallGraph::default());
+                let bodies = capture(&inputs, &CallGraph::default(), &[]);
                 assert_eq!(bodies.len(), count * 3);
                 assert_eq!(
                     bodies.iter().map(|body| body.id).collect::<HashSet<_>>(),
@@ -1931,10 +2152,12 @@ mod capture_index_tests {
         let before = Span::new(0, 1, 2, 0);
         let after = Span::new(0, 11, 12, 0);
         let body = Body {
+            declared_interactions: None,
             id: owner,
             scope: vec![owner],
             returns: vec![],
             sites: vec![Site {
+                interaction_bound: false,
                 projection_virtual: false,
                 span: before,
                 callee: Callee::Opaque { method: None },
@@ -1975,6 +2198,7 @@ mod capture_index_tests {
         assert_eq!(cache.retained_entries(), 0);
         let fields = Arc::new(vec![("callback".into(), Operand::Known(b))]);
         cache.bodies.push(Body {
+            declared_interactions: None,
             id: a,
             scope: vec![a],
             sites: Vec::new(),
@@ -2140,6 +2364,9 @@ impl Graphs {
     fn evaluated_edge(&mut self, from: FunctionId, to: FunctionId, edge: Edge) {
         let mut sites = CallSites::default();
         sites.record_target(to, edge.spawned);
+        if let Some(mask) = edge.mask {
+            sites.effect_masks.insert(to, mask);
+        }
         sites.call_spans.insert(to, edge.span);
         if self.capture_projection {
             let mut projection = crate::semantic::call_graph::CallProjection::default();
@@ -2156,8 +2383,17 @@ impl Graphs {
         self.emit(from, sites, edge.cert);
     }
     fn close(&mut self, from: FunctionId, h: Hole) {
+        self.close_masked(from, h, None);
+    }
+    fn close_masked(&mut self, from: FunctionId, h: Hole, mask: Option<u16>) {
         self.closes.insert(h);
-        self.edge(from, close_node(h), Cert::Bound, None, false);
+        let target = close_node(h);
+        let mut sites = CallSites::default();
+        sites.record_target(target, false);
+        if let Some(mask) = mask {
+            sites.effect_masks.insert(target, mask);
+        }
+        self.emit(from, sites, Cert::Bound);
     }
 }
 
@@ -2196,6 +2432,49 @@ fn foreign_summaries(
     foreign
 }
 
+fn parameter_interactions(
+    bodies: &[Body],
+    eval: &Evaluator<'_>,
+) -> HashMap<FunctionId, BTreeSet<Hole>> {
+    bodies
+        .iter()
+        .zip(&eval.summaries)
+        .filter_map(|(body, summary)| {
+            let holes: BTreeSet<_> = summary
+                .calls
+                .keys()
+                .filter(|hole| {
+                    summary
+                        .call_masks
+                        .get(hole)
+                        .is_none_or(|mask| mask & INTERACTION_MASK != 0)
+                })
+                .copied()
+                .collect();
+            (!holes.is_empty()).then_some((body.id, holes))
+        })
+        .collect()
+}
+
+fn returns_callable(program: &Program) -> bool {
+    program.items.iter().any(|item| {
+        let callable =
+            |ty: &Type| matches!(ty, Type::Fn(..) | Type::Closure(..) | Type::Reference(..));
+        match item {
+            Item::Function(function) => callable(&function.return_type),
+            Item::Class(class) => class
+                .methods
+                .iter()
+                .any(|method| callable(&method.return_type)),
+            Item::Interface(interface) => interface
+                .methods
+                .iter()
+                .any(|method| callable(&method.return_type)),
+            _ => false,
+        }
+    })
+}
+
 /// Build the shared judgment for one unit. Returns `None` when the unit has
 /// no indirect calls, imported parameterized summaries or calls narrowed to
 /// one interface instantiation (every graph equals the checked call graph).
@@ -2211,33 +2490,22 @@ pub(crate) fn judge(
     let foreign = foreign_summaries(inputs, declared);
     // A provider can return a callable without invoking one locally. Its
     // symbolic return must still be exported for callers in other units.
-    let returns_callable = inputs.program.items.iter().any(|item| {
-        let callable =
-            |ty: &Type| matches!(ty, Type::Fn(..) | Type::Closure(..) | Type::Reference(..));
-        match item {
-            Item::Function(function) => callable(&function.return_type),
-            Item::Class(class) => class
-                .methods
-                .iter()
-                .any(|method| callable(&method.return_type)),
-            Item::Interface(interface) => interface
-                .methods
-                .iter()
-                .any(|method| callable(&method.return_type)),
-            _ => false,
-        }
-    });
     let instantiated = !inputs.generic_unions.is_empty()
         && inputs
             .calls
             .values()
             .flatten()
             .any(|&t| inputs.generic_unions.contains(&(inputs.local_target)(t)));
-    if inputs.indirect.is_empty() && foreign.is_empty() && !returns_callable && !instantiated {
+    if inputs.indirect.is_empty()
+        && foreign.is_empty()
+        && !returns_callable(inputs.program)
+        && !instantiated
+        && !inputs.program.interaction_syntax
+    {
         *cache = None;
         return None;
     }
-    let bodies = capture(inputs, declared);
+    let bodies = capture(inputs, declared, indirect_calls);
     #[cfg(test)]
     let stage_work_before = cache.as_ref().map_or(0, |p| p.stages.work());
     let (mut eval, cache_changed) =
@@ -2288,6 +2556,7 @@ pub(crate) fn judge(
                 CallSites {
                     has_unknown: true,
                     unknown_span: Some(span),
+                    unknown_effect_mask: r.unknown_mask,
                     ..CallSites::default()
                 },
             );
@@ -2297,7 +2566,7 @@ pub(crate) fn judge(
             g.callback_path(id, t, e.span, e.via);
         }
         for &h in &r.closes {
-            g.close(id, h);
+            g.close_masked(id, h, r.close_masks.get(&h).copied());
         }
     }
     for (node, expr) in eval.stages.borrow().graph_expressions() {
@@ -2307,6 +2576,7 @@ pub(crate) fn judge(
                 node,
                 CallSites {
                     has_unknown: true,
+                    unknown_effect_mask: Some(expr.bits.may()),
                     ..CallSites::default()
                 },
             );
@@ -2317,12 +2587,18 @@ pub(crate) fn judge(
                     node,
                     CallSites {
                         has_unknown: true,
+                        unknown_effect_mask: Some(mask.unknown),
                         ..CallSites::default()
                     },
                 );
             }
             if mask.proven | mask.bound != 0 {
-                g.edge(node, target, Evaluator::stage_cert(mask), None, false);
+                let mut sites = CallSites::default();
+                sites.record_target(target, false);
+                if mask.proven | mask.bound != Judged::BITS {
+                    sites.effect_masks.insert(target, mask.proven | mask.bound);
+                }
+                g.emit(node, sites, Evaluator::stage_cert(mask));
             }
         }
     }
@@ -2338,32 +2614,36 @@ pub(crate) fn judge(
         g.touch(node);
         g.edge(node, body.id, Cert::Proven, None, false);
         for &h in eval.summaries[i].calls.keys() {
-            g.close(node, h);
+            g.close_masked(node, h, eval.summaries[i].call_masks.get(&h).copied());
         }
     }
     // Lock-held sites judged with their own arguments in their body.
     let mut lock_nodes = HashMap::new();
     for r in results.values() {
-        for (&span, (edges, closes, site_holes, unknown)) in &r.locks {
+        for (&span, local) in &r.locks {
             let node = lock_node(span);
             lock_nodes.insert(span, node);
             g.touch(node);
-            if let Some(span) = unknown {
+            if let Some(span) = local.unknown {
                 g.open.merge(
                     node,
                     CallSites {
                         has_unknown: true,
-                        unknown_span: Some(*span),
+                        unknown_span: Some(span),
+                        unknown_effect_mask: local.unknown_mask,
                         ..CallSites::default()
                     },
                 );
             }
-            for (&t, e) in edges {
-                g.edge(node, t, e.cert, Some(e.span), e.spawned);
+            for (&t, e) in &local.edges {
+                g.evaluated_edge(node, t, *e);
                 g.callback_path(node, t, e.span, e.via);
             }
-            for &h in closes.iter().chain(site_holes.keys()) {
-                g.close(node, h);
+            for &h in &local.closes {
+                g.close_masked(node, h, local.close_masks.get(&h).copied());
+            }
+            for &h in local.holes.keys() {
+                g.close_masked(node, h, local.hole_masks.get(&h).copied());
             }
         }
     }
@@ -2393,6 +2673,7 @@ pub(crate) fn judge(
         cache.as_ref().expect("published evaluation"),
     );
     Some(Judgment {
+        parameter_interactions: parameter_interactions(&bodies, &eval),
         callback_paths: g.callback_paths,
         proven: g.proven,
         bound: g.bound,
@@ -2527,6 +2808,9 @@ fn indirect_edges(
                 for &t in targets {
                     let mut sites = CallSites::default();
                     sites.record_target(t, call.spawned);
+                    if call.interaction.is_some() {
+                        sites.effect_masks.insert(t, HAZARD_MASK);
+                    }
                     sites.call_spans.insert(t, call.span);
                     g.bound.merge(call.caller, sites.clone());
                     g.open.merge(call.caller, sites);
@@ -2542,6 +2826,10 @@ fn indirect_edges(
         let mut sites = CallSites {
             has_unknown: true,
             unknown_span: calls.first().map(|c| c.span),
+            unknown_effect_mask: calls
+                .iter()
+                .all(|c| c.interaction.is_some())
+                .then_some(HAZARD_MASK),
             ..Default::default()
         };
         sites
@@ -2551,6 +2839,9 @@ fn indirect_edges(
             sites.indirect_spans.entry(call.bit).or_insert(call.span);
             let bound = call.bound();
             sites.record_target(bound, call.spawned);
+            if call.interaction.is_some() {
+                sites.effect_masks.insert(bound, HAZARD_MASK);
+            }
             sites.call_spans.entry(bound).or_insert(call.span);
         }
         g.open.merge(caller, sites);
@@ -2627,7 +2918,14 @@ fn published_params(
             .filter(|(h, _)| h.0 == body.id)
             .map(|(h, &c)| (h.1, c))
             .collect();
-        if !holes.is_empty() || !summary.rets.atoms.is_empty() || summary.rets.unknown {
+        if !holes.is_empty()
+            || body
+                .declared_interactions
+                .as_ref()
+                .is_some_and(|p| !p.is_empty())
+            || !summary.rets.atoms.is_empty()
+            || summary.rets.unknown
+        {
             params.insert(
                 body.id,
                 Arc::new(ForeignSummary {
@@ -2747,11 +3045,7 @@ fn publish_symbolic_stage(eval: &Evaluator<'_>, i: usize) {
                 coordinates[&hole]
             }
         };
-        let mut call = Expr::default();
-        call.calls.insert(body.id, mask(Cert::Proven));
-        for (&hole, &cert) in &summary.calls {
-            call.holes.insert(coordinate(hole), mask(cert));
-        }
+        let call = summary.public_call(body, coordinate);
         let mut returns = Returns {
             unknown: summary.rets.unknown,
             ..Returns::default()

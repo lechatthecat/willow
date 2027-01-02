@@ -168,6 +168,8 @@ impl TypeChecker {
             resolved_calls: HashMap::new(),
             static_reads: HashMap::new(),
             unsafe_static_accesses: Vec::new(),
+            interaction_transfers: Vec::new(),
+            interaction_flow_nodes: HashMap::new(),
             static_sync: HashMap::new(),
             static_markers: Default::default(),
             analysis_calls: Default::default(),
@@ -359,7 +361,7 @@ impl TypeChecker {
             Type::Array(element) | Type::FixedArray(element, _) | Type::Reference(element, _) => {
                 self.check_source_type_access(element, span)
             }
-            Type::Fn(params, ret) | Type::Closure(params, ret) => {
+            Type::Fn(params, ret, _) | Type::Closure(params, ret, _) => {
                 for param in params {
                     self.check_source_type_access(param, span);
                 }
@@ -370,6 +372,15 @@ impl TypeChecker {
     }
 
     pub(super) fn normalize_type(&mut self, ty: &Type, span: Span) -> Type {
+        if !self.symbols.interactions_enabled {
+            return self.normalize_type_prepared(ty, span);
+        }
+        let input = self.interaction_storage_type(ty.clone(), false, span);
+        let normalized = self.normalize_type_prepared(&input, span);
+        self.interaction_storage_type(normalized, false, span)
+    }
+
+    pub(super) fn normalize_type_prepared(&mut self, ty: &Type, span: Span) -> Type {
         self.record_signature_type(ty, span);
         if let Type::Generic(name, args) = ty
             && let Some(template) = self.generics.classes.get(name).cloned()
@@ -392,7 +403,7 @@ impl TypeChecker {
                 }
                 let normalized: Vec<_> = args
                     .iter()
-                    .map(|arg| self.normalize_type(arg, span))
+                    .map(|arg| self.normalize_type_prepared(arg, span))
                     .collect();
                 let bindings = template
                     .type_params
@@ -412,7 +423,7 @@ impl TypeChecker {
             {
                 let args = args
                     .iter()
-                    .map(|arg| self.normalize_type(arg, span))
+                    .map(|arg| self.normalize_type_prepared(arg, span))
                     .collect();
                 let concrete = self.normalize_std_type_item(name, "collections", name, args, span);
                 self.record_signature_normalized(ty, &concrete);
@@ -429,12 +440,12 @@ impl TypeChecker {
             // A generic method's signature: the class is instantiated per call.
             let args = args
                 .iter()
-                .map(|arg| self.normalize_type(arg, span))
+                .map(|arg| self.normalize_type_prepared(arg, span))
                 .collect();
             return Type::Generic(name.clone(), args);
         }
         if let Type::Generic(name, args) = ty
-            && let Some(concrete) = self.instantiate_class(name, args, span)
+            && let Some(concrete) = self.instantiate_class_prepared(name, args, span)
         {
             self.record_signature_normalized(ty, &concrete);
             return concrete;
@@ -481,19 +492,20 @@ impl TypeChecker {
             return ty.clone();
         }
         match ty {
-            Type::Reference(element, mutable) => {
-                Type::Reference(Box::new(self.normalize_type(element, span)), *mutable)
-            }
+            Type::Reference(element, mutable) => Type::Reference(
+                Box::new(self.normalize_type_prepared(element, span)),
+                *mutable,
+            ),
             Type::FixedArray(element, n) => {
-                Type::FixedArray(Box::new(self.normalize_type(element, span)), *n)
+                Type::FixedArray(Box::new(self.normalize_type_prepared(element, span)), *n)
             }
-            Type::Array(element) => {
-                Type::Array(Box::new(self.normalize_type(element.as_ref(), span)))
-            }
+            Type::Array(element) => Type::Array(Box::new(
+                self.normalize_type_prepared(element.as_ref(), span),
+            )),
             Type::Generic(name, args) => {
                 let args = args
                     .iter()
-                    .map(|arg| self.normalize_type(arg, span))
+                    .map(|arg| self.normalize_type_prepared(arg, span))
                     .collect::<Vec<_>>();
                 if B::from_name(name) == Some(B::Array) {
                     self.check_collection_type_imported(B::Array.source_name(), span);
@@ -562,19 +574,25 @@ impl TypeChecker {
                     }
                 }
             }
-            Type::Fn(params, ret) => Type::Fn(
+            Type::Fn(params, ret, bound) => Type::Fn(
                 params
                     .iter()
-                    .map(|param| self.normalize_type(param, span))
+                    .map(|param| self.normalize_type_prepared(param, span))
                     .collect(),
-                Box::new(self.normalize_type(ret.as_ref(), span)),
+                Box::new(self.normalize_type_prepared(ret.as_ref(), span)),
+                bound
+                    .as_ref()
+                    .map(|clause| self.resolve_interaction_clause(clause, &[])),
             ),
-            Type::Closure(params, ret) => Type::Closure(
+            Type::Closure(params, ret, bound) => Type::Closure(
                 params
                     .iter()
-                    .map(|param| self.normalize_type(param, span))
+                    .map(|param| self.normalize_type_prepared(param, span))
                     .collect(),
-                Box::new(self.normalize_type(ret.as_ref(), span)),
+                Box::new(self.normalize_type_prepared(ret.as_ref(), span)),
+                bound
+                    .as_ref()
+                    .map(|clause| self.resolve_interaction_clause(clause, &[])),
             ),
             Type::I8
             | Type::I16
@@ -815,7 +833,8 @@ impl TypeChecker {
                         || transfer_ownership::isolated_body(&method.body),
                         |i| i.methods[index],
                     ),
-                    effect_contracts: method.effect_contracts.clone(),
+                    effect_contracts: self
+                        .resolve_interaction_contracts(&method.effect_contracts, &method.params),
                     array_body_optimization: method.array_body_optimization,
                     param_infos: self.normalize_decl_param_infos(&method.params, module_prefix),
                     params,
@@ -1290,6 +1309,9 @@ impl TypeChecker {
             return Some(then_ty.clone());
         }
 
+        if let Some(joined) = self.join_interaction_types(then_ty, else_ty) {
+            return Some(joined);
+        }
         if let Some(merged) = self.merge_inferred_enum_types(then_ty, else_ty) {
             return Some(merged);
         }
@@ -1299,7 +1321,7 @@ impl TypeChecker {
             }
             _ if self.types_compatible(then_ty, else_ty) => Some(then_ty.clone()),
             _ if self.types_compatible(else_ty, then_ty) => Some(else_ty.clone()),
-            _ => None,
+            _ => self.join_interaction_types(then_ty, else_ty),
         }
     }
 
@@ -1374,7 +1396,8 @@ impl TypeChecker {
                     if *a == Type::Void {
                         b.clone()
                     } else {
-                        a.clone()
+                        self.join_interaction_types(a, b)
+                            .unwrap_or_else(|| a.clone())
                     }
                 })
                 .collect(),
@@ -1413,7 +1436,7 @@ impl TypeChecker {
                     }
                     pending.push(args);
                 }
-                Type::Fn(params, result) | Type::Closure(params, result) => {
+                Type::Fn(params, result, _) | Type::Closure(params, result, _) => {
                     pending.push(std::slice::from_ref(result.as_ref()));
                     pending.push(params);
                 }
@@ -1527,7 +1550,7 @@ impl TypeChecker {
                     self.validate_type(arg, span);
                 }
             }
-            Type::Fn(params, ret) | Type::Closure(params, ret) => {
+            Type::Fn(params, ret, _) | Type::Closure(params, ret, _) => {
                 for param in params {
                     self.validate_type(param, span);
                 }
@@ -1884,8 +1907,11 @@ impl TypeChecker {
     /// shareable kind an interface requires: the kinds share one runtime
     /// representation, and a callee that assumes less is sound.
     pub(super) fn same_param_contract(&self, expected: &Type, actual: &Type) -> bool {
+        if self.symbols.interactions_enabled {
+            return self.callable_kinds_widen(expected, actual);
+        }
         match (expected, actual) {
-            (Type::Fn(ep, er), Type::Closure(ap, ar)) => {
+            (Type::Fn(ep, er, _), Type::Closure(ap, ar, _)) => {
                 ep.len() == ap.len()
                     && ep
                         .iter()
@@ -1904,7 +1930,20 @@ impl TypeChecker {
         self.same_param_contract(actual, expected)
     }
 
-    pub(super) fn same_type_identity(&self, mut expected: &Type, mut actual: &Type) -> bool {
+    pub(super) fn same_type_identity(&self, expected: &Type, actual: &Type) -> bool {
+        self.same_type_identity_inner(expected, actual, false)
+    }
+
+    pub(super) fn same_storage_identity(&self, expected: &Type, actual: &Type) -> bool {
+        self.same_type_identity_inner(expected, actual, true)
+    }
+
+    fn same_type_identity_inner(
+        &self,
+        mut expected: &Type,
+        mut actual: &Type,
+        storage: bool,
+    ) -> bool {
         let name_eq = |a: &str, b: &str| {
             a == b
                 || match (self.symbols.lookup_class(a), self.symbols.lookup_class(b)) {
@@ -1935,6 +1974,14 @@ impl TypeChecker {
         let mut pending: Vec<(&[Type], &[Type])> = Vec::new();
         loop {
             let (a, b) = (expected, actual);
+            let declared = |bound: Option<&std::sync::Arc<EffectClause>>| {
+                !storage || bound.is_none_or(|b| b.inferred.is_none())
+            };
+            let a_bound = a.effect_bound().filter(|bound| declared(Some(bound)));
+            let b_bound = b.effect_bound().filter(|bound| declared(Some(bound)));
+            if a_bound != b_bound {
+                return false;
+            }
             #[cfg(test)]
             TYPE_IDENTITY_VISITS.with(|visits| visits.set(visits.get() + 1));
             let invalid = |ty: &Type| matches!(ty, Type::Named(n) | Type::Generic(n, _) if self.invalid_type_names.borrow().contains(n));
@@ -1964,8 +2011,8 @@ impl TypeChecker {
                 {
                     pending.push((aa, ba));
                 }
-                (Type::Fn(aa, ar), Type::Fn(ba, br))
-                | (Type::Closure(aa, ar), Type::Closure(ba, br))
+                (Type::Fn(aa, ar, _), Type::Fn(ba, br, _))
+                | (Type::Closure(aa, ar, _), Type::Closure(ba, br, _))
                     if aa.len() == ba.len() =>
                 {
                     pending.push((std::slice::from_ref(ar), std::slice::from_ref(br)));
@@ -2092,50 +2139,52 @@ impl TypeChecker {
     /// stay invariant because a store through the wider view would put a
     /// task-local value where the narrower one promises a shareable one.
     pub(super) fn callable_kinds_widen(&self, actual: &Type, expected: &Type) -> bool {
-        if self.same_type_identity(expected, actual) {
-            return true;
-        }
-        match (actual, expected) {
-            (Type::Fn(..) | Type::Closure(..), Type::Fn(..) | Type::Closure(..)) => {
-                self.callable_subtype(actual, expected)
+        let mut pending = vec![(actual, expected)];
+        while let Some((actual, expected)) = pending.pop() {
+            #[cfg(test)]
+            TYPE_IDENTITY_VISITS.with(|n| n.set(n.get() + 1));
+            match (actual, expected) {
+                (
+                    Type::Fn(ap, ar, _) | Type::Closure(ap, ar, _),
+                    Type::Fn(ep, er, _) | Type::Closure(ep, er, _),
+                ) => {
+                    if matches!((actual, expected), (Type::Closure(..), Type::Fn(..)))
+                        || ap.len() != ep.len()
+                        || !self.interaction_subtype(actual, expected)
+                    {
+                        return false;
+                    }
+                    pending.push((ar, er));
+                    pending.extend(ep.iter().zip(ap));
+                }
+                (Type::Generic(an, aa), Type::Generic(en, ea))
+                    if an == en
+                        && aa.len() == ea.len()
+                        && matches!(
+                            B::from_name(an),
+                            Some(B::Option | B::Result | B::FrozenArray | B::FrozenMap | B::Task)
+                        ) =>
+                {
+                    pending.extend(aa.iter().zip(ea));
+                }
+                _ => {
+                    if !self.same_type_identity(expected, actual) {
+                        return false;
+                    }
+                }
             }
-            (
-                Type::Generic(actual_name, actual_args),
-                Type::Generic(expected_name, expected_args),
-            ) => {
-                actual_name == expected_name
-                    && actual_args.len() == expected_args.len()
-                    && matches!(
-                        B::from_name(actual_name),
-                        Some(B::Option | B::Result | B::FrozenArray | B::FrozenMap | B::Task)
-                    )
-                    && actual_args
-                        .iter()
-                        .zip(expected_args)
-                        .all(|(actual, expected)| self.callable_kinds_widen(actual, expected))
-            }
-            _ => false,
         }
+        true
     }
 
-    /// Function values share one representation, so only the checker's
-    /// knowledge of the captured environment separates the two callable
-    /// kinds: a shareable `Fn` serves where a task-local `Closure` is
-    /// expected, never the reverse. Signatures follow ordinary variance over
-    /// that kind (parameters contravariant, result covariant); every other
-    /// component stays exact, because a conversion there would change the
-    /// value's representation (interface boxing) or its mutability contract.
     pub(super) fn callable_subtype(&self, actual: &Type, expected: &Type) -> bool {
-        let (Type::Fn(ap, ar) | Type::Closure(ap, ar), Type::Fn(ep, er) | Type::Closure(ep, er)) =
-            (actual, expected)
-        else {
-            return false;
-        };
-        if matches!((actual, expected), (Type::Closure(..), Type::Fn(..))) || ap.len() != ep.len() {
-            return false;
-        }
-        let component = |a: &Type, e: &Type| self.callable_kinds_widen(a, e);
-        ap.iter().zip(ep).all(|(a, e)| component(e, a)) && component(ar, er)
+        matches!(
+            (actual, expected),
+            (
+                Type::Fn(..) | Type::Closure(..),
+                Type::Fn(..) | Type::Closure(..)
+            )
+        ) && self.callable_kinds_widen(actual, expected)
     }
 
     /// True when error type `e1` can be converted to `e2` for `?` automatic

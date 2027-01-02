@@ -79,6 +79,8 @@ impl TypeChecker {
         self.resolved_calls.clear();
         self.static_reads.clear();
         self.unsafe_static_accesses.clear();
+        self.interaction_transfers.clear();
+        self.interaction_flow_nodes.clear();
         self.static_sync.clear();
         self.static_markers = Default::default();
         self.analysis_calls.clear();
@@ -104,6 +106,7 @@ impl TypeChecker {
                 capture.record_declaration(*unit, item);
             }
             match item {
+                Item::Effect(_) => {}
                 Item::Function(function) => {
                     if let Some((_, unit)) = &root_queries {
                         capture.record_root(*unit, item_index, function);
@@ -875,6 +878,7 @@ impl TypeChecker {
                         graph.merge(
                             id,
                             CallSites {
+                                effect_masks: Default::default(), unknown_effect_mask: None,
                                 unsupported_initialization: [crate::semantic::call_graph::UnsupportedInitialization::InjectedDefault].into(),
                                 call_spans: Default::default(),
                                 indirect_spans: Default::default(),
@@ -896,6 +900,8 @@ impl TypeChecker {
             graph.merge(
                 *id,
                 CallSites {
+                    effect_masks: Default::default(),
+                    unknown_effect_mask: None,
                     unsupported_initialization: Default::default(),
                     call_spans: Default::default(),
                     indirect_spans: Default::default(),
@@ -1190,6 +1196,7 @@ impl TypeChecker {
             && !program.imports.is_empty()
             && self.generics.registry.borrow().retained_bindings.is_some()
             && program.items.iter().any(|item| match item {
+                Item::Effect(_) => true,
                 Item::Function(f) => !f.effect_contracts.is_empty(),
                 Item::Class(c) => c.methods.iter().any(|m| !m.effect_contracts.is_empty()),
                 Item::Interface(i) => i.methods.iter().any(|m| !m.effect_contracts.is_empty()),

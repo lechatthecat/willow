@@ -602,7 +602,7 @@ impl LirRvalue {
             Self::DirectCall { args, params, result, .. } => destination.ty == *result
                 && args.len() == params.len() && args.iter().zip(params).all(|(arg, param)| arg.ty(locals).as_ref() == Some(param)),
             Self::IndirectCall { callee, args, params, result, spawn, .. } => call_destination(*spawn, result, &destination.ty)
-                && plain_ty(callee).is_some_and(|callee| matches!(callee, Type::Fn(expected, output) | Type::Closure(expected, output) if expected == params && **output == *result))
+                && plain_ty(callee).is_some_and(|callee| matches!(callee, Type::Fn(expected, output, _) | Type::Closure(expected, output, _) if expected == params && **output == *result))
                 && args.len() == params.len() && args.iter().zip(params).all(|(arg, param)| matches!(arg, LirOperand::Reference { .. }) == matches!(param, Type::Reference(..)) && arg.ty(locals).as_ref() == Some(param.parameter_value_type())),
             Self::Unary {
                 op,
@@ -1105,9 +1105,9 @@ mod tests {
                 ] {
                     for kind in ["method", "static", "function", "closure"] {
                         let signature = if kind == "closure" {
-                            Type::Closure(vec![Type::I64], Box::new(result.clone()))
+                            Type::Closure(vec![Type::I64], Box::new(result.clone()), None)
                         } else {
-                            Type::Fn(vec![Type::I64], Box::new(result.clone()))
+                            Type::Fn(vec![Type::I64], Box::new(result.clone()), None)
                         };
                         let locals = [
                             value_local(0, destination.clone()),

@@ -8,8 +8,8 @@ fn normalization_matches_exact_subtrees_before_and_after_rebuilding() {
     let named = |name: &str| Type::Named(name.to_owned());
     let generic = |name: &str, args| Type::Generic(name.to_owned(), args);
     let array = |elem| Type::Array(Box::new(elem));
-    let f = |param, ret| Type::Fn(vec![param], Box::new(ret));
-    let closure = |param, ret| Type::Closure(vec![param], Box::new(ret));
+    let f = |param, ret| Type::Fn(vec![param], Box::new(ret), None);
+    let closure = |param, ret| Type::Closure(vec![param], Box::new(ret), None);
     let fixed = |n| Type::FixedArray(Box::new(named("Alias")), n);
     let rows = HashMap::from([
         (named("Alias"), named("Canonical")),
@@ -306,6 +306,7 @@ fn operator_lowering_uses_heap_frames_on_success_and_error() {
                     };
                 }
                 let program = Program {
+                    interaction_syntax: false,
                     instantiation_types: Vec::new(),
                     type_uses: Vec::new(),
                     module: None,
@@ -1192,7 +1193,10 @@ fn p63_lambda_fn_type() {
     let body = lower_body("fn f() { let d = |x: i64| x * 2; }");
     match &body[0] {
         HirStmt::Let { value, .. } => {
-            assert_eq!(value.ty, Type::Fn(vec![Type::I64], Box::new(Type::I64)));
+            assert_eq!(
+                value.ty,
+                Type::Fn(vec![Type::I64], Box::new(Type::I64), None)
+            );
         }
         other => panic!("expected let, got {other:?}"),
     }
@@ -1421,7 +1425,10 @@ fn p76_unannotated_lambda_via_checker_tables() {
     let HirExprKind::Call { args, .. } = &v.kind else {
         panic!("expected call");
     };
-    assert_eq!(args[0].ty, Type::Fn(vec![Type::I64], Box::new(Type::I64)));
+    assert_eq!(
+        args[0].ty,
+        Type::Fn(vec![Type::I64], Box::new(Type::I64), None)
+    );
 }
 
 // 77. an unqualified variant construction resolves via the checker table

@@ -2,7 +2,62 @@
 use super::Type;
 use std::hash::{Hash, Hasher};
 
+#[cfg(test)]
+thread_local! { static EFFECT_ERASURE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 impl<N> Type<N> {
+    pub fn effect_bound(&self) -> Option<&std::sync::Arc<super::EffectClause>> {
+        match self {
+            Self::Fn(_, _, bound) | Self::Closure(_, _, bound) => bound.as_ref(),
+            _ => None,
+        }
+    }
+    pub fn without_effects(&self) -> Self
+    where
+        N: Clone,
+    {
+        self.map_tree(Clone::clone, false, true, None, Type::Generic, |_| None)
+    }
+
+    pub(crate) fn map_effect_clauses(
+        &self,
+        mut map: impl FnMut(&std::sync::Arc<super::EffectClause>) -> std::sync::Arc<super::EffectClause>,
+    ) -> Self
+    where
+        N: Clone,
+    {
+        let mut result = self.clone();
+        let mut work = vec![&mut result];
+        while let Some(ty) = work.pop() {
+            match ty {
+                Self::Fn(args, ret, bound) | Self::Closure(args, ret, bound) => {
+                    if let Some(clause) = bound {
+                        *clause = map(clause);
+                    }
+                    work.push(ret);
+                    work.extend(args);
+                }
+                Self::Array(t) | Self::FixedArray(t, _) | Self::Reference(t, _) => work.push(t),
+                Self::Generic(_, args) => work.extend(args),
+                _ => {}
+            }
+        }
+        result
+    }
+
+    pub(crate) fn map_executable_names<M>(&self, map: impl FnMut(&N) -> M) -> Type<M> {
+        self.map_tree(map, false, true, None, Type::Generic, |_| None)
+    }
+
+    /// Project names and interaction rows together without rebuilding twice.
+    pub(crate) fn executable_type_with(
+        &self,
+        map: impl FnMut(&N) -> N,
+        replacement: impl FnMut(&N) -> Option<Self>,
+    ) -> Self {
+        self.map_tree(map, false, true, None, Type::Generic, replacement)
+    }
+
     /// Encode a declaration's passing mode in a callable parameter slot.
     pub(crate) fn with_parameter_mode(self, mode: &super::ParamMode) -> Self {
         match mode {
@@ -47,10 +102,10 @@ impl<N> Type<N> {
     where
         N: Clone,
     {
-        self.map_tree(Clone::clone, true, None, Type::Generic, replacement)
+        self.map_tree(Clone::clone, true, false, None, Type::Generic, replacement)
     }
     pub fn map_names<M>(&self, map: impl FnMut(&N) -> M) -> Type<M> {
-        self.map_tree(map, false, None, Type::Generic, |_| None)
+        self.map_tree(map, false, false, None, Type::Generic, |_| None)
     }
     /// Rewrite every function-value type in the tree to one internal kind:
     /// `sync == true` gives the shareable kind ([`Type::Fn`]), `false` the
@@ -61,7 +116,14 @@ impl<N> Type<N> {
     where
         N: Clone,
     {
-        self.map_tree(Clone::clone, false, Some(sync), Type::Generic, |_| None)
+        self.map_tree(
+            Clone::clone,
+            false,
+            false,
+            Some(sync),
+            Type::Generic,
+            |_| None,
+        )
     }
     /// The callable kinds a freshly parsed written type has: task-local
     /// everywhere except inside [`super::SEND_ONLY_BUILTINS`] arguments.
@@ -73,6 +135,7 @@ impl<N> Type<N> {
     {
         self.map_tree(
             Clone::clone,
+            false,
             false,
             Some(false),
             |name, args| {
@@ -103,8 +166,8 @@ impl<N> Type<N> {
         while let Some((value, target)) = pending.pop() {
             match (value, target) {
                 (
-                    Type::Fn(vp, vr) | Type::Closure(vp, vr),
-                    Type::Fn(tp, tr) | Type::Closure(tp, tr),
+                    Type::Fn(vp, vr, _) | Type::Closure(vp, vr, _),
+                    Type::Fn(tp, tr, _) | Type::Closure(tp, tr, _),
                 ) => {
                     if matches!((value, target), (Type::Closure(..), Type::Fn(..))) || vp != tp {
                         return false;
@@ -156,12 +219,13 @@ impl<N> Type<N> {
     where
         N: Clone,
     {
-        self.map_tree(Clone::clone, false, None, rewrite, |_| None)
+        self.map_tree(Clone::clone, false, false, None, rewrite, |_| None)
     }
     fn map_tree<M>(
         &self,
         mut map: impl FnMut(&N) -> M,
         erase_array_length: bool,
+        erase_interactions: bool,
         callable_kind: Option<bool>,
         mut generic: impl FnMut(M, Vec<Type<M>>) -> Type<M>,
         mut replacement: impl FnMut(&N) -> Option<Type<M>>,
@@ -186,6 +250,10 @@ impl<N> Type<N> {
                     work.extend(args.iter().chain(tail).rev().map(Work::Enter));
                 }
                 Work::Build(ty, count) => {
+                    #[cfg(test)]
+                    if erase_interactions {
+                        EFFECT_ERASURE_VISITS.with(|count| count.set(count.get() + 1));
+                    }
                     #[cfg(test)]
                     super::REBUILT_TYPE_NODES.with(|nodes| nodes.set(nodes.get() + 1));
                     let mut children = values.split_off(values.len() - count);
@@ -232,9 +300,21 @@ impl<N> Type<N> {
                             ));
                             let sync = callable_kind.unwrap_or(matches!(ty, Type::Fn(..)));
                             if sync {
-                                Type::Fn(children, result)
+                                Type::Fn(
+                                    children,
+                                    result,
+                                    (!erase_interactions)
+                                        .then(|| ty.effect_bound().cloned())
+                                        .flatten(),
+                                )
                             } else {
-                                Type::Closure(children, result)
+                                Type::Closure(
+                                    children,
+                                    result,
+                                    (!erase_interactions)
+                                        .then(|| ty.effect_bound().cloned())
+                                        .flatten(),
+                                )
                             }
                         }
                     };
@@ -250,14 +330,14 @@ impl<N> Type<N> {
     where
         N: Clone,
     {
-        self.map_tree(Clone::clone, false, None, Type::Generic, replacement)
+        self.map_tree(Clone::clone, false, false, None, Type::Generic, replacement)
     }
     /// Arguments and the optional trailing child, in structural key order.
     pub(crate) fn child_parts(&self) -> (&[Self], Option<&Self>) {
         match self {
             Self::Array(e) | Self::FixedArray(e, _) | Self::Reference(e, _) => (&[], Some(e)),
             Self::Generic(_, args) => (args, None),
-            Self::Fn(args, ret) | Self::Closure(args, ret) => (args, Some(ret)),
+            Self::Fn(args, ret, _) | Self::Closure(args, ret, _) => (args, Some(ret)),
             _ => (&[], None),
         }
     }
@@ -268,7 +348,7 @@ impl<N> Type<N> {
                 pending.push(std::mem::replace(element.as_mut(), Self::Void))
             }
             Self::Generic(_, args) => pending.append(args),
-            Self::Fn(args, result) | Self::Closure(args, result) => {
+            Self::Fn(args, result, _) | Self::Closure(args, result, _) => {
                 pending.append(args);
                 pending.push(std::mem::replace(result.as_mut(), Self::Void));
             }
@@ -366,6 +446,9 @@ impl<N: PartialEq> Type<N> {
                 }
                 _ => {}
             }
+            if comparison == Comparison::Exact && left.effect_bound() != right.effect_bound() {
+                return false;
+            }
             let (a, left_tail) = left.child_parts();
             let (b, right_tail) = right.child_parts();
             if a.len() != b.len() {
@@ -398,6 +481,9 @@ impl<N: Hash> Hash for Type<N> {
                 Self::Reference(_, mutable) => mutable.hash(state),
                 _ => {}
             }
+            if let Some(bound) = ty.effect_bound() {
+                bound.hash(state);
+            }
             let (args, tail) = ty.child_parts();
             (args.len() + usize::from(tail.is_some())).hash(state);
             pending.extend(args.iter().chain(tail).rev());
@@ -426,6 +512,8 @@ enum FlatType<N> {
     FixedArray(usize, u64),
     Reference(usize, bool),
     Generic(N, Vec<usize>),
+    BoundedFn(Vec<usize>, usize, std::sync::Arc<super::EffectClause>),
+    BoundedClosure(Vec<usize>, usize, std::sync::Arc<super::EffectClause>),
     Fn(Vec<usize>, usize),
     Closure(Vec<usize>, usize),
 }
@@ -471,12 +559,22 @@ impl<N: serde::Serialize> serde::Serialize for Type<N> {
                 Type::Generic(name, args) => {
                     FlatType::Generic(name, args.iter().map(index).collect())
                 }
-                Type::Fn(args, result) => {
-                    FlatType::Fn(args.iter().map(index).collect(), index(result))
-                }
-                Type::Closure(args, result) => {
-                    FlatType::Closure(args.iter().map(index).collect(), index(result))
-                }
+                Type::Fn(args, result, bound) => match bound {
+                    Some(bound) => FlatType::BoundedFn(
+                        args.iter().map(index).collect(),
+                        index(result),
+                        bound.clone(),
+                    ),
+                    None => FlatType::Fn(args.iter().map(index).collect(), index(result)),
+                },
+                Type::Closure(args, result, bound) => match bound {
+                    Some(bound) => FlatType::BoundedClosure(
+                        args.iter().map(index).collect(),
+                        index(result),
+                        bound.clone(),
+                    ),
+                    None => FlatType::Closure(args.iter().map(index).collect(), index(result)),
+                },
             })
             .collect();
         flat.serialize(serializer)
@@ -525,13 +623,25 @@ impl<'de, N: serde::Deserialize<'de>> serde::Deserialize<'de> for Type<N> {
                     name,
                     args.into_iter().map(&mut take).collect::<Result<_, _>>()?,
                 ),
+                FlatType::BoundedFn(args, result, bound) => Self::Fn(
+                    args.into_iter().map(&mut take).collect::<Result<_, _>>()?,
+                    Box::new(take(result)?),
+                    Some(bound),
+                ),
+                FlatType::BoundedClosure(args, result, bound) => Self::Closure(
+                    args.into_iter().map(&mut take).collect::<Result<_, _>>()?,
+                    Box::new(take(result)?),
+                    Some(bound),
+                ),
                 FlatType::Fn(args, result) => Self::Fn(
                     args.into_iter().map(&mut take).collect::<Result<_, _>>()?,
                     Box::new(take(result)?),
+                    None,
                 ),
                 FlatType::Closure(args, result) => Self::Closure(
                     args.into_iter().map(&mut take).collect::<Result<_, _>>()?,
                     Box::new(take(result)?),
+                    None,
                 ),
             };
             built[index] = Some(value);
@@ -601,7 +711,7 @@ impl<N: std::fmt::Debug> std::fmt::Debug for Type<N> {
                             }
                         }
                     }
-                    Type::Fn(args, result) | Type::Closure(args, result) => {
+                    Type::Fn(args, result, _) | Type::Closure(args, result, _) => {
                         f.write_str(if matches!(ty, Type::Fn(..)) {
                             "Fn(["
                         } else {
@@ -688,11 +798,12 @@ mod tests {
                             ty = match shape {
                                 0 => Type::Array(Box::new(ty)),
                                 1 => Type::Generic("Box".to_string(), vec![ty]),
-                                2 => Type::Fn(vec![ty], Box::new(Type::Void)),
-                                3 => Type::Closure(Vec::new(), Box::new(ty)),
+                                2 => Type::Fn(vec![ty], Box::new(Type::Void), None),
+                                3 => Type::Closure(Vec::new(), Box::new(ty), None),
                                 _ => Type::Closure(
                                     vec![Type::I64],
                                     Box::new(Type::Array(Box::new(ty))),
+                                    None,
                                 ),
                             };
                         }
@@ -746,6 +857,7 @@ mod reference_tests {
                     .map(|i| Type::Reference(Box::new(Type::Named("T".into())), i % 2 == 0))
                     .collect(),
                 Box::new(Type::Void),
+                None,
             );
             super::super::SERIALIZED_TYPE_NODES.set(0);
             let encoded = serde_json::to_string(&ty).unwrap();
@@ -765,6 +877,63 @@ mod reference_tests {
                 2 * n + 2,
                 n + 2
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod interaction_scaling_tests {
+    use super::*;
+    use crate::parser::ast::{EffectClause, InteractionRow};
+    use std::sync::Arc;
+
+    #[test]
+    fn positive_effect_type_depth_and_fanout_are_linear() {
+        let clause = Arc::new(EffectClause {
+            inferred: None,
+            names: Vec::new(),
+            callbacks: Vec::new(),
+            span: crate::diagnostics::Span::dummy(),
+            resolved: Some(InteractionRow::default()),
+        });
+        for depth in [4usize, 16, 64, 256] {
+            for parameter_order in [false, true] {
+                let mut ty: Type = Type::I64;
+                for _ in 0..depth {
+                    ty = if parameter_order {
+                        Type::Fn(vec![ty], Box::new(Type::I64), Some(clause.clone()))
+                    } else {
+                        Type::Fn(vec![Type::I64], Box::new(ty), Some(clause.clone()))
+                    };
+                }
+                EFFECT_ERASURE_VISITS.with(|count| count.set(0));
+                let erased = ty.without_effects();
+                let visits = EFFECT_ERASURE_VISITS.with(|count| count.get());
+                assert_eq!(visits, 2 * depth + 1);
+                let mut clauses = 0;
+                let _ = erased.map_effect_clauses(|clause| {
+                    clauses += 1;
+                    clause.clone()
+                });
+                assert_eq!(clauses, 0);
+                assert_eq!(erased, erased.without_effects());
+                println!(
+                    "interaction-type depth={depth} parameter_order={parameter_order} erasure_visits={visits}"
+                );
+            }
+        }
+        for fanout in [1usize, 8, 32] {
+            let leaf: Type = Type::Fn(vec![Type::I64], Box::new(Type::I64), Some(clause.clone()));
+            let ty = Type::Fn(
+                vec![leaf; fanout],
+                Box::new(Type::I64),
+                Some(clause.clone()),
+            );
+            EFFECT_ERASURE_VISITS.with(|count| count.set(0));
+            let _ = ty.without_effects();
+            let visits = EFFECT_ERASURE_VISITS.with(|count| count.get());
+            assert_eq!(visits, 3 * fanout + 2);
+            println!("interaction-type fanout={fanout} erasure_visits={visits}");
         }
     }
 }

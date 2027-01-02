@@ -37,6 +37,8 @@ struct DeferredClass {
     generic_methods_only: bool,
 }
 
+type StaticView = (Vec<(String, Type)>, Span);
+
 /// One owned template per source declaration across every checker in a build.
 pub(crate) struct TemplateRegistry {
     pub(crate) journal: JournalContext,
@@ -48,6 +50,7 @@ pub(crate) struct TemplateRegistry {
     requested: Map<InstantiationKey, ()>,
     nominal_types: Map<String, Rc<InstantiationType>>,
     instantiated_classes: Map<InstantiationKey, Rc<InstantiatedClass>>,
+    static_views: Map<(crate::diagnostics::FileId, String), StaticView>,
     requested_methods: Map<(crate::diagnostics::FileId, String, String), ()>,
     deferred_classes: Map<(crate::diagnostics::FileId, String), Rc<DeferredClass>>,
     method_templates: Map<(crate::diagnostics::FileId, String, String), Rc<MethodDecl>>,
@@ -98,6 +101,7 @@ impl TemplateRegistry {
             requested: Map::new("registry.requested", context),
             nominal_types: Map::new("registry.nominal_types", context),
             instantiated_classes: Map::new("registry.instantiated_classes", context),
+            static_views: Map::new("registry.static_views", context),
             requested_methods: Map::new("registry.requested_methods", context),
             deferred_classes: Map::new("registry.deferred_classes", context),
             method_templates: Map::new("registry.method_templates", context),
@@ -274,8 +278,13 @@ pub(crate) struct StorageTemplate {
 // Source-phase facts are distinct from concrete instance facts. In
 // particular, an imported target may be opaque here even when the final
 // checker has a proof for its implementation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SourceSummary {
+    pub interactions: Option<
+        std::sync::Arc<
+            crate::semantic::effects::EffectSummary<crate::compiler_db::effects::EffectWitness>,
+        >,
+    >,
     // Keep the local seed separate from the solved bound. A newly local
     // cause can displace an inherited cause without changing the bound.
     pub local_purity: super::purity::PuritySummary,
@@ -291,6 +300,7 @@ impl SourceSummary {
         // Synthetic vertices can lack either proof. Only a solver
         // result can clear these conservative bounds.
         Self {
+            interactions: None,
             runtime,
             local_purity: Default::default(),
             witnessed: RuntimeEffects::NONE,
@@ -320,7 +330,7 @@ pub(crate) enum Witness {
 }
 
 impl Witness {
-    pub(crate) fn needs(self, summary: SourceSummary) -> bool {
+    pub(crate) fn needs(self, summary: &SourceSummary) -> bool {
         match self {
             Self::Purity(bit) => summary.purity.contains(bit),
             Self::Effect(bits) => summary.contract.intersects(bits),
@@ -721,7 +731,7 @@ pub(super) fn mentions(ty: &Type, matches: impl Fn(&str) -> bool) -> bool {
                 }
                 pending.extend(args);
             }
-            Type::Fn(args, result) | Type::Closure(args, result) => {
+            Type::Fn(args, result, _) | Type::Closure(args, result, _) => {
                 pending.extend(args);
                 pending.push(result);
             }
@@ -738,6 +748,44 @@ fn symbol(name: &str, args: &[Type]) -> String {
     let spelling = format!("{name}$mono${suffix}");
     crate::semantic::ids::register_monomorph_name(&spelling, name, &suffix);
     spelling
+}
+
+/// Full semantic keys retain normalized interaction rows. The separate
+/// executable spelling recursively erases those rows and nominal aliases.
+fn interaction_symbol(name: &str, args: &[Type], enabled: bool) -> String {
+    if !enabled {
+        return symbol(name, args);
+    }
+    let canonical: Vec<_> = args
+        .iter()
+        .map(|ty| {
+            ty.map_effect_clauses(|clause| {
+                let mut canonical = (**clause).clone();
+                canonical.span = Span::dummy();
+                for name in canonical.names.iter_mut().chain(&mut canonical.callbacks) {
+                    name.span = Span::dummy();
+                }
+                if canonical.resolved.is_some() {
+                    canonical.names.clear();
+                    canonical.callbacks.clear();
+                }
+                std::sync::Arc::new(canonical)
+            })
+        })
+        .collect();
+    let semantic = symbol(name, &canonical);
+    let executable_args: Vec<_> = canonical
+        .iter()
+        .map(|ty| {
+            ty.executable_type_with(|name| crate::semantic::ids::executable_name(name), |_| None)
+        })
+        .collect();
+    let executable = symbol(
+        &crate::semantic::ids::executable_name(name),
+        &executable_args,
+    );
+    crate::semantic::ids::register_executable_name(&semantic, &executable);
+    semantic
 }
 
 /// Recreate only provenance owned by the changed journal rows. A warm checker
@@ -761,7 +809,7 @@ fn restore_name_provenance(
             let (_, source) = QualifiedName::new(&declaration)
                 .split_first()
                 .ok_or_else(|| anyhow::anyhow!("invalid generic declaration identity"))?;
-            symbol(source, &args);
+            interaction_symbol(source, &args, true);
         } else {
             let alias = encoded
                 .as_str()
@@ -818,7 +866,7 @@ impl TypeChecker {
                 | Type::FixedArray(element, _)
                 | Type::Reference(element, _) => pending.push(element),
                 Type::Generic(_, args) => pending.extend(args),
-                Type::Fn(args, result) | Type::Closure(args, result) => {
+                Type::Fn(args, result, _) | Type::Closure(args, result, _) => {
                     pending.extend(args);
                     pending.push(result);
                 }
@@ -923,7 +971,11 @@ impl TypeChecker {
                     // Carry every nominal argument through the shared type
                     // table instead of leaving an owner-local bare name.
                     let canonical = self.generic_nominal_identity(identity, declaration_span);
-                    let alias = symbol("$type", &[Type::Named(canonical.clone())]);
+                    let alias = interaction_symbol(
+                        "$type",
+                        &[Type::Named(canonical.clone())],
+                        self.symbols.interactions_enabled,
+                    );
                     crate::semantic::ids::register_synthetic_name(
                         &alias,
                         &canonical,
@@ -1073,13 +1125,25 @@ impl TypeChecker {
                 | Type::FixedArray(element, _)
                 | Type::Reference(element, _) => pending.push(element),
                 Type::Generic(_, args) => pending.extend(args.iter_mut()),
-                Type::Fn(args, result) | Type::Closure(args, result) => {
+                Type::Fn(args, result, _) | Type::Closure(args, result, _) => {
                     pending.extend(args.iter_mut());
                     pending.push(result);
                 }
                 _ => {}
             }
         }
+        let storage = if self.symbols.interactions_enabled {
+            storage.map_effect_clauses(|clause| {
+                if clause.resolved.is_some() || clause.inferred.is_some() {
+                    return clause.clone();
+                }
+                let mut resolved = (**clause).clone();
+                resolved.resolved = Some(self.interaction_row(clause));
+                std::sync::Arc::new(resolved)
+            })
+        } else {
+            storage
+        };
         storage.map_names(|name| {
             let identity = self.generic_type_identity(name);
             spellings
@@ -1090,12 +1154,13 @@ impl TypeChecker {
     }
 
     fn record_runtime_instance_name(&self, symbol: &str, source: &str, args: &[Type]) {
+        let symbol = crate::semantic::ids::executable_name(symbol);
         if self
             .generics
             .registry
             .borrow()
             .runtime_names
-            .contains_key(symbol)
+            .contains_key(&symbol)
         {
             return;
         }
@@ -1108,6 +1173,11 @@ impl TypeChecker {
                     let name = self.generics.nominal_aliases.get(name).unwrap_or(name);
                     self.generic_type_identity(name)
                 });
+                let canonical = if self.symbols.interactions_enabled {
+                    canonical.without_effects()
+                } else {
+                    canonical
+                };
                 self.diagnostic_type_name(&canonical)
             })
             .collect::<Vec<_>>()
@@ -1703,6 +1773,7 @@ impl TypeChecker {
         self.symbols.define_func(
             f.name.clone(),
             FuncInfo {
+                effect_contracts: f.effect_contracts.clone(),
                 pure: f
                     .effect_contracts
                     .iter()
@@ -1726,6 +1797,7 @@ impl TypeChecker {
             && !self.symbols.journal.is_active()
         {
             let (name, file, id) = match &instance.item {
+                Item::Effect(_) => unreachable!("markers are never generic instances"),
                 Item::Function(f) => (f.name.clone(), f.span.file_id, f.body.id),
                 Item::Class(c) => (
                     if instance.kind.is_method_fragment() {
@@ -1755,6 +1827,7 @@ impl TypeChecker {
         self.register_shared_instantiation_types(&instance.classes);
         let item = instance.item;
         match &item {
+            Item::Effect(_) => {}
             Item::Function(f) => {
                 self.register_instance_signature(f);
                 self.check_function(f);
@@ -2098,6 +2171,7 @@ fn visit_item(
     let mut blocks = Vec::new();
     let mut initializers = Vec::new();
     match item {
+        Item::Effect(_) => {}
         Item::Function(f) => {
             for p in &mut f.params {
                 p.ty = ty(&p.ty);
@@ -2348,6 +2422,7 @@ impl Generics {
             "registry.deferred_classes" => value!(registry.deferred_classes),
             "registry.method_templates" => value!(registry.method_templates),
             "registry.instantiated_classes" => value!(registry.instantiated_classes),
+            "registry.static_views" => value!(registry.static_views),
             "registry.functions" => value!(registry.functions),
             "registry.classes" => value!(registry.classes),
             "registry.interfaces" => value!(registry.interfaces),
@@ -2388,6 +2463,7 @@ impl Generics {
             "registry.deferred_classes" => registry.deferred_classes.validate_key(key),
             "registry.method_templates" => registry.method_templates.validate_key(key),
             "registry.instantiated_classes" => registry.instantiated_classes.validate_key(key),
+            "registry.static_views" => registry.static_views.validate_key(key),
             "registry.functions" => registry.functions.validate_key(key),
             "registry.classes" => registry.classes.validate_key(key),
             "registry.interfaces" => registry.interfaces.validate_key(key),
@@ -2455,6 +2531,7 @@ impl Generics {
             "registry.instantiated_classes" => {
                 registry.instantiated_classes.restore_value(key, value)?
             }
+            "registry.static_views" => registry.static_views.restore_value(key, value)?,
             "registry.deferred_classes" => registry.deferred_classes.restore_value(key, value)?,
             "registry.method_templates" => registry.method_templates.restore_value(key, value)?,
             "registry.requested_methods" => registry.requested_methods.restore_value(key, value)?,

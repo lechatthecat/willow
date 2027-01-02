@@ -606,8 +606,8 @@ fn borrowed_interface_comparison_preserves_self_and_type_shape() {
         for param in [
             self_ty.clone(),
             Type::Generic(class, vec![self_ty.clone(), Type::Named(t)]),
-            Type::Fn(vec![Type::Named(t)], Box::new(self_ty.clone())),
-            Type::Closure(vec![self_ty.clone()], Box::new(Type::Named(t))),
+            Type::Fn(vec![Type::Named(t)], Box::new(self_ty.clone()), None),
+            Type::Closure(vec![self_ty.clone()], Box::new(Type::Named(t)), None),
             Type::FixedArray(Box::new(Type::Named(t)), 2),
         ] {
             let target = bindings.specialize(&param);
@@ -618,8 +618,8 @@ fn borrowed_interface_comparison_preserves_self_and_type_shape() {
                 Type::Generic(class, vec![]),
                 Type::FixedArray(Box::new(concrete.clone()), 3),
             ];
-            if let Type::Fn(args, ret) = &target {
-                alternatives.push(Type::Closure(args.clone(), ret.clone()));
+            if let Type::Fn(args, ret, _) = &target {
+                alternatives.push(Type::Closure(args.clone(), ret.clone(), None));
             }
             for ty in &alternatives {
                 REBUILT_TYPE_NODES.set(0);
@@ -793,8 +793,8 @@ fn borrowed_conversion_checks_callable_storage_and_nominal_ancestors() {
     let implemented = TypeId::local("Implemented");
     let other = TypeId::local("Other");
     let params = [t].into_iter().collect();
-    let exact = Type::Fn(vec![Type::Bool], Box::new(Type::I64));
-    let closure = Type::Closure(vec![Type::Bool], Box::new(Type::I64));
+    let exact = Type::Fn(vec![Type::Bool], Box::new(Type::I64), None);
+    let closure = Type::Closure(vec![Type::Bool], Box::new(Type::I64), None);
     let receiver_args = [exact.clone()];
     let bindings = InterfaceReceiver {
         class: sink,

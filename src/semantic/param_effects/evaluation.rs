@@ -224,23 +224,28 @@ impl Evaluator<'_> {
                             .borrow_mut()
                             .invoke_by(pass.body.id, &callee, &arguments);
                     if answer.bits.may() != 0 {
-                        fx.unknown.get_or_insert(span);
+                        fx.unknown(span, answer.bits.may());
                     }
                     for (target, mask) in answer.calls {
                         if mask.unknown != 0 {
-                            fx.unknown.get_or_insert(span);
+                            fx.unknown(span, mask.unknown);
                         }
                         if mask.proven | mask.bound != 0 {
+                            let active = fx.active_mask;
+                            fx.active_mask = intersect_mask(active, mask.proven | mask.bound);
                             fx.edge(target, c.min(Self::stage_cert(mask)), span, spawned, false);
+                            fx.active_mask = active;
                         }
                     }
                     for (hole, mask) in answer.holes {
                         if mask.unknown != 0 {
-                            fx.unknown.get_or_insert(span);
+                            fx.unknown(span, mask.unknown);
                         }
                         if mask.proven | mask.bound == 0 {
                             continue;
                         }
+                        let active = fx.active_mask;
+                        fx.active_mask = intersect_mask(active, mask.proven | mask.bound);
                         if let owner_stages::Hole::External(owner, argument) = hole {
                             let hole = (owner, argument);
                             if Self::lexical(pass, owner) {
@@ -249,8 +254,9 @@ impl Evaluator<'_> {
                                 fx.close(hole, span);
                             }
                         } else {
-                            fx.unknown.get_or_insert(span);
+                            fx.unknown(span, Judged::BITS);
                         }
+                        fx.active_mask = active;
                     }
                 }
                 Atom::Hole(h) => {
@@ -324,7 +330,9 @@ impl Evaluator<'_> {
             }
         }
         let holes = self.stage_call_holes(pass, target);
-        for (h, hc) in holes {
+        for (h, hc, mask) in holes {
+            let active = fx.active_mask;
+            fx.active_mask = intersect_mask(active, mask);
             let c = cert.min(hc);
             let bound = if h.0 == target {
                 args.and_then(|a| a.get(h.1 as usize))
@@ -345,6 +353,7 @@ impl Evaluator<'_> {
                     fx.close(h, span);
                 }
             }
+            fx.active_mask = active;
         }
     }
 
@@ -354,7 +363,7 @@ impl Evaluator<'_> {
         &self,
         pass: &mut Pass<'_>,
         owner: FunctionId,
-    ) -> Vec<(Hole, Cert)> {
+    ) -> Vec<(Hole, Cert, u16)> {
         use owner_stages::{Hole as StageHole, Key, Read, Renaming};
         let table_owner = self
             .foreign
@@ -394,40 +403,23 @@ impl Evaluator<'_> {
                     } else {
                         Cert::Bound
                     },
+                    mask.proven | mask.bound,
                 )
             })
             .collect()
     }
 
     pub(super) fn install_call_stage(&self, index: usize) {
-        use owner_stages::{Expr, Hole as StageHole};
+        use owner_stages::Hole as StageHole;
         let owner = self.bodies[index].id;
         let summary = &self.summaries[index];
-        let mut call = Expr::default();
-        call.calls.insert(
-            owner,
-            Judged {
-                proven: Judged::BITS,
-                ..Judged::default()
-            },
-        );
-        for (&hole, &cert) in &summary.calls {
-            let coordinate = if hole.0 == owner {
+        let call = summary.public_call(&self.bodies[index], |hole| {
+            if hole.0 == owner {
                 StageHole::Param(hole.1)
             } else {
                 StageHole::Capture(self.capture_slot(owner, hole))
-            };
-            let mut mask = Judged::default();
-            mask.insert(
-                Judged::BITS,
-                if cert == Cert::Proven {
-                    Certainty::Proven
-                } else {
-                    Certainty::Bound
-                },
-            );
-            call.holes.insert(coordinate, mask);
-        }
+            }
+        });
         self.stages.borrow_mut().update_call(owner, call);
     }
 
@@ -568,6 +560,10 @@ impl Evaluator<'_> {
             .map(|op| self.value(pass, op, rets))
             .collect();
         let mut callbacks = true;
+        let active = fx.active_mask;
+        if site.interaction_bound {
+            fx.active_mask = intersect_mask(active, HAZARD_MASK);
+        }
         fx.projection_virtual = site.projection_virtual;
         let result = match &site.callee {
             Callee::Value(op) => {
@@ -647,6 +643,7 @@ impl Evaluator<'_> {
             Callee::Opaque { .. } => Values::unknown(),
         };
         fx.projection_virtual = false;
+        fx.active_mask = active;
         // Callbacks handed to a callee without a Willow body run at its call.
         for (arg, span) in args.iter().zip(&site.arg_spans) {
             if callbacks && self.indirect.contains(span) {
@@ -683,15 +680,7 @@ impl Evaluator<'_> {
                     && local_covered.contains(&site.span)
                         | matches!(site.callee, Callee::Target(_) | Callee::Dispatch { .. })
                 {
-                    detail.locks.insert(
-                        site.span,
-                        (
-                            local.edges.clone(),
-                            local.closes.clone(),
-                            local.holes.clone(),
-                            local.unknown,
-                        ),
-                    );
+                    detail.locks.insert(site.span, local.clone());
                 }
                 covered.extend(local_covered);
                 fx.merge(local);
@@ -704,6 +693,7 @@ impl Evaluator<'_> {
         let mut summary = Summary {
             site_rets: Vec::new(),
             calls: std::mem::take(&mut fx.holes),
+            call_masks: std::mem::take(&mut fx.hole_masks),
             rets: Values::default(),
             free: BTreeSet::new(),
         };
@@ -735,6 +725,8 @@ impl Evaluator<'_> {
         if let Some(detail) = detail {
             detail.locations = fx.locations;
             detail.unknown = fx.unknown;
+            detail.unknown_mask = fx.unknown_mask;
+            detail.close_masks = fx.close_masks;
             detail.edges = fx.edges;
             detail.closes = fx.closes;
             detail.covered = covered;

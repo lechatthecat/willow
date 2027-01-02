@@ -166,7 +166,8 @@ impl UnitCodegenContext<'_> {
                     Some(crate::backend::cranelift::SlotTarget {
                         id,
                         virtual_class: vslot.map(|_| TypeId::from_source_name(class_name)),
-                        roots_receiver: vslot.is_none() && !self.async_methods.contains(&id),
+                        roots_receiver: vslot.is_none()
+                            && !self.async_methods.contains(&id.executable()),
                     })
                 }
                 _ => None,

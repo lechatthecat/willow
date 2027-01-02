@@ -1,4 +1,5 @@
 //! Query records shared by semantic analysis and source-facing commands.
+pub use super::effect_states::InteractionFacts;
 use super::operation::Operation;
 use super::{Function, Location, SymbolIdentity, symbols};
 use crate::ai::SymbolKind;
@@ -191,6 +192,8 @@ pub struct BuiltinPathCount {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EffectResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interactions: Option<Box<super::effect_states::InteractionFacts>>,
     pub schema: &'static str,
     pub effects: Vec<super::effect_states::EffectState>,
     pub reason: Option<String>,

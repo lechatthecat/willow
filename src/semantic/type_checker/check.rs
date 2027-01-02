@@ -250,6 +250,8 @@ impl TypeChecker {
     }
 
     fn check_program_items(&mut self, program: &Program) {
+        self.symbols.interactions_enabled |= program.interaction_syntax;
+        self.register_local_effects(program);
         if self.field_writes.is_none() {
             let writes = crate::semantic::field_writes::FieldWrites::from_program(program);
             self.array_evidence = writes.arrays();
@@ -264,6 +266,7 @@ impl TypeChecker {
         let mut declarations = HashMap::new();
         for item in &program.items {
             let (name, span, kind, generic) = match item {
+                Item::Effect(e) => (&e.name, e.span, "effect", false),
                 Item::Function(f) => (
                     &f.name,
                     f.span,
@@ -481,6 +484,7 @@ impl TypeChecker {
         // Pass 3: check bodies
         for item in &program.items {
             match item {
+                Item::Effect(_) => {}
                 Item::Function(f) if f.type_params.is_empty() => {
                     self.check_function_with_imports(f, contributions.as_mut());
                 }
@@ -975,6 +979,7 @@ impl TypeChecker {
         self.record_array_access(expr, &ty);
         self.record_resolved_call(expr);
         self.record_symbol_use(expr);
+        self.flow_observe_expr(expr);
         ty
     }
 
@@ -1883,7 +1888,7 @@ impl TypeChecker {
                 self.reject_builtin_function_value(name, kind, &params, *span);
                 // The type the call would have, so uses of the
                 // value do not report follow-on errors.
-                return Type::Fn(params, Box::new(ret));
+                return Type::Fn(params, Box::new(ret), None);
             }
             let builtin = (std_target.is_none()
                 && info.declaration_span == Span::dummy()
@@ -1903,7 +1908,9 @@ impl TypeChecker {
                 self.analysis_calls.insert(expr.id(), Some(target));
             }
             let arity = params.len();
-            let ty = Type::Fn(params, Box::new(ret));
+            let bound = interaction_bounds::clause(&info.effect_contracts)
+                .or_else(|| self.inferred_interaction(target, *span));
+            let ty = Type::Fn(params, Box::new(ret), bound);
             self.record_function_value(Some(target), arity, *span, &ty);
             return ty;
         }
@@ -2153,7 +2160,7 @@ impl TypeChecker {
                 // Both callable types are called the same way in source; they differ only in what codegen
                 //
                 // has to load first.
-                Type::Fn(param_types, ret) | Type::Closure(param_types, ret) => {
+                Type::Fn(param_types, ret, _) | Type::Closure(param_types, ret, _) => {
                     self.local
                         .capture_flow
                         .calls
@@ -2567,16 +2574,25 @@ impl TypeChecker {
     ) -> Type {
         self.check_ternary_condition(&t.condition, checked);
         self.local.array_access.fork();
+        self.flow_fork();
+        if matches!(t.condition.kind, ExprKind::Bool { value: false }) {
+            self.flow_unreachable();
+        }
         let then_ty = match expected {
             Some(ty) => self.check_argument_expecting(&t.then_expr, ty, checked),
             None => self.check_branch_value(&t.then_expr),
         };
         self.local.array_access.arm();
+        self.flow_arm();
+        if matches!(t.condition.kind, ExprKind::Bool { value: true }) {
+            self.flow_unreachable();
+        }
         let else_ty = match expected {
             Some(ty) => self.check_argument_expecting(&t.else_expr, ty, checked),
             None => self.check_branch_value(&t.else_expr),
         };
         self.local.array_access.join();
+        self.flow_join_branch(false);
         // Later child checks may refine the first branch's recorded type.
         let then_ty = self.refreshed_array_type(&t.then_expr, then_ty);
         let else_ty = self.refreshed_array_type(&t.else_expr, else_ty);

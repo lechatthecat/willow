@@ -193,6 +193,7 @@ pub(crate) fn hash_serialized(value: &impl Serialize) -> Result<String> {
 /// depend on its peers and must replace provisional single-body judgments.
 #[derive(Default)]
 pub(crate) struct ComponentEvidence {
+    interactions: Option<effect_states::InteractionFacts>,
     panic: Option<crate::semantic::type_checker::PanicEvidence>,
     judged: Option<crate::semantic::param_effects::Judged>,
 }
@@ -210,6 +211,9 @@ impl CapturedUnit {
         for (id, judged) in std::mem::take(&mut self.semantic.judged) {
             evidence.entry(id).or_default().judged = Some(judged);
         }
+        for (id, interactions) in std::mem::take(&mut self.semantic.interactions) {
+            evidence.entry(id).or_default().interactions = Some(interactions);
+        }
         evidence
     }
     pub(crate) fn replace_component_evidence(
@@ -217,6 +221,11 @@ impl CapturedUnit {
         id: FunctionId,
         evidence: ComponentEvidence,
     ) {
+        if let Some(interactions) = evidence.interactions {
+            self.semantic.interactions.insert(id, interactions);
+        } else {
+            self.semantic.interactions.remove(&id);
+        }
         if let Some(panic) = evidence.panic {
             self.semantic.panic_evidence.insert(id, panic);
         } else {
@@ -242,6 +251,67 @@ pub(crate) fn capture_judged_effects(
     judged: HashMap<FunctionId, crate::semantic::param_effects::Judged>,
 ) {
     unit.semantic.judged = judged;
+}
+
+pub(crate) fn capture_interactions(
+    unit: &mut CapturedUnit,
+    facts: &crate::semantic::effects::EffectFacts<crate::compiler_db::effects::EffectWitness>,
+    declarations: HashMap<FunctionId, (String, crate::parser::ast::InteractionRow)>,
+) {
+    use crate::semantic::effects::InteractionAtom;
+    for (&id, summary) in facts.iter() {
+        for bit in 0..RuntimeEffects::BIT_COUNT {
+            let effect = RuntimeEffects::from_bit(bit);
+            if let Some(crate::compiler_db::effects::EffectWitness::Declaration { owner, source }) =
+                summary.witness(effect)
+                && *owner == id
+            {
+                let mut witness = evidence::Witness::new(evidence::WitnessKind::Declaration);
+                witness.owner_key = Some(id);
+                witness.reason = Some("declared interaction bound".into());
+                witness.cause = Some(evidence::Cause::captured(
+                    Span::in_file(
+                        crate::diagnostics::FileId(source.0),
+                        source.1,
+                        source.2,
+                        0,
+                        0,
+                    ),
+                    evidence::CapabilityOperation::DeclaredInteraction,
+                ));
+                let records = unit.semantic.witnesses.entry(id).or_default();
+                records.retain(|record| record.effect != effect.bits());
+                records.push(evidence::EffectFact {
+                    effect: effect.bits(),
+                    witness,
+                    paths: None,
+                });
+                *unit.semantic.compiler_effects.entry(id).or_default() |= effect.bits();
+            }
+        }
+    }
+    unit.semantic.interactions = facts
+        .iter()
+        .filter_map(|(&id, summary)| {
+            let mut result = effect_states::InteractionFacts::default();
+            for (atom, _) in summary.interaction_atoms() {
+                match atom {
+                    InteractionAtom::Marker(name) => {
+                        result.names.insert(name.to_string());
+                    }
+                    InteractionAtom::Unknown | InteractionAtom::Parameter(..) => {
+                        result.unknown = true
+                    }
+                }
+            }
+            if let Some((text, row)) = declarations.get(&id) {
+                result.declaration = Some(text.clone());
+                result.declared = Some(row.clone());
+            }
+            (!result.names.is_empty() || result.unknown || result.declared.is_some())
+                .then_some((id, result))
+        })
+        .collect();
 }
 
 pub(crate) struct CapturedUnit {
@@ -576,6 +646,13 @@ fn capture_compiler_effects(
             let effect = RuntimeEffects::from_bit(bit);
             if effect.is_empty() || !summary.contains(effect) { return None; }
             let witness = match summary.witness(effect) {
+                Some(EffectWitness::Declaration { owner, source }) => {
+                    let mut witness = Witness::new(Kind::Declaration);
+                    witness.cause = Some(Cause::captured(Span::in_file(crate::diagnostics::FileId(source.0), source.1, source.2, 0, 0), Op::DeclaredInteraction));
+                    witness.owner_key = Some(*owner);
+                    witness.reason = Some("declared interaction bound".into());
+                    witness
+                }
                 Some(EffectWitness::Lock(w)) => {
                     let mut witness = Witness::new(Kind::Wait);
                     witness.owner_key = Some(w.owner);

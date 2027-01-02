@@ -34,6 +34,8 @@ pub enum ImpactRelation {
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct ImpactNode {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interactions: Option<effect_states::InteractionFacts>,
     pub identity: Option<SymbolIdentity>,
     pub id: String,
     pub level: usize,
@@ -432,6 +434,7 @@ impl Snapshot {
                 unknown |= f.unknown && !(callers && dead_template(f));
                 if !f.synthetic {
                     nodes.push(ImpactNode {
+                        interactions: self.semantic.interactions.get(&f.id).cloned(),
                         identity: f.identity.clone(),
                         id: f.id.clone(),
                         level: (distance[i] + 1).min(3),

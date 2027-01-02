@@ -9,6 +9,7 @@ pub(crate) mod dependencies;
 pub(crate) mod dispatch;
 pub(crate) mod effects;
 pub(crate) mod evidence;
+pub(crate) mod executable;
 pub mod ids;
 pub(crate) mod incremental;
 pub mod inputs;

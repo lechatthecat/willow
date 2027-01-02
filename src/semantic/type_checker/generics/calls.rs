@@ -1,5 +1,6 @@
 //! Generic function argument checking, inference and specialization.
 use super::*;
+
 use crate::parser::ast::ExprKind;
 use crate::semantic::ids::is_self_type_name;
 
@@ -182,6 +183,7 @@ impl TypeChecker {
                     self.generic_error(item.span(), "fixed array elements must have the same type");
                 }
             }
+            let actual = self.interaction_storage_type(actual, true, expr.span());
             let ty = Type::FixedArray(Box::new(actual), elements.len() as u64);
             self.expr_types.insert(expr.id(), ty.clone());
             self.register_empty_array_value(expr, &ty);
@@ -639,7 +641,11 @@ impl TypeChecker {
         let name = if let Some(name) = self.generics.instances.get(&key) {
             name.clone()
         } else {
-            let name = symbol(&template.name, &identity_args);
+            let name = interaction_symbol(
+                &template.name,
+                &identity_args,
+                self.symbols.interactions_enabled,
+            );
             self.record_runtime_instance_name(&name, &template.name, &args);
             self.generics.instances.insert(key.clone(), name.clone());
             let Some(fresh) = self.reserve_instantiation(&key, span) else {
@@ -742,7 +748,7 @@ impl TypeChecker {
         let Some(CheckedGenericArguments {
             params,
             imported,
-            bindings,
+            mut bindings,
             reference_places,
             actual,
         }) = self.infer_generic_call_arguments(
@@ -758,6 +764,7 @@ impl TypeChecker {
         else {
             return GenericSignatureCall::Failed;
         };
+        self.generalize_future_domains(&template.return_type, &mut bindings, span);
         let actual: Vec<_> = actual
             .into_iter()
             .zip(call_args)
@@ -1521,7 +1528,7 @@ impl TypeChecker {
             poisoned,
             span,
         } = context;
-        let (Type::Fn(formal_params, formal_ret) | Type::Closure(formal_params, formal_ret)) =
+        let (Type::Fn(formal_params, formal_ret, _) | Type::Closure(formal_params, formal_ret, _)) =
             formal
         else {
             unreachable!("deferred formals are callable")
@@ -1607,7 +1614,7 @@ fn open_lambda_parameter(
     formal: &Type,
     unbound: impl Fn(&str) -> bool,
 ) -> bool {
-    let (Type::Fn(formal_params, _) | Type::Closure(formal_params, _)) = formal else {
+    let (Type::Fn(formal_params, _, _) | Type::Closure(formal_params, _, _)) = formal else {
         return false;
     };
     lambda

@@ -244,14 +244,22 @@ pub enum Type<Name = String> {
     /// The kinds differ only in what the checker knows about the environment:
     /// a `Fn` is usable wherever a [`Type::Closure`] is expected (top-level
     /// subsumption, no conversion code); the reverse is rejected.
-    Fn(Vec<Type<Name>>, Box<Type<Name>>),
+    Fn(
+        Vec<Type<Name>>,
+        Box<Type<Name>>,
+        Option<std::sync::Arc<EffectClause>>,
+    ),
     /// Reference mode in a callable parameter slot; never a first-class value.
     Reference(Box<Type<Name>>, bool),
     /// `fn(T1, T2) -> R`, task-local kind: the captured environment may hold
     /// mutable or non-Send state, so the value is neither Send nor Sync.
     /// Written `fn(...)` annotations default to this kind outside the
     /// Send-required positions ([`SEND_ONLY_BUILTINS`] arguments).
-    Closure(Vec<Type<Name>>, Box<Type<Name>>),
+    Closure(
+        Vec<Type<Name>>,
+        Box<Type<Name>>,
+        Option<std::sync::Arc<EffectClause>>,
+    ),
     /// Bottom type — coerces to any type (used for panic/return arms in match)
     Never,
 }
@@ -282,11 +290,16 @@ thread_local! {
     pub(crate) static REBUILT_TYPE_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[path = "effect_clause.rs"]
+mod effect_clause;
 #[path = "type_tree.rs"]
 mod type_tree;
+pub use effect_clause::{EffectClause, EffectDecl, EffectName, InteractionRow};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Program {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interaction_syntax: bool,
     /// Compiler-owned nominal identities carried across generic instantiation
     /// scopes. Synthetic aliases cannot be spelled by source programs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -327,6 +340,7 @@ pub struct ImportDecl {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Item {
+    Effect(EffectDecl),
     Function(FunctionDecl),
     Class(ClassDecl),
     Enum(EnumDecl),
@@ -398,6 +412,8 @@ pub struct InterfaceDecl {
 /// A built-in negative effect contract on a callable declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum EffectContractKind {
+    Uses,
+    NoNamed,
     /// A compiler-only body constraint, checked separately from waiting effects.
     Pure,
     Verified,
@@ -437,6 +453,8 @@ impl EffectContractKind {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Uses => "uses",
+            Self::NoNamed => "no_named",
             Self::Pure => "pure",
             Self::Verified => "verified",
             Self::VerificationHeap => "verified_heap",
@@ -461,7 +479,12 @@ impl EffectContractKind {
     pub fn forbidden(self) -> willow_abi::RuntimeEffects {
         use willow_abi::RuntimeEffects as E;
         match self {
-            Self::Pure | Self::Verified | Self::VerificationHeap | Self::Sending => E::NONE,
+            Self::Pure
+            | Self::Verified
+            | Self::VerificationHeap
+            | Self::Sending
+            | Self::Uses
+            | Self::NoNamed => E::NONE,
             Self::NoWait => E::MAY_BLOCK.union(E::MAY_SUSPEND),
             Self::NoBlock => E::MAY_BLOCK,
             Self::NoSuspend => E::MAY_SUSPEND,
@@ -481,8 +504,28 @@ impl EffectContractKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EffectContract {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction: Option<std::sync::Arc<EffectClause>>,
     pub kind: EffectContractKind,
     pub span: Span,
+}
+
+impl EffectContract {
+    pub fn display_name(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(clause) = &self.interaction {
+            let names = clause
+                .names
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if self.kind == EffectContractKind::NoNamed {
+                return format!("no_{names}").into();
+            }
+            return clause.source_text().into();
+        }
+        self.kind.name().into()
+    }
 }
 
 /// A required method signature inside an interface (no body).

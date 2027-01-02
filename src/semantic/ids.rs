@@ -56,6 +56,28 @@ pub(crate) fn register_monomorph_name(name: &str, source: &str, suffix: &str) {
     SymbolInterner::current()
         .with_table_mut(|table| table.names.register_monomorph(name, source, suffix));
 }
+/// Executable specialization aliases are separate from semantic IDs. Only
+/// storage lowering and emission consult them; type/effect checking never does.
+pub(crate) fn register_executable_name(semantic: &str, executable: &str) {
+    SymbolInterner::current()
+        .with_table_mut(|table| table.names.register_executable(semantic, executable));
+}
+pub(crate) fn has_executable_aliases() -> bool {
+    SymbolInterner::try_current()
+        .is_some_and(|symbols| symbols.inner.table.borrow().names.has_executables())
+}
+pub(crate) fn executable_name(name: &str) -> String {
+    let symbols = SymbolInterner::current();
+    let table = symbols.inner.table.borrow();
+    if let Some(executable) = table.names.executable(name) {
+        return executable.to_owned();
+    }
+    QualifiedName::from_segments(
+        name.split("::")
+            .map(|segment| table.names.executable(segment).unwrap_or(segment)),
+    )
+}
+
 pub(crate) fn synthetic_name_kind(name: &str) -> SyntheticKind {
     SymbolInterner::try_current().map_or(SyntheticKind::Source, |symbols| {
         symbols
@@ -812,6 +834,22 @@ impl TypeId {
         self.0.with_table(|table| table.self_type == Some(self))
     }
 
+    /// Erased storage identity; used exclusively after semantic checking.
+    pub(crate) fn executable(self) -> Self {
+        let replacement = self.0.with_table(|table| {
+            let spelling = &table.types[self.0.index as usize];
+            table
+                .names
+                .executable(&spelling.name)
+                .map(|name| (spelling.clone(), name.to_owned()))
+        });
+        let Some((spelling, name)) = replacement else {
+            return self;
+        };
+        let _symbols = self.0.owner().enter();
+        Self::intern_in(spelling.module, spelling.namespace.as_deref(), &name)
+    }
+
     pub fn local(name: impl AsRef<str>) -> Self {
         Self::intern(None, name.as_ref())
     }
@@ -1022,6 +1060,35 @@ impl FunctionId {
         self.0
             .with_table(|table| table.functions[self.0.index as usize].kind)
     }
+    /// Erased executable identity; semantic call graphs retain the original.
+    pub(crate) fn executable(self) -> Self {
+        let replacement = self.0.with_table(|table| {
+            let spelling = &table.functions[self.0.index as usize];
+            let name = table.names.executable(&spelling.name);
+            let owner = spelling
+                .owner
+                .as_deref()
+                .and_then(|owner| table.names.executable(owner));
+            (name.is_some() || owner.is_some()).then(|| {
+                (
+                    spelling.clone(),
+                    name.map(str::to_owned),
+                    owner.map(str::to_owned),
+                )
+            })
+        });
+        let Some((spelling, name, owner)) = replacement else {
+            return self;
+        };
+        let _symbols = self.0.owner().enter();
+        Self::intern_in(
+            spelling.module,
+            spelling.namespace.as_deref(),
+            owner.as_deref().or(spelling.owner.as_deref()),
+            name.as_deref().unwrap_or(&spelling.name),
+        )
+    }
+
     pub fn free(name: impl AsRef<str>) -> Self {
         Self::intern(None, None, name.as_ref())
     }

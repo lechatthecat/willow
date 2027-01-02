@@ -32,7 +32,7 @@ fn session(n: usize) -> QuerySession {
         unknown: false,
         unresolved: vec![],
     };
-    let ty = Type::Fn(vec![], Box::new(Type::Void));
+    let ty = Type::Fn(vec![], Box::new(Type::Void), None);
     let mut facts = SemanticFacts::default();
     for (id, kind) in [
         ("root", "function"),

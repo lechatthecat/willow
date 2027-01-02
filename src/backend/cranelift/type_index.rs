@@ -40,14 +40,19 @@ impl TypeScope {
             };
             match binding {
                 Some(TypeBinding::Alias(next)) => current = *next,
-                Some(TypeBinding::Canonical(target)) => return *target,
+                Some(TypeBinding::Canonical(target)) => return target.executable(),
                 // The receiver prefix names the entry file's identity in
                 // every unit: no unit's own alias may answer to it.
                 //
-                None => return current.foreign_receiver_target().unwrap_or(current),
+                None => {
+                    return current
+                        .foreign_receiver_target()
+                        .unwrap_or(current)
+                        .executable();
+                }
             }
         }
-        *id
+        id.executable()
     }
     fn insert(&mut self, id: TypeId, binding: TypeBinding) -> Option<TypeBinding> {
         if let Some(unit) = &self.unit {
@@ -102,7 +107,7 @@ impl TypeKey for TypeId {
     }
     fn declare(&self, scope: &mut TypeScope) -> TypeId {
         scope.restore(&self.to_string(), None);
-        *self
+        self.executable()
     }
 }
 impl TypeKey for (TypeId, TypeId) {

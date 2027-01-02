@@ -1613,7 +1613,7 @@ impl TypeChecker {
             }
             // The callback's returned references are opaque,
             // just like the result of an ordinary call.
-            if let Some(Type::Fn(_, output) | Type::Closure(_, output)) = call
+            if let Some(Type::Fn(_, output, _) | Type::Closure(_, output, _)) = call
                 .args
                 .first()
                 .and_then(|arg| self.expr_types.get(&arg.expr.id()))

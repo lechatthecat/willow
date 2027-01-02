@@ -389,6 +389,7 @@ impl TypeChecker {
     pub(super) fn check_expr_expecting(&mut self, expr: &Expr, expected: &Type) -> Type {
         let generation = self.error_generation;
         let ty = self.check_expr_expecting_inner(expr, expected, false);
+        self.record_interaction_transfer(&ty, expected, expr.span);
         self.record_contextual_type(expr, ty, generation)
     }
 
@@ -404,6 +405,7 @@ impl TypeChecker {
         // Arity and name recovery can skip a child during the independent pass.
         let checked = checked && self.expr_types.contains_key(&expr.id());
         let ty = self.check_expr_expecting_inner(expr, expected, checked);
+        self.record_interaction_transfer(&ty, expected, expr.span);
         self.record_contextual_type(expr, ty, generation)
     }
 
@@ -421,6 +423,7 @@ impl TypeChecker {
         self.expr_types.insert(expr.id(), ty.clone());
         self.register_empty_array_value(expr, &ty);
         self.record_array_access(expr, &ty);
+        self.flow_observe_expr(expr);
         ty
     }
 
@@ -560,7 +563,8 @@ impl TypeChecker {
             Type::FixedArray(elem, n),
         ) = (expr, expected)
         {
-            self.check_array_literal_expecting(elements, Some(elem), checked, false);
+            let checked_array =
+                self.check_array_literal_expecting(elements, Some(elem), checked, false);
             if elements.len() as u64 != *n {
                 self.push(
                     Diagnostic::new(
@@ -571,7 +575,11 @@ impl TypeChecker {
                     .with_label(Label::primary(expr.span(), "array length mismatch")),
                 );
             }
-            return expected.clone();
+            return if let Type::Array(element) = &checked_array {
+                Type::FixedArray(element.clone(), *n)
+            } else {
+                checked_array
+            };
         }
         // Freeze preserves type arguments while changing collection mutability.
         // Check the receiver once with that context; ordinary values and explicit
@@ -626,7 +634,7 @@ impl TypeChecker {
                 && let Some(actual) = self.expr_types.get(&_lambda_id.to_owned())
                 && (actual == expected
                     || matches!((actual, expected),
-                    (Type::Fn(args, ret), Type::Closure(params, result)) if args == params && ret == result))
+                    (Type::Fn(args, ret, _), Type::Closure(params, result, _)) if args == params && ret == result))
                 && !self
                     .local
                     .failed_checks
@@ -1029,6 +1037,7 @@ impl TypeChecker {
         result: Type,
         checked: bool,
     ) -> Type {
+        let mut result = result;
         // `void` carries no runtime value, so a single `void` payload may be
         // omitted (`Ok()` for `Result<void, E>`). This is the unqualified
         // counterpart of the already-supported `Result::Ok()` form.
@@ -1049,8 +1058,12 @@ impl TypeChecker {
                 .with_label(Label::primary(c.span, "wrong number of arguments")),
             );
         }
+        let mut actual_payloads = self.symbols.interactions_enabled.then(Vec::new);
         for (param_ty, arg) in payload_types.iter().zip(c.args.iter()) {
             let arg_ty = self.check_argument_expecting(&arg.expr, param_ty, checked);
+            if let Some(payloads) = &mut actual_payloads {
+                payloads.push(arg_ty.clone());
+            }
             if !self.types_compatible(param_ty, &arg_ty) {
                 let diagnostic = Diagnostic::new(
                     Severity::Error,
@@ -1069,6 +1082,9 @@ impl TypeChecker {
         self.record_variant_use(enum_name, &c.callee, c.span);
         self.enum_variant_resolutions
             .insert(c.id, enum_name.to_string());
+        if let Some(payloads) = actual_payloads {
+            self.retain_variant_provenance(enum_name, &c.callee, &mut result, &payloads);
+        }
         result
     }
 
@@ -1150,6 +1166,7 @@ impl TypeChecker {
         result: Type,
         checked: bool,
     ) -> Type {
+        let mut result = result;
         self.record_variant_use(enum_name, &call.method, call.method_span);
         // This contextual path bypasses check_expr/record_symbol_use.
         self.record_type_use(&call.class, &result, call.span);
@@ -1185,8 +1202,12 @@ impl TypeChecker {
                 .with_label(Label::primary(call.span, "wrong number of arguments")),
             );
         }
+        let mut actual_payloads = self.symbols.interactions_enabled.then(Vec::new);
         for (param_ty, arg) in payload_types.iter().zip(call.args.iter()) {
             let arg_ty = self.check_argument_expecting(&arg.expr, param_ty, checked);
+            if let Some(payloads) = &mut actual_payloads {
+                payloads.push(arg_ty.clone());
+            }
             if !self.types_compatible(param_ty, &arg_ty) {
                 if crate::parser::tuples::is_tuple(enum_name) {
                     self.push(
@@ -1222,7 +1243,68 @@ impl TypeChecker {
                 self.push(self.with_callable_kind_help(diagnostic, &result, &actual_result));
             }
         }
+        if let Some(payloads) = actual_payloads {
+            self.retain_variant_provenance(enum_name, &call.method, &mut result, &payloads);
+        }
         result
+    }
+
+    /// Context supplies payload shape, but inferred origins in that context
+    /// describe the actual constructed values, not a prior destination value. Follow the variant's generic
+    /// templates once, for both qualified and unqualified constructors.
+    fn retain_variant_provenance(
+        &self,
+        enum_name: &str,
+        variant_name: &str,
+        result: &mut Type,
+        payloads: &[Type],
+    ) {
+        let Type::Generic(_, args) = result else {
+            return;
+        };
+        let Some(info) = self.symbols.lookup_enum(enum_name) else {
+            return;
+        };
+        let Some(variant) = info.variants.iter().find(|v| v.name == variant_name) else {
+            return;
+        };
+        let indices: HashMap<_, _> = info
+            .type_params
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| args.get(*i).is_some_and(Self::has_inferred_interactions))
+            .map(|(i, n)| (n, i))
+            .collect();
+        if indices.is_empty() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut pending: Vec<_> = variant.payload_types.iter().zip(payloads).collect();
+        while let Some((template, actual)) = pending.pop() {
+            match (template, actual) {
+                (Type::Named(name), actual) if indices.contains_key(name) => {
+                    if let Some(arg) = args.get_mut(indices[name]) {
+                        if seen.insert(indices[name]) {
+                            *arg = Self::replace_inferred_values(arg, actual);
+                        } else if let Some(joined) = self.join_interaction_types(arg, actual) {
+                            *arg = joined;
+                        }
+                    }
+                }
+                (
+                    Type::Fn(tp, tr, _) | Type::Closure(tp, tr, _),
+                    Type::Fn(ap, ar, _) | Type::Closure(ap, ar, _),
+                ) => {
+                    pending.push((tr, ar));
+                    pending.extend(tp.iter().zip(ap));
+                }
+                (Type::Generic(_, t), Type::Generic(_, a)) => pending.extend(t.iter().zip(a)),
+                (Type::Array(t), Type::Array(a))
+                | (Type::FixedArray(t, _), Type::FixedArray(a, _))
+                | (Type::Reference(t, _), Type::Reference(a, _)) => pending.push((t, a)),
+                _ => {}
+            }
+        }
     }
 
     /// Reconstruct the qualified variant's inferred enum type for its legacy
@@ -1767,7 +1849,7 @@ impl TypeChecker {
         }
 
         // References are invariant, but import aliases still name the same type.
-        if !self.same_type_identity(&param.ty, &place.ty) {
+        if !self.same_storage_identity(&param.ty, &place.ty) {
             let mut diagnostic = Diagnostic::new(
                 Severity::Error,
                 ErrorCode::E0201,

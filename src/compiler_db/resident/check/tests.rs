@@ -3569,6 +3569,114 @@ fn retained_contracts_report_all_callers_and_full_witnesses() {
 }
 
 #[test]
+fn positive_effect_retained_contracts_match_cold_after_body_rewire() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    for contract in ["@pure", "@effects(no_db)", ""] {
+        let bound = if contract.is_empty() { "uses {}" } else { "" };
+        let clean = format!(
+            "effect db; fn entry()->void uses {{db}}{{}} fn path(){{entry();}} fn leaf(){{}} {contract} fn caller()->void {bound}{{leaf();}} fn main(){{caller();}}"
+        );
+        let mut revision = CheckingRevision::default();
+        compare_edit(&mut revision, &path, &clean, true);
+        let changed = clean.replace("fn leaf(){}", "fn leaf(){path();}");
+        let result = compare_edit(&mut revision, &path, &changed, false);
+        assert!(
+            result.0.iter().any(|diagnostic| {
+                let text = diagnostic.to_string();
+                text.contains("E2610") && text.contains("caller -> leaf -> path -> entry")
+            }),
+            "{contract} {bound}: {:?}",
+            result.0
+        );
+        compare_edit(&mut revision, &path, &clean, true);
+    }
+    let clean = "effect db; fn entry()->void uses {db}{} fn leaf(){} class Hook{pub f:fn()->void uses {};} fn main(){let h=new Hook(leaf);}";
+    let mut revision = CheckingRevision::default();
+    compare_edit(&mut revision, &path, clean, true);
+    compare_edit(
+        &mut revision,
+        &path,
+        &clean.replace("fn leaf(){}", "fn leaf(){entry();}"),
+        false,
+    );
+    compare_edit(&mut revision, &path, clean, true);
+    let provider = project.0.join("store.wi");
+    let provider_clean =
+        "module store; pub effect db; pub fn entry()->void uses {db}{} pub fn leaf(){}";
+    std::fs::write(&provider, provider_clean).unwrap();
+    let imported = "import store; class Hook{pub f:fn()->void uses {};} fn main(){let h=new Hook(store::leaf);}";
+    let mut revision = CheckingRevision::default();
+    compare_edit(&mut revision, &path, imported, true);
+    std::fs::write(
+        &provider,
+        provider_clean.replace("fn leaf(){}", "fn leaf(){entry();}"),
+    )
+    .unwrap();
+    compare_edit(&mut revision, &path, imported, false);
+    std::fs::write(&provider, provider_clean).unwrap();
+    compare_edit(&mut revision, &path, imported, true);
+}
+
+#[test]
+fn positive_effect_loop_readers_match_cold_replay() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let provider = project.0.join("store.wi");
+    let quiet = "module store; pub effect db; pub fn entry()->void uses {db}{} pub fn leaf(){}";
+    let loud = quiet.replace("fn leaf(){}", "fn leaf(){entry();}");
+    let source = "import store; fn quiet(){} class Hook{pub f:fn()->void uses {};} fn main(){let mut f=quiet;for i in 0..2{let h=new Hook(f);f=store::leaf;}}";
+    let mut revision = CheckingRevision::default();
+    for (provider_source, valid) in [(quiet, true), (loud.as_str(), false), (quiet, true)] {
+        std::fs::write(&provider, provider_source).unwrap();
+        let result = compare_edit(&mut revision, &path, source, valid);
+        if !valid {
+            assert!(
+                result
+                    .0
+                    .iter()
+                    .any(|error| error.to_string().contains("E2610")),
+                "{:?}",
+                result.0
+            );
+        }
+    }
+    let shifted = source.replace("fn main(){", "fn main(){\n\n");
+    compare_edit(&mut revision, &path, &shifted, true);
+    std::fs::write(&provider, &loud).unwrap();
+    compare_edit(&mut revision, &path, &shifted, false);
+    std::fs::write(&provider, quiet).unwrap();
+    compare_edit(&mut revision, &path, source, true);
+}
+
+#[test]
+fn positive_effect_capture_edits_match_cold_replay() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    for (body, valid) in [
+        ("let x=1;", true),
+        ("f=quiet;", true),
+        ("f=loud;", false),
+        ("f=quiet;", true),
+        ("let x=1;", true),
+        ("let h=||{f=loud;};h();", false),
+        ("let h=||{f=quiet;};h();", true),
+    ] {
+        let source = format!(
+            "fn quiet(){{}} fn loud(){{println(1);}} fn take(f:fn()->void uses {{}}){{}} fn main(){{let mut f=quiet;let g=||{{{body}}};g();take(f);}}"
+        );
+        compare_edit(&mut revision, &path, &source, valid);
+    }
+    compare_edit(
+        &mut revision,
+        &path,
+        "fn quiet(){} fn take(f:fn()->void uses {}){} fn main(){let mut f=quiet;take(f);}",
+        true,
+    );
+}
+
+#[test]
 fn retained_contract_includes_unchanged_callee_path_after_rewire() {
     let project = super::super::tests::Project::new();
     let path = project.0.join("main.wi");
@@ -5571,3 +5679,22 @@ mod wait_dispatch;
 
 #[path = "tests/current_projection.rs"]
 mod current_projection;
+
+#[test]
+fn positive_effect_guard_edits_match_cold_replay() {
+    let project = super::super::tests::Project::new();
+    let path = project.0.join("main.wi");
+    let mut revision = CheckingRevision::default();
+    for guard in [
+        "change()",
+        "true && change()",
+        "let Some(_) = Option::Some(0) && change()",
+    ] {
+        for (write, valid) in [("quiet", true), ("loud", false), ("quiet", true)] {
+            let source = format!(
+                "fn quiet(){{}}fn loud(){{println(1);}}fn take(f:fn()->void uses {{}}){{}}fn main(){{let mut f=quiet;let change=||{{f={write};return false;}};match 0{{_ if {guard}=>{{return;}},_=>{{take(f);}}}}}}"
+            );
+            compare_edit(&mut revision, &path, &source, valid);
+        }
+    }
+}

@@ -394,6 +394,14 @@ pub struct CallProjection {
 /// What one body can reach.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallSites {
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        with = "crate::compiler_db::map_entries"
+    )]
+    pub effect_masks: HashMap<FunctionId, u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_effect_mask: Option<u16>,
     /// Statically resolved targets, including the unit-local virtual-dispatch union.
     pub targets: BTreeSet<FunctionId>,
     /// Targets reached exclusively through `spawn`. A direct call to the same
@@ -434,6 +442,14 @@ impl CallProjection {
 }
 
 impl CallSites {
+    pub(crate) fn unknown_mask(&self) -> willow_abi::RuntimeEffects {
+        self.unknown_effect_mask.map_or(
+            willow_abi::RuntimeEffects::ALL.union(willow_abi::RuntimeEffects::MAY_CHECKED_PANIC),
+            |mask| {
+                crate::semantic::effects::stored_effect_bits(mask).expect("checked unknown mask")
+            },
+        )
+    }
     /// Establish provenance before aggregating a typed source call. Existing
     /// unclassified edges are conservative direct contributions.
     pub(crate) fn classify_call(
@@ -478,6 +494,7 @@ impl CallSites {
     /// Record one call without losing a direct edge when another occurrence
     /// starts the same callable as a separate task.
     pub fn record_target(&mut self, target: FunctionId, spawned: bool) {
+        self.effect_masks.remove(&target);
         let new = self.targets.insert(target);
         if !spawned {
             self.spawned_only.remove(&target);
@@ -489,6 +506,33 @@ impl CallSites {
     /// Union body observations. A target inserted without execution metadata
     /// is an ordinary call, including targets restored from older artifacts.
     pub fn merge(&mut self, sites: Self) {
+        let mut masks = BTreeMap::new();
+        if !self.effect_masks.is_empty() || !sites.effect_masks.is_empty() {
+            for &target in &sites.targets {
+                let incoming = sites.effect_masks.get(&target).copied();
+                let mask = if self.targets.contains(&target) {
+                    self.effect_masks
+                        .get(&target)
+                        .copied()
+                        .zip(incoming)
+                        .map(|(a, b)| a | b)
+                } else {
+                    incoming
+                };
+                if let Some(mask) = mask {
+                    masks.insert(target, mask);
+                }
+            }
+        }
+        if sites.has_unknown {
+            self.unknown_effect_mask = if self.has_unknown {
+                self.unknown_effect_mask
+                    .zip(sites.unknown_effect_mask)
+                    .map(|(a, b)| a | b)
+            } else {
+                sites.unknown_effect_mask
+            };
+        }
         if self.projection.is_some() || sites.projection.is_some() {
             let had_unknown = self.has_unknown;
             let projection = self.classify_existing();
@@ -532,6 +576,7 @@ impl CallSites {
         for target in sites.targets {
             self.record_target(target, sites.spawned_only.contains(&target));
         }
+        self.effect_masks.extend(masks);
         self.unknown_span = self.unknown_span.or(sites.unknown_span);
         self.indirect_spans.extend(sites.indirect_spans);
         self.virtual_spans.extend(sites.virtual_spans);
@@ -545,7 +590,10 @@ impl CallSites {
     /// compiler's checked-panic bit, which is not part of runtime `ALL`.
     pub fn transmission_mask(&self, target: &FunctionId) -> willow_abi::RuntimeEffects {
         use willow_abi::RuntimeEffects;
-        let all = RuntimeEffects::ALL.union(RuntimeEffects::MAY_CHECKED_PANIC);
+        let all = self.effect_masks.get(target).map_or(
+            RuntimeEffects::ALL.union(RuntimeEffects::MAY_CHECKED_PANIC),
+            |&mask| crate::semantic::effects::stored_effect_bits(mask).expect("checked edge mask"),
+        );
         if self.spawned_only.contains(target) {
             all.difference(RuntimeEffects::MAY_SUSPEND)
         } else {
@@ -1141,6 +1189,8 @@ mod tests {
         graph.merge(
             id,
             CallSites {
+                effect_masks: Default::default(),
+                unknown_effect_mask: None,
                 unsupported_initialization: Default::default(),
                 call_spans: Default::default(),
                 indirect_spans: Default::default(),
@@ -1156,6 +1206,8 @@ mod tests {
         graph.merge(
             id,
             CallSites {
+                effect_masks: Default::default(),
+                unknown_effect_mask: None,
                 unsupported_initialization: Default::default(),
                 call_spans: Default::default(),
                 indirect_spans: Default::default(),

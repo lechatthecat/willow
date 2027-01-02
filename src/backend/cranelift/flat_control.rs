@@ -16,7 +16,7 @@ pub(super) fn callable_capability(
         .as_deref()
         .expect("callable symbol");
     let id = functions.scope().lookup_id(name);
-    if cooperative.contains(&id) {
+    if cooperative.contains(&id.executable()) {
         willow_abi::dispatch_layout::RESUMABLE
     } else {
         willow_abi::dispatch_layout::NATIVE

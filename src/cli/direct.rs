@@ -913,6 +913,7 @@ fn human_items_with_effects(
             ));
             let mut effects = Vec::new();
             effect_state_lines(&node.effects, &mut effects);
+            interaction_lines(node.interactions.as_ref(), &mut effects);
             for line in effects {
                 lines.push(format!("    {line}"));
             }
@@ -1135,11 +1136,30 @@ fn builtin_path_lines(
     }
 }
 
+fn interaction_lines(
+    facts: Option<&willow_compiler::ai::query_result::InteractionFacts>,
+    lines: &mut impl LineSink,
+) {
+    let Some(facts) = facts else {
+        return;
+    };
+    if let Some(bound) = &facts.declaration {
+        lines.push(format!("Declared interactions: {bound}"));
+    }
+    for name in &facts.names {
+        lines.push(format!("effect {name}: may"));
+    }
+    if facts.unknown {
+        lines.push("Named interactions: unknown".into());
+    }
+}
+
 /// Use the already selected first witness; do not traverse evidence chains.
 fn short_effect_lines(
     result: &willow_compiler::ai::query_result::EffectResult,
     lines: &mut impl LineSink,
 ) {
+    interaction_lines(result.interactions.as_deref(), lines);
     use willow_compiler::ai::query_result::State;
     for effect in &result.effects {
         let state = match effect.state {
@@ -1172,6 +1192,7 @@ fn effect_lines(
     explain: bool,
     lines: &mut impl LineSink,
 ) {
+    interaction_lines(result.interactions.as_deref(), lines);
     effect_state_lines(&result.effects, lines);
     if let Some(causes) = &result.unknown_causes {
         for cause in causes.iter().take(if all { usize::MAX } else { 50 }) {
@@ -2021,6 +2042,7 @@ impl Serialize for ImpactJson<'_> {
         use serde::ser::SerializeStruct;
         let value = self.0;
         let len = 6
+            + usize::from(value.interactions.is_some())
             + usize::from(value.kind.is_some())
             + usize::from(value.relation.is_some())
             + usize::from(value.selector.is_some());
@@ -2033,6 +2055,9 @@ impl Serialize for ImpactJson<'_> {
             "identity",
             &value.identity.as_ref().map(SymbolIdentityJson::from),
         )?;
+        if let Some(interactions) = &value.interactions {
+            row.serialize_field("interactions", interactions)?;
+        }
         if let Some(kind) = value.kind {
             row.serialize_field("kind", &kind)?;
         }
@@ -2071,6 +2096,10 @@ fn encode_impact_row(row: &mut Vec<u8>, value: &willow_compiler::ai::ImpactNode)
         encode_identity(row, identity)?;
     } else {
         row.extend_from_slice(b"null");
+    }
+    if let Some(interactions) = &value.interactions {
+        row.extend_from_slice(b",\"interactions\":");
+        serde_json::to_writer(&mut *row, interactions)?;
     }
     if let Some(kind) = value.kind {
         row.extend_from_slice(b",\"kind\":");

@@ -207,6 +207,7 @@ impl ContractLevels {
 
 /// Contract inputs shared by every graph of one judgment.
 struct ContractExtras<'a> {
+    public: &'a HashMap<FunctionId, EffectSummary<EffectWitness>>,
     graph: &'a CallGraph,
     allocations: &'a HashMap<FunctionId, Span>,
     lambdas: &'a HashSet<FunctionId>,
@@ -255,7 +256,7 @@ thread_local! {
 }
 
 /// Each function's next hop toward a witness, with the call span.
-type WitnessPaths = HashMap<FunctionId, (FunctionId, Option<Span>)>;
+pub(super) type WitnessPaths = HashMap<FunctionId, (FunctionId, Option<Span>)>;
 
 /// A shared next-hop forest per forbidden bit. Each edge is examined once;
 /// rendering a diagnostic then costs only the length of its emitted chain.
@@ -264,13 +265,27 @@ fn witness_paths(
     facts: &EffectFacts<EffectWitness>,
     bit: RuntimeEffects,
 ) -> WitnessPaths {
+    witness_paths_by(
+        graph,
+        facts,
+        |summary| summary.witness(bit),
+        |mask| mask.intersects(bit),
+    )
+}
+
+pub(super) fn witness_paths_by<'a>(
+    graph: &CallGraph,
+    facts: &'a EffectFacts<EffectWitness>,
+    witness: impl Fn(&'a EffectSummary<EffectWitness>) -> Option<&'a EffectWitness>,
+    transmitted: impl Fn(RuntimeEffects) -> bool,
+) -> WitnessPaths {
     let mut owners = HashMap::new();
     let mut queue = VecDeque::new();
     let mut visited = HashSet::new();
     for (&id, summary) in facts.iter() {
         #[cfg(test)]
         PATH_WORK.with(|n| n.set(n.get() + 1));
-        let Some(owner) = summary.witness(bit).and_then(EffectWitness::contract_owner) else {
+        let Some(owner) = witness(summary).and_then(EffectWitness::contract_owner) else {
             continue;
         };
         owners.insert(id, owner);
@@ -289,15 +304,20 @@ fn witness_paths(
         for callee in &sites.targets {
             #[cfg(test)]
             PATH_WORK.with(|n| n.set(n.get() + 1));
-            if sites.transmission_mask(callee).intersects(bit)
+            if transmitted(sites.transmission_mask(callee))
                 && owners.contains_key(caller)
-                && owners.get(caller) == owners.get(callee)
+                && (owners.get(caller) == owners.get(callee) || owners.get(caller) == Some(callee))
             {
                 reverse
                     .entry(*callee)
                     .or_default()
                     .push((*caller, sites.call_spans.get(callee).copied()));
             }
+        }
+    }
+    for &owner in owners.values() {
+        if visited.insert(owner) {
+            queue.push_back(owner);
         }
     }
     let mut next = HashMap::new();
@@ -449,8 +469,91 @@ fn source_span_index(program: &Program) -> HashMap<(u32, usize, usize), Span> {
     index
 }
 
+fn foreign_contract_effects(program: &Program) -> HashMap<FunctionId, RuntimeEffects> {
+    program
+        .items
+        .iter()
+        .filter_map(|item| {
+            let Item::Function(f) = item else {
+                return None;
+            };
+            let bridge = f.rust_bridge.as_ref()?;
+            // A reviewed `nonblocking` declaration does not wait; an
+            // `@effects(no_io)` declaration performs no I/O.
+            let mut effects = if bridge.assumes_no_block() {
+                RuntimeEffects::NONE
+            } else {
+                RuntimeEffects::MAY_SUSPEND
+            };
+            if !bridge.assumes_no_io() {
+                effects = effects
+                    .union(RuntimeEffects::MAY_IO)
+                    .union(RuntimeEffects::IO_CATEGORIES);
+            }
+            // Same identity as the effect summaries: a namespaced
+            // declaration `ns::f` is `f` in namespace `ns`.
+            Some((FunctionId::free_from_source_name(&f.name), effects))
+        })
+        .collect()
+}
+
+/// Built-in obligations keep their fixed-size, allocation-free index. Named
+/// obligations allocate a sparse index only in programs that use them.
+#[derive(Default)]
+struct ContractSet {
+    fixed: [Option<EffectContract>; 15],
+    #[expect(
+        clippy::box_collection,
+        reason = "Named contracts add one word to the allocation-free builtin index when absent"
+    )]
+    named: Option<Box<std::collections::BTreeMap<String, EffectContract>>>,
+}
+impl ContractSet {
+    fn insert(&mut self, contract: EffectContract) -> bool {
+        let index = match contract.kind {
+            EffectContractKind::Pure => 3,
+            EffectContractKind::Verified => 4,
+            EffectContractKind::Sending | EffectContractKind::VerificationHeap => return false,
+            EffectContractKind::NoWait => 0,
+            EffectContractKind::NoBlock => 1,
+            EffectContractKind::NoSuspend => 2,
+            EffectContractKind::NoIo => 5,
+            EffectContractKind::NoFsWrite => 9,
+            EffectContractKind::NoFsRead => 10,
+            EffectContractKind::NoConsole => 11,
+            EffectContractKind::NoNet => 12,
+            EffectContractKind::NoProcess => 13,
+            EffectContractKind::NoOtherIo => 14,
+            EffectContractKind::NoIoExceptCallbacks => 8,
+            EffectContractKind::NoPanic => 6,
+            EffectContractKind::NoAlloc => 7,
+            EffectContractKind::Uses | EffectContractKind::NoNamed => {
+                let key = contract.display_name().into_owned();
+                let map = self.named.get_or_insert_with(Default::default);
+                if let std::collections::btree_map::Entry::Vacant(entry) = map.entry(key) {
+                    entry.insert(contract);
+                    return true;
+                }
+                return false;
+            }
+        };
+        if self.fixed[index].is_some() {
+            return false;
+        }
+        self.fixed[index] = Some(contract);
+        true
+    }
+    fn values(&self) -> impl Iterator<Item = &EffectContract> {
+        self.fixed
+            .iter()
+            .flatten()
+            .chain(self.named.iter().flat_map(|map| map.values()))
+    }
+}
+
 // Purity is a body constraint, not a RuntimeEffects bit. Testing containment
 // of its empty forbidden mask would silently accept an explicitly weaker list.
+
 fn preserves_contract(declared: &[EffectContract], inherited: EffectContractKind) -> bool {
     let bits = EffectContractKind::normalize_forbidden(
         declared
@@ -471,6 +574,43 @@ fn preserves_contract(declared: &[EffectContract], inherited: EffectContractKind
 }
 
 impl TypeChecker {
+    fn preserves_contract(&self, declared: &[EffectContract], inherited: &EffectContract) -> bool {
+        if inherited.kind == EffectContractKind::Uses {
+            if !declared
+                .iter()
+                .any(|contract| contract.kind == EffectContractKind::Uses)
+            {
+                return true;
+            }
+            let Some(required) = &inherited.interaction else {
+                return false;
+            };
+            return declared
+                .iter()
+                .filter(|c| c.kind == EffectContractKind::Uses)
+                .filter_map(|c| c.interaction.as_ref())
+                .any(|actual| {
+                    self.interaction_row(actual)
+                        .is_subset(&self.interaction_row(required))
+                });
+        }
+        if inherited.kind == EffectContractKind::NoNamed {
+            let Some(required) = &inherited.interaction else {
+                return false;
+            };
+            return declared.iter().any(|c| {
+                c.kind == EffectContractKind::Pure
+                    || (c.kind == EffectContractKind::NoNamed
+                        && c.interaction.as_ref().is_some_and(|actual| {
+                            self.interaction_row(required)
+                                .is_subset(&self.interaction_row(actual))
+                        }))
+            });
+        }
+        let inherited = inherited.kind;
+        preserves_contract(declared, inherited)
+    }
+
     /// A dependency is checked before its consumers. Open dispatch in that
     /// dependency is not a closed set: a consumer may introduce a new
     /// override. Contract checking and the analysis capture both treat such a
@@ -856,7 +996,7 @@ impl TypeChecker {
                             });
                         if let Some(id) = id {
                             pending.push(ContractBodyRoot { function: FunctionId::lambda(id), body_id: id, return_type: match self.expr_types.get(&_lambda_id.to_owned()) {
-                                    Some(Type::Fn(_, ret) | Type::Closure(_, ret)) => ret.as_ref(),
+                                    Some(Type::Fn(_, ret, _) | Type::Closure(_, ret, _)) => ret.as_ref(),
                                     _ => lambda.return_type.as_ref().unwrap_or(&VOID),
                                 }, root: match &lambda.body {
                                     LambdaBody::Block(b) => AstEvent::Block(b),
@@ -886,10 +1026,12 @@ impl TypeChecker {
         graph: &CallGraph,
         facts: &EffectFacts<EffectWitness>,
         roots: impl Iterator<Item = FunctionId>,
+        public: &HashMap<FunctionId, EffectSummary<EffectWitness>>,
     ) -> ContractLevels {
         let mut extra = CallGraph::default();
         let (allocations, lambdas) = self.contract_allocations(program, &mut extra);
         let extras = ContractExtras {
+            public,
             graph: &extra,
             allocations: &allocations,
             lambdas: &lambdas,
@@ -913,10 +1055,12 @@ impl TypeChecker {
         judgment: &crate::semantic::param_effects::Judgment,
         facts: &EffectFacts<EffectWitness>,
         declarations: &[(FunctionId, EffectContract)],
+        public: &HashMap<FunctionId, EffectSummary<EffectWitness>>,
     ) -> ContractLevels {
         let mut extra = CallGraph::default();
         let (allocations, lambdas) = self.contract_allocations(program, &mut extra);
         let extras = ContractExtras {
+            public,
             graph: &extra,
             allocations: &allocations,
             lambdas: &lambdas,
@@ -927,6 +1071,11 @@ impl TypeChecker {
             .map(|(id, _)| *id)
             .chain(judgment.roots.values().copied())
             .chain(judgment.locks.values().copied())
+            .chain(
+                self.interaction_transfers
+                    .iter()
+                    .map(|transfer| transfer.owner),
+            )
             .collect();
         let solve = |graph, world| {
             self.solve_contract_graph(program, graph, &extras, facts, roots.iter().copied(), world)
@@ -1012,6 +1161,9 @@ impl TypeChecker {
         for (&id, sites) in extras.graph.iter() {
             graph.merge(id, sites.clone());
         }
+        for (&id, node) in &self.interaction_flow_nodes {
+            graph.merge(id, node.edges.clone());
+        }
         let open = match world {
             ContractWorld::Open(covered) => Some(covered),
             ContractWorld::Bound | ContractWorld::Proven => None,
@@ -1026,17 +1178,24 @@ impl TypeChecker {
                         CallSites {
                             has_unknown: true,
                             unknown_span: Some(call.span),
+                            unknown_effect_mask: call
+                                .interaction
+                                .is_some()
+                                .then_some(crate::semantic::param_effects::HAZARD_MASK),
                             ..Default::default()
                         },
                     );
                 }
             }
         }
-        let problem = EffectProblem::new()
+        let mut problem = EffectProblem::new()
             .external_callee(CONTRACT_EFFECTS)
             .unknown_callee(CONTRACT_EFFECTS)
             .missing_body(CONTRACT_EFFECTS)
             .default_transmit(CONTRACT_EFFECTS);
+        if self.symbols.interactions_enabled {
+            problem = problem.with_interactions();
+        }
         let capture_projection = open.is_some()
             && self
                 .effect_queries
@@ -1100,6 +1259,26 @@ impl TypeChecker {
             problem,
         );
         problem = self.seed_contract_calls(&normalized, &abi_effects, problem, open.is_some());
+        for (&id, summary) in extras.public {
+            problem = problem.publish(id, summary.clone());
+        }
+        if self.symbols.interactions_enabled {
+            for call in &self.indirect_lock.calls {
+                if let Some(clause) = &call.interaction {
+                    let summary = self.interaction_summary(call.caller, clause);
+                    for bit in 0..RuntimeEffects::BIT_COUNT {
+                        let bit = RuntimeEffects::from_bit(bit);
+                        if summary.intersects(bit) {
+                            problem = problem.seed(call.caller, bit, summary.witness(bit).cloned());
+                        }
+                    }
+                    for (atom, witness) in summary.interaction_atoms() {
+                        problem =
+                            problem.seed_interaction(call.caller, atom.clone(), witness.clone());
+                    }
+                }
+            }
+        }
         for (&owner, &span) in extras.allocations {
             problem = problem.seed(
                 owner,
@@ -1115,6 +1294,49 @@ impl TypeChecker {
             .and_then(|graph| problem.inputs(graph));
         let facts = problem.solve_reachable(&normalized);
         ((normalized, facts), bounded, projection)
+    }
+
+    fn is_memberwise_constructor(&self, id: FunctionId) -> bool {
+        id.name().as_ref() == "init"
+            && id.owner_type().is_some_and(|owner| {
+                self.symbols
+                    .lookup_class(&owner.to_string())
+                    .is_some_and(|class| class.constructor.is_none())
+            })
+    }
+
+    fn seed_interaction_flow_body(
+        &self,
+        mut problem: ContractProblem,
+        id: FunctionId,
+        node: &super::interaction_flow::Node,
+    ) -> ContractProblem {
+        problem = problem.body(id);
+        for clause in &node.seeds {
+            let summary = self.interaction_summary(node.owner, clause);
+            for bit in 0..RuntimeEffects::BIT_COUNT {
+                let bit = RuntimeEffects::from_bit(bit);
+                if summary.intersects(bit) {
+                    problem = problem.seed(id, bit, summary.witness(bit).cloned());
+                }
+            }
+            for (atom, witness) in summary.interaction_atoms() {
+                problem = problem.seed_interaction(id, atom.clone(), witness.clone());
+            }
+        }
+        if node.edges.has_unknown {
+            problem = problem.seed(
+                id,
+                RuntimeEffects::MAY_IO.union(RuntimeEffects::IO_CATEGORIES),
+                None,
+            );
+            problem = problem.seed_interaction(
+                id,
+                crate::semantic::effects::InteractionAtom::Unknown,
+                None,
+            );
+        }
+        problem
     }
 
     /// Seed every body of a contract solve. With `proven`, the effects an
@@ -1143,32 +1365,12 @@ impl TypeChecker {
             .iter()
             .map(|(alias, module)| (alias.clone(), module.module.clone()))
             .collect();
-        let foreign: HashMap<_, _> = program
-            .items
-            .iter()
-            .filter_map(|item| {
-                let Item::Function(f) = item else {
-                    return None;
-                };
-                let bridge = f.rust_bridge.as_ref()?;
-                // A reviewed `nonblocking` declaration does not wait; an
-                // `@effects(no_io)` declaration performs no I/O.
-                let mut effects = if bridge.assumes_no_block() {
-                    RuntimeEffects::NONE
-                } else {
-                    RuntimeEffects::MAY_SUSPEND
-                };
-                if !bridge.assumes_no_io() {
-                    effects = effects
-                        .union(RuntimeEffects::MAY_IO)
-                        .union(RuntimeEffects::IO_CATEGORIES);
-                }
-                // Same identity as the effect summaries: a namespaced
-                // declaration `ns::f` is `f` in namespace `ns`.
-                Some((FunctionId::free_from_source_name(&f.name), effects))
-            })
-            .collect();
+        let foreign = foreign_contract_effects(program);
         for id in nodes {
+            if let Some(node) = self.interaction_flow_nodes.get(&id) {
+                problem = self.seed_interaction_flow_body(problem, id, node);
+                continue;
+            }
             if crate::semantic::param_effects::Judgment::is_judgment_node(&id) {
                 // Judgment nodes only forward to the callables they name.
                 problem = problem.body(id);
@@ -1181,18 +1383,19 @@ impl TypeChecker {
                     .union(RuntimeEffects::MAY_CHECKED_PANIC)
                     .union(RuntimeEffects::MAY_ALLOCATE);
                 problem = problem.seed(id, effects.intersection(CONTRACT_EFFECTS), None);
+                if self.symbols.interactions_enabled {
+                    problem = problem.seed_interaction(
+                        id,
+                        crate::semantic::effects::InteractionAtom::Unknown,
+                        None,
+                    );
+                }
                 continue;
             }
             // Memberwise initializers execute no user body. Their allocation
             // is recorded at the caller. Resolve the owning type canonically
             // so imported declarations receive the same proof as local ones.
-            if id.name().as_ref() == "init"
-                && id.owner_type().is_some_and(|owner| {
-                    self.symbols
-                        .lookup_class(&owner.to_string())
-                        .is_some_and(|class| class.constructor.is_none())
-                })
-            {
+            if self.is_memberwise_constructor(id) {
                 problem = problem.terminal(id, RuntimeEffects::NONE);
                 continue;
             }
@@ -1239,6 +1442,11 @@ impl TypeChecker {
             {
                 problem = problem.reference(id, ProjectionReference::Opaque);
                 problem = problem.seed(id, input.contract, None);
+                if let Some(summary) = &input.interactions {
+                    for (atom, witness) in summary.interaction_atoms() {
+                        problem = problem.seed_interaction(id, atom.clone(), witness.clone());
+                    }
+                }
                 // A partial solve must preserve the presence of evidence
                 // through forwarding nodes. This terminal is never used
                 // as a proven cause. Rendering an affected witness fetches
@@ -1301,6 +1509,9 @@ impl TypeChecker {
                 // call edges, and hide the callable's own cause when both exist.
                 let own = local.then(|| facts.own(&id)).flatten().unwrap_or(&summary);
                 bounded |= own.bounded() != RuntimeEffects::NONE;
+                for (atom, witness) in own.interaction_atoms() {
+                    problem = problem.seed_interaction(id, atom.clone(), witness.clone());
+                }
                 for bit in CONTRACT_BITS {
                     if own.intersects(bit) && !(proven && own.bounded().intersects(bit)) {
                         // This includes a local Rust bridge dispatch: parking
@@ -1333,6 +1544,13 @@ impl TypeChecker {
                 problem = problem.body(id);
             } else {
                 problem = problem.seed(id, CONTRACT_EFFECTS, None);
+                if self.symbols.interactions_enabled {
+                    problem = problem.seed_interaction(
+                        id,
+                        crate::semantic::effects::InteractionAtom::Unknown,
+                        None,
+                    );
+                }
             }
             // Interface union nodes with no implementation do not prove a
             // signature merely because an empty runtime fact was allocated.
@@ -1412,6 +1630,9 @@ impl TypeChecker {
                     (RuntimeEffects::IO_PROCESS, LockEffectKind::Io),
                     (RuntimeEffects::IO_OTHER, LockEffectKind::Io),
                 ] {
+                    if !sites.unknown_mask().intersects(bit) {
+                        continue;
+                    }
                     let witness = Some(EffectWitness::Lock(
                         crate::compiler_db::effects::LockEffectWitness {
                             owner: caller,
@@ -1527,8 +1748,7 @@ impl TypeChecker {
         }
         let mut visited = 0usize;
         let mut children: HashMap<String, Vec<String>> = HashMap::new();
-        let mut obligations: HashMap<String, HashMap<String, [Option<EffectContract>; 15]>> =
-            HashMap::new();
+        let mut obligations: HashMap<String, HashMap<String, ContractSet>> = HashMap::new();
         let mut queue = VecDeque::new();
         let mut types = HashSet::new();
         let canonical = |name: &str| {
@@ -1602,35 +1822,20 @@ impl TypeChecker {
         while let Some((owner, method, contract)) = queue.pop_front() {
             #[cfg(test)]
             OBLIGATION_WORK.with(|n| n.set(n.get() + 1));
-            let index = match contract.kind {
-                EffectContractKind::Pure => 3,
-                EffectContractKind::Verified => 4,
-                // Ownership contract: checked by the transfer analysis.
-                EffectContractKind::Sending | EffectContractKind::VerificationHeap => continue,
-                EffectContractKind::NoWait => 0,
-                EffectContractKind::NoBlock => 1,
-                EffectContractKind::NoSuspend => 2,
-                EffectContractKind::NoIo => 5,
-                EffectContractKind::NoFsWrite => 9,
-                EffectContractKind::NoFsRead => 10,
-                EffectContractKind::NoConsole => 11,
-                EffectContractKind::NoNet => 12,
-                EffectContractKind::NoProcess => 13,
-                EffectContractKind::NoOtherIo => 14,
-
-                EffectContractKind::NoIoExceptCallbacks => 8,
-                EffectContractKind::NoPanic => 6,
-                EffectContractKind::NoAlloc => 7,
-            };
+            if matches!(
+                contract.kind,
+                EffectContractKind::Sending | EffectContractKind::VerificationHeap
+            ) {
+                continue;
+            }
             let entry = obligations
                 .entry(owner.clone())
                 .or_default()
                 .entry(method.clone())
                 .or_default();
-            if entry[index].is_some() {
+            if !entry.insert(contract.clone()) {
                 continue;
             }
-            entry[index] = Some(contract.clone());
             for child in children.get(&owner).into_iter().flatten() {
                 queue.push_back((child.clone(), method.clone(), contract.clone()));
             }
@@ -1674,10 +1879,16 @@ impl TypeChecker {
                             method,
                         ));
                         let explicit = explicit_methods.get(method.as_str()).copied();
-                        for contract in contracts.iter().flatten() {
+                        for contract in contracts.values() {
                             if let Some(m) = explicit
                                 && !m.effect_contracts.is_empty()
-                                && !preserves_contract(&m.effect_contracts, contract.kind)
+                                && {
+                                    let declared = self.canonical_interaction_contracts(
+                                        &m.effect_contracts,
+                                        &m.params,
+                                    );
+                                    !self.preserves_contract(&declared, contract)
+                                }
                             {
                                 diagnostics.push(Diagnostic::new(Severity::Error, ErrorCode::E2611, format!("override `{id}` weakens inherited effect contract `{}`", contract.kind.name()))
                                         .with_label(Label::primary(m.span, "override must preserve all inherited prohibitions"))
@@ -1691,10 +1902,17 @@ impl TypeChecker {
                     let owner = canonical(&interface.name);
                     for method in &interface.methods {
                         let inherited = obligations.get(&owner).and_then(|m| m.get(&method.name));
-                        for contract in inherited.into_iter().flatten().flatten() {
-                            if !method.effect_contracts.is_empty()
-                                && !preserves_contract(&method.effect_contracts, contract.kind)
-                            {
+                        for contract in inherited
+                            .into_iter()
+                            .flat_map(|contracts| contracts.values())
+                        {
+                            if !method.effect_contracts.is_empty() && {
+                                let declared = self.canonical_interaction_contracts(
+                                    &method.effect_contracts,
+                                    &method.params,
+                                );
+                                !self.preserves_contract(&declared, contract)
+                            } {
                                 diagnostics.push(Diagnostic::new(Severity::Error, ErrorCode::E2611, format!("interface method `{}::{}` weakens an inherited effect contract", interface.name, method.name))
                                     .with_label(Label::primary(method.span, "weakened contract"))
                                     .with_label(Label::secondary(contract.span, "inherited contract declared here")));
@@ -1866,8 +2084,22 @@ impl TypeChecker {
     }
 
     fn order_contracts(declarations: &mut Vec<(FunctionId, EffectContract)>) {
-        declarations.sort_by_key(|(id, c)| (*id, c.kind.name(), c.span.file_id, c.span.start));
-        declarations.dedup_by_key(|(id, c)| (*id, c.kind.name()));
+        if declarations.iter().all(|(_, c)| c.interaction.is_none()) {
+            declarations.sort_by_key(|(id, c)| (*id, c.kind.name(), c.span.file_id, c.span.start));
+            declarations.dedup_by_key(|(id, c)| (*id, c.kind));
+        } else {
+            declarations.sort_by_cached_key(|(id, c)| {
+                (
+                    *id,
+                    c.display_name().into_owned(),
+                    c.span.file_id,
+                    c.span.start,
+                )
+            });
+            declarations.dedup_by(|(a, ac), (b, bc)| {
+                a == b && ac.kind == bc.kind && ac.interaction == bc.interaction
+            });
+        }
     }
 
     fn report_static_verification(&mut self, program: &Program) {
@@ -1946,6 +2178,7 @@ impl TypeChecker {
     ) {
         self.effect_index.imports = imports;
         let program = Program {
+            interaction_syntax: false,
             items: Vec::new(),
             imports: Vec::new(),
             module: None,
@@ -1980,13 +2213,14 @@ impl TypeChecker {
             if c.kind == EffectContractKind::NoPanic && deferred_proofs.contains(id) {
                 return false;
             }
-            !matches!(
-                c.kind,
-                EffectContractKind::Pure
-                    | EffectContractKind::Verified
-                    | EffectContractKind::VerificationHeap
-                    | EffectContractKind::Sending
-            )
+            (self.symbols.interactions_enabled && c.kind == EffectContractKind::Pure)
+                || !matches!(
+                    c.kind,
+                    EffectContractKind::Pure
+                        | EffectContractKind::Verified
+                        | EffectContractKind::VerificationHeap
+                        | EffectContractKind::Sending
+                )
         });
     }
 
@@ -2014,6 +2248,9 @@ impl TypeChecker {
             for (id, summary) in summaries {
                 if let Some(fact) = contract_facts.get(id) {
                     summary.contract = fact.effects();
+                    if self.symbols.interactions_enabled {
+                        summary.interactions = Some(std::sync::Arc::new(fact.clone()));
+                    }
                     if !templates {
                         for bit in CONTRACT_BITS {
                             if fact.witness(bit).is_some() {
@@ -2094,7 +2331,18 @@ impl TypeChecker {
                 .iter()
                 .map(|(&id, _)| {
                     let node = roots.and_then(|r| r.get(&id)).unwrap_or(&id);
-                    (id, solved.judged(node))
+                    let mut judged = solved.judged(node);
+                    if let Some(summary) = solved.exported.get(&id) {
+                        for bit in CONTRACT_BITS {
+                            if matches!(
+                                summary.witness(bit),
+                                Some(EffectWitness::Declaration { .. })
+                            ) {
+                                judged.insert(bit.bits(), Certainty::Proven);
+                            }
+                        }
+                    }
+                    (id, judged)
                 })
                 .collect();
         }
@@ -2107,6 +2355,10 @@ impl TypeChecker {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the ordered own/public solve, proof capture, publication and contract diagnostics together"
+    )]
     pub(super) fn report_effect_contracts(
         &mut self,
         program: &Program,
@@ -2114,8 +2366,24 @@ impl TypeChecker {
         facts: &EffectFacts<EffectWitness>,
         templates: bool,
     ) {
+        self.flow_materialize_projections();
         self.capture_source_runtime(graph, facts, templates);
         let mut declarations = self.contract_obligations(program, templates);
+        if self.symbols.interactions_enabled {
+            let parameters: HashMap<_, _> = interaction_bounds::declarations(program)
+                .into_iter()
+                .map(|(id, _, params)| (id, params))
+                .collect();
+            for (id, contract) in &mut declarations {
+                if let (Some(params), Some(clause)) = (parameters.get(id), &contract.interaction) {
+                    contract.interaction = Some(self.resolve_interaction_clause_kind(
+                        clause,
+                        params,
+                        contract.kind == EffectContractKind::NoNamed,
+                    ));
+                }
+            }
+        }
         if templates && let Some(records) = &mut self.generics.template_facts {
             records.roots.extend(declarations.iter().map(|(id, _)| *id));
         }
@@ -2125,22 +2393,64 @@ impl TypeChecker {
         }
 
         self.retain_runtime_obligations(&mut declarations);
+        let public = self.public_interactions(program, &declarations);
         let judgment = self.param_judgment.take();
         let mut solved = match &judgment {
             None => self.solve_contracts(
                 program,
                 graph,
                 facts,
-                declarations.iter().map(|(id, _)| *id),
+                declarations
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .chain(self.interaction_transfers.iter().map(|t| t.owner)),
+                &public,
             ),
-            Some(judgment) => self.solve_judgment(program, judgment, facts, &declarations),
+            Some(judgment) => self.solve_judgment(program, judgment, facts, &declarations, &public),
         };
+        for (id, published) in &public {
+            if let Some(parameter) = solved.params.get_mut(id) {
+                std::sync::Arc::make_mut(parameter)
+                    .own
+                    .replace_interactions(published);
+            }
+            if let Some(summary) = solved.exported.get(id).cloned() {
+                let mut summary = summary;
+                summary.replace_interactions(published);
+                solved.exported.replace(*id, summary);
+            }
+        }
+        if self.symbols.interactions_enabled
+            && !templates
+            && let Some((queries, unit)) = &self.effect_queries
+            && let Some(captured) = queries
+                .analysis
+                .borrow_mut()
+                .as_mut()
+                .and_then(|a| a.get_mut(unit))
+        {
+            let declared = declarations
+                .iter()
+                .filter_map(|(id, contract)| {
+                    if contract.kind != EffectContractKind::Uses {
+                        return None;
+                    }
+                    let clause = contract.interaction.as_ref()?;
+                    Some((*id, (clause.source_text(), self.interaction_row(clause))))
+                })
+                .collect();
+            crate::ai::capture_interactions(captured, &solved.exported, declared);
+        }
         self.capture_source_bounds(&solved.exported, templates);
         let proven = self.proofs.record_panic_evidence(&solved.exported);
         let infrastructure_failures = self.proofs.infrastructure_blocked_proofs();
         self.publish_solved(&mut solved, judgment.as_ref(), templates);
         self.refine_scalar_lock_sites(program, !templates, facts);
         self.param_judgment = judgment;
+        self.report_interaction_transfers(solved.open().0, &solved.exported);
+        if !templates {
+            self.publish_interaction_dependencies();
+        }
         if declarations.is_empty() {
             return;
         }
@@ -2155,7 +2465,40 @@ impl TypeChecker {
             .collect();
         let mut paths: HashMap<(usize, usize), WitnessPaths> = HashMap::new();
         let mut span_index = None;
+        let mut interaction_paths = Default::default();
         for (id, contract) in declarations {
+            if self.report_interaction_obligation(
+                id,
+                &contract,
+                solved.open().0,
+                solved.open().1,
+                public.get(&id),
+                None,
+                &mut interaction_paths,
+            ) {
+                continue;
+            }
+            if let Some(published) = public.get(&id)
+                && published.effects().intersects(contract.kind.forbidden())
+            {
+                self.push(
+                    Diagnostic::new(
+                        Severity::Error,
+                        ErrorCode::E2610,
+                        format!(
+                            "declared interaction bound contradicts `{}` on `{id}`",
+                            contract.display_name()
+                        ),
+                    )
+                    .with_label(Label::primary(
+                        contract.span,
+                        "contradictory interaction promises",
+                    ))
+                    .with_contract_owner(id)
+                    .with_help("narrow the positive bound or remove the contradictory prohibition"),
+                );
+                continue;
+            }
             let judged = if contract.kind == EffectContractKind::NoIoExceptCallbacks {
                 id
             } else {

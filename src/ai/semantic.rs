@@ -46,6 +46,8 @@ pub struct SemanticFacts {
     /// bits and certainties `effects` and `verify-edit` display.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub judged: BTreeMap<String, crate::semantic::param_effects::Judged>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interactions: BTreeMap<String, super::effect_states::InteractionFacts>,
     /// Descriptive refinement against complete current-revision producers.
     /// Provider contracts and edit safety continue to use their own proofs.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -191,6 +193,7 @@ pub(super) struct Captured {
     pub compiler_effects: HashMap<FunctionId, u16>,
     pub panic_evidence: HashMap<FunctionId, crate::semantic::type_checker::PanicEvidence>,
     pub judged: HashMap<FunctionId, crate::semantic::param_effects::Judged>,
+    pub interactions: HashMap<FunctionId, super::effect_states::InteractionFacts>,
     // Keep operation sites separate so capability replacement scans stay bounded.
     suspension_sites: HashMap<FunctionId, Vec<EffectFact>>,
     builtin_sites: HashMap<FunctionId, Vec<EffectFact>>,
@@ -609,6 +612,18 @@ pub(super) fn finish(
                     .entry(function.id.clone())
                     .and_modify(|old| *old = old.join(judged))
                     .or_insert(judged);
+            }
+        }
+        for (&id, interactions) in &captures[&unit].semantic.interactions {
+            let owner = resolve(unit, id);
+            if owner.0 == unit
+                && let Some(function) = functions.get(&owner)
+            {
+                result
+                    .interactions
+                    .entry(function.id.clone())
+                    .and_modify(|old| old.merge(interactions))
+                    .or_insert_with(|| interactions.clone());
             }
         }
         for (&id, &effects) in &captures[&unit].semantic.compiler_effects {
@@ -2016,6 +2031,7 @@ impl QuerySession {
             return QueryResult {
                 status: if self.symbols.contains_key(function) { Status::Unanalyzed } else { Status::Unknown },
                 data: QueryData::Effects(EffectResult {
+                interactions: self.snapshot.semantic.interactions.get(function).cloned().or_else(|| self.symbols.get(function).and_then(|&i| self.snapshot.semantic.symbols[i].details.interaction_facts())).map(Box::new),
                     schema: effect_states::SCHEMA, effects: effect_states::Analysis::typed_unavailable(),
                     reason: Some(if self.symbols.get(function).is_some_and(|&i| self.snapshot.semantic.symbols[i].kind == SymbolKind::Method) {
                         "This interface contract has no executable body. Query an implementing method for its effects; dispatch effects depend on the implementation."
@@ -2096,6 +2112,7 @@ impl QuerySession {
         QueryResult {
             status: if f.unknown || unresolved { Status::Unknown } else if missing { Status::Incomplete } else { Status::Ok },
             data: QueryData::Effects(EffectResult {
+                interactions: self.snapshot.semantic.interactions.get(function).cloned().or_else(|| self.symbols.get(function).and_then(|&i| self.snapshot.semantic.symbols[i].details.interaction_facts())).map(Box::new),
                 schema: effect_states::SCHEMA, effects: states, assumptions: Some(assumptions),
                 reason: f.unknown_reason().or(if unresolved { Some("Effect facts remain unknown: see the named callee, source location, and unknown reasons below.") } else { None }).or(if missing { Some("Effect evidence is incomplete: see the named capability and unknown reasons below.") } else { None }).map(str::to_owned),
                 unknown_causes: Some(unknown_causes), bounds: Some(EffectBounds { runtime: f.runtime_effects, compiler: self.snapshot.semantic.compiler_effects.get(&f.id).copied(), judged }),

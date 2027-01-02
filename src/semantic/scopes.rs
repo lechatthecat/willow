@@ -83,7 +83,7 @@ impl<T> Scopes<T> {
         }
     }
 
-    fn owner(&self, name: &str) -> Option<usize> {
+    pub(crate) fn owner(&self, name: &str) -> Option<usize> {
         #[cfg(test)]
         LOOKUP_PROBES.with(|n| n.set(n.get() + 1));
         self.by_name.get(name)?.last().copied()
@@ -106,6 +106,17 @@ impl<T> Scopes<T> {
     /// Address a previously recorded lexical slot without scanning shadowed frames.
     pub(crate) fn get_at_mut(&mut self, depth: usize, name: &str) -> Option<&mut T> {
         self.frames.get_mut(depth)?.get_mut(name)
+    }
+
+    pub(crate) fn visible(&self) -> impl Iterator<Item = (&str, usize, &T)> {
+        self.by_name.iter().map(|(name, depths)| {
+            let depth = *depths.last().expect("live binding");
+            (name.as_str(), depth, &self.frames[depth][name])
+        })
+    }
+
+    pub(crate) fn get_at(&self, depth: usize, name: &str) -> Option<&T> {
+        self.frames.get(depth)?.get(name)
     }
 
     pub(crate) fn current_values(&self) -> impl Iterator<Item = &T> {

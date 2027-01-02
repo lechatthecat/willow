@@ -148,6 +148,8 @@ pub(crate) struct FunctionValue {
 /// An indirect call made by `caller` itself.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct IndirectCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) interaction: Option<std::sync::Arc<crate::parser::ast::EffectClause>>,
     pub(crate) caller: FunctionId,
     /// The invocation executes in a new task; evaluation of its operands
     /// remains in the caller and is recorded at their own call sites.

@@ -11,7 +11,7 @@ fn function_flow_storage_constraint_construction_is_linear() {
     let slow = FunctionId::free("slow");
     let replace = FunctionId::free("replace");
     let base = FunctionId::method(TypeId::local("Base"), "init");
-    let callback = Type::Fn(vec![Type::I64], Box::new(Type::I64));
+    let callback = Type::Fn(vec![Type::I64], Box::new(Type::I64), None);
     for count in [8, 32, 128, 512] {
         let block = "if true { let a=[safe]; replace(&mut a[0]); a.push(slow); super.init(slow); let f=a[0]; f(1); }";
         let source = format!("fn run() {{ {} }}", block.repeat(count));
@@ -128,7 +128,7 @@ fn function_flow_field_binding_construction_is_linear() {
         let Item::Function(function) = &program.items[0] else {
             panic!()
         };
-        let callback = Type::Fn(vec![Type::I64], Box::new(Type::I64));
+        let callback = Type::Fn(vec![Type::I64], Box::new(Type::I64), None);
         let types = AstWalk::new(AstEvent::Block(&function.body))
             .filter_map(|event| {
                 if let AstEvent::Expr(

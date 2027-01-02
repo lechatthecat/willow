@@ -224,6 +224,7 @@ pub enum State {
 #[serde(rename_all = "kebab-case")]
 pub enum EvidenceKind {
     CompilerProven,
+    Declared,
     /// The judged summary keeps the bit only as a sound bound: no concrete
     /// witness reaches it, but no unresolved world is involved either.
     ConservativeBound,
@@ -255,6 +256,32 @@ pub struct EffectState<W = WitnessEvidence, R = UnknownReason, A = assumptions::
     pub state: State,
     pub unknown_reasons: Vec<R>,
     pub witness: Option<W>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct InteractionFacts {
+    // Keep canonical key order for both ordinary and streamed JSON.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared: Option<crate::parser::ast::InteractionRow>,
+    pub names: std::collections::BTreeSet<String>,
+    pub unknown: bool,
+}
+
+impl InteractionFacts {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.names.extend(other.names.iter().cloned());
+        self.unknown |= other.unknown;
+        match (&mut self.declared, &other.declared) {
+            (Some(left), Some(right)) => *left = left.union(right),
+            (left @ None, Some(right)) => *left = Some(right.clone()),
+            _ => {}
+        }
+        if self.declaration.is_none() {
+            self.declaration.clone_from(&other.declaration);
+        }
+    }
 }
 #[derive(Clone, Default)]
 struct Fact {
@@ -881,7 +908,7 @@ impl Analysis {
                 if let Some(judged) = self.judged[function].filter(|_| Judged::BITS & mask != 0) {
                     // The judged summary is the one every consumer reads: it
                     // replaces the monomorphic bound for the bits it decides.
-                    let (state, evidence_kind) = match judged.certainty(mask) {
+                    let (state, mut evidence_kind) = match judged.certainty(mask) {
                         Some(Certainty::Proven) => {
                             // Reasons describe the monomorphic body. They do
                             // not apply once the summary resolved every value
@@ -908,6 +935,14 @@ impl Analysis {
                             (State::None, kind)
                         }
                     };
+                    if state == State::May
+                        && fact.witness.is_some_and(|i| {
+                            self.witnesses[i].operation
+                                == Some(CapabilityOperation::DeclaredInteraction)
+                        })
+                    {
+                        evidence_kind = EvidenceKind::Declared;
+                    }
                     if judged.certainty(mask) == Some(Certainty::Unknown) && reasons.is_empty() {
                         reasons.push(reason(&self.judged_unknown));
                     }

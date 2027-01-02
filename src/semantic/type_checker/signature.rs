@@ -236,6 +236,7 @@ impl TypeChecker {
                 &f.name,
                 &f.params,
                 &f.return_type,
+                &f.effect_contracts,
                 f.public(),
                 &f.constant,
                 &f.rust_bridge,
@@ -255,6 +256,7 @@ impl TypeChecker {
             &f.name,
             &f.params,
             &f.return_type,
+            &f.effect_contracts,
             f.public(),
             &f.constant,
             &f.rust_bridge,
@@ -321,7 +323,9 @@ impl TypeChecker {
                 info.ty.clone()
             })
             .collect();
+        let effect_contracts = self.resolve_interaction_contracts(&f.effect_contracts, &f.params);
         let info = FuncInfo {
+            effect_contracts,
             pure: f
                 .effect_contracts
                 .iter()

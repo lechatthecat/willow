@@ -16,10 +16,15 @@ fn structural_identity_visits_each_node_once() {
             chain = Type::Array(Box::new(chain));
             alias_chain = Type::Array(Box::new(alias_chain));
         }
-        let wide = Type::Fn(vec![Type::Named("Car".into()); size], Box::new(Type::Bool));
+        let wide = Type::Fn(
+            vec![Type::Named("Car".into()); size],
+            Box::new(Type::Bool),
+            None,
+        );
         let alias_wide = Type::Fn(
             vec![Type::Named("Alias".into()); size],
             Box::new(Type::Bool),
+            None,
         );
         for (ty, alias, expected) in [
             (&chain, &alias_chain, size + 1),
@@ -118,5 +123,57 @@ fn conformance_visits_each_signature_node_once() {
         let visits = TYPE_IDENTITY_VISITS.with(|v| v.get());
         assert_eq!(visits, methods * (params + 1));
         eprintln!("conformance methods={methods} params={params} visits={visits}");
+    }
+}
+
+#[test]
+fn positive_effect_callable_comparison_is_linear() {
+    let checker = TypeChecker::new();
+    for n in [8, 32, 128, 512] {
+        for parameter in [false, true] {
+            let clause = |bits| {
+                std::sync::Arc::new(EffectClause {
+                    inferred: None,
+                    names: vec![],
+                    callbacks: vec![],
+                    span: Span::dummy(),
+                    resolved: Some(InteractionRow {
+                        builtins: bits,
+                        ..Default::default()
+                    }),
+                })
+            };
+            let mut a = Type::Fn(vec![], Box::new(Type::Void), Some(clause(0)));
+            let mut b = Type::Fn(vec![], Box::new(Type::Void), Some(clause(1)));
+            for _ in 0..n {
+                if parameter {
+                    (a, b) = (
+                        Type::Fn(vec![b], Box::new(Type::Void), None),
+                        Type::Fn(vec![a], Box::new(Type::Void), None),
+                    );
+                } else {
+                    a = Type::Fn(vec![], Box::new(a), None);
+                    b = Type::Fn(vec![], Box::new(b), None);
+                }
+            }
+            TYPE_IDENTITY_VISITS.with(|v| v.set(0));
+            assert!(checker.callable_subtype(&a, &b));
+            let visits = TYPE_IDENTITY_VISITS.with(|v| v.get());
+            assert!(visits <= 4 * n + 4, "{n}: {visits}");
+            println!("callable comparison depth={n} parameter={parameter} visits={visits}");
+            assert!(!checker.callable_subtype(&b, &a));
+        }
+    }
+    for n in [8, 32, 128, 512] {
+        let a = Type::Fn(
+            vec![Type::Fn(vec![], Box::new(Type::Void), None); n],
+            Box::new(Type::Void),
+            None,
+        );
+        TYPE_IDENTITY_VISITS.with(|v| v.set(0));
+        assert!(checker.callable_subtype(&a, &a));
+        let visits = TYPE_IDENTITY_VISITS.with(|v| v.get());
+        assert!(visits <= 4 * n + 4);
+        println!("callable comparison fanout={n} visits={visits}");
     }
 }

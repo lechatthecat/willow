@@ -249,7 +249,7 @@ fn result_types(snapshot: &Snapshot) -> HashMap<&str, &Type> {
             ) {
                 return None;
             }
-            let Type::Fn(_, result) = symbol.ty.as_ref()? else {
+            let Type::Fn(_, result, _) = symbol.ty.as_ref()? else {
                 return None;
             };
             Some((symbol.id.as_str(), result.as_ref()))
@@ -645,7 +645,7 @@ pub(super) fn capture(
             let Some(parent) = bodies.get(&parent) else {
                 continue;
             };
-            let Some(callable @ (Type::Fn(_, result) | Type::Closure(_, result))) =
+            let Some(callable @ (Type::Fn(_, result, _) | Type::Closure(_, result, _))) =
                 expression_types
                     .get(&(parent.id.as_str(), lambda.span.start, lambda.span.end))
                     .copied()

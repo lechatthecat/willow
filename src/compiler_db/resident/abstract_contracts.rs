@@ -272,6 +272,7 @@ impl Request<'_> {
         // name another changed template and would otherwise restore its
         // empty signature over the replacement body.
         let mut program = Program {
+            interaction_syntax: false,
             items: Vec::new(),
             imports: Vec::new(),
             module: None,
@@ -355,7 +356,7 @@ impl Request<'_> {
                 .summaries
                 .get(&id)
                 .or_else(|| self.index.facts.summaries.get(&id))
-                .copied()
+                .cloned()
         });
         patch.bodies += group.len();
         patch.regions += 1;
@@ -369,7 +370,10 @@ impl Request<'_> {
         let mut result = *result;
         patch.facts.witnesses.append(&mut result.witnesses);
         for &id in group {
-            patch.facts.summaries.insert(id, result.summaries[&id]);
+            patch
+                .facts
+                .summaries
+                .insert(id, result.summaries[&id].clone());
             let calls = result.calls.remove(&id).unwrap_or_default();
             for &target in &calls {
                 anyhow::ensure!(
@@ -530,7 +534,7 @@ impl Request<'_> {
                         .summaries
                         .get(&target)
                         .unwrap_or(&self.index.facts.summaries[&target]);
-                    if witness.needs(*summary) {
+                    if witness.needs(summary) {
                         group.insert(target);
                         pending.push((target, witness));
                     }

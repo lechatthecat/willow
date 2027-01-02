@@ -15,6 +15,7 @@ macro_rules! scalar { ($($ty:ty),*) => { $(impl Retained for $ty { fn heap_bytes
 scalar!(
     bool,
     u8,
+    u32,
     u64,
     i64,
     usize,
@@ -31,6 +32,11 @@ impl Retained for std::path::PathBuf {
     }
 }
 impl<T: Retained> Retained for std::rc::Rc<T> {
+    fn heap_bytes(&self) -> usize {
+        2 * size_of::<usize>() + self.as_ref().retained_bytes()
+    }
+}
+impl<T: Retained> Retained for std::sync::Arc<T> {
     fn heap_bytes(&self) -> usize {
         2 * size_of::<usize>() + self.as_ref().retained_bytes()
     }
@@ -97,11 +103,61 @@ impl Retained for crate::parser::ast::Type<crate::semantic::ids::TypeId> {
         match self {
             Type::Array(t) | Type::FixedArray(t, _) | Type::Reference(t, _) => t.retained_bytes(),
             Type::Generic(_, args) => args.heap_bytes(),
-            Type::Fn(args, ret) | Type::Closure(args, ret) => {
-                args.heap_bytes() + ret.retained_bytes()
+            Type::Fn(args, ret, bound) | Type::Closure(args, ret, bound) => {
+                args.heap_bytes() + ret.retained_bytes() + bound.heap_bytes()
             }
             _ => 0,
         }
+    }
+}
+impl Retained for crate::parser::ast::EffectName {
+    fn heap_bytes(&self) -> usize {
+        self.name.heap_bytes()
+    }
+}
+impl Retained for crate::parser::ast::InteractionRow {
+    fn heap_bytes(&self) -> usize {
+        self.markers.heap_bytes() + self.parameters.heap_bytes()
+    }
+}
+impl Retained for crate::parser::ast::EffectClause {
+    fn heap_bytes(&self) -> usize {
+        self.names.heap_bytes()
+            + self.callbacks.heap_bytes()
+            + self.resolved.heap_bytes()
+            + self.inferred.heap_bytes()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn positive_effect_retained_bounds_charge_shared_payload() {
+    use crate::parser::ast::{EffectClause, InteractionRow, Type};
+    let unbounded: Type<crate::semantic::ids::TypeId> =
+        Type::Fn(vec![], Box::new(Type::Void), None);
+    for n in [1, 16, 64] {
+        let clause = std::sync::Arc::new(EffectClause {
+            inferred: None,
+            names: vec![],
+            callbacks: vec![],
+            span: crate::diagnostics::Span::dummy(),
+            resolved: Some(InteractionRow {
+                markers: (0..n).map(|i| format!("retained_marker_{i}")).collect(),
+                ..Default::default()
+            }),
+        });
+        let bounded: Type<crate::semantic::ids::TypeId> =
+            Type::Fn(vec![], Box::new(Type::Void), Some(clause.clone()));
+        let added = bounded.retained_bytes() - unbounded.retained_bytes();
+        assert_eq!(added, clause.heap_bytes());
+        assert!(added >= n * size_of::<String>());
+        let copied = bounded.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            copied.effect_bound().unwrap(),
+            &clause
+        ));
+        assert!(copied.retained_bytes() >= clause.heap_bytes());
+        println!("interaction-retained names={n} charged_bytes={added}");
     }
 }
 impl Retained for super::references::SymbolId {

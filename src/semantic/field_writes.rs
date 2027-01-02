@@ -607,6 +607,7 @@ pub(crate) fn for_each_body<'a>(
 ) {
     for item in &program.items {
         match item {
+            Item::Effect(_) => {}
             Item::Function(function) => f(
                 BodyRef::Block(&function.body),
                 WriteContext::Free,

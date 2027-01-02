@@ -205,6 +205,7 @@ pub(crate) fn resolve_imports_in_graph(
                     }
                     Err(diagnostics) => (
                         Program {
+                            interaction_syntax: false,
                             instantiation_types: vec![],
                             type_uses: vec![],
                             module: None,
@@ -741,6 +742,7 @@ fn load_module_program(
         // Keep the file addressable, but never parse/cache the display-only text.
         (
             Program {
+                interaction_syntax: false,
                 instantiation_types: Vec::new(),
                 type_uses: Vec::new(),
                 module: None,
@@ -785,6 +787,7 @@ fn load_module_program(
                             module_path,
                             source,
                             Program {
+                                interaction_syntax: false,
                                 instantiation_types: Vec::new(),
                                 type_uses: Vec::new(),
                                 module: None,

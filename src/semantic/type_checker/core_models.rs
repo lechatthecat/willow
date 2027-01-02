@@ -310,7 +310,7 @@ impl Value {
     fn ty(&self) -> Type {
         match self {
             Self::Scalar => Type::I64,
-            Self::Closure => Type::Closure(vec![], Box::new(Type::Void)),
+            Self::Closure => Type::Closure(vec![], Box::new(Type::Void), None),
             Self::Wrap(kind, inner) => {
                 let ty = inner.ty();
                 if *kind == 0 {

@@ -59,12 +59,17 @@ pub(super) fn type_name_with<'a, N: std::fmt::Display>(
         Text(&'static str),
         Length(u64),
         Name(&'a N),
+        Bound(&'a crate::parser::ast::EffectClause),
     }
     let mut output = String::new();
     let mut work = vec![Part::Type(ty)];
     while let Some(part) = work.pop() {
         match part {
             Part::Text(text) => output.push_str(text),
+            Part::Bound(bound) => {
+                output.push(' ');
+                output.push_str(&bound.source_text());
+            }
             Part::Length(n) => output.push_str(&n.to_string()),
             Part::Name(name) => {
                 use std::fmt::Write;
@@ -135,8 +140,20 @@ pub(super) fn type_name_with<'a, N: std::fmt::Display>(
                         work.push(Part::Name(name));
                     }
                 }
-                Type::Fn(params, ret) | Type::Closure(params, ret) => {
+                Type::Fn(params, ret, bound) | Type::Closure(params, ret, bound) => {
+                    let bound = bound.as_deref().filter(|b| b.inferred.is_none());
+                    if let Some(bound) = bound {
+                        work.push(Part::Bound(bound));
+                    }
+                    let grouped =
+                        bound.is_some() && matches!(ret.as_ref(), Type::Fn(..) | Type::Closure(..));
+                    if grouped {
+                        work.push(Part::Text(")"));
+                    }
                     work.push(Part::Type(ret));
+                    if grouped {
+                        work.push(Part::Text("("));
+                    }
                     work.push(Part::Text(") -> "));
                     for (index, param) in params.iter().enumerate().rev() {
                         work.push(Part::Type(param));

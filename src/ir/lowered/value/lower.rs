@@ -461,7 +461,7 @@ fn scalar<'e>(
         }
         HirExprKind::Invoke { callee, args, .. } => {
             plan.snapshots = true;
-            matches!(&callee.ty, Type::Fn(params, result) | Type::Closure(params, result)
+            matches!(&callee.ty, Type::Fn(params, result, _) | Type::Closure(params, result, _)
                 if **result == node.ty && params.len() == args.len()
                     && params.iter().zip(args).all(|(ty, arg)| matches!(ty, Type::Reference(..)) == matches!(arg.kind, HirExprKind::ReferenceArg { .. }) && argument_coercible(ty.parameter_value_type(), arg, callables.resolution)))
         }
@@ -473,7 +473,7 @@ fn scalar<'e>(
             plan.snapshots = true;
             if let HirCallBinding::Local { local, .. } = binding {
                 let Some(local) = plan.local_callee(*local, names) else { return false };
-                matches!(&locals[local.0 as usize].ty, Type::Fn(params, result) | Type::Closure(params, result)
+                matches!(&locals[local.0 as usize].ty, Type::Fn(params, result, _) | Type::Closure(params, result, _)
                     if **result == node.ty && params.len() == args.len()
                         && params.iter().zip(args).all(|(ty, arg)| matches!(ty, Type::Reference(..)) == matches!(arg.kind, HirExprKind::ReferenceArg { .. }) && argument_coercible(ty.parameter_value_type(), arg, callables.resolution)))
             } else if let Some(sig) = callables.signatures.get(callee) {

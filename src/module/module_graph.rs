@@ -341,6 +341,7 @@ mod tests {
 
     fn empty_program() -> crate::parser::ast::Program {
         crate::parser::ast::Program {
+            interaction_syntax: false,
             instantiation_types: Vec::new(),
             type_uses: Vec::new(),
             module: None,

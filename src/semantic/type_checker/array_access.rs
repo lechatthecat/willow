@@ -550,7 +550,7 @@ impl TypeChecker {
                     .abstract_origins
                     .insert(info.declaration_span);
             }
-            if let Type::Fn(_, result) | Type::Closure(_, result) = &info.ty {
+            if let Type::Fn(_, result, _) | Type::Closure(_, result, _) = &info.ty {
                 let mut access = std::mem::take(&mut self.local.array_access);
                 if self.storage_independent(result, &mut access.independent) {
                     access.callable_origins.insert(info.declaration_span);
@@ -1562,7 +1562,7 @@ impl TypeChecker {
     ) {
         let mut access = std::mem::take(&mut self.local.array_access);
         let (parameter_types, independent_result) = match ty {
-            Type::Fn(params, result) | Type::Closure(params, result) => (
+            Type::Fn(params, result, _) | Type::Closure(params, result, _) => (
                 params.as_slice(),
                 self.storage_independent(result, &mut access.independent),
             ),

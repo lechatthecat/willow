@@ -1025,7 +1025,8 @@ impl Baseline {
             .filter(|s| {
                 matches!(
                     s.kind,
-                    SymbolKind::Function
+                    SymbolKind::Effect
+                        | SymbolKind::Function
                         | SymbolKind::Method
                         | SymbolKind::Constructor
                         | SymbolKind::Class

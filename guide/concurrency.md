@@ -139,6 +139,91 @@ out of memory. See [contract examples](../example/effect_contracts.wi),
 [I/O examples](../example/io_contracts.wi) and
 [tests](../tests/effect_contracts.rs).
 
+### Optional positive interaction bounds
+
+Write `uses { ... }` after an explicit return type on a function, method,
+interface method, or function type:
+
+```willow
+effect db;
+fn lookup(id: i64) -> i64 uses { db } { return id; }
+fn increment(x: i64) -> i64 uses {} { return x + 1; }
+class Hook {
+    pub f: fn(i64) -> i64 uses {};
+    pub fn fire(self, x: i64) -> i64 uses {} { return (self.f)(x); }
+}
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 uses { | f } {
+    return f(x);
+}
+```
+
+The built-in names are `console`, `fs_read`, `fs_write`, `net`, `process`, and
+`other_io`; `io` admits all six. `effect db;` declares an application marker.
+Export it with `pub effect db;`, then use module or item imports with the usual
+visibility rules. Unknown names are errors. `uses` and `effect` remain valid
+variable and function names.
+
+A declaration is a checked ceiling and the promise exposed to callers. Even
+an empty body declared `uses { console }` contributes `console`. A body that
+exceeds its ceiling is rejected with an effect path. A bounded callable field
+is checked from its type independently of values constructed elsewhere; a value
+that exceeds the bound is rejected where it is supplied. A smaller callable
+bound can widen to a larger one or to an unrestricted type. Mutable containers
+preserve exact element bounds. Callable parameters are contravariant and
+results covariant, including nested callable types.
+
+An inferred callback value is evidence about that value, not a permanent bound
+on mutable storage. An unannotated callback stored in a class, array, map, or
+lock payload remains unrestricted when read later. Write an explicit callable
+bound on the storage type when later code needs that promise. Local assignments
+and branch or loop joins retain possible value origins; a definite overwrite
+replaces the earlier local value.
+
+Future callback parameters also need declared bounds. Inferring a generic type
+from one quiet function does not prove that every later argument to a returned
+callback is quiet. Such future domains discard value-specific inferred origins;
+explicit `uses` clauses remain. Ordinary generic identity/selection of values
+retains their possible origins. Captured mutable values are conservative across
+possible writes, including escaped callbacks and loop iterations.
+
+An omitted declaration keeps ordinary inference; an omitted function-type bound
+admits unrestricted interactions. Neither omission means empty. `uses {}`
+excludes external interactions and application markers, but **does not promise
+absence of panic, allocation, blocking, or suspension**. Keep `no_panic`,
+`no_alloc`, `no_block`, `no_suspend`, or `no_wait` for those separate guarantees.
+`@pure` additionally restricts mutable state and is stronger than `uses {}`.
+`@effects(no_io)` prohibits built-in I/O; `@effects(no_db)` prohibits the named
+marker. Positive bounds state all permitted interactions. Contradictory positive
+and negative promises are rejected.
+
+The part after `|` names callable parameters whose interactions are added for
+each invocation. `apply(lookup, 1)` contributes `db`; `apply(increment, 1)`
+contributes none. A listed parameter contributes even if the current body does
+not invoke it. Parameter identity is positional, so renaming an override's
+parameter preserves its contract. Unknown targets cannot establish a finite
+bound or a named prohibition.
+
+A bound belongs to the nearest callable return type. In
+`fn make() -> fn(i64) -> i64 uses { console }`, it belongs to the returned
+function. To bound `make`, group that return type:
+`fn make() -> (fn(i64) -> i64) uses {}`. To bound both, write
+`fn make() -> (fn(i64) -> i64 uses { console }) uses {}`.
+Bounds precede `where`, `requires`, and `ensures`.
+
+These annotations are compile-time metadata and add no runtime effect dispatch.
+`effects`, `impact`, and `verify-edit` expose named interactions and declared
+bounds in text and JSON. Review widening and removal as well as implementation
+changes; `verify-edit --fail-on effect-growth` and `--fail-on contract-removal`
+can reject them.
+
+A marker asserts which application entry points perform an interaction. The
+compiler **cannot detect a missing marker**, infer database work from SQL text,
+or recover a deleted assertion from the current program. Mark the entry points
+and review annotation removal. Operation-bearing effect declarations and effect
+handlers are not part of this feature.
+
+See the runnable [positive bounds example](../example/positive_effect_bounds.wi).
+
 <a id="e2607-a-bug-finder-for-some-permanent-waits"></a>
 
 **Permanent waits (E2607).** [E2607](../src/semantic/permanent_wait.rs)
@@ -320,3 +405,12 @@ an explicit element type or contextual annotation; empty array literals can
 infer from later writes. Map bindings can infer from an insertion. Lock and
 cell constructors infer from their initial value. Unresolved types are errors,
 not an implicit request for `void` elements.
+
+Generic instances that differ only in interaction bounds share executable code
+and runtime type identity. Their static fields also share storage, so every
+view of a static field must have the same full type, including nested callback
+bounds. For example, two instances cannot expose the same static `Array<T>` as
+both an array of `fn() -> void uses {}` and an array of
+`fn() -> void uses {console}`. Use one common static field type, or put that
+storage in instance fields. Ordinary generic instances with different runtime
+payload types keep their existing behavior.

@@ -355,7 +355,7 @@ impl Proofs {
                     if let Some(&(slot, ty)) = resolver.params.get(name.as_str()) {
                         // An Array result from a callback parameter promises
                         // a writable root. Check the actual result alone.
-                        if matches!(ty, Type::Fn(_,out) | Type::Closure(_,out) if builtin_types::is(out,B::Array))
+                        if matches!(ty, Type::Fn(_,out, _) | Type::Closure(_,out, _) if builtin_types::is(out,B::Array))
                         {
                             array_results.insert(id);
                         }

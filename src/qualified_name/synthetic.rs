@@ -42,6 +42,8 @@ pub enum SyntheticKind {
     /// Effect-judgment node: a closed parameter bucket, a callable judged
     /// with its own parameters closed, or a lock-held call site.
     Judgment,
+    /// Compile-time value provenance; never an executable callable.
+    InteractionFlow,
 }
 
 impl SyntheticKind {
@@ -61,6 +63,8 @@ pub(crate) struct SyntheticName {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct NameMetadata {
     names: im::HashMap<String, SyntheticName>,
+    #[serde(default, skip_serializing_if = "im::HashMap::is_empty")]
+    executables: im::HashMap<String, String>,
 }
 
 #[derive(Clone, Copy)]
@@ -70,6 +74,20 @@ enum Projection {
 }
 
 impl NameMetadata {
+    pub(crate) fn register_executable(&mut self, semantic: &str, executable: &str) {
+        if semantic != executable {
+            self.executables
+                .insert(semantic.to_owned(), executable.to_owned());
+        }
+    }
+    pub(crate) fn has_executables(&self) -> bool {
+        !self.executables.is_empty()
+    }
+
+    pub(crate) fn executable(&self, name: &str) -> Option<&str> {
+        self.executables.get(name).map(String::as_str)
+    }
+
     pub(crate) fn register(&mut self, spelling: &str, source: &str, kind: SyntheticKind) {
         self.insert(spelling, source, kind, None);
     }

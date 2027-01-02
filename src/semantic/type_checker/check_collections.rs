@@ -41,6 +41,18 @@ impl TypeChecker {
         // record the authoritative literal type once for downstream lowering.
         #[cfg(test)]
         ARRAY_ELEMENT_CHECKS.with(|count| count.set(count.get() + elements.len()));
+        let storage_element = if self.symbols.interactions_enabled {
+            expected_elem.map(|ty| {
+                self.interaction_storage_type(
+                    ty.clone(),
+                    true,
+                    elements.first().map_or(Span::dummy(), |e| e.span()),
+                )
+            })
+        } else {
+            None
+        };
+        let expected_elem = storage_element.as_ref().or(expected_elem);
         if let Some(expected) = expected_elem {
             let mut valid = true;
             for el in elements {
@@ -113,7 +125,7 @@ impl TypeChecker {
                 .with_help("give the containing array a concrete type or constrain its elements before storing them"));
             return Self::error_type();
         }
-        first_ty = Self::array_element_storage_type(first_ty);
+        first_ty = self.array_element_storage_type(first_ty);
         for el in elements {
             #[cfg(test)]
             super::empty_arrays::RECONCILED_VALUES.with(|count| count.set(count.get() + 1));
@@ -141,11 +153,13 @@ impl TypeChecker {
 
     /// Mutable collection storage must accept both shareable and local callables.
     /// Move the existing signature; normalizing it does not copy parameter types.
-    pub(super) fn array_element_storage_type(mut ty: Type) -> Type {
-        if let Type::Fn(params, result) = &mut ty {
+    pub(super) fn array_element_storage_type(&mut self, ty: Type) -> Type {
+        let mut ty = self.interaction_storage_type(ty, true, Span::dummy());
+        if let Type::Fn(params, result, bound) = &mut ty {
             return Type::Closure(
                 std::mem::take(params),
                 std::mem::replace(result, Box::new(Type::Void)),
+                bound.take(),
             );
         }
         ty
@@ -509,7 +523,7 @@ impl TypeChecker {
             {
                 // As for an array literal, infer the writable value slot
                 // using the callable kind that an annotation can spell.
-                let ty = B::Map.apply(vec![key, Self::array_element_storage_type(value)]);
+                let ty = B::Map.apply(vec![key, self.array_element_storage_type(value)]);
                 for id in uses {
                     self.local.pending_map_uses.remove(&id);
                     self.expr_types.insert(id, ty.clone());

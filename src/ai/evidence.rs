@@ -31,7 +31,7 @@ macro_rules! spellings {
 }
 
 spellings!(WitnessKind {
-    Wait => "wait", Panic => "panic", Allocation => "allocation",
+    Wait => "wait", Panic => "panic", Allocation => "allocation", Declaration => "declared",
     ExternalBoundary => "external-boundary", Nonpreemptible => "nonpreemptible",
     Unavailable => "unavailable", RuntimeCapability => "runtime-capability",
     BuiltinEffectPaths => "builtin-effect-paths",
@@ -39,12 +39,13 @@ spellings!(WitnessKind {
 spellings!(EvidenceStatus {
     MissingWitness => "missing-witness", MissingSource => "missing-source",
     ConservativeBound => "conservative-bound", ExternalBoundary => "external-boundary",
-    CompilerFact => "compiler-fact",
+    CompilerFact => "compiler-fact", Declaration => "declared",
 });
 spellings!(Certainty {
     ConservativeBound => "conservative-bound", CompilerFact => "compiler-fact",
 });
 spellings!(CapabilityOperation {
+    DeclaredInteraction => "declared interaction bound",
     Await => "await", IndirectCall => "indirect-call", ExternRust => "extern rust",
     ExternalCall => "external-call", ArrayAllocation => "array-allocation",
     EnumAllocation => "enum-allocation", ObjectAllocation => "object-allocation",
@@ -257,6 +258,8 @@ impl Witness {
             EvidenceStatus::MissingSource
         } else if self.kind == WitnessKind::RuntimeCapability {
             EvidenceStatus::ConservativeBound
+        } else if self.kind == WitnessKind::Declaration {
+            EvidenceStatus::Declaration
         } else if self.kind == WitnessKind::ExternalBoundary {
             EvidenceStatus::ExternalBoundary
         } else {
@@ -607,7 +610,9 @@ mod tests {
                                             Box::new(Type::Closure(
                                                 vec![Type::Named(text.clone())],
                                                 Box::new(Type::Void),
+                                                None,
                                             )),
+                                            None,
                                         )
                                     }),
                                     type_display: (i % 2 == 0).then(|| text.clone()),

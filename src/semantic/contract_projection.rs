@@ -70,6 +70,34 @@ impl Problem {
         }
     }
 
+    pub(crate) fn publish(
+        mut self,
+        id: FunctionId,
+        summary: super::effects::EffectSummary<EffectWitness>,
+    ) -> Self {
+        self.provider = self.provider.publish(id, summary.clone());
+        if let Some(capture) = &mut self.capture {
+            capture.problem = std::mem::take(&mut capture.problem).publish(id, summary);
+        }
+        self
+    }
+
+    pub(crate) fn seed_interaction(
+        mut self,
+        id: FunctionId,
+        atom: super::effects::InteractionAtom,
+        witness: Option<EffectWitness>,
+    ) -> Self {
+        self.provider = self
+            .provider
+            .seed_interaction(id, atom.clone(), witness.clone());
+        if let Some(capture) = &mut self.capture {
+            capture.problem =
+                std::mem::take(&mut capture.problem).seed_interaction(id, atom, witness);
+        }
+        self
+    }
+
     pub(crate) fn body(mut self, id: FunctionId) -> Self {
         self.provider = self.provider.body(id);
         if let Some(capture) = &mut self.capture {

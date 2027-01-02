@@ -45,6 +45,7 @@ impl Program {
             module: None,
             instantiation_types: Vec::new(),
             type_uses: Vec::new(),
+            interaction_syntax: false,
         }
     }
 }

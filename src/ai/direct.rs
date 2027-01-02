@@ -1840,6 +1840,12 @@ impl DirectSession {
             METHOD_NODE_DEDUPLICATIONS.set(METHOD_NODE_DEDUPLICATIONS.get() + 1);
             if let Some(&position) = positions.get(&source_index) {
                 let prior: &mut super::graph::ImpactNode = &mut projected[position];
+                if let Some(incoming) = node.interactions {
+                    prior
+                        .interactions
+                        .get_or_insert_with(Default::default)
+                        .merge(&incoming);
+                }
                 prior.distance = prior.distance.min(node.distance);
                 prior.graph_distance = prior.graph_distance.min(node.graph_distance);
                 prior.level = (prior.distance + 1).min(3);

@@ -36,6 +36,7 @@ pub(crate) fn backend_unit_imports(
                 .items
                 .iter()
                 .filter_map(|item| match item {
+                    parser::ast::Item::Effect(_) => None,
                     parser::ast::Item::Class(c) => Some(c.name.clone()),
                     parser::ast::Item::Enum(e) => Some(e.name.clone()),
                     parser::ast::Item::Interface(i) => Some(i.name.clone()),
@@ -300,6 +301,7 @@ impl ForeignBatch {
         if !self.bare.is_empty() {
             let names: std::collections::HashSet<&str> = (scope.items.iter())
                 .map(|item| match item {
+                    parser::ast::Item::Effect(e) => e.name.as_str(),
                     parser::ast::Item::Function(f) => f.name.as_str(),
                     parser::ast::Item::Class(c) => c.name.as_str(),
                     parser::ast::Item::Enum(e) => e.name.as_str(),
@@ -583,6 +585,7 @@ pub(super) fn run_backend(
     );
     codegen.set_runtime_names(std::mem::take(&mut db.runtime_names));
     codegen.set_module_init_plan(module_init_plan);
+    db.effects.prepare_executable_capabilities(db.bodies());
     let DeclaredUnits {
         declared_modules,
         entry_artifact,

@@ -19,6 +19,15 @@ pub struct StaticId {
     pub index: u32,
 }
 
+impl StaticId {
+    pub(crate) fn executable(self) -> Self {
+        Self {
+            owner: self.owner.executable(),
+            ..self
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -861,6 +870,7 @@ impl BodyIndex {
     pub(crate) fn register_unit(&mut self, program: &mut Program, unit: UnitId) {
         for item in &mut program.items {
             match item {
+                Item::Effect(_) => {}
                 Item::Function(f) => self.instantiate_block(
                     &mut f.body,
                     unit,
@@ -935,6 +945,7 @@ impl BodyIndex {
         let mut first = true;
         for item in &program.items {
             match item {
+                Item::Effect(_) => {}
                 Item::Function(f) => self.block(
                     &mut first,
                     &f.body,

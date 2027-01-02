@@ -2725,6 +2725,7 @@ fn relative_io_contract_keeps_callsite_effects() {
 #[test]
 fn relative_io_contract_implication_is_directional() {
     let contract = |kind| EffectContract {
+        interaction: None,
         kind,
         span: Span::dummy(),
     };
@@ -3076,6 +3077,7 @@ fn io_category_contract_complete_set_implication() {
     let declarations: Vec<_> = kinds
         .into_iter()
         .map(|kind| EffectContract {
+            interaction: None,
             kind,
             span: Span::new(0, 0, 1, 1),
         })

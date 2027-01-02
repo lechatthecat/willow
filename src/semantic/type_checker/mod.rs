@@ -9,6 +9,10 @@ mod contracts_tests;
 #[cfg(test)]
 mod core_models;
 mod effect_contracts;
+pub(crate) mod interaction_bounds;
+mod interaction_flow;
+#[cfg(test)]
+mod positive_effect_tests;
 use crate::id_collections::IdMap;
 pub use effect_contracts::{PanicBasis, PanicEvidence, PanicStatus, RuntimeChecks};
 pub(crate) mod lock_order;
@@ -295,6 +299,8 @@ pub struct TypeChecker {
     resolved_calls: HashMap<FunctionId, crate::semantic::call_graph::CallSites>,
     static_reads: HashMap<FunctionId, HashSet<FunctionId>>,
     unsafe_static_accesses: Vec<(FunctionId, Diagnostic)>,
+    interaction_transfers: Vec<interaction_bounds::BoundTransfer>,
+    interaction_flow_nodes: HashMap<FunctionId, interaction_flow::Node>,
     static_sync: HashMap<(TypeId, Span), bool>,
     static_markers: send_sync::MarkerCache,
     pub(crate) analysis_calls: IdMap<ExprId, Option<FunctionId>>,

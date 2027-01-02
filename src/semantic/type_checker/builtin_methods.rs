@@ -195,18 +195,22 @@ impl TypeChecker {
         use BuiltinArgument::*;
         let compatible = match rule {
             Task => is_task_handle_type(got),
-            Constructor | LockConstructor => got == expected || *got == Type::Never,
+            Constructor => got == expected || *got == Type::Never,
+            LockConstructor => *got == Type::Never || self.callable_kinds_widen(got, expected),
             Capacity => *got == Type::I64,
             Message => *got == Type::String || Self::contains_error_type(got),
             Default | Closure | Channel => self.types_compatible(expected, got),
             MapKey | MapValue => *expected == Type::Void || self.types_compatible(expected, got),
             Cell => {
-                got == expected
-                    || *got == Type::Never
+                *got == Type::Never
+                    || self.callable_kinds_widen(got, expected)
                     || self.recovery_types_compatible(expected, got)
             }
         };
         if compatible {
+            if matches!(rule, LockConstructor | Cell) {
+                self.record_interaction_transfer(got, expected, span);
+            }
             return true;
         }
         let found = self.diagnostic_type_name(got);

@@ -117,7 +117,7 @@ fn deep_type_comparison_borrows_children_and_checks_function_results() {
         assert_eq!(measured(|| left == right), (true, 0));
         assert_eq!(measured(|| left == wrong), (false, 0));
 
-        let callable = |params: Vec<Type>, result| Type::Fn(params, Box::new(result));
+        let callable = |params: Vec<Type>, result| Type::Fn(params, Box::new(result), None);
         let f = callable(vec![Type::Bool, Type::I64], left);
         let same = callable(vec![Type::Bool, Type::I64], right.clone());
         let result = callable(vec![Type::Bool, Type::I64], wrong);

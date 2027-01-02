@@ -303,6 +303,7 @@ fn default_method_projection_is_linear_and_unions_copy_evidence() {
         for reverse in [false, true] {
             let mut nodes: Vec<_> = (0..n)
                 .map(|i| super::super::graph::ImpactNode {
+                    interactions: None,
                     identity: None,
                     id: format!("f{i}"),
                     level: 3,
@@ -528,6 +529,7 @@ fn lambda_projection_deduplicates_positions_and_preserves_snapshot() {
                 })
                 .collect();
             let effects = EffectResult {
+                interactions: None,
                 schema: super::super::effect_states::SCHEMA,
                 effects: vec![],
                 reason: None,

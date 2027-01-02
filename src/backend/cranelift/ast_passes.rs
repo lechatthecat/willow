@@ -29,6 +29,7 @@ pub(crate) fn collect_reference_debug_strings_in_program(program: &Program) -> V
 
     for item in &program.items {
         match item {
+            Item::Effect(_) => {}
             Item::Function(f) => {
                 out.insert(f.name.clone());
                 collect_reference_debug_param_strings(&f.params, &mut out);
@@ -129,6 +130,7 @@ pub(crate) fn collect_string_literals_in_program(
     let mut out = Vec::new();
     for item in &program.items {
         match item {
+            Item::Effect(_) => {}
             Item::Function(f) => collect_string_literals_in_block(&f.body, &mut out, builtins),
             Item::Class(c) => {
                 for method in &c.methods {
@@ -215,6 +217,7 @@ pub(crate) fn collect_lambda_nodes(program: &Program) -> Vec<Expr<&LambdaExpr>> 
     let mut out = Vec::new();
     for item in &program.items {
         match item {
+            Item::Effect(_) => {}
             Item::Function(f) => {
                 collect_lambda_nodes_from_walk(AstWalk::new(AstEvent::Block(&f.body)), &mut out)
             }
@@ -277,6 +280,7 @@ pub(crate) fn collect_nil_check_names(program: &Program) -> Vec<String> {
     let mut out = std::collections::HashSet::new();
     for item in &program.items {
         match item {
+            Item::Effect(_) => {}
             Item::Function(f) => collect_nil_check_names_in_block(&f.body, &mut out),
             Item::Class(c) => {
                 for m in &c.methods {

@@ -1286,7 +1286,7 @@ fn supported_expr_node<'n>(
         }
         HirExprKind::Unary { operand, .. } => child_supported(operand),
         HirExprKind::Invoke { callee, args, .. } => {
-            let (Type::Fn(params, ret) | Type::Closure(params, ret)) = &callee.ty else {
+            let (Type::Fn(params, ret, _) | Type::Closure(params, ret, _)) = &callee.ty else {
                 return false;
             };
             child_supported(callee)
@@ -1309,7 +1309,8 @@ fn supported_expr_node<'n>(
                 // pointer in its word 0, with the object itself as the hidden
                 // leading argument, so the only difference from a `fn` is in
                 // the emitter.
-                let (Type::Fn(params, ret) | Type::Closure(params, ret)) = local.as_ref() else {
+                let (Type::Fn(params, ret, _) | Type::Closure(params, ret, _)) = local.as_ref()
+                else {
                     return false;
                 };
                 return ctx.same_repr(ret, &e.ty)
@@ -1483,7 +1484,7 @@ fn supported_expr_node<'n>(
                     };
                     ctx.callable(&mangled, args, true)
                         && ctx.fn_types.get(&mangled).is_some_and(
-                            |ty| matches!(ty, Type::Fn(_, ret) if ctx.repr_compatible(ret, &e.ty)),
+                            |ty| matches!(ty, Type::Fn(_, ret, _) if ctx.repr_compatible(ret, &e.ty)),
                         )
                 } else {
                     let arg_types: Vec<_> = args.iter().map(|arg| arg.ty.clone()).collect();
@@ -1741,7 +1742,7 @@ fn supported_expr_node<'n>(
                 };
                 ctx.callable(&mangled, args, true)
                     && ctx.fn_types.get(&mangled).is_some_and(
-                        |t| matches!(t, Type::Fn(_, ret) if ctx.repr_compatible(ret, &e.ty)),
+                        |t| matches!(t, Type::Fn(_, ret, _) if ctx.repr_compatible(ret, &e.ty)),
                     )
                     && child_supported(object)
                     && args.iter().all(child_supported)
@@ -1822,7 +1823,7 @@ fn supported_expr_node<'n>(
                 let mangled = module_item_symbol(module_prefix, method);
                 return ctx.callable(&mangled, args, false)
                     && ctx.fn_types.get(&mangled).is_some_and(
-                        |t| matches!(t, Type::Fn(_, ret) if ctx.same_repr(ret, &e.ty)),
+                        |t| matches!(t, Type::Fn(_, ret, _) if ctx.same_repr(ret, &e.ty)),
                     )
                     && args.iter().all(child_supported);
             }
@@ -1861,7 +1862,7 @@ fn supported_expr_node<'n>(
                 && ctx
                     .fn_types
                     .get(&mangled)
-                    .is_some_and(|t| matches!(t, Type::Fn(_, ret) if ctx.same_repr(ret, &e.ty)))
+                    .is_some_and(|t| matches!(t, Type::Fn(_, ret, _) if ctx.same_repr(ret, &e.ty)))
                 && args.iter().all(child_supported)
         }
         // `start..end` as a VALUE. The bounds are the two

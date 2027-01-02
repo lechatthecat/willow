@@ -72,7 +72,7 @@ impl<V> FunctionMap<'_, V> {
 
     /// Register a declaration; an own declaration shadows a same-named import.
     pub fn insert(&mut self, name: impl AsRef<str>, value: V) -> Option<V> {
-        let id = self.scope.declaration_id(name.as_ref());
+        let id = self.scope.declaration_id(name.as_ref()).executable();
         self.scope.restore(id, None);
         self.generated
             .as_deref_mut()
@@ -90,10 +90,11 @@ impl<V> FunctionMap<'_, V> {
 
     /// Answer `id`, a canonical function, with `value` in this view only.
     pub(super) fn overlay(&mut self, id: FunctionId, value: V) {
-        self.overlay.insert(id, value);
+        self.overlay.insert(id.executable(), value);
     }
 
     fn get_canonical(&self, id: &FunctionId) -> Option<&V> {
+        let id = &id.executable();
         if let Some(value) = self.overlay.get(id) {
             return Some(value);
         }

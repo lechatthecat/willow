@@ -877,8 +877,8 @@ impl<'a> ReceiverResolver<'a, '_> {
                 // view is its result, for a declared or a lambda value.
                 Type::Array(part)
                 | Type::FixedArray(part, _)
-                | Type::Fn(_, part)
-                | Type::Closure(_, part) => {
+                | Type::Fn(_, part, _)
+                | Type::Closure(_, part, _) => {
                     if let Some(child) = view.child(0) {
                         pending.push((part, child));
                     }

@@ -75,12 +75,12 @@ fn representation_matrix_all_types_and_builtins() {
             SlotKind::GcRef,
         ),
         (
-            Type::Fn(vec![], Box::new(Type::Void)),
+            Type::Fn(vec![], Box::new(Type::Void), None),
             types::I64,
             SlotKind::GcRef,
         ),
         (
-            Type::Closure(vec![], Box::new(Type::Void)),
+            Type::Closure(vec![], Box::new(Type::Void), None),
             types::I64,
             SlotKind::GcRef,
         ),
@@ -167,8 +167,8 @@ fn representation_matrix_all_types_and_builtins() {
 fn callable_and_heap_representations_are_not_interchangeable() {
     // Every function value has one representation, whichever kind the
     // checker gave it, so only the signature decides.
-    let function = Type::Fn(vec![Type::I64], Box::new(Type::String));
-    let closure = Type::Closure(vec![Type::I64], Box::new(Type::String));
+    let function = Type::Fn(vec![Type::I64], Box::new(Type::String), None);
+    let closure = Type::Closure(vec![Type::I64], Box::new(Type::String), None);
     for callable in [&function, &closure] {
         for other in [
             Type::I64,
@@ -184,11 +184,11 @@ fn callable_and_heap_representations_are_not_interchangeable() {
     assert!(assignable_repr(&closure, &function));
     assert!(!assignable_repr(
         &function,
-        &Type::Fn(vec![Type::Bool], Box::new(Type::String))
+        &Type::Fn(vec![Type::Bool], Box::new(Type::String), None)
     ));
     assert!(!assignable_repr(
         &closure,
-        &Type::Closure(vec![Type::I64], Box::new(Type::Bool))
+        &Type::Closure(vec![Type::I64], Box::new(Type::Bool), None)
     ));
 }
 
@@ -212,8 +212,8 @@ fn callable_equality_scaling_reuses_stack_independent_type_equality() {
             deep_a = T::Generic(CountedName(&comparisons), vec![deep_a]);
             deep_b = T::Generic(CountedName(&comparisons), vec![deep_b]);
         }
-        let a = T::Closure(vec![deep_a], Box::new(T::Void));
-        let b = T::Closure(vec![deep_b], Box::new(T::Void));
+        let a = T::Closure(vec![deep_a], Box::new(T::Void), None);
+        let b = T::Closure(vec![deep_b], Box::new(T::Void), None);
         for _ in 0..8 {
             assert!(a == b);
         }
@@ -224,12 +224,14 @@ fn callable_equality_scaling_reuses_stack_independent_type_equality() {
                 .map(|_| T::Named(CountedName(&comparisons)))
                 .collect(),
             Box::new(T::Void),
+            None,
         );
         let b = T::Fn(
             (0..n)
                 .map(|_| T::Named(CountedName(&comparisons)))
                 .collect(),
             Box::new(T::Void),
+            None,
         );
         for _ in 0..8 {
             assert!(a == b);

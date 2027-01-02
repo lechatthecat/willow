@@ -648,6 +648,7 @@ fn spawned_builtin_thunk(mut call: HirExpr, id: ExprId, ctx: &LowerCtx) -> HirEx
     let callable = Type::Fn(
         params.iter().map(|param| param.ty.to_source()).collect(),
         Box::new(result.to_source()),
+        None,
     );
     let body = if result == crate::semantic::ids::SemanticType::Void {
         vec![HirStmt::Expr(call), HirStmt::Return { value: None, span }]
@@ -1265,7 +1266,7 @@ fn lower_call_expr(
     }
     let binding = ctx.lookup(&c.callee);
     if let Some(binding) = binding.filter(|b| b.storage == BindingStorage::Cell) {
-        let (Type::Fn(_, ret) | Type::Closure(_, ret)) = &binding.ty else {
+        let (Type::Fn(_, ret, _) | Type::Closure(_, ret, _)) = &binding.ty else {
             return Err(internal(c.span, "non-callable capture cell".to_string()));
         };
         return Ok(HirExpr {
@@ -1302,7 +1303,7 @@ fn lower_call_expr(
     // indirect call typed by the variable's `fn(..) -> R`, and it is
     // named by the binding's HIR name.
     let (callee, binding, ty) = if let Some((b, ret)) = binding.and_then(|b| match &b.ty {
-        Type::Fn(_, ret) | Type::Closure(_, ret) => Some((b, ret.as_ref())),
+        Type::Fn(_, ret, _) | Type::Closure(_, ret, _) => Some((b, ret.as_ref())),
         _ => None,
     }) {
         (
@@ -2310,7 +2311,9 @@ fn lower_lambda_expr(
     // the AST cannot store: unannotated parameter types and, for
     // block-bodied lambdas, the inferred return type.
     let inferred = match &checked_type {
-        Some(Type::Fn(params, ret) | Type::Closure(params, ret)) => Some((params, ret.as_ref())),
+        Some(Type::Fn(params, ret, _) | Type::Closure(params, ret, _)) => {
+            Some((params, ret.as_ref()))
+        }
         _ => None,
     };
     // Resolve every capture in the ENCLOSING namespace first: after the
@@ -2462,6 +2465,7 @@ fn lower_lambda_expr(
         Type::Fn(
             params.iter().map(|p| p.ty.to_source()).collect(),
             Box::new(ret),
+            None,
         )
     });
     Ok(HirExpr {

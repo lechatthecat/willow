@@ -39,7 +39,9 @@ impl UnitCodegenContext<'_> {
         effect_body: Option<BodyId>,
     ) -> Result<()> {
         let (param_types, ast_ret) = match &lambda_type {
-            Some(Type::Fn(params, ret) | Type::Closure(params, ret)) => (params, ret.as_ref()),
+            Some(Type::Fn(params, ret, _) | Type::Closure(params, ret, _)) => {
+                (params, ret.as_ref())
+            }
             _ => anyhow::bail!(
                 "lambda `{name}` at {:?} has no checked callable type",
                 l.span
@@ -69,14 +71,14 @@ impl UnitCodegenContext<'_> {
         // Missing summaries remain conservatively resumable.
         let capabilities = effect_body.and_then(|body| {
             let (effects, unit) = self.effect_queries.as_ref()?;
-            let facts = effects.effect_capabilities(*unit, FunctionId::lambda(body));
+            let facts = effects.executable_capabilities(*unit, FunctionId::lambda(body));
             if facts.is_some() {
                 return facts;
             }
             let index = self.body_queries.as_ref()?.index();
             let source = index.source_body(body);
             let (source_unit, _) = index.owner(source)?;
-            effects.effect_capabilities(source_unit, FunctionId::lambda(source))
+            effects.executable_capabilities(source_unit, FunctionId::lambda(source))
         });
         let cooperative = capabilities.is_none_or(|facts| {
             facts
@@ -84,7 +86,7 @@ impl UnitCodegenContext<'_> {
                 .intersects(willow_abi::RuntimeEffects::MAY_SUSPEND)
         });
         if cooperative {
-            self.cooperative_leaves.insert(identity);
+            self.cooperative_leaves.insert(identity.executable());
         }
         let mut frame_sig = sig.clone();
         frame_sig.returns = vec![AbiParam::new(reference_type(
@@ -171,7 +173,7 @@ impl UnitCodegenContext<'_> {
     ) -> Result<()> {
         let lambda_type = self.fn_types.get(name).cloned();
         let (param_types, return_type) = match &lambda_type {
-            Some(Type::Fn(params, ret) | Type::Closure(params, ret)) => {
+            Some(Type::Fn(params, ret, _) | Type::Closure(params, ret, _)) => {
                 (params.clone(), *ret.clone())
             }
             _ => anyhow::bail!(

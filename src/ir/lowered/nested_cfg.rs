@@ -145,7 +145,7 @@ fn call_result_type(result: &Type, spawn: bool, local: bool) -> Type {
 
 fn callable_signature(ty: &Type) -> Option<(&[Type], &Type)> {
     match ty {
-        Type::Fn(params, result) | Type::Closure(params, result) => Some((params, result)),
+        Type::Fn(params, result, _) | Type::Closure(params, result, _) => Some((params, result)),
         _ => None,
     }
 }

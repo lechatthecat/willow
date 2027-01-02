@@ -167,7 +167,7 @@ impl TypeChecker {
     /// callable types supply the same context — parameter types and a return
     /// type — and differ only in what the lambda ends up being.
     pub(super) fn check_lambda_expecting(&mut self, l: Expr<&LambdaExpr>, expected: &Type) -> Type {
-        let (Type::Fn(params, ret) | Type::Closure(params, ret)) = expected else {
+        let (Type::Fn(params, ret, _) | Type::Closure(params, ret, _)) = expected else {
             return self.check_lambda(l);
         };
         if params.len() != l.params.len() {
@@ -203,7 +203,8 @@ impl TypeChecker {
         // argument) cannot hold a lambda whose environment is task-local.
         // Reporting it here keeps the message about the offending captures
         // rather than about a type mismatch between two `fn(...)` spellings.
-        let (Type::Fn(..), Type::Closure(actual_params, actual_ret)) = (signature, &actual) else {
+        let (Type::Fn(..), Type::Closure(actual_params, actual_ret, _)) = (signature, &actual)
+        else {
             return (actual, false);
         };
         let captured = captured
@@ -222,7 +223,14 @@ impl TypeChecker {
                 "this `fn` value may run on another task, so every capture must be an immutable binding of a Send + Sync type: pass that state as a parameter, or share it through a `Mutex` or `Channel`",
             ),
         );
-        (Type::Fn(actual_params.clone(), actual_ret.clone()), true)
+        (
+            Type::Fn(
+                actual_params.clone(),
+                actual_ret.clone(),
+                actual.effect_bound().cloned(),
+            ),
+            true,
+        )
     }
 
     /// Work out what a lambda takes from its enclosing function. Names bound INSIDE the lambda
@@ -238,7 +246,7 @@ impl TypeChecker {
     /// Runs while the enclosing function's locals are still the visible
     /// variable scope, so `lookup_var` answers for exactly the names a capture
     /// could name.
-    fn collect_lambda_captures(&mut self, l: Expr<&LambdaExpr>) -> Vec<LambdaCapture> {
+    fn prepare_capture_syntax(&mut self, l: Expr<&LambdaExpr>) {
         if !self.local.capture_syntax.contains_key(&l.id) {
             let mut scan = CaptureScan::new(self);
             scan.walk(AstEvent::Lambda(Expr {
@@ -248,6 +256,30 @@ impl TypeChecker {
             }));
             self.local.capture_syntax.extend(scan.finished);
         }
+    }
+
+    fn preview_flow_captures(&mut self, l: Expr<&LambdaExpr>) -> Vec<LambdaCapture> {
+        if !self.symbols.interactions_enabled {
+            return Vec::new();
+        }
+        self.prepare_capture_syntax(l);
+        self.local.capture_syntax[&l.id]
+            .names
+            .iter()
+            .filter_map(|(name, written)| {
+                let info = self.symbols.lookup_var(name)?;
+                Some(LambdaCapture {
+                    mutable: *written && info.mutable && !info.is_param,
+                    name: name.clone(),
+                    ty: info.ty.clone(),
+                    declaration_span: info.declaration_span,
+                })
+            })
+            .collect()
+    }
+
+    fn collect_lambda_captures(&mut self, l: Expr<&LambdaExpr>) -> Vec<LambdaCapture> {
+        self.prepare_capture_syntax(l);
         let syntax = self
             .local
             .capture_syntax
@@ -416,6 +448,9 @@ impl TypeChecker {
             }
         });
         let capture_bindings = self.local.capture_bindings.clone();
+        let mut captures = self.preview_flow_captures(l);
+        let saved_flow = self.flow_prepare_captures(&mut captures, callable);
+        self.flow_install_captures(&captures);
         let result = self.check_lambda_body(
             l,
             lambda_body,
@@ -424,6 +459,7 @@ impl TypeChecker {
             expected_return,
             expected_closure,
         );
+        self.flow_restore_capture_entry(saved_flow);
         self.local.capture_bindings = capture_bindings;
         self.record_function_value(callable, l.params.len(), l.span, &result.0);
         result
@@ -450,6 +486,7 @@ impl TypeChecker {
             std::mem::replace(&mut self.local.current_effect_callable, lambda_callable);
         let saved_lexical = std::mem::take(&mut self.local.lexical_block_depth);
         let saved_local_executor = std::mem::take(&mut self.local.local_executor_depth);
+        let saved_flow = self.flow_enter_lambda();
         let saved_loop = std::mem::take(&mut self.local.loop_depth);
         let saved_lock = std::mem::take(&mut self.local.lock_depth);
         // A lambda written in a constructor is not the constructor: its own
@@ -487,6 +524,7 @@ impl TypeChecker {
         self.finish_array_lambda(l, &result.0, start);
         self.local.lexical_block_depth = saved_lexical;
         self.local.local_executor_depth = saved_local_executor;
+        self.flow_exit_callable(saved_flow);
         self.local.loop_depth = saved_loop;
         self.local.lock_depth = saved_lock;
         self.local.in_constructor = saved_constructor;
@@ -549,6 +587,10 @@ impl TypeChecker {
             }
         }
 
+        for ty in &mut param_types {
+            *ty = self.interaction_storage_type(std::mem::replace(ty, Type::Void), true, l.span);
+        }
+
         // Determine expected return type from annotation or call-site context.
         let annotated_return = match &l.return_type {
             Some(ty) => Some(self.normalize_type(ty, l.span)),
@@ -560,6 +602,7 @@ impl TypeChecker {
         }
 
         // Type-check the body with params in scope.
+        self.flow_scope();
         self.symbols.push_scope();
         for (p, ty) in l.params.iter().zip(&param_types) {
             if matches!(ty, Type::Reference(_, false)) {
@@ -671,7 +714,9 @@ impl TypeChecker {
         self.local.current_return_type = saved_ret_ty;
         self.local.lambda_exits = saved_exits;
         self.local.lambda_holes_deferred = saved_holes_deferred;
+        self.flow_leave_scope();
         self.symbols.pop_scope();
+        self.flow_drop_locals();
 
         let ret_ty = match &annotated_return {
             Some(ann) => {
@@ -715,7 +760,10 @@ impl TypeChecker {
                             ),
                         );
                     }
-                    expected.clone()
+                    // Context supplies declared contracts, not the value's
+                    // inferred provenance. A new lambda may return a different
+                    // callback from the value previously stored in this slot.
+                    Self::replace_inferred_values(expected, &body_ty)
                 } else {
                     body_ty
                 }
@@ -778,10 +826,14 @@ impl TypeChecker {
                 }
             }
         }
+        let bound = self
+            .local
+            .current_effect_callable
+            .and_then(|owner| self.inferred_interaction(owner, l.span));
         let fn_ty = if task_local.is_empty() {
-            Type::Fn(param_types, Box::new(ret_ty))
+            Type::Fn(param_types, Box::new(ret_ty), bound)
         } else {
-            Type::Closure(param_types, Box::new(ret_ty))
+            Type::Closure(param_types, Box::new(ret_ty), bound)
         };
         let captured = task_local;
         self.local.native_captures.insert(
@@ -1001,7 +1053,13 @@ impl TypeChecker {
     /// Run an arm's guard steps in order: `if` conditions must be `bool`;
     /// each `let P = e` link checks `e` with the names bound so far, then
     /// binds `P`'s names for the steps after it and the arm body.
-    fn check_match_guards(&mut self, guards: &[Guard], checked: bool, has_next: bool) {
+    fn check_match_guards(
+        &mut self,
+        guards: &[Guard],
+        checked: bool,
+        has_next: bool,
+        interaction: bool,
+    ) {
         for guard in guards {
             match guard {
                 Guard::If(condition) => {
@@ -1029,6 +1087,24 @@ impl TypeChecker {
                     );
                     self.bind_checked_pattern(bindings, invalid);
                 }
+            }
+            if interaction && self.symbols.interactions_enabled {
+                let outcome = match guard {
+                    Guard::If(condition) => {
+                        if let ExprKind::Bool { value } = condition.kind {
+                            Some(value)
+                        } else {
+                            None
+                        }
+                    }
+                    Guard::Let(step) => self
+                        .pattern_resolutions
+                        .get(&step.pattern.id())
+                        .unwrap_or(&step.pattern)
+                        .is_irrefutable_shape()
+                        .then_some(true),
+                };
+                self.flow_match_guard(outcome);
             }
             if has_next {
                 self.local.array_access.guard();
@@ -1077,8 +1153,10 @@ impl TypeChecker {
         self.mark_contextual_array_values(&m.arms);
         let mut invalid_patterns = false;
 
+        self.flow_fork();
         for (index, arm) in m.arms.iter().enumerate() {
             if index > 0 {
+                self.flow_match_arm();
                 self.local.array_access.arm();
             }
             if index + 1 < m.arms.len() {
@@ -1088,6 +1166,15 @@ impl TypeChecker {
             let bindings = self.check_pattern(Some(&m.scrutinee), &arm.pattern, &scrutinee_ty);
             let invalid_pattern = self.error_generation != errors_before_pattern;
             invalid_patterns |= invalid_pattern;
+            if self.symbols.interactions_enabled {
+                self.flow_match_pattern(
+                    !self
+                        .pattern_resolutions
+                        .get(&arm.pattern.id())
+                        .unwrap_or(&arm.pattern)
+                        .is_irrefutable_shape(),
+                );
+            }
 
             // Check invalid arms too, but their bindings cannot constrain types.
             self.symbols.push_scope();
@@ -1098,7 +1185,7 @@ impl TypeChecker {
                     .unwrap_or(&arm.pattern),
             );
             self.bind_checked_pattern(bindings, invalid_pattern);
-            self.check_match_guards(&arm.guard, checked, index + 1 < m.arms.len());
+            self.check_match_guards(&arm.guard, checked, index + 1 < m.arms.len(), true);
             let errors_before_body = self.error_generation;
             let arm_ty = self.check_match_body(
                 &arm.body,
@@ -1109,6 +1196,7 @@ impl TypeChecker {
                 checked,
             );
             self.symbols.pop_scope();
+            self.flow_drop_locals();
             if m.source == MatchSource::LetElse && index == 1 && arm_ty != Type::Never {
                 self.push_let_else_must_diverge(arm);
             }
@@ -1135,6 +1223,7 @@ impl TypeChecker {
             );
         }
 
+        self.flow_join_branch(false);
         for _ in 1..m.arms.len() {
             self.local.array_access.join();
         }
@@ -1173,9 +1262,10 @@ impl TypeChecker {
         for arm in &m.arms {
             self.symbols.push_scope();
             self.bind_invalid_pattern(&arm.pattern);
-            self.check_match_guards(&arm.guard, checked, false);
+            self.check_match_guards(&arm.guard, checked, false, false);
             self.check_match_body(&arm.body, expected, m.source, checked);
             self.symbols.pop_scope();
+            self.flow_drop_locals();
         }
         Self::error_type()
     }
@@ -1991,7 +2081,9 @@ impl TypeChecker {
         // Each arm contributes constraints, including complementary
         // Result<T, void> and Result<void, E> constructors.
         let arm_ty = if let Some(merged) = result_type.as_ref().and_then(|existing| {
-            if partial_enum_context {
+            if let Some(joined) = self.join_interaction_types(existing, &arm_ty) {
+                Some(joined)
+            } else if partial_enum_context {
                 crate::semantic::generic_inference::merge_enum_holes(existing, &arm_ty)
             } else {
                 self.merge_inferred_enum_types(existing, &arm_ty)

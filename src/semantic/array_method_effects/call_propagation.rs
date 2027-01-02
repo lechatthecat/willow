@@ -442,7 +442,9 @@ impl<'a> View<'a> {
             Self::Source(Type::Generic(_, args), file) => {
                 args.get(index).map(|t| Self::Source(t, *file))
             }
-            Self::Source(Type::Fn(_, result) | Type::Closure(_, result), file) if index == 0 => {
+            Self::Source(Type::Fn(_, result, _) | Type::Closure(_, result, _), file)
+                if index == 0 =>
+            {
                 Some(Self::Source(result, *file))
             }
             Self::Source(Type::Array(t) | Type::FixedArray(t, _), file) if index == 0 => {

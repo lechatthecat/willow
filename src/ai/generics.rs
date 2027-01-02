@@ -282,7 +282,7 @@ impl Source {
             symbols,
             written,
             owners: symbols::owners_of(items.iter().copied()),
-            details: symbols::details_of(items.iter().copied(), &Default::default()),
+            details: symbols::details_of(items.iter().copied(), checked),
             items: facts
                 .declarations
                 .iter()
@@ -769,6 +769,10 @@ fn fold_keys<V>(
 
 /// Merge instantiations into their source functions. Returns each original
 /// id's merged id, or nothing when no function was renamed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "All semantic projections are remapped together using one source identity index"
+)]
 pub(super) fn aggregate(
     sources: &HashMap<UnitId, Source>,
     paths: &HashMap<UnitId, String>,
@@ -850,6 +854,10 @@ pub(super) fn aggregate(
     // Every specialization of one source declaration shares its name; the
     // source declaration may exhibit whatever any of them does.
     fold_keys(&mut semantic.compiler_effects, &remap, |a, b| a | b);
+    fold_keys(&mut semantic.interactions, &remap, |mut a, b| {
+        a.merge(&b);
+        a
+    });
     fold_keys(&mut semantic.io_operations, &remap, |mut a, b| {
         a.extend(b);
         a

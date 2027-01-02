@@ -96,6 +96,7 @@ fn analyze_program_with_queries(
 
     for item in &program.items {
         match item {
+            Item::Effect(_) => {}
             Item::Function(function) => {
                 let key = free_key(&function.name, naming);
                 free_keys.insert(function.name.clone(), key.clone());
@@ -398,7 +399,9 @@ impl FuncGen<'_, '_> {
                         .unwrap_or(true);
                     summary.needs_receiver_root |= !target.roots_receiver;
                     summary.all_leaf &= target.virtual_class.is_none()
-                        && self.interface_leaf_methods.contains(&target.id);
+                        && self
+                            .interface_leaf_methods
+                            .contains(&target.id.executable());
                     let fid = if let Some(class) = target.virtual_class {
                         // Slots contain a thunk, but a complete build may prove
                         // that every object reaching it uses the same body.

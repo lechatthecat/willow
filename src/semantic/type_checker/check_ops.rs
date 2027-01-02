@@ -192,6 +192,11 @@ impl TypeChecker {
                         let context = left.integer_layout().map(|_| left.clone());
                         if matches!(binary.op, BinOp::And | BinOp::Or) {
                             self.local.array_access.fork();
+                            self.flow_fork();
+                            if matches!(binary.lhs.kind, ExprKind::Bool { value } if value == (binary.op == BinOp::Or))
+                            {
+                                self.flow_unreachable();
+                            }
                         }
                         work.push(Work::FinishBinary(binary, left));
                         work.push(Work::Enter(&binary.rhs, context));
@@ -201,6 +206,8 @@ impl TypeChecker {
                 Work::FinishBinary(binary, left) => {
                     if matches!(binary.op, BinOp::And | BinOp::Or) {
                         self.local.array_access.join();
+                        let include_entry = !matches!(binary.lhs.kind, ExprKind::Bool { value } if value != (binary.op == BinOp::Or));
+                        self.flow_join_branch(include_entry);
                     }
                     value = self.finish_binary(binary.span, binary.id, binary.kind, left, value);
                     self.expr_types.insert(binary.id, value.clone());

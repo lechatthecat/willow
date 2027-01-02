@@ -569,7 +569,8 @@ impl TypeChecker {
         }
         if call.method.kind() == MethodName::Push && call.args.len() == 1 {
             let generation = self.error_generation;
-            let element = Self::array_element_storage_type(self.check_expr(&call.args[0].expr));
+            let element = self.check_expr(&call.args[0].expr);
+            let element = self.array_element_storage_type(element);
             let ty = Type::Array(Box::new(element));
             self.resolve_empty_array_value(call.object.id(), &ty);
             if !self
@@ -650,7 +651,7 @@ fn contains_array_placeholder(ty: &Type) -> bool {
                 pending.push(element)
             }
             Type::Generic(_, args) => pending.extend(args),
-            Type::Fn(params, result) | Type::Closure(params, result) => {
+            Type::Fn(params, result, _) | Type::Closure(params, result, _) => {
                 pending.extend(params);
                 pending.push(result);
             }

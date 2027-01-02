@@ -67,7 +67,7 @@ pub(crate) fn type_key(symbols: &SymbolTable, ty: &Type) -> Option<String> {
             return None;
         }
         match ty {
-            Type::Fn(params, ret) | Type::Closure(params, ret) => {
+            Type::Fn(params, ret, _) | Type::Closure(params, ret, _) => {
                 out.push('(');
                 for p in params {
                     append(symbols, p, depth + 1, out)?;
@@ -258,6 +258,7 @@ mod tests {
         let nested = Type::Fn(
             vec![named("alias_without_prefix")],
             Box::new(named("alias_of_instance")),
+            None,
         );
         assert!(type_key(&symbols, &nested).is_none());
     }
@@ -266,7 +267,7 @@ mod tests {
     fn function_flow_signature_preserves_all_dimensions() {
         let symbols = SymbolTable::default();
         let scalar = Type::I64;
-        let function = |params, result| Type::Fn(params, Box::new(result));
+        let function = |params, result| Type::Fn(params, Box::new(result), None);
         let key = |ty| type_key(&symbols, &ty).unwrap();
         let base = key(function(vec![scalar.clone()], scalar.clone()));
         let mut seen = std::collections::HashSet::from([base.clone()]);
@@ -303,7 +304,7 @@ mod tests {
         }
         assert_eq!(
             base,
-            key(Type::Closure(vec![scalar.clone()], Box::new(scalar)))
+            key(Type::Closure(vec![scalar.clone()], Box::new(scalar), None))
         );
     }
 }

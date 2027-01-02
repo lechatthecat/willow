@@ -7,6 +7,7 @@ use crate::semantic::analysis_symbols::{Declaration, Facts};
 /// retained for snapshot compatibility but never interpreted as a known kind.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SymbolKind {
+    Effect,
     Module,
     Import,
     Function,
@@ -33,6 +34,7 @@ impl SymbolKind {
     /// Wire/display spelling; semantic decisions must match enum variants.
     pub fn as_str(&self) -> &str {
         match self {
+            Self::Effect => "effect",
             Self::Module => "module",
             Self::Import => "import",
             Self::Function => "function",
@@ -60,6 +62,7 @@ impl SymbolKind {
 impl SymbolKind {
     fn known(value: &str) -> Option<Self> {
         Some(match value {
+            "effect" => Self::Effect,
             "module" => Self::Module,
             "import" => Self::Import,
             "function" => Self::Function,
@@ -206,6 +209,7 @@ pub struct DeclarationDetails {
     /// Live lexical extent for type-parameter rename; never serialized.
     pub type_parameter_scope: Option<Span>,
     pub effect_contracts: Vec<String>,
+    pub interaction_bound: Option<crate::parser::ast::InteractionRow>,
     pub public_api: bool,
     pub is_public: bool,
     pub is_protected: bool,
@@ -233,8 +237,24 @@ pub struct DeclarationDetails {
 }
 
 impl DeclarationDetails {
+    pub(super) fn interaction_facts(&self) -> Option<super::effect_states::InteractionFacts> {
+        let row = self.interaction_bound.clone()?;
+        Some(super::effect_states::InteractionFacts {
+            names: row.markers.clone(),
+            unknown: row.unknown_builtin || row.unknown_custom,
+            declaration: self
+                .effect_contracts
+                .iter()
+                .find(|name| name.starts_with("uses {"))
+                .cloned(),
+            declared: Some(row),
+        })
+    }
+
     fn has_no_binders(&self) -> bool {
-        self.type_params.is_empty() && self.owner_type_params.is_empty()
+        self.type_params.is_empty()
+            && self.owner_type_params.is_empty()
+            && self.interaction_bound.is_none()
     }
 }
 
@@ -251,6 +271,8 @@ mod binders {
         owner: &'a [String],
         #[serde(skip_serializing_if = "<[(String, Vec<Type>)]>::is_empty")]
         bounds: &'a [(String, Vec<Type>)],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        interactions: Option<&'a crate::parser::ast::InteractionRow>,
     }
 
     #[derive(Deserialize)]
@@ -262,6 +284,8 @@ mod binders {
         owner: Vec<String>,
         #[serde(default)]
         bounds: Vec<(String, Vec<Type>)>,
+        #[serde(default)]
+        interactions: Option<crate::parser::ast::InteractionRow>,
     }
 
     pub(super) fn serialize<S: Serializer>(
@@ -272,6 +296,7 @@ mod binders {
             own: &details.type_params,
             owner: &details.owner_type_params,
             bounds: &details.bounds,
+            interactions: details.interaction_bound.as_ref(),
         }
         .serialize(serializer)
     }
@@ -284,6 +309,7 @@ mod binders {
             type_params: binders.own,
             owner_type_params: binders.owner.into(),
             bounds: binders.bounds,
+            interaction_bound: binders.interactions,
             ..Default::default()
         })
     }
@@ -302,40 +328,82 @@ pub(super) fn details(
 ) -> HashMap<Span, DeclarationDetails> {
     details_of(program.items.iter(), checked)
 }
-/// `checked` supplies resolved payload types; generic template sources pass an
-/// empty table and keep the source spelling, like `declarations_of`.
+fn canonical_contract_name(
+    contract: &crate::parser::ast::EffectContract,
+    checked: &crate::semantic::symbols::SymbolTable,
+) -> String {
+    if contract.kind == crate::parser::ast::EffectContractKind::NoNamed
+        && let Some(name) = contract
+            .interaction
+            .as_ref()
+            .and_then(|clause| clause.names.first())
+        && let Some(effect) = checked.lookup_effect(&name.name)
+    {
+        return format!("no_{}", effect.canonical);
+    }
+    contract.display_name().into_owned()
+}
+
+fn parameter_modes(params: &[Param]) -> Vec<String> {
+    params
+        .iter()
+        .map(|p| {
+            match p.mode {
+                ParamMode::Value => "value",
+                ParamMode::Reference { mutable: false, .. } => "reference",
+                ParamMode::Reference { mutable: true, .. } => "mutable-reference",
+            }
+            .to_owned()
+        })
+        .collect::<Vec<_>>()
+}
+
+fn interaction_bound(
+    checked: &crate::semantic::symbols::SymbolTable,
+    contracts: &[crate::parser::ast::EffectContract],
+    params: &[Param],
+) -> Option<crate::parser::ast::InteractionRow> {
+    let clause = contracts
+        .iter()
+        .find(|contract| contract.kind == crate::parser::ast::EffectContractKind::Uses)?
+        .interaction
+        .as_ref()?;
+    crate::semantic::type_checker::interaction_bounds::qualify_clause(clause, params, &|name| {
+        checked
+            .lookup_effect(name)
+            .map(|effect| effect.canonical.clone())
+    })
+    .resolved
+    .clone()
+}
+
+/// `checked` supplies resolved payload types and canonical effect identities,
+/// including imports used by generic template declarations.
 pub(super) fn details_of<'a>(
     items: impl Iterator<Item = &'a Item>,
     checked: &crate::semantic::symbols::SymbolTable,
 ) -> HashMap<Span, DeclarationDetails> {
-    let modes = |params: &[Param]| {
-        params
-            .iter()
-            .map(|p| {
-                match p.mode {
-                    ParamMode::Value => "value",
-                    ParamMode::Reference { mutable: false, .. } => "reference",
-                    ParamMode::Reference { mutable: true, .. } => "mutable-reference",
-                }
-                .to_owned()
-            })
-            .collect::<Vec<_>>()
-    };
     let mut result = HashMap::new();
     for item in items {
         match item {
+            Item::Effect(_) => {}
             Item::Function(f) => {
                 result.insert(
                     f.span,
                     DeclarationDetails {
+                        interaction_bound: interaction_bound(
+                            checked,
+                            &f.effect_contracts,
+                            &f.params,
+                        ),
                         effect_contracts: f
                             .effect_contracts
                             .iter()
-                            .map(|c| c.kind.name().to_owned())
+                            .map(|c| canonical_contract_name(c, checked))
                             .collect(),
                         public_api: f.public(),
                         is_public: f.public(),
-                        parameter_modes: modes(&f.params),
+                        parameter_modes: parameter_modes(&f.params),
                         constant_value: f.constant.clone(),
                         type_params: f.type_params.clone(),
                         bounds: written_bounds(&f.bounds),
@@ -394,7 +462,7 @@ pub(super) fn details_of<'a>(
                             is_public: constructor.public(),
                             is_protected: constructor.protected(),
                             parameters: constructor.params.iter().map(|p| p.ty.clone()).collect(),
-                            parameter_modes: modes(&constructor.params),
+                            parameter_modes: parameter_modes(&constructor.params),
                             owner_type_params: owner_params.clone(),
                             ..Default::default()
                         },
@@ -405,10 +473,15 @@ pub(super) fn details_of<'a>(
                         result.insert(
                             m.span,
                             DeclarationDetails {
+                                interaction_bound: interaction_bound(
+                                    checked,
+                                    &m.effect_contracts,
+                                    &m.params,
+                                ),
                                 effect_contracts: m
                                     .effect_contracts
                                     .iter()
-                                    .map(|c| c.kind.name().to_owned())
+                                    .map(|c| canonical_contract_name(c, checked))
                                     .collect(),
                                 public_api: c.public() && (m.public() || m.protected()),
                                 is_public: m.public(),
@@ -416,7 +489,7 @@ pub(super) fn details_of<'a>(
                                 is_static: m.is_static(),
                                 is_open: m.is_open(),
                                 is_override: m.is_override(),
-                                parameter_modes: modes(&m.params),
+                                parameter_modes: parameter_modes(&m.params),
                                 constraint_parameter: m
                                     .constraint
                                     .as_ref()
@@ -452,15 +525,20 @@ pub(super) fn details_of<'a>(
                     result.insert(
                         method.span,
                         DeclarationDetails {
+                            interaction_bound: interaction_bound(
+                                checked,
+                                &method.effect_contracts,
+                                &method.params,
+                            ),
                             effect_contracts: method
                                 .effect_contracts
                                 .iter()
-                                .map(|c| c.kind.name().to_owned())
+                                .map(|c| canonical_contract_name(c, checked))
                                 .collect(),
                             public_api: i.public,
                             is_public: true,
                             is_static: method.is_static,
-                            parameter_modes: modes(&method.params),
+                            parameter_modes: parameter_modes(&method.params),
                             type_params: method.type_params.clone(),
                             bounds: written_bounds(&method.bounds),
                             owner_type_params: owner_params.clone(),
@@ -527,6 +605,7 @@ pub(super) fn owners_of<'a>(items: impl Iterator<Item = &'a Item>) -> Vec<(Span,
     let mut owners = Vec::new();
     for item in items {
         match item {
+            Item::Effect(e) => owners.push((e.span, e.name.clone())),
             Item::Function(f) => owners.push((f.span, f.name.clone())),
             Item::Class(c) => {
                 owners.push((c.span, c.name.clone()));
@@ -594,6 +673,7 @@ pub(super) fn declarations_of<'a>(
                         .map(|(ty, param)| ty.clone().with_parameter_mode(&param.mode))
                         .collect(),
                     Box::new(result.clone()),
+                    None,
                 )
             };
             types.insert(span, ty);
@@ -697,6 +777,7 @@ pub(super) fn declarations_of<'a>(
     }
     for item in items {
         match item {
+            Item::Effect(e) => declare(&e.name, "effect", e.span, None),
             Item::Function(f) => {
                 declare(
                     &f.name,
@@ -711,6 +792,7 @@ pub(super) fn declarations_of<'a>(
                                 .map(|p| p.ty.clone().with_parameter_mode(&p.mode))
                                 .collect(),
                             Box::new(f.return_type.clone()),
+                            None,
                         )
                     }),
                 );
@@ -749,6 +831,7 @@ pub(super) fn declarations_of<'a>(
                                 .map(|p| p.ty.clone().with_parameter_mode(&p.mode))
                                 .collect(),
                             Box::new(m.return_type.clone()),
+                            None,
                         )),
                     );
                     for p in &m.params {
@@ -806,6 +889,7 @@ pub(super) fn declarations_of<'a>(
                                 .map(|p| p.ty.clone().with_parameter_mode(&p.mode))
                                 .collect(),
                             Box::new(m.return_type.clone()),
+                            None,
                         )),
                     );
                     for p in &m.params {

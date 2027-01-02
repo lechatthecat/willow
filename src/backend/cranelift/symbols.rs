@@ -128,13 +128,13 @@ pub(crate) fn module_symbol_prefix(module_path: &str) -> String {
 
 /// Make a `::`-qualified name safe for use inside a linker symbol.
 pub(crate) fn backend_symbol_component(name: &str) -> String {
-    module_symbol_prefix(name)
+    module_symbol_prefix(&crate::semantic::ids::executable_name(name))
 }
 
 /// `{module_prefix}.{item}` — a module-level free function or an item aliased
 /// under a module prefix. `module_prefix` is already a symbol path.
 pub(crate) fn module_item_symbol(module_prefix: &str, item: &str) -> String {
-    symbol_path(&[module_prefix, item])
+    symbol_path(&[module_prefix, &crate::semantic::ids::executable_name(item)])
 }
 
 /// `{class_symbol}.{method}` — a class method whose class is already a symbol
@@ -146,7 +146,7 @@ pub(crate) fn module_item_symbol(module_prefix: &str, item: &str) -> String {
 /// `Type.Method` do in Go. Name resolution already refuses to let an import and
 /// a local declaration share a name (`E0351`), so the two cannot meet.
 pub(crate) fn class_member_symbol(class_symbol: &str, member: &str) -> String {
-    symbol_path(&[class_symbol, member])
+    symbol_path(&[class_symbol, &crate::semantic::ids::executable_name(member)])
 }
 
 /// The prefix every method symbol of `class_symbol` starts with, used to
@@ -404,7 +404,7 @@ pub(crate) fn user_function_symbol(name: &str) -> String {
     if name == "main" {
         USER_MAIN_SYMBOL.to_string()
     } else {
-        name.to_string()
+        crate::semantic::ids::executable_name(name)
     }
 }
 
@@ -745,6 +745,7 @@ mod mangling_tests {
             let input = Type::Fn(
                 vec![tuple; width],
                 Box::new(Type::Named("$TupleLike".into())),
+                None,
             );
             let expected_tuple = Type::Generic(
                 "$Tuple2".into(),
@@ -753,6 +754,7 @@ mod mangling_tests {
             let expected = Type::Fn(
                 vec![expected_tuple; width],
                 Box::new(Type::Named("pairs::$TupleLike".into())),
+                None,
             );
             let output = qualify_module_local_type(&input, "pairs", &local);
             assert_eq!(output, expected);

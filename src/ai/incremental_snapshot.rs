@@ -1179,6 +1179,7 @@ fn select_capture(
 ) -> Result<CaptureSelection, SnapshotRetry> {
     let (mut changed, mut source_only_spans) = changed_capture_roots(plan, unit, bodies, program)?;
     let mut selected = Program {
+        interaction_syntax: program.interaction_syntax,
         instantiation_types: vec![],
         type_uses: vec![],
         module: program.module.clone(),
@@ -1453,6 +1454,7 @@ fn merge_semantic(target: &mut SemanticFacts, mut source: SemanticFacts) {
     target.effect_calls.extend(source.effect_calls);
     target.io_operations.extend(source.io_operations);
     target.judged.extend(source.judged);
+    target.interactions.extend(source.interactions);
     target.current_judged.extend(source.current_judged);
     target.async_functions.extend(source.async_functions);
     target.unresolved_calls.extend(source.unresolved_calls);
@@ -1639,6 +1641,9 @@ fn split(snapshot: &Snapshot) -> (Snapshot, HashMap<String, Projection>) {
         }
         if let Some(value) = metadata.semantic.current_judged.remove(id) {
             record.semantic.current_judged.insert(id.clone(), value);
+        }
+        if let Some(value) = metadata.semantic.interactions.remove(id) {
+            record.semantic.interactions.insert(id.clone(), value);
         }
         if let Some(value) = metadata.semantic.judged.remove(id) {
             record.semantic.judged.insert(id.clone(), value);

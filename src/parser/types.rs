@@ -16,9 +16,9 @@ impl Parser<'_> {
         }
         fn callable(closure: bool, params: Vec<Type>, ret: Type) -> Type {
             if closure {
-                Type::Closure(params, Box::new(ret))
+                Type::Closure(params, Box::new(ret), None)
             } else {
-                Type::Fn(params, Box::new(ret))
+                Type::Fn(params, Box::new(ret), None)
             }
         }
         fn generic(name: String, mut args: Vec<Type>) -> Type {
@@ -247,6 +247,16 @@ impl Parser<'_> {
                     }
                     Some(Frame::Return(closure, params)) => {
                         value = callable(closure, params, value);
+                        let bound = self.parse_effect_clause()?;
+                        if let Some(clause) = &bound
+                            && !clause.callbacks.is_empty()
+                        {
+                            return Err(self.err(ErrorCode::E0102, "callback names in `uses` require named declaration parameters")
+                                .with_help("write the callback-dependent clause on a function or method declaration"));
+                        }
+                        if let Type::Fn(_, _, slot) | Type::Closure(_, _, slot) = &mut value {
+                            *slot = bound;
+                        }
                     }
                     Some(Frame::Tuple(mut args)) => {
                         args.push(value);

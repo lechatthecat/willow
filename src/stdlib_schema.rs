@@ -90,6 +90,7 @@ impl StdType {
                     .map(StdType::to_ast_type)
                     .collect::<Option<Vec<_>>>()?,
                 Box::new(ret.to_ast_type()?),
+                None,
             ),
             StdType::Printable => return None,
         })
@@ -543,11 +544,11 @@ mod recursive_schema_tests {
     fn p09_function_types() {
         assert_eq!(
             ast(StdType::Fn(&[StdType::I64], &StdType::I64)),
-            Type::Fn(vec![Type::I64], Box::new(Type::I64))
+            Type::Fn(vec![Type::I64], Box::new(Type::I64), None)
         );
         assert_eq!(
             ast(StdType::Fn(&[], &StdType::Void)),
-            Type::Fn(vec![], Box::new(Type::Void))
+            Type::Fn(vec![], Box::new(Type::Void), None)
         );
         assert_eq!(
             ast(StdType::Fn(
@@ -556,7 +557,8 @@ mod recursive_schema_tests {
             )),
             Type::Fn(
                 vec![Type::String, Type::Bool],
-                Box::new(Type::Array(Box::new(Type::I64)))
+                Box::new(Type::Array(Box::new(Type::I64))),
+                None
             )
         );
     }
@@ -756,7 +758,7 @@ mod recursive_schema_tests {
             (
                 vec![
                     generic("FrozenArray", vec![Type::I64]),
-                    Type::Fn(vec![Type::I64], Box::new(Type::I64)),
+                    Type::Fn(vec![Type::I64], Box::new(Type::I64), None),
                 ],
                 generic("Task", vec![Type::Array(Box::new(Type::I64))])
             )
