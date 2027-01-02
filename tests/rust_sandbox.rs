@@ -555,6 +555,9 @@ fn sandbox_missing_user_backend_fails_before_any_cargo_build() {
             })
             .arg(&fixture.root)
             .args(["--sandbox-rust", "--format=json"])
+            // The host TMPDIR may be under the read-only root mount. Use the
+            // private writable mount so storage does not mask backend rejection.
+            .env("TMPDIR", "/tmp")
             .env("PATH", &hostile)
             .env("RUSTC_WRAPPER", hostile.join("wrapper"))
             .output()

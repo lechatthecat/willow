@@ -1241,9 +1241,43 @@ fn verify_edit_concise_text_budgets_preserve_status_and_full_reports() {
 
 /// Set WILLOW_VERIFY_EDIT_REFERENCE to a binary built before presentation edits
 /// to compare wire bytes, detailed evidence and exit codes on identical trees.
-#[test]
-fn verify_edit_summary_wire_and_exit_compatibility() {
-    let root = std::env::temp_dir().join(format!("willow-summary-compat-{}", std::process::id()));
+// Each fixture launches both schemas in three presentation modes. Keep the
+// matrix schedulable in bounded groups rather than charging all process and Git
+// startup costs to one test's hang guard (especially expensive on Windows).
+const SUMMARY_GROUPS: usize = 16;
+
+macro_rules! summary_compatibility_groups {
+    ($($name:ident: $group:expr),+ $(,)?) => {$(
+        #[test]
+        fn $name() {
+            verify_edit_summary_compatibility_group($group);
+        }
+    )+};
+}
+summary_compatibility_groups! {
+    verify_edit_summary_wire_and_exit_compatibility: 0,
+    verify_edit_summary_wire_and_exit_compatibility_group_01: 1,
+    verify_edit_summary_wire_and_exit_compatibility_group_02: 2,
+    verify_edit_summary_wire_and_exit_compatibility_group_03: 3,
+    verify_edit_summary_wire_and_exit_compatibility_group_04: 4,
+    verify_edit_summary_wire_and_exit_compatibility_group_05: 5,
+    verify_edit_summary_wire_and_exit_compatibility_group_06: 6,
+    verify_edit_summary_wire_and_exit_compatibility_group_07: 7,
+    verify_edit_summary_wire_and_exit_compatibility_group_08: 8,
+    verify_edit_summary_wire_and_exit_compatibility_group_09: 9,
+    verify_edit_summary_wire_and_exit_compatibility_group_10: 10,
+    verify_edit_summary_wire_and_exit_compatibility_group_11: 11,
+    verify_edit_summary_wire_and_exit_compatibility_group_12: 12,
+    verify_edit_summary_wire_and_exit_compatibility_group_13: 13,
+    verify_edit_summary_wire_and_exit_compatibility_group_14: 14,
+    verify_edit_summary_wire_and_exit_compatibility_group_15: 15,
+}
+
+fn verify_edit_summary_compatibility_group(group: usize) {
+    let root = std::env::temp_dir().join(format!(
+        "willow-summary-compat-{}-{group}",
+        std::process::id()
+    ));
     fs::create_dir(&root).unwrap();
     struct Cleanup(std::path::PathBuf);
     impl Drop for Cleanup {
@@ -1259,7 +1293,14 @@ fn verify_edit_summary_wire_and_exit_compatibility() {
     cases.sort_by_key(|(label, ..)| !label.contains("inherited-class"));
     let reference = std::env::var_os("WILLOW_VERIFY_EDIT_REFERENCE");
     let mut byte_mismatches = Vec::new();
-    for (label, base, target, flags) in cases {
+    assert!(
+        cases.len().div_ceil(SUMMARY_GROUPS) <= 8,
+        "split an expanded matrix into more groups"
+    );
+    for (index, (label, base, target, flags)) in cases.into_iter().enumerate() {
+        if index % SUMMARY_GROUPS != group {
+            continue;
+        }
         fs::write(root.join("main.wi"), base).unwrap();
         fs::write(
             root.join("project.toml"),
