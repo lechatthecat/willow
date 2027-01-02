@@ -29,28 +29,6 @@ use anyhow::Context;
 /// parameter, a capture, or a local the program wrote.
 pub(super) const CLOSURE_ENV_PARAM: &str = "$closure_env";
 
-/// The hidden environment parameter every lambda's lifted body takes LAST.
-///
-/// Every function value is called with itself as one extra trailing argument.
-/// A named function simply ignores it: the default calling conventions of all
-/// supported targets are caller-cleanup and pass the leading arguments in the
-/// same places either way, so a named function needs no forwarding thunk to
-/// be a function value. A lambda with captures reads them through this
-/// parameter; one without leaves it unbound.
-///
-/// Its declared type is the lambda's callable type itself: that is what the
-/// value IS, so the parameter is rooted and traced like any other GC reference.
-fn closure_env_param(lambda_type: &Type, span: Span) -> Param {
-    Param {
-        name: CLOSURE_ENV_PARAM.to_string(),
-        ty: lambda_type.clone().to_source(),
-        mode: ParamMode::Value,
-        sending: false,
-        span,
-        type_span: span,
-    }
-}
-
 /// One emission target of a unit's body phase: the declaration the walker
 /// needs, paired with the semantic identity its lowered IR is stored under.
 ///

@@ -32,12 +32,14 @@ pub(crate) mod incremental_snapshot;
 mod json_size;
 mod semantic;
 mod storage;
+mod symbol_sources;
 pub(crate) use incremental_snapshot::{
     SnapshotOutcome, SnapshotRetry, VerificationRelocation, VerificationSnapshotState,
     VerificationSnapshotUpdate, capture_incremental, incremental_snapshot,
 };
 #[cfg(not(target_os = "linux"))]
 pub(crate) use storage::live_compiler_stamp;
+use symbol_sources::SymbolSources;
 pub(crate) mod symbols;
 pub use graph::{Direction, Impact, ImpactKind, ImpactNode, ImpactRelation, Limits};
 pub use semantic::{QueryRequest, QuerySession, SemanticFacts};
@@ -2723,65 +2725,6 @@ fn normalize_functions(functions: &mut [Function]) {
         node.locations.dedup();
         node.unresolved.sort();
         node.unresolved.dedup();
-    }
-}
-
-/// Workspace units with their token names: the inputs of symbol, rename and
-/// reference facts.
-struct SymbolSources<'a> {
-    frontend: &'a crate::Frontend,
-    captured: &'a HashMap<UnitId, CapturedUnit>,
-    paths: &'a HashMap<UnitId, String>,
-    names: &'a HashMap<UnitId, symbols::Names>,
-}
-impl SymbolSources<'_> {
-    /// Sets symbols, rename scopes and links, and references: a patch
-    /// updates the retained reference index, a full snapshot captures it.
-    fn finish(
-        &self,
-        functions: &[Function],
-        semantic: &mut SemanticFacts,
-        patch: bool,
-    ) -> Result<()> {
-        let (captured, paths, names) = (self.captured, self.paths, self.names);
-        let (symbol_definitions, symbol_references) =
-            symbols::finish(captured, paths, names, functions);
-        semantic.symbols = symbol_definitions;
-        semantic.rename_scopes = rename::scopes(
-            captured,
-            paths,
-            names,
-            &semantic.symbols,
-            &mut semantic.selector_owners,
-        );
-        semantic.rename_links = rename::links(captured, paths, names, functions, &semantic.symbols);
-        // Completed checks publish an immutable effects cache, not an editable
-        // reference database. Sorting the already checked facts preserves the
-        // exact snapshot while avoiding a second project-wide query inventory.
-        semantic.references = if patch || self.frontend.db.inputs().incremental_check {
-            crate::compiler_db::references::ReferenceQueries::patch(symbol_references)
-        } else {
-            let ranges: Vec<_> = captured
-                .values()
-                .flat_map(|unit| &unit.symbol_owners)
-                .filter_map(|(span, owner)| {
-                    Some((
-                        Location {
-                            display: None,
-                            path: paths.get(&crate::module::ModuleId(span.file_id.0))?.clone(),
-                            start: span.start,
-                            end: span.end,
-                        },
-                        owner.clone(),
-                    ))
-                })
-                .collect();
-            self.frontend
-                .db
-                .references
-                .capture(symbol_references, &ranges)?
-        };
-        Ok(())
     }
 }
 

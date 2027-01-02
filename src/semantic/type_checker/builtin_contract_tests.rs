@@ -174,44 +174,47 @@ fn builtin_contract_diagnostics() {
 
 #[test]
 fn builtin_contract_constructors() {
-    let mut snapshot = String::new();
-    for target in [
-        "Map<String, i64>::new",
-        "Channel<i64>::new",
-        "Channel<i64>::with_capacity",
-        "Mutex<i64>::new",
-        "RwLock<i64>::new",
-        "BlockingCell<i64>::new",
-        "BlockingRwCell<i64>::new",
-        "AtomicI64::new",
-        "AtomicBool::new",
-        "CancellationToken::new",
-        "TaskScope::new",
-        "f64::from_i64",
-        "f64::trunc_to_i64",
-        "i64::parse",
-        "f64::parse",
-        "f64::to_string",
-    ] {
-        for args in [
-            "",
-            "1",
-            "true",
-            "\"x\"",
-            "1, 2",
-            "unknown",
-            "unknown, other",
-            "&v",
+    for marker in ["", "effect unused;"] {
+        let mut snapshot = String::new();
+        for target in [
+            "Map<String, i64>::new",
+            "Channel<i64>::new",
+            "Channel<i64>::with_capacity",
+            "Mutex<i64>::new",
+            "RwLock<i64>::new",
+            "BlockingCell<i64>::new",
+            "BlockingRwCell<i64>::new",
+            "AtomicI64::new",
+            "AtomicBool::new",
+            "CancellationToken::new",
+            "TaskScope::new",
+            "f64::from_i64",
+            "f64::trunc_to_i64",
+            "i64::parse",
+            "f64::parse",
+            "f64::to_string",
         ] {
-            let source =
-                format!("import std::collections::Map; fn test(v: i64) {{ {target}({args}); }}");
-            snapshot.push_str(&format!("{target}({args}): {:?}\n", check_source(&source)));
+            for args in [
+                "",
+                "1",
+                "true",
+                "\"x\"",
+                "1, 2",
+                "unknown",
+                "unknown, other",
+                "&v",
+            ] {
+                let source = format!(
+                    "import std::collections::Map; fn test(v: i64) {{ {target}({args}); }}{marker}"
+                );
+                snapshot.push_str(&format!("{target}({args}): {:?}\n", check_source(&source)));
+            }
         }
+        let hash = snapshot.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+        assert_eq!(hash, 16352752200734884218, "{snapshot}");
     }
-    let hash = snapshot.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-    });
-    assert_eq!(hash, 16352752200734884218, "{snapshot}");
 }
 
 #[test]

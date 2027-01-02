@@ -1256,21 +1256,57 @@ mod tests {
         ))
     }
 
+    // Independent checkers allocate different lambda identities. Compare a
+    // bijection across the whole map, preserving every other field and reuse.
+    fn align_lambda_ids(
+        actual: &mut serde_json::Value,
+        expected: &serde_json::Value,
+        forward: &mut HashMap<String, String>,
+        reverse: &mut HashMap<String, String>,
+    ) {
+        use serde_json::Value;
+        match (actual, expected) {
+            (Value::Object(a), Value::Object(e)) => {
+                if a.get("kind").and_then(Value::as_str) == Some("Lambda")
+                    && e.get("kind").and_then(Value::as_str) == Some("Lambda")
+                {
+                    let left = a["name"].as_str().unwrap().to_owned();
+                    let right = e["name"].as_str().unwrap().to_owned();
+                    assert_eq!(forward.entry(left.clone()).or_insert(right.clone()), &right);
+                    assert_eq!(reverse.entry(right.clone()).or_insert(left.clone()), &left);
+                    a.insert("name".into(), Value::String(right));
+                }
+                for (key, value) in a {
+                    if let Some(other) = e.get(key) {
+                        align_lambda_ids(value, other, forward, reverse);
+                    }
+                }
+            }
+            (Value::Array(a), Value::Array(e)) => {
+                for (value, other) in a.iter_mut().zip(e) {
+                    align_lambda_ids(value, other, forward, reverse);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn assert_map_eq<K: Eq + Hash + Debug, V: serde::Serialize, S: std::hash::BuildHasher>(
         actual: &HashMap<K, V, S>,
         expected: &HashMap<K, V, S>,
         name: &str,
     ) {
         assert_eq!(actual.len(), expected.len(), "{name} length");
+        let mut forward = HashMap::new();
+        let mut reverse = HashMap::new();
         for (key, value) in expected {
             let found = actual
                 .get(key)
                 .unwrap_or_else(|| panic!("{name} missing {key:?}"));
-            assert_eq!(
-                serde_json::to_value(found).unwrap(),
-                serde_json::to_value(value).unwrap(),
-                "{name} at {key:?}"
-            );
+            let mut found = serde_json::to_value(found).unwrap();
+            let expected = serde_json::to_value(value).unwrap();
+            align_lambda_ids(&mut found, &expected, &mut forward, &mut reverse);
+            assert_eq!(found, expected, "{name} at {key:?}");
         }
     }
 

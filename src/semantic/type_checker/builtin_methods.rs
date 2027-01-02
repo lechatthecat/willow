@@ -196,14 +196,31 @@ impl TypeChecker {
         let compatible = match rule {
             Task => is_task_handle_type(got),
             Constructor => got == expected || *got == Type::Never,
-            LockConstructor => *got == Type::Never || self.callable_kinds_widen(got, expected),
+            LockConstructor => {
+                *got == Type::Never
+                    || if self.symbols.interactions_enabled
+                        && !Self::contains_error_type(got)
+                        && !Self::contains_error_type(expected)
+                    {
+                        self.callable_kinds_widen(got, expected)
+                    } else {
+                        got == expected
+                    }
+            }
             Capacity => *got == Type::I64,
             Message => *got == Type::String || Self::contains_error_type(got),
             Default | Closure | Channel => self.types_compatible(expected, got),
             MapKey | MapValue => *expected == Type::Void || self.types_compatible(expected, got),
             Cell => {
                 *got == Type::Never
-                    || self.callable_kinds_widen(got, expected)
+                    || if self.symbols.interactions_enabled
+                        && !Self::contains_error_type(got)
+                        && !Self::contains_error_type(expected)
+                    {
+                        self.callable_kinds_widen(got, expected)
+                    } else {
+                        got == expected
+                    }
                     || self.recovery_types_compatible(expected, got)
             }
         };

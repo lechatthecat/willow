@@ -1763,6 +1763,7 @@ fn runnable_example_cases() -> &'static [(&'static str, &'static str)] {
         ("example/contract_repair.wi", "0\n7\n"),
         ("tests/regressions/effect_contract_dispatch.wi", "42\n"),
         ("example/effect_contracts.wi", "42\n"),
+        ("example/positive_effect_bounds.wi", "42\n7\n"),
         ("tests/regressions/effect_inventory_editor/m2.wi", "ok\n"),
         ("example/effect_states.wi", "7\n"),
         (
